@@ -1,0 +1,95 @@
+{
+  "schema": "ecai.flow.bundle.v1",
+  "version": 1,
+  "runner_version": "flow-fixture-v1",
+  "policy_version": "demo-review-v1",
+  "mode": "sandbox",
+  "patch_kind": "illustrative_fixture_change",
+  "estimated_minutes": 2,
+  "allowed_actions": [
+    "propose_scenario",
+    "challenge",
+    "practice_approve"
+  ],
+  "authority": "none",
+  "id": "energy-opt-out",
+  "mission": "EnergyFlex",
+  "title": "A cheaper schedule must respect “no”.",
+  "summary": "A proposed schedule moves every load. Check that a household’s non-flexible loads stay at their requested times.",
+  "question": "Which other constraints should a scheduler preserve before claiming a saving?",
+  "before": "Every load moves to the proposed slot.",
+  "after": "Only explicitly flexible loads move.",
+  "fixture_kind": "energy",
+  "given": "a synthetic household has flexible and non-flexible loads",
+  "when": "a proposed schedule is applied",
+  "then": "non-flexible loads retain their original time slots",
+  "limitations": [
+    "This fixture tests consent flags, not energy optimization.",
+    "No tariffs, grid limits, device controls or real savings are evaluated.",
+    "Missing flags and timezone changes need separate specifications."
+  ],
+  "cases": [
+    {
+      "id": "mixed",
+      "name": "Opted-out load stays put",
+      "input": {
+        "loads": [
+          {
+            "flexible": false,
+            "at": 18,
+            "proposed": 2
+          },
+          {
+            "flexible": true,
+            "at": 18,
+            "proposed": 2
+          }
+        ]
+      },
+      "expected": [
+        18,
+        2
+      ]
+    },
+    {
+      "id": "all-fixed",
+      "name": "All opted-out loads retain their slots",
+      "input": {
+        "loads": [
+          {
+            "flexible": false,
+            "at": 8,
+            "proposed": 1
+          },
+          {
+            "flexible": false,
+            "at": 9,
+            "proposed": 1
+          }
+        ]
+      },
+      "expected": [
+        8,
+        9
+      ]
+    },
+    {
+      "id": "flexible",
+      "name": "A flexible load uses the proposed slot",
+      "input": {
+        "loads": [
+          {
+            "flexible": true,
+            "at": 17,
+            "proposed": 3
+          }
+        ]
+      },
+      "expected": [
+        3
+      ]
+    }
+  ],
+  "patch": "--- fixture/baseline.erl\n+++ fixture/candidate.erl\n@@ -1,2 +1,6 @@\n slot(Load) ->\n-    maps:get(proposed, Load).\n+    case maps:get(flexible, Load) of\n+        true -> maps:get(proposed, Load);\n+        false -> maps:get(at, Load)\n+    end.\n",
+  "feature": "Feature: EnergyFlex sandbox contract\n  Scenario: energy-opt-out\n    Given the ECAI Flow fixture \"energy-opt-out\"\n    When I replay the ECAI Flow fixture\n    Then the ECAI Flow baseline exposes a failure\n    And the ECAI Flow candidate passes its bounded checks\n"
+}

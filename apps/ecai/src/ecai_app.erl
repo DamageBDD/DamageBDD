@@ -115,6 +115,7 @@ get_trails() ->
             ecai_wikimedia_http,
             ecai_knowledge_http,
             ecai_yelp_admin,
+            ecai_flow_http,
             ecai_dashboard,
             ecai_chat_http_handler,
             ecai_voice_notes_http

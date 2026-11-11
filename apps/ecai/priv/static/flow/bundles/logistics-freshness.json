@@ -1,0 +1,85 @@
+{
+  "schema": "ecai.flow.bundle.v1",
+  "version": 1,
+  "runner_version": "flow-fixture-v1",
+  "policy_version": "demo-review-v1",
+  "mode": "sandbox",
+  "patch_kind": "illustrative_fixture_change",
+  "estimated_minutes": 2,
+  "allowed_actions": [
+    "propose_scenario",
+    "challenge",
+    "practice_approve"
+  ],
+  "authority": "none",
+  "id": "logistics-freshness",
+  "mission": "Logistics",
+  "title": "An old reading is not fresh evidence.",
+  "summary": "A package looks cold enough, but its reading is stale. Inspect the rule that marks a simulated reading ready for further review.",
+  "question": "A report is signed. What else is needed to trust the physical measurement?",
+  "before": "A low temperature is accepted even if its report is stale.",
+  "after": "A present, recent reading in range is required.",
+  "fixture_kind": "logistics",
+  "given": "a synthetic sensor report contains a temperature and an age",
+  "when": "its eligibility for further review is checked",
+  "then": "missing, stale and out-of-range readings are quarantined",
+  "limitations": [
+    "The age and temperature fields are untrusted synthetic inputs.",
+    "Sensor calibration, clock authenticity and physical custody are not verified.",
+    "“Accept” is a fixture output, never an operational release approval."
+  ],
+  "cases": [
+    {
+      "id": "fresh",
+      "name": "A fresh in-range reading",
+      "input": {
+        "present": true,
+        "age_seconds": 60,
+        "temperature_c": 5
+      },
+      "expected": "accept"
+    },
+    {
+      "id": "stale",
+      "name": "A stale in-range reading",
+      "input": {
+        "present": true,
+        "age_seconds": 3600,
+        "temperature_c": 5
+      },
+      "expected": "quarantine"
+    },
+    {
+      "id": "missing",
+      "name": "A missing reading",
+      "input": {
+        "present": false,
+        "age_seconds": 0,
+        "temperature_c": 5
+      },
+      "expected": "quarantine"
+    },
+    {
+      "id": "frozen",
+      "name": "A below-range reading",
+      "input": {
+        "present": true,
+        "age_seconds": 30,
+        "temperature_c": -1
+      },
+      "expected": "quarantine"
+    },
+    {
+      "id": "boundary",
+      "name": "Exactly at the allowed age boundary",
+      "input": {
+        "present": true,
+        "age_seconds": 900,
+        "temperature_c": 8
+      },
+      "expected": "accept"
+    }
+  ],
+  "patch": "--- fixture/baseline.erl\n+++ fixture/candidate.erl\n@@ -1,2 +1,3 @@\n eligible(Present, Age, Temperature) ->\n-    Temperature =< 8.\n+    Present andalso Age >= 0 andalso Age =< 900\n+        andalso Temperature >= 2 andalso Temperature =< 8.\n",
+  "feature": "Feature: Logistics sandbox contract\n  Scenario: logistics-freshness\n    Given the ECAI Flow fixture \"logistics-freshness\"\n    When I replay the ECAI Flow fixture\n    Then the ECAI Flow baseline exposes a failure\n    And the ECAI Flow candidate passes its bounded checks\n"
+}

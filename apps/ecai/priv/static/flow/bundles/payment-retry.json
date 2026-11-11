@@ -1,0 +1,73 @@
+{
+  "schema": "ecai.flow.bundle.v1",
+  "version": 1,
+  "runner_version": "flow-fixture-v1",
+  "policy_version": "demo-review-v1",
+  "mode": "sandbox",
+  "patch_kind": "illustrative_fixture_change",
+  "estimated_minutes": 2,
+  "allowed_actions": [
+    "propose_scenario",
+    "challenge",
+    "practice_approve"
+  ],
+  "authority": "none",
+  "id": "payment-retry",
+  "mission": "Agent Payment Guard",
+  "title": "A retry should not charge twice.",
+  "summary": "A receipt gets lost. The client tries again. Check that a repeated request does not create a second simulated debit.",
+  "question": "What if the connection drops after payment but before the receipt arrives?",
+  "before": "The retry adds another debit.",
+  "after": "Repeated request IDs do not add another debit.",
+  "fixture_kind": "payment",
+  "given": "a simulated invoice request has already been processed",
+  "when": "the same request ID arrives again",
+  "then": "the total simulated debit does not increase",
+  "limitations": [
+    "This in-memory model is not a payment processor.",
+    "Concurrency, durable writes and cross-account authorization are not tested.",
+    "No payment, wallet, network or repository operation is performed."
+  ],
+  "cases": [
+    {
+      "id": "retry",
+      "name": "The same request is retried",
+      "input": {
+        "requests": [
+          "invoice-42",
+          "invoice-42"
+        ],
+        "amount": 1250
+      },
+      "expected": 1250
+    },
+    {
+      "id": "distinct",
+      "name": "Different request IDs remain distinct",
+      "input": {
+        "requests": [
+          "invoice-42",
+          "invoice-43"
+        ],
+        "amount": 1250
+      },
+      "expected": 2500
+    },
+    {
+      "id": "lost-receipt",
+      "name": "A lost response causes three retries",
+      "input": {
+        "requests": [
+          "invoice-42",
+          "invoice-42",
+          "invoice-42",
+          "invoice-42"
+        ],
+        "amount": 1250
+      },
+      "expected": 1250
+    }
+  ],
+  "patch": "--- fixture/baseline.erl\n+++ fixture/candidate.erl\n@@ -1,2 +1,2 @@\n total(RequestIds, Amount) ->\n-    length(RequestIds) * Amount.\n+    length(lists:usort(RequestIds)) * Amount.\n",
+  "feature": "Feature: Agent Payment Guard sandbox contract\n  Scenario: payment-retry\n    Given the ECAI Flow fixture \"payment-retry\"\n    When I replay the ECAI Flow fixture\n    Then the ECAI Flow baseline exposes a failure\n    And the ECAI Flow candidate passes its bounded checks\n"
+}
