@@ -1,0 +1,17 @@
+{
+  "yaml_parse": "passed",
+  "local_schema_references": "passed",
+  "path_parameters": "passed",
+  "unique_operation_ids": "passed",
+  "operation_count": 14,
+  "schema_count": 18,
+  "full_openapi_schema_validation": "not run",
+  "gherkin_execution": "not run",
+  "live_ejabberd_integration": "not run",
+  "sophia_compilation": "not applicable; interface only",
+  "ecai_integration": "not run",
+  "feature_step_grammar_static_check": "passed",
+  "feature_json_docstrings": "passed",
+  "feature_scenarios": 8,
+  "feature_steps": 48
+}

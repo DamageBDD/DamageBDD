@@ -32,7 +32,7 @@
 ]).
 -endif.
 
-trails() ->
+damage_jabber_base_trails() ->
     [
         trails:trail(
             "/version/",
@@ -2771,3 +2771,7 @@ json_safe_runtime_value(Value) ->
 json_safe_runtime_key(Key) when is_atom(Key); is_binary(Key) -> Key;
 json_safe_runtime_key(Key) when is_list(Key) -> unicode:characters_to_binary(Key);
 json_safe_runtime_key(Key) -> to_bin(io_lib:format("~p", [Key])).
+
+%% DAMAGE_JABBER_INTEGRATION_V1
+trails() ->
+    damage_jabber_base_trails() ++ damage_jabber_http:trails().

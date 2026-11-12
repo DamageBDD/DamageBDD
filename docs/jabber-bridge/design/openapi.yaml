@@ -1,0 +1,1361 @@
+openapi: 3.1.0
+info:
+  title: DamageBDD Jabber Bridge and ECAI Chat — Proposed API
+  version: 0.1.0-design
+  description: Implementation contract, not a deployed service. Ownership and permission
+    checks are mandatory server-side. Cookie-authenticated mutations require CSRF
+    and Origin protection. Return machine-readable errors; never raw exception terms,
+    credentials or provider responses.
+servers:
+- url: /
+  description: Same-origin DamageBDD service; actual deployment path must be wired.
+security:
+- BearerAuth: []
+- SessionCookie: []
+paths:
+  /api/jabber/registrations:
+    post:
+      operationId: prepareJabberRegistration
+      summary: Prepare owner-bound registration intent
+      responses:
+        '200':
+          description: Prepare owner-bound registration intent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Intent'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Wallet-signed mode is the v1 default. No account credentials or
+        ejabberd writes before canonical confirmation. A pre-existing unknown JID
+        is a conflict, never an account to take over.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Registration'
+      parameters:
+      - &id001
+        in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+          minLength: 16
+          maxLength: 128
+        description: Bound to the authenticated principal, operation, canonical payload
+          and intended revision. Same key and payload returns the same intent/job
+          during its retention period; changed payload is 409. Expired intents must
+          never be silently re-signed or replaced.
+  /api/jabber/transactions:
+    post:
+      operationId: submitJabberTransaction
+      summary: Validate and submit an exact signed intent
+      responses:
+        '202':
+          description: Validate and submit an exact signed intent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Validate network, caller, target, function, arguments, intent expiry
+        and signature/transaction rules. Acceptance is not chain confirmation or provisioning
+        completion.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignedIntent'
+      parameters:
+      - *id001
+  /api/jabber/account:
+    get:
+      operationId: getJabberAccount
+      summary: Read the authenticated principal's own account state
+      responses:
+        '200':
+          description: Read the authenticated principal's own account state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/jabber/account/intents:
+    post:
+      operationId: prepareJabberLifecycleChange
+      summary: Prepare suspend, resume or revoke intent
+      responses:
+        '200':
+          description: Prepare suspend, resume or revoke intent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Intent'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Resume only clears the owner-disabled flag. It cannot clear an
+        operator block or restore a tombstoned account. Revoke initiates access revocation,
+        not immediate permanent data deletion.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LifecycleIntent'
+      parameters:
+      - *id001
+  /api/jabber/account/sync:
+    post:
+      operationId: requestJabberSync
+      summary: Enqueue reconciliation of current canonical desired state
+      responses:
+        '202':
+          description: Enqueue reconciliation of current canonical desired state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: This operation cannot edit chain state or target an arbitrary account.
+        Do not reapply a stale revision or bypass an independent operator ban.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncRequest'
+      parameters:
+      - *id001
+  /api/jabber/operations/{operation_id}:
+    get:
+      operationId: getJabberOperation
+      summary: Read an owned provisioning operation
+      responses:
+        '200':
+          description: Read an owned provisioning operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - in: path
+        name: operation_id
+        required: true
+        schema: &id002
+          type: string
+          minLength: 1
+          maxLength: 128
+  /api/jabber/sessions:
+    post:
+      operationId: createJabberSession
+      summary: Issue a short-lived user XMPP credential
+      responses:
+        '201':
+          description: Issue a short-lived user XMPP credential
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/XMPPSession'
+          headers:
+            Cache-Control:
+              description: Must be no-store.
+              schema:
+                type: string
+                const: no-store
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: 'Require fresh effective-active policy and successful observed
+        provisioning. Return JABBER_ACCOUNT_DISABLED for suspended/revoked accounts.
+        Set Cache-Control: no-store. Do not automatically retry after an ambiguous
+        issuance result.'
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionRequest'
+  /api/jabber/sessions/{session_id}:
+    delete:
+      operationId: revokeJabberSession
+      summary: Revoke an owned credential and enforce its session revocation
+      responses:
+        '202':
+          description: Revoke an owned credential and enforce its session revocation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Revoke the tracked token and terminate associated resources; success
+        must not mean only removing an HTTP-side record. Return an operation while
+        enforcement is pending.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema: *id002
+  /api/chat/capabilities:
+    get:
+      operationId: getChatCapabilities
+      summary: Read server-authorised capabilities and backend availability
+      responses:
+        '200':
+          description: Read server-authorised capabilities and backend availability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCapabilities'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/chat/conversations:
+    post:
+      operationId: createChatConversation
+      summary: Create an account-scoped conversation
+      responses:
+        '201':
+          description: Create an account-scoped conversation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Reject unauthorised project/index IDs. Keep account identity and
+        processing policy server-derived. No inference runs merely by creating a conversation.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NewConversation'
+      parameters:
+      - *id001
+  /api/chat/conversations/{conversation_id}:
+    get:
+      operationId: getChatConversation
+      summary: Read an owned conversation
+      responses:
+        '200':
+          description: Read an owned conversation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Conversation'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - in: path
+        name: conversation_id
+        required: true
+        schema: *id002
+  /api/chat/conversations/{conversation_id}/messages:
+    post:
+      operationId: submitChatMessage
+      summary: Authorise and enqueue one ECAI request
+      responses:
+        '202':
+          description: Authorise and enqueue one ECAI request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptedMessage'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Persist request identity before provider invocation. Reused keys
+        do not trigger duplicate inference. Backend absence returns ECAI_UNAVAILABLE
+        or AI_UNAVAILABLE, not fabricated success. Enforce ACL and remote-processing
+        policy before disclosure.
+      security:
+      - BearerAuth: []
+      - SessionCookie: []
+        CSRFToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Message'
+      parameters:
+      - in: path
+        name: conversation_id
+        required: true
+        schema: *id002
+      - *id001
+  /api/chat/requests/{request_id}:
+    get:
+      operationId: getChatRequest
+      summary: Read an owned request and authorised result
+      responses:
+        '200':
+          description: Read an owned request and authorised result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatRequest'
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Reauthorise result delivery and source references. External timeout
+        may be unknown; status lookup is not permission for an automatic paid retry.
+      parameters:
+      - in: path
+        name: request_id
+        required: true
+        schema: *id002
+  /api/chat/requests/{request_id}/events:
+    get:
+      operationId: streamChatEvents
+      summary: Stream owned request progress and results
+      responses:
+        '200':
+          description: 'SSE events with id, event and JSON data. Event names: accepted,
+            retrieval, delta, completed, failed, cancelled. IDs are per owned request.
+            Cache-Control: no-store.'
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Malformed, noncanonical, oversized or forbidden request fields.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Authenticated but not authorised.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found, including resources owned by another principal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Identity, revision, intent or idempotency conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: Rate limit exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Required service unavailable or policy projection stale.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      description: Same-origin SSE, no credentials in query strings. Enforce current
+        ownership and access while delivering events. On reconnect, replay only authorised
+        persisted events using Last-Event-ID.
+      parameters:
+      - in: path
+        name: request_id
+        required: true
+        schema: *id002
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Existing validated DamageBDD access token; not necessarily JWT.
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: sessionid
+      description: Adapt name to the current deployed auth/session interface. HttpOnly,
+        Secure, SameSite cookie.
+    CSRFToken:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: Required with cookie-authenticated mutations. Verify with current
+        session and enforce Origin policy.
+  schemas:
+    Error:
+      type: object
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+          required:
+          - code
+        request_id: *id002
+      required:
+      - error
+    Registration:
+      type: object
+      additionalProperties: false
+      properties:
+        localpart:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9._-]{2,31}$
+          description: Canonical immutable localpart on the server-configured managed
+            vhost. Reserved names are rejected.
+      required:
+      - localpart
+    Intent:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - signature_required
+        effects:
+          type: string
+          enum:
+          - not_applied
+        intent_id: *id002
+        jid:
+          type: string
+        network_id:
+          type: string
+        contract_id:
+          type: string
+        unsigned_tx:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+      required:
+      - status
+      - effects
+      - intent_id
+      - jid
+      - network_id
+      - contract_id
+      - unsigned_tx
+      - expires_at
+    SignedIntent:
+      type: object
+      additionalProperties: false
+      properties:
+        intent_id: *id002
+        signed_tx:
+          type: string
+          minLength: 1
+          maxLength: 262144
+      required:
+      - intent_id
+      - signed_tx
+    Operation:
+      type: object
+      additionalProperties: false
+      properties:
+        operation_id: *id002
+        status:
+          type: string
+          enum:
+          - pending
+          - running
+          - completed
+          - failed
+          - unknown
+        account_revision:
+          type: integer
+          minimum: 0
+        error:
+          $ref: '#/components/schemas/Error'
+      required:
+      - operation_id
+      - status
+    LifecycleIntent:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - suspend
+          - resume
+          - revoke
+        expected_revision:
+          type: integer
+          minimum: 1
+      required:
+      - action
+      - expected_revision
+    Account:
+      type: object
+      additionalProperties: false
+      properties:
+        jid:
+          type: string
+        owner:
+          type: string
+        contract_id:
+          type: string
+        network_id:
+          type: string
+        lifecycle:
+          type: string
+          enum:
+          - active
+          - revoked
+        owner_enabled:
+          type: boolean
+        operator_blocked:
+          type: boolean
+        revision:
+          type: integer
+          minimum: 1
+        auth_epoch:
+          type: integer
+          minimum: 0
+        sync_status:
+          type: string
+          enum:
+          - pending
+          - syncing
+          - synced
+          - blocked
+          - error
+        chain_status:
+          type: string
+          enum:
+          - confirmed
+          - pending
+          - stale
+          - reorg
+        usable:
+          type: boolean
+        capabilities:
+          type: array
+          items:
+            type: string
+        last_error:
+          type: string
+      required:
+      - jid
+      - owner
+      - contract_id
+      - network_id
+      - lifecycle
+      - owner_enabled
+      - operator_blocked
+      - revision
+      - auth_epoch
+      - sync_status
+      - chain_status
+      - usable
+      - capabilities
+    SyncRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        expected_revision:
+          type: integer
+          minimum: 1
+      required:
+      - expected_revision
+    SessionRequest:
+      type: object
+      additionalProperties: false
+      properties: {}
+      required: []
+    XMPPSession:
+      type: object
+      additionalProperties: false
+      properties:
+        session_id: *id002
+        jid:
+          type: string
+        websocket_url:
+          type: string
+          format: uri
+          pattern: ^wss://
+        mechanism:
+          type: string
+          enum:
+          - X-OAUTH2
+        token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        scope:
+          type: array
+          items:
+            type: string
+            enum:
+            - sasl_auth
+          minItems: 1
+          maxItems: 1
+        auth_epoch:
+          type: integer
+          minimum: 0
+      required:
+      - session_id
+      - jid
+      - websocket_url
+      - mechanism
+      - token
+      - expires_at
+      - scope
+      - auth_epoch
+      description: 'Sensitive one-time response, Cache-Control: no-store. The short-lived
+        token is an ejabberd credential, never a DamageBDD or administrator token.
+        Expiry governs authentication; session termination needs separate enforcement.'
+    ChatCapabilities:
+      type: object
+      additionalProperties: false
+      properties:
+        modes:
+          type: array
+          items:
+            type: string
+            enum:
+            - knowledge
+            - chat
+            - hybrid
+        knowledge_available:
+          type: boolean
+        conversation_available:
+          type: boolean
+        remote_processing_allowed:
+          type: boolean
+        actions_enabled:
+          type: boolean
+          const: false
+        allowed_index_ids:
+          type: array
+          items: *id002
+      required:
+      - modes
+      - knowledge_available
+      - conversation_available
+      - remote_processing_allowed
+      - actions_enabled
+      - allowed_index_ids
+    NewConversation:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          enum:
+          - knowledge
+          - chat
+          - hybrid
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        index_ids:
+          type: array
+          items: *id002
+          maxItems: 64
+        project_id: *id002
+      required:
+      - mode
+    Conversation:
+      type: object
+      additionalProperties: false
+      properties:
+        conversation_id: *id002
+        mode:
+          type: string
+          enum:
+          - knowledge
+          - chat
+          - hybrid
+        title:
+          type: string
+        index_ids:
+          type: array
+          items: *id002
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - conversation_id
+      - mode
+      - title
+      - index_ids
+      - created_at
+    Message:
+      type: object
+      additionalProperties: false
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 8000
+      required:
+      - text
+      description: Server additionally enforces an 8 KiB UTF-8 byte limit. Owner,
+        scopes, system prompt, model URL and tool permissions are not user-settable
+        fields.
+    AcceptedMessage:
+      type: object
+      additionalProperties: false
+      properties:
+        request_id: *id002
+        status:
+          type: string
+          enum:
+          - pending
+          - running
+        conversation_id: *id002
+      required:
+      - request_id
+      - status
+      - conversation_id
+    Source:
+      type: object
+      additionalProperties: false
+      properties:
+        source_id: *id002
+        title:
+          type: string
+        excerpt:
+          type: string
+        corpus_release:
+          type: string
+        content_hash:
+          type: string
+        source_integrity:
+          type: string
+          enum:
+          - checked
+          - not_checked
+      required:
+      - source_id
+      - title
+      - excerpt
+      - source_integrity
+      description: Only sources authorised for this principal. IDs/metadata are supplied
+        by the retriever, not invented by the generator. Failed integrity sources
+        must be rejected, not presented as checked.
+    ChatResult:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          enum:
+          - knowledge
+          - chat
+          - hybrid
+        answer_type:
+          type: string
+          enum:
+          - retrieval
+          - generated
+          - retrieval_augmented
+          - abstention
+        text:
+          type: string
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        provider:
+          type: string
+        model:
+          type: string
+      required:
+      - mode
+      - answer_type
+      - text
+      - sources
+      description: Generated content is not a cryptographic truth claim. Knowledge
+        with no authorised matches returns abstention and an empty sources array.
+    ChatRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        request_id: *id002
+        conversation_id: *id002
+        status:
+          type: string
+          enum:
+          - pending
+          - running
+          - completed
+          - failed
+          - unknown
+          - cancelled
+        result:
+          $ref: '#/components/schemas/ChatResult'
+        error:
+          $ref: '#/components/schemas/Error'
+      required:
+      - request_id
+      - conversation_id
+      - status

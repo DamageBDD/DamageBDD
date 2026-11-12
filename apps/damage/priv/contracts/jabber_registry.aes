@@ -1,0 +1,119 @@
+// Apache-2.0. Not security-audited. Deploy on a test network first.
+@compiler >= 8
+include "List.aes"
+include "String.aes"
+include "Int.aes"
+
+contract JabberRegistry =
+  record account =
+    { owner : address, localpart : string, revoked : bool,
+      owner_enabled : bool, operator_blocked : bool,
+      capabilities : int, auth_epoch : int, revision : int }
+  record state =
+    { administrator : address, operator : address, domain : string,
+      baseline : int, count : int, accounts : map(address, account),
+      names : map(string, address), owners : map(int, address) }
+  datatype event = AccountChanged(address, int, int, string)
+
+  entrypoint init(domain : string, operator : address, baseline : int) =
+    require(String.length(domain) > 0, "DOMAIN_REQUIRED")
+    require(baseline >= 0 && baseline <= 7, "INVALID_CAPABILITIES")
+    { administrator = Call.caller, operator = operator, domain = domain,
+      baseline = baseline, count = 0, accounts = {}, names = {}, owners = {} }
+
+  entrypoint schema_version() = 1
+  entrypoint domain() = state.domain
+  entrypoint account_count() = state.count
+  entrypoint get_account(owner : address) = Map.lookup(owner, state.accounts)
+  entrypoint get_by_localpart(name : string) = Map.lookup(name, state.names)
+  entrypoint accounts_page(offset : int, limit : int) =
+    require(offset >= 0 && limit >= 1 && limit <= 100, "INVALID_PAGE")
+    page(offset, limit)
+
+  function page(offset : int, remaining : int) : list(account) =
+    if(remaining == 0 || offset >= state.count)
+      []
+    else
+      state.accounts[state.owners[offset]] :: page(offset + 1, remaining - 1)
+
+  function deadline(valid_until : int) =
+    require(Chain.timestamp <= valid_until, "INTENT_EXPIRED")
+    require(valid_until <= Chain.timestamp + 900000, "DEADLINE_TOO_FAR")
+
+  function alnum(c : char) = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+  function valid_char(c : char) = alnum(c) || c == '.' || c == '_' || c == '-'
+  function validate_name(name : string) =
+    let chars = String.to_list(name)
+    require(String.length(name) >= 3 && String.length(name) <= 32, "INVALID_LOCALPART")
+    require(List.all(valid_char, chars), "INVALID_LOCALPART")
+    switch(chars)
+      [] => abort("INVALID_LOCALPART")
+      c :: _ => require(alnum(c), "INVALID_LOCALPART")
+    require(!List.member(name, ["admin", "administrator", "root", "system", "support",
+                                "ecai", "damagebdd", "postmaster"]), "RESERVED_LOCALPART")
+
+  stateful entrypoint register(name : string, valid_until : int) =
+    deadline(valid_until)
+    validate_name(name)
+    require(!Map.member(Call.caller, state.accounts), "OWNER_ALREADY_REGISTERED")
+    require(!Map.member(name, state.names), "LOCALPART_TAKEN")
+    let a = { owner = Call.caller, localpart = name, revoked = false,
+              owner_enabled = true, operator_blocked = false,
+              capabilities = state.baseline, auth_epoch = 1, revision = 1 }
+    put(state{accounts[Call.caller] = a, names[name] = Call.caller,
+              owners[state.count] = Call.caller, count = state.count + 1})
+    emit(a)
+
+  function own(expected : int) =
+    let a = state.accounts[Call.caller]
+    require(!a.revoked, "ACCOUNT_REVOKED")
+    require(a.revision == expected, "STALE_REVISION")
+    a
+
+  stateful entrypoint set_owner_enabled(expected : int, enabled : bool, valid_until : int) =
+    deadline(valid_until)
+    let a = own(expected)
+    if(a.owner_enabled != enabled)
+      save(a{owner_enabled = enabled, revision = a.revision + 1,
+             auth_epoch = a.auth_epoch + 1})
+
+  stateful entrypoint revoke(expected : int, valid_until : int) =
+    deadline(valid_until)
+    let a = own(expected)
+    save(a{revoked = true, owner_enabled = false, revision = a.revision + 1,
+           auth_epoch = a.auth_epoch + 1})
+
+  stateful entrypoint bump_auth_epoch(expected : int, valid_until : int) =
+    deadline(valid_until)
+    let a = own(expected)
+    save(a{revision = a.revision + 1, auth_epoch = a.auth_epoch + 1})
+
+  stateful entrypoint set_operator_block(name : string, expected : int,
+                                        blocked : bool, valid_until : int) =
+    deadline(valid_until)
+    require(Call.caller == state.operator, "OPERATOR_REQUIRED")
+    let a = state.accounts[state.names[name]]
+    require(a.revision == expected, "STALE_REVISION")
+    if(a.operator_blocked != blocked)
+      save(a{operator_blocked = blocked, revision = a.revision + 1,
+             auth_epoch = a.auth_epoch + 1})
+
+  stateful entrypoint set_capabilities(name : string, expected : int,
+                                      caps : int, valid_until : int) =
+    deadline(valid_until)
+    require(Call.caller == state.administrator, "ADMIN_REQUIRED")
+    require(caps >= 0 && caps <= 7, "INVALID_CAPABILITIES")
+    let a = state.accounts[state.names[name]]
+    require(!a.revoked && a.revision == expected, "STALE_OR_REVOKED")
+    if(a.capabilities != caps)
+      save(a{capabilities = caps, revision = a.revision + 1, auth_epoch = a.auth_epoch + 1})
+
+  stateful function save(a : account) =
+    put(state{accounts[a.owner] = a})
+    emit(a)
+  function bit(b : bool) = if(b) 1 else 0
+  stateful function emit(a : account) =
+    let flags = bit(a.revoked) + 2 * bit(a.owner_enabled) + 4 * bit(a.operator_blocked)
+    let payload = String.concat(a.localpart, String.concat("|",
+      String.concat(Int.to_str(flags), String.concat("|", Int.to_str(a.capabilities)))))
+    Chain.event(AccountChanged(a.owner, a.revision, a.auth_epoch, payload))
