@@ -352,6 +352,7 @@ operation(select_panel, [Panel0], S) ->
         <<"ecai-jobs-tab">>,
         <<"node-transactions-tab">>,
         <<"node-channels-tab">>,
+        <<"node-wallet-admin-tab">>,
         <<"node-cln-admin-tab">>
     ]),
     S1 =

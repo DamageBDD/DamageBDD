@@ -23,8 +23,8 @@ class NodeAdminNavigationTest(unittest.TestCase):
         sidebar = fragment('sidebar.mustache', True)
         self.assertEqual(sidebar.count('id="dashboard-group-node"'), 1)
         for marker in ('dashboard-link-node-settings', 'dashboard-link-node-context',
-                       'dashboard-link-node-transactions', 'dashboard-link-node-channels',
-                       'dashboard-link-node-cln-admin'):
+                       'dashboard-link-node-transactions', 'dashboard-link-node-wallet',
+                       'dashboard-link-node-channels', 'dashboard-link-node-cln-admin'):
             self.assertEqual(sidebar.count(f'id="{marker}"'), 1)
         self.assertIn('href="/dashboard/node/settings"', sidebar)
         self.assertIn('href="#node-context-tab"', sidebar)
@@ -34,7 +34,8 @@ class NodeAdminNavigationTest(unittest.TestCase):
         sidebar = fragment('sidebar.mustache', False)
         shell = fragment('page_shell.mustache', False)
         for marker in ('dashboard-group-node', 'dashboard-link-node-settings',
-                       'dashboard-link-node-context', 'node-context-tab'):
+                       'dashboard-link-node-context', 'dashboard-link-node-wallet',
+                       'node-context-tab', 'node-wallet-admin-tab'):
             self.assertNotIn(marker, sidebar)
             self.assertNotIn(marker, shell)
         self.assertIn('dashboard-link-settings', sidebar)
@@ -49,6 +50,8 @@ class NodeAdminNavigationTest(unittest.TestCase):
         self.assertEqual(node.count('id="node-context-settings"'), 1)
         self.assertIn('id="node-context-editor"', node)
         self.assertIn('id="node-context-tab"', shell)
+        self.assertIn('id="node-wallet-admin-tab"', shell)
+        self.assertIn('{{{node_wallet_tab}}}', (TPL / 'page_shell.mustache').read_text())
         self.assertIn('{{{node_context_tab}}}', (TPL / 'page_shell.mustache').read_text())
         self.assertNotIn('data-requires-capability="account_context"', node)
 
@@ -59,6 +62,7 @@ class NodeAdminNavigationTest(unittest.TestCase):
         self.assertFalse((ROOT / 'priv/static/css/damage-node-settings-nav.css').exists())
         render = (ROOT / 'src/damage_dashboard.erl').read_text()
         self.assertIn('node_context_tab => NodeContextTab', render)
+        self.assertIn('node_wallet_tab => NodeWalletTab', render)
         self.assertIn('render_tpl(?TPL("node_context_tab.mustache"), Ctx)', render)
 
     def test_server_guards_preserved(self):

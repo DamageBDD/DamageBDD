@@ -69,6 +69,7 @@
     <link rel="stylesheet" href="/static/css/dashboard-guest.css?theme=semantic-v2">
     <link rel="stylesheet" href="/static/css/dashboard-tax-reports.css?theme=semantic-v2">
     <link rel="stylesheet" href="/static/css/dashboard-wallet.css?theme=semantic-v2">
+    {{#node_admin}}<link rel="stylesheet" href="/static/css/node-wallet.css?theme=semantic-v2">{{/node_admin}}
     <!-- Shared, validated design tokens loaded after all application CSS. -->
     <link rel="stylesheet" href="/api/themes/css?app=damage">
     <noscript><style>
@@ -146,6 +147,9 @@
           <div id="node-channels-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-channels" hidden>
             {{{node_channels_tab}}}
           </div>
+          <div id="node-wallet-admin-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-wallet" hidden>
+            {{{node_wallet_tab}}}
+          </div>
           <div id="node-cln-admin-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-cln-admin" hidden>
             {{{node_cln_admin_tab}}}
           </div>
@@ -200,6 +204,7 @@
     {{#node_admin}}
     <link rel="stylesheet" href="/static/css/node-bunker.css">
     <script type="module" src="/static/js/node-bunker.js"></script>
+    <script type="module" src="/static/js/node-wallet.js"></script>
     <script src="/static/js/node-admin.js"></script>
     <script>
       document.addEventListener("DOMContentLoaded", () => {

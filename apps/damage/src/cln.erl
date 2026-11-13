@@ -64,6 +64,11 @@
     list_funds/0,
     list_pays/0,
     list_sendpays/0,
+    list_transactions/0,
+    feerates/0,
+    feerates/1,
+    withdraw/2,
+    withdraw/3,
     open_channel/3,
     open_channel/2
 ]).
@@ -812,7 +817,7 @@ check_index_pool_message(<<"ecai-index-pool:v1:", _/binary>> = Message, Signatur
 %% xpay is supported by CLN >= 24.11. No automatic pay/xpay fallback on error:
 %% the caller must reconcile the same payment hash before retrying.
 xpay_invoice(Bolt11, Opts) when is_binary(Bolt11), is_map(Opts) ->
-    Safe = maps:with([maxfee, retry_for, maxdelay], Opts),
+    Safe = maps:with([amount_msat, maxfee, retry_for, maxdelay], Opts),
     poolboy:transaction(?MODULE, fun(W) ->
         gen_server:call(W, {xpay_invoice, Bolt11, Safe}, ?CLN_HTTP_TIMEOUT)
     end).
@@ -852,6 +857,37 @@ list_sendpays() ->
     poolboy:transaction(?MODULE, fun(Worker) ->
         gen_server:call(Worker, list_sendpays, ?CLN_HTTP_TIMEOUT)
     end).
+
+list_transactions() ->
+    poolboy:transaction(?MODULE, fun(Worker) ->
+        gen_server:call(Worker, list_transactions, ?CLN_HTTP_TIMEOUT)
+    end).
+
+feerates() ->
+    feerates(<<"perkw">>).
+
+feerates(Style0) when is_binary(Style0); is_list(Style0); is_atom(Style0) ->
+    Style = to_bin(Style0),
+    poolboy:transaction(?MODULE, fun(Worker) ->
+        gen_server:call(Worker, {feerates, Style}, ?CLN_HTTP_TIMEOUT)
+    end).
+
+withdraw(Destination, Satoshi) ->
+    withdraw(Destination, Satoshi, #{}).
+
+withdraw(Destination0, Satoshi0, Opts) when is_map(Opts) ->
+    Destination = to_bin(Destination0),
+    Satoshi = normalize_withdraw_amount(Satoshi0),
+    Safe = maps:with([feerate, minconf, utxos], Opts),
+    poolboy:transaction(?MODULE, fun(Worker) ->
+        gen_server:call(Worker, {withdraw, Destination, Satoshi, Safe}, ?CLN_HTTP_TIMEOUT)
+    end).
+
+normalize_withdraw_amount(all) -> <<"all">>;
+normalize_withdraw_amount(<<"all">>) -> <<"all">>;
+normalize_withdraw_amount("all") -> <<"all">>;
+normalize_withdraw_amount(Value) when is_integer(Value), Value > 0 -> Value;
+normalize_withdraw_amount(Value) -> Value.
 
 open_channel(NodeId, AmountSats) ->
     open_channel(NodeId, AmountSats, ?CLN_HTTP_TIMEOUT).
@@ -1908,7 +1944,9 @@ handle_call(
     _From,
     #state{cln_host = Host, cln_port = Port, rune = Rune, options = Options} = State
 ) ->
-    ReqMap = (maps:with([maxfee, retry_for, maxdelay], Opts))#{invstring => Bolt11},
+    ReqMap = (maps:with([amount_msat, maxfee, retry_for, maxdelay], Opts))#{
+        invstring => Bolt11
+    },
     Reply = cln_post_json(Host, Port, Options, Rune, "/v1/xpay", ReqMap),
     {reply, Reply, State};
 handle_call(
@@ -2024,6 +2062,28 @@ handle_call(
     #state{cln_host = Host, cln_port = Port, readonly_rune = Rune, options = Options} = State
 ) ->
     Reply = cln_post_json(Host, Port, Options, Rune, "/v1/listsendpays", #{}),
+    {reply, Reply, State};
+handle_call(
+    list_transactions,
+    _From,
+    #state{cln_host = Host, cln_port = Port, readonly_rune = Rune, options = Options} = State
+) ->
+    Reply = cln_post_json(Host, Port, Options, Rune, "/v1/listtransactions", #{}),
+    {reply, Reply, State};
+handle_call(
+    {feerates, Style},
+    _From,
+    #state{cln_host = Host, cln_port = Port, readonly_rune = Rune, options = Options} = State
+) ->
+    Reply = cln_post_json(Host, Port, Options, Rune, "/v1/feerates", #{style => Style}),
+    {reply, Reply, State};
+handle_call(
+    {withdraw, Destination, Satoshi, Opts},
+    _From,
+    #state{cln_host = Host, cln_port = Port, rune = Rune, options = Options} = State
+) ->
+    ReqMap = maps:merge(#{destination => Destination, satoshi => Satoshi}, Opts),
+    Reply = cln_post_json(Host, Port, Options, Rune, "/v1/withdraw", ReqMap),
     {reply, Reply, State};
 handle_call(
     {open_channel, NodeId, AmountSats},

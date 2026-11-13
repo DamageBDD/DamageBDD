@@ -79,6 +79,7 @@ get_trails() ->
             damage_nip96_http,
             damage_liquidity_http,
             damage_node_admin_http,
+            damage_node_wallet_http,
             damage_tax_http
         ] ++ evaluation_handlers() ++ [
             %% Blossom has a root /:blob catch-all. Keep it last so all

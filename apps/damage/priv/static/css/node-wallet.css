@@ -1,0 +1,277 @@
+.damage-dashboard .node-wallet-workspace {
+  --wallet-good: var(--theme-success, #82d68c);
+  --wallet-warn: var(--theme-warning, #f1c36b);
+  --wallet-bad: var(--theme-danger, #ff9d9d);
+  --wallet-info: var(--theme-link, #8dc7ff);
+  padding-bottom: 36px;
+}
+
+.damage-dashboard .node-wallet-heading-actions,
+.damage-dashboard .node-wallet-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.damage-dashboard .node-wallet-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 1px solid var(--ws-line);
+  border-radius: 999px;
+  color: var(--ws-muted);
+  background: var(--ws-panel);
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.damage-dashboard .node-wallet-state-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 18%, transparent);
+}
+
+.damage-dashboard .node-wallet-state[data-state="ready"] { color: var(--wallet-good); border-color: color-mix(in srgb, var(--wallet-good) 52%, var(--ws-line)); }
+.damage-dashboard .node-wallet-state[data-state="degraded"],
+.damage-dashboard .node-wallet-state[data-state="syncing"] { color: var(--wallet-warn); border-color: color-mix(in srgb, var(--wallet-warn) 52%, var(--ws-line)); }
+.damage-dashboard .node-wallet-state[data-state="unavailable"],
+.damage-dashboard .node-wallet-state[data-state="disabled"],
+.damage-dashboard .node-wallet-state[data-state="unconfigured"] { color: var(--wallet-bad); border-color: color-mix(in srgb, var(--wallet-bad) 52%, var(--ws-line)); }
+
+.damage-dashboard .node-wallet-notice {
+  margin: -4px 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--ws-line);
+  border-left-width: 4px;
+  border-radius: 9px;
+  background: var(--ws-panel);
+  color: var(--ws-muted);
+}
+
+.damage-dashboard .node-wallet-notice[data-tone="good"] { border-left-color: var(--wallet-good); color: var(--ws-text); }
+.damage-dashboard .node-wallet-notice[data-tone="warn"] { border-left-color: var(--wallet-warn); color: var(--ws-text); }
+.damage-dashboard .node-wallet-notice[data-tone="bad"] { border-left-color: var(--wallet-bad); color: var(--ws-text); }
+.damage-dashboard .node-wallet-notice[data-tone="info"] { border-left-color: var(--wallet-info); }
+
+.damage-dashboard .node-wallet-observation {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 22px;
+  margin-bottom: 16px;
+  padding: 12px 15px;
+  border: 1px solid var(--ws-line);
+  border-radius: 10px;
+  color: var(--ws-muted);
+  background: var(--ws-input);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.damage-dashboard .node-wallet-observation strong { color: var(--ws-text); font-weight: 600; }
+
+.damage-dashboard .node-wallet-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.damage-dashboard .node-wallet-kpi { padding: 17px 18px; }
+.damage-dashboard .node-wallet-kpi > span { display: block; margin-bottom: 7px; color: var(--ws-muted); font-size: 11px; }
+.damage-dashboard .node-wallet-kpi strong { display: block; color: var(--ws-text); font-size: clamp(18px, 2vw, 24px); line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-kpi small { display: block; margin-top: 7px; color: var(--ws-muted); font-size: 10px; line-height: 1.4; }
+
+.damage-dashboard .node-wallet-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 5px;
+  margin-bottom: 16px;
+  overflow-x: auto;
+  border: 1px solid var(--ws-line);
+  border-radius: 11px;
+  background: var(--ws-input);
+}
+
+.damage-dashboard .node-wallet-tab {
+  min-width: 100px;
+  min-height: 38px;
+  padding: 8px 16px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--ws-muted);
+  background: transparent;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.damage-dashboard .node-wallet-tab:hover { color: var(--ws-text); background: var(--ws-panel); }
+.damage-dashboard .node-wallet-tab.is-active { color: var(--ws-text); border-color: var(--ws-line); background: var(--ws-raised); }
+
+.damage-dashboard .node-wallet-panel { min-width: 0; }
+.damage-dashboard .node-wallet-grid { display: grid; gap: 16px; align-items: start; }
+.damage-dashboard .node-wallet-grid-two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.damage-dashboard .node-wallet-card { padding: 20px; overflow: visible; }
+.damage-dashboard .node-wallet-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+.damage-dashboard .node-wallet-card-heading h2,
+.damage-dashboard .node-wallet-card-heading h3 { margin: 0; }
+.damage-dashboard .node-wallet-card-heading p { margin: 5px 0 0; color: var(--ws-muted); font-size: 12px; }
+.damage-dashboard .node-wallet-kicker { margin: 0 0 5px !important; color: var(--ws-muted) !important; font-size: 9px !important; font-weight: 700; letter-spacing: 1.4px; }
+
+.damage-dashboard .node-wallet-capability {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border: 1px solid var(--ws-line);
+  border-radius: 999px;
+  color: var(--ws-muted);
+  font-size: 10px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.damage-dashboard .node-wallet-capability[data-enabled="true"] { color: var(--wallet-good); border-color: color-mix(in srgb, var(--wallet-good) 45%, var(--ws-line)); }
+.damage-dashboard .node-wallet-capability[data-enabled="false"] { color: var(--wallet-bad); border-color: color-mix(in srgb, var(--wallet-bad) 45%, var(--ws-line)); }
+
+.damage-dashboard .node-wallet-form { display: grid; gap: 14px; }
+.damage-dashboard .node-wallet-form label { display: grid; gap: 7px; min-width: 0; color: var(--ws-text); font-size: 12px; font-weight: 600; }
+.damage-dashboard .node-wallet-form :is(input, textarea, select),
+.damage-dashboard .node-wallet-result-content :is(input, textarea),
+.damage-dashboard #node-wallet-activity-limit {
+  width: 100%;
+  min-height: 42px;
+  padding: 10px 12px;
+  border: 1px solid var(--ws-line);
+  border-radius: 8px;
+  color: var(--ws-text);
+  background: var(--ws-input);
+  box-shadow: none;
+}
+.damage-dashboard .node-wallet-form textarea,
+.damage-dashboard .node-wallet-result-content textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.damage-dashboard .node-wallet-form-grid-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.damage-dashboard .node-wallet-input-with-unit { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; }
+.damage-dashboard .node-wallet-input-with-unit input { border-radius: 8px 0 0 8px; }
+.damage-dashboard .node-wallet-input-with-unit > span { display: grid; place-items: center; min-width: 50px; padding: 0 10px; border: 1px solid var(--ws-line); border-left: 0; border-radius: 0 8px 8px 0; color: var(--ws-muted); background: var(--ws-raised); font-size: 10px; font-weight: 650; }
+.damage-dashboard .node-wallet-help { margin: -3px 0 0; color: var(--ws-muted); font-size: 11px; line-height: 1.55; }
+.damage-dashboard .node-wallet-help code { color: var(--ws-text); }
+.damage-dashboard .workspace-danger { border-color: color-mix(in srgb, var(--wallet-bad) 60%, var(--ws-line)); color: var(--wallet-bad); background: color-mix(in srgb, var(--wallet-bad) 9%, var(--ws-raised)); font-weight: 700; }
+.damage-dashboard .workspace-danger:hover:not(:disabled) { background: color-mix(in srgb, var(--wallet-bad) 16%, var(--ws-raised)); border-color: var(--wallet-bad); }
+
+.damage-dashboard .node-wallet-result {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--ws-line);
+}
+.damage-dashboard .node-wallet-qr { display: grid; place-items: center; min-height: 150px; padding: 10px; border-radius: 9px; background: #fff; overflow: hidden; }
+.damage-dashboard .node-wallet-qr img,
+.damage-dashboard .node-wallet-qr canvas,
+.damage-dashboard .node-wallet-qr table,
+.damage-dashboard .node-wallet-qr svg { max-width: 100%; height: auto !important; }
+.damage-dashboard .node-wallet-result-content { display: grid; gap: 9px; min-width: 0; }
+.damage-dashboard .node-wallet-result-label { color: var(--ws-muted); font-size: 10px; font-weight: 700; letter-spacing: .8px; text-transform: uppercase; }
+.damage-dashboard .node-wallet-warning-list { display: grid; gap: 7px; }
+.damage-dashboard .node-wallet-warning { padding: 9px 10px; border-left: 3px solid var(--wallet-warn); border-radius: 6px; color: var(--ws-text); background: color-mix(in srgb, var(--wallet-warn) 8%, var(--ws-input)); font-size: 11px; }
+
+.damage-dashboard .node-wallet-send-warning { margin-bottom: 16px; padding: 13px 15px; border: 1px solid color-mix(in srgb, var(--wallet-warn) 40%, var(--ws-line)); border-radius: 10px; background: color-mix(in srgb, var(--wallet-warn) 7%, var(--ws-panel)); color: var(--ws-text); font-size: 12px; }
+
+.damage-dashboard .node-wallet-review { margin-top: 18px; padding: 16px; border: 1px solid var(--ws-line); border-radius: 10px; background: var(--ws-input); }
+.damage-dashboard .node-wallet-review h3 { margin: 0 0 12px; }
+.damage-dashboard .node-wallet-review-list { display: grid; grid-template-columns: minmax(120px, .65fr) minmax(0, 1.35fr); gap: 0; margin: 0; border: 1px solid var(--ws-line); border-radius: 8px; overflow: hidden; }
+.damage-dashboard .node-wallet-review-list :is(dt, dd) { margin: 0; padding: 9px 11px; border-bottom: 1px solid var(--ws-line); overflow-wrap: anywhere; font-size: 11px; }
+.damage-dashboard .node-wallet-review-list dt { color: var(--ws-muted); background: var(--ws-panel); font-weight: 600; }
+.damage-dashboard .node-wallet-review-list dd { color: var(--ws-text); background: var(--ws-input); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.damage-dashboard .node-wallet-review-list :is(dt, dd):nth-last-child(-n + 2) { border-bottom: 0; }
+.damage-dashboard .node-wallet-details { margin: 12px 0; }
+.damage-dashboard .node-wallet-details summary { cursor: pointer; color: var(--ws-muted); font-size: 11px; }
+.damage-dashboard .node-wallet-details pre { max-height: 260px; overflow: auto; padding: 12px; border: 1px solid var(--ws-line); border-radius: 7px; color: var(--ws-text); background: var(--ws-panel); font: 10px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-confirm { display: flex !important; grid-template-columns: none !important; flex-direction: row; align-items: flex-start; gap: 9px !important; margin: 13px 0; padding: 11px; border: 1px solid var(--ws-line); border-radius: 8px; background: var(--ws-panel); font-weight: 500 !important; }
+.damage-dashboard .node-wallet-confirm input { flex: 0 0 auto; width: 18px !important; min-height: 18px !important; margin-top: 1px; }
+.damage-dashboard .node-wallet-check-option > span:last-child { display: flex; align-items: center; gap: 8px; min-height: 42px; padding: 10px 12px; border: 1px solid var(--ws-line); border-radius: 8px; color: var(--ws-text); background: var(--ws-input); font-weight: 500; }
+.damage-dashboard .node-wallet-check-option input { width: 18px !important; min-height: 18px !important; }
+
+.damage-dashboard .node-wallet-receipt { margin-top: 16px; padding: 14px; border: 1px solid var(--ws-line); border-left-width: 4px; border-radius: 9px; background: var(--ws-input); overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-receipt[data-state="complete"] { border-left-color: var(--wallet-good); }
+.damage-dashboard .node-wallet-receipt[data-state="pending"],
+.damage-dashboard .node-wallet-receipt[data-state="unknown"] { border-left-color: var(--wallet-warn); }
+.damage-dashboard .node-wallet-receipt[data-state="failed"] { border-left-color: var(--wallet-bad); }
+.damage-dashboard .node-wallet-receipt h3 { margin: 0 0 6px; }
+.damage-dashboard .node-wallet-receipt p { margin: 5px 0; color: var(--ws-muted); font-size: 11px; }
+.damage-dashboard .node-wallet-receipt code { color: var(--ws-text); font-size: 10px; overflow-wrap: anywhere; }
+
+.damage-dashboard .node-wallet-panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 6px 0 16px; }
+.damage-dashboard .node-wallet-panel-heading h2 { margin: 0; }
+.damage-dashboard .node-wallet-panel-heading p { margin: 5px 0 0; color: var(--ws-muted); font-size: 12px; }
+.damage-dashboard #node-wallet-activity-limit { width: auto; min-width: 110px; min-height: 36px; padding-block: 7px; }
+.damage-dashboard .node-wallet-source-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.damage-dashboard .node-wallet-source-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; border: 1px solid var(--ws-line); border-radius: 999px; color: var(--ws-muted); background: var(--ws-panel); font-size: 10px; }
+.damage-dashboard .node-wallet-source-pill[data-ok="true"] { color: var(--wallet-good); }
+.damage-dashboard .node-wallet-source-pill[data-ok="false"] { color: var(--wallet-bad); }
+.damage-dashboard .node-wallet-activity-stack { display: grid; gap: 16px; }
+.damage-dashboard .node-wallet-table-wrap { overflow-x: auto; }
+.damage-dashboard .node-wallet-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.damage-dashboard .node-wallet-table :is(th, td) { padding: 10px 9px; border-top: 1px solid var(--ws-line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-table th { color: var(--ws-muted); font-size: 9px; letter-spacing: .7px; text-transform: uppercase; white-space: nowrap; }
+.damage-dashboard .node-wallet-table td { color: var(--ws-text); }
+.damage-dashboard .node-wallet-table code { font-size: 10px; }
+.damage-dashboard .node-wallet-empty,
+.damage-dashboard .node-wallet-table-error { padding: 18px; border: 1px dashed var(--ws-line); border-radius: 8px; color: var(--ws-muted); text-align: center; }
+.damage-dashboard .node-wallet-table-error { color: var(--wallet-bad); text-align: left; }
+.damage-dashboard .node-wallet-status-text { display: inline-flex; align-items: center; gap: 5px; font-weight: 650; }
+.damage-dashboard .node-wallet-status-text[data-state="complete"],
+.damage-dashboard .node-wallet-status-text[data-state="paid"],
+.damage-dashboard .node-wallet-status-text[data-state="confirmed"] { color: var(--wallet-good); }
+.damage-dashboard .node-wallet-status-text[data-state="pending"],
+.damage-dashboard .node-wallet-status-text[data-state="unpaid"] { color: var(--wallet-warn); }
+.damage-dashboard .node-wallet-status-text[data-state="failed"],
+.damage-dashboard .node-wallet-status-text[data-state="expired"] { color: var(--wallet-bad); }
+
+.damage-dashboard .node-wallet-source-health { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-bottom: 16px; }
+.damage-dashboard .node-wallet-source-card { padding: 12px; border: 1px solid var(--ws-line); border-radius: 9px; background: var(--ws-panel); }
+.damage-dashboard .node-wallet-source-card strong { display: block; margin-bottom: 4px; font-size: 11px; }
+.damage-dashboard .node-wallet-source-card span { color: var(--ws-muted); font-size: 10px; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-source-card[data-ok="true"] strong { color: var(--wallet-good); }
+.damage-dashboard .node-wallet-source-card[data-ok="false"] strong { color: var(--wallet-bad); }
+.damage-dashboard .node-wallet-json { max-height: 520px; margin: 0; padding: 14px; overflow: auto; border: 1px solid var(--ws-line); border-radius: 8px; color: var(--ws-text); background: var(--ws-input); font: 10px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-inspect-activity { margin-top: 16px; }
+.damage-dashboard .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+@media (max-width: 1180px) {
+  .damage-dashboard .node-wallet-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .damage-dashboard .node-wallet-grid-two { grid-template-columns: minmax(0, 1fr); }
+  .damage-dashboard .node-wallet-source-health { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 700px) {
+  .damage-dashboard .node-wallet-heading { align-items: flex-start; flex-direction: column; }
+  .damage-dashboard .node-wallet-heading-actions { width: 100%; justify-content: space-between; }
+  .damage-dashboard .node-wallet-kpis,
+  .damage-dashboard .node-wallet-source-health,
+  .damage-dashboard .node-wallet-form-grid,
+  .damage-dashboard .node-wallet-form-grid-three { grid-template-columns: minmax(0, 1fr); }
+  .damage-dashboard .node-wallet-card { padding: 16px; }
+  .damage-dashboard .node-wallet-card-heading,
+  .damage-dashboard .node-wallet-panel-heading { align-items: flex-start; flex-direction: column; }
+  .damage-dashboard .node-wallet-result { grid-template-columns: minmax(0, 1fr); }
+  .damage-dashboard .node-wallet-qr { width: min(190px, 100%); min-height: 150px; }
+  .damage-dashboard .node-wallet-review-list { grid-template-columns: minmax(105px, .7fr) minmax(0, 1.3fr); }
+  .damage-dashboard .node-wallet-observation { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .damage-dashboard .node-wallet-workspace * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}
+
+@media (forced-colors: active) {
+  .damage-dashboard .node-wallet-state-dot { forced-color-adjust: none; background: currentColor; }
+  .damage-dashboard .node-wallet-qr { border: 2px solid CanvasText; }
+}

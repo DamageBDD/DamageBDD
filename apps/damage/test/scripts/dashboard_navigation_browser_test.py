@@ -75,7 +75,7 @@ def run(out: Path, chromium: str) -> None:
         active(page, 'execution-tab')
         assert page.locator('.tabsbar, [data-tabs]').count() == 0
         assert page.locator('#dashboard-navigation [role="tab"]').count() == 0
-        assert page.locator('[data-dashboard-panel]').count() == 8
+        assert page.locator('[data-dashboard-panel]').count() == 11
         assert page.locator('#dashboard-sidebar').is_visible()
         assert page.locator('.dashboard-main').bounding_box()['x'] >= 216
         passed('native grouped sidebar replaces primary tabs and reserves desktop content space')
@@ -114,29 +114,31 @@ def run(out: Path, chromium: str) -> None:
         page.locator('#dashboard-link-execution').click()
         page.locator('#dashboard-link-execution').focus()
         page.keyboard.press('ArrowDown')
-        assert page.locator('#dashboard-link-activity').evaluate('(e) => e === document.activeElement')
+        assert page.locator('#dashboard-link-agents').evaluate('(e) => e === document.activeElement')
         active(page, 'execution-tab')
-        page.keyboard.press('Enter'); active(page, 'activity-tab')
+        page.keyboard.press('Enter'); active(page, 'agents-tab')
         page.locator('#dashboard-link-ecai-jobs').focus(); page.keyboard.press('ArrowDown')
         assert page.locator('#dashboard-link-settings').evaluate('(e) => e === document.activeElement')
         page.keyboard.press('Home')
-        assert page.locator('#dashboard-link-execution').evaluate('(e) => e === document.activeElement')
+        assert page.locator('#dashboard-link-verification').evaluate('(e) => e === document.activeElement')
         page.keyboard.press('End')
         assert page.locator('#dashboard-link-settings').evaluate('(e) => e === document.activeElement')
-        passed('keyboard navigation skips hidden billing, with Enter activation and Home/End')
+        passed('keyboard navigation follows the visible sidebar order, with Enter activation and Home/End')
 
         assert not page.evaluate("window.dashboardNavigation.navigate('billing-tab')")
         assert not page.evaluate("window.dashboardNavigation.navigate('node-cln-admin-tab')")
+        assert not page.evaluate("window.dashboardNavigation.navigate('node-wallet-admin-tab')")
         assert not page.evaluate("window.dashboardNavigation.navigate('wallet-modal')")
         assert page.locator('#billing-tab').is_hidden()
         assert page.locator('#node-cln-admin-tab').count() == 0
+        assert page.locator('#node-wallet-admin-tab').count() == 0
         passed('hidden invoices, omitted administrator panels and unknown destinations are not selectable')
 
         page.locator('#dashboard-nav-toggle').click()
         assert page.locator('[data-dashboard-shell]').evaluate('(e) => e.classList.contains("sidebar-collapsed")')
         assert page.locator('#dashboard-nav-toggle').get_attribute('aria-expanded') == 'false'
         assert page.locator('.dashboard-main').bounding_box()['x'] == 76
-        reload_fixture(page); active(page, 'activity-tab')
+        reload_fixture(page); active(page, 'agents-tab')
         assert page.locator('.dashboard-main').bounding_box()['x'] == 76
         page.screenshot(path=str(out / 'damagebdd-sidebar-collapsed.png'))
         page.locator('#dashboard-nav-toggle').click()
@@ -148,6 +150,9 @@ def run(out: Path, chromium: str) -> None:
         active(page2, 'schedules-tab')
         page2.close()
         page2 = load(context, '/#node-cln-admin-tab')
+        active(page2, 'execution-tab')
+        page2.close()
+        page2 = load(context, '/#node-wallet-admin-tab')
         active(page2, 'execution-tab')
         page2.close()
         passed('initial deep links are retained, while absent admin routes fall back to Workspace')
@@ -167,10 +172,15 @@ def run(out: Path, chromium: str) -> None:
 
         page2 = load(context, '/admin#node-cln-admin-tab')
         active(page2, 'node-cln-admin-tab')
-        assert page2.locator('[data-dashboard-panel]').count() == 13
+        assert page2.locator('[data-dashboard-panel]').count() == 18
         assert page2.locator('#dashboard-navigation #dashboard-group-node').count() == 1
         assert page2.locator('#dashboard-link-node-settings').get_attribute('href') == '/dashboard/node/settings'
         assert page2.locator('#dashboard-link-node-context').count() == 1
+        assert page2.locator('#dashboard-link-node-wallet').count() == 1
+        page2.locator('#dashboard-link-node-wallet').click()
+        active(page2, 'node-wallet-admin-tab')
+        assert page2.locator('#node-wallet-heading').is_visible()
+        assert page2.locator('[data-node-wallet-tab]').count() == 4
         assert page2.locator('#dashboard-link-node-tax-reports').count() == 1
         page2.locator('#dashboard-link-node-tax-reports').click()
         active(page2, 'node-tax-reports-tab')
@@ -187,6 +197,7 @@ def run(out: Path, chromium: str) -> None:
         assert tax_page.locator('#dashboard-link-node-tax-reports').count() == 1
         assert tax_page.locator('#dashboard-link-node-settings').count() == 0
         assert tax_page.locator('#node-cln-admin-tab').count() == 0
+        assert tax_page.locator('#node-wallet-admin-tab').count() == 0
         assert tax_page.locator('#tax-settings-form').count() == 1
         tax_page.close()
         passed('tax-only admin sees scoped configuration without node admin controls')
@@ -215,7 +226,7 @@ def run(out: Path, chromium: str) -> None:
         assert page2.locator('#dashboard-link-node-context').evaluate('(e) => e === document.activeElement')
         page2.locator('#dashboard-link-settings').focus()
         page2.keyboard.press('Home')
-        assert page2.locator('#dashboard-link-execution').evaluate('(e) => e === document.activeElement')
+        assert page2.locator('#dashboard-link-verification').evaluate('(e) => e === document.activeElement')
         passed('node context is a dedicated admin panel, not part of account settings')
 
         ordinary_settings = load(context, '/#settings-tab')
@@ -232,7 +243,7 @@ def run(out: Path, chromium: str) -> None:
         for width in [320, 390, 768, 900, 901, 1024, 1440]:
             page2.set_viewport_size({'width': width, 'height': 950})
             for id_ in ['execution-tab', 'activity-tab', 'analytics-tab', 'schedules-tab', 'settings-tab',
-                        'swap-options-tab', 'ecai-jobs-tab', 'node-context-tab', 'node-transactions-tab', 'node-channels-tab', 'node-cln-admin-tab', 'node-tax-reports-tab']:
+                        'swap-options-tab', 'ecai-jobs-tab', 'node-context-tab', 'node-transactions-tab', 'node-wallet-admin-tab', 'node-channels-tab', 'node-cln-admin-tab', 'node-tax-reports-tab']:
                 page2.evaluate('(id) => window.dashboardNavigation.navigate(id, {focus: false})', id_)
                 assert page2.evaluate('document.documentElement.scrollWidth <= innerWidth'), (width, id_)
             passed(f'no document horizontal overflow across eleven panels at {width}px')
