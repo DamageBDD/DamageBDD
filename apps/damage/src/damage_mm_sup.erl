@@ -1,93 +1,45 @@
-%%--------------------------------------------------------------------
-%% damage_mm_sup.erl
-%%--------------------------------------------------------------------
+%% Apache-2.0. Boot-safe supervisor. The controller retries failed starts at a bounded rate.
 -module(damage_mm_sup).
 -behaviour(supervisor).
-
--export([start_link/0, init/1]).
--export([add/2, del/1, where/1, list/0, reconcile_from_env/0]).
-
--include_lib("gproc/include/gproc.hrl").
-
-%% API
-start_link() ->
-    supervisor:start_link({local, ?MODULE}, ?MODULE, []).
-
+-export([start_link/0,init/1,child_spec/0,with_child/1,ensure_started/0,
+         add/2,del/1,where/1,list/0,reconcile_from_env/0,worker_spec/2]).
+start_link() -> supervisor:start_link({local,?MODULE},?MODULE,[]).
+child_spec() -> #{id=>?MODULE,start=>{?MODULE,start_link,[]},restart=>permanent,
+                  shutdown=>infinity,type=>supervisor,modules=>[?MODULE]}.
 init([]) ->
-    %% one_for_one: each damage_mm is independent
-    {ok, {{one_for_one, 10, 10}, []}}.
-
-%% Add a market-maker if not running
-add(Symbol, Rules) when is_list(Symbol), is_list(Rules) ->
-    case gproc:whereis_name({n, l, {damage_mm, Symbol}}) of
-        undefined ->
-            ChildSpec = child_spec(Symbol, Rules),
-            supervisor:start_child(?MODULE, ChildSpec);
-        Pid when is_pid(Pid) ->
-            {ok, Pid}
+    {ok,{{one_for_one,5,60},[#{id=>damage_mm_control,start=>{damage_mm_control,start_link,[]},
+        restart=>permanent,shutdown=>10000,type=>worker,modules=>[damage_mm_control]}]}}.
+%% Installer wraps the EXISTING damage_sup:init/1 result, preserving its other children.
+%% Remove only the obsolete singleton/MM supervisor specs before adding one replacement.
+with_child({ok,{Flags,Children}}) when is_list(Children) ->
+    Keep=[X||X<-Children,not old_mm(X)],
+    {ok,{Flags,Keep++[child_spec()]}};
+with_child(Other) -> Other.
+old_mm(#{id:=Id}) -> Id=:=damage_mm orelse Id=:=damage_mm_sup;
+old_mm({Id,_,_,_,_,_}) -> Id=:=damage_mm orelse Id=:=damage_mm_sup;
+old_mm(_) -> false.
+ensure_started() ->
+    case whereis(?MODULE) of
+        P when is_pid(P)->{ok,P};
+        undefined->
+            case whereis(damage_sup) of
+                undefined->{error,damage_supervisor_not_running};
+                _->case supervisor:start_child(damage_sup,child_spec()) of
+                       {error,already_present}->supervisor:restart_child(damage_sup,?MODULE);
+                       Other->Other
+                   end
+            end
     end.
-
-%% Remove a market-maker if running
-del(Symbol) when is_list(Symbol) ->
-    Id = {damage_mm, Symbol},
-    case supervisor:terminate_child(?MODULE, Id) of
-        ok ->
-            _ = supervisor:delete_child(?MODULE, Id),
-            ok;
-        {error, not_found} ->
-            ok
+add(S,_LegacyRules) ->
+    %% Legacy rule/budget defaults do not opt in to real trading.
+    Sym=damage_mm_math:symbol(S),
+    case where(Sym) of
+        P when is_pid(P)->{ok,P};
+        undefined->supervisor:start_child(?MODULE,worker_spec(Sym,damage_mm_config:load(Sym)))
     end.
-
-%% Lookup a running MM pid by symbol
-where(Symbol) when is_list(Symbol) ->
-    gproc:whereis_name({n, l, {damage_mm, Symbol}}).
-
-%% List currently supervised MMs (as {Symbol,Pid})
-list() ->
-    Children = supervisor:which_children(?MODULE),
-    [
-        case C of
-            {{damage_mm, Sym}, Pid, worker, _Mods} -> {Sym, Pid};
-            _ -> C
-        end
-     || C <- Children
-    ].
-
-%% Optional: reconcile with current app env (sys.config / set_env)
-%% - Starts missing, stops extra
-reconcile_from_env() ->
-    Target =
-        case application:get_env(damage, market_rules) of
-            %% [{"SYM", [{price_precision,4},{min_qty,100.0}]}]
-            {ok, L} when is_list(L) -> L;
-            _ -> []
-        end,
-    TargetSyms = [S || {S, _} <- Target],
-    Running = [Sym || {Sym, _Pid} <- list()],
-    %% Start missing
-    _Started = [
-        begin
-            Rules = proplists:get_value(Sym, Target, []),
-            add(Sym, Rules)
-        end
-     || Sym <- TargetSyms,
-        not lists:member(Sym, Running)
-    ],
-    %% Stop extras
-    _Stopped = [
-        del(Sym)
-     || Sym <- Running,
-        not lists:member(Sym, TargetSyms)
-    ],
-    ok.
-
-%% ---- helpers ----
-child_spec(Symbol, Rules) ->
-    #{
-        id => {damage_mm, Symbol},
-        start => {damage_mm, start_link, [[{symbol, Symbol}, {rules, Rules}]]},
-        restart => permanent,
-        shutdown => 5000,
-        type => worker,
-        modules => [damage_mm]
-    }.
+del(S) -> damage_mm:pause(S).
+where(S) -> damage_mm:where(S).
+list() -> [{binary_to_list(S),P}||{{damage_mm,S},P,worker,_}<-supervisor:which_children(?MODULE)].
+reconcile_from_env() -> damage_mm_control:sync().
+worker_spec(S,C) -> #{id=>{damage_mm,S},start=>{damage_mm,start_link,[[{symbol,S},{config,C}]]},
+    restart=>temporary,shutdown=>10000,type=>worker,modules=>[damage_mm]}.
