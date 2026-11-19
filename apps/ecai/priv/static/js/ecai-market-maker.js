@@ -23,6 +23,22 @@ export function initMarketMaker({request, canManage, openLogin}) {
     return e?.message || 'Market Maker request failed.';
   };
 
+  // Draft-only examples. Presets never call the server or change live execution.
+  const draftPresets = Object.freeze({
+    conservative: {levels: 2, base_half_spread_bps: 90, level_step_bps: 55, max_skew_bps: 30},
+    balanced: {levels: 4, base_half_spread_bps: 50, level_step_bps: 30, max_skew_bps: 60},
+    liquid: {levels: 6, base_half_spread_bps: 30, level_step_bps: 20, max_skew_bps: 80}
+  });
+  function applyPreset(name) {
+    if (!state.config || !canManage() || state.busy || !draftPresets[name]) return;
+    const proposed = draftPresets[name];
+    for (const input of fields) {
+      if (Object.hasOwn(proposed, input.name)) input.value = String(proposed[input.name]);
+    }
+    $('mmConfigNotice').textContent = `Draft ${name} settings applied locally. Review limits and click Save paper strategy to persist.`;
+    accessChanged();
+  }
+
   function accessChanged() {
     const permitted = canManage();
     $('mmConfigFields').disabled = !permitted || !state.config || state.busy;
@@ -137,6 +153,9 @@ export function initMarketMaker({request, canManage, openLogin}) {
     $('mmFeedState').textContent = s.fresh ? 'Feed healthy' : 'Feed stale / unavailable';
     $('mmFeedDot').classList.toggle('is-good', !!s.fresh);
     $('mmFeedDot').classList.toggle('is-bad', !s.fresh);
+    $('mmFeedHelp').hidden = !!s.fresh;
+    $('mmFeedHelpText').textContent = s.fresh ? '' :
+      `Market feed: ${s.feed_error || s.halt_reason || 'unavailable'}. Historical observations remain display-only; no fresh paper quotes are available.`;
     $('mmEngineState').textContent = s.paused ? `Paused (${s.halt_reason || 'manual'})` : s.fresh ? 'Quoting · paper' : 'Waiting for feed';
     $('mmLastObservation').textContent = when(price.fetched_ms);
     $('mmLastRefresh').textContent = new Date().toLocaleTimeString();
@@ -245,7 +264,11 @@ export function initMarketMaker({request, canManage, openLogin}) {
       else if (state.config?.revision !== state.status.config_revision)
         $('mmConfigNotice').textContent = 'Server configuration revision changed. Discard edits and reload before saving.';
     } catch (e) {
-      if (serial === state.requestSerial) notice(errorText(e), true);
+      if (serial === state.requestSerial) {
+        notice(errorText(e), true);
+        $('mmFeedHelp').hidden = false;
+        $('mmFeedHelpText').textContent = `Request failed: ${errorText(e)}. Retry when the node or Coinstore feed is available.`;
+      }
     } finally { state.fetching = false; accessChanged(); }
   }
 
@@ -322,6 +345,7 @@ export function initMarketMaker({request, canManage, openLogin}) {
       'mmQuoteStamp', 'mmSampleCount', 'mmVerifyResult', 'mmConfigNotice'
     ]) $(id).textContent = '—';
     $('mmFeedDot').classList.remove('is-good', 'is-bad');
+    $('mmFeedHelp').hidden = true;
     for (const input of fields) input.value = '';
     $('mmConfigRevision').textContent = 'Revision —';
     accessChanged();
@@ -340,6 +364,10 @@ export function initMarketMaker({request, canManage, openLogin}) {
     event.preventDefault();
   });
   $('mmRefresh').addEventListener('click', () => void refresh(true));
+  $('mmFeedRetry').addEventListener('click', () => void refresh(true));
+  root.querySelectorAll('[data-mm-preset]').forEach((button) => {
+    button.addEventListener('click', () => applyPreset(button.dataset.mmPreset));
+  });
   $('mmConfigForm').addEventListener('submit', saveConfig);
   $('mmResetConfig').addEventListener('click', () => {
     void loadConfig(true).catch((e) => notice(errorText(e), true));

@@ -4,6 +4,8 @@
 -module(ecai_mm_http).
 -export([init/2, trails/0]).
 
+%% Compatibility dashboard redirects to the ECAI console. All existing JSON
+%% endpoints retain their node-admin authorization and GET-only methods.
 %% All endpoints are GET-only and share the node-admin auth policy used by
 %% /api/admin/settings/ecai. No mutating market execution API is mounted.
 trails() ->
@@ -32,6 +34,18 @@ trails() ->
             #{get => #{tags => ["Node administration"], produces => ["application/json"]}})
     ].
 
+init(Req, #{resource := dashboard} = Opts) ->
+    case cowboy_req:method(Req) of
+        <<"GET">> ->
+            %% No credentials passed in a redirect. Canonical console handles auth.
+            NewReq = cowboy_req:reply(302, #{
+                <<"location">> => <<"https://ecai.damagebdd.com/#/market-maker">>,
+                <<"cache-control">> => <<"no-store">>,
+                <<"referrer-policy">> => <<"no-referrer">>
+            }, <<>>, Req),
+            {ok, NewReq, Opts};
+        _ -> respond(405, <<"text/plain">>, <<"Method not allowed">>, Req, Opts)
+    end;
 init(Req, Opts) ->
     case authorized(Req, Opts) of
         true ->
