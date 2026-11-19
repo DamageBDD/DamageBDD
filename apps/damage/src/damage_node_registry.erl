@@ -34,6 +34,7 @@
     get_user_info/1,
     is_registered/1,
     get_registry/1,
+    get_registry_fresh/1,
     update_tier/2,
     get_registry_ct_from_node_registry/1,
 
@@ -147,6 +148,10 @@ is_registered(Account) ->
 get_registry(Account) ->
     gen_server:call(?MODULE, {get_registry, Account}, ?AE_TIMEOUT).
 
+%% Lifecycle decisions must not use a cached pointer or require an owner key.
+get_registry_fresh(Account) ->
+    gen_server:call(?MODULE, {get_registry_fresh, Account}, ?AE_TIMEOUT).
+
 update_tier(Account, Tier) ->
     gen_server:call(?MODULE, {update_tier, Account, Tier}, ?AE_TIMEOUT).
 update_registry(Account, RegistryCt) ->
@@ -214,90 +219,70 @@ ensure_account_registry(AeAccount, Tier) ->
 ensure_account_registry(AeAccount0, Tier0, _RegistryLabel0) ->
     AeAccount = to_bin(AeAccount0),
     Tier = to_bin(Tier0),
-
-    %% 1) If NodeRegistry already has a registry for this account, return it.
     case get_registry_ct_from_node_registry(AeAccount) of
-        {ok, RegistryCt} ->
-            {ok, RegistryCt};
+        {ok, RegistryCt} -> {ok, RegistryCt};
         {error, not_registered} ->
-            %% 2) Need to deploy + record
-            case identity_server:get_account(AeAccount) of
-                #{public_key := _Pub, private_key := _Priv} = KP ->
-                    RegistryCt = to_bin(account_registry:deploy_account_registry(KP)),
-
-                    %% 3) Record in NodeRegistry (admin-owned NodeRegistry call)
-                    case ensure_registered_account(AeAccount, RegistryCt, Tier) of
-                        {ok, true} ->
+            case damage_nwc_registry_safety:keypair(AeAccount) of
+                {ok, KP} ->
+                    Read = fun() ->
+                        case get_registry_ct_from_node_registry(AeAccount) of
+                            {error, not_registered} -> {error, absent};
+                            Result -> Result
+                        end
+                    end,
+                    Create = fun() ->
+                        Reply = damage_ae:contract_deploy_for(
+                            KP, damage_ae:contract_path(damage, "contracts/account_registry.aes"), []),
+                        damage_nwc_registry_safety:deployment_contract_id(Reply)
+                    end,
+                    Publish = fun(Ct) -> register_account(AeAccount, Ct, Tier) end,
+                    case damage_nwc_registry_safety:initialize_once(
+                            {account_registry, AeAccount}, Read, Create, Publish) of
+                        {ok, RegistryCt} ->
                             after_account_registry_deploy(AeAccount, RegistryCt),
                             {ok, RegistryCt};
-                        {error, E2} ->
-                            {error, {node_registry_register_failed, E2}}
+                        Error -> Error
                     end;
-                Other ->
-                    {error, {no_identity_account, AeAccount, Other}}
+                Error -> Error
             end;
-        {error, Why} ->
-            {error, Why}
+        Error -> Error
     end.
 
-%% --- helpers
-
-%% Extract per-account registry ct from NodeRegistry.get_registry(Account).
-%% Normalizes to <<"ct_...">>.
 -spec get_registry_ct_from_node_registry(binary()) ->
-    {ok, binary()} | {error, not_registered} | {error, term()}.
+    {ok, binary()} | {error, term()}.
 get_registry_ct_from_node_registry(AeAccount) ->
-    case damage_node_registry:get_registry(AeAccount) of
-        #{"return_type" := "ok", "return_value" := {address, RegBin}} ->
-            {ok, aeser_api_encoder:encode(contract_pubkey, RegBin)};
-        #{"return_type" := "revert", "return_value" := Msg} when
-            Msg =:= <<"Account not registered">>;
-            Msg =:= <<"Account not registered.">>;
-            Msg =:= "Account not registered";
-            Msg =:= "Account not registered."
-        ->
-            {error, not_registered};
-        #{"return_type" := "revert", "return_value" := Msg} ->
-            {error, {node_registry_revert, Msg}};
-        Other ->
-            {error, {node_registry_bad_reply, Other}}
-    end.
+    Reply = damage_nwc_registry_safety:call(fun() -> get_registry_fresh(AeAccount) end),
+    damage_nwc_registry_safety:decode_node_lookup(Reply).
 
-%% Record (or refresh) the mapping in NodeRegistry.
-%% This uses register_account/3 and tolerates "Already registered".
+%% Create-only publication. An existing DIFFERENT pointer is a conflict,
+%% never a request to refresh/replace it or change the account's tier.
 -spec ensure_registered_account(binary(), binary(), binary()) ->
     {ok, true} | {error, term()}.
-ensure_registered_account(AeAccount, RegistryCt, Tier) ->
-    case damage_node_registry:register_account(AeAccount, RegistryCt, Tier) of
-        #{"return_type" := "ok", "return_value" := true} ->
-            {ok, true};
-        #{"return_type" := <<"ok">>, "return_value" := true} ->
-            {ok, true};
-        #{"return_type" := "revert", "return_value" := <<"Already registered">>} ->
-            refresh_registered_account(AeAccount, RegistryCt, Tier);
-        #{"return_type" := <<"revert">>, "return_value" := <<"Already registered">>} ->
-            refresh_registered_account(AeAccount, RegistryCt, Tier);
-        Other ->
-            {error, {register_account_failed, Other}}
+ensure_registered_account(AeAccount0, RegistryCt0, Tier0) ->
+    AeAccount = to_bin(AeAccount0),
+    Tier = to_bin(Tier0),
+    case damage_nwc_registry_safety:contract_id(RegistryCt0) of
+        {ok, RegistryCt} -> ensure_registered_account_at(AeAccount, RegistryCt, Tier);
+        Error -> Error
     end.
 
-refresh_registered_account(AeAccount, RegistryCt, Tier) ->
-    %% A deploy race or retry can hit an existing NodeRegistry row. Treat the
-    %% freshly deployed AccountRegistry as authoritative and refresh both the
-    %% registry pointer and tier. This also repairs stale NodeRegistry rows that
-    %% point at AccountRegistry contracts that no longer exist.
-    RegistryResp = damage_node_registry:update_registry(AeAccount, RegistryCt),
-    TierResp = damage_node_registry:update_tier(AeAccount, Tier),
-    case {contract_call_ok(RegistryResp), contract_call_ok(TierResp)} of
-        {true, true} ->
-            after_account_registry_deploy(AeAccount, RegistryCt),
-            {ok, true};
-        _ ->
-            ?LOG_WARNING(
-                "NodeRegistry account refresh failed account=~p registry=~p tier=~p registry_result=~p tier_result=~p",
-                [AeAccount, RegistryCt, Tier, RegistryResp, TierResp]
-            ),
-            {error, {refresh_registered_account_failed, RegistryResp, TierResp}}
+ensure_registered_account_at(AeAccount, RegistryCt, Tier) ->
+    case get_registry_ct_from_node_registry(AeAccount) of
+        {ok, RegistryCt} -> {ok, true};
+        {ok, _OtherCt} -> {error, account_registry_conflict};
+        {error, not_registered} ->
+            _ = damage_nwc_registry_safety:call(fun() ->
+                register_account(AeAccount, RegistryCt, Tier)
+            end),
+            %% Read-back also handles a lost mutation reply without replacement.
+            case get_registry_ct_from_node_registry(AeAccount) of
+                {ok, RegistryCt} ->
+                    after_account_registry_deploy(AeAccount, RegistryCt),
+                    {ok, true};
+                {ok, _OtherCt} -> {error, account_registry_conflict};
+                _ -> {error, account_registry_registration_unconfirmed}
+            end;
+        Error -> Error
     end.
 
 after_account_registry_deploy(AeAccount, RegistryCt) ->
@@ -326,11 +311,6 @@ ignore_deploy_side_effect(Fun, Label) when is_function(Fun, 0) ->
             ),
             ok
     end.
-
-contract_call_ok(#{"return_type" := "ok"}) -> true;
-contract_call_ok(#{<<"return_type">> := <<"ok">>}) -> true;
-contract_call_ok({ok, true}) -> true;
-contract_call_ok(_) -> false.
 
 %%% =========================
 %%% gen_server CALLBACKS
@@ -445,6 +425,16 @@ handle_call({is_registered, Account0}, _From, State) ->
     Account = to_bin(Account0),
     {reply, cached_contract_call(State, {is_registered, Account}, "is_registered", [Account]),
         State};
+handle_call({get_registry_fresh, Account0}, _From, State) ->
+    Account = to_bin(Account0),
+    Reply = damage_nwc_registry_safety:call(fun() ->
+        damage_ae:contract_call_dry(
+            #{public_key => Account, private_key => undefined},
+            require_contract(State),
+            damage_ae:contract_path(damage, State#state.contract_path),
+            "get_registry", [Account])
+    end),
+    {reply, Reply, State};
 handle_call({get_registry, Account0}, _From, State) ->
     Account = to_bin(Account0),
     {reply, cached_contract_call(State, {registry, Account}, "get_registry", [Account]), State};
