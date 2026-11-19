@@ -2,13 +2,15 @@
 %% REST contracts: https://coinstore-openapi.github.io/en/ and /cn/.
 %% No implicit POST retries. Only explicit exchange rejections are definitive.
 -module(damage_mm_coinstore).
--export([credentials/0, snapshot/1, market/2, active/2, order/2, place/2,
+-export([credentials/0, snapshot/1, market/2, active/2, order/2, lookup/2, place/2,
          cancel/2, public_book/1, sign/3, decode_rules/2, decode_book/2,
-         decode_order/1, decode_balances/1, decode_reply/1, placement_error/1,
+         decode_order/1, bind_order/2, decode_balances/1, decode_reply/1, placement_error/1,
          diagnose/0, diagnose/1, safe_error/1, checked/2, safe_exception/3]).
+-export([btc_deposit/1, btc_deposits/1]).
 -ifdef(TEST).
 -export([prepare_request/5, decode_response/5, safe_message/2,
-         proxy_option/0, proxy_kind/1, diagnose_checks/4]).
+         proxy_option/0, proxy_kind/1, diagnose_checks/4, lookup_with/2,
+         order_with/3, missing_order_error/1, cancel_request/1, place_with/2]).
 -endif.
 -import(damage_mm_math, [dec/1, fmt/1, field/3, hex/1]).
 
@@ -261,7 +263,9 @@ safe_details(D) ->
         <<"/api/spot/accountList">>, <<"/api/v2/public/config/spot/symbols">>,
         <<"/api/v1/market/depth/DAMAGEUSDT">>, <<"/api/v1/market/depth/BTCUSDT">>,
         <<"/api/v2/trade/order/active">>, <<"/api/v2/trade/order/orderInfo">>,
-        <<"/api/trade/order/place">>, <<"/api/trade/order/cancelBatchByClOrdId">>
+        <<"/api/trade/order/place">>, <<"/api/trade/order/cancelBatchByClOrdId">>,
+        <<"/api/trade/order/cancelBatch">>, <<"/api/fi/v1/common/currency">>,
+        <<"/api/fi/v3/asset/deposit/do">>, <<"/api/fi/v3/asset/deposit/record/list">>
     ]) of true -> Path; false -> <<"[unknown endpoint]">> end,
     Status = case maps:get(http_status, D, undefined) of
         N when is_integer(N), N >= 100, N =< 599 -> N;
@@ -413,22 +417,143 @@ active(C, S) ->
     true = is_list(Rows) andalso length(Rows) =< 1000,
     Orders = [decode_order(R) || R <- Rows],
     true = lists:all(fun(O) -> maps:get(symbol, O) =:= S end, Orders), Orders.
-order(C, Id) ->
-    R = try request(C, get, <<"/api/v2/trade/order/orderInfo">>, [{<<"clOrdId">>, Id}])
-        catch
-            error:{exchange_rejected, <<"3103">>} -> null;
-            error:{exchange_rejected, <<"3103">>, _Details} -> null
+%% order/2 preserves the client-ID-only API. The journaled worker uses
+%% lookup/2 so an acknowledged exchange ordId is not thrown away.
+order(C, Id) -> order_with(clOrdId, text(Id), fun(Key, Value) ->
+    request(C, get, <<"/api/v2/trade/order/orderInfo">>,
+            [{atom_to_binary(Key, utf8), Value}])
+end).
+
+lookup(C, Intent) ->
+    lookup_with(Intent, fun(Key, Value) ->
+        request(C, get, <<"/api/v2/trade/order/orderInfo">>,
+                [{atom_to_binary(Key, utf8), Value}])
+    end).
+
+%% Only the request function is injectable, and only exported in TEST builds.
+%% Prefer the venue-assigned ID; fall back to the original client ID only on
+%% a genuine missing result. Authentication/transport errors are NOT absence.
+lookup_with(#{client_id := ClientId} = Intent, Request) ->
+    Id = text(ClientId),
+    Selectors = case maps:get(order_id, Intent, undefined) of
+        undefined -> [{clOrdId, Id}];
+        ExchangeId -> [{ordId, exchange_order_id(ExchangeId)}, {clOrdId, Id}]
+    end,
+    lookup_candidates(Selectors, Intent, Request).
+
+lookup_candidates([], _Intent, _Request) -> unknown;
+lookup_candidates([{Key, Value} | Rest], Intent, Request) ->
+    case order_with(Key, Value, Request) of
+        unknown -> lookup_candidates(Rest, Intent, Request);
+        Found -> bind_order(Intent, Found)
+    end.
+
+%% Coinstore has returned clOrdId="0" for a journaled, acknowledged ordId.
+%% Treat ONLY that observed placeholder as an unavailable client-ID echo.
+%% This is NOT permission to match orders by price/quantity or drop a real
+%% conflicting client ID. The caller verifies the exchange UID before use.
+%% Keep the local intent key stable; never re-key the journal under "0".
+bind_order(Intent, Found) when is_map(Intent), is_map(Found) ->
+    Client = text(maps:get(client_id, Intent)),
+    Reported = maps:get(exchange_client_id, Found, maps:get(client_id, Found)),
+    Known = maps:get(order_id, Intent, undefined),
+    Returned = maps:get(order_id, Found),
+    case Known of
+        undefined -> ok;
+        _ -> identity_check(identifier_text(Known) =:= identifier_text(Returned))
+    end,
+    case Reported of
+        Client when Client =/= <<"0">> ->
+            Found#{client_id => Client, exchange_client_id => Client,
+                   identity_match => client_id};
+        <<"0">> ->
+            %% A saved, positive venue ID is mandatory. Without an ACK (or a
+            %% prior exact client-ID match), placeholder orders stay unowned.
+            identity_check(Known =/= undefined andalso Client =/= <<"0">>),
+            VenueId = exchange_order_id(Known),
+            identity_check(VenueId =:= exchange_order_id(Returned)),
+            identity_check(lists:all(fun(K) ->
+                case {maps:find(K, Intent), maps:find(K, Found)} of
+                    {{ok, V}, {ok, V}} -> true;
+                    _ -> false
+                end
+            end, [symbol, side, price, quantity])),
+            Found#{client_id => Client, exchange_client_id => <<"0">>,
+                   identity_match => order_id};
+        _ -> error(order_lookup_identity_mismatch)
+    end.
+identity_check(true) -> ok;
+identity_check(false) -> error(order_lookup_identity_mismatch).
+identifier_text(I) when is_integer(I), I > 0 -> integer_to_binary(I);
+identifier_text(B) when is_binary(B), byte_size(B) > 0 -> B;
+identifier_text(_) -> error(order_lookup_identity_mismatch).
+
+order_with(Key, Value, Request) ->
+    R = try Request(Key, Value)
+        catch error:Why ->
+            case missing_order_error(Why) of
+                true -> null;
+                false -> error(Why)
+            end
         end,
-    Rows = case R of L when is_list(L) -> L; null -> []; M when is_map(M) -> [M] end,
-    case [X || X <- Rows, field(clOrdId, X, undefined) =:= Id] of
+    Rows = case R of
+        null -> [];
+        L when is_list(L), length(L) =< 100 -> L;
+        M when is_map(M) -> [M];
+        _ -> error(invalid_order_lookup_response)
+    end,
+    true = lists:all(fun erlang:is_map/1, Rows),
+    case [X || X <- Rows, matches_selector(Key, Value, X)] of
         [X] ->
             case field(ordStatus, X, field(ordState, X, undefined)) of
                 <<"NOT_FOUND">> -> unknown;
                 _ -> decode_order(X)
             end;
-        [] -> unknown;
+        [] ->
+            case Rows of
+                [] -> unknown;
+                %% Some replies have only a NOT_FOUND status, without IDs.
+                [Only] ->
+                    case field(ordStatus, Only, field(ordState, Only, undefined)) of
+                        <<"NOT_FOUND">> -> unknown;
+                        _ -> error(order_lookup_identity_mismatch)
+                    end;
+                _ -> error(order_lookup_identity_mismatch)
+            end;
         _ -> error(ambiguous_order_lookup)
     end.
+
+matches_selector(clOrdId, Value, Row) -> field(clOrdId, Row, undefined) =:= Value;
+matches_selector(ordId, Value, Row) ->
+    case field(ordId, Row, undefined) of
+        I when is_integer(I), I >= 0 -> integer_to_binary(I) =:= Value;
+        B when is_binary(B) -> B =:= Value;
+        _ -> false
+    end.
+
+%% 3103 is documented. 4003 + "Order Not Found" was observed on the
+%% deployed V2 endpoint. Do not generalize that code to POST responses, HTTP
+%% failures, or an unrelated 4003 message. Missing is UNKNOWN, never terminal.
+missing_order_error({exchange_rejected, <<"3103">>}) -> true;
+missing_order_error({exchange_rejected, <<"3103">>, _}) -> true;
+missing_order_error({exchange_rejected, <<"4003">>,
+    #{method := get, endpoint := <<"/api/v2/trade/order/orderInfo">>,
+      http_status := 200, message := Message}}) when is_binary(Message) ->
+    string:lowercase(string:trim(Message)) =:= <<"order not found">>;
+missing_order_error(_) -> false.
+
+exchange_order_id(I) when is_integer(I), I > 0 -> integer_to_binary(I);
+exchange_order_id(B) when is_binary(B), byte_size(B) > 0, byte_size(B) =< 40 ->
+    case re:run(B, <<"^[0-9]+$">>, [{capture, none}]) of
+        match ->
+            case binary_to_integer(B) > 0 of
+                true -> B;
+                false -> error(invalid_exchange_identifier)
+            end;
+        _ -> error(invalid_exchange_identifier)
+    end;
+exchange_order_id(_) -> error(invalid_exchange_identifier).
+
 decode_order(R) ->
     Status = field(ordStatus, R, field(ordState, R, undefined)),
     true = lists:member(Status, [<<"SUBMITTING">>, <<"SUBMITTED">>, <<"PARTIAL_FILLED">>,
@@ -437,25 +562,44 @@ decode_order(R) ->
     Qty = dec(field(ordQty, R, undefined)), Cum = dec(field(cumQty, R, undefined)),
     Leaves = dec(field(leavesQty, R, undefined)),
     true = Cum =< Qty andalso Leaves =< Qty andalso Cum + Leaves =< Qty,
-    #{client_id => text(field(clOrdId, R, undefined)),
+    #{client_id => returned_client_id(field(clOrdId, R, undefined)),
       order_id => id(field(ordId, R, undefined)),
       symbol => damage_mm_math:symbol(field(symbol, R, undefined)), side => Side,
       price => dec(field(ordPrice, R, undefined)), quantity => Qty,
       remaining => Leaves, filled => Cum, status => Status}.
 place(C, O) ->
+    place_with(O, fun(Body) ->
+        request(C, post, <<"/api/trade/order/place">>, Body)
+    end).
+
+%% A single POST only. Keep the bounded/redacted reply already produced by
+%% request/4: discarding it made an unclassified exchange reply indistinguishable from
+%% a timeout after acceptance. This seam is exported only in TEST builds.
+place_with(O, Request) ->
     try
-        R = request(C, post, <<"/api/trade/order/place">>,
-            #{clOrdId => maps:get(client_id, O), symbol => maps:get(symbol, O),
+        R = Request(#{clOrdId => maps:get(client_id, O), symbol => maps:get(symbol, O),
               side => maps:get(side, O), ordType => <<"POST_ONLY">>, timeInForce => <<"GTC">>,
               ordPrice => fmt(maps:get(price, O)), ordQty => fmt(maps:get(quantity, O)),
               timestamp => erlang:system_time(millisecond)}),
         {ok, id(field(ordId, R, field(order_id, R, undefined)))}
     catch
-        %% Duplicates and unclassified application failures retain the intent.
-        error:{exchange_rejected, Code} -> placement_error(Code);
-        error:{exchange_rejected, Code, _Details} -> placement_error(Code);
-        error:exchange_rate_limited -> {rejected, <<"429">>};
-        _:_ -> {unknown, exchange_write_outcome_unknown}
+        Class:Reason:Stack -> placement_exception(Class, Reason, Stack)
+    end.
+
+placement_exception(error, {exchange_rejected, Code} = Reason, _) ->
+    placement_reply(Code, Reason);
+placement_exception(error, {exchange_rejected, Code, _Details} = Reason, _) ->
+    placement_reply(Code, Reason);
+%% Preserve the previous rejection policy; do not widen its allowlist.
+placement_exception(error, exchange_rate_limited, _) -> {rejected, exchange_rate_limited};
+placement_exception(Class, Reason, Stack) -> {unknown, safe_exception(Class, Reason, Stack)}.
+
+placement_reply(Code, Reason) ->
+    case damage_mm_restriction:is_pair_refusal(Reason) of
+        true -> {rejected, safe_error(Reason)};
+        false ->
+            {Outcome, _} = placement_error(Code),
+            {Outcome, safe_error(Reason)}
     end.
 %% Only documented pre-execution failures release a pending intent.
 placement_error(Code) ->
@@ -467,9 +611,28 @@ placement_error(Code) ->
     end.
 
 cancel(C, O) ->
-    _ = request(C, post, <<"/api/trade/order/cancelBatchByClOrdId">>,
-         #{symbol => maps:get(symbol, O), clientOrderIds => [maps:get(client_id, O)]}),
+    {Path, Body} = cancel_request(O),
+    _ = request(C, post, Path, Body),
     ok. %% ACK ONLY. Caller MUST query orderInfo for terminal confirmation.
+
+cancel_request(O) ->
+    Symbol = damage_mm_math:symbol(maps:get(symbol, O)),
+    case maps:get(order_id, O, undefined) of
+        undefined ->
+            Client = text(maps:get(client_id, O)),
+            identity_check(Client =/= <<"0">>),
+            {<<"/api/trade/order/cancelBatchByClOrdId">>,
+             #{symbol => Symbol, clientOrderIds => [Client]}};
+        Known ->
+            %% A single journaled ordId only; never an account-wide cancel.
+            %% JSON integer, matching the documented orderIds array schema.
+            Id = binary_to_integer(exchange_order_id(Known)),
+            {<<"/api/trade/order/cancelBatch">>,
+             #{symbol => Symbol, orderIds => [Id]}}
+    end.
+
+returned_client_id(0) -> <<"0">>;
+returned_client_id(V) -> text(V).
 
 text(B) when is_binary(B), byte_size(B) > 0, byte_size(B) =< 128 -> B;
 text(L) when is_list(L) -> text(unicode:characters_to_binary(L));
@@ -480,3 +643,31 @@ id(_) -> error(invalid_exchange_identifier).
 currency(V) ->
     B = string:uppercase(text(V)),
     match = re:run(B, <<"^[A-Z0-9]{1,20}$">>, [{capture, none}]), B.
+
+%% Receiving-side only. Never grants an exchange WITHDRAW permission.
+btc_deposit(C) ->
+    Meta=request(C,get,<<"/api/fi/v1/common/currency">>,[{<<"currencyCode">>,<<"BTC">>}]),
+    <<"BTC">>=currency(field(code,Meta,undefined)),
+    Chains=field(chainDataList,Meta,[]),true=is_list(Chains),
+    [Chain]=[R||R<-Chains,is_map(R),currency(field(chainName,R,undefined))=:= <<"BTC">>],
+    <<"BTC">>=currency(field(currencyCode,Chain,undefined)),
+    true=lists:member(field(depositOpen,Chain,undefined),[1,<<"1">>,true]),
+    Address=request(C,post,<<"/api/fi/v3/asset/deposit/do">>,
+                    #{currencyCode=><<"BTC">>,chain=>field(chainName,Chain,undefined)}),
+    true=is_map(Address),
+    Tag=field(tag,Address,<<>>),true=(Tag=:= <<>> orelse Tag=:=null),
+    %% No wrapped BTC/alternate-chain routes or guessed deposit minima.
+    Minimum=max(deposit_decimal(field(depositMin,Chain,undefined)),
+                deposit_decimal(field(depositMin,Address,undefined))),
+    #{address=>text(field(address,Address,undefined)),chain=><<"BTC">>,tag=><<"">>,
+      deposit_min_btc=>fmt(Minimum),deposit_open=>true}.
+btc_deposits(C) ->
+    R=request(C,post,<<"/api/fi/v3/asset/deposit/record/list">>,
+              #{currencyCode=><<"BTC">>,limit=>1000}),
+    Rows=field(depositList,R,undefined),
+    true=is_list(Rows) andalso length(Rows)=<1000,Rows.
+%% Metadata sometimes encodes the minimum as a JSON float. Conservatively
+%% round it UP to whole satoshis; do not use floats for an order or transfer.
+deposit_decimal(F) when is_float(F),F>=0,F=<21000000 ->
+    erlang:ceil(F*100000000)*10000000000;
+deposit_decimal(V) -> dec(V).

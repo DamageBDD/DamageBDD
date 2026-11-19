@@ -1,0 +1,50 @@
+{
+  "live": false,
+  "liveOwners": [],
+  "autoOwners": [],
+  "nwcPayOwners": [],
+  "allowedRelays": [],
+  "makerSymbols": [
+    "BTCUSDT",
+    "DAMAGEUSDT"
+  ],
+  "symbols": {
+    "BTCUSDT": {
+      "base": "BTC",
+      "quote": "USDT",
+      "priceStep": "0.01",
+      "quantityStep": "0.00000001",
+      "minQuantity": "0.00000001",
+      "minNotional": "5",
+      "confirmed": false
+    },
+    "DAMAGEUSDT": {
+      "base": "DAMAGE",
+      "quote": "USDT",
+      "priceStep": "0.000001",
+      "quantityStep": "0.01",
+      "minQuantity": "0.01",
+      "minNotional": "5",
+      "confirmed": false
+    }
+  },
+  "limits": {
+    "single_quote": "0",
+    "daily_quote": "0",
+    "lifetime_quote": "0",
+    "funding_single_msat": "0",
+    "funding_daily_msat": "0",
+    "funding_lifetime_msat": "0"
+  },
+  "maxAccounts": 100,
+  "maxConcurrentAccounts": 1,
+  "pollMs": 60000,
+  "proposalTtlMs": 120000,
+  "maxSnapshotMs": 15000,
+  "maxOrderAgeMs": 300000,
+  "feeBufferBps": 100,
+  "maxSpreadBps": 150,
+  "maxDeviationBps": 100,
+  "acceptRestFreshness": false,
+  "fundingRoutes": {}
+}

@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Record terminal argv/environment without executing its -e command."""
+import json
+import os
+import sys
+import time
+
+with open(os.environ["TMUX_TERMINAL_FIXTURE_LOG"], "a") as output:
+    output.write(json.dumps({"args": sys.argv[1:], "environment": {
+        key: os.environ.get(key) for key in ["DISPLAY", "XAUTHORITY", "TMUX", "TMUX_PANE"]
+    }}) + "\n")
+time.sleep(float(os.environ.get("TMUX_TERMINAL_FIXTURE_HOLD", "0")))

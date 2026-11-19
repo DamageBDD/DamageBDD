@@ -1,0 +1,23 @@
+{
+  "schema": "ecai-flight-traffic-context/v1",
+  "retrieved_on": "2026-11-14",
+  "period_end": "2026-11-12",
+  "window_days": 7,
+  "daily_flights": 100381,
+  "daily_international": 35144,
+  "daily_domestic": 65237,
+  "provider": "Airportia Flights Monitor",
+  "source_url": "https://www.airportia.com/flights-monitor/",
+  "licence": "CC BY 4.0",
+  "licence_url": "https://creativecommons.org/licenses/by/4.0/",
+  "measurement": "Seven-day average of tracked commercial scheduled flights per day; includes tracked cargo; not all flight activity or simultaneous airborne aircraft.",
+  "forecast": {
+    "year": 2026,
+    "annual_departures": 38700000,
+    "daily_average_rounded": 106000,
+    "provider": "IATA",
+    "published": "2026-06",
+    "source_url": "https://www.iata.org/en/iata-repository/publications/economic-reports/global-outlook-for-air-transport-june-2026/",
+    "measurement": "Forecast annual airline departures divided by 365 and rounded to the nearest thousand; not a live count."
+  }
+}

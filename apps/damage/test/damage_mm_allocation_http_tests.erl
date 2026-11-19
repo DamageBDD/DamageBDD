@@ -1,0 +1,35 @@
+-module(damage_mm_allocation_http_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+json()->#{<<"unit">>=><<"sats">>,<<"amount">>=><<"250000">>,<<"request_id">>=><<"ui-1">>}.
+http_contract_test_()->[
+    ?_assertMatch(#{mode:=preview,amount:={sats,250000}},
+        damage_mm_allocation_http:decode_action(preview,json())),
+    ?_assertMatch(#{mode:=prepare,amount:={sats,250000}},
+        damage_mm_allocation_http:decode_action(prepare,json())),
+    ?_assertMatch(#{amount:={sats,250000}},damage_mm_allocation_http:decode_action(preview,
+        (json())#{<<"unit">>=><<"btc">>,<<"amount">>=><<"0.0025">>})),
+    ?_assertMatch(#{amount:={percent,<<"12.5">>}},damage_mm_allocation_http:decode_action(preview,
+        (json())#{<<"unit">>=><<"percent">>,<<"amount">>=><<"12.5">>})),
+    ?_assertError(unknown_request_field,damage_mm_allocation_http:decode_action(prepare,
+        (json())#{<<"mode">>=><<"send">>})),
+    ?_assertError(unknown_request_field,damage_mm_allocation_http:decode_action(prepare,
+        (json())#{<<"expected_address">>=><<"attacker-selected">>})),
+    ?_assertError(unknown_request_field,damage_mm_allocation_http:decode_action(prepare,
+        (json())#{<<"api_secret">>=><<"not-allowed">>})),
+    ?_assertError(integer_required,damage_mm_allocation_http:decode_action(preview,
+        (json())#{<<"amount">>=>250000.0})),
+    ?_assertError(integer_required,damage_mm_allocation_http:decode_action(preview,
+        (json())#{<<"amount">>=><<"25e4">>})),
+    ?_assertError(invalid_allocation_unit,damage_mm_allocation_http:decode_action(preview,
+        (json())#{<<"unit">>=><<"usd">>})),
+    ?_assertError(explicit_transfer_approval_required,damage_mm_allocation_http:decode_action(confirm,
+        #{<<"id">>=>binary:copy(<<"a">>,32),<<"approval_hash">>=>binary:copy(<<"b">>,64)})),
+    ?_assertMatch(#{id:=_,approval_hash:=_},damage_mm_allocation_http:decode_action(confirm,
+        #{<<"id">>=>binary:copy(<<"a">>,32),<<"approval_hash">>=>binary:copy(<<"b">>,64),<<"approved">>=>true})),
+    ?_assertError(invalid_operation_identifier,damage_mm_allocation_http:decode_action(discard,
+        #{<<"id">>=><<"../state">>})),
+    ?_assertError(unknown_allocation_action,damage_mm_allocation_http:decode_action(send,json())),
+    ?_assertEqual(#{<<"mode">>=><<"preview">>,<<"okay">>=>true,<<"value">>=>null},
+        damage_mm_allocation_http:json_value(#{mode=>preview,okay=>true,value=>undefined}))
+].

@@ -7,6 +7,7 @@ allowed(<<"GET">>, Path, wallet) ->
     lists:member(trim(Path), [
         <<"/">>,
         <<"/accounts/session">>,
+        <<"/api/account/exchanges/coinstore/status">>,
         <<"/accounts/balance">>,
         <<"/accounts/wallet">>,
         <<"/ai/bdd/catalog">>,
@@ -21,6 +22,9 @@ allowed(<<"POST">>, Path, wallet) ->
         <<"/ai/bdd/validate">>,
         <<"/ai/bdd/cancel">>,
         <<"/accounts/session/logout">>,
+        %% Only user-supplied exchange connections; no trade/node-wallet authority.
+        <<"/api/account/exchanges/coinstore/connect">>,
+        <<"/api/account/exchanges/coinstore/disconnect">>,
         <<"/accounts/logout">>,
         <<"/api/themes/buy/sats">>,
         <<"/api/themes/buy/damage">>,
@@ -37,6 +41,7 @@ capabilities(wallet) ->
         generate_bdd => true,
         validate_bdd => true,
         read_balances => true,
+        exchange_connections => true,
         receive_tokens => true,
         execute => false,
         transfer => false,
@@ -54,6 +59,7 @@ capabilities(_) ->
         generate_bdd => true,
         validate_bdd => true,
         read_balances => true,
+        exchange_connections => true,
         receive_tokens => true,
         execute => true,
         transfer => true,

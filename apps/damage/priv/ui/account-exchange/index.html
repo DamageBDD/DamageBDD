@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>My Coinstore connection · DamageBDD</title><link rel="stylesheet" href="/dashboard/account/exchanges/styles.css"><script type="module" src="/dashboard/account/exchanges/app.js"></script><script defer src="/static/js/dashboard-embedded-child.js"></script></head>
+<body>
+<header class="topbar"><a class="brand" href="/dashboard"><img src="/static/img/logo.png" alt="" width="40" height="40"><span>DamageBDD</span></a><nav aria-label="Account navigation"><a href="/dashboard">Dashboard</a><a class="current" href="/dashboard/account/exchanges" aria-current="page">My exchange</a><a href="/dashboard/node/allocation">Node treasury</a></nav><span class="scope">Account connection</span></header>
+<main>
+  <p class="eyebrow">MY ACCOUNT / EXCHANGE CONNECTIONS</p><h1>Your account. Your connection.</h1><p class="intro">Connect Coinstore to your signed-in DamageBDD account. Keep user funds separate from node treasury.</p>
+  <div id="notice" class="notice" role="status" aria-live="polite">Checking your account connection. No trading or transfers are started here.</div>
+  <noscript><p class="notice">JavaScript is required for connection setup. No credentials have been sent.</p></noscript>
+  <section id="signin" class="card" hidden><h2>Sign in to your account</h2><p>Your exchange keys are not your DamageBDD login. Use your existing account session first.</p><a class="button" href="/dashboard">Open sign-in</a></section>
+  <section id="service-help" class="card" hidden><h2>Account connection service unavailable</h2><p>This is not proof that no key is saved. An operator must configure the existing encrypted inventory store on its designated writer node. Do not paste credentials until status loads.</p><button id="retry" type="button">Check again</button></section>
+  <section class="connection card" aria-labelledby="connection-title">
+    <div class="section-head"><div><p class="eyebrow">01 / COINSTORE</p><h2 id="connection-title">Exchange access</h2></div><span id="connection-state" class="badge">Checking…</span></div>
+    <dl class="identity"><div><dt>DamageBDD account</dt><dd id="owner">—</dd></div><div><dt>Pinned exchange UID</dt><dd id="exchange-uid">—</dd></div><div><dt>Account automation</dt><dd id="automation">No change requested</dd></div></dl>
+    <p id="connection-copy">Waiting for authenticated connection status.</p>
+    <div id="connected-actions" class="actions" hidden><button id="rotate" type="button">Replace keys</button><button id="disconnect" class="secondary" type="button">Disconnect</button><button id="refresh" class="secondary" type="button">Refresh status</button></div>
+    <form id="connect-form" autocomplete="off" hidden>
+      <fieldset id="connection-fields" disabled><legend class="sr-only">Account-level Coinstore credentials</legend>
+        <label for="api-key">API key<input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="256" required></label>
+        <label for="api-secret">API secret<input id="api-secret" type="password" autocomplete="off" spellcheck="false" maxlength="512" required></label>
+        <p class="hint">Stored encrypted on this node and bound to your authenticated account. Keys are never returned to this page or saved in browser storage.</p>
+        <label class="check"><input id="permissions" type="checkbox" required><span>I own this exchange account. I have disabled withdrawals and transfers on this key and restricted it to this node’s approved outgoing IP. I understand the server can use the permissions I grant.</span></label>
+        <p class="hint">Use a read-only key for connection testing. The connector verifies the exchange account identity, not the key’s permission settings.</p>
+        <button id="connect" class="primary" type="submit">Verify & save for my account</button>
+        <button id="cancel-rotation" class="secondary" type="button" hidden>Cancel</button>
+      </fieldset>
+    </form>
+  </section>
+  <aside class="boundaries card"><p class="eyebrow">02 / CLEAR BOUNDARIES</p><h2>Connecting is not enabling trading.</h2><div class="boundary-grid"><div><strong>My connection</strong><p>Verifies and saves your own Coinstore keys. New connections and key replacements leave account automation paused.</p></div><div><strong>Node treasury</strong><p>Still restricted to node administrators. Your key cannot access the node wallet or replace the running node maker’s credentials.</p></div><div><strong>Live automation</strong><p>No policy changes or trading controls here. A separate, reviewed execution authorization is required. Capital remains at risk.</p></div></div></aside>
+  <footer>Saving a key does not establish regulatory approval. Revoke a key at Coinstore to remove its permissions; disconnecting here removes the saved credential, not exchange-side permissions.</footer>
+</main></body></html>

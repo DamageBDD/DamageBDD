@@ -1,0 +1,10 @@
+*.dets
+*.dets.*
+*.writer-lock/
+*.key
+.env
+operator.local.json
+# Preserve protection for any untracked data left by the previous implementation.
+*.sqlite
+*.sqlite-*
+node_modules/

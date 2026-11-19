@@ -6,6 +6,7 @@
 %% are preserved; the planner still enforces metadata, fees and inventory caps.
 defaults() ->
     #{enabled => false, expected_uid => undefined,
+      strategy => market_making, treasury => undefined,
       refresh_ms => 15000, max_backoff_ms => 300000, cycle_timeout_ms => 180000,
       max_feed_age_ms => 20000, quote_lifetime_ms => 3600000,
       levels => 3, half_spread_bps => 50, level_step_bps => 25,
@@ -40,12 +41,20 @@ validate(C0) when is_map(C0) ->
             undefined -> false = maps:get(enabled, C);
             U -> true = is_binary(U) andalso byte_size(U) > 0 andalso byte_size(U) =< 40
         end,
+        ok = damage_mm_funding:validate_config(C),
         {ok, C}
     catch _:_ -> {error, invalid_market_maker_config} end;
 validate(_) -> {error, invalid_market_maker_config}.
 load(S) ->
     C = damage_mm_disk:read(damage_mm_disk:path(S, config), defaults()),
-    case validate(C) of {ok, Safe} -> Safe; _ -> error(invalid_market_maker_config) end.
+    case validate(C) of
+        {ok, Safe} ->
+            case maps:get(strategy, Safe) of
+                replenish_usdt -> <<"BTCUSDT">> = damage_mm_math:symbol(S);
+                market_making -> ok
+            end, Safe;
+        _ -> error(invalid_market_maker_config)
+    end.
 save(S, C) ->
     case validate(C) of
         {ok, Safe} -> damage_mm_disk:write(damage_mm_disk:path(S, config), Safe);

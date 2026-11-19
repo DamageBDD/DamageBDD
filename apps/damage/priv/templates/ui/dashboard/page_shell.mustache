@@ -69,6 +69,7 @@
     <link rel="stylesheet" href="/static/css/dashboard-guest.css?theme=semantic-v2">
     <link rel="stylesheet" href="/static/css/dashboard-tax-reports.css?theme=semantic-v2">
     <link rel="stylesheet" href="/static/css/dashboard-wallet.css?theme=semantic-v2">
+    <link rel="stylesheet" href="/static/css/dashboard-exchange-panels.css">
     {{#node_admin}}<link rel="stylesheet" href="/static/css/node-wallet.css?theme=semantic-v2">{{/node_admin}}
     <!-- Shared, validated design tokens loaded after all application CSS. -->
     <link rel="stylesheet" href="/api/themes/css?app=damage">
@@ -128,6 +129,16 @@
           <div id="wallet-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-wallet" hidden>
             {{{wallet_tab}}}
           </div>
+          <section id="my-exchange-tab" class="dashboard-panel dashboard-exchange-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-my-exchange" hidden>
+            <iframe class="dashboard-service-frame" title="My Coinstore exchange connection" data-embedded-src="/dashboard/account/exchanges?embedded=1" referrerpolicy="same-origin" loading="lazy"></iframe>
+            <p class="dashboard-embed-fallback">If this section cannot load, <a href="/dashboard/account/exchanges">open your exchange connection</a>.</p>
+          </section>
+          {{#node_admin}}
+          <section id="node-treasury-tab" class="dashboard-panel dashboard-exchange-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-allocation" hidden>
+            <iframe class="dashboard-service-frame" title="Node treasury allocation" data-embedded-src="/dashboard/node/allocation?embedded=1" referrerpolicy="same-origin" loading="lazy"></iframe>
+            <p class="dashboard-embed-fallback">If this section cannot load, <a href="/dashboard/node/allocation">open node treasury</a>.</p>
+          </section>
+          {{/node_admin}}
           <div id="settings-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-settings" hidden>
             {{{settings_tab}}}
           </div>
@@ -191,6 +202,7 @@
     <script type='module' src="/static/js/pricing.js" defer></script>
 
     <script type="module" src="/static/js/dashboard-navigation.js"></script>
+    <script type="module" src="/static/js/dashboard-exchange-panels.js"></script>
     {{#tax_admin}}<script type="module" src="/static/js/dashboard-tax-reports.js"></script>
     <script type="module" src="/static/js/dashboard-tax-settings.js"></script>{{/tax_admin}}
     {{^authenticated}}<script type="module" src="/static/js/dashboard-guest.js"></script>{{/authenticated}}

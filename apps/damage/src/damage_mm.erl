@@ -55,7 +55,9 @@ preview_with(S0,Patch,A) ->
         Snap=damage_mm_coinstore:checked(balances,fun()->A:snapshot(Creds) end),
         Orders=damage_mm_coinstore:checked(active_orders,fun()->A:active(Creds,S) end),
         M=damage_mm_coinstore:checked(market,fun()->A:market(Creds,S) end),
-        Plan=damage_mm_coinstore:checked(planning,fun()->damage_mm_plan:quotes(S,M,Snap,Orders,C) end),
+        J=damage_mm_cycle:journal(damage_mm_disk:path(S,journal),C),
+        PS=damage_mm_funding:context(C,Snap,J),
+        Plan=damage_mm_coinstore:checked(planning,fun()->damage_mm_plan:quotes(S,M,PS,Orders,C) end),
         {ok,#{uid=>maps:get(uid,Snap),mode=>preview_only,
           reference=>damage_mm_math:fmt(maps:get(reference,Plan)),
           funding=>maps:get(funding,Plan),skipped=>maps:get(skipped,Plan),
@@ -81,6 +83,44 @@ handle_call(status,_,S) ->
           busy=>maps:get(task,S)=/=undefined,failures=>maps:get(failures,S),
           last_success_ms=>maps:get(last_success_ms,S)}),
     {reply,Reply,S};
+%% Operator recovery is mutually exclusive with the trading/cleanup task.
+%% The task performs reads only. Durable mutation happens in this server.
+handle_call({operator_recovery,Action,Request},From,S) ->
+    case {maps:get(enabled,maps:get(config,S)),maps:get(task,S)} of
+        {true,_} -> {reply,{error,recovery_requires_pause},S};
+        {false,undefined} ->
+            cancel_timer(S), Parent=self(), Id=make_ref(),
+            C=maps:get(config,S), Sym=maps:get(symbol,S), A=maps:get(adapter,S),
+            Path=damage_mm_disk:path(Sym,journal),
+            {Pid,Mon}=spawn_opt(fun() ->
+                Result=try damage_mm_recovery:prepare(Action,C,A,Path,Request,
+                                      erlang:system_time(millisecond))
+                       catch _:Why when is_atom(Why) -> {error,Why};
+                             _:_ -> {error,recovery_read_failed} end,
+                Parent!{recovery_result,Id,Result}
+            end,[link,monitor]),
+            Timer=erlang:send_after(90000,self(),{recovery_timeout,Id}),
+            {noreply,S#{timer=>undefined,task=>#{kind=>recovery,id=>Id,pid=>Pid,
+                monitor=>Mon,timeout=>Timer,from=>From,action=>Action,path=>Path}}};
+        _ -> {reply,{error,recovery_busy_retry},S}
+    end;
+%% A venue permission denial cannot be cleared by enable/2 or a timer. An
+%% explicit shell acknowledgement is serialized with the trading task here.
+handle_call({acknowledge_api_resolution,Options},_,S) ->
+    C=maps:get(config,S),
+    case {maps:get(enabled,C),maps:get(task,S)} of
+        {true,_} -> {reply,{error,api_resolution_requires_pause},S};
+        {false,undefined} ->
+            Sym=maps:get(symbol,S),
+            Reply=damage_mm_restriction:acknowledge(Sym,C,damage_mm_disk:path(Sym,journal),Options),
+            case Reply of
+                {ok,Info} ->
+                    Previous=maps:without([api_trading,rejected_submission_count],maps:get(last_result,S)),
+                    {reply,Reply,S#{last_result=>maps:merge(Previous,Info)}};
+                _ -> {reply,Reply,S}
+            end;
+        _ -> {reply,{error,api_resolution_busy_retry},S}
+    end;
 handle_call({authorize,Hash},_,S) ->
     C=maps:get(config,S),
     Allowed=try maps:get(enabled,C) andalso
@@ -92,7 +132,7 @@ handle_call({configure,C},_,S) ->
         {ok,Safe} ->
             case Safe=:=maps:get(config,S) of
                 true->{reply,ok,S};
-                false->kill_task(S),
+                false->abort_recovery(S,recovery_policy_changed),kill_task(S),
                     New=S#{config=>Safe,task=>undefined,failures=>0,
                             not_before=>erlang:monotonic_time(millisecond)},
                     {reply,ok,schedule(New,0)}
@@ -100,7 +140,7 @@ handle_call({configure,C},_,S) ->
         Error->{reply,Error,S}
     end;
 handle_call(quiesce,_,S) ->
-    kill_task(S), C=maps:get(config,S),
+    abort_recovery(S,recovery_policy_changed),kill_task(S), C=maps:get(config,S),
     {reply,ok,schedule(S#{config=>C#{enabled=>false},task=>undefined,
                           not_before=>erlang:monotonic_time(millisecond)},0)};
 handle_call(get_rate,_,S) -> {reply,{error,use_price_feed},S};
@@ -114,15 +154,43 @@ handle_cast(_,S) -> {noreply,S}.
 handle_info({timeout,Ref,tick},#{timer:=Ref}=S) -> {noreply,launch_if_due(S#{timer=>undefined})};
 handle_info(rebalance,S) -> {noreply,launch_if_due(S)};
 handle_info(run_strategy,S) -> {noreply,launch_if_due(S)};
+handle_info({recovery_result,Id,Result},#{task:=#{kind:=recovery,id:=Id}}=S) ->
+    {noreply,finish_recovery(Result,S)};
+handle_info({recovery_timeout,Id},#{task:=#{kind:=recovery,id:=Id}}=S) ->
+    {noreply,finish_recovery({error,recovery_timeout_no_journal_change},S)};
+handle_info({'DOWN',Ref,process,_,_},#{task:=#{kind:=recovery,monitor:=Ref}}=S) ->
+    {noreply,finish_recovery({error,recovery_read_worker_exited},S)};
 handle_info({cycle_result,Id,Result},#{task:=#{id:=Id}}=S) -> {noreply,finish(Result,S)};
 handle_info({cycle_timeout,Id},#{task:=#{id:=Id}}=S) ->
     kill_task(S),{noreply,finish({error,#{reason=>cycle_timeout,cleanup=>pending}},S)};
 handle_info({'DOWN',Ref,process,_,_},#{task:=#{monitor:=Ref}}=S) ->
     {noreply,finish({error,#{reason=>cycle_worker_exited,cleanup=>pending}},S)};
 handle_info(_,S) -> {noreply,S}.
-terminate(_,S) -> cancel_timer(S),kill_task(S),ok.
+terminate(_,S) -> abort_recovery(S,recovery_worker_stopped),cancel_timer(S),kill_task(S),ok.
 code_change(_,S,_) when is_map(S) -> {ok,S};
 code_change(_,_,_) -> {error,restart_required_for_legacy_market_maker}.
+
+finish_recovery(Result,S) ->
+    Task=maps:get(task,S), C=maps:get(config,S), Sym=maps:get(symbol,S),
+    kill_task(S),
+    Reply=case {maps:get(action,Task),Result} of
+        {quarantine,{ok,Plan}} -> damage_mm_recovery:commit(Sym,C,maps:get(path,Task),Plan);
+        _ -> Result
+    end,
+    gen_server:reply(maps:get(from,Task),Reply),
+    New=case {maps:get(action,Task),Reply} of
+        {quarantine,{ok,Info}} ->
+            S#{last_result=>maps:merge(#{state=>paused,active_orders=>0,
+                        cleanup=>operator_quarantined},Info),failures=>0};
+        _ -> S
+    end,
+    %% Keep the saved pause; never submit an order as part of recovery.
+    schedule(New#{task=>undefined,
+        not_before=>erlang:monotonic_time(millisecond)+maps:get(refresh_ms,C)},
+        maps:get(refresh_ms,C)).
+abort_recovery(#{task:=#{kind:=recovery,from:=From}},Reason) ->
+    gen_server:reply(From,{error,Reason});
+abort_recovery(_,_) -> ok.
 
 launch_if_due(#{task:=Task}=S) when is_map(Task) -> S;
 launch_if_due(S) ->

@@ -17,6 +17,7 @@ handle_call({configure,Sym0,Patch},_,S)->
         Old=damage_mm_config:load(Sym),
         Merged=maps:merge(Old,Patch),
         {ok,Safe}=damage_mm_config:validate(Merged),
+        ok=damage_mm_funding:transition(Sym,Old,Safe),
         %% Identity cannot be changed by an ordinary policy update.
         case maps:get(expected_uid,Old) of
             undefined->ok;

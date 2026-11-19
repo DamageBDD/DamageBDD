@@ -46,6 +46,8 @@
 ]).
 
 -export([register_listener/1]).
+%% Two-phase, operator-approved on-chain treasury funding.
+-export([txprepare/2, txsend/1, txdiscard/1]).
 -export([existing_peers/1]).
 -export([
     connect_peer/1,
@@ -882,6 +884,17 @@ withdraw(Destination0, Satoshi0, Opts) when is_map(Opts) ->
     poolboy:transaction(?MODULE, fun(Worker) ->
         gen_server:call(Worker, {withdraw, Destination, Satoshi, Safe}, ?CLN_HTTP_TIMEOUT)
     end).
+
+%% No implicit retries: an interrupted call can have an unknown outcome.
+txprepare(Outputs, Opts) when is_list(Outputs), is_map(Opts) ->
+    Req=maps:merge(#{outputs=>Outputs},maps:with([feerate,minconf,utxos],Opts)),
+    prepared_tx_call(<<"txprepare">>,Req).
+txsend(Txid) when is_binary(Txid) -> prepared_tx_call(<<"txsend">>,#{txid=>Txid}).
+txdiscard(Txid) when is_binary(Txid) -> prepared_tx_call(<<"txdiscard">>,#{txid=>Txid}).
+prepared_tx_call(Method,Req) ->
+    poolboy:transaction(?MODULE, fun(Worker) ->
+        gen_server:call(Worker,{prepared_tx,Method,Req},120000)
+    end,5000).
 
 normalize_withdraw_amount(all) -> <<"all">>;
 normalize_withdraw_amount(<<"all">>) -> <<"all">>;
@@ -2077,6 +2090,13 @@ handle_call(
 ) ->
     Reply = cln_post_json(Host, Port, Options, Rune, "/v1/feerates", #{style => Style}),
     {reply, Reply, State};
+handle_call(
+    {prepared_tx, Method, Req}, _From,
+    #state{cln_host=Host,cln_port=Port,rune=Rune,options=Options}=State
+) when Method=:= <<"txprepare">>; Method=:= <<"txsend">>; Method=:= <<"txdiscard">> ->
+    Path=binary_to_list(<<"/v1/",Method/binary>>),
+    Reply=cln_post_json(Host,Port,Options,Rune,Path,Req),
+    {reply,Reply,State};
 handle_call(
     {withdraw, Destination, Satoshi, Opts},
     _From,

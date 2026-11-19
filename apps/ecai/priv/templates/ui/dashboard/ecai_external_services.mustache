@@ -1,0 +1,35 @@
+<section id="externalServices" class="view ees-root" data-panel="external-services" data-ecai-managed aria-labelledby="eesTitle" hidden>
+  <header class="ees-heading"><div><div class="ees-eyebrow">SETTINGS / NODE CONFIGURATION</div><h1 id="eesTitle">External services<span>.</span></h1><p>Connect once. Keep credentials on the server.</p></div><span class="ees-badge">NODE ADMINISTRATOR</span></header>
+  <p id="eesNotice" class="ees-notice" role="status" aria-live="polite">Sign in with a node-administrator account to configure external services.</p>
+  <div class="ees-stats" aria-label="Configuration status">
+    <article class="ees-card ees-stat"><span>CONFIGURATION</span><strong id="eesRevision">Not loaded</strong><small id="eesSource">Node-scoped settings</small></article>
+    <article class="ees-card ees-stat"><span>PROVIDER CREDENTIAL</span><strong id="eesCredential">Not loaded</strong><small>Encrypted DamageBDD vault · never returned</small></article>
+    <article class="ees-card ees-stat"><span>TRAFFIC ADAPTER</span><strong id="eesRuntime">Not loaded</strong><small id="eesRuntimeDetail">Saved changes apply without a service restart</small></article>
+  </div>
+  <div class="ees-layout">
+    <form id="eesForm" class="ees-card ees-form" autocomplete="off">
+      <div class="ees-card-heading"><div><div class="ees-eyebrow">FLIGHT OBSERVATIONS</div><h2>OpenSky Network</h2></div><span class="ees-badge ees-muted-badge">READ ONLY</span></div>
+      <p class="ees-help">A shared, scheduled observation feed for the flight dashboard. This does not issue flight plans or aircraft commands.</p>
+      <fieldset id="eesFields" disabled>
+        <legend class="ees-sr-only">OpenSky connection and public dashboard settings</legend>
+        <label class="ees-toggle" for="eesEnabled"><input type="checkbox" id="eesEnabled"><span><strong>Enable traffic observations</strong><small>One server-side cache, shared by all demo visitors.</small></span></label>
+        <label class="ees-toggle" for="eesPermission"><input type="checkbox" id="eesPermission"><span><strong>Permission for this use is confirmed</strong><small>Confirm that your provider agreement covers this deployment, including any public display or redistribution. A credential alone is not permission.</small></span></label>
+        <div class="ees-field-grid">
+          <label for="eesAuth">Authentication<select id="eesAuth"><option value="oauth2">OAuth2 client credentials</option><option value="anonymous">Anonymous access — explicit opt-in</option></select></label>
+          <label for="eesPoll">Polling interval (seconds)<input id="eesPoll" type="number" min="120" max="86400" step="1" required inputmode="numeric"><small id="eesPollHelp">OAuth2: 120–86,400 seconds. Provider quotas still apply.</small></label>
+          <label class="ees-wide" for="eesClientId">Client ID<input id="eesClientId" type="text" maxlength="256" spellcheck="false" autocomplete="off" autocapitalize="none" placeholder="Your OpenSky API client ID"></label>
+          <label for="eesSecretAction">Credential action<select id="eesSecretAction"><option value="keep">Keep saved credential</option><option value="replace">Store a new / replacement secret</option><option value="clear">Unlink saved credential</option></select></label>
+          <label for="eesSecret">New client secret<input id="eesSecret" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" disabled placeholder="Never shown after saving"><small id="eesSecretHelp">Leave unchanged to retain the saved vault credential.</small></label>
+        </div>
+        <div class="ees-divider"></div>
+        <div class="ees-eyebrow">DASHBOARD ACCESS</div><h3>Public origin</h3>
+        <label class="ees-origin" for="eesOrigin">Exact external origin, optional<input id="eesOrigin" type="url" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="https://your-dashboard.example"><small>No path or trailing slash. Leave blank for same-origin browser access. Forwarded headers are not trusted automatically. A wrong origin can block browser access to these settings.</small></label>
+      </fieldset>
+      <div class="ees-actions"><button type="submit" id="eesSave" class="ees-button ees-primary" disabled>Save &amp; apply</button><button type="button" id="eesReload" class="ees-button ees-secondary" disabled>Reload saved</button><span id="eesDraft">No configuration loaded</span></div>
+    </form>
+    <aside class="ees-side">
+      <section class="ees-card ees-side-card"><div class="ees-eyebrow">CONFIGURATION FLOW</div><h2>Saved, not exported.</h2><div class="ees-flow"><div><b>01</b><p><strong>Administrator settings</strong><span>Manage the connection here or seed it in ECAI application configuration.</span></p></div><div><b>02</b><p><strong>Encrypted secret storage</strong><span>Only a scoped vault reference is written to the settings file. Blank password fields never erase a saved key.</span></p></div><div><b>03</b><p><strong>Shared observation cache</strong><span>Settings changes invalidate old tokens and snapshots. The next fetch respects the existing polling cooldown.</span></p></div></div><p class="ees-help">This node-wide connection serves all visitors. It is not an individual user's provider account.</p></section>
+      <section class="ees-card ees-side-card"><div class="ees-card-heading"><h2>Adapter status</h2><button type="button" id="eesRefresh" class="ees-button ees-secondary" disabled>Refresh</button></div><dl class="ees-status"><dt>Configuration applied</dt><dd id="eesApplied">—</dd><dt>Last snapshot (UTC)</dt><dd id="eesSnapshot">—</dd><dt>Next scheduled check</dt><dd id="eesNext">—</dd><dt>Latest status</dt><dd id="eesError">—</dd></dl><p class="ees-help">Refresh reads status only; it does not contact OpenSky or bypass its quota.</p><a class="ees-link" href="/dashboard#flight-routing">Open flight routing ↗</a></section>
+    </aside>
+  </div>
+</section>

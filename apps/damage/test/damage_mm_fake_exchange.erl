@@ -39,7 +39,7 @@ handle_call(snapshot,_,S)->
     FQ=lists:sum([damage_mm_math:mul(maps:get(price,O),maps:get(remaining,O))||O<-Os,
                   maps:get(side,O)=:= <<"BUY">>]),
     {reply,#{uid=>maps:get(uid,S),balances=>#{
-        <<"DAMAGE">>=>#{available=>max(0,maps:get(base,S)-FB),frozen=>FB},
+        maps:get(base_currency,S,<<"DAMAGE">>)=>#{available=>max(0,maps:get(base,S)-FB),frozen=>FB},
         <<"USDT">>=>#{available=>max(0,maps:get(quote,S)-FQ),frozen=>FQ}}},S};
 handle_call(market,_,S)->{reply,maps:get(market,S),S};
 handle_call({active,Sym},_,S)->

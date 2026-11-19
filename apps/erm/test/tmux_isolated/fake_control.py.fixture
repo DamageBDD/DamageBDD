@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""A pipe-based tmux control-mode peer; never creates a socket or terminal."""
+import os
+import sys
+import time
+
+
+def emit(data):
+    os.write(sys.stdout.fileno(), data)
+
+
+capture = os.environ.get("TMUX_CONTROL_FIXTURE_ARGV")
+if capture:
+    with open(capture, "wb") as output:
+        output.write(b"\0".join(os.fsencode(arg) for arg in sys.argv[1:]))
+
+mode = os.environ.get("TMUX_CONTROL_FIXTURE_MODE", "normal")
+if mode == "no-startup":
+    time.sleep(60)
+    sys.exit(0)
+
+# This response belongs to tmux's initial attach/new-session command, not to
+# the first Erlang caller. Delaying it exposes controllers that race startup.
+time.sleep(0.035)
+emit(b"%begin 1700000000 1 0\nstartup-only\n%end 1700000000 1 0\n")
+emit(b"%session-changed $0 fixture\n")
+
+number = 1
+for raw in sys.stdin.buffer:
+    command = raw.rstrip(b"\r\n")
+    number += 1
+    header = b"1700000000 " + str(number).encode() + b" 1"
+    if command == b"fixture-exit":
+        sys.exit(17)
+    if command == b"fixture-timeout":
+        # A hung native command must not leave gen_server callers or its queue
+        # unbounded. The controller owns timeout and transport teardown.
+        time.sleep(60)
+        continue
+    if command == b"fixture-chunk":
+        payload = b"%begin " + header + b"\r\nchunk-one\r\nchunk-two\n%end " + header + b"\n"
+        for offset in range(0, len(payload), 3):
+            emit(payload[offset:offset + 3])
+            time.sleep(0.001)
+        continue
+    emit(b"%begin " + header + b"\n")
+    if command == b"fixture-error":
+        emit(b"can't find session: missing\n%error " + header + b"\n")
+    elif command == b"fixture-async":
+        emit(b"%output %1 pane-noise\\015\\012\nplain-result\n%window-add @7\n")
+        emit(b"%end " + header + b"\n")
+    elif command == b"fixture-oversize":
+        emit(b"x" * (1048576 + 1) + b"\n%end " + header + b"\n")
+    elif command == b"fixture-output-bound":
+        emit((b"short-line\n" * 110000) + b"%end " + header + b"\n")
+    else:
+        emit(command + b"\n%end " + header + b"\n")

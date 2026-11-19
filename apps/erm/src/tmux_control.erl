@@ -1,282 +1,324 @@
-%%%-------------------------------------------------------------------
-%%% tmux_control.erl
-%%%
-%%% A gen_server that manages a persistent `tmux -C` control-mode client.
-%%% It correlates synchronous calls to tmux responses using %begin/%end.
-%%%
-%%% Requires: tmux in PATH (or set tmux_path option).
-%%%-------------------------------------------------------------------
-
+%%% Bounded tmux control-mode transport. A controller owns only its client,
+%%% never the tmux server or the sessions to which it attaches.
 -module(tmux_control).
 -behaviour(gen_server).
+-export([start/1, start_link/1, stop/1, await_ready/2, quote/1]).
+-export([cmd/2, cmd/3, list_sessions/1, new_session/3, new_window/3, kill_session/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
+-define(MAX_QUEUE, 64).
+-define(MAX_OUTPUT, 1048576).
+-define(MAX_LINE, 1048576).
+-define(MAX_COMMAND, 65536).
+-define(MAX_TIMEOUT, 60000).
+-record(st, {port, buffer = <<>>, ready = false, startup = undefined,
+             startup_out = [], startup_bytes = 0, startup_timer,
+             waiters = #{}, queue = queue:new(), active = undefined,
+             owner_monitor = undefined}).
 
--export([start_link/1, stop/1]).
--export([cmd/2, cmd/3]).
--export([list_sessions/1, new_session/3, new_window/3, kill_session/2]).
-
--export([
-    init/1,
-    handle_call/3,
-    handle_cast/2,
-    handle_info/2,
-    terminate/2,
-    code_change/3
-]).
-
--define(DEFAULT_TMUX, "/usr/bin/tmux").
-
--record(st, {
-    port,
-    tmux_path = ?DEFAULT_TMUX,
-    % e.g. "/tmp/steven/tmux_outer_socket0"
-    socket_path = undefined,
-    % e.g. "/home/steven/.tmux/outer.conf"
-    config_file = undefined,
-    % our own tag for "sent queue"
-    next_tag = 1,
-    % queue of {Tag, From}
-    sent_q = queue:new(),
-    % tmux_id() => #{from:=From, out:=[], err:=[], begun:=boolean()}
-    by_id = #{},
-    % Tag => tmux_id() once %begin arrives
-    by_tag = #{}
-}).
-
-%%%========================
-%%% Public API
-%%%========================
-
--spec start_link(map() | proplists:proplist()) -> {ok, pid()} | {error, term()}.
-start_link(Opts) ->
-    gen_server:start_link(?MODULE, Opts, []).
-
+start(Opts0) ->
+    Opts = opts(Opts0),
+    gen_server:start(?MODULE, Opts#{owner => maps:get(owner, Opts, self())}, []).
+start_link(Opts) -> gen_server:start_link(?MODULE, Opts, []).
 stop(Pid) ->
-    gen_server:cast(Pid, stop).
-
-%% Run a tmux command line (string/binary) and return collected output.
--spec cmd(pid(), iodata()) ->
-    {ok, #{stdout := [binary()], stderr := [binary()]}}
-    | {error, term(), #{stdout := [binary()], stderr := [binary()]}}.
-cmd(Pid, Line) ->
-    cmd(Pid, Line, 5000).
-
--spec cmd(pid(), iodata(), timeout()) -> {ok, map()} | {error, term(), map()}.
+    try gen_server:call(Pid, stop, 5000)
+    catch exit:{noproc, _} -> ok; exit:{normal, _} -> ok end.
+await_ready(Pid, Timeout) ->
+    T = deadline(Timeout),
+    gen_server:call(Pid, {await_ready, T}, T + 1000).
+cmd(Pid, Line) -> cmd(Pid, Line, 5000).
 cmd(Pid, Line, Timeout) ->
-    gen_server:call(Pid, {cmd, Line}, Timeout).
+    T = deadline(Timeout),
+    gen_server:call(Pid, {cmd, Line, T}, T + 1000).
+list_sessions(Pid) -> cmd(Pid, "list-sessions").
+new_session(Pid, Name, Dir) ->
+    cmd(Pid, ["new-session -d -s ", quote(Name), " -c ", quote(Dir)]).
+new_window(Pid, Session, Name) ->
+    cmd(Pid, ["new-window -t ", quote(["=", text(Session), ":"]), " -n ", quote(Name)]).
+kill_session(Pid, Name) ->
+    cmd(Pid, ["kill-session -t ", quote(["=", text(Name)])]).
 
-%% Convenience wrappers
-list_sessions(Pid) ->
-    cmd(Pid, <<"list-sessions">>).
+%% Quoting is for tmux's command parser, not a shell. Single-quoted segments
+%% preserve literal $, #, spaces, semicolons and backslashes.
+quote(Value) ->
+    S = text(Value),
+    true = safe_text(S),
+    Bytes = binary_to_list(unicode:characters_to_binary(S)),
+    "'" ++ lists:flatten(string:replace(Bytes, "'", "'\"'\"'", all)) ++ "'".
 
-new_session(Pid, SessionName, StartDir) ->
-    Line = iolist_to_binary([
-        "new-session -d -s ",
-        SessionName,
-        " -c ",
-        StartDir
-    ]),
-    cmd(Pid, Line).
-
-new_window(Pid, SessionName, WindowName) ->
-    %% -t session: targets a session; -n names the new window
-    Line = iolist_to_binary([
-        "new-window -t ",
-        SessionName,
-        " -n ",
-        WindowName
-    ]),
-    cmd(Pid, Line).
-
-kill_session(Pid, SessionName) ->
-    Line = iolist_to_binary(["kill-session -t ", SessionName]),
-    cmd(Pid, Line).
-
-%%%========================
-%%% gen_server
-%%%========================
+deadline(infinity) -> ?MAX_TIMEOUT;
+deadline(T) when is_integer(T), T >= 1 -> min(T, ?MAX_TIMEOUT);
+deadline(_) -> error(badarg).
 
 init(Opts0) ->
-    Opts = normalize_opts(Opts0),
-    TmuxPath = maps:get(tmux_path, Opts, ?DEFAULT_TMUX),
-    Socket = maps:get(socket_path, Opts, undefined),
-    Conf = maps:get(config_file, Opts, undefined),
-
-    Port = open_tmux_control_port(TmuxPath, Socket, Conf),
-
     process_flag(trap_exit, true),
-    {ok, #st{
-        port = Port,
-        tmux_path = TmuxPath,
-        socket_path = Socket,
-        config_file = Conf
-    }}.
-
-handle_call({cmd, Line0}, From, St0 = #st{port = Port, next_tag = Tag, sent_q = Q0}) ->
-    Line = ensure_line(Line0),
-    port_command(Port, Line),
-    Q1 = queue:in({Tag, From}, Q0),
-    St1 = St0#st{next_tag = Tag + 1, sent_q = Q1},
-    {noreply, St1};
-handle_call(_Req, _From, St) ->
-    {reply, {error, unknown_request}, St}.
-
-handle_cast(stop, St = #st{port = Port}) ->
-    erm_otp_compat:catch_value(fun() -> port_close(Port) end),
-    {stop, normal, St};
-handle_cast(_Msg, St) ->
-    {noreply, St}.
-
-handle_info({Port, {data, LineBin}}, St0 = #st{port = Port}) ->
-    %% We opened the port with {packet, line}, so each message is a line without "\n".
-    St1 = handle_tmux_line(LineBin, St0),
-    {noreply, St1};
-handle_info({Port, closed}, St = #st{port = Port}) ->
-    {stop, {tmux_port_closed, Port}, St};
-handle_info({'EXIT', Port, Reason}, St = #st{port = Port}) ->
-    {stop, {tmux_port_exit, Reason}, St};
-handle_info(_Info, St) ->
-    {noreply, St}.
-
-terminate(_Reason, #st{port = Port}) ->
-    erm_otp_compat:catch_value(fun() -> port_close(Port) end),
-    ok.
-
-code_change(_OldVsn, St, _Extra) ->
-    {ok, St}.
-
-%%%========================
-%%% Control-mode parsing
-%%%========================
-
-handle_tmux_line(Line0, St0) ->
-    Line = strip_cr(Line0),
-    case Line of
-        <<"%begin ", Rest/binary>> ->
-            %% %begin <id> <command...>
-            {Id, _Cmd} = split_id_and_rest(Rest),
-            assign_begin(Id, St0);
-        <<"%end ", Rest/binary>> ->
-            %% %end <id>
-            {Id, _} = split_id_and_rest(Rest),
-            finish_cmd(Id, ok, St0);
-        <<"%error ", Rest/binary>> ->
-            %% %error <id> <message...>
-            {Id, Msg} = split_id_and_rest(Rest),
-            add_err(Id, Msg, St0);
-        <<"%output ", Rest/binary>> ->
-            %% %output <id> <line...>
-            {Id, Msg} = split_id_and_rest(Rest),
-            add_out(Id, Msg, St0);
-        %% Some tmux builds emit plain lines too; treat as "unattributed output"
-        _Other ->
-            St0
-    end.
-
-assign_begin(Id, St0 = #st{sent_q = Q0, by_id = ById0, by_tag = ByTag0}) ->
-    case queue:out(Q0) of
-        {{value, {Tag, From}}, Q1} ->
-            %% Tie tmux's Id to the oldest outstanding call.
-            Entry = #{from => From, out => [], err => [], begun => true},
-            ById1 = maps:put(Id, Entry, ById0),
-            ByTag1 = maps:put(Tag, Id, ByTag0),
-            St0#st{sent_q = Q1, by_id = ById1, by_tag = ByTag1};
-        {empty, _Q} ->
-            %% Unexpected begin without a queued call; track anyway.
-            Entry = #{from => undefined, out => [], err => [], begun => true},
-            St0#st{by_id = maps:put(Id, Entry, ById0)}
-    end.
-
-add_out(Id, Msg, St0 = #st{by_id = ById0}) ->
-    Entry0 = maps:get(Id, ById0, #{from => undefined, out => [], err => [], begun => false}),
-    Out0 = maps:get(out, Entry0, []),
-    Entry1 = Entry0#{out => [Msg | Out0]},
-    St0#st{by_id = maps:put(Id, Entry1, ById0)}.
-
-add_err(Id, Msg, St0 = #st{by_id = ById0}) ->
-    Entry0 = maps:get(Id, ById0, #{from => undefined, out => [], err => [], begun => false}),
-    Err0 = maps:get(err, Entry0, []),
-    Entry1 = Entry0#{err => [Msg | Err0]},
-    St0#st{by_id = maps:put(Id, Entry1, ById0)}.
-
-finish_cmd(Id, Status, St0 = #st{by_id = ById0}) ->
-    case maps:take(Id, ById0) of
-        {Entry, ById1} ->
-            From = maps:get(from, Entry, undefined),
-            OutR = lists:reverse(maps:get(out, Entry, [])),
-            ErrR = lists:reverse(maps:get(err, Entry, [])),
-            ReplyMap = #{stdout => OutR, stderr => ErrR},
-            do_reply(From, Status, ReplyMap),
-            St0#st{by_id = ById1};
-        error ->
-            St0
-    end.
-
-do_reply(undefined, _Status, _ReplyMap) ->
-    ok;
-do_reply(From, ok, ReplyMap) ->
-    gen_server:reply(From, {ok, ReplyMap});
-do_reply(From, Err, ReplyMap) ->
-    gen_server:reply(From, {error, Err, ReplyMap}).
-
-%%%========================
-%%% Port setup / helpers
-%%%========================
-
-open_tmux_control_port(TmuxPath, Socket, Conf) ->
-    Args0 = ["-C"],
-    Args1 =
-        case Conf of
-            undefined -> Args0;
-            _ -> Args0 ++ ["-f", Conf]
+    try
+        Opts = opts(Opts0),
+        Tmux = text(maps:get(tmux_path, Opts, "/usr/bin/tmux")),
+        true = safe_text(Tmux),
+        Env = environment(maps:get(environment, Opts, [])),
+        Args = startup_args(Opts, Env),
+        OwnerRef = case maps:get(owner, Opts, undefined) of
+            undefined -> undefined;
+            Owner when is_pid(Owner) -> erlang:monitor(process, Owner)
         end,
-    Args2 =
-        case Socket of
-            undefined -> Args1;
-            _ -> Args1 ++ ["-S", Socket]
-        end,
-    open_port(
-        {spawn_executable, TmuxPath},
-        [
-            {args, Args2},
-            exit_status,
-            use_stdio,
-            stderr_to_stdout,
-            binary,
-            %% deliver whole lines as binaries
-            {packet, line}
-        ]
-    ).
+        Port = open_port({spawn_executable, Tmux},
+                         [{args, Args}, {env, [{"TMUX", false}, {"TMUX_PANE", false} | Env]},
+                          exit_status, use_stdio, stderr_to_stdout, binary, stream]),
+        T = deadline(maps:get(startup_timeout_ms, Opts, 5000)),
+        Timer = erlang:send_after(T, self(), startup_timeout),
+        {ok, #st{port = Port, startup_timer = Timer, owner_monitor = OwnerRef}}
+    catch
+        error:Reason -> {stop, {tmux_start_failed, Reason}}
+    end.
 
-normalize_opts(M) when is_map(M) -> M;
-normalize_opts(L) when is_list(L) -> maps:from_list(L).
-
-ensure_line(Bin) when is_binary(Bin) ->
-    case (byte_size(Bin) > 0) andalso (binary:last(Bin) =:= $\n) of
-        true -> Bin;
-        false -> <<Bin/binary, $\n>>
+handle_call(stop, _From, St) ->
+    {stop, normal, ok, fail_pending(stopped, St)};
+handle_call({await_ready, _T}, _From, #st{ready = true} = St) -> {reply, ok, St};
+handle_call({await_ready, T}, From, #st{waiters = Waiters} = St) ->
+    case map_size(Waiters) < ?MAX_QUEUE of
+        true ->
+            Ref = make_ref(), Timer = erlang:send_after(T, self(), {ready_timeout, Ref}),
+            {noreply, St#st{waiters = Waiters#{Ref => {From, Timer}}}};
+        false -> {reply, {error, queue_full}, St}
     end;
-ensure_line(Io) ->
-    ensure_line(iolist_to_binary(Io)).
+handle_call({cmd, Line0, T}, From, St) ->
+    case command_line(Line0) of
+        {ok, Line} ->
+            case queue:len(St#st.queue) + active_count(St) < ?MAX_QUEUE of
+                true ->
+                    Ref = make_ref(), Timer = erlang:send_after(T, self(), {command_timeout, Ref}),
+                    Request = #{ref => Ref, from => From, timer => Timer, line => Line,
+                                guard => undefined, out => [], bytes => 0},
+                    St1 = St#st{queue = queue:in(Request, St#st.queue)},
+                    dispatch_next(St1);
+                false -> {reply, command_error(queue_full, []), St}
+            end;
+        error -> {reply, command_error(invalid_command, []), St}
+    end;
+handle_call(_, _From, St) -> {reply, {error, unknown_request}, St}.
+handle_cast(stop, St) -> {stop, normal, fail_pending(stopped, St)};
+handle_cast(_, St) -> {noreply, St}.
 
-strip_cr(Bin) when is_binary(Bin) ->
-    case (byte_size(Bin) > 0) andalso (binary:last(Bin) =:= $\r) of
-        true -> binary:part(Bin, 0, byte_size(Bin) - 1);
-        false -> Bin
+handle_info({'DOWN', Ref, process, _Owner, _Reason}, #st{owner_monitor = Ref} = St)
+  when is_reference(Ref) ->
+    {stop, normal, fail_pending(owner_down, St)};
+handle_info({Port, {data, Data}}, #st{port = Port} = St) when is_binary(Data) ->
+    consume(<<(St#st.buffer)/binary, Data/binary>>, St#st{buffer = <<>>});
+handle_info({Port, {exit_status, Status}}, #st{port = Port} = St) ->
+    {stop, normal, fail_pending({tmux_exit, Status}, St)};
+handle_info({Port, closed}, #st{port = Port} = St) ->
+    {stop, normal, fail_pending(tmux_closed, St)};
+handle_info({'EXIT', Port, Reason}, #st{port = Port} = St) ->
+    {stop, normal, fail_pending({tmux_port_exit, Reason}, St)};
+handle_info(startup_timeout, #st{ready = false} = St) ->
+    {stop, normal, fail_pending(startup_timeout, St)};
+handle_info(startup_timeout, St) -> {noreply, St};
+handle_info({ready_timeout, Ref}, #st{waiters = W} = St) ->
+    case maps:take(Ref, W) of
+        {{From, _}, Rest} ->
+            gen_server:reply(From, {error, startup_timeout}),
+            {noreply, St#st{waiters = Rest}};
+        error -> {noreply, St}
+    end;
+handle_info({command_timeout, Ref}, #st{active = #{ref := Ref}} = St) ->
+    %% A response may still arrive. Closing this client is the only reliable
+    %% way to prevent a late frame being assigned to a subsequent command.
+    {stop, normal, fail_pending(timeout, St)};
+handle_info({command_timeout, Ref}, #st{queue = Q} = St) ->
+    {Expired, Keep} = lists:partition(fun(R) -> maps:get(ref, R) =:= Ref end, queue:to_list(Q)),
+    [reply_request(R, command_error(timeout, [])) || R <- Expired],
+    {noreply, St#st{queue = queue:from_list(Keep)}};
+handle_info(_, St) -> {noreply, St}.
+
+terminate(_, St) ->
+    _ = fail_pending(stopped, St),
+    cancel(St#st.startup_timer),
+    case St#st.owner_monitor of
+        undefined -> ok;
+        Ref -> erlang:demonitor(Ref, [flush])
+    end,
+    try port_close(St#st.port) catch error:badarg -> ok end,
+    ok.
+code_change(_, St, _) -> {ok, St}.
+
+startup_args(Opts, Env) ->
+    Base = ["-C"] ++ option_args("-f", maps:get(config_file, Opts, undefined)) ++
+                      option_args("-S", maps:get(socket_path, Opts, undefined)),
+    case maps:get(bootstrap_session, Opts, undefined) of
+        undefined ->
+            Target = maps:get(session, Opts, maps:get(attach_session, Opts, undefined)),
+            Base ++ ["-N", "attach-session", "-E"] ++ option_args("-t", Target);
+        Session ->
+            Name = checked_text(Session),
+            First = checked_text(maps:get(bootstrap_window, Opts, "0")),
+            Dir = checked_text(maps:get(bootstrap_directory, Opts, os:getenv("HOME", "/"))),
+            Cmd = maps:get(bootstrap_command, Opts, undefined),
+            Base ++ ["new-session", "-A", "-E", "-s", Name, "-n", First, "-c", Dir] ++
+                %% tmux -e KEY (without =) is ignored; KEY= must shadow a
+                %% stale server-global value before the very first pane exists.
+                %% The facade subsequently unsets false values in both scopes.
+                lists:append([["-e", K ++ "=" ++ env_value(V)] || {K, V} <- Env]) ++
+                case Cmd of undefined -> []; _ -> [checked_text(Cmd)] end
     end.
+env_value(false) -> "";
+env_value(V) -> V.
+option_args(_, undefined) -> [];
+option_args(Flag, V) -> [Flag, checked_text(V)].
+checked_text(V) -> S = text(V), true = safe_text(S), S.
+environment(M) when is_map(M) -> environment(maps:to_list(M));
+environment(L) when is_list(L) ->
+    Allowed = ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+               "SSH_AUTH_SOCK", "SSH_AGENT_PID", "LANG", "LC_ALL"],
+    lists:map(fun({K0, V0}) ->
+        K = checked_text(K0), true = lists:member(K, Allowed),
+        V = case V0 of false -> false; _ -> checked_text(V0) end,
+        {K, V}
+    end, L).
+opts(M) when is_map(M) -> M;
+opts(L) when is_list(L) -> maps:from_list(L).
+text(A) when is_atom(A) -> atom_to_list(A);
+text(B) when is_binary(B) -> unicode:characters_to_list(B);
+text(L) when is_list(L) -> unicode:characters_to_list(L).
+safe_text(S) when is_list(S) ->
+    lists:all(fun(C) -> is_integer(C) andalso C =/= 0 andalso C =/= 10 andalso C =/= 13 end, S);
+safe_text(_) -> false.
+command_line(Io) ->
+    try iolist_to_binary(Io) of
+        B when byte_size(B) > 0, byte_size(B) =< ?MAX_COMMAND ->
+            %% Accept the API's historical one trailing newline; embedded
+            %% delimiters are rejected instead of creating extra commands.
+            Body = case binary:last(B) of
+                10 -> binary:part(B, 0, byte_size(B) - 1);
+                _ -> B
+            end,
+            case byte_size(Body) > 0 andalso binary:match(Body, [<<0>>, <<10>>, <<13>>]) =:= nomatch of
+                true -> {ok, <<Body/binary, 10>>};
+                false -> error
+            end;
+        _ -> error
+    catch _:_ -> error end.
 
-split_id_and_rest(Rest) ->
-    %% Rest = <<"123 whatever...">> or <<"123">>
-    case binary:split(Rest, <<" ">>, [global]) of
-        [IdBin] ->
-            {to_id(IdBin), <<>>};
-        [IdBin | Tail] ->
-            {to_id(IdBin), iolist_to_binary(join_with_space(Tail))}
+active_count(#st{active = undefined}) -> 0;
+active_count(_) -> 1.
+dispatch_next(#st{ready = true, active = undefined, queue = Q, port = Port} = St) ->
+    case queue:out(Q) of
+        {{value, Request}, Rest} ->
+            try port_command(Port, maps:get(line, Request)) of
+                true -> {noreply, St#st{queue = Rest, active = Request}};
+                false -> {stop, normal, fail_pending(tmux_unavailable, St)}
+            catch error:badarg -> {stop, normal, fail_pending(tmux_unavailable, St)} end;
+        {empty, _} -> {noreply, St}
+    end;
+dispatch_next(St) -> {noreply, St}.
+
+consume(Data, St) ->
+    case binary:match(Data, <<10>>) of
+        nomatch when byte_size(Data) =< ?MAX_LINE -> {noreply, St#st{buffer = Data}};
+        nomatch -> {stop, normal, fail_pending(output_too_large, St)};
+        {Pos, 1} when Pos =< ?MAX_LINE ->
+            <<Line:Pos/binary, 10, Rest/binary>> = Data,
+            case process_line(strip_cr(Line), St) of
+                {noreply, St1} -> consume(Rest, St1);
+                Stop -> Stop
+            end;
+        _ -> {stop, normal, fail_pending(output_too_large, St)}
     end.
+strip_cr(<<>>) -> <<>>;
+strip_cr(B) ->
+    case binary:last(B) of 13 -> binary:part(B, 0, byte_size(B) - 1); _ -> B end.
 
-join_with_space([]) -> [];
-join_with_space([H]) -> [H];
-join_with_space([H | T]) -> [H, <<" ">> | join_with_space(T)].
+process_line(Line, St) ->
+    case guard_line(Line) of
+        {begin_guard, G} -> begin_guard(G, St);
+        {end_guard, G} -> end_guard(G, ok, St);
+        {error_guard, G} -> end_guard(G, tmux_error, St);
+        ordinary -> add_output(Line, St)
+    end.
+guard_line(Line) ->
+    case binary:split(Line, <<" ">>, [global]) of
+        [<<"%begin">>, T, N, F] -> parse_guard(begin_guard, T, N, F);
+        [<<"%end">>, T, N, F] -> parse_guard(end_guard, T, N, F);
+        [<<"%error">>, T, N, F] -> parse_guard(error_guard, T, N, F);
+        _ -> ordinary
+    end.
+parse_guard(Type, T, N, F) ->
+    try {binary_to_integer(T), binary_to_integer(N), binary_to_integer(F)} of
+        G -> {Type, G}
+    catch error:badarg -> ordinary end.
+begin_guard(G, #st{ready = false, startup = undefined} = St) ->
+    {noreply, St#st{startup = G}};
+begin_guard(_G, #st{ready = false} = St) -> {noreply, St};
+begin_guard({_T, _N, Flags} = G, #st{active = #{guard := undefined} = R} = St)
+  when Flags band 1 =:= 1 ->
+    {noreply, St#st{active = R#{guard := G}}};
+begin_guard(_, St) -> {noreply, St}.
+end_guard(G, Status, #st{ready = false, startup = G} = St) ->
+    case Status of
+        ok ->
+            cancel(St#st.startup_timer),
+            maps:foreach(fun(_, {From, Timer}) -> cancel(Timer), gen_server:reply(From, ok) end,
+                         St#st.waiters),
+            dispatch_next(St#st{ready = true, startup = undefined, startup_out = [],
+                                startup_bytes = 0, waiters = #{}});
+        _ ->
+            Reason = {startup_failed, lists:reverse(St#st.startup_out)},
+            {stop, normal, fail_pending(Reason, St)}
+    end;
+end_guard(G, Status, #st{ready = true, active = #{guard := G} = Request} = St) ->
+    Out = lists:reverse(maps:get(out, Request)),
+    Reply = case Status of
+        ok -> {ok, #{stdout => Out, stderr => []}};
+        _ -> command_error(Status, Out)
+    end,
+    reply_request(Request, Reply),
+    dispatch_next(St#st{active = undefined});
+end_guard(_, _, St) -> {noreply, St}.
 
-to_id(IdBin) ->
-    %% tmux ids are decimal integers
-    binary_to_integer(IdBin).
+add_output(Line, St) ->
+    [Kind | _] = binary:split(Line, <<" ">>),
+    Notifications = [<<"%output">>, <<"%extended-output">>, <<"%window-add">>,
+        <<"%window-close">>, <<"%window-renamed">>, <<"%unlinked-window-add">>,
+        <<"%unlinked-window-close">>, <<"%unlinked-window-renamed">>,
+        <<"%layout-change">>, <<"%pane-mode-changed">>, <<"%window-pane-changed">>,
+        <<"%session-changed">>, <<"%session-renamed">>, <<"%sessions-changed">>,
+        <<"%session-window-changed">>, <<"%client-session-changed">>,
+        <<"%client-detached">>, <<"%subscription-changed">>, <<"%config-error">>],
+    case Kind of
+        <<"%exit">> -> {stop, normal, fail_pending(tmux_detached, St)};
+        _ ->
+            case lists:member(Kind, Notifications) of
+                true -> {noreply, St};
+                false -> collect_output(Line, St)
+            end
+    end.
+collect_output(Line, #st{ready = false, startup = G, startup_out = Out, startup_bytes = B} = St)
+  when G =/= undefined ->
+    Size = B + byte_size(Line) + 1,
+    case Size =< ?MAX_OUTPUT of
+        true -> {noreply, St#st{startup_out = [Line | Out], startup_bytes = Size}};
+        false -> {stop, normal, fail_pending(output_too_large, St)}
+    end;
+collect_output(Line, #st{active = #{guard := G, out := Out, bytes := Bytes} = R} = St)
+  when G =/= undefined ->
+    Size = Bytes + byte_size(Line) + 1,
+    case Size =< ?MAX_OUTPUT of
+        true -> {noreply, St#st{active = R#{out := [Line | Out], bytes := Size}}};
+        false -> {stop, normal, fail_pending(output_too_large, St)}
+    end;
+collect_output(_, St) -> {noreply, St}.
+
+reply_request(R, Reply) -> cancel(maps:get(timer, R)), gen_server:reply(maps:get(from, R), Reply).
+command_error(Reason, Out) -> {error, Reason, #{stdout => [], stderr => Out}}.
+fail_pending(Reason, St) ->
+    cancel(St#st.startup_timer),
+    maps:foreach(fun(_, {From, Timer}) ->
+        cancel(Timer), gen_server:reply(From, {error, Reason}) end, St#st.waiters),
+    case St#st.active of
+        undefined -> ok;
+        ActiveRequest -> reply_request(ActiveRequest, command_error(Reason, []))
+    end,
+    [reply_request(QueuedRequest, command_error(Reason, []))
+     || QueuedRequest <- queue:to_list(St#st.queue)],
+    St#st{waiters = #{}, active = undefined, queue = queue:new()}.
+cancel(undefined) -> ok;
+cancel(Timer) -> erlang:cancel_timer(Timer), ok.

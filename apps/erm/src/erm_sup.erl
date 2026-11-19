@@ -56,7 +56,7 @@ init([userspace]) ->
         false -> []
     end,
     Children = [erm_voice_events:child_spec()] ++ media_specs() ++
-        erm_tts:child_specs() ++ whisper_child_specs() ++ Hlwm ++
+        erm_tts:child_specs() ++ whisper_child_specs() ++ Hlwm ++ [erm_tmux:child_spec()] ++
         [optional_services_child_spec()],
     {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Children}};
 init([]) ->
@@ -91,7 +91,7 @@ init([]) ->
                         LegacySpecs = legacy_specs(),
                         OptionalSpecs = [optional_services_child_spec()],
                         [erm_voice_events:child_spec()] ++ dj_specs() ++ MediaSpecs ++ erm_tts:child_specs() ++ whisper_child_specs() ++ LegacySpecs ++
-                            OptionalSpecs
+                            [erm_tmux:child_spec()] ++ OptionalSpecs
                 end,
 
             ?LOG_DEBUG("erm core child specifications: ~p", [Children]),

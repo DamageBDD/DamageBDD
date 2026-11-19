@@ -8,7 +8,11 @@ child_spec() -> #{id=>?MODULE,start=>{?MODULE,start_link,[]},restart=>permanent,
                   shutdown=>infinity,type=>supervisor,modules=>[?MODULE]}.
 init([]) ->
     {ok,{{one_for_one,5,60},[#{id=>damage_mm_control,start=>{damage_mm_control,start_link,[]},
-        restart=>permanent,shutdown=>10000,type=>worker,modules=>[damage_mm_control]}]}}.
+        restart=>permanent,shutdown=>10000,type=>worker,modules=>[damage_mm_control]},
+        #{id=>damage_mm_topup_monitor,start=>{damage_mm_topup_monitor,start_link,[]},
+          restart=>permanent,shutdown=>5000,type=>worker,modules=>[damage_mm_topup_monitor]},
+        #{id=>damage_mm_allocation_balance,start=>{damage_mm_allocation_balance,start_link,[]},
+          restart=>permanent,shutdown=>5000,type=>worker,modules=>[damage_mm_allocation_balance]}]}}.
 %% Installer wraps the EXISTING damage_sup:init/1 result, preserving its other children.
 %% Remove only the obsolete singleton/MM supervisor specs before adding one replacement.
 with_child({ok,{Flags,Children}}) when is_list(Children) ->

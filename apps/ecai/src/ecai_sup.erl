@@ -51,6 +51,8 @@ init([]) ->
     ok = ecai_paths:ensure_parent(SnapPath),
     Interval = application:get_env(ecai, index_snapshot_ms, 60000),
     PoolSpecs0 =
+        ecai_external_services:child_specs() ++
+        ecai_flight_service:child_specs() ++
         [#{id => ecai_eval_sup, start => {ecai_eval_sup, start_link, []},
            restart => permanent, shutdown => infinity, type => supervisor}] ++
         ecai_supply_chain_srv:child_specs() ++

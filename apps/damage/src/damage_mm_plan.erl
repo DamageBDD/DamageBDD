@@ -49,6 +49,8 @@ external(Levels, Side, Orders) ->
           Q > lists:sum([maps:get(remaining,O) || O <- Orders, open(O),
                maps:get(side,O) =:= Side, maps:get(price,O) =:= P])].
 
+quotes(Symbol, M, Snapshot, Orders, #{strategy:=replenish_usdt}=C) ->
+    damage_mm_funding:quotes(Symbol,M,Snapshot,Orders,C);
 quotes(Symbol, M, Snapshot, Orders, C) ->
     R=maps:get(rules,M), Ref=reference(M,Orders,C),
     Fee=maps:get(fee,R)+maps:get(fee_buffer_bps,C)*scale() div 10000,

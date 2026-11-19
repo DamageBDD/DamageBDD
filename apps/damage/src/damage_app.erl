@@ -71,6 +71,7 @@ get_trails() ->
             damage_doc,
             damage_swap_options_http,
             damage_settings_http,
+            damage_mm_allocation_http,
             damage_nsecbunker_handoff_http,
             damage_theme_http,
             ecai_mm_http,

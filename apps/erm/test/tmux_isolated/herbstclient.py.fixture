@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""No windows; idle remains open until its owning Erlang port closes."""
+import sys
+
+if "--idle" in sys.argv:
+    sys.stdin.read()
