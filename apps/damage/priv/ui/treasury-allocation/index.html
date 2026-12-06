@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Node treasury · DamageBDD</title>
+  <link rel="stylesheet" href="/dashboard/node/allocation/styles.css">
+  <script defer src="/dashboard/node/allocation/bootstrap.js"></script>
+<script defer src="/static/js/dashboard-embedded-child.js"></script></head>
+<body>
+<noscript><p class="notice" role="alert">JavaScript is disabled. Treasury monitoring cannot load; no allocation action is available.</p></noscript>
+<header class="topbar">
+  <a class="brand" href="/dashboard"><img class="brand-logo" src="/static/img/logo.png" width="40" height="40" alt=""> DAMAGE<span>BDD</span></a>
+  <nav aria-label="Treasury navigation"><a href="/dashboard">Dashboard</a><a href="/dashboard/account/exchanges">My exchange</a><a class="current" href="/dashboard/node/allocation" aria-current="page">Treasury</a><a href="/ecai/market-maker">ECAI paper lab</a></nav>
+  <span class="scope"><span class="dot"></span> Node admin only</span>
+</header>
+<main>
+  <div class="heading"><div><p class="eyebrow">OPERATIONS / NODE TREASURY</p><h1>Capital, under control.</h1><p class="subtitle">See what is available. Allocate deliberately. Track every transfer.</p></div>
+    <div class="heading-actions"><span id="route-pill" class="pill">Route unknown</span><button id="refresh-status" class="secondary" type="button">↻ Refresh</button></div>
+  </div>
+  <div id="notice" class="notice" role="status" aria-live="polite">Loading status. Opening this page never moves funds.</div>
+  <aside id="account-access-help" class="notice" hidden>
+    Node treasury needs a node-admin session. A Coinstore API key does not grant that role.
+    <a href="/dashboard">Sign in / switch account</a> ·
+    <a href="/dashboard/account/exchanges">Connect my own Coinstore account</a>
+  </aside>
+  <aside id="risk-banner" class="risk-banner" role="status" hidden><span class="risk-icon" aria-hidden="true">!</span><div><strong id="risk-title">Funding needs attention</strong><p id="risk-text"></p></div><a href="#diagnostic-section">View evidence ↗</a></aside>
+
+  <section class="metrics" aria-label="Automation status">
+    <article id="maker-card" class="metric"><div class="metric-label">DAMAGE maker <span class="dot"></span></div><strong id="maker-state">Checking…</strong><small id="maker-meta">Reading worker status</small></article>
+    <article id="refill-card" class="metric"><div class="metric-label">BTC → USDT <span class="dot"></span></div><strong id="refill-state">Checking…</strong><small id="refill-meta">Separate approved trading policy</small></article>
+    <article id="deposit-card" class="metric"><div class="metric-label">Node deposit <span class="dot"></span></div><strong id="deposit-state">Checking…</strong><small id="deposit-meta">No transfer requested</small></article>
+    <article id="monitor-card" class="metric"><div class="metric-label">Settlement monitor <span class="dot"></span></div><strong id="monitor-state">Checking…</strong><small id="monitor-meta">Read-only deposit verification</small></article>
+  </section>
+
+  <section class="card wallet" aria-labelledby="wallet-heading">
+    <div class="section-heading"><div><p class="eyebrow">01 / NODE WALLET</p><h2 id="wallet-heading">Bitcoin balances</h2></div><span id="balance-health" class="pill">Loading wallet</span></div>
+    <div class="wallet-grid">
+      <div class="wallet-total"><span class="muted">On-chain outputs · not all allocatable</span><div class="big-balance"><span id="node-btc">—</span><span class="currency"> BTC</span></div><p id="node-sats" class="mono muted">— sats</p><small id="balance-updated">Waiting for a wallet observation</small></div>
+      <div class="wallet-categories">
+        <div><span class="key available"></span><span>Confirmed, unreserved</span><strong id="free-sats">—</strong></div>
+        <div><span class="key reserved"></span><span>Confirmed, reserved</span><strong id="reserved-sats">—</strong></div>
+        <div><span class="key pending"></span><span>Pending / below confirmations</span><strong id="pending-sats">—</strong></div>
+        <div class="lightning-row"><span class="key lightning"></span><span>Lightning local <small>Separate · sats rounded down; excluded</small></span><strong id="lightning-sats">—</strong></div>
+      </div>
+    </div>
+    <div class="balance-bar" aria-label="On-chain balance breakdown"><svg viewBox="0 0 1000 10" preserveAspectRatio="none" role="img" aria-label="Confirmed free, reserved and pending balances"><rect width="1000" height="10" class="chart-track"/><rect id="bar-free" height="10" width="0" class="fill-available"/><rect id="bar-reserved" height="10" width="0" class="fill-reserved"/><rect id="bar-pending" height="10" width="0" class="fill-pending"/></svg></div>
+    <p id="capacity-note" class="hint">Balances are read from the node. Reserves, fees and wallet output layout limit what can be allocated.</p>
+  </section>
+
+  <div class="workspace">
+    <section class="card allocation" aria-labelledby="allocation-heading">
+      <div class="section-heading"><div><p class="eyebrow">02 / PLAN AN ALLOCATION</p><h2 id="allocation-heading">Node → Coinstore</h2></div><span class="pill subtle">BTC mainnet</span></div>
+      <form id="allocation-form">
+        <fieldset id="allocation-fields">
+          <legend class="sr-only">Allocation amount and limits</legend>
+          <div class="amount-header"><label for="amount">Allocation amount</label><div class="segmented" role="group" aria-label="Amount unit"><button type="button" data-unit="sats" aria-pressed="true">sats</button><button type="button" data-unit="btc" aria-pressed="false">BTC</button><button type="button" data-unit="percent" aria-pressed="false">%</button></div></div>
+          <input type="hidden" id="unit" name="unit" value="sats">
+          <div class="amount-input"><input id="amount" name="amount" placeholder="Choose an amount" inputmode="decimal" autocomplete="off" required aria-describedby="amount-conversion"><span id="amount-unit">sats</span></div>
+          <p id="amount-conversion" class="hint">Enter an exact amount or choose a percentage below.</p>
+          <label class="range-label" for="allocation-range"><span>Share of allocatable BTC</span><strong id="range-value">0%</strong></label>
+          <input id="allocation-range" type="range" min="0" max="1000" step="1" value="0" aria-valuetext="0 percent" aria-describedby="capacity-note">
+          <div class="presets" role="group" aria-label="Allocation percentage presets"><button type="button" data-percent="5">5%</button><button type="button" data-percent="10">10%</button><button type="button" data-percent="25">25%</button><button type="button" data-percent="50">50%</button></div>
+          <details class="limits" open><summary>Reserve & fee protection <span>Adjust limits</span></summary>
+            <div class="two-col"><label for="reserve-sats">Protected node reserve <span>sats</span><input id="reserve-sats" value="100000" inputmode="numeric" required></label><label for="fee-sats">Absolute fee cap <span>sats</span><input id="fee-sats" value="1000" inputmode="numeric" required></label></div>
+            <div class="two-col"><label for="fee-bps">Fee share cap <span>basis points</span><input id="fee-bps" value="50" inputmode="numeric" required></label><label for="feerate">Fee urgency<select id="feerate"><option value="slow">Slow</option><option value="normal">Normal</option></select></label></div>
+            <div class="confirmations"><label for="minconf">Minimum confirmations <input id="minconf" value="1" inputmode="numeric" required></label><small>50 bps = 0.5%. Both fee caps apply.</small></div>
+          </details>
+        </fieldset>
+        <p id="amount-warning" class="inline-warning" role="status" hidden></p>
+        <button id="preview" type="submit" class="primary full" disabled>Preview allocation <span aria-hidden="true">→</span></button>
+        <p class="hint">Read-only. No wallet inputs reserved and no BTC sent.</p>
+      </form>
+    </section>
+
+    <section class="card review" aria-labelledby="review-heading">
+      <div class="section-heading"><div><p class="eyebrow">03 / VERIFY & APPROVE</p><h2 id="review-heading">Your allocation plan</h2></div><span id="plan-stage" class="pill subtle">Draft</span></div>
+      <div class="allocation-visual">
+        <div class="ring-wrap"><svg class="ring" viewBox="0 0 140 140" role="img" aria-label="Draft allocation, fee allowance and remaining capacity"><circle class="ring-track" cx="70" cy="70" r="56" pathLength="100"/><circle id="ring-transfer" class="ring-transfer" cx="70" cy="70" r="56" pathLength="100" stroke-dasharray="0 100"/><circle id="ring-fee" class="ring-fee" cx="70" cy="70" r="56" pathLength="100" stroke-dasharray="0 100"/></svg><div class="ring-label"><strong id="ring-percent">0%</strong><span>of capacity</span></div></div>
+        <div class="plan-legend"><div><span class="key available"></span><span>Transfer</span><strong id="draft-transfer">—</strong></div><div><span class="key fee"></span><span id="draft-fee-label">Fee ceiling</span><strong id="draft-fee">—</strong></div><div><span class="key remaining"></span><span>Remaining capacity</span><strong id="draft-remaining">—</strong></div><div class="plan-total"><span>Allocatable after fee allowance</span><strong id="allocatable-sats">—</strong></div></div>
+      </div>
+      <p id="visual-note" class="hint">Draft estimate only. Protected reserve and excluded funds are outside the ring. A server preview and exact transaction review are required.</p>
+      <div class="destination"><span class="destination-icon" aria-hidden="true">↗</span><div><small>DESTINATION / COINSTORE</small><strong id="destination-account">Verified during preview</strong><p id="destination-address" class="mono">No address selected by the browser</p></div></div>
+      <p id="review-empty" class="muted">Preview to verify the exchange account, destination and wallet capacity.</p>
+      <dl id="review-details" class="review-details" hidden></dl>
+      <button id="prepare" type="button" class="secondary full" disabled>Prepare & review exact fee</button>
+      <p class="hint">Preparation reserves inputs, but does not broadcast. Review the final values; percentage sizing can change with the balance.</p>
+      <div id="approval-area" class="approval-area" hidden>
+        <label class="check"><input id="approved" type="checkbox"><span>I verified the exchange account, destination, amount and actual fee. I approve this one real BTC transfer.</span></label>
+        <button id="confirm" class="danger full" type="button" disabled>Approve & send BTC</button><small id="approval-expiry">Approval expires after ten minutes.</small>
+      </div>
+      <div class="actions"><button id="discard" type="button" class="text-button" disabled>Discard preparation</button><button id="check-credit" type="button" class="text-button" disabled>Check exchange credit</button></div>
+      <button id="new-allocation" type="button" class="text-button" disabled>Start a new allocation</button>
+    </section>
+  </div>
+
+  <section class="card activity" aria-labelledby="activity-heading">
+    <div class="section-heading"><div><p class="eyebrow">04 / FOLLOW THE FUNDS</p><h2 id="activity-heading">Settlement & automation</h2></div><span class="pill subtle">No recurring wallet withdrawals</span></div>
+    <ol class="flow" aria-label="Transfer stages"><li id="flow-plan"><span>1</span><div><strong>Plan</strong><small>Preview only</small></div></li><li id="flow-prepare"><span>2</span><div><strong>Prepared</strong><small>Inputs reserved</small></div></li><li id="flow-send"><span>3</span><div><strong>Broadcast</strong><small>Credit not yet proven</small></div></li><li id="flow-credit"><span>4</span><div><strong>Exchange credit</strong><small>Deposit verified</small></div></li></ol>
+    <p id="settlement-note" class="muted">A transaction broadcast is not exchange credit.</p>
+    <p id="funding-note" class="hint">The BTC replenisher and DAMAGE maker retain their existing policies.</p>
+    <dl id="transfer-details" class="review-details"></dl>
+    <details id="diagnostic-section"><summary>Diagnostics & unresolved orders</summary><pre id="diagnostics">Loading…</pre></details>
+  </section>
+  <footer>NODE TREASURY · Admin-only · No API credentials in the browser · Balances do not account for user liabilities · Allocate treasury-owned funds only</footer>
+</main>
+</body></html>

@@ -1,0 +1,736 @@
+openapi: 3.1.0
+info:
+  title: DamageBDD Jabber and ECAI runtime interface
+  version: 0.1.0
+  description: Source implementation, not a live deployment certification. See RUNTIME_API.md.
+    Length checks in Erlang are UTF-8 byte limits, potentially stricter than maxLength.
+    Response objects are deliberately open here; details live in runtime docs. SSE
+    is finite request-state streaming, not model-token streaming.
+security:
+- Bearer: []
+- SessionCookie: []
+paths:
+  /api/jabber/registrations:
+    post:
+      operationId: prepareJabberRegistration
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                localpart:
+                  type: string
+                  pattern: ^[a-z0-9][a-z0-9._-]{2,31}$
+              required:
+              - localpart
+  /api/jabber/transactions:
+    post:
+      operationId: submitJabberTransaction
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      responses:
+        '202':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                intent_id:
+                  type: string
+                  maxLength: 64
+                signed_tx:
+                  type: string
+                  maxLength: 65536
+              required:
+              - intent_id
+              - signed_tx
+  /api/jabber/account:
+    get:
+      operationId: getJabberAccount
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+  /api/jabber/account/intents:
+    post:
+      operationId: prepareJabberLifecycleIntent
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                action:
+                  type: string
+                  enum:
+                  - suspend
+                  - resume
+                  - revoke
+                  - rotate_credentials
+                expected_revision:
+                  type: integer
+                  minimum: 1
+              required:
+              - action
+              - expected_revision
+  /api/jabber/account/sync:
+    post:
+      operationId: requestJabberSync
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      responses:
+        '202':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties: {}
+              required: []
+  /api/jabber/operations/{operation_id}:
+    get:
+      operationId: getJabberOperation
+      parameters:
+      - name: operation_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+  /api/jabber/sessions:
+    post:
+      operationId: issueJabberSession
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+      responses:
+        '201':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties: {}
+              required: []
+  /api/jabber/sessions/{session_id}:
+    delete:
+      operationId: revokeJabberSession
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+  /api/chat/capabilities:
+    get:
+      operationId: getChatCapabilities
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+  /api/chat/conversations:
+    post:
+      operationId: createChatConversation
+      parameters:
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+      responses:
+        '201':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                mode:
+                  type: string
+                  enum:
+                  - knowledge
+                  - chat
+                  - hybrid
+                index_ids:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 128
+                  maxItems: 64
+                title:
+                  type: string
+                  maxLength: 200
+              required:
+              - mode
+  /api/chat/conversations/{conversation_id}:
+    get:
+      operationId: getChatConversation
+      parameters:
+      - name: conversation_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+  /api/chat/conversations/{conversation_id}/messages:
+    post:
+      operationId: submitChatMessage
+      parameters:
+      - name: conversation_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      - name: X-Damage-CSRF
+        in: header
+        schema:
+          type: string
+          enum:
+          - '1'
+        description: Required with cookie authentication, together with an exact matching
+          Origin.
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          minLength: 8
+          maxLength: 128
+      responses:
+        '202':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 8192
+                allow_remote:
+                  type: boolean
+                  default: false
+              required:
+              - text
+  /api/chat/requests/{request_id}:
+    get:
+      operationId: getChatRequest
+      parameters:
+      - name: request_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      responses:
+        '200':
+          description: Operation accepted/completed according to returned status;
+            never infer account readiness from submission.
+          content:
+            application/json:
+              schema:
+                type: object
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+  /api/chat/requests/{request_id}/events:
+    get:
+      operationId: streamChatRequestStates
+      parameters:
+      - name: request_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: X-Damage-Account
+        in: header
+        required: false
+        schema:
+          type: string
+        description: Optional expected owner assertion; never an authentication credential.
+      responses:
+        '200':
+          description: Finite SSE with request state events; reauthorised on publication.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        default:
+          description: Structured error
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                - error
+                properties:
+                  error:
+                    type: object
+                    required:
+                    - code
+                    properties:
+                      code:
+                        type: string
+components:
+  securitySchemes:
+    Bearer:
+      type: http
+      scheme: bearer
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: sessionid

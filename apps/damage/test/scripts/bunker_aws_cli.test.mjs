@@ -174,7 +174,7 @@ test('promotion template requires fresh passing evidence bound to this deploymen
   const reject = mutate => { const data = fixture(); mutate(data); assert.equal(awsAdminCommands(data, NOW).promote, ''); };
   reject(data => { data.evidence = {}; });
   reject(data => { data.health.status = 'failed'; });
-  reject(data => { data.health.completed_at = NOW - 61; });
+  reject(data => { data.health.completed_at = NOW - 3601; });
   reject(data => { data.health.completed_at = NOW + 1; });
   reject(data => { data.evidence.pending.status = 'failed'; });
   reject(data => { data.evidence.pending.completed_at = NOW - 86401; });
@@ -289,4 +289,27 @@ test('copied promotion commands refuse expired or future rehearsal timestamps be
     assert.deepEqual(result.state.versions[BASELINE], ['AWSCURRENT']);
     assert.deepEqual(result.state.versions[TESTED], ['AWSPENDING']);
   }
+});
+
+
+test('promotion remains available through the one-hour health boundary without changing pending proof', () => {
+  const data = fixture();
+  data.health.completed_at = NOW - 3600;
+  const before = JSON.stringify(data.evidence.pending);
+  assert.ok(awsAdminCommands(data, NOW).promote, 'One-hour-old passing health is eligible');
+  assert.equal(awsAdminCommands(data, NOW + 1).promote, '', 'Expired health requires a new observation');
+  assert.equal(JSON.stringify(data.evidence.pending), before, 'Expiry and command generation retain pending evidence');
+});
+
+
+test('copied promotion commands stop when their health observation expires', async () => {
+  const generatedAt = NOW - 3610, data = fixture();
+  data.health.completed_at = generatedAt;
+  data.evidence.pending.completed_at = generatedAt - 10;
+  const command = awsAdminCommands(data, generatedAt).promote;
+  assert.ok(command, 'Health and pending evidence were eligible when copied');
+  const result = await execute(command, {promotion:true});
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Health evidence expired/);
+  assert.equal(result.state.calls.length, 0, 'No AWS operation occurs after the copied health window expires');
 });

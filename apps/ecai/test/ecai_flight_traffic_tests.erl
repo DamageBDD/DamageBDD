@@ -1,0 +1,44 @@
+-module(ecai_flight_traffic_tests).
+-include_lib("eunit/include/eunit.hrl").
+-define(NOW,1794657600).
+row(Id)->[Id,<<"TEST123 ">>,<<"Australia">>,?NOW-8,?NOW-3,151.2,-33.8,10500,false,235,90,0,null,10550,null,false,0].
+packet(Rows)->#{<<"time">>=>?NOW,<<"states">>=>Rows}.
+valid_test()->
+    {ok,D}=ecai_flight_traffic_data:normalize(packet([row(<<"abc123">>)]),?NOW),
+    ?assertEqual(1,maps:get(<<"airborne_observed">>,maps:get(<<"counts">>,D))),
+    [A]=maps:get(<<"aircraft">>,D),?assertEqual(<<"TEST123">>,maps:get(<<"callsign">>,A)),
+    ?assertNot(maps:is_key(<<"destination">>,A)).
+null_position_test()->
+    [I,C,N,T,L,_Lon,Lat|Rest]=row(<<"abc123">>),
+    {ok,D}=ecai_flight_traffic_data:normalize(packet([[I,C,N,T,L,null,Lat|Rest]]),?NOW),
+    ?assertEqual([],maps:get(<<"aircraft">>,D)),
+    ?assertEqual(1,maps:get(<<"airborne_observed">>,maps:get(<<"counts">>,D))).
+null_states_test()->
+    {ok,D}=ecai_flight_traffic_data:normalize(#{<<"time">>=>?NOW,<<"states">>=>null},?NOW),
+    ?assertEqual([],maps:get(<<"aircraft">>,D)).
+malformed_test()->
+    ?assertEqual({error,invalid_provider_schema},ecai_flight_traffic_data:normalize(#{},?NOW)),
+    {ok,D}=ecai_flight_traffic_data:normalize(packet([null,[],#{},[1,2,3]]),?NOW),
+    ?assertEqual([],maps:get(<<"aircraft">>,D)).
+duplicate_test()->
+    {ok,D}=ecai_flight_traffic_data:normalize(packet([row(<<"abc123">>),row(<<"ABC123">>)]),?NOW),
+    ?assertEqual(1,length(maps:get(<<"aircraft">>,D))).
+status_test()->
+    {ok,D}=ecai_flight_traffic_data:normalize(packet([row(<<"abc123">>)]),?NOW),
+    ?assertEqual(<<"live">>,maps:get(<<"status">>,ecai_flight_traffic_data:public(D,undefined,null,?NOW))),
+    ?assertEqual(<<"cached">>,maps:get(<<"status">>,ecai_flight_traffic_data:public(D,undefined,null,?NOW+121))),
+    ?assertEqual(<<"stale">>,maps:get(<<"status">>,ecai_flight_traffic_data:public(D,undefined,null,?NOW+1801))),
+    ?assertEqual(<<"degraded">>,maps:get(<<"status">>,ecai_flight_traffic_data:public(D,provider_timeout,null,?NOW))).
+quota_test()->?assertEqual(7200,ecai_flight_traffic_data:retry_after([{"x-rate-limit-retry-after-seconds","7200"}],900)).
+proxy_origin_test()->
+    ?assert(ecai_flight_origin:allowed(<<"same-origin">>,<<"https://demo.example">>,<<"http">>,<<"internal">>,8080,undefined)),
+    ?assertNot(ecai_flight_origin:allowed(<<"cross-site">>,<<"https://demo.example">>,<<"http">>,<<"internal">>,8080,undefined)),
+    ?assertNot(ecai_flight_origin:allowed(<<"same-site">>,<<"https://evil.example">>,<<"https">>,<<"demo.example">>,443,undefined)).
+explicit_origin_test()->
+    ?assert(ecai_flight_origin:allowed(<<>>,<<"https://demo.example:443">>,<<"http">>,<<"internal">>,8080,<<"https://demo.example">>)),
+    ?assertNot(ecai_flight_origin:allowed(<<"same-origin">>,<<"https://wrong.example">>,<<"http">>,<<"internal">>,8080,<<"https://demo.example">>)),
+    ?assert(ecai_flight_origin:allowed(<<>>,undefined,<<"http">>,<<"internal">>,8080,undefined)).
+invalid_origin_test()->
+    lists:foreach(fun(O)->?assertEqual(error,ecai_flight_origin:origin_key(O)) end,
+        [<<"null">>,<<"file:///tmp/x">>,<<"https://name@demo.example">>,<<"https://demo.example/#fragment">>,
+         <<"https://demo.example?query=1">>,<<"https://demo.example/path">>]).

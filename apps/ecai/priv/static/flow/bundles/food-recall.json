@@ -1,0 +1,85 @@
+{
+  "schema": "ecai.flow.bundle.v1",
+  "version": 1,
+  "runner_version": "flow-fixture-v1",
+  "policy_version": "demo-review-v1",
+  "mode": "sandbox",
+  "patch_kind": "illustrative_fixture_change",
+  "estimated_minutes": 2,
+  "allowed_actions": [
+    "propose_scenario",
+    "challenge",
+    "practice_approve"
+  ],
+  "authority": "none",
+  "id": "food-recall",
+  "mission": "Food Rescue",
+  "title": "Rescue food. Never a recalled lot.",
+  "summary": "A donation list includes an expired lot and a recalled lot. Inspect a small eligibility rule before either can be offered.",
+  "question": "What should happen when recall information is missing or out of date?",
+  "before": "Every lot appears eligible.",
+  "after": "Known recalled and expired lots are excluded.",
+  "fixture_kind": "food",
+  "given": "a synthetic donation list contains recalled and expired lots",
+  "when": "the eligibility rule is applied",
+  "then": "only lots marked neither recalled nor expired are returned",
+  "limitations": [
+    "Recall and expiry flags are synthetic inputs, not verified facts.",
+    "Missing recall data and cold-chain integrity are outside this fixture.",
+    "No donation is dispatched and no food safety decision is authorized."
+  ],
+  "cases": [
+    {
+      "id": "mixed",
+      "name": "Recalled and expired lots are excluded",
+      "input": {
+        "lots": [
+          {
+            "id": "apples",
+            "recalled": false,
+            "expired": false
+          },
+          {
+            "id": "milk",
+            "recalled": true,
+            "expired": false
+          },
+          {
+            "id": "bread",
+            "recalled": false,
+            "expired": true
+          }
+        ]
+      },
+      "expected": [
+        "apples"
+      ]
+    },
+    {
+      "id": "empty",
+      "name": "An empty list stays empty",
+      "input": {
+        "lots": []
+      },
+      "expected": []
+    },
+    {
+      "id": "good",
+      "name": "An eligible lot remains available",
+      "input": {
+        "lots": [
+          {
+            "id": "rice",
+            "recalled": false,
+            "expired": false
+          }
+        ]
+      },
+      "expected": [
+        "rice"
+      ]
+    }
+  ],
+  "patch": "--- fixture/baseline.erl\n+++ fixture/candidate.erl\n@@ -1,2 +1,3 @@\n eligible(Lots) ->\n-    [maps:get(id, L) || L <- Lots].\n+    [maps:get(id, L) || L <- Lots,\n+        not maps:get(recalled, L), not maps:get(expired, L)].\n",
+  "feature": "Feature: Food Rescue sandbox contract\n  Scenario: food-recall\n    Given the ECAI Flow fixture \"food-recall\"\n    When I replay the ECAI Flow fixture\n    Then the ECAI Flow baseline exposes a failure\n    And the ECAI Flow candidate passes its bounded checks\n"
+}

@@ -20,7 +20,7 @@
 start_link() ->
     supervisor:start_link({local, ?MODULE}, ?MODULE, []).
 
-init([]) ->
+damage_jabber_base_init([]) ->
     %% Read configured pools (fallback to [])
     Pools =
         case application:get_env(damage, pools) of
@@ -390,3 +390,16 @@ ecai_logging_specs() ->
         Invalid ->
             erlang:error({invalid_configuration, ecai_log_learning_enabled, Invalid})
     end.
+
+%% DAMAGE_JABBER_INTEGRATION_V1
+damage_mm_original_init(Args) ->
+    case damage_jabber_base_init(Args) of
+        {ok, {Flags, Children}} when is_list(Children) ->
+            {ok, {Flags, Children ++ damage_jabber:child_specs()}};
+        Other ->
+            Other
+    end.
+
+%% DAMAGE_MM_DURABLE_BOOT_V1
+init(Args) ->
+    damage_mm_sup:with_child(damage_mm_original_init(Args)).

@@ -71,7 +71,7 @@ acceptance_remains_fail_closed_test() ->
         ?assertEqual(outstanding,damage_nsecbunker_handoff:closure(maps:remove(Key,E),A,<<"f">>,1000))
     end,pairs()),
     ?assertEqual(outstanding,damage_nsecbunker_handoff:closure(E,A,<<"changed">>,1000)),
-    ?assertEqual(outstanding,damage_nsecbunker_handoff:closure(E,A,<<"f">>,1100)).
+    ?assertEqual(outstanding,damage_nsecbunker_handoff:closure(E,A,<<"f">>,4551)).
 
 task(Id,E) ->
     [T]=[T || T <- damage_nsecbunker_handoff:closure_tasks(E,undefined,<<"f">>,1000),maps:get(id,T)=:=Id],

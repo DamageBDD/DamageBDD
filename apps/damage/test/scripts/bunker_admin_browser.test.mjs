@@ -146,14 +146,22 @@ test('guided navigation, explicit actions, acceptance/export and mobile layout',
     ];
     const now=Math.floor(Date.now()/1000);
     const testedVersion='<img src=x onerror="window.versionInjected=true">';
+    state.health.fingerprint='current-runtime';
     state.evidence={
       pending:{status:'passed',completed_at:now,recovery:{secret_provenance:{baseline_version_id:'baseline-current-001',version_id:testedVersion}}},
       recovery:{status:'passed',completed_at:now,recovery:{secret_provenance:{version_id:'promoted-current-002'}}},
       restart:{status:'passed',completed_at:now,active_secret_version:'restarted-version-002'},
-      verify:{status:'passed',completed_at:now,sha256:'c'.repeat(64),exchanges:[]}
+      verify:{status:'passed',completed_at:now-3601,fingerprint:'current-runtime',sha256:'c'.repeat(64),exchanges:[]},
+      progress:{schema_version:1,action:'progress',status:'passed',completed_at:now,valid_until:now+3600,
+        report_sha256:'c'.repeat(64),fingerprint:'current-runtime'}
     };
     await page.locator('#bunker-details').getByRole('button',{name:'Check health',exact:true}).click();
     await page.waitForFunction(()=>document.querySelector('#bunker-checks').textContent.includes('<img'));
+    assert.equal(await page.locator('#bunker-summary article').nth(1).locator('strong').textContent(),'passed',
+      'A valid server progress lease keeps the original signing report eligible');
+    assert.equal(state.evidence.verify.completed_at,now-3601,'Rendering does not rewrite observation time');
+    assert.match(await page.locator('#bunker-summary article').nth(1).locator('small').textContent(),/eligible until/);
+    assert.ok(JSON.parse(await page.locator('#bunker-report-detail').textContent()).eligible_until);
     assert.equal(await page.evaluate(()=>window.injected),undefined);
     assert.equal(await page.locator('#bunker-checks img').count(),0);
     assert.match(await page.locator('#bunker-checks tr').first().textContent(), /No corrective action/);
@@ -164,6 +172,17 @@ test('guided navigation, explicit actions, acceptance/export and mobile layout',
     for(const value of ['baseline-current-001',testedVersion,'promoted-current-002','restarted-version-002','c'.repeat(64)]) assert.ok(versions.includes(value));
     assert.equal(await page.locator('#bunker-version-evidence img').count(),0);
     assert.equal(await page.evaluate(()=>window.versionInjected),undefined);
+    // An old failed health report retains its failure, while its old passing
+    // subchecks must not be presented as fresh observations.
+    state.health.status='failed';state.health.completed_at=now-3601;
+    await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(()=>document.querySelector('#bunker-checks tr:first-child [data-status="stale"]'));
+    assert.equal(await page.locator('#bunker-checks tr').nth(1).locator('[data-status="failed"]').count(),1);
+    assert.equal(await page.locator('#bunker-live-status').textContent(),'Needs attention');
+    state.health.status='passed';state.health.completed_at=now;
+    await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+    await page.waitForFunction(()=>document.querySelector('#bunker-checks tr:first-child [data-status="passed"]'));
+
     if(process.env.BUNKER_QA_DIR){await page.getByRole('button',{name:'Overview',exact:true}).click();await page.screenshot({path:`${process.env.BUNKER_QA_DIR}/bunker-desktop.png`,fullPage:true});}
     await page.setViewportSize({width:390,height:844});
     await page.getByRole('button',{name:'Setup',exact:true}).click();
@@ -300,7 +319,7 @@ test('AWS command copy requires current evidence and never performs an AWS opera
     await page.getByRole('button',{name:'Recovery & handover',exact:true}).click();
 
     const invalidReports=[
-      ['failed',{status:'failed'}],['stale',{completed_at:now-86401}],
+      ['failed',{status:'failed'}],['old failure',{status:'failed',reason:'aws_retrieval_failed',completed_at:now-86401}],['stale',{completed_at:now-86401}],
       ['fingerprint mismatch',{fingerprint:'another-fingerprint'}],['target mismatch',{target:'another-deployment'}],
       ['short version ID',{recovery:{secret_provenance:{baseline_version_id:baseline,version_id:'short'}}}],
       ['same version IDs',{recovery:{secret_provenance:{baseline_version_id:baseline,version_id:baseline}}}]
@@ -308,8 +327,13 @@ test('AWS command copy requires current evidence and never performs an AWS opera
     for(const [reason,patch] of invalidReports) {
       state.evidence.pending={...passingPending(),...patch}; await refresh();
       assert.equal(await copy('promote').isDisabled(),true,`Promotion must be disabled: ${reason}`);
+      if(reason==='old failure') {
+        const row=page.locator('.bunker-maintenance-result').filter({hasText:'AWSPENDING rehearsal'});
+        assert.equal(await row.locator('[data-status="failed"]').count(),1,'Old failures remain visible');
+        assert.match(await row.textContent(),/aws retrieval failed/);
+      }
     }
-    state.evidence.pending=passingPending();state.health.completed_at=now-61;await refresh();
+    state.evidence.pending=passingPending();state.health.completed_at=now-3601;await refresh();
     assert.equal(await copy('promote').isDisabled(),true,'Promotion requires fresh health');
     state.health.completed_at=now;state.health.status='failed';await refresh();
     assert.equal(await copy('promote').isDisabled(),true,'Promotion requires passing health');
@@ -459,7 +483,7 @@ test('single guided handover resumes from evidence and refreshes health before a
     await run('restart',true);await expectNext('Review acceptance');
     // The final health refresh is part of explicit acceptance, so a stale health
     // observation should not force another manual navigation loop.
-    state.health.completed_at=now()-61;state.health_stale=true;task('current_controls','stale');state.closure='outstanding';
+    state.health.completed_at=now()-3601;state.health_stale=true;task('current_controls','stale');state.closure='outstanding';
     await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
     await page.waitForFunction(()=>document.querySelector('#bunker-summary').textContent.includes('stale'));
     await expectNext('Review acceptance');await main.click();

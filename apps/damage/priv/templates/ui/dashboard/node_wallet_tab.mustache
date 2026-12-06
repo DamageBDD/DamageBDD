@@ -1,0 +1,265 @@
+<!-- -*- mode: html -*- -->
+<section class="workspace-page node-wallet-workspace" aria-labelledby="node-wallet-heading" data-node-wallet-root>
+  <div class="workspace-heading node-wallet-heading">
+    <div>
+      <p class="workspace-eyebrow">NODE ADMINISTRATION · CORE LIGHTNING WALLET</p>
+      <h1 id="node-wallet-heading">Node wallet</h1>
+      <p>Receive and send Bitcoin through this node with explicit reviews, truthful status, and inspectable CLN evidence.</p>
+    </div>
+    <div class="node-wallet-heading-actions">
+      <span id="node-wallet-state" class="node-wallet-state" data-state="loading" role="status" aria-live="polite">
+        <span class="node-wallet-state-dot" aria-hidden="true"></span>
+        <span id="node-wallet-state-label">Checking Core Lightning…</span>
+      </span>
+      <button id="node-wallet-refresh" class="workspace-button workspace-primary" type="button">Refresh wallet</button>
+    </div>
+  </div>
+
+  <div id="node-wallet-notice" class="node-wallet-notice" data-tone="info" role="status" aria-live="polite">
+    Loading a fresh CLN snapshot. Unknown values remain unknown until the node reports them.
+  </div>
+
+  <div class="node-wallet-observation" aria-label="Wallet observation details">
+    <span><strong>Observed:</strong> <time id="node-wallet-observed-at">Not yet</time></span>
+    <span><strong>Node:</strong> <span id="node-wallet-node-name">—</span></span>
+    <span><strong>Network:</strong> <span id="node-wallet-network">—</span></span>
+    <span><strong>Block:</strong> <span id="node-wallet-blockheight">—</span></span>
+    <span><strong>Channels:</strong> <span id="node-wallet-channel-count">—</span></span>
+  </div>
+
+  <div class="node-wallet-kpis" aria-label="Node wallet balances">
+    <article class="workspace-card node-wallet-kpi">
+      <span>On-chain spendable</span>
+      <strong id="node-wallet-onchain-spendable">—</strong>
+      <small id="node-wallet-onchain-note">Confirmed, unreserved CLN outputs</small>
+    </article>
+    <article class="workspace-card node-wallet-kpi">
+      <span>On-chain pending / reserved</span>
+      <strong id="node-wallet-onchain-pending">—</strong>
+      <small>Never merged into spendable balance</small>
+    </article>
+    <article class="workspace-card node-wallet-kpi">
+      <span>Lightning sendable</span>
+      <strong id="node-wallet-lightning-spendable">—</strong>
+      <small id="node-wallet-lightning-spendable-note">Sum of channel spendable_msat</small>
+    </article>
+    <article class="workspace-card node-wallet-kpi">
+      <span>Lightning receivable</span>
+      <strong id="node-wallet-lightning-receivable">—</strong>
+      <small id="node-wallet-lightning-receivable-note">Sum of channel receivable_msat</small>
+    </article>
+  </div>
+
+  <div class="node-wallet-tabs" role="tablist" aria-label="Node wallet modes">
+    <button id="node-wallet-tab-receive" class="node-wallet-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="node-wallet-panel-receive" tabindex="0" data-node-wallet-tab="receive">Receive</button>
+    <button id="node-wallet-tab-send" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-send" tabindex="-1" data-node-wallet-tab="send">Send</button>
+    <button id="node-wallet-tab-activity" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-activity" tabindex="-1" data-node-wallet-tab="activity">Activity</button>
+    <button id="node-wallet-tab-inspect" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-inspect" tabindex="-1" data-node-wallet-tab="inspect">Inspect</button>
+  </div>
+
+  <section id="node-wallet-panel-receive" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-receive" data-node-wallet-panel="receive">
+    <div class="node-wallet-grid node-wallet-grid-two">
+      <article class="workspace-card node-wallet-card" aria-labelledby="node-wallet-receive-lightning-heading">
+        <div class="node-wallet-card-heading">
+          <div>
+            <p class="node-wallet-kicker">LIGHTNING</p>
+            <h2 id="node-wallet-receive-lightning-heading">Create receive invoice</h2>
+            <p>Generate a fixed-amount BOLT11 invoice from Core Lightning. Capacity warnings stay visible.</p>
+          </div>
+          <span class="node-wallet-capability" id="node-wallet-capability-receive-lightning">Checking…</span>
+        </div>
+
+        <form id="node-wallet-invoice-form" class="node-wallet-form" novalidate>
+          <div class="node-wallet-form-grid">
+            <label for="node-wallet-invoice-amount">
+              <span>Amount</span>
+              <span class="node-wallet-input-with-unit"><input id="node-wallet-invoice-amount" name="amount_sats" type="number" inputmode="numeric" min="1" step="1" required autocomplete="off"><span>sats</span></span>
+            </label>
+            <label for="node-wallet-invoice-expiry">
+              <span>Expires after</span>
+              <select id="node-wallet-invoice-expiry" name="expiry_seconds">
+                <option value="900">15 minutes</option>
+                <option value="3600" selected>1 hour</option>
+                <option value="21600">6 hours</option>
+                <option value="86400">24 hours</option>
+              </select>
+            </label>
+          </div>
+          <label for="node-wallet-invoice-description">
+            <span>Description</span>
+            <input id="node-wallet-invoice-description" name="description" maxlength="2048" value="DamageBDD node wallet receive" autocomplete="off">
+          </label>
+          <p class="node-wallet-help">The amount and description are encoded into the invoice. Share the BOLT11 only with the payer.</p>
+          <button id="node-wallet-create-invoice" class="workspace-button workspace-primary" type="submit">Create invoice</button>
+        </form>
+
+        <div id="node-wallet-invoice-result" class="node-wallet-result" hidden aria-live="polite">
+          <div id="node-wallet-invoice-qr" class="node-wallet-qr" role="img" aria-label="QR code for the generated Lightning invoice"></div>
+          <div class="node-wallet-result-content">
+            <span class="node-wallet-result-label">BOLT11 invoice</span>
+            <textarea id="node-wallet-invoice-bolt11" rows="5" readonly spellcheck="false"></textarea>
+            <div class="node-wallet-actions">
+              <button class="workspace-button" type="button" data-node-wallet-copy-target="node-wallet-invoice-bolt11">Copy invoice</button>
+              <button id="node-wallet-refresh-invoice-status" class="workspace-button" type="button">Refresh activity</button>
+            </div>
+            <div id="node-wallet-invoice-warnings" class="node-wallet-warning-list"></div>
+          </div>
+        </div>
+      </article>
+
+      <article class="workspace-card node-wallet-card" aria-labelledby="node-wallet-receive-onchain-heading">
+        <div class="node-wallet-card-heading">
+          <div>
+            <p class="node-wallet-kicker">BITCOIN L1</p>
+            <h2 id="node-wallet-receive-onchain-heading">Generate receive address</h2>
+            <p>Create a fresh address from the CLN internal wallet. Native SegWit is recommended for broad signing compatibility.</p>
+          </div>
+          <span class="node-wallet-capability" id="node-wallet-capability-receive-onchain">Checking…</span>
+        </div>
+
+        <form id="node-wallet-address-form" class="node-wallet-form" novalidate>
+          <label for="node-wallet-address-type">
+            <span>Address type</span>
+            <select id="node-wallet-address-type" name="address_type">
+              <option value="bech32" selected>Native SegWit — bc1q… (recommended)</option>
+              <option value="p2tr">Taproot — bc1p…</option>
+              <option value="all">Return both available types</option>
+            </select>
+          </label>
+          <p class="node-wallet-help">Use <strong>bc1q</strong> when an exchange requires CLN <code>signmessagewithkey</code>. Taproot receiving works, but that signer may reject bc1p addresses.</p>
+          <button id="node-wallet-generate-address" class="workspace-button workspace-primary" type="submit">Generate fresh address</button>
+        </form>
+
+        <div id="node-wallet-address-result" class="node-wallet-result node-wallet-address-result" hidden aria-live="polite">
+          <div id="node-wallet-address-qr" class="node-wallet-qr" role="img" aria-label="QR code for the generated Bitcoin address"></div>
+          <div class="node-wallet-result-content">
+            <span class="node-wallet-result-label">Receive address</span>
+            <input id="node-wallet-address-value" readonly spellcheck="false">
+            <div class="node-wallet-actions">
+              <button class="workspace-button" type="button" data-node-wallet-copy-target="node-wallet-address-value">Copy address</button>
+            </div>
+            <p id="node-wallet-address-note" class="node-wallet-help"></p>
+          </div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section id="node-wallet-panel-send" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-send" data-node-wallet-panel="send" hidden>
+    <div class="node-wallet-send-warning" role="note">
+      <strong>Spend controls:</strong> a payment or withdrawal is never submitted from pasted input alone. Decode or review it, confirm the exact details, then send once. An uncertain result must be inspected before any retry.
+    </div>
+
+    <div class="node-wallet-grid node-wallet-grid-two">
+      <article class="workspace-card node-wallet-card" aria-labelledby="node-wallet-send-lightning-heading">
+        <div class="node-wallet-card-heading">
+          <div>
+            <p class="node-wallet-kicker">LIGHTNING</p>
+            <h2 id="node-wallet-send-lightning-heading">Pay a BOLT11 invoice</h2>
+            <p>The server decodes it again, checks expiry and payment hash, then reconciles duplicates with listpays before xpay.</p>
+          </div>
+          <span class="node-wallet-capability" id="node-wallet-capability-send-lightning">Checking…</span>
+        </div>
+
+        <form id="node-wallet-decode-form" class="node-wallet-form" novalidate>
+          <label for="node-wallet-send-invoice">
+            <span>Lightning invoice</span>
+            <textarea id="node-wallet-send-invoice" rows="5" maxlength="8192" required spellcheck="false" placeholder="lnbc…"></textarea>
+          </label>
+          <label id="node-wallet-send-amount-wrap" for="node-wallet-send-amount" hidden>
+            <span>Amount for amountless invoice</span>
+            <span class="node-wallet-input-with-unit"><input id="node-wallet-send-amount" type="number" inputmode="numeric" min="1" step="1" autocomplete="off"><span>sats</span></span>
+          </label>
+          <div class="node-wallet-form-grid node-wallet-form-grid-three">
+            <label for="node-wallet-maxfee"><span>Maximum fee</span><span class="node-wallet-input-with-unit"><input id="node-wallet-maxfee" type="number" min="0" step="1" value="10"><span>sats</span></span></label>
+            <label for="node-wallet-retry-for"><span>Retry window</span><span class="node-wallet-input-with-unit"><input id="node-wallet-retry-for" type="number" min="1" max="300" value="60"><span>sec</span></span></label>
+            <label for="node-wallet-maxdelay"><span>Maximum delay</span><span class="node-wallet-input-with-unit"><input id="node-wallet-maxdelay" type="number" min="1" max="2016" value="144"><span>blocks</span></span></label>
+          </div>
+          <button id="node-wallet-decode-invoice" class="workspace-button workspace-primary" type="submit">Decode and review</button>
+        </form>
+
+        <div id="node-wallet-payment-review" class="node-wallet-review" hidden aria-live="polite">
+          <h3>Payment review</h3>
+          <dl id="node-wallet-payment-review-list" class="node-wallet-review-list"></dl>
+          <details class="node-wallet-details"><summary>Decoded CLN evidence</summary><pre id="node-wallet-payment-decode-json"></pre></details>
+          <label class="node-wallet-confirm" for="node-wallet-payment-confirm">
+            <input id="node-wallet-payment-confirm" type="checkbox">
+            <span>I verified the destination, amount, expiry and maximum fee shown above.</span>
+          </label>
+          <button id="node-wallet-pay" class="workspace-button workspace-danger" type="button" disabled>Send Lightning payment</button>
+        </div>
+
+        <div id="node-wallet-payment-receipt" class="node-wallet-receipt" hidden aria-live="assertive"></div>
+      </article>
+
+      <article class="workspace-card node-wallet-card" aria-labelledby="node-wallet-send-onchain-heading">
+        <div class="node-wallet-card-heading">
+          <div>
+            <p class="node-wallet-kicker">BITCOIN L1</p>
+            <h2 id="node-wallet-send-onchain-heading">Send on-chain</h2>
+            <p>Broadcast a withdrawal from CLN’s internal on-chain wallet with an explicit fee policy and confirmation threshold.</p>
+          </div>
+          <span class="node-wallet-capability" id="node-wallet-capability-send-onchain">Checking…</span>
+        </div>
+
+        <form id="node-wallet-withdraw-review-form" class="node-wallet-form" novalidate>
+          <label for="node-wallet-withdraw-destination"><span>Bitcoin destination</span><input id="node-wallet-withdraw-destination" required maxlength="128" spellcheck="false" autocomplete="off" placeholder="bc1q… or bc1p…"></label>
+          <div class="node-wallet-form-grid">
+            <label for="node-wallet-withdraw-amount">
+              <span>Amount</span>
+              <span class="node-wallet-input-with-unit"><input id="node-wallet-withdraw-amount" type="number" inputmode="numeric" min="1" step="1" required autocomplete="off"><span>sats</span></span>
+            </label>
+            <label class="node-wallet-check-option" for="node-wallet-withdraw-all"><span>Amount policy</span><span><input id="node-wallet-withdraw-all" type="checkbox"> Send all available on-chain funds</span></label>
+          </div>
+          <div class="node-wallet-form-grid">
+            <label for="node-wallet-withdraw-feerate"><span>Fee policy</span><select id="node-wallet-withdraw-feerate"><option value="urgent">Urgent</option><option value="normal" selected>Normal</option><option value="slow">Slow</option><option value="minimum">Minimum</option></select></label>
+            <label for="node-wallet-withdraw-minconf"><span>Minimum confirmations</span><input id="node-wallet-withdraw-minconf" type="number" min="0" max="1000" value="1"></label>
+          </div>
+          <p class="node-wallet-help">“Send all” lets CLN subtract the chosen network fee. Otherwise the entered amount is the output amount in sats.</p>
+          <button id="node-wallet-review-withdrawal" class="workspace-button workspace-primary" type="submit">Review withdrawal</button>
+        </form>
+
+        <div id="node-wallet-withdrawal-review" class="node-wallet-review" hidden aria-live="polite">
+          <h3>Withdrawal review</h3>
+          <dl id="node-wallet-withdrawal-review-list" class="node-wallet-review-list"></dl>
+          <label class="node-wallet-confirm" for="node-wallet-withdrawal-confirm">
+            <input id="node-wallet-withdrawal-confirm" type="checkbox">
+            <span>I verified the full Bitcoin address, amount policy, fee policy and confirmation threshold.</span>
+          </label>
+          <button id="node-wallet-withdraw" class="workspace-button workspace-danger" type="button" disabled>Broadcast withdrawal</button>
+        </div>
+
+        <div id="node-wallet-withdrawal-receipt" class="node-wallet-receipt" hidden aria-live="assertive"></div>
+      </article>
+    </div>
+  </section>
+
+  <section id="node-wallet-panel-activity" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-activity" data-node-wallet-panel="activity" hidden>
+    <div class="node-wallet-panel-heading">
+      <div><h2>Wallet activity</h2><p>CLN-native records are kept separate so an unavailable source never masquerades as an empty ledger.</p></div>
+      <div class="node-wallet-actions">
+        <label for="node-wallet-activity-limit"><span class="sr-only">Recent rows</span><select id="node-wallet-activity-limit"><option value="25">25 rows</option><option value="50" selected>50 rows</option><option value="100">100 rows</option></select></label>
+        <button id="node-wallet-refresh-activity" class="workspace-button" type="button">Refresh activity</button>
+      </div>
+    </div>
+    <div id="node-wallet-activity-status" class="node-wallet-source-strip" aria-live="polite"></div>
+    <div class="node-wallet-activity-stack">
+      <article class="workspace-card node-wallet-card"><div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">BITCOIN L1</p><h3>Tracked wallet transactions</h3><p>Deposits, withdrawals and channel-related transactions returned by listtransactions.</p></div></div><div id="node-wallet-onchain-activity" class="node-wallet-table-wrap"><div class="admin-loading">Open Activity to load records.</div></div></article>
+      <article class="workspace-card node-wallet-card"><div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">LIGHTNING OUT</p><h3>Outgoing payments</h3><p>Final and pending payment state returned by listpays.</p></div></div><div id="node-wallet-payment-activity" class="node-wallet-table-wrap"><div class="admin-loading">Open Activity to load records.</div></div></article>
+      <article class="workspace-card node-wallet-card"><div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">LIGHTNING IN</p><h3>Incoming invoices</h3><p>Created, paid and expired invoices returned by listinvoices.</p></div></div><div id="node-wallet-invoice-activity" class="node-wallet-table-wrap"><div class="admin-loading">Open Activity to load records.</div></div></article>
+    </div>
+  </section>
+
+  <section id="node-wallet-panel-inspect" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-inspect" data-node-wallet-panel="inspect" hidden>
+    <div class="node-wallet-panel-heading">
+      <div><h2>Operator evidence</h2><p>Inspect source health, the exact observed snapshot, and the latest operation receipt without relying on rendered totals.</p></div>
+      <button id="node-wallet-copy-inspection" class="workspace-button" type="button">Copy inspection bundle</button>
+    </div>
+    <div id="node-wallet-source-health" class="node-wallet-source-health" aria-live="polite"></div>
+    <div class="node-wallet-grid node-wallet-grid-two">
+      <article class="workspace-card node-wallet-card"><div class="node-wallet-card-heading"><div><h3>Latest CLN snapshot</h3><p>Status, balances, capability gates and raw source responses.</p></div></div><pre id="node-wallet-summary-json" class="node-wallet-json">No snapshot loaded.</pre></article>
+      <article class="workspace-card node-wallet-card"><div class="node-wallet-card-heading"><div><h3>Latest operation receipt</h3><p>Payment reconciliation or withdrawal transaction evidence from this browser session.</p></div></div><pre id="node-wallet-receipt-json" class="node-wallet-json">No operation submitted.</pre></article>
+    </div>
+    <article class="workspace-card node-wallet-card node-wallet-inspect-activity"><div class="node-wallet-card-heading"><div><h3>Latest activity response</h3><p>Raw listtransactions, listpays and listinvoices response bundle.</p></div></div><pre id="node-wallet-activity-json" class="node-wallet-json">Activity has not been loaded.</pre></article>
+  </section>
+</section>

@@ -1,0 +1,203 @@
+-module(control_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+control_test_() ->
+    {foreach, fun setup/0, fun cleanup/1, [
+        fun startup_response_is_not_a_user_command/0,
+        fun command_number_distinguishes_same_timestamp_responses/0,
+        fun ordinary_output_is_collected_and_notifications_ignored/0,
+        fun error_frame_finishes_command_and_preserves_error_text/0,
+        fun chunked_crlf_stream_is_reassembled/0,
+        fun native_bootstrap_arguments_are_explicit/0,
+        fun attach_arguments_do_not_create_an_unnamed_session/0,
+        fun startup_timeout_releases_readiness_waiter/0,
+        fun embedded_command_delimiter_is_rejected/0,
+        fun unlinked_controller_closes_when_owner_dies/0,
+        fun command_timeout_finishes_and_closes_transport/0,
+        fun native_exit_releases_pending_caller/0,
+        fun oversized_line_is_bounded/0,
+        fun oversized_response_is_bounded/0
+    ]}.
+
+setup() ->
+    Root = os:getenv("TMUX_ISOLATED_TMP"),
+    Dir = filename:join(Root, "control-" ++ integer_to_list(erlang:unique_integer([positive]))),
+    ok = filelib:ensure_dir(filename:join(Dir, "placeholder")),
+    Keys = ["TMUX_CONTROL_FIXTURE_ARGV", "TMUX_CONTROL_FIXTURE_MODE"],
+    Original = [{Key, os:getenv(Key)} || Key <- Keys],
+    os:putenv("TMUX_CONTROL_FIXTURE_ARGV", filename:join(Dir, "argv")),
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "normal"),
+    Original.
+
+cleanup(Original) ->
+    lists:foreach(fun
+        ({Key, false}) -> os:unsetenv(Key);
+        ({Key, Value}) -> os:putenv(Key, Value)
+    end, Original).
+
+startup_response_is_not_a_user_command() ->
+    with_control(#{}, fun(Pid) ->
+        %% Deliberately do not await_ready: the queued call must not consume
+        %% the delayed initial attach/new-session response.
+        ?assertEqual({ok, #{stdout => [<<"first-user-command">>], stderr => []}},
+                     tmux_control:cmd(Pid, "first-user-command", 2000))
+    end).
+
+command_number_distinguishes_same_timestamp_responses() ->
+    with_control(#{}, fun(Pid) ->
+        lists:foreach(fun(Number) ->
+            Command = <<"command-", (integer_to_binary(Number))/binary>>,
+            ?assertEqual({ok, #{stdout => [Command], stderr => []}},
+                         tmux_control:cmd(Pid, Command, 2000))
+        end, lists:seq(1, 12))
+    end).
+
+ordinary_output_is_collected_and_notifications_ignored() ->
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual({ok, #{stdout => [<<"plain-result">>], stderr => []}},
+                     tmux_control:cmd(Pid, "fixture-async", 2000))
+    end).
+
+error_frame_finishes_command_and_preserves_error_text() ->
+    with_control(#{}, fun(Pid) ->
+        Reply = tmux_control:cmd(Pid, "fixture-error", 1000),
+        ?assertMatch({error, _, _}, Reply),
+        {error, _, Output} = Reply,
+        Lines = maps:get(stdout, Output, []) ++ maps:get(stderr, Output, []),
+        ?assert(lists:member(<<"can't find session: missing">>, Lines)),
+        ?assertMatch({ok, _}, tmux_control:cmd(Pid, "after-error", 1000))
+    end).
+
+chunked_crlf_stream_is_reassembled() ->
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual({ok, #{stdout => [<<"chunk-one">>, <<"chunk-two">>], stderr => []}},
+                     tmux_control:cmd(Pid, "fixture-chunk", 2000))
+    end).
+
+native_bootstrap_arguments_are_explicit() ->
+    with_control(#{bootstrap_session => "named-session", bootstrap_window => "first window",
+                   bootstrap_directory => "/tmp/directory with space",
+                   bootstrap_command => "printf 'ready'", environment => #{"DISPLAY" => ":1"}},
+      fun(Pid) ->
+        ?assertMatch({ok, _}, tmux_control:cmd(Pid, "ready", 2000)),
+        Args = captured_args(),
+        ?assert(lists:member(<<"-C">>, Args)),
+        ?assert(lists:member(<<"new-session">>, Args)),
+        ?assertEqual(<<"named-session">>, following(<<"-s">>, Args)),
+        ?assertEqual(<<"first window">>, following(<<"-n">>, Args)),
+        ?assertEqual(<<"/tmp/directory with space">>, following(<<"-c">>, Args)),
+        ?assert(lists:member(<<"printf 'ready'">>, Args)),
+        ?assertEqual(<<"DISPLAY=:1">>, following(<<"-e">>, Args)),
+        ?assert(lists:member(<<"-A">>, Args)),
+        ?assert(lists:member(<<"-E">>, Args)),
+        ?assertNot(lists:member(<<"-d">>, Args)),
+        ?assertNot(lists:member(<<"-L">>, Args)),
+        ?assertEqual(<<"/tmp/control fixture/socket">>, following(<<"-S">>, Args))
+      end).
+
+attach_arguments_do_not_create_an_unnamed_session() ->
+    with_control(#{session => "existing-session"}, fun(Pid) ->
+        ?assertMatch({ok, _}, tmux_control:cmd(Pid, "ready", 2000)),
+        Args = captured_args(),
+        ?assert(lists:member(<<"attach-session">>, Args)),
+        ?assert(lists:member(<<"-E">>, Args)),
+        ?assertNot(lists:member(<<"new-session">>, Args)),
+        ?assertEqual(<<"existing-session">>, following(<<"-t">>, Args))
+    end).
+
+startup_timeout_releases_readiness_waiter() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "no-startup"),
+    with_control(#{startup_timeout_ms => 80}, fun(Pid) ->
+        ?assertEqual({error, startup_timeout}, tmux_control:await_ready(Pid, 500)),
+        await_dead(Pid)
+    end).
+
+embedded_command_delimiter_is_rejected() ->
+    with_control(#{}, fun(Pid) ->
+        ?assertMatch({error, invalid_command, _},
+                     tmux_control:cmd(Pid, <<"first\nsecond">>, 1000)),
+        ?assertEqual({ok, #{stdout => [<<"still-one-command">>], stderr => []}},
+                     tmux_control:cmd(Pid, "still-one-command", 1000))
+    end).
+
+unlinked_controller_closes_when_owner_dies() ->
+    Parent = self(),
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        {ok, Ctl} = tmux_control:start(base_options()),
+        ok = tmux_control:await_ready(Ctl, 1000),
+        Parent ! {owner_controller, self(), Ctl},
+        receive crash -> exit(simulated_owner_failure) end
+    end),
+    Pid = receive
+        {owner_controller, Owner, Ctl} -> Ctl;
+        {'DOWN', OwnerRef, process, Owner, Why} -> error({owner_start_failed, Why})
+    after 2000 -> error(owner_did_not_start_controller) end,
+    try
+        {links, Links} = process_info(Pid, links),
+        ?assertNot(lists:member(Owner, Links)),
+        Ref = monitor(process, Pid),
+        Owner ! crash,
+        receive {'DOWN', OwnerRef, process, Owner, simulated_owner_failure} -> ok
+        after 1000 -> error(owner_did_not_die) end,
+        receive {'DOWN', Ref, process, Pid, _} -> ok
+        after 1000 -> error(controller_leaked_after_owner_death) end
+    after
+        exit(Owner, kill),
+        tmux_control:stop(Pid)
+    end.
+
+command_timeout_finishes_and_closes_transport() ->
+    with_control(#{}, fun(Pid) ->
+        Started = erlang:monotonic_time(millisecond),
+        ?assertMatch({error, _, _}, tmux_control:cmd(Pid, "fixture-timeout", 100)),
+        ?assert(erlang:monotonic_time(millisecond) - Started < 1000),
+        await_dead(Pid)
+    end).
+
+native_exit_releases_pending_caller() ->
+    with_control(#{}, fun(Pid) ->
+        ?assertMatch({error, _, _}, tmux_control:cmd(Pid, "fixture-exit", 1000)),
+        await_dead(Pid)
+    end).
+
+oversized_line_is_bounded() ->
+    with_control(#{}, fun(Pid) ->
+        ?assertMatch({error, output_too_large, _}, tmux_control:cmd(Pid, "fixture-oversize", 1000)),
+        await_dead(Pid)
+    end).
+
+oversized_response_is_bounded() ->
+    with_control(#{}, fun(Pid) ->
+        ?assertMatch({error, output_too_large, _}, tmux_control:cmd(Pid, "fixture-output-bound", 1000)),
+        await_dead(Pid)
+    end).
+
+with_control(Overrides, Test) ->
+    Options = maps:merge(base_options(), Overrides),
+    {ok, Pid} = tmux_control:start_link(Options),
+    unlink(Pid),
+    try Test(Pid)
+    after
+        Ref = monitor(process, Pid),
+        tmux_control:stop(Pid),
+        receive {'DOWN', Ref, process, Pid, _} -> ok
+        after 1000 -> exit(Pid, kill), demonitor(Ref, [flush]) end
+    end.
+
+base_options() ->
+    #{tmux_path => os:getenv("TMUX_CONTROL_FIXTURE_SCRIPT"),
+      socket_path => "/tmp/control fixture/socket",
+      config_file => "/tmp/control fixture/tmux.conf"}.
+
+captured_args() ->
+    {ok, Binary} = file:read_file(os:getenv("TMUX_CONTROL_FIXTURE_ARGV")),
+    binary:split(Binary, <<0>>, [global]).
+
+following(Key, [Key, Value | _]) -> Value;
+following(Key, [_ | Rest]) -> following(Key, Rest);
+following(Key, []) -> error({missing_native_argument, Key}).
+
+await_dead(Pid) ->
+    Ref = monitor(process, Pid),
+    receive {'DOWN', Ref, process, Pid, _} -> ok
+    after 1000 -> error(controller_remained_alive_after_failed_transport) end.

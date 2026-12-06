@@ -1,0 +1,13 @@
+.dart_tool/
+.flutter-plugins*
+build/
+coverage/
+*.iml
+.idea/
+# Generated with tool/bootstrap.py. Commit reviewed host projects for a release.
+android/
+ios/
+linux/
+macos/
+windows/
+.metadata

@@ -1,0 +1,6 @@
+/* Same-origin account/node services remain isolated behind their normal auth handlers. */
+.dashboard-exchange-panel{padding:0!important;min-width:0}
+.dashboard-exchange-panel .dashboard-service-frame{width:100%;min-height:640px;display:block;border:0;background:transparent}
+.dashboard-exchange-panel .dashboard-embed-fallback{margin:8px 12px 24px;font-size:12px;color:var(--muted,#8fa3b8)}
+.dashboard-exchange-panel .dashboard-embed-fallback a{color:inherit;text-decoration:underline}
+@media(max-width:800px){.dashboard-exchange-panel .dashboard-service-frame{min-height:720px}}

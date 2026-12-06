@@ -96,6 +96,8 @@ get_trails() ->
     Handlers =
         [
             ecai_api,
+            ecai_flight_http,
+            ecai_external_services_http,
             damage_agent_http,
             damage_bdd_routing_http,
             damage_bdd_http,
@@ -115,6 +117,7 @@ get_trails() ->
             ecai_wikimedia_http,
             ecai_knowledge_http,
             ecai_yelp_admin,
+            ecai_flow_http,
             ecai_dashboard,
             ecai_chat_http_handler,
             ecai_voice_notes_http

@@ -17,6 +17,8 @@
 -export([credit_settled_topup/5]).
 -export([ledger_events/2, ledger_events/3]).
 -export([
+    plan_user_ledger/1,
+    initialize_user_ledger/1,
     migrate_user_ledger/1,
     migrate_user_ledger/2,
     upsert_registry_contract/4,
@@ -133,15 +135,8 @@ to_json(Req, State) ->
 %% -------------------------------------------------------------------
 
 ledger_mode() ->
-    %% default: user_signed
-    case application:get_env(damage, nwc_ledger_mode) of
-        {ok, <<"server_signed">>} -> server_signed;
-        {ok, <<"operator_signed">>} -> operator_signed;
-        {ok, server_signed} -> server_signed;
-        {ok, operator_signed} -> operator_signed;
-        _ -> server_signed
-        %_ -> user_signed
-    end.
+    damage_nwc_registry_safety:mode(application:get_env(damage, nwc_ledger_mode, user_signed)).
+
 relay_query(Relays0) ->
     Relays =
         case damage_nostr:normalize_relays(Relays0) of
@@ -306,6 +301,7 @@ from_json_mint(Req0, State = #{action := mint}) ->
         {error, Why} ->
             case
                 maybe_setup_missing_ledger(
+                    Why,
                     Owner,
                     ClientPubHex,
                     MaxSingleMsat,
@@ -347,61 +343,20 @@ from_json_mint(Req0, State = #{action := mint}) ->
                         Req,
                         State
                     );
-                {fallback_to_intents, SetupWhy} ->
-                    case setup_intents_for_missing_ledger(Owner) of
-                        {ok, RegistryCt, DeployAndRegisterIntents} ->
-                            Intents =
-                                DeployAndRegisterIntents ++
-                                    [
-                                        damage_ledger_intent:ledger_register_intent(
-                                            <<"ct_TBD_FROM_DEPLOY">>,
-                                            ClientPubHex,
-                                            <<"">>,
-                                            MaxSingleMsat,
-                                            MaxTotalMsat,
-                                            ExpiresHeight
-                                        )
-                                    ],
-                            log_mint_not_usable(Owner, ClientPubHex, Mode, {Why, SetupWhy}),
-                            reply_json_stop(
-                                409,
-                                mint_not_usable_body(#{
-                                    status => <<"needs_ledger_setup">>,
-                                    error => <<"NWC_LEDGER_SETUP_REQUIRED">>,
-                                    reason => to_bin(io_lib:format("~p", [{Why, SetupWhy}])),
-                                    owner => Owner,
-                                    account_registry_ct => RegistryCt,
-                                    ledger_mode => atom_to_binary(Mode, utf8),
-                                    client_pubkey => ClientPubHex,
-                                    wallet_pubkey => WalletPubHex,
-                                    relays => NormalizedRelays,
-                                    intents => Intents
-                                }),
-                                Req,
-                                State
-                            );
-                        {error, SetupIntentWhy} ->
-                            log_mint_not_usable(
-                                Owner, ClientPubHex, Mode, {Why, SetupWhy, SetupIntentWhy}
-                            ),
-                            reply_json_stop(
-                                400,
-                                mint_not_usable_body(#{
-                                    status => <<"error">>,
-                                    error => <<"LEDGER_SETUP_INTENTS_FAILED">>,
-                                    reason => to_bin(
-                                        io_lib:format("~p", [{Why, SetupWhy, SetupIntentWhy}])
-                                    ),
-                                    owner => Owner,
-                                    ledger_mode => atom_to_binary(Mode, utf8),
-                                    client_pubkey => ClientPubHex,
-                                    wallet_pubkey => WalletPubHex,
-                                    relays => NormalizedRelays
-                                }),
-                                Req,
-                                State
-                            )
-                    end
+                {error, SetupWhy} ->
+                    log_mint_not_usable(Owner, ClientPubHex, Mode, SetupWhy),
+                    Status = case damage_nwc_registry_safety:confirmed_missing(Why) of
+                        true -> 409;
+                        false -> 503
+                    end,
+                    reply_json_stop(
+                        Status,
+                        mint_not_usable_body(#{
+                            status => <<"registry_setup_blocked">>,
+                            error => <<"NWC_REGISTRY_SETUP_BLOCKED">>,
+                            owner => Owner,
+                            ledger_mode => atom_to_binary(Mode, utf8)
+                        }), Req, State)
             end
     end.
 
@@ -1184,85 +1139,36 @@ to_s(L) when is_list(L) -> L.
 lower_hex_hex(Bin) ->
     list_to_binary(string:lowercase(binary_to_list(binary:encode_hex(Bin)))).
 
+%% Resolution is read-only. Neither a stale local secret nor a failed read
+%% may authorize creating or replacing a contract.
 resolve_user_ledger_ct(OwnerAkBin0) ->
+    resolve_user_ledger_ct_from_registry(OwnerAkBin0).
+
+%% Preserve the exported API used by current callers.
+resolve_user_ledger_ct_from_registry(OwnerAkBin0) ->
     OwnerAkBin = to_bin(OwnerAkBin0),
-    case secret_user_ledger_ct(OwnerAkBin) of
-        {ok, CtId} ->
-            {ok, CtId};
-        error ->
-            case ensure_registry_ct(OwnerAkBin) of
-                {ok, RegistryCt} ->
-                    resolve_user_ledger_ct_from_registry(OwnerAkBin, RegistryCt);
-                {error, Why} ->
-                    {error, {ensure_account_registry_failed, Why}}
-            end
-    end.
-
-resolve_user_ledger_ct_from_registry(OwnerAkBin) ->
-    case damage_node_registry:get_registry(OwnerAkBin) of
-        #{"return_type" := "ok", "return_value" := {address, RegBin}} ->
-            RegistryCt = aeser_api_encoder:encode(contract_pubkey, RegBin),
+    case damage_node_registry:get_registry_ct_from_node_registry(OwnerAkBin) of
+        {ok, RegistryCt} ->
             resolve_user_ledger_ct_from_registry(OwnerAkBin, RegistryCt);
-        #{"return_type" := "revert", "return_value" := Msg} ->
-            {error, {node_registry_revert, Msg}};
-        Other ->
-            {error, {node_registry_bad_reply, Other}}
+        {error, not_registered} -> {error, account_registry_absent};
+        {error, Why} -> {error, {node_registry_read_failed, Why}}
     end.
 
-resolve_user_ledger_ct_from_registry(OwnerAkBin, RegistryCt0) ->
-    RegistryCt = to_bin(RegistryCt0),
-    case account_registry_reader_keypair(OwnerAkBin) of
-        {ok, KP} ->
-            case account_registry:get_contract(KP, RegistryCt, ?NWC_REGISTRY_NAME) of
-                {ok, LedgerCt0} ->
-                    LedgerCt = to_bin(LedgerCt0),
-                    ok = persist_user_ledger_ct(OwnerAkBin, LedgerCt),
-                    {ok, LedgerCt};
-                {error, Reason} ->
-                    {error, {ledger_not_found_in_account_registry, RegistryCt, Reason}}
-            end;
-        {error, Why} ->
-            {error, {account_registry_reader_keypair_failed, Why}}
+resolve_user_ledger_ct_from_registry(OwnerAkBin, RegistryCt) ->
+    case damage_nwc_registry_safety:read_contract(OwnerAkBin, RegistryCt, ?NWC_REGISTRY_NAME) of
+        {ok, LedgerCt} -> {ok, LedgerCt};
+        {error, absent} -> {error, {ledger_absent, RegistryCt}};
+        {error, Why} -> {error, {registry_read_failed, Why}}
     end.
 
-%% Select how we read from AccountRegistry based on execution mode.
-%% - server_signed: prefer user's custodial keypair
-%% - user_signed/operator_signed: use service keypair for read-only lookups
--spec account_registry_reader_keypair(binary()) -> {ok, map()} | {error, term()}.
-account_registry_reader_keypair(OwnerAkBin) ->
-    case maybe_user_keypair_from_owner(OwnerAkBin) of
-        {ok, KP} ->
-            {ok, KP};
-        {error, Why} ->
-            case ledger_mode() of
-                user_signed ->
-                    {error, {no_user_registry_reader_key, Why}};
-                server_signed ->
-                    {error, {no_user_registry_reader_key, Why}};
-                operator_signed ->
-                    {error, {no_user_registry_reader_key, Why}}
-            end
-    end.
-
--spec maybe_user_keypair_from_owner(binary()) -> {ok, map()} | {error, term()}.
 maybe_user_keypair_from_owner(OwnerAkBin) ->
-    try identity_server:get_account(OwnerAkBin) of
-        #{public_key := Pub0, private_key := Priv} when Priv =/= undefined ->
-            {ok, #{public_key => to_bin(Pub0), private_key => Priv}};
-        notfound ->
-            {error, notfound};
-        Other ->
-            {error, {unexpected_identity_result, Other}}
-    catch
-        _:Why ->
-            {error, Why}
-    end.
+    damage_nwc_registry_safety:keypair(OwnerAkBin).
 
 user_keypair_from_owner(OwnerAkBin) ->
-    %% Custodial path: user key is present server-side.
-    %% Future noncustodial: this is the seam where you detect "no key" and return intents only.
-    #{public_key := Pub0, private_key := Priv} = identity_server:get_account(OwnerAkBin),
-    #{public_key => to_bin(Pub0), private_key => Priv}.
+    case maybe_user_keypair_from_owner(OwnerAkBin) of
+        {ok, KP} -> KP;
+        {error, Why} -> error({custodial_signing_unavailable, Why})
+    end.
 
 ledger_src_path() ->
     damage_ae:contract_path(damage, ?NWC_LEDGER_SRC_PATH).
@@ -1303,7 +1209,8 @@ ledger_call_user(OwnerAkBin, LedgerCt, Fun, Args) ->
     ).
 
 ledger_call_user_dry(OwnerAkBin, LedgerCt, Fun, Args) ->
-    KP = user_keypair_from_owner(OwnerAkBin),
+    %% Only the public caller address is needed by the unsigned simulator.
+    KP = #{public_key => to_bin(OwnerAkBin), private_key => undefined},
     damage_ae:contract_call_dry(
         KP,
         to_s(LedgerCt),
@@ -1312,50 +1219,15 @@ ledger_call_user_dry(OwnerAkBin, LedgerCt, Fun, Args) ->
         Args
     ).
 
-%% When a user has no ledger registered yet:
-%% Return (account_registry_ct, [deploy_intent, upsert_registry_intent])
-%% When a user has no ledger registered yet:
-%% Return {ok, RegistryCt, [deploy_intent, upsert_registry_intent]}
-%%    or {error, Reason}
-setup_intents_for_missing_ledger(OwnerAkBin) ->
-    case damage_node_registry:ensure_account_registry(OwnerAkBin, <<"node">>) of
-        {ok, _} ->
-            case damage_node_registry:get_registry(OwnerAkBin) of
-                #{"return_type" := "ok", "return_value" := {address, RegBin}} ->
-                    RegistryCt = aeser_api_encoder:encode(contract_pubkey, RegBin),
-                    ?LOG_DEBUG("get registry ~p", [RegistryCt]),
-
-                    Deploy = damage_ledger_intent:deploy_ledger_intent(
-                        OwnerAkBin,
-                        <<"DamageNWCLedger">>
-                    ),
-                    Upsert = damage_ledger_intent:upsert_registry_intent(
-                        to_bin(RegistryCt),
-                        ?NWC_REGISTRY_NAME,
-                        ?NWC_REGISTRY_NAME
-                    ),
-
-                    {ok, to_bin(RegistryCt), [Deploy, Upsert]};
-                Other ->
-                    {error, {cannot_get_registry_ct, Other}}
-            end;
-        {error, E1} ->
-            {error, {cannot_ensure_account_registry, E1}}
-    end.
 nwc_wallet_pubhex() ->
-    Nsec =
-        case secrets:retrieve_decrypt(?NWC_NOSTR_NSEC) of
-            {ok, Existing} ->
-                Existing;
-            _ ->
-                %% Generate + persist new nsec
-                NewNsec = damage_nostr:generate_nsec(),
-                ok = secrets:encrypt_store(?NWC_NOSTR_NSEC, NewNsec),
-                ?LOG_WARNING("Generated new NWC wallet nsec - first time setup"),
-                NewNsec
-        end,
-    {PublicKey, _PrivateKey} = damage_nostr:nsec_to_npub(Nsec),
-    ensure_hex_pubkey(PublicKey).
+    %% An unavailable vault is not a new wallet. Provision/recover the existing
+    %% NWC identity separately; never rotate it as a side effect of minting.
+    case secrets:retrieve_decrypt(?NWC_NOSTR_NSEC) of
+        {ok, Existing} ->
+            {PublicKey, _PrivateKey} = damage_nostr:nsec_to_npub(Existing),
+            ensure_hex_pubkey(PublicKey);
+        _ -> error(nwc_wallet_identity_unavailable)
+    end.
 
 ensure_hex_pubkey(Bin) when is_binary(Bin) ->
     case is_hex_64(Bin) of
@@ -1369,340 +1241,166 @@ is_hex_64(B) when is_binary(B), byte_size(B) =:= 64 ->
     re:run(B, <<"^[0-9a-fA-F]{64}$">>, [{capture, none}]) =:= match;
 is_hex_64(_) ->
     false.
-%% Try to fully set up missing ledger if custodial private key is available.
-%% On success:
-%%   - ensures AccountRegistry exists
-%%   - deploys ledger
-%%   - upserts nwc_ledger -> LedgerCt
-%%   - registers client policy in ledger
-%%
-%% Falls back to intents if any custodial prerequisite is missing.
--spec maybe_setup_missing_ledger(binary(), binary(), integer(), integer(), integer()) ->
-    {ok, binary(), binary()} | {fallback_to_intents, term()}.
-maybe_setup_missing_ledger(OwnerAkBin, ClientPubHex, MaxSingleMsat, MaxTotalMsat, ExpiresHeight) ->
-    case maybe_user_keypair_from_owner(OwnerAkBin) of
-        {ok, KP} ->
-            case ensure_registry_ct(OwnerAkBin) of
+%% A transport/identity/ABI error is NOT permission to initialize. Bootstrap
+%% is opt-in; the shell initializer also rechecks absence under its lock.
+maybe_setup_missing_ledger(Why, Owner, Client, MaxSingle, MaxTotal, Expires) ->
+    case damage_nwc_registry_safety:confirmed_missing(Why) of
+        false -> {error, Why};
+        true -> maybe_setup_confirmed_missing_ledger(Owner, Client, MaxSingle, MaxTotal, Expires)
+    end.
+
+maybe_setup_confirmed_missing_ledger(Owner, Client, MaxSingle, MaxTotal, Expires) ->
+    case {ledger_mode(), application:get_env(damage, nwc_registry_auto_initialize, false)} of
+        {server_signed, true} ->
+            case initialize_user_ledger(Owner) of
+                {ok, #{registry_ct := RegistryCt, ledger_ct := LedgerCt}} ->
+                    Result = ledger_call_admin(LedgerCt, "register", [
+                        to_s(Client), integer_to_list(MaxSingle),
+                        integer_to_list(MaxTotal), integer_to_list(Expires)]),
+                    case ledger_call_ok(Result) of
+                        true -> {ok, RegistryCt, LedgerCt};
+                        false -> {error, ledger_registration_unconfirmed}
+                    end;
+                Error -> Error
+            end;
+        {user_signed, _} -> {error, wallet_bootstrap_requires_verified_create_only_intents};
+        _ -> {error, registry_initialization_disabled}
+    end.
+
+%% Initialize only; an existing ledger is returned unchanged. No migration,
+%% owner-key recovery, key generation, or registry replacement is attempted.
+-spec initialize_user_ledger(binary()) -> {ok, map()} | {error, term()}.
+initialize_user_ledger(Owner0) ->
+    Owner = to_bin(Owner0),
+    case resolve_user_ledger_ct(Owner) of
+        {ok, LedgerCt} ->
+            case damage_node_registry:get_registry_ct_from_node_registry(Owner) of
                 {ok, RegistryCt} ->
-                    case
-                        deploy_and_register_user_ledger(
-                            OwnerAkBin,
-                            KP,
-                            RegistryCt,
-                            ClientPubHex,
-                            MaxSingleMsat,
-                            MaxTotalMsat,
-                            ExpiresHeight
-                        )
-                    of
+                    %% Re-read against the selected registry; no mixed pointers.
+                    case damage_nwc_registry_safety:read_contract(
+                            Owner, RegistryCt, ?NWC_REGISTRY_NAME) of
                         {ok, LedgerCt} ->
-                            {ok, RegistryCt, LedgerCt};
-                        {error, Why} ->
-                            {fallback_to_intents, {deploy_and_register_user_ledger_failed, Why}}
+                            {ok, #{registry_ct => RegistryCt, ledger_ct => LedgerCt,
+                                   initialized => false}};
+                        _ -> {error, registry_changed_during_lookup}
                     end;
-                {error, Why} ->
-                    {fallback_to_intents, {ensure_registry_ct_failed, Why}}
+                Error -> Error
             end;
-        {error, Why} ->
-            {fallback_to_intents, {no_custodial_key, Why}}
+        {error, account_registry_absent} -> initialize_missing_user_ledger(Owner);
+        {error, {ledger_absent, _}} -> initialize_missing_user_ledger(Owner);
+        Error -> Error
     end.
 
--spec ensure_registry_ct(binary()) -> {ok, binary()} | {error, term()}.
-ensure_registry_ct(OwnerAkBin) ->
-    case damage_node_registry:ensure_account_registry(OwnerAkBin, <<"node">>) of
-        {ok, RegistryCt0} ->
-            RegistryCt = to_bin(RegistryCt0),
-            ensure_registry_ct_live(OwnerAkBin, RegistryCt);
-        {error, Why} ->
-            {error, Why}
-    end.
-ensure_registry_ct_live(OwnerAkBin, RegistryCt) ->
-    case account_registry_reader_keypair(OwnerAkBin) of
-        {ok, KP} ->
-            case account_registry:get_contract(KP, RegistryCt, ?NWC_REGISTRY_NAME) of
-                {ok, _LedgerCt} ->
-                    {ok, RegistryCt};
-                {error, Reason} ->
-                    case account_registry_contract_missing(Reason) of
-                        true ->
-                            repair_stale_account_registry(OwnerAkBin, KP, RegistryCt, Reason);
-                        false ->
-                            %% Registry is reachable. The nwc_ledger entry may
-                            %% simply be absent, which is handled by mint/setup.
-                            {ok, RegistryCt}
-                    end
+initialize_missing_user_ledger(Owner) ->
+    case ledger_mode() of
+        server_signed ->
+            case maybe_user_keypair_from_owner(Owner) of
+                {ok, KP} ->
+                    case damage_node_registry:ensure_account_registry(Owner, <<"node">>) of
+                        {ok, RegistryCt} -> initialize_ledger_at(Owner, KP, RegistryCt);
+                        Error -> Error
+                    end;
+                Error -> Error
             end;
-        {error, Why} ->
-            %% Preserve old non-custodial behaviour: callers can still return
-            %% intents when no local key is available for validation/repair.
-            ?LOG_WARNING(
-                "Cannot validate AccountRegistry owner=~p registry=~p reason=~p",
-                [OwnerAkBin, RegistryCt, Why]
-            ),
-            {ok, RegistryCt}
+        _ -> {error, wallet_signature_required}
     end.
 
-repair_stale_account_registry(OwnerAkBin, KP, OldRegistryCt, Reason) ->
-    ?LOG_WARNING(
-        "Repairing stale AccountRegistry owner=~p old_registry=~p reason=~p",
-        [OwnerAkBin, OldRegistryCt, Reason]
-    ),
-    NewRegistryCt = to_bin(account_registry:deploy_account_registry(KP)),
-    case damage_node_registry:ensure_registered_account(OwnerAkBin, NewRegistryCt, <<"node">>) of
-        {ok, true} ->
-            _ = damage_node_registry:clear_cache({account, OwnerAkBin}),
-            ?LOG_WARNING(
-                "Repaired AccountRegistry owner=~p old_registry=~p new_registry=~p",
-                [OwnerAkBin, OldRegistryCt, NewRegistryCt]
-            ),
-            {ok, NewRegistryCt};
-        {error, Why} ->
-            {error, {stale_account_registry_repair_failed, OldRegistryCt, NewRegistryCt, Why}}
+initialize_ledger_at(Owner, KP, RegistryCt) ->
+    Read = fun() ->
+        %% Reject a changed parent mapping, even while resuming a candidate.
+        case damage_node_registry:get_registry_ct_from_node_registry(Owner) of
+            {ok, RegistryCt} ->
+                damage_nwc_registry_safety:read_contract(Owner, RegistryCt, ?NWC_REGISTRY_NAME);
+            _ -> {error, account_registry_changed}
+        end
+    end,
+    Create = fun() ->
+        #{public_key := Admin} = secrets:node_keypair(),
+        Reply = damage_ae:contract_deploy_for(KP, ledger_src_path(), [Admin]),
+        damage_nwc_registry_safety:deployment_contract_id(Reply)
+    end,
+    Publish = fun(Ct) ->
+        %% The supplied AccountRegistry.register_contract is create-only.
+        %% Existing bindings, including a concurrent winner, must be preserved.
+        account_registry:register_contract(KP, RegistryCt, ?NWC_REGISTRY_NAME, Ct)
+    end,
+    case damage_nwc_registry_safety:initialize_once(
+            {nwc_ledger, Owner, RegistryCt}, Read, Create, Publish) of
+        {ok, LedgerCt} ->
+            %% Cache refresh is best effort; authoritative reads do not use it.
+            _ = damage_nwc_registry_safety:call(fun() -> persist_user_ledger_ct(Owner, LedgerCt) end),
+            {ok, #{registry_ct => RegistryCt, ledger_ct => LedgerCt, initialized => true}};
+        Error -> Error
     end.
 
-account_registry_contract_missing({unexpected_return_type, _Type, Info}) when is_map(Info) ->
-    contract_not_found_value(
-        get_any(Info, [<<"return_value">>, "return_value", return_value], undefined)
-    );
-account_registry_contract_missing({error, Reason}) ->
-    account_registry_contract_missing(Reason);
-account_registry_contract_missing(#{<<"return_value">> := Value}) ->
-    contract_not_found_value(Value);
-account_registry_contract_missing(#{"return_value" := Value}) ->
-    contract_not_found_value(Value);
-account_registry_contract_missing(#{return_value := Value}) ->
-    contract_not_found_value(Value);
-account_registry_contract_missing(<<"Contract not found">>) ->
-    true;
-account_registry_contract_missing("Contract not found") ->
-    true;
-account_registry_contract_missing(_) ->
-    false.
-
-contract_not_found_value(Value) when is_binary(Value) ->
-    binary:match(Value, <<"Contract not found">>) =/= nomatch;
-contract_not_found_value(Value) when is_list(Value) ->
-    string:str(Value, "Contract not found") > 0;
-contract_not_found_value(_) ->
-    false.
-
--spec deploy_and_register_user_ledger(
-    binary(), map(), binary(), binary(), integer(), integer(), integer()
-) ->
-    {ok, binary()} | {error, term()}.
-deploy_and_register_user_ledger(
-    OwnerAkBin, KP, RegistryCt0, ClientPubHex, MaxSingleMsat, MaxTotalMsat, ExpiresHeight
-) ->
-    RegistryCt = to_bin(RegistryCt0),
-
-    #{public_key := NodePublicKey, private_key := _PrivateKey} = secrets:node_keypair(),
-    case damage_ae:contract_deploy_for(KP, ledger_src_path(), [NodePublicKey]) of
-        #{"contract_id" := LedgerCt0} ->
-            LedgerCt = to_bin(LedgerCt0),
-            case upsert_registry_contract(KP, RegistryCt, ?NWC_REGISTRY_NAME, LedgerCt) of
-                {ok, true} ->
-                    ok = persist_user_ledger_ct(OwnerAkBin, LedgerCt),
-                    case
-                        ledger_call_admin(
-                            LedgerCt,
-                            "register",
-                            [
-                                to_s(ClientPubHex),
-                                integer_to_list(MaxSingleMsat),
-                                integer_to_list(MaxTotalMsat),
-                                integer_to_list(ExpiresHeight)
-                            ]
-                        )
-                    of
-                        Result when is_map(Result) ->
-                            case ledger_call_ok(Result) of
-                                true ->
-                                    {ok, LedgerCt};
-                                false ->
-                                    {error, {ledger_register_failed, Result}}
+%% Retained API name for callers, but replacement is explicitly forbidden.
+%% Do not silently change an existing ledger through a generic "upsert".
+upsert_registry_contract(KP, RegistryCt, Name, ContractCt0) ->
+    case damage_nwc_registry_safety:contract_id(ContractCt0) of
+        {ok, ContractCt} ->
+            case KP of
+                #{public_key := Owner0} ->
+                    Owner = to_bin(Owner0),
+                    Read = fun() -> damage_nwc_registry_safety:read_contract(Owner, RegistryCt, Name) end,
+                    case Read() of
+                        {ok, ContractCt} -> {ok, true};
+                        {ok, _} -> {error, registry_replacement_requires_state_migration};
+                        {error, absent} ->
+                            case damage_nwc_registry_safety:validate_keypair(Owner, KP) of
+                                {ok, SafeKP} ->
+                                    case damage_nwc_registry_safety:initialize_once(
+                                            registry_binding_key(Owner, RegistryCt, Name), Read,
+                                            fun() -> {ok, ContractCt} end,
+                                            fun(Ct) -> account_registry:register_contract(
+                                                SafeKP, RegistryCt, Name, Ct) end) of
+                                        {ok, ContractCt} -> {ok, true};
+                                        {ok, _} -> {error, registry_pointer_conflict};
+                                        Error -> Error
+                                    end;
+                                Error -> Error
                             end;
-                        Other ->
-                            {error, {ledger_register_failed, Other}}
+                        Error -> Error
                     end;
-                {error, Why} ->
-                    {error, {registry_upsert_failed, Why}}
+                _ -> {error, invalid_keypair}
             end;
-        #{"return_type" := "revert"} = Info ->
-            {error, {ledger_deploy_revert, Info}};
-        Other ->
-            {error, {ledger_deploy_failed, Other}}
+        Error -> Error
     end.
 
--spec upsert_registry_contract(map(), binary(), binary(), binary()) ->
-    {ok, true} | {error, term()}.
-upsert_registry_contract(KP, RegistryCt, Name, ContractCt) ->
-    case account_registry:update_contract(KP, RegistryCt, Name, ContractCt) of
-        {ok, true} ->
-            {ok, true};
-        {error,
-            {unexpected_return_type, "revert", #{"return_value" := <<"Contract name not found">>}}} ->
-            account_registry:register_contract(KP, RegistryCt, Name, ContractCt);
-        {error,
-            {unexpected_return_type, <<"revert">>, #{
-                "return_value" := <<"Contract name not found">>
-            }}} ->
-            account_registry:register_contract(KP, RegistryCt, Name, ContractCt);
-        Other ->
-            Other
+registry_binding_key(Owner, RegistryCt, ?NWC_REGISTRY_NAME) ->
+    {nwc_ledger, Owner, RegistryCt};
+registry_binding_key(Owner, RegistryCt, Name) ->
+    {registry_name, Owner, RegistryCt, Name}.
+
+%% Read-only inspection. Does not deploy, mutate pointers, or clear caches.
+plan_user_ledger(Owner0) ->
+    Owner = to_bin(Owner0),
+    case resolve_user_ledger_ct(Owner) of
+        {ok, LedgerCt} ->
+            {ok, #{owner => Owner, ledger_ct => LedgerCt,
+                   action => preserve_existing_ledger,
+                   migration => requires_verified_state_snapshot_and_cutover}};
+        {error, account_registry_absent} ->
+            {ok, #{owner => Owner, action => initialize_account_registry_and_ledger}};
+        {error, {ledger_absent, RegistryCt}} ->
+            {ok, #{owner => Owner, registry_ct => RegistryCt, action => initialize_ledger}};
+        Error -> Error
     end.
 
-%% -------------------------------------------------------------------
-%% Shell helper: deploy a new ledger and update AccountRegistry
-%%
-%% migrate_user_ledger(OwnerAkBin) ->
-%%   - ensures the user's AccountRegistry exists
-%%   - resolves current nwc_ledger (best effort)
-%%   - deploys a fresh DamageNWCLedger with the user's custodial key
-%%   - updates AccountRegistry: nwc_ledger -> NewLedgerCt
-%%
-%% Returns:
-%%   {ok, #{
-%%      owner => OwnerAk,
-%%      registry_ct => RegistryCt,
-%%      old_ledger_ct => OldLedgerCt | undefined,
-%%      new_ledger_ct => NewLedgerCt
-%%   }}
-%%
-%% Note:
-%%   This migrates the registry pointer to a fresh contract.
-%%   It does NOT copy old per-client balances/policies, because the ledger
-%%   contract is keyed by client pubkey and not enumerable on-chain.
-%% -------------------------------------------------------------------
+%% The old implementation was a destructive pointer rotation, not a migration.
+%% Keep both arities, but require a real snapshot/import/cutover implementation
+%% before ever enabling replacement. No force/reset override is provided.
+migrate_user_ledger(Owner) -> migrate_user_ledger(Owner, #{}).
+migrate_user_ledger(Owner, #{dry_run := true}) -> plan_user_ledger(Owner);
+migrate_user_ledger(_Owner, _Opts) ->
+    {error, migration_requires_verified_state_transfer}.
 
--spec migrate_user_ledger(binary()) -> {ok, map()} | {error, term()}.
-migrate_user_ledger(OwnerAkBin) ->
-    migrate_user_ledger(OwnerAkBin, #{}).
-
--spec migrate_user_ledger(binary(), map()) -> {ok, map()} | {error, term()}.
-migrate_user_ledger(OwnerAkBin0, Opts) ->
-    OwnerAkBin = to_bin(OwnerAkBin0),
-
-    case maybe_user_keypair_from_owner(OwnerAkBin) of
-        {ok, KP} ->
-            case ensure_registry_ct(OwnerAkBin) of
-                {ok, RegistryCt0} ->
-                    RegistryCt = to_bin(RegistryCt0),
-
-                    OldLedgerCt =
-                        case resolve_user_ledger_ct(OwnerAkBin) of
-                            {ok, Ct0} -> to_bin(Ct0);
-                            {error, _} -> undefined
-                        end,
-
-                    InitAdmin =
-                        case maps:get(admin_ak, Opts, undefined) of
-                            undefined ->
-                                maps:get(public_key, KP);
-                            V ->
-                                to_bin(V)
-                        end,
-
-                    case damage_ae:contract_deploy_for(KP, ledger_src_path(), [InitAdmin]) of
-                        #{"contract_id" := NewLedgerCt0} ->
-                            NewLedgerCt = to_bin(NewLedgerCt0),
-
-                            case
-                                upsert_registry_contract(
-                                    KP,
-                                    RegistryCt,
-                                    ?NWC_REGISTRY_NAME,
-                                    NewLedgerCt
-                                )
-                            of
-                                {ok, true} ->
-                                    maybe_set_operator_after_migration(
-                                        OwnerAkBin,
-                                        NewLedgerCt,
-                                        Opts
-                                    ),
-                                    {ok, #{
-                                        owner => OwnerAkBin,
-                                        registry_ct => RegistryCt,
-                                        old_ledger_ct => OldLedgerCt,
-                                        new_ledger_ct => NewLedgerCt
-                                    }};
-                                {error, Why} ->
-                                    {error, {registry_upsert_failed, Why}};
-                                Other ->
-                                    {error, {registry_upsert_bad_reply, Other}}
-                            end;
-                        #{"return_type" := "revert"} = Info ->
-                            {error, {ledger_deploy_revert, Info}};
-                        Other ->
-                            {error, {ledger_deploy_failed, Other}}
-                    end;
-                {error, Why} ->
-                    {error, {ensure_registry_ct_failed, Why}}
-            end;
-        {error, Why} ->
-            {error, {no_custodial_key, Why}}
-    end.
-
--spec maybe_set_operator_after_migration(binary(), binary(), map()) -> ok | {error, term()}.
-maybe_set_operator_after_migration(OwnerAkBin, NewLedgerCt, Opts) ->
-    case maps:get(operator_ak, Opts, undefined) of
-        undefined ->
-            ok;
-        OperatorAk0 ->
-            OperatorAk = to_bin(OperatorAk0),
-            case
-                ledger_call_user(
-                    OwnerAkBin,
-                    NewLedgerCt,
-                    "set_operator",
-                    [#{<<"Some">> => binary_to_list(OperatorAk)}]
-                )
-            of
-                #{"return_type" := "ok"} ->
-                    ok;
-                Other ->
-                    {error, {set_operator_failed, Other}}
-            end
-    end.
-
-user_registry_contract_secret_key(OwnerAkBin) ->
-    binary_to_list(
-        <<"nwc_ledger_ct__", (base64:encode(crypto:hash(sha256, OwnerAkBin)))/binary>>
-    ).
-
-secret_user_ledger_ct(OwnerAkBin) ->
-    Scope = {account, OwnerAkBin},
-    ScopedName = <<"nwc_ledger_ct">>,
-    case normalize_ledger_ct_secret(secrets:retrieve_decrypt(Scope, ScopedName)) of
-        {ok, _} = Ok ->
-            Ok;
-        error ->
-            %% One-way compatibility migration from the old node-global hashed
-            %% key.  Do not expose this fallback to BDD/user-controlled secret
-            %% lookup paths.
-            LegacyKey = user_registry_contract_secret_key(OwnerAkBin),
-            case normalize_ledger_ct_secret(secrets:retrieve_decrypt(LegacyKey)) of
-                {ok, CtId} = Ok ->
-                    ok = secrets:encrypt_store(Scope, ScopedName, CtId),
-                    _ = secrets:delete_secret(LegacyKey),
-                    Ok;
-                error ->
-                    error
-            end
-    end.
-
+%% This is only a compatibility cache. Authoritative reads never trust it.
+%% Keep the current account-scoped storage API; do not restore global secrets.
 persist_user_ledger_ct(OwnerAkBin, <<"ct_", _/binary>> = CtId) ->
-    ok = secrets:encrypt_store({account, OwnerAkBin}, <<"nwc_ledger_ct">>, CtId).
-
-normalize_ledger_ct_secret({ok, <<"ct_", _/binary>> = CtId}) ->
-    {ok, CtId};
-normalize_ledger_ct_secret({ok, CtId}) when is_list(CtId) ->
-    case list_to_binary(CtId) of
-        <<"ct_", _/binary>> = CtBin -> {ok, CtBin};
-        _ -> error
-    end;
-normalize_ledger_ct_secret(_) ->
-    error.
+    case secrets:encrypt_store({account, OwnerAkBin}, <<"nwc_ledger_ct">>, CtId) of
+        ok -> secrets:sync();
+        Error -> Error
+    end.
 
 persist_nwc_session_index(ClientPubHex, Owner, LedgerCt, WalletPubHex, Relays, PolicyMeta0) ->
     PolicyMeta = maps:merge(

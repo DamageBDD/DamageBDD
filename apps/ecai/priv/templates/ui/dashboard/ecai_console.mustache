@@ -38,6 +38,8 @@
   <link rel="stylesheet" href="/static/css/ecai-energyflex.css?v=energyflex-v1">
   <link rel="stylesheet" href="/static/css/ecai-payment-guard.css?v=payment-guard-v1">
   <link rel="stylesheet" href="/static/css/ecai-food-rescue.css?v=food-rescue-v1">
+  <link rel="stylesheet" href="/static/css/ecai-flight-routing.css?v=flight-v3">
+  <link rel="stylesheet" href="/static/css/ecai-external-services.css?v=external-services-v1">
 </head>
 <body>
   <div class="console-shell" id="ecaiConsole" data-node-version="{{node_version}}">
@@ -75,6 +77,8 @@
           </div>
           <div class="sidebar-group" role="group" aria-labelledby="navApplicationsLabel">
             <div class="sidebar-label" id="navApplicationsLabel">APPLICATIONS</div>
+            <button type="button" data-view="flight-routing" class="nav-link"><span class="nav-icon" aria-hidden="true">✈</span>Flight routing</button>
+            <a href="/flow" class="nav-link" id="ecaiFlowNav"><span class="nav-icon" aria-hidden="true">↗</span>ECAI Flow <small>Sandbox</small></a>
             <button type="button" data-view="food-rescue" class="nav-link"><span class="nav-icon" aria-hidden="true">♧</span>Food Rescue &amp; Recall</button>
             <button type="button" data-view="payment-guard" class="nav-link"><span class="nav-icon" aria-hidden="true">◇</span>Agent Payment Guard</button>
             <button type="button" data-view="energyflex" class="nav-link"><span class="nav-icon" aria-hidden="true">ϟ</span>EnergyFlex</button>
@@ -86,7 +90,7 @@
             <button type="button" data-view="evaluation" class="nav-link"><span class="nav-icon" aria-hidden="true">✓</span>LLM evaluation</button>
             <button type="button" data-view="math" class="nav-link"><span class="nav-icon" aria-hidden="true">↝</span>Mathematical paths</button>
             <button type="button" data-view="marketplace" class="nav-link"><span class="nav-icon" aria-hidden="true">◇</span>Marketplace</button>
-            <button type="button" data-view="market-maker" class="nav-link"><span class="nav-icon" aria-hidden="true">◈</span>Market Maker</button>
+            <button type="button" data-view="market-maker" class="nav-link"><span class="nav-icon" aria-hidden="true">◈</span>Paper Market Maker</button>
             <button type="button" data-view="network" class="nav-link" id="indexPoolNav" hidden><span class="nav-icon" aria-hidden="true">ϟ</span>Funded indexing</button>
             <button type="button" data-view="code" class="nav-link" id="codeAdminNav" hidden><span class="nav-icon" aria-hidden="true">▣</span>Code learning &amp; repair</button>
             <button type="button" data-view="operations" class="nav-link"><span class="nav-icon" aria-hidden="true">≋</span>Operations</button>
@@ -100,6 +104,7 @@
             <button type="button" data-view="compute" class="nav-link"><span class="nav-icon" aria-hidden="true">⌁</span>Compute</button>
             <button type="button" data-view="keys" class="nav-link"><span class="nav-icon" aria-hidden="true">⌑</span>API keys</button>
             <button type="button" class="nav-link" data-view="ai-providers" id="llmSettingsNav" hidden><span class="nav-icon" aria-hidden="true">⌘</span>AI providers &amp; roles</button>
+            <button type="button" class="nav-link" data-view="external-services" id="externalServicesNav" hidden><span class="nav-icon" aria-hidden="true">↗</span>External services</button>
             <button type="button" class="nav-link" data-view="node-settings"><span class="nav-icon" aria-hidden="true">▣</span>Node settings</button>
           </div>
           <button type="button" class="node-mark" data-settings-go="node-settings" aria-label="Open node settings"><span class="node-dot" id="sidebarStatusDot" aria-hidden="true"></span><span id="sidebarNodeState" role="status" aria-live="polite" aria-atomic="true">Node not checked</span><span class="node-version">{{node_version}}</span></button>
@@ -1238,7 +1243,99 @@
           </div>
         </section>
 
-      </main>
+      
+<!-- ECAI FLIGHT ROUTING v3 -->
+<section id="flightRouting" class="view ef-root" data-panel="flight-routing" aria-labelledby="efTitle" hidden>
+  <div class="ef-heading"><div><div class="ef-eyebrow">APPLICATIONS / NETWORK RESILIENCE</div><h1 id="efTitle">Flight routing<span class="ef-title-dot">.</span></h1><p>Observe global traffic. Rehearse route failures. Inspect every decision.</p></div><div class="ef-heading-actions"><span class="ef-pill">PUBLIC DEMO</span><button type="button" id="efReset" class="ef-button ef-secondary">Reset demo ↺</button></div></div>
+  <div class="ef-safety"><strong>Simulation, not flight dispatch.</strong> Traffic observations are read-only when a feed is configured. Route recovery uses a separate synthetic fleet; live aircraft are never rerouted or commanded. No sign-in required.</div>
+  <div class="ef-traffic-tabs" role="tablist" aria-label="Flight workspace">
+    <button id="efTrafficTab" type="button" role="tab" aria-selected="true" aria-controls="efTrafficPanel">Global traffic</button>
+    <button id="efRoutingTab" type="button" role="tab" aria-selected="false" aria-controls="efRoutingPanel" tabindex="-1">Route recovery lab</button>
+  </div>
+  <section id="efTrafficPanel" class="ef-tab-panel" role="tabpanel" aria-labelledby="efTrafficTab">
+    <div class="ef-metrics ef-traffic-metrics" id="efTrafficMetrics" aria-label="Global traffic context"></div>
+    <div class="ef-traffic-source" id="efTrafficSource"></div>
+    <div class="ef-traffic-workspace">
+      <section class="ef-card" aria-labelledby="efRadarTitle">
+        <div class="ef-card-heading"><div><div class="ef-eyebrow">GLOBAL OBSERVATIONS / NOT A DISPATCH SYSTEM</div><h2 id="efRadarTitle">The sky, in context</h2></div><span class="ef-feed-badge" id="efFeedBadge" data-state="disabled">NOT CONNECTED</span></div>
+        <div class="ef-radar"><canvas id="efRadar" aria-label="World overview of provider-observed aircraft positions" role="img">Observed aircraft are also available in the accessible table below.</canvas><div class="ef-radar-empty" id="efRadarEmpty"><strong>No live snapshot loaded</strong><span>The map will show provider observations—not generated aircraft—when an operator enables a permitted feed.</span></div><div class="ef-radar-tooltip" id="efRadarTooltip" hidden></div></div>
+        <div class="ef-radar-caption"><span id="efRadarCount">No positions plotted</span><span>OpenSky coverage ≠ all global air traffic</span></div>
+        <div class="ef-observation-detail" id="efObservationDetail">Select an observation on the map or in the table. Departure, destination, passenger counts and fuel are not inferred from a position report.</div>
+      </section>
+      <aside class="ef-card ef-feed-summary"><div class="ef-eyebrow">SOURCE + FRESHNESS</div><h2>Traffic feed</h2><p class="ef-feed-message" id="efFeedMessage" role="status" aria-live="polite">Checking the shared server cache…</p>
+        <dl><dt>Provider</dt><dd>OpenSky Network</dd><dt>Coverage request</dt><dd>Global</dd><dt>Snapshot (UTC)</dt><dd id="efFeedTime">—</dd><dt>Snapshot age</dt><dd id="efFeedAge">—</dd><dt>Airborne observed</dt><dd id="efObservedCount">—</dd><dt>Positioned airborne</dt><dd id="efPositionedCount">—</dd><dt>Next provider check</dt><dd id="efNextPoll">—</dd></dl>
+        <button type="button" class="ef-button ef-secondary" id="efTrafficRefresh">Check cached snapshot ↻</button><p class="ef-small">One provider request is shared by all visitors. Refreshing this page does not bypass the upstream cache or quota.</p>
+      </aside>
+    </div>
+    <section class="ef-card ef-traffic-list"><div class="ef-card-heading"><div><div class="ef-eyebrow">OBSERVED AIRCRAFT / READ ONLY</div><h2>Traffic observations</h2></div><span class="ef-muted" id="efObservationSummary">No snapshot</span></div><div class="ef-traffic-filter"><label class="ef-muted" for="efTrafficSearch">Filter the retained observations by callsign or ICAO address</label><input id="efTrafficSearch" class="ef-traffic-search" type="search" maxlength="32" placeholder="Callsign or ICAO24…" autocomplete="off"></div><div class="ef-table-wrap"><table><thead><tr><th>Callsign / ICAO24</th><th>Position</th><th>Altitude</th><th>Ground speed</th><th>Position age</th></tr></thead><tbody id="efTrafficRows" class="ef-traffic-rows"></tbody></table></div></section>
+    <div class="ef-feed-notice"><strong>Different measurements, deliberately separated.</strong> Daily tracked flights are a dated seven-day average. Airborne observations are a provider snapshot with incomplete coverage, not a worldwide total. Cached and stale snapshots are labelled; feed failures never create synthetic “live” aircraft. The route recovery lab remains a six-flight synthetic test, not a global optimisation benchmark.</div>
+    <details class="ef-method"><summary>Feed setup, attribution and limits</summary><p>Live observations are configured in <a href="/dashboard#external-services">Settings → External services</a> by a node administrator. Enable OpenSky, confirm permission for this deployment, and save a client ID and secret. Credentials are encrypted in the DamageBDD vault; the browser never reads them back. Settings apply without a service restart. See the bundled External Services guide for application configuration and quotas.</p><p><a href="https://opensky-network.org/about/terms-of-use" target="_blank" rel="noopener noreferrer">OpenSky terms and licensing</a> · <a href="https://openskynetwork.github.io/opensky-api/rest.html" target="_blank" rel="noopener noreferrer">Provider API documentation</a>. OpenSky citation: Matthias Schäfer, Martin Strohmeier, Vincent Lenders, Ivan Martinovic and Matthias Wilhelm, “Bringing Up OpenSky: A Large-scale ADS-B Sensor Network for Research”, IPSN, 2014, pp. 83–94. Basemap made with Natural Earth; public-domain land geometry, not aeronautical charts.</p></details>
+  </section>
+  <section id="efRoutingPanel" class="ef-tab-panel" role="tabpanel" aria-labelledby="efRoutingTab" hidden>
+  <div class="ef-guide"><span><b>01</b> Introduce a disruption</span><span><b>02</b> Inspect a flight and its alternatives</span><span><b>03</b> Replay the decision evidence</span></div>
+  <div class="ef-presets" id="efPresets" aria-label="Disruption scenarios"></div>
+  <div class="ef-metrics" id="efMetrics" aria-label="Synthetic fleet metrics"></div>
+  <div class="ef-workspace">
+    <section class="ef-card ef-airspace" aria-labelledby="efMapTitle"><div class="ef-card-heading"><div><div class="ef-eyebrow">PINNED TRACKING SNAPSHOT</div><h2 id="efMapTitle">Airspace &amp; route recovery</h2></div><span class="ef-live"><i></i> SIMULATED</span></div>
+      <div class="ef-map-wrap"><svg id="efMap" viewBox="0 0 960 590" role="img" aria-label="Schematic flight network with baseline, proposed and closed corridors"></svg><div class="ef-map-note">SYNTHETIC CORRIDORS · NOT A NAVIGATION CHART</div></div>
+      <div class="ef-map-footer"><div class="ef-legend"><span class="ef-legend-base">Scheduled</span><span class="ef-legend-route">Proposed</span><span class="ef-legend-closed">Closed</span></div><button type="button" id="efProject" class="ef-text-button" disabled>Play route projection ▷</button></div>
+      <p class="ef-map-help" id="efProjectionLabel">Select a flight below. Click a corridor or airport to toggle a simulated closure.</p>
+    </section>
+    <aside class="ef-card ef-controls" aria-labelledby="efControlsTitle"><div class="ef-eyebrow">DISRUPTION LAB</div><h2 id="efControlsTitle">Change the conditions</h2><p id="efScenarioDescription" class="ef-muted"></p>
+      <div class="ef-field-pair"><label>Optimise for<select id="efObjective"><option value="time">Remaining time</option><option value="fuel">Modelled fuel</option></select></label><label>Track snapshot<select id="efTick"><option value="0">T0 · current</option><option value="1">T1 · next gate</option><option value="2">T2 · later gate</option><option value="3">T3 · later / arrived</option></select></label></div>
+      <label>Add / remove a closure<select id="efClosure"><option value="">Choose a corridor or airport…</option></select></label><div id="efClosures" class="ef-chips" aria-label="Active closures"></div>
+      <label class="ef-switch"><span>Constrain corridor capacity<small>One movement per affected corridor</small></span><input type="checkbox" id="efCongestion"></label>
+      <label class="ef-switch"><span>Expire ECA303 tracking<small>181 seconds old; demo limit 120</small></span><input type="checkbox" id="efStale"></label>
+      <label class="ef-switch"><span>Reduce ECA101 fuel<small>Require a visible no-route result</small></span><input type="checkbox" id="efFuel"></label>
+      <button type="button" class="ef-button ef-primary" id="efRun">Retrieve &amp; evaluate routes ↗</button><div id="efStatus" class="ef-status" role="status" aria-live="polite">Loading the synthetic network…</div>
+      <p class="ef-small">Capacity is reserved in priority order for one demo planning wave. Alternatives are evaluated before later flights; they are not additional reservations.</p>
+    </aside>
+  </div>
+  <section class="ef-card ef-fleet" aria-labelledby="efFleetTitle"><div class="ef-card-heading"><div><div class="ef-eyebrow">TRACK → CONSTRAINTS → PROPOSAL</div><h2 id="efFleetTitle">Fleet decision board</h2></div><span class="ef-muted">Select a row to inspect</span></div><div class="ef-table-wrap"><table><thead><tr><th>Flight / people</th><th>Current → destination</th><th>Track age</th><th>Scheduled plan</th><th>Proposed landing / time</th><th>Decision</th></tr></thead><tbody id="efRows"></tbody></table></div></section>
+  <div class="ef-detail-grid"><section class="ef-card ef-detail" aria-labelledby="efDetailTitle"><div class="ef-eyebrow">WHY THIS ROUTE?</div><h2 id="efDetailTitle">Select a flight</h2><div id="efDetails"></div></section>
+    <section class="ef-card ef-evidence" aria-labelledby="efEvidenceTitle"><div class="ef-eyebrow">ECAI INDEX + REPLAYABLE EVIDENCE</div><h2 id="efEvidenceTitle">A decision you can inspect</h2><p class="ef-muted">Retrieve bounded candidate paths by deterministic identity, recheck the current snapshot, and record the result. Hashes detect changes; they do not authenticate a sensor or certify flight safety.</p><div id="efEvidence"></div><div class="ef-evidence-actions"><button type="button" id="efVerify" class="ef-button ef-primary" disabled>Replay evidence ✓</button><button type="button" id="efExport" class="ef-button ef-secondary" disabled>Export JSON ↓</button></div><p id="efVerifyStatus" class="ef-status" role="status" aria-live="polite"></p></section></div>
+  <details class="ef-method"><summary>What this demonstration does—and does not—prove</summary><p>Graph search constructs a finite catalogue of simple paths with at most six corridor legs. The native ECAI interface identifies and retrieves that catalogue when available. Feasibility checks enforce the declared synthetic limits. Priority-ordered allocation is deterministic, not a globally optimal fleet schedule. A declared expansion limit causes a visible search-limit result.</p><p>The “remaining time” limit is a demo planning envelope, not a regulatory crew-duty calculation. Airport closure affects landing; overflight is controlled separately by corridor closures. This does not model flight levels, terrain, separation, wind, aircraft performance, real fuel reserves, ETOPS, NOTAMs, weather certification, actual airport slots or ATC clearance. Production integration requires authoritative data and qualified aviation review.</p></details>
+  </section>
+</section>
+
+      
+<!-- ECAI EXTERNAL SERVICES v1 -->
+<section id="externalServices" class="view ees-root" data-panel="external-services" data-ecai-managed aria-labelledby="eesTitle" hidden>
+  <header class="ees-heading"><div><div class="ees-eyebrow">SETTINGS / NODE CONFIGURATION</div><h1 id="eesTitle">External services<span>.</span></h1><p>Connect once. Keep credentials on the server.</p></div><span class="ees-badge">NODE ADMINISTRATOR</span></header>
+  <p id="eesNotice" class="ees-notice" role="status" aria-live="polite">Sign in with a node-administrator account to configure external services.</p>
+  <div class="ees-stats" aria-label="Configuration status">
+    <article class="ees-card ees-stat"><span>CONFIGURATION</span><strong id="eesRevision">Not loaded</strong><small id="eesSource">Node-scoped settings</small></article>
+    <article class="ees-card ees-stat"><span>PROVIDER CREDENTIAL</span><strong id="eesCredential">Not loaded</strong><small>Encrypted DamageBDD vault · never returned</small></article>
+    <article class="ees-card ees-stat"><span>TRAFFIC ADAPTER</span><strong id="eesRuntime">Not loaded</strong><small id="eesRuntimeDetail">Saved changes apply without a service restart</small></article>
+  </div>
+  <div class="ees-layout">
+    <form id="eesForm" class="ees-card ees-form" autocomplete="off">
+      <div class="ees-card-heading"><div><div class="ees-eyebrow">FLIGHT OBSERVATIONS</div><h2>OpenSky Network</h2></div><span class="ees-badge ees-muted-badge">READ ONLY</span></div>
+      <p class="ees-help">A shared, scheduled observation feed for the flight dashboard. This does not issue flight plans or aircraft commands.</p>
+      <fieldset id="eesFields" disabled>
+        <legend class="ees-sr-only">OpenSky connection and public dashboard settings</legend>
+        <label class="ees-toggle" for="eesEnabled"><input type="checkbox" id="eesEnabled"><span><strong>Enable traffic observations</strong><small>One server-side cache, shared by all demo visitors.</small></span></label>
+        <label class="ees-toggle" for="eesPermission"><input type="checkbox" id="eesPermission"><span><strong>Permission for this use is confirmed</strong><small>Confirm that your provider agreement covers this deployment, including any public display or redistribution. A credential alone is not permission.</small></span></label>
+        <div class="ees-field-grid">
+          <label for="eesAuth">Authentication<select id="eesAuth"><option value="oauth2">OAuth2 client credentials</option><option value="anonymous">Anonymous access — explicit opt-in</option></select></label>
+          <label for="eesPoll">Polling interval (seconds)<input id="eesPoll" type="number" min="120" max="86400" step="1" required inputmode="numeric"><small id="eesPollHelp">OAuth2: 120–86,400 seconds. Provider quotas still apply.</small></label>
+          <label class="ees-wide" for="eesClientId">Client ID<input id="eesClientId" type="text" maxlength="256" spellcheck="false" autocomplete="off" autocapitalize="none" placeholder="Your OpenSky API client ID"></label>
+          <label for="eesSecretAction">Credential action<select id="eesSecretAction"><option value="keep">Keep saved credential</option><option value="replace">Store a new / replacement secret</option><option value="clear">Unlink saved credential</option></select></label>
+          <label for="eesSecret">New client secret<input id="eesSecret" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" disabled placeholder="Never shown after saving"><small id="eesSecretHelp">Leave unchanged to retain the saved vault credential.</small></label>
+        </div>
+        <div class="ees-divider"></div>
+        <div class="ees-eyebrow">DASHBOARD ACCESS</div><h3>Public origin</h3>
+        <label class="ees-origin" for="eesOrigin">Exact external origin, optional<input id="eesOrigin" type="url" maxlength="2048" spellcheck="false" autocomplete="off" placeholder="https://your-dashboard.example"><small>No path or trailing slash. Leave blank for same-origin browser access. Forwarded headers are not trusted automatically. A wrong origin can block browser access to these settings.</small></label>
+      </fieldset>
+      <div class="ees-actions"><button type="submit" id="eesSave" class="ees-button ees-primary" disabled>Save &amp; apply</button><button type="button" id="eesReload" class="ees-button ees-secondary" disabled>Reload saved</button><span id="eesDraft">No configuration loaded</span></div>
+    </form>
+    <aside class="ees-side">
+      <section class="ees-card ees-side-card"><div class="ees-eyebrow">CONFIGURATION FLOW</div><h2>Saved, not exported.</h2><div class="ees-flow"><div><b>01</b><p><strong>Administrator settings</strong><span>Manage the connection here or seed it in ECAI application configuration.</span></p></div><div><b>02</b><p><strong>Encrypted secret storage</strong><span>Only a scoped vault reference is written to the settings file. Blank password fields never erase a saved key.</span></p></div><div><b>03</b><p><strong>Shared observation cache</strong><span>Settings changes invalidate old tokens and snapshots. The next fetch respects the existing polling cooldown.</span></p></div></div><p class="ees-help">This node-wide connection serves all visitors. It is not an individual user's provider account.</p></section>
+      <section class="ees-card ees-side-card"><div class="ees-card-heading"><h2>Adapter status</h2><button type="button" id="eesRefresh" class="ees-button ees-secondary" disabled>Refresh</button></div><dl class="ees-status"><dt>Configuration applied</dt><dd id="eesApplied">—</dd><dt>Last snapshot (UTC)</dt><dd id="eesSnapshot">—</dd><dt>Next scheduled check</dt><dd id="eesNext">—</dd><dt>Latest status</dt><dd id="eesError">—</dd></dl><p class="ees-help">Refresh reads status only; it does not contact OpenSky or bypass its quota.</p><a class="ees-link" href="/dashboard#flight-routing">Open flight routing ↗</a></section>
+    </aside>
+  </div>
+</section>
+</main>
     </div>
     <div id="consoleToast" class="console-toast" role="status" aria-live="polite" hidden></div>
     <div class="mobile-scrim" id="mobileScrim" hidden></div>
@@ -1252,6 +1349,7 @@
   <script type="module" src="/static/js/ecai-compute-settings.js?v=compute-only-v1&aws-setup=automatic-aws-v1"></script>
   <script type="module" src="/static/js/ecai-keys.js"></script>
   <script type="module" src="/static/js/ecai-index-mint-settings.js?v=index-mint-settings-v1"></script>
-  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1"></script>
+  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3"></script>
+  <script type="module" src="/static/js/ecai-flight-routing.js?v=flight-v3"></script>
 </body>
 </html>

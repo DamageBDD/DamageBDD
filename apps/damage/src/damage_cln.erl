@@ -80,6 +80,11 @@
     list_funds/0,
     list_pays/0,
     list_sendpays/0,
+    list_transactions/0,
+    feerates/0,
+    feerates/1,
+    withdraw/2,
+    withdraw/3,
     open_channel/2,
     open_channel/3,
     list_all_invoices/0,
@@ -486,6 +491,11 @@ pay_invoice(A, B) -> call(pay_invoice, [A, B]).
 list_funds() -> call(list_funds, []).
 list_pays() -> call(list_pays, []).
 list_sendpays() -> call(list_sendpays, []).
+list_transactions() -> call(list_transactions, []).
+feerates() -> call(feerates, []).
+feerates(A) -> call(feerates, [A]).
+withdraw(A, B) -> call(withdraw, [A, B]).
+withdraw(A, B, C) -> call(withdraw, [A, B, C]).
 open_channel(A, B) -> call(open_channel, [A, B]).
 open_channel(A, B, C) -> call(open_channel, [A, B, C]).
 list_all_invoices() -> call(list_all_invoices, []).

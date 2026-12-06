@@ -62,7 +62,6 @@
 -import(damage_utils, [to_bin/1]).
 
 -define(NWC_CONTRACT_PATH, "nwc_ledger.aes").
--define(NWC_REGISTRY_NAME, <<"nwc_ledger">>).
 -define(DEFAULT_TIMEOUT, 30000).
 -define(DEFAULT_FANOUT, 3).
 
@@ -369,125 +368,13 @@ user_keypair(UserAeAccount0) ->
     #{public_key => to_bin(Pub0), private_key => Priv}.
 
 resolve_user_nwc_contract_id(UserAeAccount) ->
-    KP = user_keypair(UserAeAccount),
-    account_registry:get_contract(KP, ?NWC_REGISTRY_NAME).
+    damage_nwc_http:resolve_user_ledger_ct(to_bin(UserAeAccount)).
 
-ensure_user_nwc_contract_id(UserAeAccount0) ->
-    UserAeAccount = to_bin(UserAeAccount0),
-    case resolve_user_nwc_contract_id(UserAeAccount) of
-        {ok, CtId} ->
-            {ok, to_bin(CtId)};
-        {error, not_found} ->
-            deploy_and_register_user_nwc_contract(UserAeAccount);
-        {error, {unexpected_return_type, "revert", #{"return_value" := <<"Contract not found">>}}} ->
-            deploy_and_register_user_nwc_contract(UserAeAccount);
-        {error,
-            {unexpected_return_type, <<"revert">>, #{"return_value" := <<"Contract not found">>}}} ->
-            deploy_and_register_user_nwc_contract(UserAeAccount);
-        {error, {ledger_not_found_in_account_registry, _RegistryCt, _Reason}} ->
-            deploy_and_register_user_nwc_contract(UserAeAccount);
-        {error, Why} ->
-            {error, Why}
-    end.
+ensure_user_nwc_contract_id(UserAeAccount) ->
+    %% Starting an NWC client or reading a balance must not deploy contracts.
+    %% Explicit initialization uses damage_nwc_http:initialize_user_ledger/1.
+    resolve_user_nwc_contract_id(UserAeAccount).
 
-deploy_and_register_user_nwc_contract(UserAeAccount0) ->
-    ?LOG_WARNING("nwc_ledger missing for ~p, deploying and registering a new contract", [
-        UserAeAccount0
-    ]),
-    UserAeAccount = to_bin(UserAeAccount0),
-    KP = user_keypair(UserAeAccount),
-
-    case ensure_user_registry_ct(UserAeAccount) of
-        {ok, RegistryCt0} ->
-            RegistryCt = to_bin(RegistryCt0),
-            case deploy_nwc_contract(UserAeAccount) of
-                #{"contract_id" := CtId0} ->
-                    CtId = to_bin(CtId0),
-                    case
-                        damage_nwc_http:upsert_registry_contract(
-                            KP,
-                            RegistryCt,
-                            ?NWC_REGISTRY_NAME,
-                            CtId
-                        )
-                    of
-                        {ok, true} ->
-                            verify_user_nwc_registry_after_deploy(UserAeAccount, RegistryCt, CtId);
-                        {error, Why} ->
-                            {error, {registry_upsert_failed, Why}};
-                        Other ->
-                            {error, {registry_upsert_bad_reply, Other}}
-                    end;
-                #{"return_type" := "revert"} = Info ->
-                    {error, {deploy_revert, Info}};
-                Other ->
-                    {error, {deploy_failed, Other}}
-            end;
-        {error, Why} ->
-            {error, {ensure_registry_failed, Why}}
-    end.
-
-verify_user_nwc_registry_after_deploy(UserAeAccount, RegistryCt, CtId) ->
-    %% The deployment path is not complete until the AccountRegistry read path
-    %% resolves the ledger we just deployed.  Clear dependent caches before the
-    %% verification read so stale not_found/balance entries cannot survive the
-    %% deploy+upsert transaction.
-    invalidate_user_nwc_deploy_caches(UserAeAccount, RegistryCt, CtId),
-    case resolve_user_nwc_contract_id(UserAeAccount) of
-        {ok, CtId} ->
-            ?LOG_INFO(
-                "nwc_ledger deployed and registered user=~p registry_ct=~p ledger_ct=~p",
-                [UserAeAccount, RegistryCt, CtId]
-            ),
-            {ok, CtId};
-        {ok, OtherCtId} ->
-            {error, {registry_verify_mismatch, #{expected => CtId, got => OtherCtId}}};
-        {error, Why} ->
-            {error, {registry_verify_failed, Why}}
-    end.
-
-invalidate_user_nwc_deploy_caches(UserAeAccount, _RegistryCt, CtId) ->
-    ignore_deploy_side_effect(
-        fun() -> damage_nwc_balance_cache:invalidate(UserAeAccount) end,
-        nwc_balance_cache_invalidate
-    ),
-    ignore_deploy_side_effect(
-        fun() -> damage_nwc_ledger_cache:invalidate(CtId) end,
-        nwc_ledger_cache_invalidate
-    ),
-    ignore_deploy_side_effect(
-        fun() -> damage_node_registry:clear_cache({account, UserAeAccount}) end,
-        node_registry_account_cache_clear
-    ),
-    ok.
-
-ignore_deploy_side_effect(Fun, Label) when is_function(Fun, 0) ->
-    try Fun() of
-        _ ->
-            ok
-    catch
-        Class:Reason:Stack ->
-            ?LOG_DEBUG(
-                "Ignoring NWC deploy side-effect failure label=~p class=~p reason=~p stack=~p",
-                [Label, Class, Reason, Stack]
-            ),
-            ok
-    end.
-ensure_user_registry_ct(UserAeAccount0) ->
-    UserAeAccount = to_bin(UserAeAccount0),
-    case damage_node_registry:ensure_account_registry(UserAeAccount, <<"node">>) of
-        {ok, RegistryCt} when is_binary(RegistryCt); is_list(RegistryCt) ->
-            {ok, to_bin(RegistryCt)};
-        {ok, _} ->
-            case damage_node_registry:get_registry(UserAeAccount) of
-                #{"return_type" := "ok", "return_value" := {address, RegBin}} ->
-                    {ok, aeser_api_encoder:encode(contract_pubkey, RegBin)};
-                Other ->
-                    {error, {get_registry_failed, Other}}
-            end;
-        {error, Why} ->
-            {error, Why}
-    end.
 %% Determine which AE identity is used to sign ledger mutations.
 %% - user_signed: no signing should happen here (HTTP layer returns intents)
 %% - server_signed: sign as user_ae_account (custodial user keys held server-side)

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light"><meta name="description" content="ECAI Flow: inspect evidence, replay bounded checks, and practice useful reviews. No production authority.">
+  <title>ECAI Flow · Small actions. Inspectable progress.</title>
+  <link rel="stylesheet" href="/static/flow/flow.css">
+  <script type="module" src="/static/flow/app.mjs"></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="sidebar">
+  <a class="brand" href="/flow" aria-label="ECAI Flow home"><span class="brand-mark" aria-hidden="true">∿</span><span>ECAI <strong>Flow</strong><small>ATTENTION → CONTRIBUTION</small></span></a>
+  <nav aria-label="Main navigation" id="navigation">
+    <button class="nav active" data-view="flow" aria-current="page"><span aria-hidden="true">↗</span>Flow</button>
+    <button class="nav" data-view="missions"><span aria-hidden="true">◎</span>Missions</button>
+    <button class="nav" data-view="inbox"><span aria-hidden="true">▤</span>Inbox <span id="inbox-count" class="count">0</span></button>
+    <button class="nav" data-view="impact"><span aria-hidden="true">◈</span>Impact</button>
+  </nav>
+  <div class="sidebar-note"><span class="live-dot" aria-hidden="true"></span><strong>Practice, not production.</strong><p>Nothing here deploys code, releases a package or moves money.</p><a href="/dashboard">Back to ECAI dashboard ↗</a></div>
+  <div class="stack-brand">ECAI <span>×</span> DAMAGE<br><small>Versioned knowledge. Bounded checks.</small></div>
+</aside>
+<div class="workspace">
+  <header class="topbar"><div><span class="muted">Public sandbox</span><span class="crumb">/</span><strong id="page-label">Flow</strong></div><span class="pill">Guest access · No wallet</span></header>
+  <main id="main" tabindex="-1">
+    <div id="status" class="status" role="status" aria-live="polite"></div>
+    <section id="view"></section>
+  </main>
+  <footer>Evidence before endorsement. <span>Sandbox v0.1 · No engagement streaks. No production approvals.</span></footer>
+</div>
+<dialog id="inspector" aria-labelledby="inspector-title"></dialog>
+<dialog id="contribution" aria-labelledby="contribution-title"></dialog>
+<dialog id="receipt" aria-labelledby="receipt-title"></dialog>
+<noscript>This demo needs JavaScript to inspect evidence and submit practice contributions.</noscript>
+</body>
+</html>

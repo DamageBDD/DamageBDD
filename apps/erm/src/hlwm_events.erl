@@ -33,7 +33,9 @@
     %% WinId => #{title := ..., class := ..., instance := ...}
     clients = #{},
     %% names to launch once hlwm is ready
-    pending_windows = []
+    pending_windows = [],
+    pending_timer = undefined,
+    launching = #{}
 }).
 notify_dunst(Msg) ->
     case os:find_executable("notify-send") of
@@ -85,12 +87,13 @@ init([Ctx]) ->
         clients = Clients,
         pending_windows = Pending
     },
+    self() ! start_pending_windows,
     {ok, start_monitor(State0)}.
 
 get_or_start(Context) ->
     case lookup_monitor() of
         undefined ->
-            case gen_server:start_link(?MODULE, [Context], []) of
+            case gen_server:start({local, ?MODULE}, ?MODULE, [Context], []) of
                 {ok, Pid} -> Pid;
                 {error, {already_started, Pid}} -> Pid;
                 Error -> Error
@@ -107,23 +110,27 @@ ensure_tmux_terminal(Name) ->
 
 ensure_tmux_terminal(Pid, Name0) ->
     Name = to_list(Name0),
-    gen_server:call(Pid, {ensure_tmux_terminal, Name}).
+    gen_server:call(Pid, {ensure_tmux_terminal, Name}, 60000).
 
 window_exists(Pid, Name0) ->
     Name = to_list(Name0),
     gen_server:call(Pid, {window_exists, Name}).
-start_link(Context) -> gen_server:start_link(?MODULE, [Context], []).
+start_link(Context) ->
+    case lookup_monitor() of
+        Existing when is_pid(Existing) -> link(Existing), {ok, Existing};
+        undefined ->
+            case gen_server:start_link({local, ?MODULE}, ?MODULE, [Context], []) of
+                {error, {already_started, Pid}} -> link(Pid), {ok, Pid};
+                Result -> Result
+            end
+    end.
 
-handle_call({ensure_tmux_terminal, Name}, _From, S = #state{clients = Clients}) ->
-    case client_exists(Name, Clients) of
-        true ->
-            {reply, ok, S};
-        false ->
-            Reply = launch_st_tmux(Name),
-            {reply, Reply, S}
-    end;
-handle_call({window_exists, Name}, _From, S = #state{clients = Clients}) ->
-    {reply, client_exists(Name, Clients), S};
+handle_call({ensure_tmux_terminal, Name}, _From, S) ->
+    {Reply, S1} = ensure_terminal(Name, S),
+    {reply, Reply, S1};
+handle_call({window_exists, Name}, _From, S) ->
+    Clients = refresh_clients(),
+    {reply, client_exists(Name, Clients), S#state{clients = Clients}};
 handle_call(refresh_clients, _From, S) ->
     Clients = refresh_clients(),
     {reply, {ok, Clients}, S#state{clients = Clients}};
@@ -157,11 +164,18 @@ handle_info(restart_monitor, State = #state{port = undefined}) ->
     {noreply, start_monitor(State#state{restart_timer = undefined})};
 handle_info(restart_monitor, State) ->
     {noreply, State#state{restart_timer = undefined}};
+handle_info(start_pending_windows, State) ->
+    {noreply, maybe_start_pending_windows(State#state{pending_timer = undefined})};
+handle_info({Port, {exit_status, _}}, State) when is_port(Port) ->
+    {noreply, terminal_exited(Port, State)};
+handle_info({'EXIT', Port, _}, State) when is_port(Port) ->
+    {noreply, terminal_exited(Port, State)};
 handle_info(_Info, S) ->
     {noreply, S}.
 
-terminate(Reason, #state{port = Port, restart_timer = Timer}) ->
+terminate(Reason, #state{port = Port, restart_timer = Timer, pending_timer = PendingTimer}) ->
     cancel_timer(Timer),
+    cancel_timer(PendingTimer),
     safe_port_close(Port),
     ?LOG_INFO("hlwm_events terminating ~p", [Reason]),
     ok.
@@ -221,6 +235,12 @@ maybe_register_monitor() ->
     end.
 
 lookup_monitor() ->
+    case whereis(?MODULE) of
+        Pid when is_pid(Pid) -> Pid;
+        undefined -> lookup_gproc_monitor()
+    end.
+
+lookup_gproc_monitor() ->
     try gproc:where({n, l, {hlwm_events, monitor}}) of
         Pid when is_pid(Pid) -> Pid;
         _ -> undefined
@@ -315,18 +335,9 @@ client_exists(Name, Clients) ->
     Needle = string:lowercase(to_list(Name)),
     lists:any(
         fun({_WinId, Client}) ->
-            Haystack =
-                string:lowercase(
-                    string:join(
-                        [
-                            maps:get(title, Client, ""),
-                            maps:get(class, Client, ""),
-                            maps:get(instance, Client, "")
-                        ],
-                        " "
-                    )
-                ),
-            string:find(Haystack, Needle) =/= nomatch
+            lists:any(fun(Value) -> string:lowercase(Value) =:= Needle end,
+                      [maps:get(title, Client, ""), maps:get(class, Client, ""),
+                       maps:get(instance, Client, "")])
         end,
         maps:to_list(Clients)
     ).
@@ -369,54 +380,80 @@ hc_attr(PathIo) ->
     string:trim(os:cmd(Cmd)).
 maybe_start_pending_windows(S = #state{pending_windows = []}) ->
     S;
-maybe_start_pending_windows(S = #state{pending_windows = Names, clients = Clients}) ->
-    lists:foreach(
-        fun(Name) ->
-            case client_exists(Name, Clients) of
-                true -> ok;
-                false -> launch_st_tmux(Name)
+maybe_start_pending_windows(S = #state{pending_windows = Names}) ->
+    cancel_timer(S#state.pending_timer),
+    {Pending, S1} = lists:foldl(fun(Name, {Failed, Acc}) ->
+        case ensure_terminal(Name, Acc) of
+            {ok, Next} ->
+                case client_exists(Name, Next#state.clients) of
+                    true -> {Failed, Next};
+                    false -> {[Name | Failed], Next}
+                end;
+            {_, Next} -> {[Name | Failed], Next}
+        end
+    end, {[], S}, Names),
+    Timer = case Pending of
+        [] -> undefined;
+        _ -> erlang:send_after(?PORT_RETRY_MS, self(), start_pending_windows)
+    end,
+    S1#state{pending_windows = lists:reverse(Pending), pending_timer = Timer}.
+
+ensure_terminal(Name, S = #state{launching = Launching}) ->
+    %% Refresh closes the gap between native launch and the first WM event.
+    Clients = refresh_clients(), Now = erlang:monotonic_time(millisecond),
+    {LaunchPort, Until} = maps:get(Name, Launching, {undefined, Now - 1}),
+    InFlight = Until > Now orelse
+        (is_port(LaunchPort) andalso erlang:port_info(LaunchPort) =/= undefined),
+    S1 = S#state{clients = Clients},
+    case client_exists(Name, Clients) orelse InFlight of
+        true -> {ok, S1};
+        false ->
+            case launch_st_tmux_port(Name) of
+                {ok, Port} ->
+                    Deadline = erlang:monotonic_time(millisecond) + 5000,
+                    {ok, S1#state{launching = maps:put(Name, {Port, Deadline}, Launching)}};
+                Error -> {Error, S1}
             end
-        end,
-        Names
-    ),
-    S#state{pending_windows = []}.
-launch_st_tmux(Name0) ->
-    Name = to_list(Name0),
-    Cmd = [
-        "st",
-        " -f ",
-        shell("Hack:size=12"),
-        " -T ",
-        shell(Name),
-        " -t ",
-        shell(Name),
-        " -c ",
-        shell(Name),
-        " -e tmux",
-        " -f ",
-        shell(expand("~/.tmux/outer.conf")),
-        " -L outer",
-        " new-session -A -t ",
-        shell(Name)
-    ],
-    case exec:run(iolist_to_binary(Cmd), [{shell, "/bin/sh"}]) of
-        {ok, _Pid, _OsPid} -> ok;
+    end.
+
+terminal_exited(Port, S = #state{launching = Launching}) ->
+    S#state{launching = maps:map(fun(_, {P, Until}) ->
+        case P =:= Port of true -> {undefined, Until}; false -> {P, Until} end
+    end, Launching)}.
+
+launch_st_tmux(Name) ->
+    case launch_st_tmux_port(Name) of
+        {ok, _Port} -> ok;
         Error -> Error
     end.
-to_list(B) when is_binary(B) -> binary_to_list(B);
+
+launch_st_tmux_port(Name0) ->
+    Name = to_list(Name0),
+    Opts = erm_tmux:options(),
+    case erm_tmux:ready_environment(Opts) of
+        {ok, Env} -> launch_terminal(Name, Opts#{environment => Env}, Env);
+        Error -> Error
+    end.
+
+launch_terminal(Name, Opts, Env) ->
+    Server = maps:get(outer_server, Opts),
+    case tmux_py:start(Server, Name, Opts#{detached => true}) of
+        {ok, Ctl} ->
+            try
+                TerminalOpts = Opts#{environment => Env,
+                    terminal_args => ["-f", "Hack:size=12", "-T", Name,
+                                      "-t", Name, "-c", Name] ++
+                                     maps:get(terminal_args, Opts)},
+                case tmux_py:attach(Server, Name, TerminalOpts) of
+                    {ok, Port} when is_port(Port) -> {ok, Port};
+                    Error -> Error
+                end
+            after tmux_control:stop(Ctl) end;
+        Error -> Error
+    end.
+to_list(B) when is_binary(B) -> unicode:characters_to_list(B);
 to_list(A) when is_atom(A) -> atom_to_list(A);
 to_list(L) when is_list(L) -> L.
 
-expand([$~, $/ | Rest]) ->
-    filename:join(os:getenv("HOME"), Rest);
-expand(Path) when is_binary(Path) ->
-    expand(binary_to_list(Path));
-expand(Path) ->
-    Path.
-
-shell(S) when is_binary(S) ->
-    shell(binary_to_list(S));
-shell(S) ->
-    "'" ++ string:replace(S, "'", "'\"'\"'", all) ++ "'".
 test() ->
     notify_dunst("test erm notification").

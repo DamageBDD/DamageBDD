@@ -3,14 +3,22 @@
     <div>
       <div class="eyebrow">ECAI · DETERMINISTIC MARKET-MAKING</div>
       <h1 id="mmTitle">Market Maker</h1>
-      <p>Coinstore DAMAGE/USDT and BTC/USDT · inventory-aware geometric quoting · restart-safe paper performance.</p>
+      <p>One paper-trading workspace for DAMAGE/USDT and BTC/USDT. Explore the market, tune bounded simulations, and inspect evidence.</p>
     </div>
     <div class="mm-hero-actions">
       <span id="mmMode" class="mm-mode">PAPER ONLY · EXCHANGE TRADING DISABLED</span>
       <button id="mmRefresh" type="button" class="button button-outline button-sm">Refresh now ↻</button>
     </div>
   </div>
+  <div class="mm-guide" aria-label="Paper market maker workflow">
+    <span><b>1</b> Observe market</span><span><b>2</b> Adjust a draft</span><span><b>3</b> Save paper settings</span><span><b>4</b> Inspect evidence</span>
+  </div>
   <div id="mmNotice" class="mm-notice" role="status" aria-live="polite">Node-admin managed sign-in required. No market data has been loaded.</div>
+  <div id="mmFeedHelp" class="mm-feed-help" role="status" aria-live="polite" hidden>
+    <strong>Live market data unavailable</strong>
+    <span id="mmFeedHelpText">Historical charts may remain visible, but simulated quotes require a fresh market observation.</span>
+    <button type="button" id="mmFeedRetry" class="button button-outline button-sm">Retry feed check</button>
+  </div>
   <div class="mm-status-strip" aria-label="Market maker service state">
     <span><i id="mmFeedDot" class="mm-dot"></i><strong id="mmFeedState">Feed not checked</strong></span>
     <span>Engine <strong id="mmEngineState">—</strong></span>
@@ -19,8 +27,8 @@
     <span>Updated <strong id="mmLastRefresh">—</strong></span>
   </div>
   <div class="mm-tabs" role="tablist" aria-label="Market maker subsections">
-    <button type="button" role="tab" id="mmTabMonitor" data-mm-tab="monitor" aria-selected="true" aria-controls="mmPanelMonitor" class="mm-tab is-active">Live market</button>
-    <button type="button" role="tab" id="mmTabConfigure" data-mm-tab="configure" aria-selected="false" aria-controls="mmPanelConfigure" class="mm-tab">Strategy &amp; risk</button>
+    <button type="button" role="tab" id="mmTabMonitor" data-mm-tab="monitor" aria-selected="true" aria-controls="mmPanelMonitor" class="mm-tab is-active">Market &amp; quotes</button>
+    <button type="button" role="tab" id="mmTabConfigure" data-mm-tab="configure" aria-selected="false" aria-controls="mmPanelConfigure" class="mm-tab">Strategy setup</button>
     <button type="button" role="tab" id="mmTabPerformance" data-mm-tab="performance" aria-selected="false" aria-controls="mmPanelPerformance" class="mm-tab">Performance</button>
     <button type="button" role="tab" id="mmTabAudit" data-mm-tab="audit" aria-selected="false" aria-controls="mmPanelAudit" class="mm-tab">State &amp; audit</button>
   </div>
@@ -37,7 +45,7 @@
     <section class="surface panel-pad">
       <div class="panel-heading"><div><div class="eyebrow">LIVE PRICE OBSERVATIONS</div><h2>DAMAGE vs BTC movement</h2></div><span class="status-tag">Rebased to 100 · actual samples</span></div>
       <div class="mm-chart-legend"><span><i class="mm-swatch mm-damage"></i>DAMAGE</span><span><i class="mm-swatch mm-btc"></i>BTC</span></div>
-      <div id="mmPriceChart" class="mm-chart" role="img" aria-label="DAMAGE and BTC relative price movement chart"><div class="empty-state">No historical observations collected yet.</div></div>
+      <div id="mmPriceChart" class="mm-chart" role="img" aria-label="DAMAGE and BTC relative price movement chart"><div class="empty-state">No stored live observations in this interval. Historical data is never invented.</div></div>
       <p class="context-hint" id="mmSampleCount">Samples recorded by the node since the market maker started. No synthetic price history.</p>
     </section>
     <section class="surface panel-pad">
@@ -54,6 +62,14 @@
       <section class="surface panel-pad">
         <div class="panel-heading"><div><div class="eyebrow">RUNTIME · PERSISTENT</div><h2>Configure quote engine</h2></div><span id="mmConfigRevision" class="status-tag">Revision —</span></div>
         <p class="context-hint">Edits are checked by the Erlang worker, persisted to DETS and applied to the next fresh quote cycle. They cannot enable real exchange execution or alter starting balances.</p>
+        <div class="mm-presets" aria-label="Draft strategy starting points">
+          <div><strong>Quick starting points</strong><small>Change local fields only. Nothing is saved until you confirm.</small></div>
+          <div class="mm-preset-actions">
+            <button type="button" data-mm-preset="conservative" class="button button-outline button-sm">Conservative</button>
+            <button type="button" data-mm-preset="balanced" class="button button-outline button-sm">Balanced</button>
+            <button type="button" data-mm-preset="liquid" class="button button-outline button-sm">More quotes</button>
+          </div>
+        </div>
         <form id="mmConfigForm" class="stack-form">
           <fieldset id="mmConfigFields" class="mm-fields" disabled>
             <h3>Quote strategy</h3>
@@ -77,7 +93,7 @@
               <label for="mmDrawdown">Max drawdown (%)<input id="mmDrawdown" name="max_drawdown_pct" type="number" min="0.1" max="50" step="any" required></label>
               <label for="mmMaxAge">Max feed age (ms)<input id="mmMaxAge" name="max_feed_age_ms" type="number" min="2000" max="300000" step="1000" required></label>
             </div>
-            <div class="inline-actions mm-config-actions"><button id="mmSaveConfig" type="submit" class="button button-primary">Save &amp; re-quote ↗</button><button id="mmResetConfig" type="button" class="button button-outline">Discard edits</button></div>
+            <div class="inline-actions mm-config-actions"><button id="mmSaveConfig" type="submit" class="button button-primary">Save paper strategy</button><button id="mmResetConfig" type="button" class="button button-outline">Discard edits</button></div>
           </fieldset>
         </form>
         <div class="mm-config-notice" id="mmConfigNotice" role="status" aria-live="polite">Load the current configuration to edit parameters.</div>

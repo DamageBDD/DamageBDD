@@ -41,7 +41,9 @@ wallet_hidden_custody_reads_denied_test_() ->
             [<<"/context">>, <<"/schedules">>, <<"/api/nwc/sessions">>, <<"/api/node/balances">>]
     ].
 managed_path_preserved_test() ->
-    ?assert(damage_wallet_policy:allowed(<<"POST">>, <<"/execute_feature/">>, <<"/ai/bdd/routing">>, <<"/api/agents/tasks">>, custodial)).
+    lists:foreach(fun(Path) ->
+        ?assert(damage_wallet_policy:allowed(<<"POST">>, Path, custodial))
+    end, [<<"/execute_feature/">>, <<"/ai/bdd/routing">>, <<"/api/agents/tasks">>]).
 unknown_wallet_route_denied_test() ->
     ?assertNot(damage_wallet_policy:allowed(<<"GET">>, <<"/new-admin-endpoint">>, wallet)).
 wallet_not_spending_authority_test() ->

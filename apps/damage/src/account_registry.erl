@@ -236,11 +236,11 @@ get_all_contracts(KeyPair, RegistryId) ->
 %% Internal helpers
 %%--------------------------------------------------------------------
 
-call_value(#{public_key := AeAccount, private_key := PrivateKey} = KeyPair, RegistryId, Fun, Args) ->
+call_value(#{public_key := AeAccount, private_key := PrivateKey}, RegistryId, Fun, Args) ->
     ContractIdStr = to_str(RegistryId),
     damage_ae:set_private_key(AeAccount, PrivateKey),
-    ?LOG_DEBUG("call_value ~p ~p ~p ~p ~p", [
-        KeyPair,
+    ?LOG_DEBUG("call_value caller=~p registry=~p source=~p function=~p args=~p", [
+        AeAccount,
         ContractIdStr,
         damage_ae:contract_path(damage, ?CONTRACT_PATH),
         Fun,

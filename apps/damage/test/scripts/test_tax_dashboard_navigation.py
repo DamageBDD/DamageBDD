@@ -57,6 +57,7 @@ class AdminTaxDashboardTest(unittest.TestCase):
                        tax_admin=True)
         self.assertIn('id="node-tax-reports-tab"', shell)
         self.assertNotIn('id="node-cln-admin-tab"', shell)
+        self.assertNotIn('id="node-wallet-admin-tab"', shell)
         self.assertIn('/static/js/dashboard-tax-settings.js', shell)
 
     def test_admin_panel_registered_with_primary_dashboard_navigation(self):

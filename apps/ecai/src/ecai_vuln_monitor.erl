@@ -328,10 +328,10 @@ handle_info(scan_next, State0 = #state{queue = [Module | Rest]}) ->
                 end),
                 State1#state{last_error = undefined};
             {skip, unchanged} ->
-                logger:debug(
-                    "ECAI vulnerability scan skipped unchanged module app=~p module=~p",
-                    [State1#state.app, Module]
-                ),
+                %logger:debug(
+                %    "ECAI vulnerability scan skipped unchanged module app=~p module=~p",
+                %    [State1#state.app, Module]
+                %),
                 State1;
             {error, {inference_uncertain, Role, NodeId, ReceiptId, ReceiptStatus} = Reason}
               when ReceiptStatus =:= uncertain; ReceiptStatus =:= sent; ReceiptStatus =:= claimed ->

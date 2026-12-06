@@ -1,3 +1,4 @@
+import {initExternalServices} from "/static/js/ecai-external-services.js?v=external-services-v1";
 // FOOD_RESCUE_PUBLIC_V1
 import {initFoodRescue} from "/static/js/ecai-food-rescue.js?v=food-rescue-v1";
 // PAYMENT_GUARD_PUBLIC_V1
@@ -187,7 +188,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let energyFlex = null;
   let paymentGuard = null;
   let foodRescue = null;
-  const VIEW_NAMES = { "food-rescue": "Food Rescue & Recall", "payment-guard": "Agent Payment Guard", energyflex: "EnergyFlex", "supply-chain": "Applications / Supply chain / Recovery Lab", agents: "Agents", "ai-providers": "AI providers & roles", account: "Account settings", "node-settings": "Node settings", personalities: "AI personalities", evaluation: "LLM evaluation", math: "Mathematical paths", orbital: "Applications / Orbital verification", overview: "Overview", search: "Knowledge search", chat: "Conversation", indexing: "Index jobs", wikimedia: "Wikimedia", knowledge: "Knowledge & privacy", marketplace: "Marketplace", "market-maker": "Market Maker", video: "Video Studio", operations: "Operations", code: "Code learning & repair", api: "API explorer", network: "Funded indexing", compute: "Compute", keys: "API keys" };
+  const VIEW_NAMES = { "external-services": "External services", "flight-routing": "Flight routing", "food-rescue": "Food Rescue & Recall", "payment-guard": "Agent Payment Guard", energyflex: "EnergyFlex", "supply-chain": "Applications / Supply chain / Recovery Lab", agents: "Agents", "ai-providers": "AI providers & roles", account: "Account settings", "node-settings": "Node settings", personalities: "AI personalities", evaluation: "LLM evaluation", math: "Mathematical paths", orbital: "Applications / Orbital verification", overview: "Overview", search: "Knowledge search", chat: "Conversation", indexing: "Index jobs", wikimedia: "Wikimedia", knowledge: "Knowledge & privacy", marketplace: "Marketplace", "market-maker": "Market Maker", video: "Video Studio", operations: "Operations", code: "Code learning & repair", api: "API explorer", network: "Funded indexing", compute: "Compute", keys: "API keys" };
   let mathPaths = null;
   let mathKernel = null;
   let math3D = null;
@@ -199,6 +200,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let marketMaker = null;
   let modelInternals = null;
   let llmSettings = null;
+  let externalServices = null;
   let agentWorkspace = null, bddRouting = null;
   const state = {
     authenticated: false, sessionMode: "anonymous", authEpoch: 0, email: "", view: "overview", jobs: [], presets: [], marketJobs: [],
@@ -707,6 +709,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       marketMaker?.reset();
       modelInternals?.reset();
       llmSettings?.reset();
+      externalServices?.reset();
       agentWorkspace?.reset(); bddRouting?.reset();
       if (state.authenticated) setAuthenticated(false);
       observedToken = token;
@@ -914,6 +917,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     if (location.hash !== `#${fragment}`) history.replaceState(null, "", `#${fragment}`);
     modelInternals?.setVisible(internalsVisible);
     llmSettings?.setVisible(view === "ai-providers");
+    externalServices?.setVisible(view === "external-services");
     void agentWorkspace?.setVisible(view === "agents");
     if (view === "ai-providers") void bddRouting?.refresh();
     closeNav();
@@ -2928,12 +2932,14 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   // requests remain checked independently by DamageBDD and ECAI on the server.
   function showCodeAdminNavigation() {
     $("llmSettingsNav").hidden = !(state.authenticated && (state.nodeAdmin || state.codeAdmin));
+    $("externalServicesNav").hidden = !(managedSession() && state.nodeAdmin);
     $("codeAdminNav").hidden = !(state.authenticated && (state.nodeAdmin || state.codeAdmin));
     $("indexPoolNav").hidden = !(state.authenticated && state.nodeAdmin);
     window.EcaiIndexPool?.setSession(state.authenticated, state.nodeAdmin);
     window.EcaiConsoleSettings?.refresh();
     modelInternals?.accessChanged();
     llmSettings?.accessChanged();
+    externalServices?.accessChanged();
   }
   function setCodeActionsEnabled(allowed) {
     for (const id of ["codeLearn", "codeScan", "codeIntegrate", "codeProposeSubmit", "codeSettingsSave",
@@ -3651,6 +3657,17 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
 
   async function refreshView() {
+    // ECAI EXTERNAL SERVICES REFRESH v1
+    if (state.view === "external-services") {
+      if (!(managedSession() && state.nodeAdmin)) {
+        externalServices?.reset();
+        return;
+      }
+      await externalServices?.refresh();
+      return;
+    }
+    // ECAI FLIGHT ROUTING v3 — public synthetic workspace, before wallet gating.
+    if (state.view === "flight-routing") { await window.EcaiFlightRouting?.refresh(); return; }
     // Local synthetic demo: return before session-gated or remote work.
     if (state.view === "food-rescue") { foodRescue?.refresh(); return; }
     // Local synthetic demo: return before session-gated or remote work.
@@ -3880,6 +3897,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     agentWorkspace = mountAgentWorkspace(document.querySelector('[data-panel="agents"] [data-agent-workspace]'), {request, canUse: managedSession});
     bddRouting = mountBddRouting(document.querySelector('#providerBddRouting [data-bdd-routing]'), {request});
     document.addEventListener('damage:bdd-routing-changed', () => { void llmSettings?.refresh(); });
+    externalServices = initExternalServices({request, canManage: () => managedSession() && state.nodeAdmin});
     llmSettings = initLlmSettings({request, canManage: () => managedSession() && (state.nodeAdmin || state.codeAdmin)});
     modelInternals = initModelInternals({request, canManage: () => managedSession() && (state.nodeAdmin || state.codeAdmin)});
     const codeTabs = [...document.querySelectorAll("[data-code-section]")];

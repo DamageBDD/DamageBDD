@@ -310,8 +310,8 @@ aws --profile "$BUNKER_ADMIN_PROFILE" --region "$BUNKER_REGION" \
 
 This excerpt illustrates the mutation; copy the complete dashboard block for its
 configured region, exact IDs and guards. Never substitute whichever version AWS
-happens to label pending. The block checks the rehearsal's 24-hour expiry at
-execution time; keep the administrator host clock correct. It cannot re-observe
+happens to label pending. The block checks the health observation's one-hour expiry and the rehearsal's
+24-hour expiry before calling AWS; keep the administrator host clock correct. It cannot re-observe
 the running deployment, so run it promptly and recopy after a fresh health check
 if delayed. It is not an AWS lock; keep the coordinated maintenance window. A mismatched current label
 causes the conditional promotion to fail. **Do not rerun Check pending version
@@ -325,9 +325,11 @@ commands do not guess which administrator principal should be removed.
 
 The restore test deletes its isolated copies. Retain a separate encrypted backup
 and custody record. Restart briefly interrupts signing and also records fresh
-signing evidence. Acceptance submission refreshes health (60-second window);
-signing evidence must be within 15 minutes, maintenance evidence within 24 hours,
-for the same deployment. All backend closure and authorisation checks still apply.
+signing evidence. Acceptance submission refreshes health (one-hour window).
+Live signing starts with a one-hour window. Each successful check extends still-valid
+signing evidence by one hour for the unchanged running deployment; maintenance
+evidence keeps its existing 24-hour limit. All backend closure and authorisation
+checks still apply.
 
 AWS command references: [PutSecretValue](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/put-secret-value.html),
 [UpdateSecretVersionStage](https://docs.aws.amazon.com/cli/latest/reference/secretsmanager/update-secret-version-stage.html),
@@ -401,8 +403,20 @@ failure should be resolved through the approved incident/recovery procedure;
 the dashboard does not perform AWS rollback or vault replacement.
 
 The Closing checklist identifies each missing requirement and its next action.
-A green historical report alone cannot close the handover. Health expires after
-60 seconds, live signing after 15 minutes, and maintenance evidence after 24 hours.
+A green historical report alone cannot close the handover. Health and live signing
+have one-hour freshness windows; maintenance evidence keeps its 24-hour limit.
+Each successful health, signing, pending, restore or restart action records a new
+health observation. Successful progress also renews signing evidence that was
+still eligible when that action began, provided the final deployment fingerprint
+matches. A bounded check may finish after the old window expires. Already-expired
+signing must be tested again; failed checks, polling, copying commands and form
+editing do not renew it.
+
+Renewal is a separate, hashed progress record bound to the signing report SHA-256
+and deployment fingerprint. Original check timestamps and report hashes stay
+unchanged. The UI displays the signing eligibility deadline separately from the
+observation time. Failed attempts remain labelled failed (or blocked for failed
+prerequisites), even when old, so their cause is not hidden by a stale badge.
 Configuration, code, backend-artifact, encrypted-vault, process or retrieved-secret
 version changes invalidate affected current evidence. On controller startup,
 previous health is cleared and recollected; a previous process's readiness is

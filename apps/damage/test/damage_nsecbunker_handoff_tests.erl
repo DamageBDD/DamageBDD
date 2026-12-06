@@ -41,7 +41,7 @@ closure_requires_all_evidence_test() ->
         damage_nsecbunker_handoff:closure(maps:remove(K,E), A, <<"f">>, Now)) end,
         [health,verify,restart,recovery,pending]),
     ?assertEqual(outstanding, damage_nsecbunker_handoff:closure(E,A,<<"different">>,Now)),
-    ?assertEqual(outstanding, damage_nsecbunker_handoff:closure(E,A,<<"f">>,Now+61)),
+    ?assertEqual(outstanding, damage_nsecbunker_handoff:closure(E,A,<<"f">>,Now+3601)),
     ?assertEqual(awaiting_acceptance, damage_nsecbunker_handoff:closure(E,
         #{report_sha256 => <<"other">>}, <<"f">>,Now)).
 

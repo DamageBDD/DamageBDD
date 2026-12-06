@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Stateful tmux control peer. Records commands; never executes pane commands."""
+import contextlib
+import fcntl
+import json
+import os
+import pathlib
+import re
+import shlex
+import stat
+import sys
+import time
+
+STATE = pathlib.Path(os.environ["TMUX_WORKSPACE_FIXTURE_STATE"])
+LOG = pathlib.Path(os.environ["TMUX_WORKSPACE_FIXTURE_LOG"])
+args = sys.argv[1:]
+socket = args[args.index("-S") + 1] if "-S" in args else "default"
+
+
+@contextlib.contextmanager
+def database():
+    with open(str(STATE) + ".lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = json.loads(STATE.read_text()) if STATE.exists() else {"sockets": {}, "next_id": 0}
+        yield data
+        STATE.write_text(json.dumps(data))
+
+
+def log(event):
+    with open(LOG, "a") as output:
+        output.write(json.dumps(dict(socket=socket, **event)) + "\n")
+
+
+def target(tokens):
+    value = tokens[tokens.index("-t") + 1] if "-t" in tokens else ""
+    return value.lstrip("=").rstrip(":")
+
+
+def option(tokens, flag, default=None):
+    return tokens[tokens.index(flag) + 1] if flag in tokens else default
+
+
+def positionals(tokens):
+    valued = {"-t", "-s", "-n", "-c", "-F", "-e"}
+    result, skip = [], False
+    for token in tokens[1:]:
+        if skip:
+            skip = False
+        elif token in valued:
+            skip = True
+        elif token.startswith("-"):
+            pass
+        else:
+            result.append(token)
+    return result
+
+
+def format_value(template, name, window=None):
+    values = {"session_name": name, "socket_path": socket}
+    if window:
+        values.update(window_id=window["id"], window_name=window["name"],
+                      window_index=str(window.get("index", 0)), **window.get("options", {}))
+    return re.sub(r"#\{([^}]+)\}", lambda match: values.get(match.group(1), ""), template)
+
+
+def run(tokens, startup=False):
+    if not tokens:
+        return [], None
+    command = tokens[0]
+    with database() as db:
+        inherited = {key: os.environ[key] for key in
+                     ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+                      "SSH_AUTH_SOCK", "SSH_AGENT_PID", "LANG", "LC_ALL"] if key in os.environ}
+        server = db["sockets"].setdefault(socket, {"sessions": {}, "environment": inherited})
+        sessions = server["sessions"]
+        name = target(tokens)
+        log({"kind": "startup" if startup else "command", "tokens": tokens})
+        if command in ("new-session", "new"):
+            name = option(tokens, "-s", name or "0")
+            if name in sessions:
+                if "-A" in tokens or "-Ad" in tokens or "-AD" in tokens:
+                    return [], None
+                return [], "duplicate session: " + name
+            db["next_id"] += 1
+            first = {"id": "@" + str(db["next_id"]), "name": option(tokens, "-n", "0"),
+                     "index": 0, "directory": option(tokens, "-c"),
+                     "command": positionals(tokens), "options": {}}
+            session_env = {}
+            for index, token in enumerate(tokens[:-1]):
+                if token == "-e":
+                    key, value = tokens[index + 1].split("=", 1)
+                    session_env[key] = value
+            sessions[name] = {"windows": [first], "environment": session_env}
+            if socket != "default":
+                try:
+                    os.mknod(socket, stat.S_IFSOCK | 0o600)
+                except FileExistsError:
+                    pass
+            log({"kind": "create_session", "name": name, "window": first,
+                 "environment": dict(server["environment"]), "session_environment": session_env})
+            return ([format_value(option(tokens, "-F", "#{session_name}"), name, first)]
+                    if "-P" in tokens else []), None
+        if command in ("attach-session", "attach"):
+            return ([], None) if name in sessions else ([], "can't find session: " + name)
+        if command in ("has-session", "has"):
+            return ([], None) if name in sessions else ([], "can't find session: " + name)
+        if command == "list-sessions":
+            if not sessions:
+                return [], "no sessions"
+            template = option(tokens, "-F", "#{session_name}")
+            return [format_value(template, key) for key in sorted(sessions)], None
+        if command == "list-windows":
+            if name not in sessions:
+                return [], "can't find session: " + name
+            template = option(tokens, "-F", "#{window_id}\t#{window_name}")
+            return [format_value(template, name, window) for window in sessions[name]["windows"]], None
+        if command == "new-window":
+            if name not in sessions:
+                return [], "can't find session: " + name
+            db["next_id"] += 1
+            window = {"id": "@" + str(db["next_id"]), "name": option(tokens, "-n", "0"),
+                      "index": len(sessions[name]["windows"]), "directory": option(tokens, "-c"),
+                      "command": positionals(tokens), "options": {}}
+            sessions[name]["windows"].append(window)
+            log({"kind": "create_window", "session": name, "window": window,
+                 "environment": dict(server["environment"]),
+                 "session_environment": dict(sessions[name]["environment"])})
+            return ([format_value(option(tokens, "-F", "#{window_id}"), name, window)]
+                    if "-P" in tokens else []), None
+        if command in ("set-environment", "setenv"):
+            remaining = positionals(tokens)
+            if not remaining:
+                return [], "missing environment name"
+            key, *value = remaining
+            dest = server["environment"] if "-g" in tokens or not name else sessions[name]["environment"]
+            if "-u" in tokens or "-gu" in tokens:
+                dest.pop(key, None)
+            else:
+                dest[key] = value[0] if value else ""
+            return [], None
+        if command in ("rename-window", "set-window-option", "set-option", "setw", "set"):
+            selected = None
+            for session in sessions.values():
+                selected = next((window for window in session["windows"] if window["id"] == name), None)
+                if selected:
+                    break
+            values = positionals(tokens)
+            if selected and command == "rename-window" and values:
+                selected["name"] = values[-1]
+            elif selected and len(values) >= 2:
+                selected["options"][values[-2]] = values[-1]
+            return [], None
+        if command == "send-keys":
+            log({"kind": "send_keys", "target": name, "keys": positionals(tokens)})
+            return [], None
+        if command == "display-message":
+            template = positionals(tokens)[-1]
+            window = sessions[name]["windows"][0] if name in sessions else None
+            return [format_value(template, name, window)], None
+        if command == "kill-session":
+            sessions.pop(name, None)
+            return [], None
+        if command in ("select-window", "detach-client", "refresh-client", "set-hook"):
+            return [], None
+        return [], "unsupported fixture command: " + command
+
+
+def emit(number, lines, error):
+    print("%begin 1700000000 " + str(number) + " 1", flush=True)
+    for line in lines:
+        print(line, flush=True)
+    if error:
+        print(error, flush=True)
+    print(("%error" if error else "%end") + " 1700000000 " + str(number) + " 1", flush=True)
+
+
+# Options precede one bootstrap command. Do not treat -f/-S values as commands.
+index = 0
+while index < len(args):
+    if args[index] in ("-f", "-S", "-L"):
+        index += 2
+    elif args[index].startswith("-"):
+        index += 1
+    else:
+        break
+log({"kind": "argv", "args": args, "pid": os.getpid()})
+lines, error = run(args[index:], startup=True)
+time.sleep(float(os.environ.get("TMUX_WORKSPACE_FIXTURE_DELAY", "0")))
+emit(1, lines, error)
+if error:
+    sys.exit(1)
+for number, line in enumerate(sys.stdin, 2):
+    try:
+        lines, error = run(shlex.split(line))
+    except Exception as exc:
+        lines, error = [], "fixture exception: " + repr(exc)
+    emit(number, lines, error)

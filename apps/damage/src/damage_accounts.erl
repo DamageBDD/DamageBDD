@@ -31,6 +31,7 @@
 -define(RESET_PASSWORD_LINK_EXPIRY, 86400).
 
 trails() ->
+    damage_inventory_http:trails() ++
     [
         trails:trail(
             "/accounts/create",

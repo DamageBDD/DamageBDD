@@ -48,3 +48,18 @@
 @media (max-width: 1000px) { .mm-layout { grid-template-columns: 1fr; } .mm-kpis { grid-template-columns: repeat(2,minmax(0,1fr)); } }
 @media (max-width: 650px) { .mm-hero-actions { align-items: flex-start; } .mm-book { grid-template-columns: 1fr; } .mm-field-grid { grid-template-columns: 1fr; } .mm-kpis { grid-template-columns: 1fr 1fr; } .mm-tab { padding: 8px 10px; } }
 @media (max-width: 420px) { .mm-kpis { grid-template-columns: 1fr; } }
+
+/* Canonical ECAI paper workspace: clarity without a second execution surface. */
+.mm-guide { display:flex; flex-wrap:wrap; gap:9px; margin: 0 0 14px; }
+.mm-guide span { display:inline-flex; align-items:center; gap:8px; padding:8px 12px; border:1px solid var(--line); background:var(--theme-surface-alt, #172538); border-radius:999px; font-size:11px; color:var(--theme-muted, #9caec6); }
+.mm-guide b { display:grid; place-items:center; width:20px; height:20px; border-radius:50%; background:var(--theme-success-soft, #183f38); color:var(--theme-success, #70e1bf); }
+.mm-feed-help { display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-bottom:16px; border:1px solid var(--theme-danger, #aa6878); background:var(--theme-danger-soft, #311f2b); border-radius:12px; padding:14px 16px; font-size:12px; color:var(--theme-text, #e5eaf5); }
+.mm-feed-help[hidden] { display:none; }
+.mm-feed-help strong { color:var(--theme-danger, #f1a9b9); }
+.mm-feed-help span { flex:1 1 300px; }
+.mm-presets { padding:14px 16px; border-radius:12px; border:1px solid var(--line); background:var(--theme-surface-alt, #172538); margin:14px 0 18px; display:flex; justify-content:space-between; gap:15px; align-items:center; flex-wrap:wrap; }
+.mm-presets strong { display:block; font-size:13px; margin-bottom:3px; }
+.mm-presets small { display:block; font-size:11px; color:var(--theme-muted, #a9b6ca); }
+.mm-preset-actions { display:flex; flex-wrap:wrap; gap:7px; }
+.mm-tab:focus-visible, .mm-preset-actions button:focus-visible { outline:2px solid var(--theme-success, #60dcb1); outline-offset:3px; }
+@media (max-width:650px) { .mm-guide { display:grid; grid-template-columns:1fr 1fr; } .mm-guide span { border-radius:10px; } .mm-preset-actions button { flex: 1 1 auto; } }
