@@ -18,13 +18,37 @@ const CONTROL_GUIDES = {
   client_allowlist: 'bunker-relay-guide', relays_subscribed: 'bunker-relay-guide',
   backend_artifact: 'bunker-files-guide', vault_permissions: 'bunker-files-guide', audit_permissions: 'bunker-files-guide'
 };
+export const HANDOVER_WINDOW_SECONDS = 3600;
 export function freshness(report, seconds, now = Date.now() / 1000) {
   const at = report?.completed_at;
   return Number.isInteger(at) && at > 0 && now >= at && now - at <= seconds;
 }
 export function displayStatus(report, seconds, now) {
   if (!report?.status) return 'not_checked';
+  // Age never hides an unresolved failure behind a generic stale label.
+  if (report.status === 'failed') return report.reason === 'prerequisites_failed' ? 'blocked' : 'failed';
   return freshness(report, seconds, now) ? report.status : 'stale';
+}
+// The server records a separate progress lease; observation timestamps and
+// signing-report hashes remain unchanged. Navigation/clipboard activity cannot
+// create or renew this record, and backend closure still controls acceptance.
+export function signingDeadline(data, now = Date.now() / 1000) {
+  const report = data?.evidence?.verify || {}, progress = data?.evidence?.progress || {};
+  const fingerprint = data?.health?.fingerprint, observed = report.completed_at, renewed = progress.completed_at;
+  if (report.status !== 'passed' || report.fingerprint !== fingerprint ||
+      !Number.isInteger(observed) || observed <= 0 || observed > now) return null;
+  const base = observed + HANDOVER_WINDOW_SECONDS;
+  const renewedLease = typeof report.sha256 === 'string' && report.sha256.length > 0 &&
+    typeof fingerprint === 'string' && fingerprint.length > 0 &&
+    progress.schema_version === 1 && progress.action === 'progress' && progress.status === 'passed' &&
+    progress.report_sha256 === report.sha256 && progress.fingerprint === fingerprint &&
+    Number.isInteger(renewed) && renewed >= observed && renewed <= now &&
+    Number.isInteger(progress.valid_until) && progress.valid_until === renewed + HANDOVER_WINDOW_SECONDS;
+  return renewedLease ? Math.max(base, progress.valid_until) : base;
+}
+export function signingFreshness(data, now = Date.now() / 1000) {
+  const deadline = signingDeadline(data, now);
+  return deadline !== null && now <= deadline;
 }
 // Read older reports without rewriting their hashed evidence. Decode only
 // named text fields, never arbitrary arrays such as event kinds.
@@ -115,7 +139,7 @@ printf 'Baseline: %s\\nPending:  %s\\nNext: run Check pending version in the das
   const baseline = provenance.baseline_version_id, pending = provenance.version_id;
   const version = v => typeof v === 'string' && /^[A-Za-z0-9-]{32,64}$/.test(v);
   // This enables a command template, not acceptance. The backend owns closure.
-  if (health.status !== 'passed' || !freshness(health, 60, now)) {
+  if (health.status !== 'passed' || !freshness(health, HANDOVER_WINDOW_SECONDS, now)) {
     result.reason = 'Run Check health and resolve its controls before copying promotion commands. Retain the existing pending evidence.';
     return result;
   }
@@ -126,6 +150,7 @@ printf 'Baseline: %s\\nPending:  %s\\nNext: run Check pending version in the das
     return result;
   }
   const expiry = `BUNKER_NOW=$(date +%s)
+[[ "$BUNKER_NOW" -ge ${health.completed_at} && "$BUNKER_NOW" -le ${health.completed_at + HANDOVER_WINDOW_SECONDS} ]] || { echo 'Health evidence expired or clock is behind it; run Check health and copy promotion commands again' >&2; exit 1; }
 [[ "$BUNKER_NOW" -ge ${report.completed_at} && "$BUNKER_NOW" -le ${report.completed_at + 86400} ]] || { echo 'Pending evidence expired or clock is behind it; return to the dashboard' >&2; exit 1; }
 `;
   result.promote = common(expiry) + noRotation + `# IDs from the passing pending rehearsal; do not substitute the latest AWS IDs.
@@ -165,7 +190,7 @@ export function nextHandoverStep(data, context = {}, now = Date.now() / 1000) {
   const h = data.health || {}, e = data.evidence || {}, p = e.pending || {}, r = e.recovery || {}, v = e.verify || {}, restart = e.restart || {};
   const tasks = new Map((Array.isArray(data.closure_tasks) ? data.closure_tasks : []).map(task => [task.id, task.status]));
   const pass = id => tasks.get(id) === 'passed';
-  const freshHealth = freshness(h, 60, now), bad = (h.checks || []).find(c => c.status !== 'passed');
+  const freshHealth = freshness(h, HANDOVER_WINDOW_SECONDS, now), bad = (h.checks || []).find(c => c.status !== 'passed');
   const healthStep = () => step('health', 'prepare', 'Node operator', h.status === 'failed' ? 'failed' : 'not_checked',
     bad && freshHealth ? `Resolve ${LABELS[bad.id] || bad.id.replaceAll('_', ' ')}` : 'Check the bunker health',
     bad && freshHealth ? bad.next_action : 'Check the deployed identity, AWS custody, policy, relays and file controls.',
@@ -201,9 +226,12 @@ export function nextHandoverStep(data, context = {}, now = Date.now() / 1000) {
     (r.status === 'passed' && version(restoredId) || restart.status === 'passed' && version(restart.active_secret_version));
   if (!pendingGood && (promotedObserved || retainedVersionEvidence || version(tested) && tested === baseline || p.status === 'passed')) return reconcile();
   if (restoreGood) {
-    const bootMatches = target(restart) && restart.active_secret_version === tested && v.active_secret_version === tested &&
-      restart.runtime_instance && restart.runtime_instance === v.runtime_instance;
-    if (!bootMatches || !pass('cold_restart')) return step('restart', 'close', 'Node operator', restart.status === 'failed' ? 'failed' : 'ready',
+    const bootMatches = restart.status === 'passed' && restart.restarted === true && freshness(restart, 86400, now) &&
+      target(restart) && restart.active_secret_version === tested && restart.fingerprint === h.fingerprint &&
+      restart.runtime_instance && restart.runtime_instance === h.runtime_instance;
+    // A stale signing dependency must not cause a second service interruption.
+    // Refresh signing first when the actual restart proof still matches.
+    if (!bootMatches || pass('live_signing') && !pass('cold_restart')) return step('restart', 'close', 'Node operator', restart.status === 'failed' ? 'failed' : 'ready',
       'Restart under the runtime role', 'Confirm temporary administrator access is removed and retain its reference. Restart briefly interrupts signing and also verifies every relay.',
       'run', 'restart', 'Restart & verify', 'bunker-restart-guide');
     if (!pass('live_signing')) return step('signing', 'close', 'Node operator', 'verification_required', 'Refresh signing evidence',
@@ -317,9 +345,9 @@ if (root) {
     alternate.textContent = next.alternate?.label || '';
     const help = byId('bunker-next-help'); help.hidden = !next.help;
     if (next.help) { help.href = `#${next.help}`; help.textContent = 'Help'; }
-    const health = data?.health || {}, recent = !loadFailed && freshness(health, 60);
-    byId('bunker-live-status').textContent = loadFailed ? 'Health unavailable' : !health.completed_at ? 'Health not checked' : !recent ? 'Health check due' : health.status === 'passed' ? 'Healthy' : 'Needs attention';
-    byId('bunker-live-status').dataset.status = recent ? health.status : 'stale';
+    const health = data?.health || {}, recent = !loadFailed && freshness(health, HANDOVER_WINDOW_SECONDS);
+    byId('bunker-live-status').textContent = loadFailed ? 'Health unavailable' : !health.completed_at ? 'Health not checked' : health.status === 'failed' ? 'Needs attention' : !recent ? 'Health check due' : health.status === 'passed' ? 'Healthy' : 'Needs attention';
+    byId('bunker-live-status').dataset.status = loadFailed ? 'stale' : displayStatus(health, HANDOVER_WINDOW_SECONDS);
     byId('bunker-live-time').textContent = health.completed_at ? `Checked ${time(health)}` : 'Run a health check to begin';
     const inline = byId('bunker-inline-commands');
     const command = next.kind === 'copy' && !loadFailed ? awsAdminCommands(data)[next.action] : '';
@@ -351,18 +379,23 @@ if (root) {
     if (!data) return;
     renderAwsCommands();
     const evidence = data.evidence || {}, health = data.health || {}, verification = evidence.verify || {};
-    const healthy = loadFailed ? 'stale' : displayStatus(health, 60);
-    const signed = loadFailed || (health.fingerprint && health.fingerprint !== verification.fingerprint) ? 'stale' : displayStatus(verification, 900);
+    const healthExpired = !freshness(health, HANDOVER_WINDOW_SECONDS);
+    const controlStatus = control => loadFailed ? 'stale' : control?.status === 'failed' ? 'failed' :
+      healthExpired ? 'stale' : control?.status || 'not_checked';
+    const signed = loadFailed ? 'stale' : verification.status === 'failed' ? displayStatus(verification, HANDOVER_WINDOW_SECONDS) :
+      !verification.status ? 'not_checked' : signingFreshness(data) ? 'passed' : 'stale';
+    const signingUntil = signingDeadline(data);
+    const signingTime = time(verification) + (signingUntil === null ? '' : ` · eligible until ${time({completed_at:signingUntil})}`);
     const controls = health.checks || [];
     const custody = controls.find(c => c.id === 'aws_provenance');
     const summary = byId('bunker-summary'); summary.replaceChildren();
     for (const [title, status, description] of [
-      ['Service health', healthy === 'stale' ? 'stale' : health.checks?.find(c => c.id === 'service_ready')?.status || 'not_checked', time(health)], ['Live signing', signed, time(verification)],
-      ['AWS custody', healthy === 'stale' ? 'stale' : custody?.status || 'not_checked', 'Named controls; last observed ' + time(health)],
+      ['Service health', controlStatus(health.checks?.find(c => c.id === 'service_ready')), time(health)], ['Live signing', signed, signingTime],
+      ['AWS custody', controlStatus(custody), 'Named controls; last observed ' + time(health)],
       ['Handover', loadFailed ? 'verification_required' : data.handover_status === 'accepted' ? (data.closure === 'accepted' ? 'accepted' : 'recorded') : data.closure, data.handover_status === 'accepted' ? 'Acceptance retained; consult current check timestamps' : 'Complete required checks and acceptance']
     ]) { const card = el('article'); card.append(el('h2', title), el('strong', words(status)), el('small', description)); summary.append(card); }
     const tbody = byId('bunker-checks'); tbody.replaceChildren();
-    for (const c of controls) { const row = el('tr'); const status = healthy === 'stale' ? 'stale' : c.status;
+    for (const c of controls) { const row = el('tr'); const status = controlStatus(c);
       const cell = el('td'), action = el('td', controlAction(c, status)); cell.append(badge(status));
       if (status !== 'passed' && CONTROL_GUIDES[c.id]) action.append(guideLink(CONTROL_GUIDES[c.id], 'Open setup instructions'));
       row.append(el('td', LABELS[c.id] || words(c.id)), cell, action); tbody.append(row); }
@@ -387,7 +420,8 @@ if (root) {
       row.append(el('td', x.relay), el('td', x.test), cell, el('td', refs)); exchanges.append(row); }
     byId('bunker-report-detail').textContent = JSON.stringify({ report_sha256: verification.sha256,
       fingerprint: verification.fingerprint, started: time({ completed_at: verification.started_at }),
-      completed: time(verification), reason: verification.reason || null }, null, 2);
+      completed: time(verification), eligible_until: signingUntil === null ? null : time({completed_at:signingUntil}),
+      reason: verification.reason || null }, null, 2);
     const maintenance = byId('bunker-maintenance-results'); maintenance.replaceChildren();
     for (const [key, label] of [['restart', 'Restart and live verification'], ['pending', 'AWSPENDING rehearsal'], ['recovery', 'AWSCURRENT restore verification']]) {
       const r = evidence[key], row = el('div', null, 'bunker-maintenance-result');

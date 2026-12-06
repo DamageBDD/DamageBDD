@@ -5,9 +5,10 @@
 -include_lib("kernel/include/file.hrl").
 -export([start_link/0, child_spec/0, start/1, status/0, accept/3,
     closure/4, closure_tasks/4, fresh/3, validate_attestation/1, canonical/1, verify_export/1,
-    public_aws/1]).
+    public_aws/1, signing_fresh/3, renew_progress/5]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 -define(DEADLINE, 1200000).
+-define(FRESHNESS_SECONDS, 3600).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 child_spec() -> #{id => ?MODULE, start => {?MODULE, start_link, []},
@@ -51,7 +52,7 @@ handle_call(status, _From, State) ->
         end,
         closure_tasks => closure_tasks(Evidence, maps:get(acceptance, State), Current, Now),
         last_error => nullable(maps:get(last_error, State, undefined)),
-        health_stale => not fresh(Health, Now, 60)},
+        health_stale => not fresh(Health, Now, ?FRESHNESS_SECONDS)},
     {reply, Reply, State};
 handle_call({start, _}, _From, State = #{busy := true}) ->
     {reply, {error, verification_in_progress}, State};
@@ -59,7 +60,7 @@ handle_call({start, Action}, _From, State) ->
     case lists:member(Action, [health, verify, restart, recovery, pending]) of
         false -> {reply, {error, unknown_action}, State};
         true ->
-            Parent = self(), Token = make_ref(),
+            Parent = self(), Token = make_ref(), Started = erlang:system_time(second),
             {Pid, Monitor} = spawn_opt(fun() ->
                 Result = run(Action),
                 Parent ! {completed, Token, Result}
@@ -67,7 +68,7 @@ handle_call({start, Action}, _From, State) ->
             Timer = erlang:send_after(?DEADLINE, self(), {deadline, Token}),
             {reply, {ok, #{action => Action, status => running}}, State#{busy => true,
                 job => #{pid => Pid, monitor => Monitor, timer => Timer,
-                    token => Token, action => Action}}}
+                    token => Token, action => Action, started_at => Started}}}
     end;
 handle_call({accept, Hash, Attestation, Actor, CurrentFingerprint}, _From, State = #{busy := false}) ->
     E = maps:get(evidence, State),
@@ -107,13 +108,20 @@ handle_info({completed, Token, Report}, State = #{job := #{token := Token} = Job
     erlang:cancel_timer(maps:get(timer, Job)), erlang:demonitor(maps:get(monitor, Job), [flush]),
     E0 = maps:get(evidence, State), Action = maps:get(action, Job),
     E1 = E0#{Action => Report, health => health_from(Report)},
-    E = case Action of restart -> E1#{verify => Report}; _ -> E1 end,
+    E2 = case Action of restart -> E1#{verify => Report}; _ -> E1 end,
+    %% Renew the lease only for an actual successful operation. health_from/1
+    %% can be healthy even when the enclosing signing/recovery attempt failed.
+    E = case good(Report) of
+        true -> renew_progress(E0, E2, Action, maps:get(started_at, Job, undefined),
+            erlang:system_time(second));
+        false -> E2
+    end,
     New = maps:remove(last_error,maps:remove(job, State#{busy => false, evidence => E})),
     case persist(New) of
         ok -> {noreply, New};
         _ ->
-            Failed = #{status => failed, reason => evidence_write_failed,
-                completed_at => erlang:system_time(second)},
+            Failed = hash_report(#{status => failed, reason => evidence_write_failed,
+                completed_at => erlang:system_time(second)}),
             {noreply, maps:remove(job, State#{busy => false,
                 evidence => E0#{Action => Failed}, last_error => evidence_write_failed})}
     end;
@@ -228,37 +236,38 @@ technical_tasks(E,Fingerprint,Now) ->
     Recovery=maps:get(recovery,E,#{}), Pending=maps:get(pending,E,#{}),
     SameTarget=fun(X)->maps:get(target,X,undefined)=:=maps:get(target,V,missing) end,
     RecoveryData=maps:get(recovery,Recovery,#{}),
+    SigningFresh=signing_fresh(E,Fingerprint,Now),
     [technical_task(current_controls,
-        fresh(H,Now,60) andalso good(H), [{H,60}], Now,
+        fresh(H,Now,?FRESHNESS_SECONDS) andalso good(H), [{H,?FRESHNESS_SECONDS}], Now,
         <<"Run Check health; resolve every required control.">>),
      technical_task(live_signing,
-        good(V) andalso fresh(V,Now,900) andalso maps:get(fingerprint,V,undefined)=:=Fingerprint
+        good(V) andalso SigningFresh andalso maps:get(fingerprint,V,undefined)=:=Fingerprint
             andalso maps:get(exchanges,V,[])=/=[] andalso passed(maps:get(exchanges,V,[]))
             andalso length(maps:get(policy_checks,V,[]))=:=2 andalso passed(maps:get(policy_checks,V,[])),
-        [{V,900}], Now, <<"Run Verify signing against the current deployment and all configured relays.">>),
+        [{V,SigningFresh}], Now, <<"Run Verify signing against the current deployment and all configured relays.">>),
      technical_task(cold_restart,
         good(R) andalso SameTarget(R) andalso fresh(R,Now,86400)
             andalso maps:get(runtime_instance,R,undefined)=:=maps:get(runtime_instance,V,missing)
             andalso maps:get(active_secret_version,R,undefined)=:=maps:get(active_secret_version,V,missing),
-        [{R,86400},{V,900}], Now,
+        [{R,86400},{V,SigningFresh}], Now,
         <<"Run Restart & verify after promotion; the current process must have bootstrapped with the tested version.">>),
      technical_task(backup_restore,
         good(Recovery) andalso SameTarget(Recovery) andalso fresh(Recovery,Now,86400)
             andalso maps:get(backup_restored,RecoveryData,false)=:=true
             andalso maps:get(restored,maps:get(metadata_restore,RecoveryData,#{}),false)=:=true
             andalso maps:get(wrong_unlock_rejected,RecoveryData,false)=:=true,
-        [{Recovery,86400},{V,900}], Now,
+        [{Recovery,86400},{V,SigningFresh}], Now,
         <<"Run Verify current version & restore to check the encrypted vault and opaque DETS snapshot.">>),
      technical_task(version_promotion,
         good(Pending) andalso SameTarget(Pending) andalso fresh(Pending,Now,86400)
             andalso rotation_complete(Pending,Recovery)
             andalso maps:get(active_secret_version,V,undefined)=:=maps:get(version_id,
                 maps:get(secret_provenance,RecoveryData,#{}),missing),
-        [{Pending,86400},{Recovery,86400},{V,900}], Now,
+        [{Pending,86400},{Recovery,86400},{V,SigningFresh}], Now,
         <<"Prepare a distinct AWSPENDING version, check it, promote that exact version, verify restore, then restart and verify.">>)].
 
-%% The eligibility predicates above are unchanged. These labels explain why an
-%% unmet requirement is outstanding; only 'passed' can satisfy closure/4.
+%% Explain why an unmet requirement is outstanding; only 'passed' can
+%% satisfy closure/4. Signing dependencies use the same lease as acceptance.
 technical_task(Id, true, _Reports, _Now, Next) ->
     #{id => Id, status => passed, next_action => Next};
 technical_task(Id, false, [{Primary,TTL}|Dependencies], Now, Next) ->
@@ -276,19 +285,23 @@ technical_task(Id, false, [{Primary,TTL}|Dependencies], Now, Next) ->
     end,
     #{id => Id, status => Status, next_action => Next}.
 
-observation_status(Report, Now, TTL) ->
+observation_status(Report, Now, TTL) when is_integer(TTL) ->
+    observation_status(Report, fresh(Report, Now, TTL));
+observation_status(Report, _Now, IsFresh) when is_boolean(IsFresh) ->
+    observation_status(Report, IsFresh).
+
+observation_status(Report, IsFresh) ->
+    %% Age never conceals the cause of a failed attempt. Only passing evidence
+    %% can expire; a failed pending retrieval still needs its original remedy.
     case maps:get(status, Report, undefined) of
         undefined -> not_checked;
-        Status -> case fresh(Report, Now, TTL) of
-            false -> stale;
-            true when Status =:= passed -> passed;
-            true when Status =:= failed ->
-                case maps:get(reason, Report, undefined) of
-                    prerequisites_failed -> blocked;
-                    _ -> failed
-                end;
-            true -> verification_required
-        end
+        failed -> case maps:get(reason, Report, undefined) of
+            prerequisites_failed -> blocked;
+            _ -> failed
+        end;
+        passed when IsFresh -> passed;
+        passed -> stale;
+        _ -> verification_required
     end.
 
 %% JSON has no Erlang string type: convert only these known text fields.
@@ -314,6 +327,51 @@ rotation_complete(Pending, Recovery) ->
 fresh(R, Now, TTL) ->
     At = maps:get(completed_at, R, 0), is_integer(At) andalso At > 0 andalso
         Now >= At andalso Now - At =< TTL.
+%% Signing evidence remains immutable. Successful progress carries a separate
+%% hashed lease for that exact report and runtime/configuration fingerprint.
+%% Health is always a real observation with its own one-hour freshness.
+signing_fresh(E, Fingerprint, Now) when is_integer(Now), Now > 0 ->
+    V = maps:get(verify, E, #{}), P = maps:get(progress, E, #{}),
+    At = maps:get(completed_at, V, 0),
+    Renewed = maps:get(completed_at, P, 0), Until = maps:get(valid_until, P, 0),
+    Hash = maps:get(sha256, V, undefined),
+    good(V) andalso is_integer(At) andalso At > 0 andalso At =< Now andalso
+        (fresh(V, Now, ?FRESHNESS_SECONDS) orelse
+            (maps:get(schema_version, P, undefined) =:= 1 andalso
+             maps:get(action, P, undefined) =:= progress andalso good(P) andalso
+             is_binary(Hash) andalso byte_size(Hash) > 0 andalso
+             maps:get(report_sha256, P, undefined) =:= Hash andalso
+             is_binary(Fingerprint) andalso byte_size(Fingerprint) > 0 andalso
+             maps:get(fingerprint, P, undefined) =:= Fingerprint andalso
+             maps:get(fingerprint, V, undefined) =:= Fingerprint andalso
+             is_integer(Renewed) andalso Renewed >= At andalso Renewed =< Now andalso
+             is_integer(Until) andalso Until =:= Renewed + ?FRESHNESS_SECONDS andalso
+             Now =< Until));
+signing_fresh(_, _, _) -> false.
+
+renew_progress(OldE, NewE, Action, Started, Now)
+        when is_integer(Started), Started > 0, is_integer(Now), Now >= Started,
+            Now - Started =< (?DEADLINE div 1000) ->
+    V = maps:get(verify, NewE, #{}), H = maps:get(health, NewE, #{}),
+    F = maps:get(fingerprint, H, undefined), Hash = maps:get(sha256, V, undefined),
+    ActionReport = maps:get(Action, NewE, #{}), OldV = maps:get(verify, OldE, #{}),
+    FreshSigning = lists:member(Action, [verify, restart]) andalso good(V) andalso
+        maps:get(completed_at, V, 0) >= Started andalso fresh(V, Now, ?FRESHNESS_SECONDS),
+    Continuing = maps:get(sha256, OldV, undefined) =:= Hash andalso
+        signing_fresh(OldE, F, Started),
+    Eligible = lists:member(Action, [health, verify, pending, recovery, restart]) andalso
+        good(ActionReport) andalso good(H) andalso fresh(H, Now, ?FRESHNESS_SECONDS) andalso
+        is_binary(F) andalso byte_size(F) > 0 andalso
+        maps:get(fingerprint, V, undefined) =:= F andalso
+        is_binary(Hash) andalso byte_size(Hash) > 0 andalso (FreshSigning orelse Continuing),
+    case Eligible of
+        true -> NewE#{progress => hash_report(#{schema_version => 1, action => progress,
+            status => passed, completed_at => Now, report_sha256 => Hash,
+            fingerprint => F, valid_until => Now + ?FRESHNESS_SECONDS})};
+        false -> NewE
+    end;
+renew_progress(_, NewE, _, _, _) -> NewE.
+
 good(R) -> maps:get(status, R, failed) =:= passed.
 passed(Checks) -> lists:all(fun good/1, Checks).
 outcome(true) -> passed;

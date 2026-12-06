@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {nextHandoverStep, handoverView} from '../../priv/static/js/node-bunker.js';
+import {nextHandoverStep, handoverView, signingFreshness, signingDeadline, displayStatus, HANDOVER_WINDOW_SECONDS} from '../../priv/static/js/node-bunker.js';
 
 const NOW = 1800000000;
 const BASELINE = '10000000-0000-4000-8000-000000000001';
@@ -97,7 +97,7 @@ test('initial and unavailable observations cannot start AWS maintenance', () => 
 test('health and signing preparation precede the administrator session', () => {
   const data = fresh();
   assert.equal(action(step(data)), 'run:verify');
-  data.health.completed_at = NOW - 61;
+  data.health.completed_at = NOW - 3601;
   data.health_stale = true;
   const stale = step(data);
   assert.ok(['run:health','run:verify'].includes(action(stale)), 'A verification action can reassess stale controls');
@@ -134,7 +134,7 @@ test('pending rehearsal enables exact-version promotion and then a real restore 
   assert.equal(action(step(data, {promotedFor:PENDING_HASH})), 'run:recovery');
   assert.equal(action(step(data, {promotedFor:'another-report'})), 'copy:promote');
   assert.equal(JSON.stringify(data), before);
-  data.health.completed_at = NOW - 61; data.health_stale = true;
+  data.health.completed_at = NOW - 3601; data.health_stale = true;
   assert.equal(action(step(data)), 'run:health', 'Refresh health before copying promotion commands');
 });
 
@@ -151,7 +151,7 @@ test('a passed restore or restart of the old current version cannot skip promoti
 
 test('matching current restore leads directly to restart even when signing is stale', () => {
   const data = restored();
-  data.evidence.verify.completed_at = NOW - 901;
+  data.evidence.verify.completed_at = NOW - 3601;
   data.closure_tasks.find(t => t.id === 'live_signing').status = 'stale';
   assert.equal(action(step(data)), 'run:restart', 'Restart refreshes signing itself');
   data.evidence.recovery.started_at = data.evidence.pending.completed_at - 1;
@@ -165,7 +165,7 @@ test('expected fingerprint changes across restart preserve valid pending evidenc
   notPending(result);
   assert.equal(result.kind, 'guide');
   assert.match(`${result.action} ${result.help || ''} ${result.title}`, /accept/i);
-  data.health.completed_at = NOW - 61; data.health_stale = true;
+  data.health.completed_at = NOW - 3601; data.health_stale = true;
   data.closure = 'outstanding';
   data.closure_tasks.find(t => t.id === 'current_controls').status = 'stale';
   const stale = step(data);
@@ -224,4 +224,70 @@ test('compact copy preserves actions and failure guidance', () => {
     assert.equal(failed.description,'Fix the configured relay.');
   }
   assert.equal(handoverView({id:'export',status:'recorded',description:'Earlier report; not current health.'}).description,'Earlier report; not current health.');
+});
+
+
+test('one-hour signing window uses a bound server progress lease without rewriting observations', () => {
+  assert.equal(HANDOVER_WINDOW_SECONDS, 3600);
+  const data = signed();
+  data.evidence.verify.completed_at = NOW - 3600;
+  assert.equal(signingFreshness(data, NOW), true, 'Exactly one hour is still eligible');
+  data.evidence.verify.completed_at--;
+  assert.equal(signingFreshness(data, NOW), false, 'An unrenewed report expires after one hour');
+  const progress = {schema_version:1,action:'progress',status:'passed',completed_at:NOW - 10,
+    report_sha256:VERIFY_HASH,fingerprint:FINGERPRINT,valid_until:NOW + 3590};
+  data.evidence.progress = {...progress};
+  const before = JSON.stringify(data);
+  assert.equal(signingFreshness(data, NOW), true);
+  assert.equal(signingDeadline(data, NOW), progress.valid_until, 'Display the renewed deadline separately');
+  assert.equal(signingFreshness(data, progress.valid_until), true);
+  assert.equal(signingFreshness(data, progress.valid_until + 1), false);
+  nextHandoverStep(data, {preparedFor:TARGET}, NOW);
+  assert.equal(JSON.stringify(data), before, 'Viewing and copy hints cannot renew evidence');
+  for (const bad of [
+    {schema_version:2}, {action:'health'}, {status:'failed'}, {report_sha256:'another-report'},
+    {fingerprint:'another-runtime'}, {completed_at:NOW + 1,valid_until:NOW + 3601},
+    {completed_at:data.evidence.verify.completed_at - 1}, {valid_until:NOW + 7200}
+  ]) {
+    data.evidence.progress = {...progress,...bad};
+    assert.equal(signingFreshness(data, NOW), false, JSON.stringify(bad));
+  }
+  data.evidence.progress = {...progress};
+  data.evidence.verify.status = 'failed';
+  assert.equal(signingFreshness(data, NOW), false, 'Progress cannot revive failed signing');
+  data.evidence.verify.status = 'passed';
+  data.health.fingerprint = 'another-runtime';
+  assert.equal(signingFreshness(data, NOW), false, 'A changed current deployment invalidates the lease');
+  data.health.fingerprint = FINGERPRINT;
+  data.evidence.verify.completed_at = NOW + 1;
+  assert.equal(signingFreshness(data, NOW), false, 'Future-dated evidence cannot be used');
+});
+
+test('old failed maintenance remains failed and requires version reconciliation', () => {
+  const data = restarted();
+  data.closure = 'outstanding';
+  data.closure_tasks = tasks({live_signing:'passed',cold_restart:'passed',backup_restore:'stale',version_promotion:'failed'});
+  data.evidence.pending = {status:'failed',reason:'aws_retrieval_failed',completed_at:NOW - 30 * 86400};
+  data.evidence.recovery.completed_at = NOW - 30 * 86400;
+  assert.equal(displayStatus(data.evidence.pending, 86400, NOW), 'failed');
+  assert.equal(displayStatus({...data.evidence.pending,reason:'prerequisites_failed'}, 86400, NOW), 'blocked');
+  const result = step(data);
+  assert.equal(result.id, 'reconcile');
+  assert.equal(result.kind, 'guide', 'Missing tested IDs cannot be replaced by a guessed promotion');
+});
+
+test('matching restart is retained when signing alone expires or later fails', () => {
+  const data = restarted();
+  data.closure = 'outstanding';
+  data.evidence.restart.started_at = data.evidence.verify.started_at = NOW - 3610;
+  data.evidence.restart.completed_at = data.evidence.verify.completed_at = NOW - 3601;
+  data.closure_tasks.find(t => t.id === 'live_signing').status = 'stale';
+  data.closure_tasks.find(t => t.id === 'cold_restart').status = 'stale';
+  assert.equal(action(step(data)), 'run:verify', 'Expired signing does not require another restart');
+  data.evidence.verify = {status:'failed',reason:'relay_timeout',completed_at:NOW - 1};
+  data.closure_tasks.find(t => t.id === 'live_signing').status = 'failed';
+  data.closure_tasks.find(t => t.id === 'cold_restart').status = 'blocked';
+  assert.equal(action(step(data)), 'run:verify', 'A later failed signing check does not erase the matching restart');
+  data.health.runtime_instance = 'different-process';
+  assert.equal(action(step(data)), 'run:restart', 'Changed runtime still requires an actual restart check');
 });

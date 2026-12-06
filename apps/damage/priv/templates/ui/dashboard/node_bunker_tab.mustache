@@ -31,6 +31,7 @@
     <div><strong id="bunker-live-status" role="status">Loading…</strong><small id="bunker-live-time">Current health</small></div>
     <button type="button" class="workspace-button" data-bunker-action="health">Check health</button>
   </section>
+  <p class="bunker-workflow-outline">Health and signing stay current for one hour. Each successful check renews still-valid signing evidence; opening or refreshing this page does not.</p>
   <p class="bunker-workflow-outline">Handover: check → prepare &amp; activate → verify &amp; sign off.</p>
   <section class="workspace-card bunker-card bunker-next-card" id="bunker-next-card" aria-labelledby="bunker-next-title">
     <div class="bunker-next-meta">
@@ -196,7 +197,8 @@ secrets:secrets_dets_path().</code></pre>
       </div>
       <div id="bunker-maintenance-results"></div>
       <h3 id="bunker-versions-guide" tabindex="-1">Recorded version IDs</h3>
-      <p>Recorded version IDs; compare with AWS if a test fails.</p>
+      <p>Compare these IDs with <a href="#bunker-custody-guide" data-bunker-go>AWS inspection commands</a>. A failed pending test with no baseline or tested ID needs a successful rehearsal; refreshing health cannot supply missing evidence.</p>
+      <p>If already promoted, keep the original passing pending report and continue to recovery. If that report is missing or older than 24 hours, coordinate a new distinct candidate with the AWS admin. Inspect any existing AWSPENDING label before preparing it; do not test the already-active version as pending.</p>
       <dl id="bunker-version-evidence" class="bunker-config"></dl>
     </article>
 
