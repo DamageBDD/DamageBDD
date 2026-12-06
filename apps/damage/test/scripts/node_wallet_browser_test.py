@@ -180,6 +180,7 @@ def run(out: Path, chromium: str) -> None:
         assert page.locator("#node-wallet-capability-send-lightning").inner_text() == "Available"
         passed("fresh CLN summary drives visible state, balances, and capability gates")
 
+        page.locator('[data-node-wallet-tab="receive"]').click()
         page.locator("#node-wallet-invoice-amount").fill("21000")
         page.locator("#node-wallet-create-invoice").click()
         page.locator("#node-wallet-invoice-result").wait_for(state="visible")

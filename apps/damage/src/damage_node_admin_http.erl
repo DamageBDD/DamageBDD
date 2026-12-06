@@ -271,20 +271,16 @@ to_json(Req, #{action := channels} = State) ->
         },
     {jsx:encode(Body), Req, State};
 to_json(Req, #{action := best_peers} = State) ->
-    {AmountMsat0, Req1} = qs_int(Req, <<"amount_msat">>, 200000000),
-    AmountSats = AmountMsat0 div 1000,
-    BestPeers = cln_list_or(
-        fun() -> damage_cln:find_best_peer_to_open(AmountSats) end,
-        find_best_peer_to_open
-    ),
-    Body =
-        #{
-            ok => true,
-            amount_msat => AmountMsat0,
-            amount_sats => AmountSats,
-            best_peers => BestPeers
-        },
-    {jsx:encode(Body), Req1, State};
+    case damage_node_wallet_channel:query_amount(cowboy_req:parse_qs(Req)) of
+        {ok, AmountSats} ->
+            Result = try damage_cln:find_best_peer_to_open(AmountSats)
+                catch _:_ -> {error, peer_discovery_unavailable} end,
+            {Status, Body} = damage_node_wallet_channel:peer_response(AmountSats, Result),
+            channel_json(Status, Req, State, Body);
+        {error, _} ->
+            channel_json(400, Req, State, #{ok => false, error => <<"invalid_amount">>,
+                message => <<"Use one positive integer amount_sats, or an exactly divisible amount_msat. Do not supply both.">>})
+    end;
 to_json(Req, #{action := invoices_recent} = State) ->
     {Limit0, Req1} = qs_int(Req, <<"limit">>, 50),
     {Prefix, Req2} = qs_bin(Req1, <<"label_prefix">>, <<>>),
@@ -392,24 +388,19 @@ to_json(Req, #{action := peerchannel_summary} = State) ->
 
     safe_json(Req, State, Body).
 
+%% Keep authenticated legacy URLs, but route funding through the reviewed wallet flow.
 from_json(Req, #{action := connect_peer} = State) ->
-    {ok, Raw, Req1} = cowboy_req:read_body(Req),
-    Data = jsx:decode(Raw, [return_maps, {labels, atom}]),
-    Peer = maps:get(peer, Data),
-    Reply = cln_json_result(damage_cln:connect_peer(Peer)),
-    reply_json(Req1, State, #{ok => true, result => Reply});
+    damage_node_wallet_http:from_json(Req, State#{action => wallet_channel_connect});
 from_json(Req, #{action := open_channel} = State) ->
-    {ok, Raw, Req1} = cowboy_req:read_body(Req),
-    Data = jsx:decode(Raw, [return_maps, {labels, atom}]),
-    Peer = maps:get(peer, Data),
-    AmountSats = maps:get(amount_sats, Data, 200000),
-    Reply = cln_json_result(damage_cln:open_channel(Peer, AmountSats)),
-    reply_json(Req1, State, #{ok => true, result => Reply});
+    damage_node_wallet_http:from_json(Req, State#{action => wallet_channel_open});
 from_json(Req, #{action := open_best_channels} = State) ->
-    {ok, Raw, Req1} = cowboy_req:read_body(Req),
-    Data = jsx:decode(Raw, [return_maps, {labels, atom}]),
-    Reply = cln_json_result(damage_cln:open_channels_with_best_peers(Data)),
-    reply_json(Req1, State, #{ok => true, result => Reply}).
+    channel_json(409, Req, State, #{ok => false, error => <<"channel_review_required">>,
+        message => <<"Discover peers in Node wallet > Channels, then review and confirm each funding transaction. Bulk opening is not performed by this endpoint.">>}).
+
+channel_json(Status, Req, State, Body) ->
+    Req1 = cowboy_req:reply(Status, #{<<"content-type">> => <<"application/json">>,
+        <<"cache-control">> => <<"no-store">>}, jsx:encode(Body), Req),
+    {stop, Req1, State}.
 
 aeternity_transactions(Limit) ->
     case node_ae_account() of
@@ -571,30 +562,6 @@ cln_list_or(Fun, Operation) ->
             logger:warning("Unexpected CLN result during ~p: ~p", [Operation, Other]),
             []
     end.
-
-cln_json_result({error, {cln_unavailable, Reason}}) ->
-    #{
-        ok => false,
-        error => cln_unavailable,
-        reason => iolist_to_binary(io_lib:format("~p", [Reason]))
-    };
-cln_json_result({error, Reason}) ->
-    #{
-        ok => false,
-        error => cln_error,
-        reason => iolist_to_binary(io_lib:format("~p", [Reason]))
-    };
-cln_json_result(Result) ->
-    Result.
-
-reply_json(Req, State, Body) ->
-    Req1 = cowboy_req:reply(
-        200,
-        #{<<"content-type">> => <<"application/json">>},
-        jsx:encode(Body),
-        Req
-    ),
-    {stop, Req1, State}.
 
 normalize_error(E) when is_binary(E); is_integer(E); is_float(E); is_boolean(E) ->
     E;

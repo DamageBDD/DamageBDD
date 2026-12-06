@@ -7,6 +7,9 @@
 -export([content_types_accepted/2, content_types_provided/2]).
 -export([from_json/2, to_json/2, allowed_methods/2, is_authorized/2]).
 -export([trails/0]).
+-ifdef(TEST).
+-export([wallet_balances/2, probe/2]).
+-endif.
 
 -include_lib("kernel/include/logger.hrl").
 -include_lib("damage.hrl").
@@ -34,6 +37,12 @@ trails() ->
             "Decode and validate a Lightning invoice before payment."),
         trail("/api/node_admin/wallet/pay", wallet_pay, post,
             "Pay a reviewed Lightning invoice with xpay and duplicate reconciliation."),
+        trail("/api/node_admin/wallet/channel/preview", wallet_channel_preview, post,
+            "Estimate a single channel funding budget without spending."),
+        trail("/api/node_admin/wallet/channel/connect", wallet_channel_connect, post,
+            "Connect to a reviewed peer; this does not fund a channel."),
+        trail("/api/node_admin/wallet/channel/open", wallet_channel_open, post,
+            "Fund one explicitly confirmed channel with duplicate protection."),
         trail("/api/node_admin/wallet/withdraw", wallet_withdraw, post,
             "Send an on-chain withdrawal from the Core Lightning internal wallet.")
     ].
@@ -63,6 +72,9 @@ allowed_methods(Req, State = #{action := Action}) ->
             wallet_invoice -> [<<"POST">>];
             wallet_decode -> [<<"POST">>];
             wallet_pay -> [<<"POST">>];
+            wallet_channel_preview -> [<<"POST">>];
+            wallet_channel_connect -> [<<"POST">>];
+            wallet_channel_open -> [<<"POST">>];
             wallet_withdraw -> [<<"POST">>]
         end,
     {Methods, Req, State}.
@@ -160,6 +172,12 @@ wallet_activity(Limit) ->
 %% POST endpoints
 %% ------------------------------------------------------------------
 
+from_json(Req0, State = #{action := wallet_channel_preview}) ->
+    with_json_body(Req0, State, fun(Data, Req) -> channel_preview(Data, Req, State) end);
+from_json(Req0, State = #{action := wallet_channel_open}) ->
+    with_json_body(Req0, State, fun(Data, Req) -> channel_open(Data, Req, State) end);
+from_json(Req0, State = #{action := wallet_channel_connect}) ->
+    with_json_body(Req0, State, fun(Data, Req) -> channel_connect(Data, Req, State) end);
 from_json(Req0, State = #{action := wallet_address}) ->
     with_json_body(Req0, State, fun(Data, Req) -> create_address(Data, Req, State) end);
 from_json(Req0, State = #{action := wallet_invoice}) ->
@@ -170,6 +188,123 @@ from_json(Req0, State = #{action := wallet_pay}) ->
     with_json_body(Req0, State, fun(Data, Req) -> pay_invoice(Data, Req, State) end);
 from_json(Req0, State = #{action := wallet_withdraw}) ->
     with_json_body(Req0, State, fun(Data, Req) -> withdraw(Data, Req, State) end).
+
+%% Channel funding is single-shot and explicit. A timeout is NOT a rejection.
+channel_preview(Data, Req, State) ->
+    case damage_node_wallet_channel:input(Data) of
+        {ok, Params} ->
+            Plan = damage_node_wallet_channel:plan(Params, wallet_summary()),
+            reply_json(200, Req, State, Plan);
+        {error, _} ->
+            error_reply(400, Req, State, invalid_channel_request,
+                <<"Provide a valid peer, whole-sat amount, wallet holdback and fee allowance.">>)
+    end.
+
+channel_connect(Data, Req, State) ->
+    Peer = maps:get(<<"peer">>, Data, <<>>),
+    case damage_node_wallet_channel:peer_id(Peer) of
+        {ok, NodeId} ->
+            Result = try damage_cln:connect_peer(Peer)
+                catch Class:Reason -> {error, {Class, Reason}} end,
+            case rpc_outcome(Result) of
+                {ok, Map} when is_map(Map) ->
+                    reply_json(200, Req, State, #{ok => true, node_id => NodeId,
+                        message => <<"Peer connected. No channel funds have been committed.">>});
+                {ok, _} ->
+                    error_reply(502, Req, State, invalid_connect_response,
+                        <<"CLN did not return a valid connection result. No funding was attempted.">>);
+                {error, Kind, Why} -> rpc_error_reply(Kind, Why, Req, State)
+            end;
+        _ -> error_reply(400, Req, State, invalid_peer,
+            <<"Enter a compressed node public key, optionally followed by @host:port.">>)
+    end.
+
+channel_open(Data, Req, State) ->
+    Key = maps:get(<<"idempotency_key">>, Data, undefined),
+    KeyOk = is_binary(Key) andalso byte_size(Key) >= 16 andalso
+        byte_size(Key) =< 128 andalso valid_operation_key(Key),
+    case {maps:get(<<"confirmed">>, Data, false), KeyOk,
+            damage_node_wallet_channel:input(Data)} of
+        {true, true, {ok, Params}} ->
+            %% Serialize channel funding on this node. Do not queue or retry a broadcast.
+            Lock = {{?MODULE, channel_funding}, self()},
+            case global:trans(Lock, fun() ->
+                channel_open_once(Params, Key, Req, State)
+            end, [node()], 0) of
+                aborted -> error_reply(409, Req, State, channel_funding_busy,
+                    <<"Another channel funding request is running. Inspect it before submitting another.">>);
+                Reply -> Reply
+            end;
+        {false, _, _} -> error_reply(400, Req, State, confirmation_required,
+            <<"Review the funding plan and explicitly confirm it first.">>);
+        _ -> error_reply(400, Req, State, invalid_channel_request,
+            <<"A confirmed, valid channel request and stable operation key are required.">>)
+    end.
+
+channel_open_once(Params, Key, Req, State) ->
+    Fingerprint = operation_fingerprint({channel_funding,
+        maps:get(public_key, State, undefined), Params}),
+    case claim_operation(Key, channel_funding, Fingerprint) of
+        {cached, Receipt} -> replay_receipt(Receipt, Req, State);
+        pending -> error_reply(409, Req, State, operation_pending,
+            <<"This funding operation is already running. Do not submit with a new key.">>);
+        conflict -> error_reply(409, Req, State, idempotency_key_conflict,
+            <<"This operation key belongs to different reviewed inputs.">>);
+        claimed ->
+            Plan = damage_node_wallet_channel:plan(Params, wallet_summary()),
+            case maps:get(affordable_estimate, Plan) of
+                false ->
+                    cancel_operation(Key),
+                    reply_json(409, Req, State, Plan#{ok => false,
+                        error => channel_funding_blocked,
+                        message => maps:get(blocking_reason, Plan)});
+                true -> submit_channel(Params, Key, Req, State)
+            end
+    end.
+
+submit_channel(Params, Key, Req, State) ->
+    NodeId = maps:get(node_id, Params),
+    Amount = maps:get(amount_sats, Params),
+    Opts = maps:with([feerate, announce, minconf], Params),
+    Result = try damage_cln:wallet_fundchannel(NodeId, Amount, Opts)
+        catch Class:Why -> {error, {Class, Why}} end,
+    Base = #{operation => channel_funding, operation_id => operation_id(<<"channel">>),
+        idempotency_key => Key, node_id => NodeId, amount_sats => Amount,
+        announce => maps:get(announce, Params), observed_at => observed_at()},
+    {Status, Receipt} = case rpc_outcome(Result) of
+        {ok, Map} when is_map(Map) ->
+            Txid = map_value(txid, Map, undefined),
+            case valid_channel_txid(Txid) of
+                true -> {202, Base#{ok => true, state => pending, txid => Txid,
+                    channel_id => map_value(channel_id, Map, null),
+                    message => <<"Funding transaction broadcast. The channel is not yet usable; inspect confirmations and CHANNELD_NORMAL.">>}};
+                false -> channel_unknown(Base)
+            end;
+        {error, rpc, Reason} ->
+            %% Only explicit pre-submission failures are safe to call rejected.
+            %% Generic errors and broadcast failures may need reconciliation too.
+            case definitive_channel_rejection(Reason) of
+                true -> {422, Base#{ok => false, state => failed, error => cln_rejected,
+                    reason => Reason, message => <<"CLN rejected funding. Review the peer minimum, available funds and CLN reserve; no automatic retry was made.">>}};
+                false -> channel_unknown(Base#{reason => Reason})
+            end;
+        _ -> channel_unknown(Base)
+    end,
+    finish_operation(Key, Receipt),
+    audit(State, channel_funding, maps:get(operation_id, Receipt), maps:get(state, Receipt), NodeId),
+    reply_json(Status, Req, State, Receipt).
+
+definitive_channel_rejection(Reason) ->
+    Response = map_value(response, Reason, #{}),
+    lists:member(map_value(code, Response, undefined), [-32602, 300, 301, 302, 304, 313]).
+
+valid_channel_txid(Txid) when is_binary(Txid), byte_size(Txid) =:= 64 ->
+    re:run(Txid, <<"^[0-9a-fA-F]{64}$">>, [{capture, none}]) =:= match;
+valid_channel_txid(_) -> false.
+
+channel_unknown(Base) ->
+    {502, Base#{ok => false, state => unknown, error => funding_outcome_unknown,
+        message => <<"Funding outcome is unknown. Do not retry or change the operation key. Inspect listpeerchannels, listfunds and listtransactions first.">>}}.
 
 create_address(Data, Req, State) ->
     Type0 = body_bin(Data, <<"address_type">>, <<"bech32">>),
@@ -907,12 +1042,14 @@ wallet_balances(FundsProbe, PeerProbe) ->
             immature_msat => 0, output_count => 0}, Outputs),
     LocalMsat = sum_known_amounts([map_value(our_amount_msat, C, 0) || C <- FundChannels]),
     CapacityMsat = sum_known_amounts([map_value(amount_msat, C, 0) || C <- FundChannels]),
-    SpendableValues = [amount_msat(map_value(spendable_msat, C, undefined)) || C <- PeerChannels],
-    ReceivableValues = [amount_msat(map_value(receivable_msat, C, undefined)) || C <- PeerChannels],
+    Usable = [C || C <- PeerChannels, channel_active(C),
+        map_value(peer_connected, C, map_value(connected, C, false)) =:= true],
+    SpendableValues = [amount_msat(map_value(spendable_msat, C, undefined)) || C <- Usable],
+    ReceivableValues = [amount_msat(map_value(receivable_msat, C, undefined)) || C <- Usable],
     SpendableKnown = [V || V <- SpendableValues, is_integer(V)],
     ReceivableKnown = [V || V <- ReceivableValues, is_integer(V)],
     Active = length([C || C <- PeerChannels, channel_active(C)]),
-    Connected = length([C || C <- PeerChannels, map_value(connected, C, false) =:= true]),
+    Connected = length([C || C <- PeerChannels, map_value(peer_connected, C, map_value(connected, C, false)) =:= true]),
     #{
         onchain => Onchain#{
             confirmed_spendable_sats => maps:get(confirmed_spendable_msat, Onchain) div 1000,
@@ -926,12 +1063,12 @@ wallet_balances(FundsProbe, PeerProbe) ->
             local_sats => LocalMsat div 1000,
             total_capacity_msat => CapacityMsat,
             total_capacity_sats => CapacityMsat div 1000,
-            spendable_msat => sum_or_null(SpendableKnown),
-            spendable_sats => msat_to_sats_or_null(sum_or_null(SpendableKnown)),
-            receivable_msat => sum_or_null(ReceivableKnown),
-            receivable_sats => msat_to_sats_or_null(sum_or_null(ReceivableKnown)),
-            spendable_complete => length(SpendableKnown) =:= length(PeerChannels) andalso PeerChannels =/= [],
-            receivable_complete => length(ReceivableKnown) =:= length(PeerChannels) andalso PeerChannels =/= [],
+            spendable_msat => observed_sum(SpendableKnown, PeerProbe, Usable),
+            spendable_sats => msat_to_sats_or_null(observed_sum(SpendableKnown, PeerProbe, Usable)),
+            receivable_msat => observed_sum(ReceivableKnown, PeerProbe, Usable),
+            receivable_sats => msat_to_sats_or_null(observed_sum(ReceivableKnown, PeerProbe, Usable)),
+            spendable_complete => probe_ok(PeerProbe) andalso length(SpendableKnown) =:= length(Usable),
+            receivable_complete => probe_ok(PeerProbe) andalso length(ReceivableKnown) =:= length(Usable),
             channel_count => length(PeerChannels),
             active_channels => Active,
             connected_channels => Connected,
@@ -945,6 +1082,7 @@ sum_output(Output, Acc0) ->
     Reserved = map_value(reserved, Output, false) =:= true,
     Acc = Acc0#{output_count := maps:get(output_count, Acc0) + 1},
     case {Reserved, Status} of
+        {_, <<"spent">>} -> Acc;
         {true, _} -> add_amount(reserved_msat, Amount, Acc);
         {false, <<"confirmed">>} -> add_amount(confirmed_spendable_msat, Amount, Acc);
         {false, <<"immature">>} -> add_amount(immature_msat, Amount, Acc);
@@ -1007,13 +1145,53 @@ validate_receive_invoice(_Amount, _Description, _Expiry) -> ok.
 
 probe(Name, Fun) ->
     try rpc_outcome(Fun()) of
-        {ok, Value} -> #{name => Name, ok => true, data => Value};
+        {ok, Value} -> validated_probe(Name, Value);
         {error, Kind, Reason} -> #{name => Name, ok => false, kind => Kind, error => Reason}
     catch
         Class:Reason:Stack ->
             #{name => Name, ok => false, kind => transport,
                 error => normalize_error({Class, Reason}), stack => normalize_error(Stack)}
     end.
+
+validated_probe(listpeerchannels, Value) ->
+    collection_probe(listpeerchannels, [channels], Value);
+validated_probe(listfunds, Value) ->
+    collection_probe(listfunds, [outputs, channels], Value);
+validated_probe(Name, Value) -> #{name => Name, ok => true, data => Value}.
+
+collection_probe(Name, Keys, Value) ->
+    Valid = is_map(Value) andalso lists:all(fun(Key) ->
+        case map_value(Key, Value, undefined) of
+            Rows when is_list(Rows) -> lists:all(fun(Row) -> valid_collection_row(Name, Key, Row) end, Rows);
+            _ -> false
+        end
+    end, Keys),
+    case Valid of
+        true -> #{name => Name, ok => true, data => Value};
+        false -> #{name => Name, ok => false, kind => invalid_response,
+            error => <<"CLN returned an invalid or missing collection.">>}
+    end.
+
+%% Treat malformed money or unknown connection state as unavailable, never zero.
+valid_collection_row(listpeerchannels, channels, Row) when is_map(Row) ->
+    is_binary(map_value(peer_id, Row, undefined)) andalso
+    is_binary(map_value(state, Row, undefined)) andalso
+    is_boolean(map_value(peer_connected, Row, map_value(connected, Row, undefined)));
+valid_collection_row(listfunds, outputs, Row) when is_map(Row) ->
+    valid_nonnegative_msat(map_value(amount_msat, Row, undefined)) andalso
+    is_boolean(map_value(reserved, Row, undefined)) andalso
+    lists:member(map_value(status, Row, undefined),
+        [<<"confirmed">>, <<"unconfirmed">>, <<"spent">>, <<"immature">>]);
+valid_collection_row(listfunds, channels, Row) when is_map(Row) ->
+    valid_nonnegative_msat(map_value(our_amount_msat, Row, undefined)) andalso
+    valid_nonnegative_msat(map_value(amount_msat, Row, undefined)) andalso
+    is_binary(map_value(state, Row, undefined));
+valid_collection_row(_, _, _) -> false.
+
+valid_nonnegative_msat(Value) when is_integer(Value) -> Value >= 0;
+valid_nonnegative_msat(Value) when is_binary(Value) ->
+    re:run(Value, <<"^[0-9]+(msat)?$">>, [{capture, none}]) =:= match;
+valid_nonnegative_msat(_) -> false.
 
 rpc_outcome({ok, Value}) -> rpc_outcome(Value);
 rpc_outcome({error, {cln_unavailable, Reason}}) -> {error, transport, normalize_error(Reason)};
@@ -1092,6 +1270,10 @@ amount_msat(_) -> undefined.
 
 msat_to_sats_or_null(Value) when is_integer(Value) -> Value div 1000;
 msat_to_sats_or_null(_) -> null.
+
+observed_sum(Values, #{ok := true}, []) when Values =:= [] -> 0;
+observed_sum(Values, #{ok := true}, _Rows) -> sum_or_null(Values);
+observed_sum(_, _, _) -> null.
 
 sum_or_null([]) -> null;
 sum_or_null(Values) -> lists:sum(Values).

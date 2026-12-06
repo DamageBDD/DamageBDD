@@ -172,7 +172,8 @@ def run(out: Path, chromium: str) -> None:
 
         page2 = load(context, '/admin#node-cln-admin-tab')
         active(page2, 'node-cln-admin-tab')
-        assert page2.locator('[data-dashboard-panel]').count() == 18
+        assert page2.locator('[data-dashboard-panel]').count() == 17
+        assert page2.locator('#dashboard-link-node-channels').count() == 0
         assert page2.locator('#dashboard-navigation #dashboard-group-node').count() == 1
         assert page2.locator('#dashboard-link-node-settings').get_attribute('href') == '/dashboard/node/settings'
         assert page2.locator('#dashboard-link-node-context').count() == 1
@@ -180,7 +181,7 @@ def run(out: Path, chromium: str) -> None:
         page2.locator('#dashboard-link-node-wallet').click()
         active(page2, 'node-wallet-admin-tab')
         assert page2.locator('#node-wallet-heading').is_visible()
-        assert page2.locator('[data-node-wallet-tab]').count() == 4
+        assert page2.locator('[data-node-wallet-tab]').count() == 6
         assert page2.locator('#dashboard-link-node-tax-reports').count() == 1
         page2.locator('#dashboard-link-node-tax-reports').click()
         active(page2, 'node-tax-reports-tab')
@@ -243,7 +244,7 @@ def run(out: Path, chromium: str) -> None:
         for width in [320, 390, 768, 900, 901, 1024, 1440]:
             page2.set_viewport_size({'width': width, 'height': 950})
             for id_ in ['execution-tab', 'activity-tab', 'analytics-tab', 'schedules-tab', 'settings-tab',
-                        'swap-options-tab', 'ecai-jobs-tab', 'node-context-tab', 'node-transactions-tab', 'node-wallet-admin-tab', 'node-channels-tab', 'node-cln-admin-tab', 'node-tax-reports-tab']:
+                        'swap-options-tab', 'ecai-jobs-tab', 'node-context-tab', 'node-transactions-tab', 'node-wallet-admin-tab', 'node-cln-admin-tab', 'node-tax-reports-tab']:
                 page2.evaluate('(id) => window.dashboardNavigation.navigate(id, {focus: false})', id_)
                 assert page2.evaluate('document.documentElement.scrollWidth <= innerWidth'), (width, id_)
             passed(f'no document horizontal overflow across eleven panels at {width}px')

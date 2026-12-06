@@ -120,7 +120,9 @@ export function initDashboardNavigation() {
     catch { /* file:// previews and restricted embedding may disallow history. */ }
   }
   function navigate(id0, {history = 'push', focus = true} = {}) {
-    const id = panelIdFromHash(id0);
+    const requested = panelIdFromHash(id0);
+    const legacyChannels = requested === 'node-channels-tab';
+    const id = legacyChannels ? 'node-wallet-admin-tab' : requested;
     if (!id || !available(id)) return false;
     pending = null;
     const previous = active;
@@ -136,7 +138,11 @@ export function initDashboardNavigation() {
     document.getElementById('dashboard-section-group').textContent = link.dataset.navGroup;
     document.getElementById('dashboard-section-description').textContent = link.dataset.navDescription;
     document.title = `${link.dataset.navTitle} · DamageBDD`;
-    writeHash(id, history);
+    writeHash(id, legacyChannels ? 'replace' : history);
+    if (legacyChannels) {
+      window.__damageWalletTab = 'channels';
+      document.dispatchEvent(new CustomEvent('damage:wallet-tab', {detail: {tab: 'channels'}}));
+    }
     closeDrawer({focus: false});
     if (focus) {
       if (previous !== id) window.scrollTo(0, 0);
@@ -152,6 +158,10 @@ export function initDashboardNavigation() {
   }
   function fromLocation({focus = false} = {}) {
     const requested = panelIdFromHash(window.location.hash);
+    if (requested === 'node-channels-tab' && available('node-wallet-admin-tab')) {
+      navigate(requested, {history: 'replace', focus});
+      return;
+    }
     const deferred = requested && panels.has(requested) && !available(requested) ? requested : null;
     navigate(available(requested) ? requested : DEFAULT_PANEL, {history: 'none', focus});
     // Billing permission resolves asynchronously. Do not reveal it while hidden.

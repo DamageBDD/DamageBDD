@@ -4,7 +4,7 @@
     <div>
       <p class="workspace-eyebrow">NODE ADMINISTRATION · CORE LIGHTNING WALLET</p>
       <h1 id="node-wallet-heading">Node wallet</h1>
-      <p>Receive and send Bitcoin through this node with explicit reviews, truthful status, and inspectable CLN evidence.</p>
+      <p>Track funds, manage channels, and review every payment in one place.</p>
     </div>
     <div class="node-wallet-heading-actions">
       <span id="node-wallet-state" class="node-wallet-state" data-state="loading" role="status" aria-live="polite">
@@ -51,13 +51,70 @@
   </div>
 
   <div class="node-wallet-tabs" role="tablist" aria-label="Node wallet modes">
-    <button id="node-wallet-tab-receive" class="node-wallet-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="node-wallet-panel-receive" tabindex="0" data-node-wallet-tab="receive">Receive</button>
+    <button id="node-wallet-tab-overview" class="node-wallet-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="node-wallet-panel-overview" tabindex="0" data-node-wallet-tab="overview">Overview</button>
+    <button id="node-wallet-tab-channels" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-channels" tabindex="-1" data-node-wallet-tab="channels">Channels</button>
+    <button id="node-wallet-tab-receive" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-receive" tabindex="-1" data-node-wallet-tab="receive">Receive</button>
     <button id="node-wallet-tab-send" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-send" tabindex="-1" data-node-wallet-tab="send">Send</button>
     <button id="node-wallet-tab-activity" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-activity" tabindex="-1" data-node-wallet-tab="activity">Activity</button>
     <button id="node-wallet-tab-inspect" class="node-wallet-tab" type="button" role="tab" aria-selected="false" aria-controls="node-wallet-panel-inspect" tabindex="-1" data-node-wallet-tab="inspect">Inspect</button>
   </div>
 
-  <section id="node-wallet-panel-receive" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-receive" data-node-wallet-panel="receive">
+  <section id="node-wallet-panel-overview" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-overview" data-node-wallet-panel="overview">
+    <div class="wallet-overview-grid">
+      <article class="workspace-card wallet-allocation-card">
+        <div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">FUNDS AT A GLANCE</p><h2>Where your funds are</h2><p>Your on-chain funds and local channel balance. Receiving capacity is not added to your funds.</p></div></div>
+        <div id="wallet-allocation" class="wallet-allocation" aria-live="polite"><p>Waiting for wallet observations…</p></div>
+      </article>
+      <article class="workspace-card wallet-liquidity-card">
+        <p class="node-wallet-kicker">LIGHTNING READINESS</p><h2>Send and receive capacity</h2>
+        <div id="wallet-liquidity" aria-live="polite"><p>Waiting for channel observations…</p></div>
+        <div class="node-wallet-actions">
+          <button type="button" class="workspace-button workspace-primary" data-node-wallet-open-tab="channels">Manage channels</button>
+          <button type="button" class="workspace-button" data-node-wallet-open-tab="receive">Receive funds</button>
+        </div>
+      </article>
+    </div>
+    <article class="workspace-card wallet-guide"><div><p class="node-wallet-kicker">ONE WALLET · TWO PAYMENT RAILS</p><h2>On-chain funds open channels. Channel liquidity moves payments.</h2><p>Opening a channel moves funds; it does not create new funds or automatically provide incoming Lightning capacity. Fees, channel reserves and connection state affect usable capacity.</p></div><button type="button" class="workspace-button" data-node-wallet-open-tab="inspect">Inspect source health</button></article>
+  </section>
+
+  <section id="node-wallet-panel-channels" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-channels" data-node-wallet-panel="channels" hidden>
+    <div class="wallet-channels-layout">
+      <div class="wallet-channel-list-column">
+        <div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">YOUR CHANNELS</p><h2>Balances and connection health</h2><p>Local share is accounting ownership, not the amount currently sendable.</p></div><span id="wallet-channel-total" class="wallet-count">Unknown</span></div>
+        <div id="wallet-channel-list" aria-live="polite"><div class="node-wallet-empty">Waiting for channel observations…</div></div>
+        <div class="wallet-channel-help"><strong>Small channels</strong><p>There is no universal 100,000-sat minimum. A peer can impose its own minimum; CLN also checks fees, effective channel capacity and its emergency reserve. A smaller amount is not guaranteed to be accepted.</p><p>The holdback below is your planning buffer, not CLN’s negotiated channel reserve. Do not disable emergency reserves just to force a small opening.</p></div>
+      </div>
+      <article class="workspace-card wallet-open-card">
+        <p class="node-wallet-kicker">SINGLE-CHANNEL FUNDING</p><h2>Plan an opening</h2><p>Discover or connect first. Only the final confirmation commits funds.</p>
+        <form id="wallet-channel-form" class="node-wallet-form" novalidate>
+          <label for="wallet-channel-peer"><span>Peer node ID or connection URI</span><input id="wallet-channel-peer" type="text" autocomplete="off" spellcheck="false" placeholder="02…@host:9735" maxlength="330" required></label>
+          <label for="wallet-channel-amount"><span>Channel amount (sats)</span><input id="wallet-channel-amount" type="text" inputmode="numeric" autocomplete="off" placeholder="Enter a whole-sat amount" required></label>
+          <div class="wallet-presets" aria-label="Example channel sizes"><span>Examples</span><button class="workspace-button" type="button" data-channel-amount="10000">10,000</button><button class="workspace-button" type="button" data-channel-amount="20000">20,000</button><button class="workspace-button" type="button" data-channel-amount="50000">50,000</button></div>
+          <div class="node-wallet-form-grid">
+            <label for="wallet-channel-holdback"><span>Wallet holdback (sats)</span><input id="wallet-channel-holdback" type="text" inputmode="numeric" value="25000" required></label>
+            <label for="wallet-channel-fee"><span>Fee allowance (sats)</span><input id="wallet-channel-fee" type="text" inputmode="numeric" value="1000" required></label>
+          </div>
+          <p class="node-wallet-field-hint">Planning defaults only: 25,000 sats held back and 1,000 sats for fees. These are not a live CLN configuration reading or fee quote. Actual fees may exceed the allowance.</p>
+          <div class="node-wallet-form-grid">
+            <label for="wallet-channel-feerate"><span>CLN fee policy</span><select id="wallet-channel-feerate"><option value="normal">Normal</option><option value="slow">Slow</option><option value="urgent">Urgent</option></select></label>
+            <label for="wallet-channel-visibility"><span>Channel visibility</span><select id="wallet-channel-visibility"><option value="private">Unannounced (private)</option><option value="public">Announced (public)</option></select></label>
+          </div>
+          <div id="wallet-channel-budget" class="wallet-budget" aria-live="polite"></div>
+          <div class="node-wallet-actions"><button id="wallet-channel-connect" class="workspace-button" type="button">Connect peer</button><button id="wallet-channel-discover" class="workspace-button" type="button">Discover peers</button><button id="wallet-channel-preview" class="workspace-button workspace-primary" type="submit" disabled>Review funding</button></div>
+        </form>
+        <div id="wallet-channel-message" class="wallet-inline-message" role="status" aria-live="polite"></div>
+        <div id="wallet-peer-candidates" class="wallet-peer-candidates"></div>
+        <section id="wallet-channel-review" class="wallet-channel-review" aria-labelledby="wallet-review-heading" hidden>
+          <h3 id="wallet-review-heading">Review this funding request</h3><div id="wallet-channel-review-details"></div>
+          <label class="wallet-confirm-label"><input id="wallet-channel-confirm" type="checkbox"><span>I reviewed the peer, amount and fee policy. I understand the fee allowance is not a fee cap and funding moves real Bitcoin.</span></label>
+          <button id="wallet-channel-open" class="workspace-button workspace-primary" type="button" disabled>Confirm and fund channel</button>
+        </section>
+        <section id="wallet-channel-receipt" class="wallet-channel-receipt" aria-live="polite" hidden></section>
+      </article>
+    </div>
+  </section>
+
+  <section id="node-wallet-panel-receive" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-receive" data-node-wallet-panel="receive" hidden>
     <div class="node-wallet-grid node-wallet-grid-two">
       <article class="workspace-card node-wallet-card" aria-labelledby="node-wallet-receive-lightning-heading">
         <div class="node-wallet-card-heading">

@@ -1,4 +1,5 @@
 -module(cln).
+-export([wallet_fundchannel/3]).
 
 -behaviour(gen_server).
 
@@ -901,6 +902,12 @@ normalize_withdraw_amount(<<"all">>) -> <<"all">>;
 normalize_withdraw_amount("all") -> <<"all">>;
 normalize_withdraw_amount(Value) when is_integer(Value), Value > 0 -> Value;
 normalize_withdraw_amount(Value) -> Value.
+
+wallet_fundchannel(NodeId, AmountSats, Opts) when is_map(Opts) ->
+    SafeOpts = maps:with([feerate, announce, minconf], Opts),
+    poolboy:transaction(?MODULE, fun(Worker) ->
+        gen_server:call(Worker, {wallet_fundchannel, NodeId, AmountSats, SafeOpts}, ?CLN_HTTP_TIMEOUT)
+    end).
 
 open_channel(NodeId, AmountSats) ->
     open_channel(NodeId, AmountSats, ?CLN_HTTP_TIMEOUT).
@@ -2105,6 +2112,13 @@ handle_call(
     ReqMap = maps:merge(#{destination => Destination, satoshi => Satoshi}, Opts),
     Reply = cln_post_json(Host, Port, Options, Rune, "/v1/withdraw", ReqMap),
     {reply, Reply, State};
+handle_call(
+    {wallet_fundchannel, NodeId, AmountSats, Opts}, _From,
+    #state{cln_host = Host, cln_port = Port, rune = Rune, options = Options} = State
+) ->
+    %% A single attempt. Keep CLN errors intact and never retry an uncertain broadcast.
+    Params = maps:merge(Opts, #{id => NodeId, amount => AmountSats}),
+    {reply, cln_post_json(Host, Port, Options, Rune, "/v1/fundchannel", Params), State};
 handle_call(
     {open_channel, NodeId, AmountSats},
     _From,

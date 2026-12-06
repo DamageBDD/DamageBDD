@@ -10,6 +10,7 @@
 %% CLN installation cannot prevent the damage application from starting.
 %%-------------------------------------------------------------------
 -module(damage_cln).
+-export([wallet_fundchannel/3]).
 -behaviour(gen_server).
 
 -export([
@@ -496,6 +497,7 @@ feerates() -> call(feerates, []).
 feerates(A) -> call(feerates, [A]).
 withdraw(A, B) -> call(withdraw, [A, B]).
 withdraw(A, B, C) -> call(withdraw, [A, B, C]).
+wallet_fundchannel(A, B, C) -> call(wallet_fundchannel, [A, B, C]).
 open_channel(A, B) -> call(open_channel, [A, B]).
 open_channel(A, B, C) -> call(open_channel, [A, B, C]).
 list_all_invoices() -> call(list_all_invoices, []).

@@ -194,8 +194,8 @@ function renderSummary(summary) {
   text("node-wallet-onchain-pending", onchain.source_available ? formatSats(pendingParts.reduce((sum, value) => sum + value, 0)) : "Unknown");
   text("node-wallet-lightning-spendable", lightning.source_available ? formatSats(lightning.spendable_sats) : "Unknown");
   text("node-wallet-lightning-receivable", lightning.source_available ? formatSats(lightning.receivable_sats) : "Unknown");
-  text("node-wallet-lightning-spendable-note", lightning.spendable_complete ? "Complete sum across reported channels" : "Partial or unavailable channel estimate");
-  text("node-wallet-lightning-receivable-note", lightning.receivable_complete ? "Complete sum across reported channels" : "Partial or unavailable channel estimate");
+  text("node-wallet-lightning-spendable-note", lightning.spendable_complete ? "Estimated sum across connected, normal channels" : "Partial or unavailable channel estimate");
+  text("node-wallet-lightning-receivable-note", lightning.receivable_complete ? "Estimated sum across connected, normal channels" : "Partial or unavailable channel estimate");
 
   const caps = summary.capabilities || {};
   const reason = caps.reason || "";
@@ -224,6 +224,9 @@ function renderSummary(summary) {
   const summaryPre = byId("node-wallet-summary-json");
   if (summaryPre) summaryPre.textContent = json(summary);
   refreshConfirmationGates();
+  const root = document.querySelector("[data-node-wallet-root]");
+  if (root) root.walletSnapshot = summary;
+  document.dispatchEvent(new CustomEvent("damage:walletsummary", { detail: { summary } }));
 }
 
 function sourceEntries() {
@@ -250,7 +253,7 @@ function renderSourceHealth() {
 }
 
 async function loadSummary({ force = false } = {}) {
-  if (state.summaryPromise && !force) return state.summaryPromise;
+  if (state.summaryPromise) return state.summaryPromise;
   const button = byId("node-wallet-refresh");
   setBusy(button, true, "Refreshing…");
   state.summaryPromise = fetchJson(`${API_BASE}/summary`)
@@ -259,6 +262,9 @@ async function loadSummary({ force = false } = {}) {
       return summary;
     })
     .catch((error) => {
+      // A failed refresh invalidates capabilities; old numbers must not look current.
+      renderSummary({wallet_state: "unavailable", status_label: "Refresh failed", sources: {},
+        balances: {}, capabilities: {}, observed_at: null});
       renderFatal(error, "node wallet");
       throw error;
     })
@@ -721,6 +727,7 @@ async function copyText(value, button) {
 
 function selectWalletTab(name, { focus = true } = {}) {
   const tabs = [...document.querySelectorAll("[data-node-wallet-tab]")];
+  if (!tabs.some((tab) => tab.dataset.nodeWalletTab === name)) return;
   const panels = [...document.querySelectorAll("[data-node-wallet-panel]")];
   for (const tab of tabs) {
     const active = tab.dataset.nodeWalletTab === name;
@@ -816,6 +823,10 @@ export function initNodeWallet() {
   state.initialized = true;
   bindTabs();
   bindEvents();
+  document.addEventListener("damage:wallet-tab", (event) => selectWalletTab(event.detail?.tab, {focus: false}));
+  document.addEventListener("damage:walletrefresh", () => loadSummary().catch(() => {}));
+  selectWalletTab(window.__damageWalletTab || "overview", {focus: false});
+  delete window.__damageWalletTab;
   renderReceiptJson();
   document.addEventListener("damage:panelchange", (event) => {
     if (event.detail?.id === "node-wallet-admin-tab") loadSummary().catch(() => {});

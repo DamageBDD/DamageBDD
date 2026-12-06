@@ -24,8 +24,10 @@ class NodeAdminNavigationTest(unittest.TestCase):
         self.assertEqual(sidebar.count('id="dashboard-group-node"'), 1)
         for marker in ('dashboard-link-node-settings', 'dashboard-link-node-context',
                        'dashboard-link-node-transactions', 'dashboard-link-node-wallet',
-                       'dashboard-link-node-channels', 'dashboard-link-node-cln-admin'):
+                       'dashboard-link-node-cln-admin'):
             self.assertEqual(sidebar.count(f'id="{marker}"'), 1)
+        self.assertNotIn('dashboard-link-node-channels', sidebar)
+        self.assertIn('data-node-wallet-tab="channels"', fragment('node_wallet_tab.mustache', True))
         self.assertIn('href="/dashboard/node/settings"', sidebar)
         self.assertIn('href="#node-context-tab"', sidebar)
         self.assertEqual(sidebar.count('Node administration</h2>'), 1)
