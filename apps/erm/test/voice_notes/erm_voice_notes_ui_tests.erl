@@ -36,7 +36,8 @@ button_keyboard_review_and_edits_test_()->{timeout,20,fun()->
         await(fun()->whereis(erm_voice_notes)=:=undefined andalso not is_process_alive(UI) end,3000),
         {ok,Saved}=erm_voice_notes_store:list(Root),?assertEqual(2,length(Saved))
     after
-        catch erm_voice_notes:stop(),catch erm_voice_notes_ui:stop(),
+        try erm_voice_notes:stop() catch _:_ -> ok end,
+        try erm_voice_notes_ui:stop() catch _:_ -> ok end,
         unlink(Sup),exit(Sup,shutdown),file:delete(Fixture),file:delete(Model),file:del_dir_r(Root)
     end
 end}.

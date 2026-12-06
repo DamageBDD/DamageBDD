@@ -90,8 +90,11 @@ debug_only()->
         debug_playback(Window,Backend)
     after
         os:unsetenv("PHRASE_LAB_PLAYER_PID"),os:unsetenv("PHRASE_LAB_PLAYER_FAIL"),
-        catch erm_voice_widget:stop(),
-        case whereis(erm_phrase_lab) of undefined->ok;LabPid->catch gen_server:stop(LabPid) end,
+        try erm_voice_widget:stop() catch _:_ -> ok end,
+        case whereis(erm_phrase_lab) of
+            undefined -> ok;
+            LabPid -> try gen_server:stop(LabPid) catch _:_ -> ok end
+        end,
         erm_phrase_lab_tests:cleanup(Backend),exit(Sup,shutdown),exit(Gtk,shutdown)
     end.
 training()->
@@ -262,8 +265,11 @@ training()->
         debug_playback(Window,Backend)
     after
         os:unsetenv("PHRASE_LAB_PLAYER_PID"),os:unsetenv("PHRASE_LAB_PLAYER_FAIL"),
-        catch erm_voice_widget:stop(),
-        case whereis(erm_phrase_lab) of undefined->ok;LabPid->catch gen_server:stop(LabPid) end,
+        try erm_voice_widget:stop() catch _:_ -> ok end,
+        case whereis(erm_phrase_lab) of
+            undefined -> ok;
+            LabPid -> try gen_server:stop(LabPid) catch _:_ -> ok end
+        end,
         wait(fun()->whereis(erm_phrase_lab)=:=undefined end),
         erm_phrase_lab_tests:cleanup(Backend),exit(Sup,shutdown),exit(Gtk,shutdown)
     end.

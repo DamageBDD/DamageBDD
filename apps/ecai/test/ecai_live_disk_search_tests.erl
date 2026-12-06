@@ -26,7 +26,10 @@ cache_observes_new_generation_and_separates_corpora_test() ->
                 ?assertEqual(lists:seq(1,31),ecai_disk_search:term_postings(A,Hot,<<"text:cacheword">>)),
                 ?assertEqual([],ecai_disk_search:term_postings(B,Hot,<<"text:cacheword">>))
             after ecai_disk_indexer:close(S3) end
-        after ets:delete(Hot), catch ecai_disk_indexer:abort(S1) end
+        after
+            ets:delete(Hot),
+            try ecai_disk_indexer:abort(S1) catch _:_ -> ok end
+        end
     end).
 
 query_owned_hot_tables_are_released_test() ->

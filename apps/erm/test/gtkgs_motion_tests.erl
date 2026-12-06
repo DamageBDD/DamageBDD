@@ -14,7 +14,11 @@ reducer_test() ->
     E=fun(C,D)->#{channel=>C,data=>D,at=>1000} end,
     Input=E(input,#{phase=>listening,level=>0.6}),
     ?assertMatch(#{mood:=1,input:=0.6},erm_voice_widget:view([Input],1050)),
-    ?assertMatch(#{mood:=0,input:=0.0},erm_voice_widget:view([Input],1500)),
+    ?assertMatch(
+        #{mood := 0, input := InputLevel}
+            when is_float(InputLevel) andalso InputLevel == 0.0,
+        erm_voice_widget:view([Input],1500)
+    ),
     ?assertMatch(#{mood:=3,output:=0.8},erm_voice_widget:view(
         [Input,E(work,#{phase=>processing}),E(output,#{phase=>speaking,level=>0.8})],1050)),
     ?assertMatch(#{mood:=2},erm_voice_widget:view([E(work,#{phase=>processing})],1050)),
@@ -50,8 +54,11 @@ ecai_pcm_adapter_test() ->
     [#{data:=#{phase:=listening,level:=Level}}]=[E || E=#{source:=ecai_voice_session}<-Events],
     ?assert(abs(Level-0.7993)<0.001),
     ecai_voice_ui:end_audio(Token,ok),
-    ?assertMatch([#{data:=#{phase:=idle,level:=0.0}}],
-        [E || E=#{source:=ecai_voice_session}<-erm_voice_events:snapshot()]),
+    ?assertMatch(
+        [#{data := #{phase := idle, level := IdleLevel}}]
+            when is_float(IdleLevel) andalso IdleLevel == 0.0,
+        [E || E=#{source:=ecai_voice_session}<-erm_voice_events:snapshot()]
+    ),
     Result=ecai_voice_ui:work(ecai_voice_session,fun()->#{speaker=><<"Steven">>} end),
     ?assertEqual(#{speaker=><<"Steven">>},Result),
     ok=erm_voice_events:unsubscribe().
@@ -89,7 +96,11 @@ native() ->
         ok=await_motion(Stage,Id,Cursor),
         ?assertMatch({ok,#{x:=20.0,active:=false}},gtkgs_motion:inspect(Stage)),
         {ok,_}=gtkgs_motion:animate(Stage,#{x=>0},#{duration=>5000,reduced_motion=>true}),
-        ?assertMatch({ok,#{x:=0.0,active:=false}},gtkgs_motion:inspect(Stage)),
+        ?assertMatch(
+            {ok, #{x := MotionX, active := false}}
+                when is_float(MotionX) andalso MotionX == 0.0,
+            gtkgs_motion:inspect(Stage)
+        ),
         {ok,_}=gtkgs_motion:animate(Stage,#{x=>100},#{duration=>5000}),
         ok=gtkgs_motion:pause(Stage),
         {ok,#{x:=Paused}}=gtkgs_motion:inspect(Stage),
@@ -115,7 +126,10 @@ native() ->
         readonly_editor_and_scroll(),
         widget(),
         ?assertMatch(#{ready:=true},gtknode4:status())
-    after catch erm_voice_widget:stop(), exit(Sup,shutdown) end.
+    after
+        try erm_voice_widget:stop() catch _:_ -> ok end,
+        exit(Sup,shutdown)
+    end.
 
 readonly_editor_and_scroll() ->
     Window=gtkgs:create(window,gtkgs:server(),[{width,480},{height,260}]),
