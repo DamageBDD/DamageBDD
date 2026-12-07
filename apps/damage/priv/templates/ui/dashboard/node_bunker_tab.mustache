@@ -41,14 +41,47 @@
     <p class="bunker-next-owner"><strong id="bunker-next-owner">You</strong></p>
     <h2 id="bunker-next-title" tabindex="-1">Handover</h2>
     <p id="bunker-next-description">Loading progress…</p>
+    <details id="bunker-admin-terminal" class="bunker-admin-terminal">
+      <summary id="bunker-admin-guide" tabindex="0">AWS CLI · login &amp; version status</summary>
+      <p>Use your saved AWS CLI login on an approved Linux host. The dashboard tests with the node's EC2 role; this profile is only for your terminal.</p>
+      <small>Preparation needs Bash, AWS CLI v2, jq and Python 3.8+.</small>
+      <label for="bunker-admin-profile">AWS CLI profile</label>
+      <input id="bunker-admin-profile" type="text" value="default" maxlength="128" autocomplete="off" spellcheck="false" aria-describedby="bunker-profile-help bunker-profile-error">
+      <small id="bunker-profile-help">Keep <code>default</code> if that is your working login. Copied commands include this name; no export is needed. Do not enter credentials.</small>
+      <p id="bunker-profile-error" class="bunker-error" role="status" hidden></p>
+      <p id="bunker-admin-target"></p>
+      <button type="button" class="workspace-button" data-bunker-copy="access" disabled>Copy login &amp; version check</button>
+      <p class="bunker-field-help">Run in your terminal. Expect the matching account, your identity and version labels. This reads metadata only; it does not confirm write permissions.</p>
+      <details><summary>View login check</summary><pre class="bunker-cli"><code id="bunker-cli-access"></code></pre></details>
+      <details><summary>Missing profile or expired login?</summary>
+        <p>Run <code>aws configure list-profiles</code> to see saved names, then enter one above. A profile selects a login; naming it “bunker-admin” does not grant access.</p>
+        <p>For an existing IAM Identity Center (SSO) profile, renew the session:</p>
+        <pre class="bunker-cli"><code id="bunker-sso-login"></code></pre>
+        <p>For a new SSO profile, configure it once using the service owner's SSO start URL, SSO region, account and assigned role:</p>
+        <pre class="bunker-cli"><code id="bunker-sso-setup"></code></pre>
+        <p>The SSO region may differ from the secret's region. For other login methods, use the owner's approved CLI setup. <a href="https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html" target="_blank" rel="noopener noreferrer">AWS sign-in instructions</a>.</p>
+      </details>
+    </details>
     <div class="bunker-actions bunker-next-actions">
       <button type="button" class="workspace-button bunker-primary" id="bunker-next-action" disabled>Loading…</button>
       <button type="button" class="workspace-button" id="bunker-next-alternate" hidden>Continue</button>
     </div>
+    <p id="bunker-command-outcome" class="bunker-field-help" hidden></p>
+    <p id="bunker-command-status" role="status" aria-live="polite" hidden></p>
     <details id="bunker-inline-commands" hidden><summary>View commands</summary>
-      <p>AWS admin: run on your workstation or an approved admin host using your own authorised profile. Requires Bash, AWS CLI v2, jq and Python 3. Copying does not run commands.</p>
-      <pre class="bunker-cli"><code>export BUNKER_ADMIN_PROFILE='your-admin-profile'</code></pre>
+      <p>AWS admin: run on an approved Linux host using your own authorised profile. Requires Bash, AWS CLI v2, jq and Python 3.8+. Copied blocks launch Bash explicitly. Copying does not run commands.</p>
       <pre class="bunker-cli"><code id="bunker-inline-code"></code></pre>
+    </details>
+    <details id="bunker-terminal-help" hidden><summary>Command or test failed?</summary>
+      <p id="bunker-terminal-reason"></p>
+      <p>Run <strong>Copy login &amp; version check</strong> above before retrying:</p>
+      <ul>
+        <li><strong>Only AWSCURRENT:</strong> no candidate is labelled pending. <a href="#bunker-pending-guide" data-bunker-go>Prepare a distinct candidate</a>, then test it.</li>
+        <li><strong>Distinct AWSPENDING:</strong> confirm it belongs to this handover, then test it. Preparation stops rather than replacing it.</li>
+        <li><strong>Candidate already AWSCURRENT:</strong> keep the passing pending report and <a href="#bunker-restore-guide" data-bunker-go>test recovery</a>. Do not rerun pending.</li>
+      </ul>
+      <p>Missing or expired pending proof, a HANDOFF label, or unexpected versions: <a href="#bunker-versions-guide" data-bunker-go>compare recorded IDs</a> and reconcile with the AWS admin before writing again. Do not delete labels to bypass the check.</p>
+      <p><strong>AccessDenied:</strong> ask the AWS admin to check the named operation and secret/KMS permissions. If the dashboard reports <code>aws_retrieval_failed</code>, check the node's runtime role can read the required stage (AWSPENDING for the candidate). Your CLI login is separate.</p>
     </details>
     <p class="bunker-next-footer"><a id="bunker-next-help" href="#bunker-closing-guide" data-bunker-go hidden>Help</a> · <a href="#bunker-acceptance-guide" data-bunker-go>Sign-off</a>
       <small id="bunker-next-progress" aria-live="polite" hidden></small></p>
@@ -148,7 +181,7 @@ secrets:secrets_dets_path().</code></pre>
       <p>The service owner's AWS admin can run the commands from their workstation or an approved admin host. Use a separate authorised profile; the bunker runtime stays read-only.</p>
       <p>For the agreed secret, preparation and promotion need DescribeSecret, ListSecretVersionIds, GetSecretValue, PutSecretValue and UpdateSecretVersionStage. A customer-managed KMS key may also require Decrypt and GenerateDataKey. The inspection block additionally reads IAM and secret policies; ask the AWS administrator to review effective access.</p>
       <p><a href="https://docs.aws.amazon.com/service-authorization/latest/reference/list_secretsmanager.html" target="_blank" rel="noopener noreferrer">AWS permissions reference</a>. Full account AdministratorAccess is not required. Do not put AWS credentials or the unlock value into this page.</p>
-      <pre class="bunker-cli"><code>export BUNKER_ADMIN_PROFILE='your-admin-profile'</code></pre>
+      <p><a href="#bunker-admin-guide" data-bunker-go>Choose your CLI profile and check login &amp; versions</a>. Copied commands use that profile automatically. Policy inspection below is separate from the login check.</p>
       <details><summary>Inspect AWS identity, secret versions and role policies</summary>
         <button type="button" class="workspace-button" data-bunker-copy="inspect" disabled>Copy inspection commands</button>
         <pre class="bunker-cli"><code id="bunker-cli-inspect">Loading AWS configuration…</code></pre>
@@ -175,7 +208,7 @@ secrets:secrets_dets_path().</code></pre>
     <article class="workspace-card bunker-card"><h2>Manual tests</h2>
       <div class="bunker-maintenance">
         <div><h3 id="bunker-pending-guide" tabindex="-1">Prepare version</h3>
-      <p>AWS admin: prepare the version, then run the test below. Copying commands does not execute them.</p>
+      <p><a href="#bunker-admin-guide" data-bunker-go>Check your CLI login and version labels</a>, then run preparation. Expect distinct Baseline and Pending IDs before testing below. The unlock value and signing key stay the same.</p>
           <details><summary>AWS CLI — prepare AWSPENDING</summary>
             <button type="button" class="workspace-button" data-bunker-copy="pending" disabled>Copy prepare commands</button>
             <pre class="bunker-cli"><code id="bunker-cli-pending">Loading AWS configuration…</code></pre>
@@ -183,7 +216,7 @@ secrets:secrets_dets_path().</code></pre>
           <button type="button" class="workspace-button" data-bunker-action="pending">Check pending version</button><p class="bunker-critical">After promotion, continue to recovery. Do not repeat the pending test.</p>
         </div>
         <div><h3 id="bunker-restore-guide" tabindex="-1">Activate and recover</h3>
-      <p>AWS admin: promote the tested version. Then test recovery below.</p>
+      <p>AWS admin: promote the tested version using the <a href="#bunker-admin-guide" data-bunker-go>selected CLI profile</a>. Expect AWSCURRENT on that exact version, then test recovery below.</p>
           <details><summary>AWS CLI — promote the tested version</summary>
             <button type="button" class="workspace-button" data-bunker-copy="promote" disabled>Copy promotion commands</button>
             <pre class="bunker-cli"><code id="bunker-cli-promote">Complete the pending rehearsal first.</code></pre>

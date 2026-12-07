@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {mkdtemp, readFile, writeFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
+import {createServer} from 'node:http';
 import {awsAdminCommands, shellQuote} from '../../priv/static/js/node-bunker.js';
 
 const BASELINE = '10000000-0000-4000-8000-000000000001';
@@ -12,7 +13,7 @@ const OTHER = '30000000-0000-4000-8000-000000000003';
 const ACCOUNT = '123456789012';
 const ARN = `arn:aws:secretsmanager:ap-southeast-2:${ACCOUNT}:secret:/test/bunker-AbCdEf`;
 const NOW = Math.floor(Date.now() / 1000);
-const SECRET = 'test-only secret "quotes" \' $(not-executed) \\ backslash\ntrailing newline\n';
+const SECRET = 'test-only secret "quotes" \' $(not-executed) \\ backslash\r\nUnicode café 🔐\ntrailing newline\n';
 const fixture = () => ({busy:false, last_error:null, health:{status:'passed', completed_at:NOW - 1, target:'target-hash', fingerprint:'fingerprint-hash',
   setup:{aws:{region:'ap-southeast-2', expected_account_id:ACCOUNT, expected_role_name:'bunker-runtime', secret_id:'/test/bunker'}}},
   evidence:{pending:{status:'passed', completed_at:NOW - 10, target:'target-hash', fingerprint:'fingerprint-hash',
@@ -22,7 +23,7 @@ const fixture = () => ({busy:false, last_error:null, health:{status:'passed', co
 // a shell pipeline without losing concurrent log/state writes. Secrets are
 // deliberately fake; no environment credentials or network operations are used.
 const MOCK_AWS = String.raw`#!/usr/bin/env python3
-import fcntl, json, os, sys
+import fcntl, json, os, subprocess, sys
 from pathlib import Path
 root = Path(os.environ['BUNKER_MOCK_DIR'])
 args = sys.argv[1:]
@@ -34,14 +35,21 @@ for option in ('--profile', '--region'):
 for option in ('--no-cli-pager', '--no-cli-auto-prompt'):
     if option in args:
         args.remove(option)
-service, action = args[:2]
+service, action = ('cli', 'version') if args == ['--version'] else args[:2]
 def opt(name, fallback=None):
     return args[args.index(name)+1] if name in args else fallback
-# Read stdin before holding the lock: the producer may also need it.
+# AWS CLI v2 can resolve cli-input-json more than once. A pipe is consumed by
+# the first read; a memory-backed regular file must be reopenable for both.
 request = None
 if (service, action) == ('secretsmanager', 'put-secret-value'):
     try:
-        request = json.load(sys.stdin)
+        source = opt('--cli-input-json')
+        assert source.startswith('file:///proc/self/fd/')
+        path = Path(source[len('file://'):])
+        first = path.read_bytes()
+        second = path.read_bytes()
+        assert first == second and len(first) > 0
+        request = json.loads(second)
     except Exception:
         request = None
 with (root/'lock').open('w') as lock:
@@ -65,7 +73,11 @@ with (root/'lock').open('w') as lock:
         if target:
             versions[target].append(stage)
         return True
-    if (service, action) == ('sts', 'get-caller-identity'):
+    if (service, action) == ('cli', 'version'):
+        output = 'aws-cli/2.43.3 Python/3.13 Linux/test'
+    elif (service, action) == ('configure', 'list-profiles'):
+        output = 'default\ntest-admin'
+    elif (service, action) == ('sts', 'get-caller-identity'):
         account = '999999999999' if mode == 'wrong-account' else state['account']
         output = account if opt('--query') == 'Account' else {'Account':account, 'Arn':'test-admin'}
     elif (service, action) == ('configure', 'set'):
@@ -91,12 +103,26 @@ with (root/'lock').open('w') as lock:
             if mode == 'binary-secret':
                 del output['SecretString']
                 output['SecretBinary'] = 'eA=='
+            if mode == 'empty-response':
+                output = ''
+            if mode == 'malformed-response':
+                output = '{invalid json'
     elif (service, action) == ('secretsmanager', 'put-secret-value'):
         if mode == 'put-fails' or request is None:
             status = 4
         elif not state.get('history_disabled') or request.get('SecretId') != state['arn']:
             status = 5
         else:
+            if os.environ.get('BUNKER_REAL_AWS_CLI'):
+                # Test-only bridge to the actual AWS CLI parser and a loopback
+                # server. Preserve the inherited memfd across this extra hop.
+                fd = int(opt('--cli-input-json').rsplit('/', 1)[1])
+                actual = subprocess.run([os.environ['BUNKER_REAL_AWS_CLI']] + original +
+                    ['--endpoint-url', os.environ['BUNKER_REAL_AWS_ENDPOINT'], '--no-sign-request'],
+                    pass_fds=(fd,), stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                if actual.returncode:
+                    print(actual.stderr, file=sys.stderr)
+                    sys.exit(actual.returncode)
             token = request['ClientRequestToken']
             versions[token] = request['VersionStages']
             state['created'] = token
@@ -132,7 +158,8 @@ with (root/'lock').open('w') as lock:
     sys.exit(status)
 `;
 
-async function execute(command, {mode = '', promotion = false, versions, arn = ARN} = {}) {
+async function execute(command, {mode = '', promotion = false, versions, arn = ARN,
+    shell = 'bash', realCli, endpoint} = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'bunker-aws-cli-'));
   try {
     const initial = {mode, account:ACCOUNT, arn, baseline:BASELINE, other:OTHER, secret:SECRET, calls:[],
@@ -140,16 +167,34 @@ async function execute(command, {mode = '', promotion = false, versions, arn = A
     if (mode === 'existing-pending') initial.versions[OTHER] = ['AWSPENDING'];
     await writeFile(join(directory, 'state.json'), JSON.stringify(initial));
     await writeFile(join(directory, 'aws'), MOCK_AWS, {mode:0o700});
-    const result = spawnSync('bash', ['--noprofile', '--norc', '-c', command], {encoding:'utf8', timeout:15000,
-      env:{PATH:`${directory}:${process.env.PATH}`, BUNKER_MOCK_DIR:directory, BUNKER_ADMIN_PROFILE:'test-admin'}});
+    await writeFile(join(directory, 'aws-config'), '[profile test-admin]\nregion = ap-southeast-2\ncli_history = disabled\n');
+    await writeFile(join(directory, 'aws-credentials'), '');
+    const options = {encoding:'utf8', timeout:15000,
+      env:{PATH:`${directory}:${process.env.PATH}`, BUNKER_MOCK_DIR:directory, BUNKER_ADMIN_PROFILE:'test-admin',
+        AWS_CONFIG_FILE:join(directory, 'aws-config'), AWS_SHARED_CREDENTIALS_FILE:join(directory, 'aws-credentials'),
+        AWS_EC2_METADATA_DISABLED:'true',
+        ...(realCli ? {BUNKER_REAL_AWS_CLI:realCli, BUNKER_REAL_AWS_ENDPOINT:endpoint} : {})}};
+    const args = shell === 'bash' ? ['--noprofile', '--norc', '-c', command] : ['-f', '-c', command];
+    const result = realCli ? await runAsync(shell, args, options) : spawnSync(shell, args, options);
     assert.equal(result.error, undefined, result.error?.message);
     const state = JSON.parse(await readFile(join(directory, 'state.json'), 'utf8'));
     let request = null;
     try { request = JSON.parse(await readFile(join(directory, 'captured-request.json'), 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
-    assert.ok(!(result.stdout + result.stderr + JSON.stringify(state.calls)).includes(SECRET), 'Secret must stay out of argv and terminal output');
+    assert.ok(!(result.stdout + result.stderr + JSON.stringify(state.calls)).includes('test-only secret'),
+      'Secret marker must stay out of argv and terminal output, including JSON-escaped forms');
     return {...result, state, request};
   } finally { await rm(directory, {recursive:true, force:true}); }
+}
+function runAsync(command, args, options) {
+  return new Promise(resolve => {
+    const child = spawn(command, args, options);
+    let stdout = '', stderr = '', error;
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    child.on('error', reason => { error = reason; });
+    child.on('close', status => resolve({status, stdout, stderr, error}));
+  });
 }
 const operation = (call, name) => call.includes('secretsmanager') && call.includes(name);
 const writes = state => state.calls.filter(call => operation(call,'put-secret-value') || operation(call,'update-secret-version-stage'));
@@ -157,7 +202,7 @@ const writes = state => state.calls.filter(call => operation(call,'put-secret-va
 // Require syntax validity independently of fake-AWS behavior.
 test('admin blocks are valid Bash and shell quoting preserves literal adversarial text', () => {
   const commands = awsAdminCommands(fixture(), NOW);
-  for (const name of ['inspect','pending','promote']) {
+  for (const name of ['access','inspect','pending','promote']) {
     assert.ok(commands[name]);
     const result = spawnSync('bash', ['-n'], {input:commands[name], encoding:'utf8'});
     assert.equal(result.status, 0, `${name}: ${result.stderr}`);
@@ -195,7 +240,66 @@ test('inspection reads identity, versions and policy references without secret r
   assert.ok(result.state.calls.some(call => call.includes('get-role')));
 });
 
-test('prepare preserves the exact current SecretString via stdin and only conditionally attaches AWSPENDING', async () => {
+test('login check works with stale health and failed pending evidence using metadata only', async () => {
+  const data = fixture();
+  data.health.status = 'failed';
+  data.health.completed_at = NOW - 3601;
+  data.evidence.pending = {status:'failed', reason:'aws_retrieval_failed', completed_at:NOW - 90000};
+  const commands = awsAdminCommands(data, NOW, 'default');
+  assert.ok(commands.access, 'A failed dashboard test must not hide the terminal diagnosis');
+  assert.equal(commands.promote, '', 'Diagnostic access cannot make promotion eligible');
+  const versions = {[BASELINE]:['AWSCURRENT'], [TESTED]:['AWSPENDING'], [OTHER]:[]};
+  const result = await execute(commands.access, {versions});
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /aws-cli\/2/);
+  assert.match(result.stdout, /default/);
+  assert.match(result.stdout, new RegExp(ACCOUNT));
+  for (const id of Object.keys(versions)) assert.ok(result.stdout.includes(id));
+  assert.match(result.stdout, /Account matched/);
+  assert.equal(writes(result.state).length, 0);
+  assert.equal(result.state.get_calls || 0, 0);
+  assert.equal(result.state.history_disabled, undefined, 'Read-only checks must not alter CLI settings');
+  assert.equal(result.state.calls.some(call => call.includes('iam')), false, 'Login checks do not require IAM inspection access');
+  const list = result.state.calls.find(call => operation(call, 'list-secret-version-ids'));
+  assert.ok(list.includes('--include-deprecated'), 'Partial attempts may leave an unlabelled version');
+  assert.deepEqual(result.state.versions, versions);
+});
+
+test('login check stops on account mismatch before inspecting secret metadata', async () => {
+  const result = await execute(awsAdminCommands(fixture(), NOW, 'default').access, {mode:'wrong-account'});
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Wrong AWS account/);
+  assert.equal(result.state.calls.some(call => call.includes('secretsmanager')), false);
+  assert.equal(writes(result.state).length, 0);
+  assert.equal(result.state.get_calls || 0, 0);
+});
+
+test('selected profile overrides the environment and reaches every scoped command including the memory-file writer', async () => {
+  const profile = 'bunker ops+admin@example.test';
+  const commands = awsAdminCommands(fixture(), NOW, profile);
+  for (const action of ['access', 'inspect', 'pending', 'promote']) {
+    const result = await execute(commands[action], {promotion:action === 'promote'});
+    assert.equal(result.status, 0, `${action}: ${result.stderr}`);
+    const scoped = result.state.calls.filter(call => call.includes('--profile'));
+    assert.ok(scoped.length > 0);
+    for (const call of scoped) assert.equal(call[call.indexOf('--profile') + 1], profile, action);
+    if (action === 'pending') {
+      const put = result.state.calls.find(call => operation(call, 'put-secret-value'));
+      assert.equal(put[put.indexOf('--profile') + 1], profile);
+      assert.equal(result.request.SecretString, SECRET);
+    }
+  }
+});
+
+test('invalid profile names cannot produce executable command blocks', () => {
+  for (const profile of ['', ' default', 'default ', 'x'.repeat(129), 'name\nnext', '$(touch wrong)', "x';exit 0;#", '`id`', '--debug', null, 3]) {
+    const commands = awsAdminCommands(fixture(), NOW, profile);
+    for (const action of ['access', 'inspect', 'pending', 'promote']) assert.equal(commands[action], '', String(profile));
+    assert.match(commands.reason, /Enter an AWS CLI profile/);
+  }
+});
+
+test('prepare preserves the exact SecretString in reopenable memory and conditionally attaches AWSPENDING', async () => {
   const result = await execute(awsAdminCommands(fixture(), NOW).pending);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.request.SecretString, SECRET);
@@ -208,9 +312,65 @@ test('prepare preserves the exact current SecretString via stdin and only condit
   assert.ok(attach);
   assert.ok(!attach.includes('--remove-from-version-id'), 'A competing AWSPENDING holder must not be displaced');
   const put = result.state.calls.find(call => operation(call,'put-secret-value'));
-  assert.equal(put[put.indexOf('--cli-input-json') + 1], 'file:///dev/stdin');
+  assert.match(put[put.indexOf('--cli-input-json') + 1], /^file:\/\/\/proc\/self\/fd\/\d+$/);
   assert.ok(result.state.calls.findIndex(call => call.includes('cli_history')) < result.state.calls.findIndex(call => operation(call,'get-secret-value')));
   assert.match(result.stdout, /Next: run Check pending version/);
+});
+
+test('empty or malformed secret responses abort before any write', async () => {
+  for (const mode of ['get-fails', 'empty-response', 'malformed-response', 'empty-secret', 'binary-secret']) {
+    const result = await execute(awsAdminCommands(fixture(), NOW).pending, {mode});
+    assert.notEqual(result.status, 0, mode);
+    assert.equal(writes(result.state).length, 0, `${mode}: invalid input must not reach PutSecretValue`);
+    assert.deepEqual(result.state.versions, {[BASELINE]:['AWSCURRENT']});
+    assert.ok(!result.stderr.includes('Traceback'), 'Input errors must use a redacted message');
+  }
+});
+
+test('copied prepare block runs through Bash when pasted into zsh', {
+  skip:spawnSync('zsh', ['--version']).status !== 0
+}, async () => {
+  const result = await execute(awsAdminCommands(fixture(), NOW).pending, {shell:'zsh'});
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.request.SecretString, SECRET);
+  assert.deepEqual(result.state.versions[BASELINE], ['AWSCURRENT']);
+});
+
+test('real AWS CLI v2 reads generated memory-backed input and sends only the intended request', {
+  skip:!process.env.BUNKER_TEST_AWS_CLI
+}, async () => {
+  const requests = [];
+  const server = createServer((request, response) => {
+    const chunks = [];
+    request.on('data', chunk => chunks.push(chunk));
+    request.on('end', () => {
+      try {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        requests.push({body, target:request.headers['x-amz-target'], authorization:request.headers.authorization});
+        response.writeHead(200, {'content-type':'application/x-amz-json-1.1'});
+        response.end(JSON.stringify({ARN, Name:'/test/bunker', VersionId:body.ClientRequestToken,
+          VersionStages:body.VersionStages}));
+      } catch {
+        response.writeHead(400); response.end('{}');
+      }
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const endpoint = `http://127.0.0.1:${server.address().port}`;
+    const result = await execute(awsAdminCommands(fixture(), NOW).pending,
+      {realCli:process.env.BUNKER_TEST_AWS_CLI, endpoint});
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(requests.length, 1, 'Only the local fake service receives a PutSecretValue request');
+    assert.match(requests[0].target, /PutSecretValue$/);
+    assert.equal(requests[0].authorization, undefined, 'No AWS credentials are used by this test');
+    assert.deepEqual(requests[0].body, result.request);
+    assert.equal(requests[0].body.SecretString, SECRET);
+    assert.deepEqual(result.state.versions[BASELINE], ['AWSCURRENT']);
+    assert.deepEqual(result.state.versions[result.state.created], ['AWSPENDING']);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test('prepare stops before retrieval/writes for wrong account, mismatched ARN, rotation or existing pending', async () => {

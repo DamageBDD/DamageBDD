@@ -109,13 +109,15 @@ test('health and signing preparation precede the administrator session', () => {
   assert.match(`${failed.description} ${failed.help || ''}`, /relay|setup|control/i);
 });
 
-test('copy hints guide checks but never create evidence or green completion', () => {
+test('copy hints cannot advance preparation; an explicit alternate runs the real test', () => {
   const data = signed(), before = JSON.stringify(data);
   const prepare = step(data);
   assert.equal(action(prepare), 'copy:pending');
   assert.notEqual(prepare.status, 'passed');
   const afterCopy = step(data, {preparedFor:TARGET});
-  assert.equal(action(afterCopy), 'run:pending');
+  assert.equal(action(afterCopy), 'copy:pending');
+  assert.equal(action(afterCopy.alternate), 'run:pending');
+  assert.match(afterCopy.alternate.label, /Commands succeeded/);
   assert.notEqual(afterCopy.status, 'passed');
   assert.equal(action(step(data, {preparedFor:'another-target'})), 'copy:pending');
   assert.equal(JSON.stringify(data), before, 'Navigation must not manufacture or mutate recorded evidence');
@@ -131,7 +133,9 @@ test('unrelated failed recovery or restart without version evidence does not blo
 test('pending rehearsal enables exact-version promotion and then a real restore check', () => {
   const data = rehearsed(), before = JSON.stringify(data);
   assert.equal(action(step(data)), 'copy:promote');
-  assert.equal(action(step(data, {promotedFor:PENDING_HASH})), 'run:recovery');
+  assert.equal(action(step(data, {promotedFor:PENDING_HASH})), 'copy:promote');
+  assert.equal(action(step(data).alternate), 'run:recovery');
+  assert.match(step(data).alternate.label, /Commands succeeded/);
   assert.equal(action(step(data, {promotedFor:'another-report'})), 'copy:promote');
   assert.equal(JSON.stringify(data), before);
   data.health.completed_at = NOW - 3601; data.health_stale = true;

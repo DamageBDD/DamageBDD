@@ -153,16 +153,24 @@ button. Handover below it shows one short task and its responsible role:
 label, not a permission check. Only one health action appears
 in the default view when the next task is the initial health check.
 
-**View commands** previews the exact current command block beside its copy button.
-**Help** opens the relevant detail. **Advanced details** contains manual controls,
-configuration and evidence. **Sign-off** opens the four reference fields inline,
-without opening diagnostics. **Sign off** still refreshes health, rechecks the
-reviewed report and requires backend eligibility before recording acceptance.
+The AWS step includes the profile selector, a read-only **Copy login & version
+check**, the prepare or promotion commands, and the expected output. The profile
+starts as `default`; choose a name from `aws configure list-profiles` if needed.
+The selected name is included in copied commands. There is no separate profile
+export to remember. A profile name selects saved CLI credentials; entering it does
+not authenticate you or confirm permission. AWS credentials and the unlock value
+never enter the dashboard.
+
+**View commands** previews the current block. **Help** opens the relevant detail;
+**Advanced details** contains manual controls, configuration and evidence.
+**Sign-off** opens the four reference fields inline. **Sign off** refreshes health,
+rechecks the reviewed report and requires backend eligibility before recording
+acceptance. Copies and local UI choices never count as verification evidence.
 
 Button labels **Test prepared version**, **Test recovery**, **Restart and test**
-and **Download report** map to the same existing actions. No eligibility rule,
-AWS command, permission, confirmation or evidence requirement changed. Failures
-retain their corrective guidance; historical acceptance retains its qualifications.
+and **Download report** map to the existing actions. Confirmations and backend
+eligibility checks still apply. Failures retain their corrective guidance;
+historical acceptance retains its qualifications.
 
 ### Ownership and access
 
@@ -208,7 +216,7 @@ References: [AWS version labels](https://docs.aws.amazon.com/secretsmanager/late
 ## Operator closing sequence
 
 The default view presents **one next action**, its owner and recorded status.
-Use **Checks, commands and evidence** for diagnostics or manual controls. Guide
+Use **Advanced details** for diagnostics or manual controls. Guide
 links open the relevant detail automatically; the dashboard route stays intact.
 
 1. **Operator preparation:** health, relay signing and the four evidence references.
@@ -218,11 +226,13 @@ links open the relevant detail automatically; the dashboard route stays intact.
 3. **Operator closeout:** verify current/restore, restart and verify, review the
    references, submit acceptance, and export the recorded evidence.
 
-The next action uses recorded server evidence. Copying commands only changes the
-on-screen suggestion; it does not record completion. After a page reload,
-**Already prepared? Check pending** and **Already promoted? Verify restore** resume
-external work without recreating a version. No maintenance starts on page load,
-copy, tab navigation or polling. Restore/restart/pending confirmations remain.
+The next action uses recorded server evidence. Copying commands does not advance
+the workflow. Run them in the administrator terminal, compare the output with the
+success cue, then select the explicit test action. That action asks for confirmation
+and runs the node's verification; it is not a declaration that the CLI succeeded.
+After a page reload, use the same test action to resume already-completed CLI work
+without recreating a version. No maintenance starts on page load, copy, tab
+navigation or polling. Restore/restart/pending confirmations remain.
 
 A successful restart already supplies fresh signing evidence. Matching maintenance
 reports use the stable target across restart; the old pending fingerprint need
@@ -261,30 +271,74 @@ job does not change the version under test during this sequence.
 
 ### Run the checks in order
 
-Use **Setup → AWS custody and runtime access** to set the separate administrator
-profile in a Bash shell with AWS CLI v2, jq and Python 3:
+Run the AWS commands on an approved Linux host with Bash, AWS CLI v2, jq and
+Python 3.8+. Copied blocks launch Bash explicitly, including when pasted from zsh.
+The main AWS step provides the following sequence; no separate chat instructions
+or downloaded preparation script are required.
 
-```bash
-export BUNKER_ADMIN_PROFILE='your-admin-profile'
-```
+1. **Choose the CLI profile.** Keep `default` if it is your authorised login.
+   Use `aws configure list-profiles` to find another saved name. If an existing SSO
+   session expired, run `aws sso login --profile NAME`. To configure a new IAM
+   Identity Center profile, use `aws configure sso --profile NAME` with the service
+   owner's SSO start URL, SSO region, account and permission set, then log in.
+   The SSO region can differ from the secret's deployment region. See the
+   [AWS SSO setup guide](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sso.html).
+2. **Copy login & version check.** Run the read-only block. Confirm the identity,
+   expected account and version labels against the approved deployment record.
+   This check lists version metadata, including unlabelled versions, without
+   reading the unlock value or requiring IAM policy-inspection permissions.
+   Successful login alone does not establish permission to prepare or promote.
+3. **Prepare, test, activate.** Use the sequence below. Keep the administrator
+   available through promotion and coordinate other writers/rotation.
 
-Each expandable AWS CLI block has a **Copy** button. Commands are generated from
-the displayed account, region, secret and role; inspect them against the approved
-record. Copying never makes an API mutation or runs AWS. Use the same agreed
-maintenance window and coordinate other writers/rotation.
+Commands use the displayed account, region and secret, plus your selected profile.
+Review them before running. The browser does not run AWS or store credentials;
+copying never performs an API mutation. The node's tests use its EC2 runtime role,
+not the administrator's CLI profile.
 
 | Who | Command or dashboard action | Continue when |
 | --- | --- | --- |
 | Operator | **Check health**, then **Verify signing** | Required controls and every relay pass. |
-| AWS administrator | **Setup → Copy inspection commands** | Account, full secret ARN, version labels and role policy references agree with the approved record. |
-| AWS administrator | **Recovery & handover → Prepare → Copy prepare commands**; paste and run in Bash | Output shows distinct baseline and pending IDs. |
-| Operator | **Check pending version** | Passed; recorded baseline/pending IDs match the command output. |
-| AWS administrator | **Promote → Copy promotion commands**; run promptly | AWSCURRENT is on the exact tested ID. Retain the change/audit reference. |
-| Operator | **Verify current version & restore**, then **Restart & verify** | Both pass; restored/restarted IDs match the tested version. |
-| Operator/reviewers | Review the four references; **Refresh health & record acceptance**, **Export evidence** | Acceptance is recorded and its exported report is retained with the references. |
+| AWS administrator | **Copy login & version check** | Identity, account and version labels agree with the approved record. |
+| AWS administrator | **Copy prepare commands**; run in the administrator terminal | Output shows distinct baseline and pending IDs; AWSCURRENT stays on the baseline. |
+| Operator | **Commands succeeded — test prepared version** | The node records a passing test with the same baseline and pending IDs. |
+| AWS administrator | **Copy promotion commands**; run promptly | AWSCURRENT moves to the exact tested ID. Retain the change/audit reference. |
+| Operator | **Commands succeeded — test recovery**, then **Restart and test** | Both pass; restored/restarted IDs match the tested version. |
+| Operator/reviewers | Review the four references; **Sign off**, then **Download report** | Acceptance is recorded and its exported report is retained with the references. |
 
-**Prepare** pipes the existing nonempty SecretString from `get-secret-value`
-through jq into `put-secret-value --cli-input-json file:///dev/stdin`. It preserves
+### If a command or test fails
+
+Use **Copy login & version check** before retrying preparation. It stays separate
+from the health/signing requirements so an administrator can inspect a blocked
+handover. A partial command failure can leave a `HANDOFF-…` version even if no
+AWSPENDING label was attached.
+
+- **No AWSPENDING:** after reviewing any partial attempt and coordinating the
+  change, prepare a new distinct candidate. The active version stays in use.
+- **A distinct AWSPENDING exists:** identify its owner and check the recorded
+  evidence. Use the prepared-version test only for the intended, unpromoted
+  candidate; do not create another candidate over it.
+- **The candidate is already AWSCURRENT:** retain its original passing pending
+  report and continue to recovery. Do not rerun the pending test on the active
+  version. Missing, expired or mismatched evidence requires reconciliation with
+  the AWS administrator; do not remove labels or invent a passing result.
+- **`aws_retrieval_failed` in the dashboard:** the node could not retrieve the
+  requested stage. Review its EC2 role, secret/KMS access and stage restrictions.
+  Your CLI profile working does not prove the runtime can read AWSPENDING. Keep
+  runtime access read-only; no write permission is needed to test a candidate.
+- **Access denied in optional IAM inspection:** ask the AWS/security reviewer for
+  that review. The login/version check does not require those IAM read calls.
+
+### What the AWS commands do
+
+**Prepare** pipes the current response from `get-secret-value` into a bounded
+Python reader, which validates the baseline ID and nonempty SecretString before
+submitting anything. It builds the request in an anonymous Linux memory file
+(`memfd_create`) and passes only its inherited descriptor path to AWS CLI.
+AWS CLI v2 can read `--cli-input-json` twice; a one-shot `/dev/stdin` pipe is
+consumed by the first read and fails JSON parsing on the second. The memory file
+can be reopened and is closed after the command. No named plaintext file is made.
+This preserves
 the full string, including newlines. It disables AWS CLI history for the selected
 profile first. Keep debug logging off; do not add `tee`, print the pipeline or
 record secret-bearing command responses. No secret is put in shell arguments,

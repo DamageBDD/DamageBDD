@@ -381,6 +381,16 @@
 .bunker-critical { font-weight:600 }
 .bunker-details { margin-top:20px }
 #bunker-inline-commands { margin-top:12px }
+.bunker-admin-terminal { border:1px solid var(--bunker-border); border-radius:8px; padding:0 14px; margin:16px 0 }
+.bunker-admin-terminal > summary { font-weight:600 }
+.bunker-admin-terminal label,.bunker-admin-terminal small { display:block; margin:8px 0; font-size:.85rem }
+.bunker-admin-terminal input { display:block; width:100%; max-width:320px; box-sizing:border-box }
+.bunker-admin-terminal p,#bunker-terminal-help { font-size:.85rem; overflow-wrap:anywhere }
+.bunker-admin-terminal button { max-width:100%; white-space:normal }
+#bunker-command-outcome { margin:12px 0 }
+#bunker-command-status { font-size:.85rem; border-left:3px solid var(--bunker-border); padding-left:10px }
+#bunker-terminal-help { line-height:1.6; margin-top:12px }
+#bunker-terminal-help li { margin:8px 0 }
 .bunker-workflow-outline { color:var(--bunker-muted); font-size:.85rem; line-height:1.5; margin:12px 0 }
 .bunker-workflow-help { max-width:760px; margin:12px 0 20px; line-height:1.6; overflow-wrap:anywhere }
 .bunker-workflow-help summary { cursor:pointer; font-weight:600 }

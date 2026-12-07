@@ -21,7 +21,7 @@ test('operator guide links have focusable destinations and reference inputs have
   assert.equal(new Set(ids).size, ids.length, 'Guide destinations must be unique');
   for (const match of template.matchAll(/<a\b[^>]*href="#([^"]+)"[^>]*data-bunker-go[^>]*>/g)) {
     assert.ok(ids.includes(match[1]), `Missing guide target ${match[1]}`);
-    assert.match(template, new RegExp(`<h[123] id="${match[1]}" tabindex="-1"`));
+    assert.match(template, new RegExp(`<(?:h[123]|summary) id="${match[1]}" tabindex="(?:-1|0)"`));
   }
   const inputs = [...template.matchAll(/<input\b[^>]*name="([^"]+)"[^>]*aria-describedby="([^"]+)"[^>]*>/g)];
   assert.deepEqual(inputs.map(m=>m[1]), [
@@ -244,6 +244,8 @@ test('AWS command copy requires current evidence and never performs an AWS opera
   let failGet=false, revision=0;
   state.health.completed_at=now;
   state.health.target='deployment-target'; state.health.fingerprint='deployment-fingerprint';
+  state.health.checks=state.health.checks.map(control=>({...control,status:'passed'}));
+  state.closure_tasks=['current_controls','live_signing'].map(id=>({id,status:'passed'}));
   state.health.setup.aws={region:'ap-southeast-2',expected_account_id:'123456789012',
     expected_role_name:'damage-node-prod',secret_id:'/example/vault-passphrase'};
   const passingPending=()=>({status:'passed',completed_at:now,target:state.health.target,
@@ -285,6 +287,47 @@ test('AWS command copy requires current evidence and never performs an AWS opera
     };
     const copy=action=>page.locator(`[data-bunker-copy="${action}"]`);
     const block=action=>page.locator(`#bunker-cli-${action}`);
+    const profile=page.locator('#bunker-admin-profile');
+    assert.equal(await profile.inputValue(),'default');
+    assert.equal(await profile.isVisible(),true,'Profile setup is visible before preparation');
+    const terminalSummary=page.locator('#bunker-admin-guide');
+    assert.equal(await terminalSummary.getAttribute('tabindex'),'0','Terminal disclosure remains in the keyboard tab order');
+    await terminalSummary.focus();await terminalSummary.press('Enter');
+    assert.equal(await profile.isVisible(),false);
+    await terminalSummary.press('Enter');
+    assert.equal(await profile.isVisible(),true);
+    assert.match(await block('access').textContent(),/BUNKER_ADMIN_PROFILE='default'/);
+    assert.match(await block('access').textContent(),/list-profiles/);
+    assert.match(await block('access').textContent(),/get-caller-identity/);
+    assert.match(await block('access').textContent(),/--include-deprecated/);
+    assert.doesNotMatch(await block('access').textContent(),/get-secret-value|put-secret-value|update-secret-version-stage|bunker_aws iam/,
+      'Login and version inspection must not read secrets, write AWS state, or require IAM inspection');
+    const initialEvidence=JSON.stringify(state.evidence);
+    await copy('access').click();
+    assert.equal(await page.evaluate(()=>window.commandCopies.at(-1)),await block('access').textContent());
+    assert.equal(posts.length,0,'Login check is copied for the terminal, not executed by the browser');
+    assert.equal(JSON.stringify(state.evidence),initialEvidence);
+    assert.equal(await page.locator('#bunker-next-action').textContent(),'Copy prepare commands');
+    await profile.fill('ops handover');
+    for(const action of ['access','inspect','pending']) assert.match(await block(action).textContent(),/BUNKER_ADMIN_PROFILE='ops handover'/);
+    assert.match(await page.locator('#bunker-sso-login').textContent(),/--profile 'ops handover'/);
+    assert.match(await page.locator('#bunker-sso-setup').textContent(),/--profile 'ops handover'/);
+    assert.equal(await page.locator('#bunker-command-status').isVisible(),false,'Changing profile clears the old copied-command cue');
+    await copy('access').click();
+    const copyNotice=await page.locator('#bunker-command-status').textContent();
+    await refresh();
+    assert.equal(await profile.inputValue(),'ops handover','Polling must not replace the operator selection');
+    assert.equal(await page.locator('#bunker-command-status').textContent(),copyNotice,'Polling retains the terminal checkpoint');
+    for(const badProfile of ['', 'ops; echo bad', '$(touch injected)']) {
+      await profile.fill(badProfile);
+      assert.equal(await profile.getAttribute('aria-invalid'),'true');
+      assert.equal(await page.locator('#bunker-profile-error').isVisible(),true);
+      for(const action of ['access','inspect','pending','promote']) assert.equal(await copy(action).isDisabled(),true);
+      assert.equal(await page.locator('#bunker-next-action').isDisabled(),true,'Invalid profile cannot be copied through the main action');
+    }
+    await profile.fill('ops-handover');
+    assert.equal(await profile.getAttribute('aria-invalid'),'false');
+    assert.equal(posts.length,0,'Profile entry never submits credentials or a backend action');
     await page.getByRole('button',{name:'Setup',exact:true}).click();
     await page.locator('details:not(#bunker-details)').filter({has:copy('inspect')}).locator('summary').click();
     assert.match(await block('inspect').textContent(),/123456789012/);
@@ -305,11 +348,13 @@ test('AWS command copy requires current evidence and never performs an AWS opera
     assert.equal(await page.evaluate(()=>getSelection().toString()),await block('pending').textContent());
     assert.match(await page.locator('#bunker-message').textContent(),/Clipboard unavailable/);
     assert.equal(posts.length,0);
+    assert.equal(await page.locator('#bunker-next-action').textContent(),'Copy prepare commands','Clipboard fallback must not advance preparation');
 
     state.evidence.pending=passingPending(); await refresh();
     assert.equal(await copy('promote').isDisabled(),false);
     const promote=await block('promote').textContent();
     assert.ok(promote.includes(baseline) && promote.includes(pending));
+    assert.match(promote,/BUNKER_ADMIN_PROFILE='ops-handover'/,'Promotion uses the same selected profile');
     assert.match(promote,/--remove-from-version-id "\$BUNKER_BASELINE"/);
     for(const action of ['inspect','pending','promote']) assert.equal(await block(action).locator('*').count(),0,'Command blocks must be plain text');
     await page.setViewportSize({width:390,height:844});
@@ -331,8 +376,21 @@ test('AWS command copy requires current evidence and never performs an AWS opera
         const row=page.locator('.bunker-maintenance-result').filter({hasText:'AWSPENDING rehearsal'});
         assert.equal(await row.locator('[data-status="failed"]').count(),1,'Old failures remain visible');
         assert.match(await row.textContent(),/aws retrieval failed/);
+        assert.equal(await page.locator('#bunker-terminal-help').getAttribute('open'),'');
+        assert.match(await page.locator('#bunker-terminal-reason').textContent(),/aws retrieval failed/);
+        assert.match(await page.locator('#bunker-terminal-help').textContent(),/node's runtime role.*AWSPENDING/s);
+        assert.equal(await copy('access').isDisabled(),false,'A failed candidate still allows metadata inspection');
       }
     }
+    state.evidence.pending={status:'failed',completed_at:now,reason:'aws_retrieval_failed'};
+    state.evidence.recovery={status:'passed',completed_at:now,recovery:{secret_provenance:{version_id:baseline}}};
+    await refresh();
+    assert.equal(await page.locator('#bunker-next-action').textContent(),'Review versions','Missing pending IDs retain the reconcile path');
+    assert.equal(await page.locator('#bunker-terminal-help').getAttribute('open'),'');
+    assert.match(await page.locator('#bunker-terminal-help').textContent(),/Only AWSCURRENT/);
+    assert.match(await page.locator('#bunker-terminal-help').textContent(),/Do not delete labels/);
+    assert.equal(await copy('access').isDisabled(),false,'Reconciliation exposes a read-only metadata check');
+    delete state.evidence.recovery;
     state.evidence.pending=passingPending();state.health.completed_at=now-3601;await refresh();
     assert.equal(await copy('promote').isDisabled(),true,'Promotion requires fresh health');
     state.health.completed_at=now;state.health.status='failed';await refresh();
@@ -353,7 +411,7 @@ test('AWS command copy requires current evidence and never performs an AWS opera
     failGet=true;
     await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
     await page.waitForFunction(()=>document.querySelector('#bunker-message').textContent.includes('Could not refresh'));
-    for(const action of ['inspect','pending','promote']) assert.equal(await copy(action).isDisabled(),true,'Unavailable observations must disable copying');
+    for(const action of ['access','inspect','pending','promote']) assert.equal(await copy(action).isDisabled(),true,'Unavailable observations must disable copying');
     assert.equal(posts.length,0,'Inspecting/copying commands must never POST');
     assert.ok(requests.every(url=>new URL(url).hostname==='127.0.0.1'),'No AWS requests may originate from the browser');
     assert.deepEqual(errors,[]);
@@ -438,9 +496,9 @@ test('single guided handover resumes from evidence and refreshes health before a
     const expectNext=async label=>page.waitForFunction(value=>{
       const button=document.querySelector('#bunker-next-action');return !button.disabled && button.textContent===value;
     },({'Refresh status':'Retry','Check pending version':'Test prepared version','Verify current version & restore':'Test recovery','Restart & verify':'Restart and test','Review acceptance':'Complete handover','Export handover evidence':'Download report'})[label]||label);
-    const run=async(action,confirm=false)=>{
+    const run=async(action,confirm=false,alternate=false)=>{
       const nextPost=page.waitForResponse(response=>response.url().endsWith('/api/admin/bunker') && response.request().method()==='POST');
-      await (action === 'health' ? page.locator('.bunker-live button') : main).click();
+      await (action === 'health' ? page.locator('.bunker-live button') : alternate ? page.locator('#bunker-next-alternate') : main).click();
       if(confirm) {await page.locator('#bunker-confirm').waitFor({state:'visible'});await page.getByRole('button',{name:'Proceed',exact:true}).click();}
       await nextPost;
       await page.waitForFunction(()=>!document.querySelector('#bunker-next-action').disabled);
@@ -459,25 +517,35 @@ test('single guided handover resumes from evidence and refreshes health before a
     assert.equal(await page.locator('#bunker-next-status').textContent(),'Needs attention');
     assert.equal(posts.some(post=>post.action==='pending'),false,'Failed signing must not advance to AWS maintenance');
     failVerify=false;await run('verify');await expectNext('Copy prepare commands');
+    if(process.env.BUNKER_QA_DIR) await page.screenshot({path:`${process.env.BUNKER_QA_DIR}/operator-prepare-desktop.png`,fullPage:true});
     await page.setViewportSize({width:390,height:844});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     if(process.env.BUNKER_QA_DIR) await page.screenshot({path:`${process.env.BUNKER_QA_DIR}/guided-mobile.png`,fullPage:true});
-    const beforePrepare=posts.length;await main.click();await expectNext('Check pending version');
-    assert.equal(posts.length,beforePrepare,'Copying prepare commands must not execute a check');
+    assert.equal(await page.locator('#bunker-admin-terminal').getAttribute('open'),'','CLI setup is visible at preparation');
+    assert.equal(await page.locator('#bunker-admin-profile').inputValue(),'default');
+    assert.match(await page.locator('#bunker-admin-target').textContent(),/123456789012.*ap-southeast-2/);
+    assert.match(await page.locator('#bunker-command-outcome').textContent(),/distinct Baseline and Pending IDs/);
+    const beforePrepare=posts.length;await main.click();await expectNext('Copy prepare commands');
+    assert.equal(posts.length,beforePrepare,'Copying prepare commands must not execute a check or advance the step');
     assert.equal(state.evidence.pending,undefined,'Copying cannot create rehearsal evidence');
-    assert.match(await page.locator('#bunker-next-description').textContent(),/after the prepare commands succeed/);
-    await main.click();await page.locator('#bunker-confirm').waitFor({state:'visible'});
+    assert.match(await page.locator('#bunker-command-status').textContent(),/copied, not run/);
+    assert.match(await page.locator('#bunker-next-description').textContent(),/Same unlock value, new AWSPENDING/);
+    assert.equal(await page.locator('#bunker-next-alternate').textContent(),'Commands succeeded — test prepared version');
+    await page.locator('#bunker-next-alternate').click();await page.locator('#bunker-confirm').waitFor({state:'visible'});
     await page.getByRole('button',{name:'Cancel',exact:true}).click();
     assert.equal(posts.length,beforePrepare,'Cancelled maintenance must not POST');
-    await run('pending',true);await expectNext('Copy promotion commands');
+    await run('pending',true,true);await expectNext('Copy promotion commands');
+    assert.equal(await page.locator('#bunker-command-status').isVisible(),false,'Recorded progress clears the old terminal copy notice');
+    if(process.env.BUNKER_QA_DIR) await page.screenshot({path:`${process.env.BUNKER_QA_DIR}/operator-promote-mobile.png`,fullPage:true});
     const beforeReload=posts.length;await page.reload();await expectNext('Copy promotion commands');
     assert.equal(posts.length,beforeReload,'Reload resumes recorded evidence without rerunning pending');
     assert.equal(await page.locator('#bunker-details').getAttribute('open'),null);
-    await main.click();await expectNext('Verify current version & restore');
+    await main.click();await expectNext('Copy promotion commands');
+    assert.equal(await page.locator('#bunker-next-alternate').textContent(),'Commands succeeded — test recovery');
     assert.equal(posts.length,beforeReload,'Copying promotion commands is not promotion evidence');
     assert.equal(state.evidence.recovery,undefined);
     assert.match(await page.evaluate(()=>window.copiedCommands.at(-1)),new RegExp(tested));
-    await run('recovery',true);await expectNext('Restart & verify');
+    await run('recovery',true,true);await expectNext('Restart & verify');
     await page.reload();await expectNext('Restart & verify');
     assert.equal(posts.filter(post=>post.action==='pending').length,1);
     await run('restart',true);await expectNext('Review acceptance');

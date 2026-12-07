@@ -70,25 +70,85 @@ export function controlAction(control, state) {
 export function shellQuote(value) {
   return "'" + String(value).replaceAll("'", "'\\''") + "'";
 }
-export function awsAdminCommands(data, now = Date.now() / 1000) {
+// AWS CLI v2 may read --cli-input-json files more than once. A pipe is
+// consumable; an anonymous Linux memory file can be reopened without putting
+// the unlock value on disk, in shell arguments, or in the terminal output.
+const PREPARE_SECRET_VERSION = String.raw`import json, os, subprocess, sys
+def stop(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+if not hasattr(os, "memfd_create") or not os.path.isdir("/proc/self/fd"):
+    stop("Preparation requires Linux with Python 3.8+ and /proc; no version was submitted.")
+secret, baseline, pending, stage, profile, region = sys.argv[1:]
+try:
+    raw = sys.stdin.buffer.read(1048577)
+    if len(raw) > 1048576:
+        raise ValueError()
+    value = json.loads(raw)
+    if not isinstance(value, dict) or value.get("VersionId") != baseline:
+        raise ValueError()
+    unlock = value.get("SecretString")
+    if not isinstance(unlock, str) or not unlock:
+        raise ValueError()
+except (ValueError, UnicodeError, OSError):
+    stop("Current secret response was missing or invalid; no version was submitted.")
+request = dict(SecretId=secret, ClientRequestToken=pending,
+               SecretString=unlock, VersionStages=[stage])
+fd = None
+try:
+    fd = os.memfd_create("bunker-handoff", os.MFD_CLOEXEC)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(os.dup(fd), "w", encoding="utf-8") as stream:
+        json.dump(request, stream, ensure_ascii=True)
+    result = subprocess.run([
+        "aws", "--no-cli-pager", "--no-cli-auto-prompt",
+        "--profile", profile, "--region", region,
+        "secretsmanager", "put-secret-value",
+        "--cli-input-json", "file:///proc/self/fd/" + str(fd),
+        "--query", "{VersionId:VersionId,Stages:VersionStages}", "--output", "json"
+    ], pass_fds=(fd,), stdin=subprocess.DEVNULL)
+except OSError:
+    stop("Could not run preparation with memory-only input; inspect version metadata before retrying.")
+finally:
+    if fd is not None:
+        os.close(fd)
+raise SystemExit(result.returncode)
+`;
+export function awsAdminCommands(data, now = Date.now() / 1000, profile) {
   const health = data?.health || {}, aws = health.setup?.aws || {};
   const region = setupText(aws.region), account = setupText(aws.expected_account_id);
   const secret = setupText(aws.secret_id), role = setupText(aws.expected_role_name);
-  const result = {inspect: '', pending: '', promote: '', reason: ''};
+  const result = {access: '', inspect: '', pending: '', promote: '', reason: ''};
+  if (profile !== undefined && (typeof profile !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.@+ -]{0,127}$/.test(profile) || profile !== profile.trim())) {
+    result.reason = 'Enter an AWS CLI profile name, such as default. Use letters, numbers, spaces, _, ., @, + or -.';
+    return result;
+  }
   if (!/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region) || !/^\d{12}$/.test(account) ||
       !/^[\w+=,.@-]{1,64}$/.test(role) || !/^[A-Za-z0-9/_+=.@:-]{1,2048}$/.test(secret)) {
     result.reason = 'Run Check health with the configured AWS account, region, secret and role to generate commands.';
     return result;
   }
-  const common = (beforeAws = '') => `(
+  const shell = `bash --noprofile --norc <<'DAMAGE_BUNKER_ADMIN'
 set +x
 set -euo pipefail
 export AWS_PAGER="" AWS_CLI_AUTO_PROMPT=off
-: "\${BUNKER_ADMIN_PROFILE:?Export BUNKER_ADMIN_PROFILE with your authorised AWS CLI profile first}"
+${profile === undefined ? ': "${BUNKER_ADMIN_PROFILE:?Export BUNKER_ADMIN_PROFILE with your authorised AWS CLI profile first}"' : `BUNKER_ADMIN_PROFILE=${shellQuote(profile)}`}
 bunker_aws() { command aws --no-cli-pager --no-cli-auto-prompt --profile "$BUNKER_ADMIN_PROFILE" --region ${shellQuote(region)} "$@"; }
-${beforeAws}BUNKER_ACCOUNT=${shellQuote(account)}
+BUNKER_ACCOUNT=${shellQuote(account)}
 BUNKER_SECRET=${shellQuote(secret)}
-[[ "$(bunker_aws sts get-caller-identity --query Account --output text)" == "$BUNKER_ACCOUNT" ]] || { echo 'Wrong AWS account' >&2; exit 1; }
+`;
+  const accountCheck = `[[ "$(bunker_aws sts get-caller-identity --query Account --output text)" == "$BUNKER_ACCOUNT" ]] || { echo 'Wrong AWS account' >&2; exit 1; }
+`;
+  // No secret read, IAM inspection, or mutation: usable even when the pending
+  // test fails. Include unlabelled versions when diagnosing a partial attempt.
+  result.access = shell + `aws --version
+aws configure list-profiles
+bunker_aws sts get-caller-identity --query '{Account:Account,Identity:Arn}' --output table
+${accountCheck}bunker_aws secretsmanager list-secret-version-ids --secret-id "$BUNKER_SECRET" --include-deprecated \\
+  --query 'Versions[].{VersionId:VersionId,Stages:VersionStages}' --output table
+printf 'Account matched. Review the version labels above before preparing or activating.\\n'
+DAMAGE_BUNKER_ADMIN`;
+  const common = (beforeAws = '') => shell + beforeAws + accountCheck + `
 BUNKER_META=$(bunker_aws secretsmanager describe-secret --secret-id "$BUNKER_SECRET" --output json)
 BUNKER_ARN=$(jq -er --arg account "$BUNKER_ACCOUNT" --arg region ${shellQuote(region)} '
   .ARN | select(split(":")[3] == $region and split(":")[4] == $account)
@@ -105,23 +165,21 @@ bunker_aws iam get-role --role-name ${shellQuote(role)} \\
 bunker_aws iam list-attached-role-policies --role-name ${shellQuote(role)} --output table
 bunker_aws iam list-role-policies --role-name ${shellQuote(role)} --output table
 bunker_aws secretsmanager get-resource-policy --secret-id "$BUNKER_ARN" --output json
-)`;
+DAMAGE_BUNKER_ADMIN`;
   result.pending = common() + noRotation + `# Do not replace an existing pending rehearsal or rotation.
 jq -e '[.VersionIdsToStages[] | select(index("AWSPENDING"))] | length == 0' <<< "$BUNKER_META" >/dev/null || { echo 'AWSPENDING already exists; inspect its owner and evidence' >&2; exit 1; }
 BUNKER_BASELINE=$(jq -er '.VersionIdsToStages | to_entries | map(select(.value | index("AWSCURRENT"))) | if length == 1 then .[0].key else error("Expected one current version") end' <<< "$BUNKER_META")
 BUNKER_PENDING=$(python3 -c 'import uuid; print(uuid.uuid4())')
 BUNKER_STAGE="HANDOFF-$BUNKER_PENDING"
+# Check memory-only input support before retrieving the unlock value.
+python3 -c 'import os; assert hasattr(os, "memfd_create") and os.path.isdir("/proc/self/fd"), "Use Linux with Python 3.8+ and /proc for preparation"'
 # AWS CLI history can record secret responses. Disable it for this profile.
 bunker_aws configure set cli_history disabled
-# The existing SecretString travels through pipes, never shell arguments/files.
+# Preserve the exact value in anonymous memory; AWS CLI can reopen the JSON.
 bunker_aws secretsmanager get-secret-value --secret-id "$BUNKER_ARN" \\
   --version-id "$BUNKER_BASELINE" --version-stage AWSCURRENT --output json |
-jq -e --arg secret "$BUNKER_ARN" --arg token "$BUNKER_PENDING" --arg stage "$BUNKER_STAGE" --arg baseline "$BUNKER_BASELINE" '
-  if .VersionId != $baseline or (.SecretString | type) != "string" or (.SecretString | length) == 0
-  then error("Expected the current nonempty SecretString")
-  else {SecretId:$secret, ClientRequestToken:$token, SecretString:.SecretString, VersionStages:[$stage]} end
-' | bunker_aws secretsmanager put-secret-value --cli-input-json file:///dev/stdin \\
-  --query '{VersionId:VersionId,Stages:VersionStages}' --output json
+python3 -c ${shellQuote(PREPARE_SECRET_VERSION)} \\
+  "$BUNKER_ARN" "$BUNKER_BASELINE" "$BUNKER_PENDING" "$BUNKER_STAGE" "$BUNKER_ADMIN_PROFILE" ${shellQuote(region)}
 # Attach AWSPENDING only if no other version holds it; never steal that label.
 bunker_aws secretsmanager update-secret-version-stage --secret-id "$BUNKER_ARN" \\
   --version-stage AWSPENDING --move-to-version-id "$BUNKER_PENDING"
@@ -133,7 +191,7 @@ jq -e --arg baseline "$BUNKER_BASELINE" --arg pending "$BUNKER_PENDING" '
   (.VersionIdsToStages[$pending] | index("AWSPENDING")) != null
 ' <<< "$BUNKER_META" >/dev/null || { echo 'Version labels changed; stop and reconcile' >&2; exit 1; }
 printf 'Baseline: %s\\nPending:  %s\\nNext: run Check pending version in the dashboard.\\n' "$BUNKER_BASELINE" "$BUNKER_PENDING"
-)`;
+DAMAGE_BUNKER_ADMIN`;
   const report = data.evidence?.pending || {};
   const provenance = report.recovery?.secret_provenance || {};
   const baseline = provenance.baseline_version_id, pending = provenance.version_id;
@@ -167,7 +225,7 @@ BUNKER_META=$(bunker_aws secretsmanager describe-secret --secret-id "$BUNKER_ARN
 jq -e --arg tested "$BUNKER_TESTED" '(.VersionIdsToStages[$tested] | index("AWSCURRENT")) != null' <<< "$BUNKER_META" >/dev/null
 ${list}
 printf 'Next: Verify current version & restore, then Restart & verify. Do not rerun Check pending version.\\n'
-)`;
+DAMAGE_BUNKER_ADMIN`;
   return result;
 }
 // Navigation only: backend closure remains the authority to accept a handover.
@@ -244,7 +302,7 @@ export function nextHandoverStep(data, context = {}, now = Date.now() / 1000) {
   }
   if (pendingGood) {
     const recoveryAttempted = afterPending && target(r) && r.status === 'failed';
-    if (promotedObserved || context.promotedFor && context.promotedFor === p.sha256 || recoveryAttempted) {
+    if (promotedObserved || recoveryAttempted) {
       return step('restore', 'close', 'Node operator', recoveryAttempted ? 'failed' : 'verification_required', 'Verify promotion and restore',
         recoveryAttempted ? 'The restore check failed. Resolve its recorded cause and retry; retain the passing pending rehearsal.' :
         'After the administrator runs promotion successfully, verify AWS current and the isolated backup restore. Copied commands alone do not prove promotion.',
@@ -257,13 +315,13 @@ export function nextHandoverStep(data, context = {}, now = Date.now() / 1000) {
     if (!commands.promote) return reconcile();
     return step('promote', 'admin', 'AWS administrator', 'ready', 'Promote the tested version',
       'Run the copied commands in the administrator shell, then return here to verify restore. Keep this one administrator session open through promotion.',
-      'copy', 'promote', 'Copy promotion commands', 'bunker-restore-guide', {kind: 'run', action: 'recovery', label: 'Already promoted? Verify restore'});
+      'copy', 'promote', 'Copy promotion commands', 'bunker-restore-guide', {kind: 'run', action: 'recovery', label: 'Commands succeeded — test recovery'});
   }
   if (!h.completed_at || !h.target || h.status !== 'passed') return healthStep();
   if (!pass('live_signing')) return step('signing', 'prepare', 'Node operator', v.status === 'failed' ? 'failed' : 'not_checked',
     'Verify every configured relay', 'Resolve any signing failure before bringing the AWS administrator into the session.',
     'run', 'verify', 'Verify signing', 'bunker-signing-guide');
-  if (context.preparedFor && context.preparedFor === h.target || p.status === 'failed') return step('pending', 'admin', 'Node operator',
+  if (p.status === 'failed') return step('pending', 'admin', 'Node operator',
     p.status === 'failed' ? 'failed' : 'verification_required', 'Check the prepared version',
     'Run the copied prepare commands successfully first, then check the pending version. This check establishes the evidence; copying does not.',
     'run', 'pending', 'Check pending version', 'bunker-pending-guide', {kind: 'copy', action: 'pending', label: 'Copy prepare commands again'});
@@ -271,8 +329,8 @@ export function nextHandoverStep(data, context = {}, now = Date.now() / 1000) {
   if (!commands.pending) return step('config', 'prepare', 'Node operator', 'blocked', 'Confirm AWS configuration', commands.reason,
     'guide', 'bunker-custody-guide', 'Open AWS setup', 'bunker-custody-guide');
   return step('prepare', 'admin', 'AWS administrator', 'ready', 'Begin the single administrator session',
-    'Set BUNKER_ADMIN_PROFILE in the administrator shell, then run the prepare commands. Stay together for pending verification and promotion.',
-    'copy', 'pending', 'Copy prepare commands', 'bunker-pending-guide', {kind: 'run', action: 'pending', label: 'Already prepared? Check pending'});
+    'Choose your existing AWS CLI profile below. Run the login check, prepare the candidate, then test it here.',
+    'copy', 'pending', 'Copy prepare commands', 'bunker-pending-guide', {kind: 'run', action: 'pending', label: 'Commands succeeded — test prepared version'});
 }
 // Presentation stays separate from evidence eligibility.
 export function handoverView(step) {
@@ -282,10 +340,10 @@ export function handoverView(step) {
     storage: ['Evidence could not be saved', 'Fix storage access, then retry the health check.', 'Check health'],
     health: ['Check health', 'Check the signer, AWS access and relays.', 'Check health'],
     signing: ['Test signing', 'Test every configured relay.', 'Verify signing'],
-    prepare: ['Prepare a test version', 'Run these commands, then test the prepared version.', 'Copy prepare commands'],
+    prepare: ['Prepare a test version', 'Same unlock value, new AWSPENDING version. AWSCURRENT stays active until the test passes and you promote it.', 'Copy prepare commands'],
     pending: ['Test the prepared version', 'Run after the prepare commands succeed.', 'Test prepared version'],
     promotion_health: ['Refresh health', 'A fresh check is needed before promotion.', 'Check health'],
-    promote: ['Activate the tested version', 'Run these commands, then test recovery.', 'Copy promotion commands'],
+    promote: ['Activate the tested version', 'Move AWSCURRENT to the exact candidate that passed. Then test recovery here.', 'Copy promotion commands'],
     restore: ['Test recovery', 'Run after promotion succeeds. The live vault stays in place.', 'Test recovery'],
     restart: ['Restart and test', 'Remove temporary admin access first. Signing pauses briefly.', 'Restart and test'],
     acceptance: ['Complete handover', 'Add the four review references and sign off.', 'Complete handover'],
@@ -303,7 +361,7 @@ export function handoverView(step) {
 const root = typeof document === 'undefined' ? null : document.querySelector('[data-bunker-root]');
 if (root) {
   let data = null, timer = null, loading = false, loadFailed = false;
-  const flowHints = {preparedFor: null, promotedFor: null};
+  let lastStepId = null, copiedCommand = null;
   let accepting = false, refreshEpoch = 0;
   const byId = id => root.querySelector(`#${id}`);
   const el = (tag, text, cls) => { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
@@ -326,7 +384,9 @@ if (root) {
     const pane = target.closest('[data-bunker-pane]'); if (pane) showPane(pane.dataset.bunkerPane);
     target.focus({preventScroll: true}); target.scrollIntoView({block: 'start'});
   }
-  function flowStep() { return nextHandoverStep(data, {...flowHints, loading, loadFailed}); }
+  const selectedProfile = () => byId('bunker-admin-profile').value;
+  const currentCommands = () => awsAdminCommands(data, undefined, selectedProfile());
+  function flowStep() { return nextHandoverStep(data, {loading, loadFailed}); }
   function renderNext() {
     const next = handoverView(flowStep());
     byId('bunker-next-phase').textContent = {prepare: 'Handover · Check', admin: 'Handover · Activate', close: 'Handover · Finish'}[next.phase];
@@ -335,8 +395,9 @@ if (root) {
     byId('bunker-next-status').dataset.status = next.status;
     byId('bunker-next-title').textContent = next.title;
     byId('bunker-next-description').textContent = next.description;
+    const commands = currentCommands();
     byId('bunker-next-action').textContent = next.label;
-    byId('bunker-next-action').disabled = next.kind === 'none';
+    byId('bunker-next-action').disabled = next.kind === 'none' || next.kind === 'copy' && !commands[next.action];
     byId('bunker-next-action').hidden = next.id === 'health';
     const healthButton = root.querySelector('.bunker-live [data-bunker-action]');
     healthButton.disabled = !data || loading || !!data.busy || loadFailed;
@@ -350,11 +411,39 @@ if (root) {
     byId('bunker-live-status').dataset.status = loadFailed ? 'stale' : displayStatus(health, HANDOVER_WINDOW_SECONDS);
     byId('bunker-live-time').textContent = health.completed_at ? `Checked ${time(health)}` : 'Run a health check to begin';
     const inline = byId('bunker-inline-commands');
-    const command = next.kind === 'copy' && !loadFailed ? awsAdminCommands(data)[next.action] : '';
+    const command = next.kind === 'copy' && !loadFailed ? commands[next.action] : '';
     inline.hidden = !command;
     if (byId('bunker-inline-code').textContent !== (command || '')) byId('bunker-inline-code').textContent = command || '';
+    renderAdmin(next, commands);
     const passed = (Array.isArray(data?.closure_tasks) ? data.closure_tasks : []).filter(task => task.id !== 'operator_acceptance' && task.status === 'passed').length;
     byId('bunker-next-progress').textContent = data ? `${passed} of 5 technical requirements currently passed · ${data.acceptance ? 'Acceptance record retained' : 'Operator acceptance still required'}` : 'Loading recorded progress…';
+  }
+  function renderAdmin(next, commands) {
+    const profile = selectedProfile(), aws = data?.health?.setup?.aws || {};
+    const profileError = commands.reason.startsWith('Enter an AWS CLI profile');
+    byId('bunker-profile-error').hidden = !profileError;
+    byId('bunker-profile-error').textContent = profileError ? commands.reason : '';
+    byId('bunker-admin-profile').setAttribute('aria-invalid', String(profileError));
+    byId('bunker-admin-target').textContent = `Expected account: ${setupText(aws.expected_account_id)} · Region: ${setupText(aws.region)}`;
+    byId('bunker-sso-login').textContent = profileError ? 'Enter a valid profile name above.' : `aws sso login --profile ${shellQuote(profile)}`;
+    byId('bunker-sso-setup').textContent = profileError ? 'Enter a valid profile name above.' : `aws configure sso --profile ${shellQuote(profile)}`;
+    const adminStep = ['prepare', 'pending', 'promote', 'restore', 'promotion_health', 'reconcile'].includes(next.id);
+    if (next.id !== lastStepId && adminStep) byId('bunker-admin-terminal').open = true;
+    const outcome = {prepare: 'Success in terminal: distinct Baseline and Pending IDs. Then select “Commands succeeded — test prepared version”.',
+      pending: 'Before testing: preparation must have printed distinct Baseline and Pending IDs.',
+      promote: 'Success in terminal: AWSCURRENT on the tested version ID. Then select “Commands succeeded — test recovery”.',
+      restore: 'Before testing: AWSCURRENT must point to the candidate from the passing pending report.'}[next.id];
+    byId('bunker-command-outcome').hidden = !outcome;
+    byId('bunker-command-outcome').textContent = outcome || '';
+    const failure = ['pending', 'recovery'].map(action => [action, data?.evidence?.[action]]).find(([, report]) => report?.status === 'failed');
+    const help = byId('bunker-terminal-help'); help.hidden = !adminStep;
+    if (next.id !== lastStepId && adminStep && (failure || next.id === 'reconcile')) help.open = true;
+    byId('bunker-terminal-reason').textContent = failure ? `Recorded ${failure[0] === 'pending' ? 'candidate' : 'recovery'} test: ${words(failure[1].reason || 'failed')}.` : 'A failed command may have completed only part of preparation. Inspect version labels before running it again.';
+    if (copiedCommand && (copiedCommand.step !== next.id || copiedCommand.profile !== profile || copiedCommand.target !== data?.health?.target ||
+        copiedCommand.action === 'promote' && copiedCommand.report !== data?.evidence?.pending?.sha256)) copiedCommand = null;
+    byId('bunker-command-status').hidden = !copiedCommand;
+    byId('bunker-command-status').textContent = copiedCommand?.message || '';
+    lastStepId = next.id;
   }
   async function request(body) {
     const response = await fetch('/api/admin/bunker', { method: body ? 'POST' : 'GET',
@@ -366,12 +455,11 @@ if (root) {
     return result;
   }
   function renderAwsCommands() {
-    const commands = loadFailed ? {reason: 'Refresh health before copying commands; current observations are unavailable.'} : awsAdminCommands(data);
-    for (const action of ['inspect', 'pending', 'promote']) {
+    const commands = loadFailed ? {reason: 'Refresh health before copying commands; current observations are unavailable.'} : currentCommands();
+    for (const action of ['access', 'inspect', 'pending', 'promote']) {
       const code = byId(`bunker-cli-${action}`), text = commands[action];
       if (code && code.textContent !== (text || commands.reason)) code.textContent = text || commands.reason;
-      const button = root.querySelector(`[data-bunker-copy="${action}"]`);
-      if (button) button.disabled = !text || loading || !!data?.busy;
+      for (const button of root.querySelectorAll(`[data-bunker-copy="${action}"]`)) button.disabled = !text || loading || !!data?.busy;
     }
   }
   function render() {
@@ -488,18 +576,21 @@ if (root) {
   async function copyCommands(action) {
     if (loading || data?.busy || loadFailed) return;
     renderAwsCommands();
-    const commands = awsAdminCommands(data), text = commands[action];
-    const copiedTarget = data.health?.target, copiedReport = data.evidence?.pending?.sha256;
+    const commands = currentCommands(), text = commands[action];
+    const context = {action, step: flowStep().id, profile: selectedProfile(), target: data.health?.target, report: data.evidence?.pending?.sha256};
     if (!text) { render(); message(commands.reason, true); return; }
-    try { await navigator.clipboard.writeText(text); message('Commands copied. Run them in the administrator shell, then use the next verification action.'); }
+    let copyMessage;
+    try { await navigator.clipboard.writeText(text); copyMessage = 'Commands copied, not run. Execute them in your terminal and check the result before continuing.'; }
     catch {
-      openGuide(action === 'inspect' ? 'bunker-custody-guide' : action === 'pending' ? 'bunker-pending-guide' : 'bunker-restore-guide');
+      openGuide(action === 'access' ? 'bunker-admin-guide' : action === 'inspect' ? 'bunker-custody-guide' : action === 'pending' ? 'bunker-pending-guide' : 'bunker-restore-guide');
       const code = byId(`bunker-cli-${action}`); code.closest('details').open = true;
       const selection = window.getSelection(), range = document.createRange(); range.selectNodeContents(code); selection.removeAllRanges(); selection.addRange(range);
-      message('Clipboard unavailable. Commands selected; copy and run them before verification.');
+      copyMessage = 'Clipboard unavailable. Commands selected; copy and run them before verification.';
     }
-    if (action === 'pending') flowHints.preparedFor = copiedTarget;
-    if (action === 'promote') flowHints.promotedFor = copiedReport;
+    // Copying is not execution. Only an explicit test plus recorded server
+    // evidence advances the workflow; polling cannot erase this terminal cue.
+    copiedCommand = {...context, message: copyMessage};
+    message(copyMessage);
     renderNext();
   }
   function exportEvidence() {
@@ -515,6 +606,7 @@ if (root) {
   }
   byId('bunker-next-action').addEventListener('click', () => void takeStep(flowStep()));
   byId('bunker-next-alternate').addEventListener('click', () => { const next = flowStep().alternate; if (next) void takeStep(next); });
+  byId('bunker-admin-profile').addEventListener('input', () => { copiedCommand = null; renderNext(); renderAwsCommands(); });
   root.addEventListener('click', async event => {
     const copy = event.target.closest('[data-bunker-copy]');
     if (copy) { await copyCommands(copy.dataset.bunkerCopy); return; }
