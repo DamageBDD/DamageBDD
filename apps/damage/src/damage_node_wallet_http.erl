@@ -127,7 +127,14 @@ wallet_summary() ->
     Balances = wallet_balances(Funds, PeerChannels),
     Node = node_snapshot(Info),
     Warnings = node_warnings(Info),
-    Capabilities = wallet_capabilities(WalletState, Info, Funds, PeerChannels, Balances),
+    Sources = #{getinfo => public_probe(Info), listfunds => public_probe(Funds),
+        listpeerchannels => public_probe(PeerChannels), feerates => public_probe(Fees)},
+    Issues = damage_cln_read_health:issues(Sources),
+    Capabilities0 = wallet_capabilities(WalletState, Info, Funds, PeerChannels, Balances),
+    Capabilities = case WalletState of
+        degraded -> Capabilities0#{reason => damage_cln_read_health:reason(Issues)};
+        _ -> Capabilities0
+    end,
     #{
         ok => probe_ok(Info),
         observed_at => ObservedAt,
@@ -140,12 +147,8 @@ wallet_summary() ->
         balances => Balances,
         capabilities => Capabilities,
         fee_estimates => probe_data_or_null(Fees),
-        sources => #{
-            getinfo => public_probe(Info),
-            listfunds => public_probe(Funds),
-            listpeerchannels => public_probe(PeerChannels),
-            feerates => public_probe(Fees)
-        }
+        health_issues => Issues,
+        sources => Sources
     }.
 
 wallet_activity(Limit) ->

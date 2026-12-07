@@ -61,6 +61,17 @@ export function allocationModel(summary) {
   const complete = onchainKnown && channelsKnown;
   return {available, held, local, complete, total: complete ? available + held + local : null};
 }
+export function discoveryPath(amount) {
+  if (amount === undefined || amount === null || amount === '') return '/api/node_admin/best_peers';
+  const n = nat(amount);
+  return n !== null && n > 0n && n <= MAX_CHANNEL ? `/api/node_admin/best_peers?amount_sats=${n}` : null;
+}
+function discoveryDetails(data) {
+  const d = data?.diagnostics;
+  const counts = d ? `<p>Connected peers: ${escape(d.connected_peers ?? 'Unknown')} · Gossip channel directions: ${escape(d.gossip_channel_directions ?? 'Unknown')} · Known nodes: ${escape(d.known_nodes ?? 'Unknown')} · Candidate nodes: ${escape(d.candidate_count ?? 'Unknown')}</p>` : '';
+  const issues = Array.isArray(data?.issues) ? data.issues : [];
+  return counts + issues.map(i => `<div class="wallet-inline-warning"><strong>${escape(i.source || 'CLN read')}</strong><p>${escape(i.message)}</p><p>${escape(i.impact)}</p><p>${escape(i.action)}</p></div>`).join('');
+}
 function peerValid(peer) { return /^(0[23][0-9a-fA-F]{64})(?:@[^\s]{1,255})?$/.test(peer); }
 function meter(value, label, kind = 'local') {
   if (value === null) return `<div class="wallet-meter is-unknown" role="img" aria-label="${escape(label)}: unknown"></div>`;
@@ -130,7 +141,8 @@ export function initNodeWalletChannels() {
     }
     byId('wallet-channel-preview').disabled = blocked || !fresh() || !channelSourceOk() || summary?.capabilities?.send_onchain !== true || !estimate.affordable || !peerValid(data.peer);
     const n = nat(data.amount_sats);
-    byId('wallet-channel-discover').disabled = blocked || n === null || n < 546n || n > MAX_CHANNEL;
+    byId('wallet-channel-discover').disabled = blocked || discoveryPath(data.amount_sats) === null;
+    byId('wallet-channel-discover').title = 'Read local gossip without connecting or spending; an amount is optional.';
     byId('wallet-channel-connect').disabled = blocked || !peerValid(data.peer);
     byId('wallet-channel-open').disabled = blocked || !review || !fresh() || !byId('wallet-channel-confirm').checked;
     byId('wallet-channel-confirm').disabled = blocked || !review;
@@ -154,16 +166,25 @@ export function initNodeWalletChannels() {
     syncControls();
   }
   async function request(path, body) {
-    const response = await fetch(path, {method: body ? 'POST' : 'GET', credentials: 'same-origin',
-      headers: {accept: 'application/json', ...(body ? {'content-type': 'application/json'} : {})},
-      ...(body ? {body: JSON.stringify(body)} : {})});
-    let data;
-    try { data = JSON.parse(await response.text()); } catch { throw new Error(`Server returned an unreadable response (${response.status}).`); }
-    if (!response.ok || data.ok === false) {
-      const err = new Error(data.message || data.error || `Request failed (${response.status})`);
-      err.data = data; err.status = response.status; throw err;
-    }
-    return data;
+    const controller = body ? null : new AbortController();
+    const timer = controller ? setTimeout(() => controller.abort(), 25000) : null;
+    try {
+      const response = await fetch(path, {method: body ? 'POST' : 'GET', credentials: 'same-origin',
+        headers: {accept: 'application/json', ...(body ? {'content-type': 'application/json'} : {})},
+        ...(controller ? {signal: controller.signal} : {}),
+        ...(body ? {body: JSON.stringify(body)} : {})});
+      const raw = await response.text();
+      let data;
+      try { data = JSON.parse(raw); } catch { throw new Error(`Server returned an unreadable response (${response.status}).`); }
+      if (!response.ok || data.ok === false) {
+        const err = new Error(data.message || data.error || `Request failed (${response.status})`);
+        err.data = data; err.status = response.status; throw err;
+      }
+      return data;
+    } catch (error) {
+      if (controller?.signal.aborted) throw new Error('Peer discovery timed out. No connection or funding was attempted. Check CLN read permissions, connectivity and gossip.');
+      throw error;
+    } finally { if (timer !== null) clearTimeout(timer); }
   }
   function displayReceipt(receipt) {
     const mount = byId('wallet-channel-receipt'); mount.hidden = false;
@@ -190,14 +211,14 @@ export function initNodeWalletChannels() {
   });
   byId('wallet-channel-discover').addEventListener('click', async () => {
     if (busy || pending) return;
-    const amount = nat(inputs().amount_sats); if (amount === null) return;
-    busy = true; syncControls(); setMessage('Discovering peers. No funding is attempted.');
+    const path = discoveryPath(inputs().amount_sats); if (!path) return;
+    busy = true; syncControls(); setMessage('Reading local gossip. Discovery does not connect peers or fund channels.');
     try {
-      const data = await request(`/api/node_admin/best_peers?amount_sats=${amount}`);
+      const data = await request(path);
       if (!Array.isArray(data.best_peers) || !data.best_peers.every(p => p && peerValid(p.node_id))) throw new Error('Peer discovery returned an unsupported response.');
-      byId('wallet-peer-candidates').innerHTML = data.best_peers.length ? `<h3>Candidate peers</h3><p class="node-wallet-field-hint">Ranking uses advertised network capacity, not verified incoming liquidity or a promise to accept this amount.</p>${data.best_peers.map(p => `<button type="button" class="wallet-peer-choice" data-peer="${escape(p.node_id)}"><strong>${escape(p.alias || short(p.node_id))}</strong><span>${escape(short(p.node_id))}</span><small>Advertised capacity ${msats(p.network_capacity_msat)}</small></button>`).join('')}` : '<p>No peer candidates were returned. Try a known peer URI; no funds were moved.</p>';
-      setMessage('Discovery complete. Select a peer, connect, then review funding.', 'good');
-    } catch (error) { byId('wallet-peer-candidates').replaceChildren(); setMessage(error.message, 'bad'); }
+      byId('wallet-peer-candidates').innerHTML = discoveryDetails(data) + (data.best_peers.length ? `<h3>Candidate peers</h3><p class="node-wallet-field-hint">Ranking uses advertised network capacity, not verified incoming liquidity or a promise to accept this amount.</p>${data.best_peers.map(p => `<button type="button" class="wallet-peer-choice" data-peer="${escape(p.node_id)}"><strong>${escape(p.alias || short(p.node_id))}</strong><span>${escape(short(p.node_id))}</span><small>Advertised capacity ${msats(p.network_capacity_msat)} · Small-channel acceptance: unknown</small></button>`).join('')}` : '<p>No candidates. Check the discovery explanation above; a full known peer URI can be entered manually.</p>');
+      setMessage(data.message || (data.best_peers.length ? 'Discovery complete. Select a peer, connect, then review funding.' : 'No peer candidates were returned; no funds were moved.'), data.best_peers.length && data.discovery_state !== 'partial' ? 'good' : 'warn');
+    } catch (error) { byId('wallet-peer-candidates').innerHTML = discoveryDetails(error.data); setMessage(error.message, 'bad'); }
     finally { busy = false; syncControls(); }
   });
   byId('wallet-peer-candidates').addEventListener('click', event => {

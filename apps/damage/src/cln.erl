@@ -1,5 +1,5 @@
 -module(cln).
--export([wallet_fundchannel/3]).
+-export([wallet_fundchannel/3, discover_wallet_peers/1]).
 
 -behaviour(gen_server).
 
@@ -732,6 +732,41 @@ list_all_channels() ->
 
 register_listener(Topic) when is_atom(Topic) ->
     gproc:reg({p, l, {cln_event, Topic}}).
+
+%% Dedicated bounded, read-only UI path. Do not occupy a spending pool worker,
+%% consult the legacy empty-on-error cache, or use cln_rune for these reads.
+discover_wallet_peers(AmountSats) ->
+    case secrets:retrieve_decrypt(cln_readonly_rune) of
+        {ok, Rune} when (is_binary(Rune) andalso byte_size(Rune) > 0) orelse
+            (is_list(Rune) andalso Rune =/= []) ->
+            #state{cln_host = Host, cln_port = Port, options = Options} = get_cln_client_config(),
+            Deadline = erlang:monotonic_time(millisecond) + 20000,
+            damage_cln_peer_discovery:run(AmountSats, fun(Method, Params) ->
+                discovery_read(Host, Port, Options, Rune, Method, Params, Deadline)
+            end);
+        _ -> {error, readonly_rune_not_configured}
+    end.
+
+discovery_read(Host, Port, BaseOptions, Rune, Method, Params, Deadline) when
+    Method =:= getinfo; Method =:= listchannels; Method =:= listnodes
+->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    case Remaining > 1 of
+        false -> {error, discovery_deadline_expired};
+        true ->
+            Connect = min(2000, Remaining div 2),
+            Options = cln_gun_opts(Host, Port, BaseOptions#{
+                connect_timeout => Connect, timeout => min(8000, Remaining - Connect),
+                max_response_bytes => 67108864, retry => 0, decode => json, close => true}),
+            Path = <<"/v1/", (atom_to_binary(Method, utf8))/binary>>,
+            case damage_gun:post(Host, Port, Path, headers(Rune), jsx:encode(Params), Options) of
+                {ok, #{status := Status, json := Json}} when Status >= 200, Status < 300 -> Json;
+                {ok, #{json := #{code := _} = Error}} -> Error;
+                {ok, #{json := #{<<"code">> := _} = Error}} -> Error;
+                {ok, #{status := Status}} -> {error, {http_status, Status}};
+                _ -> {error, discovery_transport_failed}
+            end
+    end.
 
 find_best_peer_to_open() ->
     poolboy:transaction(?MODULE, fun(Worker) ->

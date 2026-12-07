@@ -407,3 +407,9 @@
   .damage-dashboard .wallet-detail-list { grid-template-columns: minmax(0,1fr); gap: 4px; }
   .damage-dashboard .wallet-detail-list dd { margin-bottom: 10px; }
 }
+
+/* Source diagnostics must remain readable rather than truncating the remedy. */
+.node-wallet-source-card span, .node-wallet-source-card p { overflow-wrap: anywhere; white-space: normal; }
+.node-wallet-source-card details { margin-top: .65rem; }
+.node-wallet-source-card details p { line-height: 1.5; }
+.wallet-peer-candidates .wallet-inline-warning { overflow-wrap: anywhere; }

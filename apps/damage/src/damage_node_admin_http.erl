@@ -271,11 +271,10 @@ to_json(Req, #{action := channels} = State) ->
         },
     {jsx:encode(Body), Req, State};
 to_json(Req, #{action := best_peers} = State) ->
-    case damage_node_wallet_channel:query_amount(cowboy_req:parse_qs(Req)) of
+    case damage_cln_peer_discovery:query_amount(cowboy_req:parse_qs(Req)) of
         {ok, AmountSats} ->
-            Result = try damage_cln:find_best_peer_to_open(AmountSats)
-                catch _:_ -> {error, peer_discovery_unavailable} end,
-            {Status, Body} = damage_node_wallet_channel:peer_response(AmountSats, Result),
+            Result = damage_cln:discover_wallet_peers(AmountSats),
+            {Status, Body} = damage_cln_peer_discovery:response(Result),
             channel_json(Status, Req, State, Body);
         {error, _} ->
             channel_json(400, Req, State, #{ok => false, error => <<"invalid_amount">>,

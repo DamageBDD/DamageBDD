@@ -10,7 +10,7 @@
 %% CLN installation cannot prevent the damage application from starting.
 %%-------------------------------------------------------------------
 -module(damage_cln).
--export([wallet_fundchannel/3]).
+-export([wallet_fundchannel/3, discover_wallet_peers/1]).
 -behaviour(gen_server).
 
 -export([
@@ -463,6 +463,11 @@ list_invoices_by_payment_hash(A) -> call(list_invoices_by_payment_hash, [A]).
 channel_id_to_scid(A) -> call(channel_id_to_scid, [A]).
 list_channels() -> call(list_channels, []).
 list_all_channels() -> call(list_all_channels, []).
+discover_wallet_peers(Amount) ->
+    case enabled() of
+        true -> call(discover_wallet_peers, [Amount]);
+        false -> {error, cln_disabled}
+    end.
 find_best_peer_to_open() -> call(find_best_peer_to_open, []).
 find_best_peer_to_open(A) -> call(find_best_peer_to_open, [A]).
 score_peers_for_opening(A) -> call(score_peers_for_opening, [A]).

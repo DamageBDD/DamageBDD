@@ -165,6 +165,42 @@ function setFormEnabled(formId, enabled) {
   }
 }
 
+// Read errors are structured objects, not strings. Never render [object Object].
+function rpcErrorCode(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 5) return null;
+  if (Number.isInteger(value.code)) return value.code;
+  return rpcErrorCode(value.error, depth + 1) ?? rpcErrorCode(value.response, depth + 1);
+}
+function rpcErrorText(value, depth = 0) {
+  if (depth > 5 || value == null) return '';
+  if (typeof value === 'string') return value.slice(0, 1200);
+  if (typeof value !== 'object') return '';
+  return rpcErrorText(value.message, depth + 1) || rpcErrorText(value.error, depth + 1) || rpcErrorText(value.response, depth + 1);
+}
+export function sourceDiagnostic(name, source) {
+  if (source?.ok === true) return {title: `${name} · OK`, detail: 'Observed successfully', action: '', code: null};
+  const code = rpcErrorCode(source);
+  const denied = code === 1502;
+  const impact = name === 'feerates' ? 'Live fee estimates are unavailable. Successful balance and channel reads remain valid.' :
+    name === 'listfunds' ? 'On-chain balances are unknown; funding remains blocked.' :
+    name === 'listpeerchannels' ? 'Existing channels and Lightning liquidity are unknown; funding remains blocked.' : 'This read source is unavailable, not empty.';
+  return {code, title: `${name} · ${denied ? 'Permission denied (1502)' : 'Read unavailable'}`,
+    detail: `${rpcErrorText(source?.error) || 'The CLN read did not return a usable response.'} ${impact}`,
+    action: denied ? `Create a new restricted read rune allowing ${name}; replace cln_readonly_rune and reload the CLN backend. Adding restrictions to the old rune cannot broaden it. Do not substitute the spending rune.` :
+      `Test ${name} through the same CLN REST endpoint and read rune. Inspect transport errors and the returned response.`};
+}
+export function walletHealthNotice(summary) {
+  const failed = Object.entries(summary?.sources || {}).filter(([,s]) => s?.ok !== true);
+  if (!failed.length) return summary?.capabilities?.reason || 'Inspect source health for the unavailable read.';
+  if (failed.length === 1 && failed[0][0] === 'feerates' &&
+      ['getinfo', 'listfunds', 'listpeerchannels'].every(name => summary.sources[name]?.ok === true)) {
+    const denied = rpcErrorCode(failed[0][1]) === 1502;
+    return denied ? 'Fee estimates unavailable: CLN denied feerates (1502). Balance and channel reads succeeded. Update cln_readonly_rune to allow feerates, reload the CLN backend, then refresh. Inspect shows the permission details.' :
+      'Fee estimates unavailable. Balance and channel reads succeeded; Inspect shows why the fee read failed.';
+  }
+  return failed.map(([name, source]) => sourceDiagnostic(name, source).title).join('; ') + '. Inspect source health for the impact and fix.';
+}
+
 function renderSummary(summary) {
   state.summary = summary;
   const walletState = summary.wallet_state || "unavailable";
@@ -212,7 +248,7 @@ function renderSummary(summary) {
   if (walletState === "ready") {
     setNotice("Core Lightning is ready. Balances and send controls reflect the snapshot timestamp shown above.", "good");
   } else if (walletState === "degraded") {
-    setNotice(reason || "Some CLN read sources are unavailable. Inspect source health before sending.", "warn");
+    setNotice(walletHealthNotice(summary), "warn");
   } else if (walletState === "syncing") {
     const detail = warnings.map((warning) => warning.message).filter(Boolean).join(" ");
     setNotice(detail || reason || "Core Lightning is still synchronising. Sending is disabled.", "warn");
@@ -247,8 +283,8 @@ function renderSourceHealth() {
   const unique = new Map(entries);
   target.innerHTML = [...unique.entries()].map(([name, source]) => {
     const ok = source?.ok === true;
-    const detail = ok ? "Observed successfully" : (source?.error ? String(source.error) : "Unavailable");
-    return `<article class="node-wallet-source-card" data-ok="${ok}"><strong>${escapeHtml(name)} · ${ok ? "OK" : "Unavailable"}</strong><span>${escapeHtml(short(detail, 46, 20))}</span></article>`;
+    const info = sourceDiagnostic(name, source);
+    return `<article class="node-wallet-source-card" data-ok="${ok}"><strong>${escapeHtml(info.title)}</strong><span>${escapeHtml(info.detail)}</span>${info.action ? `<details><summary>Impact and remedy</summary><p>${escapeHtml(info.action)}</p></details>` : ''}</article>`;
   }).join("");
 }
 

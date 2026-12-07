@@ -100,6 +100,7 @@
             <label for="wallet-channel-visibility"><span>Channel visibility</span><select id="wallet-channel-visibility"><option value="private">Unannounced (private)</option><option value="public">Announced (public)</option></select></label>
           </div>
           <div id="wallet-channel-budget" class="wallet-budget" aria-live="polite"></div>
+          <p class="node-wallet-field-hint">Discover peers reads this node's local gossip. No amount or peer is required, and discovery does not connect or fund anything. Peer minimums are not advertised here; acceptance of a small channel is unknown.</p>
           <div class="node-wallet-actions"><button id="wallet-channel-connect" class="workspace-button" type="button">Connect peer</button><button id="wallet-channel-discover" class="workspace-button" type="button">Discover peers</button><button id="wallet-channel-preview" class="workspace-button workspace-primary" type="submit" disabled>Review funding</button></div>
         </form>
         <div id="wallet-channel-message" class="wallet-inline-message" role="status" aria-live="polite"></div>
