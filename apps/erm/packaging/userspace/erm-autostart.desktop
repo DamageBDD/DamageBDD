@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ERM desktop runtime
+Comment=Start ERM after this graphical login is ready
+Exec=/opt/erm-user/bin/erm-session start
+TryExec=/opt/erm-user/bin/erm-session
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

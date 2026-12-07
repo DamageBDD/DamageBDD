@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Conservatively route known tmux X11 clipboard commands through validation."""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+COPY_MODES = {'copy-pipe', 'copy-pipe-and-cancel', 'copy-pipe-no-clear',
+              'copy-pipe-line', 'copy-pipe-line-and-cancel',
+              'copy-pipe-end-of-line', 'copy-pipe-end-of-line-and-cancel'}
+
+
+def shell_tokens(value):
+    lexer = shlex.shlex(value, posix=True, punctuation_chars='|><;&()')
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    return list(lexer)
+
+
+def known_xclip(value, require_buffer=False):
+    """Recognize a tiny grammar, not arbitrary shell scripts or substrings."""
+    try:
+        tokens = shell_tokens(value)
+    except ValueError:
+        return False
+    if tokens[-2:] == ['>', '/dev/null']:
+        tokens = tokens[:-2]
+    pipeline = tokens[:4] == ['tmux', 'save-buffer', '-', '|']
+    if pipeline:
+        tokens = tokens[4:]
+    elif require_buffer:
+        return False
+    if not tokens or tokens[0] != 'xclip':
+        return False
+    tokens = tokens[1:]
+    input_seen, clipboard_seen = False, False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ('-i', '-in') and not input_seen:
+            input_seen = True
+            index += 1
+        elif token in ('-selection', '-sel') and not clipboard_seen and index + 1 < len(tokens) and tokens[index + 1] == 'clipboard':
+            clipboard_seen = True
+            index += 2
+        else:
+            return False
+    return input_seen and clipboard_seen
+
+
+def binding_command_start(tokens):
+    if not tokens or tokens[0] != 'bind-key':
+        return None
+    i = 1
+    while i < len(tokens):
+        if tokens[i] in ('-T', '-N'):
+            i += 2
+        elif tokens[i] in ('-r', '-n'):
+            i += 1
+        elif tokens[i] == '--':
+            i += 1
+            break
+        elif tokens[i].startswith('-'):
+            return None
+        else:
+            break
+    # One token is the binding's key; the next is its tmux command.
+    return i + 1 if i + 1 < len(tokens) else None
+
+
+def rewrite_binding(line, copy_command, buffer_command):
+    """Return replacement bind-key argv or None; never execute parsed text."""
+    try:
+        tokens = shlex.split(line, posix=True)
+    except ValueError:
+        return None
+    start = binding_command_start(tokens)
+    if start is None or any(token in (';', '{', '}') for token in tokens[start:]):
+        return None
+    command = tokens[start]
+    if command == 'run-shell':
+        i = start + 1
+        while i < len(tokens) and tokens[i].startswith('-'):
+            if tokens[i] in ('-b', '-E'):
+                i += 1
+            elif tokens[i] in ('-t', '-d', '-c'):
+                i += 2
+            else:
+                return None
+        if i == len(tokens) - 1 and known_xclip(tokens[i], require_buffer=True):
+            tokens[i] = buffer_command
+            return tokens
+    elif command == 'send-keys':
+        i, extended = start + 1, False
+        while i < len(tokens) and tokens[i].startswith('-'):
+            if tokens[i] == '-X':
+                extended = True
+                i += 1
+            elif tokens[i] in ('-t', '-N'):
+                i += 2
+            else:
+                return None
+        if not extended or i >= len(tokens) or tokens[i] not in COPY_MODES:
+            return None
+        i += 1
+        while i < len(tokens) and tokens[i] in ('-C', '-P'):
+            i += 1
+        # A buffer-name prefix may follow the pipe command; leave it intact.
+        if i < len(tokens) and len(tokens) - i in (1, 2) and known_xclip(tokens[i]):
+            tokens[i] = copy_command
+            return tokens
+    return None
+
+
+def configure(env, runner, socket_paths):
+    """Update supported options and exact legacy bindings on existing servers."""
+    summary = {'updated_bindings': 0, 'updated_options': 0, 'warnings': []}
+    if env.get('ERM_HLWM_TMUX_CLIPBOARD') == '0':
+        return summary
+    helper = Path(env.get('HLWM_BIN', str(Path(__file__).resolve().parent))) / 'x11-clipboard'
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        summary['warnings'].append('tmux clipboard helper is missing or not executable')
+        return summary
+    copy_command = shlex.join([str(helper), 'copy'])
+    buffer_command = shlex.join([str(helper), 'buffer'])
+    seen = set()
+    for socket in socket_paths:
+        key = str(socket) if socket is not None else None
+        if key in seen:
+            continue
+        seen.add(key)
+        prefix = ['tmux'] + (['-S', key] if key is not None else [])
+        alive = runner(prefix + ['list-sessions', '-F', '#{session_id}'], env=env, timeout=2)
+        if alive.returncode:
+            continue  # Do not start a new server for clipboard configuration.
+        option = runner(prefix + ['show-options', '-sv', 'copy-command'], env=env, timeout=2)
+        if option.returncode == 0:
+            current = option.stdout.rstrip('\n')
+            if not current or known_xclip(current):
+                result = runner(prefix + ['set-option', '-s', 'copy-command', copy_command], env=env, timeout=2)
+                if result.returncode:
+                    summary['warnings'].append('Could not update tmux copy-command')
+                else:
+                    summary['updated_options'] += 1
+        bindings = runner(prefix + ['list-keys'], env=env, timeout=2)
+        if bindings.returncode:
+            summary['warnings'].append('Could not inspect tmux clipboard bindings')
+            continue
+        for line in bindings.stdout.splitlines():
+            replacement = rewrite_binding(line, copy_command, buffer_command)
+            if replacement is None:
+                if 'tmux save-buffer' in line and 'xclip' in line:
+                    summary['warnings'].append('Custom or chained tmux clipboard binding left unchanged; review manually')
+                continue
+            result = runner(prefix + replacement, env=env, timeout=2)
+            if result.returncode:
+                summary['warnings'].append('Could not update a legacy tmux clipboard binding')
+            else:
+                summary['updated_bindings'] += 1
+    summary['warnings'] = sorted(set(summary['warnings']))
+    return summary
+
+
+def load_x11():
+    loader = importlib.machinery.SourceFileLoader('hlwm_x11_setup_engine', str(Path(__file__).resolve().with_name('x11-env')))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--socket', action='append', help='An explicitly selected tmux server socket')
+    args = parser.parse_args()
+    x11 = load_x11()
+    resolved = x11.Resolver().resolve()
+    env = dict(os.environ, **resolved)
+    for key in x11.X_KEYS:
+        if key not in resolved:
+            env.pop(key, None)
+    result = configure(env, x11.run_command, args.socket if args.socket is not None else x11.tmux_socket_paths(env))
+    print(json.dumps(result, indent=2))
+    return 1 if result['warnings'] else 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError) as error:
+        print('tmux-x11-setup: ' + str(error), file=sys.stderr)
+        sys.exit(1)

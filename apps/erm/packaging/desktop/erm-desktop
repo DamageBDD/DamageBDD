@@ -1,0 +1,77 @@
+#!/bin/sh
+# Fixed clean-boot roles from the same immutable ERM userspace release.
+set -eu
+case "${1:-}" in
+    greeter|session|xsession|check) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
+    *) echo 'usage: erm-desktop [greeter|session|xsession|check]' >&2; exit 64 ;;
+esac
+script=$(readlink -f -- "$0")
+root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+erts= vsn= rest=
+IFS=' ' read -r erts vsn rest < "$root/releases/start_erl.data" || true
+case "$erts:$vsn:$rest" in
+    *[!A-Za-z0-9._+:-]*|::*|*::*|*:*:?*) echo 'invalid release metadata' >&2; exit 65 ;;
+esac
+[ -n "$erts" ] && [ -n "$vsn" ] && [ -z "$rest" ] || exit 65
+rel="$root/releases/$vsn"
+[ -f "$rel/desktop_clean.boot" ] && [ -x "$root/erts-$erts/bin/erlexec" ] || {
+    echo 'incomplete ERM desktop release (bundled ERTS and desktop_clean.boot required)' >&2; exit 66;
+}
+unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_EPMD_ADDRESS ERL_EPMD_PORT
+ROOTDIR=$root
+BINDIR=$root/erts-$erts/bin
+EMU=beam
+PROGNAME=erl
+ERM_DESKTOP_RELEASE=$root
+ERL_EPMD_ADDRESS=127.0.0.1
+export ROOTDIR BINDIR EMU PROGNAME ERM_DESKTOP_RELEASE ERL_EPMD_ADDRESS
+PATH=$BINDIR:/usr/local/bin:/usr/bin:/bin
+if [ "$role" = session ] || [ "$role" = xsession ]; then
+    PATH=$HOME/.local/bin:$HOME/.bin:/usr/local/bin:/usr/bin:/bin
+fi
+export PATH
+ulimit -c 0
+ERL_CRASH_DUMP=/dev/null
+export ERL_CRASH_DUMP
+if [ "$role" != check ]; then
+    if [ "$role" = xsession ]; then
+        [ -x "$root/bin/erm-session-ready" ] || { echo 'graphical session validator is missing' >&2; exit 66; }
+        set -- --library
+        . "$root/bin/erm-session-ready"
+        erm_login_ready || { echo 'an authenticated local graphical session is required' >&2; exit 69; }
+        ERM_SESSION_ID=herbstluftwm
+        export ERM_SESSION_ID
+    else
+        [ -x "$root/bin/erm-tty-owner" ] || { echo 'native ERM terminal owner is missing' >&2; exit 66; }
+        xorg=${ERM_DM_XORG_EXECUTABLE:-$(command -v Xorg || true)}
+        case "$xorg" in /*) ;; *) echo 'an absolute Xorg executable is required' >&2; exit 69 ;; esac
+        [ -x "$xorg" ] || { echo 'Xorg is not executable' >&2; exit 69; }
+    fi
+    runtime=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR from the PAM session is required}/erm-dm
+    case "$runtime" in /*) ;; *) echo 'runtime directory must be absolute' >&2; exit 73 ;; esac
+    umask 077
+    [ ! -L "$runtime" ] || { echo 'runtime directory must not be a symlink' >&2; exit 73; }
+    mkdir -p -m 0700 -- "$runtime"
+    [ "$(stat -c %u -- "$runtime")" = "$(id -u)" ] && \
+    [ "$(stat -c %a -- "$runtime")" = 700 ] || {
+        echo 'runtime directory must be private and owned by this user' >&2; exit 73;
+    }
+    ERM_DM_DESKTOP_HOME=${HOME:?HOME is required}
+    case "$ERM_DM_DESKTOP_HOME" in /*) ;; *) echo 'HOME must be absolute' >&2; exit 73 ;; esac
+    HOME=$(mktemp -d "$runtime/$role.XXXXXXXX")
+    export HOME ERM_DM_DESKTOP_HOME
+    cd "$HOME"
+fi
+# Do not boot the Damage or erm_user applications in either display-owner VM.
+# No inherited vm.args, sys.config, remote evaluator or distribution name.
+if [ "$role" = check ] || [ "$role" = xsession ]; then
+    set -- "$BINDIR/erlexec"
+else
+    # This owner must run before BEAM: an ordinary Erlang port can detach from
+    # the controlling VT. It forks Xorg in greetd's original terminal session.
+    set -- "$root/bin/erm-tty-owner" --host "$xorg" -- "$BINDIR/erlexec"
+fi
+exec "$@" -boot "$rel/desktop_clean" \
+    -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
+    -mode interactive -pa "$root"/lib/*/ebin -noshell -noinput \
+    -run erm_desktop main "$role"

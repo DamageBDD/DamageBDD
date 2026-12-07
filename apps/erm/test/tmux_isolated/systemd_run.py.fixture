@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Record a transient-unit launch and model readiness; never execute tmux."""
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["TMUX_OWNER_FIXTURE_LOG"], "a") as output:
+    output.write(json.dumps(args) + "\n")
+if os.environ.get("TMUX_OWNER_FIXTURE_FAIL") == "1":
+    print("simulated user-manager failure", file=sys.stderr)
+    sys.exit(1)
+if os.environ.get("TMUX_OWNER_FIXTURE_NO_SOCKET") != "1":
+    endpoint = Path(args[args.index("-S") + 1])
+    os.mknod(endpoint, stat.S_IFSOCK | 0o600)

@@ -1,0 +1,197 @@
+#!/bin/sh
+# Shared tar/package setup. Desktop workers remain user services.
+set -eu
+usage() {
+    cat <<'EOF'
+usage: erm-setup install [RELEASE_DIRECTORY] [--root DIRECTORY] [--login-manager ask|keep|enable]
+       erm-setup post-install [--root DIRECTORY] [--login-manager ask|keep|enable]
+       erm-setup login-manager [--root DIRECTORY] status|enable|restore [--yes]
+       erm-setup refresh-users
+
+Installation enables erm-user.service for graphical logins and installs the
+ERM session and autostart entries. Login-manager replacement is offered
+interactively; without a terminal the current manager is retained.
+--login-manager enable selects ERM for the next boot without ending this login.
+--root stages an offline filesystem and never contacts its running services.
+EOF
+}
+refresh_users() {
+    managers=$(systemctl list-units 'user@*.service' --state=active --no-legend --plain --no-pager 2>/dev/null || true)
+    printf '%s\n' "$managers" | while read -r unit rest; do
+        case "$unit" in user@*.service) uid=${unit#user@}; uid=${uid%.service} ;; *) continue ;; esac
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        if systemctl --user --machine="$uid@.host" daemon-reload 2>/dev/null; then
+            if systemctl --user --machine="$uid@.host" is-active --quiet graphical-session.target 2>/dev/null; then
+                # The unit's ExecCondition validates this manager's actual
+                # login credentials. Starting an active unit is a no-op.
+                systemctl --user --machine="$uid@.host" --no-block start erm-user.service 2>/dev/null || \
+                    printf 'User %s can start ERM through the next graphical login.\n' "$uid"
+            fi
+        else
+            printf 'User manager %s will load the unit at its next login.\n' "$uid"
+        fi
+    done
+}
+script=$(readlink -f -- "$0")
+release_root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+action=${1:-install}
+[ "$#" -eq 0 ] || shift
+case "$action" in
+    -h|--help|help) usage; exit 0 ;;
+    login-manager) exec "$release_root/bin/erm-login-manager" "$@" ;;
+    refresh-users)
+        [ "$#" -eq 0 ] || exit 64
+        [ "$(id -u)" = 0 ] || { echo 'refresh-users requires root' >&2; exit 77; }
+        refresh_users
+        exit 0 ;;
+    install|post-install) ;;
+    *) usage >&2; exit 64 ;;
+esac
+install_root=/
+policy=${ERM_LOGIN_MANAGER:-ask}
+source=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root|--login-manager)
+            [ "$#" -ge 2 ] || { usage >&2; exit 64; }
+            case "$1" in --root) install_root=$2 ;; *) policy=$2 ;; esac
+            shift 2 ;;
+        --root=*) install_root=${1#*=}; shift ;;
+        --login-manager=*) policy=${1#*=}; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) usage >&2; exit 64 ;;
+        *) [ "$action" = install ] && [ -z "$source" ] || { usage >&2; exit 64; }
+           source=$1; shift ;;
+    esac
+done
+case "$policy" in ask|keep|enable) ;; *) echo 'login-manager policy must be ask, keep or enable' >&2; exit 64 ;; esac
+case "$install_root" in /*) ;; *) echo '--root must be an absolute directory' >&2; exit 64 ;; esac
+[ -d "$install_root" ] || { echo '--root must already exist' >&2; exit 73; }
+install_root=$(readlink -f -- "$install_root")
+prefix=${install_root%/}
+live=false
+if [ "$install_root" = / ]; then
+    live=true
+    [ "$(id -u)" = 0 ] || { echo 'run installation as root (or use --root for offline staging)' >&2; exit 77; }
+fi
+target=$prefix/opt/erm-user
+if [ "$action" = post-install ]; then source=$target; else source=${source:-$release_root}; fi
+source=$(readlink -f -- "$source")
+for name in erm-user erm-desktop erm-tty-owner erm-login-manager erm-session erm-session-ready erm-setup; do
+    [ -x "$source/bin/$name" ] || { echo "prepared ERM release is missing bin/$name" >&2; exit 66; }
+done
+for name in releases/start_erl.data share/erm-user/systemd/user/erm-user.service \
+    share/erm-user/erm-autostart.desktop share/erm-user/erm-herbstluftwm.desktop \
+    share/erm-desktop/greetd.toml share/erm-desktop/greetd-erm.conf \
+    share/erm-desktop/greeter.config share/erm-desktop/session-host.config \
+    share/erm-desktop/erm-session.target share/erm-desktop/erm-greeter.sysusers \
+    share/erm-desktop/erm-greeter.tmpfiles share/erm-desktop/erm_greeter share/erm-desktop/erm_session; do
+    [ -f "$source/$name" ] || { echo "prepared ERM release is missing $name" >&2; exit 66; }
+done
+command -v systemctl >/dev/null || { echo 'systemd is required for ERM service installation' >&2; exit 69; }
+if "$live"; then
+    command -v systemd-sysusers >/dev/null || exit 69
+    command -v systemd-tmpfiles >/dev/null || exit 69
+fi
+check_links() {
+    find "$1" -type l -exec sh -c '
+        root=$1; shift
+        for link do
+            value=$(readlink -- "$link") || exit 73
+            case "$value" in /*) echo "absolute release symlink: $link" >&2; exit 73 ;; esac
+            resolved=$(readlink -f -- "$link") || exit 73
+            case "$resolved" in "$root"/*) ;; *) echo "external release symlink: $link" >&2; exit 73 ;; esac
+        done
+    ' sh "$1" {} +
+}
+check_links "$source" || exit 73
+safe_destination() {
+    candidate=$1
+    while [ "$candidate" != "$install_root" ] && [ "$candidate" != / ]; do
+        [ ! -L "$candidate" ] || { echo "refusing symlink destination: $candidate" >&2; exit 73; }
+        candidate=$(dirname -- "$candidate")
+    done
+}
+for path in "$target" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
+    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
+    "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"; do
+    safe_destination "$path"
+done
+if [ "$source" != "$target" ]; then
+    install -d -m 0755 "$prefix/opt"
+    staged=$(mktemp -d "$prefix/opt/erm-user.install.XXXXXXXX")
+    trap '[ -z "${staged:-}" ] || rm -rf -- "$staged"' EXIT HUP INT TERM
+    cp -a -- "$source/." "$staged/"
+    if "$live"; then chown -R root:root "$staged"; fi
+    chmod -R go-w "$staged"
+    chmod 0755 "$staged"
+    backup=
+    if [ -e "$target" ]; then
+        backup=$target.previous.$(date +%Y%m%dT%H%M%S).$$
+        mv -- "$target" "$backup"
+    fi
+    if ! mv -- "$staged" "$target"; then
+        [ -z "$backup" ] || mv -- "$backup" "$target"
+        exit 73
+    fi
+    staged=
+    trap - EXIT HUP INT TERM
+    [ -z "$backup" ] || printf 'Previous release retained at %s\n' "$backup"
+fi
+check_links "$target" || exit 73
+if "$live"; then chown -R root:root "$target"; fi
+chmod -R go-w "$target"
+share=$target/share/erm-desktop
+user_share=$target/share/erm-user
+install -d -m 0755 "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
+    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
+    "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"
+install_file() {
+    safe_destination "$3"
+    install -m "$1" "$2" "$3"
+}
+install_config() {
+    safe_destination "$2"
+    safe_destination "$2.erm-new"
+    if [ -e "$2" ]; then
+        if ! cmp -s -- "$1" "$2"; then
+            install -m 0644 "$1" "$2.erm-new"
+            printf 'Preserved %s; updated template: %s.erm-new\n' "$2" "$2"
+        elif [ -f "$2.erm-new" ]; then
+            rm -- "$2.erm-new"
+        fi
+    else
+        install -m 0644 "$1" "$2"
+    fi
+}
+install_file 0755 "$share/erm_greeter" "$prefix/usr/lib/erm-greeter/bin/erm_greeter"
+install_file 0755 "$share/erm_session" "$prefix/usr/lib/erm-session/bin/erm_session"
+install_file 0644 "$user_share/systemd/user/erm-user.service" "$prefix/usr/lib/systemd/user/erm-user.service"
+install_file 0644 "$share/erm-session.target" "$prefix/usr/lib/systemd/user/erm-session.target"
+install_file 0644 "$share/erm-greeter.sysusers" "$prefix/usr/lib/sysusers.d/erm-greeter.conf"
+install_file 0644 "$share/erm-greeter.tmpfiles" "$prefix/usr/lib/tmpfiles.d/erm-greeter.conf"
+install_file 0644 "$user_share/erm-herbstluftwm.desktop" "$prefix/usr/share/xsessions/erm-herbstluftwm.desktop"
+install_config "$user_share/erm-autostart.desktop" "$prefix/etc/xdg/autostart/erm-autostart.desktop"
+install_config "$share/greeter.config" "$prefix/etc/erm/greeter.config"
+install_config "$share/session-host.config" "$prefix/etc/erm/session-host.config"
+install_config "$share/greetd.toml" "$prefix/etc/greetd/erm.toml"
+# Install greetd.service's override only after the replacement prompt.
+if "$live"; then
+    systemd-sysusers /usr/lib/sysusers.d/erm-greeter.conf
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/erm-greeter.conf
+    systemctl --global enable erm-user.service
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        refresh_users
+    fi
+else
+    systemctl --root "$install_root" --global enable erm-user.service
+fi
+printf '%s\n' 'ERM is installed and enabled for graphical user logins.' \
+    'Select ERM (herbstluftwm) at the existing login screen, or keep your current X11 desktop.' \
+    'The running graphical session has not been restarted.'
+case "$policy" in
+    keep) printf '%s\n' 'Current login manager retained. Later: sudo /opt/erm-user/bin/erm-setup login-manager enable' ;;
+    ask) "$target/bin/erm-login-manager" --root "$install_root" enable ;;
+    enable) "$target/bin/erm-login-manager" --root "$install_root" enable --yes ;;
+esac

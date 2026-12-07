@@ -1,0 +1,17 @@
+# Copy to local.sh; read before platform/environment settings.
+# ERM_HLWM_PLATFORM=desktop   # surface | pinephone | desktop
+# ERM_HLWM_DPI=110
+# ERM_HLWM_CURSOR_SIZE=28
+# ERM_HLWM_SOFTWARE_QT=1     # force Qt software rendering on desktop
+# ERM_HLWM_FIX_AUTH=0        # explicitly disable bundled X11 repair and watcher
+# ERM_HLWM_X11_RESTART_PORTALS=0  # import env, leave running portals alone
+# ERM_HLWM_X11_INTERVAL=20   # watcher recheck interval in seconds
+# ERM_HLWM_TMUX_CLIPBOARD=0  # preserve clipboard setup; still update sessions
+# export HLWM_X11_DISPLAY=:1 # pin a particular local X11 session if necessary
+# ERM_HLWM_NOTIFY=1          # show reload notification
+# ERM_TERM_FONT='Hack:pixelsize=15'
+# Mod=Mod4                  # alternate primary modifier
+# ERM's packaged desktop also reads this file and local-post.sh from
+# ${XDG_CONFIG_HOME:-$HOME/.config}/herbstluftwm without overwriting that tree.
+# ERM-managed login pins DISPLAY/XAUTHORITY to the authenticated session.
+# ERM starts tmux only after the configuration has published WM readiness.

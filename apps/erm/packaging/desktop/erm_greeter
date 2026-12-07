@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+[ "$#" -eq 1 ] && [ "$1" = foreground ] || exit 64
+exec /opt/erm-user/bin/erm-desktop greeter

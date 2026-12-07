@@ -1,0 +1,5 @@
+-module(erm_dm_users).
+-export([list/0, lookup/1]).
+list() -> {ok, [#{username => <<"test-user">>}] }.
+lookup(<<"test-user">>) -> {ok, #{username => <<"test-user">>}};
+lookup(_) -> {error, unknown_user}.

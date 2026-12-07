@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ERM (herbstluftwm)
+Comment=ERM desktop with nested tmux sessions
+Exec=/opt/erm-user/bin/erm-desktop xsession
+TryExec=/opt/erm-user/bin/erm-desktop
+DesktopNames=ERM;herbstluftwm;
+Terminal=false

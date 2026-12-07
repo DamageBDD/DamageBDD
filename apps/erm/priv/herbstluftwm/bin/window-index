@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Hook-fed, MRU window/tab picker. Python stdlib; no shell interpolation."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+WID = re.compile(r"0x[0-9a-fA-F]+\Z")
+SESSION = re.compile(r"[A-Za-z0-9_-]{8,100}\Z")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+TTL = 20
+MAX_TABS = 2000
+
+
+def private_dir(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unsafe runtime directory: {path}")
+    path.chmod(0o700)
+    return path
+
+
+def runtime_dir():
+    display = re.sub(r"[^a-zA-Z0-9_.-]", "_", os.environ.get("DISPLAY", "default"))
+    override = os.environ.get("HLWM_RUNTIME_DIR")
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    return private_dir(str(Path(override).expanduser()) if override else (str(Path(base) / f"herbstluftwm-{display}") if base
+                                   else f"/tmp/hlwm-{os.getuid()}-{display}"))
+
+
+def atomic_json(path, value):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, separators=(",", ":"))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def read_json(path, limit=32 * 1024 * 1024):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_size > limit:
+            return None
+        with path.open(encoding="utf-8") as stream:
+            return json.load(stream)
+    except (OSError, ValueError):
+        return None
+
+
+def hc(*args, timeout=3):
+    result = subprocess.run(["herbstclient", "-n", *args], capture_output=True,
+                            timeout=timeout, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError("herbstclient failed: " + " ".join(args[:2]))
+    return result.stdout
+
+
+def batch_attrs(paths):
+    """One process for all attributes, including on pre-binary-pipe HLWM.
+
+    Random boundary echo commands preserve embedded newlines/tabs and empty
+    attributes. Arguments remain argv data, never shell code. Chunk to stay
+    comfortably below Linux ARG_MAX with hundreds of clients.
+    """
+    values = []
+    for start in range(0, len(paths), 512):
+        chunk = paths[start:start + 512]
+        marker = "HLWM_" + uuid.uuid4().hex
+        sep = "SEP_" + uuid.uuid4().hex
+        command = ["chain"]
+        for i, path in enumerate(chunk):
+            command += [sep, "echo", f"\n{marker}:{i}\n", sep, "try", "get_attr", path]
+        command += [sep, "echo", f"\n{marker}:{len(chunk)}\n"]
+        raw = hc(*command)
+        boundary = re.compile(r"\n" + marker + r":([0-9]+)\n")
+        matches = list(boundary.finditer(raw))
+        if len(matches) != len(chunk) + 1:
+            raise RuntimeError("Incomplete window attribute snapshot")
+        for i in range(len(chunk)):
+            values.append(raw[matches[i].end():matches[i + 1].start()].strip("\n"))
+    return values
+
+
+def snapshot(previous=None):
+    previous = previous if isinstance(previous, dict) else {}
+    old = {w["id"]: w for w in previous.get("windows", []) if isinstance(w, dict) and "id" in w}
+    objects = hc("foreach", "C", "clients.", "--filter-name=0x[0-9a-fA-F]+", "echo", "C")
+    ids = list(dict.fromkeys(obj.removeprefix("clients.") for obj in objects.splitlines()
+                             if WID.fullmatch(obj.removeprefix("clients."))))
+    fields = ("class", "tag", "title", "urgent")
+    paths = ["clients.focus.winid"] + [f"clients.{wid}.{field}" for wid in ids for field in fields]
+    values = batch_attrs(paths)
+    current = values[0]
+    windows = []
+    for i, wid in enumerate(ids):
+        attrs = dict(zip(fields, values[1 + i * len(fields):1 + (i + 1) * len(fields)]))
+        if not attrs["class"] or attrs["class"].casefold() == "rofi":
+            continue
+        windows.append({"id": wid, **attrs, "rank": old.get(wid, {}).get("rank", 0)})
+    if any(w["id"] == current for w in windows):
+        previous_current = previous.get("current")
+        for w in windows:
+            if w["id"] == current and (previous_current != current or not w["rank"]):
+                w["rank"] = max([x["rank"] for x in windows] + [0]) + 1
+    else:
+        # Rofi itself must never displace the actual last focused application.
+        current = previous.get("current", "")
+    return {"version": 1, "updated": time.time(), "current": current, "windows": windows}
+
+
+def daemon():
+    root = runtime_dir()
+    with (root / "index.lock").open("a") as lock:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return 0
+                time.sleep(0.05)
+        state = read_json(root / "windows.json") or {}
+        hooks = subprocess.Popen(["herbstclient", "--idle", "--hook-ready-text", "index_ready",
+                                  "^(focus_changed|window_title_changed|tag_.*|urgent|reload|window_index_refresh)$"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        stopping = False
+        def stop(_signum, _frame):
+            nonlocal stopping
+            stopping = True
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, stop)
+        dirty_at = None
+        last_refresh = 0
+        buffer = b""
+        try:
+            while not stopping:
+                now = time.monotonic()
+                if (dirty_at is not None and now >= dirty_at) or now - last_refresh >= 30:
+                    state = snapshot(state)
+                    atomic_json(root / "windows.json", state)
+                    dirty_at = None
+                    last_refresh = now
+                readable, _, _ = select.select([hooks.stdout], [], [], 0.1)
+                if not readable:
+                    if hooks.poll() is not None:
+                        break
+                    continue
+                data = os.read(hooks.stdout.fileno(), 65536)
+                if not data:
+                    break
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    parts = line.decode("utf-8", "replace").split("\t", 2)
+                    if parts[0] == "reload":
+                        stopping = True
+                        break
+                    if parts[0] == "focus_changed" and len(parts) > 1 and WID.fullmatch(parts[1]):
+                        wid = parts[1]
+                        found = next((w for w in state.get("windows", []) if w["id"] == wid), None)
+                        if found:
+                            state["current"] = wid
+                            found["rank"] = max([w["rank"] for w in state["windows"]] + [0]) + 1
+                            state["updated"] = time.time()
+                            atomic_json(root / "windows.json", state)
+                    # Debounce bursts but do not keep postponing under a busy title.
+                    if dirty_at is None:
+                        dirty_at = max(time.monotonic() + 0.06, last_refresh + 0.25)
+        finally:
+            hooks.terminate()
+            try:
+                hooks.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                hooks.kill()
+                hooks.wait()
+    return 0
+
+
+def index_running(root):
+    with (root / "index.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+
+
+def get_windows(root):
+    state = read_json(root / "windows.json")
+    if (not isinstance(state, dict) or time.time() - state.get("updated", 0) > 35
+            or not index_running(root)):
+        state = snapshot(state)
+        # The daemon owns its cache. Do not race it with a menu writer.
+    return state
+
+
+def browser_sessions(root):
+    folder = root / "browser"
+    if not folder.exists():
+        return []
+    results = []
+    for path in sorted(folder.glob("*.json"))[:64]:
+        value = read_json(path)
+        if not isinstance(value, dict) or value.get("version") != 1:
+            continue
+        session = value.get("session", "")
+        updated = value.get("updated", 0)
+        if (not isinstance(session, str) or not SESSION.fullmatch(session)
+                or path.stem != session or not isinstance(updated, (float, int))
+                or not -5 <= time.time() - updated < TTL):
+            continue
+        if not isinstance(value.get("tabs"), list):
+            continue
+        results.append(value)
+    return results
+
+
+def clean(value, limit=16000):
+    return CONTROL.sub(" ", str(value))[:limit]
+
+
+def browser_class(class_name, browser):
+    class_name = class_name.casefold()
+    if browser == "firefox":
+        return any(x in class_name for x in ("firefox", "floorp", "librewolf", "waterfox", "zen"))
+    return any(x in class_name for x in ("chrom", "brave", "vivaldi", "microsoft-edge"))
+
+
+def match_browser_window(tab, browser, windows):
+    title = tab.get("window_title", "")
+    if not isinstance(title, str) or not title:
+        return None
+    candidates = [w for w in windows if browser_class(w["class"], browser)
+                  and (w["title"] == title or w["title"].startswith(title + " — ")
+                       or w["title"].startswith(title + " - ") or w["title"].startswith(title + " – "))]
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def entries_for(state, sessions, browser_only=False):
+    windows = sorted(state.get("windows", []),
+                     key=lambda w: (w["id"] == state.get("current"), w.get("rank", 0)), reverse=True)
+    entries = []
+    if not browser_only:
+        for w in windows:
+            entries.append({"kind": "window", "id": w["id"],
+                            "label": f'[{clean(w["tag"], 100)}] {clean(w["class"], 150)} — {clean(w["title"], 1500)}',
+                            "meta": "", "urgent": w.get("urgent") == "true"})
+    tabs = []
+    for session in sessions:
+        for tab in session["tabs"][:MAX_TABS]:
+            if not isinstance(tab, dict) or type(tab.get("id")) is not int or type(tab.get("window_id")) is not int:
+                continue
+            url = tab.get("url", "")
+            if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+                continue
+            browser = session.get("browser", "chromium")
+            window = match_browser_window(tab, browser, windows)
+            tag = clean(window["tag"], 100) if window else "browser"
+            tabs.append({"kind": "tab", "session": session["session"], "id": tab["id"],
+                         "window_id": tab["window_id"], "wm_id": window["id"] if window else None,
+                         "label": f'[{tag} · tab] {clean(tab.get("title", ""), 1000)} — {clean(url, 1000)}',
+                         "meta": clean(tab.get("text", "")),
+                         "rank": tab.get("last_accessed", 0) if isinstance(tab.get("last_accessed", 0), (int, float)) else 0,
+                         "urgent": False})
+    tabs.sort(key=lambda t: t["rank"], reverse=True)
+    return entries + tabs
+
+
+def rofi_rows(entries):
+    rows = []
+    for entry in entries:
+        row = clean(entry["label"], 3000) + "\0meta\x1f" + clean(entry.get("meta", ""))
+        if entry.get("urgent"):
+            row += "\x1furgent\x1ftrue"
+        rows.append(row + "\n")
+    return "".join(rows)
+
+
+def activate(entry, root):
+    if entry["kind"] == "window":
+        if not WID.fullmatch(entry["id"]):
+            raise RuntimeError("Invalid window id")
+        hc("jumpto", entry["id"])
+        return
+    session = entry["session"]
+    # Revalidate after Rofi closes: a tab or browser may have disappeared.
+    latest = next((s for s in browser_sessions(root) if s["session"] == session), None)
+    if not latest or not any(t.get("id") == entry["id"] and t.get("window_id") == entry["window_id"]
+                             for t in latest["tabs"] if isinstance(t, dict)):
+        raise RuntimeError("The browser tab has closed or its connection is stale; reopen the menu")
+    if entry.get("wm_id") and WID.fullmatch(entry["wm_id"]):
+        # Unique active-title association lets us cross HLWM tags first.
+        try:
+            hc("jumpto", entry["wm_id"])
+        except RuntimeError:
+            pass
+    commands = private_dir(root / "browser" / "commands")
+    for path in commands.glob("*.json"):
+        try:
+            if time.time() - path.stat().st_mtime > 30:
+                path.unlink()
+        except OSError:
+            pass
+    atomic_json(commands / f"{session}-{uuid.uuid4().hex}.json",
+                {"type": "activate", "tab_id": entry["id"], "window_id": entry["window_id"], "created": time.time()})
+
+
+def menu(args):
+    root = runtime_dir()
+    entries = entries_for(get_windows(root), browser_sessions(root), args.browser_only)
+    if not entries:
+        if args.browser_only:
+            subprocess.run(["rofi", "-e", "No connected browser tabs. Install/enable the bundled browser extension."], check=False)
+        return 0
+    result = subprocess.run(["rofi", "-dmenu", "-i", "-no-sort", "-no-custom", "-no-markup-rows",
+                             "-format", "i", "-p", "Tabs" if args.browser_only else "Windows + tabs",
+                             "-font", args.font], input=rofi_rows(entries), encoding="utf-8", capture_output=True)
+    if result.returncode:
+        return 0
+    selected = result.stdout.strip()
+    if not selected.isascii() or not selected.isdecimal():
+        return 0
+    index = int(selected)
+    if index < len(entries):
+        activate(entries[index], root)
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("daemon", help="Refresh the runtime cache from HLWM hooks")
+    for name in ("menu", "list"):
+        command = commands.add_parser(name)
+        command.add_argument("--font", default="Noto Sans 14")
+        command.add_argument("--browser-only", action="store_true")
+    commands.add_parser("refresh", help="Request an asynchronous index refresh")
+    args = parser.parse_args()
+    if args.command == "daemon":
+        return daemon()
+    if args.command == "refresh":
+        hc("emit_hook", "window_index_refresh")
+        return 0
+    if args.command == "menu":
+        return menu(args)
+    root = runtime_dir()
+    print(json.dumps(entries_for(get_windows(root), browser_sessions(root), args.browser_only), ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, ValueError) as error:
+        print(f"window-index: {error}", file=sys.stderr)
+        sys.exit(1)

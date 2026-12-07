@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# ERM / DamageBDD: source configuration, never generate helpers during reload.
+# Per-machine values: local.sh; final WM overrides: local-post.sh.
+[[ ${ERM_HLWM_TRACE:-0} == 1 ]] && set -x
+HLWM_CONFIG=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+export HLWM_CONFIG HLWM_BIN="$HLWM_CONFIG/bin"
+source "$HLWM_CONFIG/lib/common.sh"
+[[ -r $HLWM_CONFIG/local.sh ]] && source "$HLWM_CONFIG/local.sh"
+# The bundled configuration stays read-only. Per-user overrides continue to
+# live beside the user's existing configuration; never replace that tree.
+HLWM_USER_CONFIG=${XDG_CONFIG_HOME:-$HOME/.config}/herbstluftwm
+if [[ $HLWM_USER_CONFIG != "$HLWM_CONFIG" && -r $HLWM_USER_CONFIG/local.sh ]]; then
+    source "$HLWM_USER_CONFIG/local.sh"
+fi
+if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    # The session host owns this exact X server/cookie. Never discover or adopt
+    # another session when the managed display is unavailable.
+    [[ -n ${DISPLAY:-} && -n ${XAUTHORITY:-} && -n ${ERM_HLWM_SESSION_TOKEN:-} ]] || {
+        printf '%s\n' 'HLWM: managed session environment is incomplete.' >&2
+        exit 1
+    }
+    export HLWM_X11_DISPLAY=$DISPLAY
+fi
+# Repair the shell BEFORE the first WM connection. The bundled resolver emits
+# only quoted exports after it has successfully opened the intended X server.
+export ERM_HLWM_X11_RESTART_PORTALS=${ERM_HLWM_X11_RESTART_PORTALS:-1}
+export ERM_HLWM_TMUX_CLIPBOARD=${ERM_HLWM_TMUX_CLIPBOARD:-1}
+if [[ ${ERM_HLWM_FIX_AUTH:-1} == 1 ]]; then
+    if x11_exports=$("$HLWM_BIN/x11-env" resolve --shell); then
+        eval "$x11_exports"
+        unset x11_exports
+    else
+        printf '%s\n' 'HLWM: X11 validation failed; environment was not imported.' >&2
+        exit 1
+    fi
+fi
+exists herbstclient || { printf '%s\n' 'herbstclient is required' >&2; exit 1; }
+if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    hc silent new_attr string my_erm_session_ready || true
+    hc set_attr my_erm_session_ready '' || exit 1
+fi
+for module in 00-platform 10-environment 20-behaviour 30-theme 40-tags 50-keybindings 60-rules 70-monitors 80-session 90-services; do
+    [[ -r $HLWM_CONFIG/conf.d/$module.sh ]] || {
+        printf 'HLWM: required configuration module is missing: %s\n' "$module" >&2
+        exit 1
+    }
+done
+source "$HLWM_CONFIG/conf.d/00-platform.sh"
+source "$HLWM_CONFIG/conf.d/10-environment.sh"
+sync_wm_environment
+hc emit_hook reload
+hc lock || exit 1
+wm_locked=1
+unlock_wm() { if [[ $wm_locked == 1 ]]; then hc unlock; wm_locked=0; fi; }
+trap unlock_wm EXIT
+trap 'exit 1' HUP INT TERM
+hc keyunbind --all
+hc mouseunbind --all
+hc unrule -F
+for module in 20-behaviour 30-theme 40-tags 50-keybindings 60-rules 70-monitors; do
+    source "$HLWM_CONFIG/conf.d/$module.sh"
+done
+[[ -r $HLWM_CONFIG/local-post.sh ]] && source "$HLWM_CONFIG/local-post.sh"
+if [[ $HLWM_USER_CONFIG != "$HLWM_CONFIG" && -r $HLWM_USER_CONFIG/local-post.sh ]]; then
+    source "$HLWM_USER_CONFIG/local-post.sh"
+fi
+# External services must never leave repainting locked while they start.
+unlock_wm
+trap - EXIT HUP INT TERM
+# Running portal backends need their old environment replaced as well. Do this
+# after unlocking, and before other desktop services are launched.
+if [[ ${ERM_HLWM_FIX_AUTH:-1} == 1 ]]; then
+    "$HLWM_BIN/x11-env" apply >/dev/null || printf '%s\n' 'HLWM: some X11 environment targets could not be refreshed.' >&2
+fi
+# The host polls this attribute before starting ERM/tmux. It is persistent IPC,
+# so no hook can be missed; the per-login token prevents stale readiness.
+# Reloads update WM settings but never launch a second ERM instance here.
+if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    hc set_attr my_erm_session_ready "$ERM_HLWM_SESSION_TOKEN" || exit 1
+    hc emit_hook erm_session_ready "$ERM_HLWM_SESSION_TOKEN"
+fi
+source "$HLWM_CONFIG/conf.d/80-session.sh"
+source "$HLWM_CONFIG/conf.d/90-services.sh"

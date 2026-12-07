@@ -14,7 +14,8 @@ default_opts() ->
     #{detached => false, remote => false, windows_config => ?DEFAULT_YAML,
       tmux_path => "/usr/bin/tmux", tmpdir => "/tmp", min_windows => 10,
       outer_server => "outer", inner_server => "inner",
-      terminal_path => "st", terminal_args => []}.
+      terminal_path => default_terminal(), terminal_args => [], use_bundled_config => true,
+      systemd_servers => auto, systemd_run_path => "systemd-run"}.
 
 start(Server, Session) -> start(Server, Session, #{}).
 start(Server0, Session0, Opts0) ->
@@ -23,7 +24,7 @@ start(Server0, Session0, Opts0) ->
         Host = host_config(Opts),
         Ctl = case Server =:= server_name(maps:get(outer_server, Opts)) of
             true ->
-                Outer = outer_plan(Session, maps:get(Session, Host, #{}), Opts),
+                Outer = outer_plan(Session, maps:get(Session, Host, #{}), Opts, Host),
                 Inners = collect_inners([Outer]),
                 ensure_many(server_name(maps:get(inner_server, Opts)), maps:values(Inners),
                             nested_opts(Opts)),
@@ -60,17 +61,18 @@ initialize(Opts0) ->
 %% standard named server. The default resolver can adopt an existing -L server.
 connection_opts(Server0, Opts0) ->
     guarded(fun() -> {ok, connection(server_name(Server0), options(Opts0))} end).
-connection(Server, Opts) ->
+connection(Server, Opts0) ->
+    Opts = server_opts(Server, Opts0),
     Tmux = executable(maps:get(tmux_path, Opts)),
     Socket = socket_path(Server, Opts),
     Conf = case maps:find(config_file, Opts) of
         {ok, undefined} -> undefined;
         {ok, false} -> undefined;
         {ok, F} -> find_config(F, true);
-        error -> find_config(Server ++ ".conf", false)
+        error -> preferred_config(Server ++ ".conf", Server ++ ".conf", Opts)
     end,
     #{tmux_path => Tmux, socket_path => Socket, config_file => Conf,
-      windows_config => windows_config(Opts)}.
+      windows_config => windows_config(Opts), no_start_server => systemd_servers(Opts)}.
 
 attach_args(Server0, Session0, Opts0) ->
     guarded(fun() ->
@@ -79,6 +81,10 @@ attach_args(Server0, Session0, Opts0) ->
         {ok, #{executable => maps:get(tmux_path, C),
                args => connection_args(C) ++ ["attach-session", "-E", "-t", "=" ++ Session]}}
     end).
+
+%% Keep an installed/custom st first; fresh packages provide distro xterm.
+default_terminal() ->
+    case os:find_executable("st") of false -> "xterm"; _ -> "st" end.
 
 attach(Server, Session) -> attach(Server, Session, #{}).
 attach(Server, Session, Opts0) ->
@@ -137,7 +143,7 @@ ensure_one(Server, Plan, Opts) ->
     %% Local lock prevents duplicate new-window requests from simultaneous
     %% startup reconciliation and terminal-launch callbacks in the same VM.
     Result = global:trans({{?MODULE, maps:get(socket_path, C), Session}, self()},
-        fun() -> ensure_locked(C, Plan, Opts) end, [node()]),
+        fun() -> ensure_server(C, Opts), ensure_locked(C, Plan, Opts) end, [node()]),
     case Result of aborted -> fail(workspace_lock_failed); Other -> Other end.
 
 ensure_locked(C, Plan, Opts) ->
@@ -221,7 +227,8 @@ setup_session(Ctl, Session, Opts) ->
            ",bold] #S #[fg=colour238,bg=colour234,nobold]",
     _ = checked(Ctl, ["set-option", "-t", "=" ++ Session, "status-right", Right]),
     _ = checked(Ctl, ["set-option", "-t", "=" ++ Session, "status-left", Left]),
-    _ = checked(Ctl, ["set-option", "-g", "automatic-rename", "on"]),
+    %% Respect outer.conf / inner.conf. Forcing automatic-rename here used
+    %% to override the outer policy and made name-based reconciliation unstable.
     case maps:get(remote, Opts) of
         true -> ok;
         false ->
@@ -253,17 +260,17 @@ workspace_plan(Host, Opts) ->
     Names = case maps:find(sessions, Opts) of
         {ok, List} when is_list(List) -> [session_name(N) || N <- List];
         {ok, _} -> fail(invalid_session_list);
-        error -> case maps:keys(Host) of [] -> ["main"]; Ns -> lists:sort(Ns) end
+        error -> root_sessions(Host)
     end,
-    Outers = [outer_plan(N, maps:get(N, Host, #{}), Opts) || N <- lists:usort(Names)],
+    Outers = [outer_plan(N, maps:get(N, Host, #{}), Opts, Host) || N <- unique(Names)],
     #{outer => Outers, inner => collect_inners(Outers)}.
 
-outer_plan(Name, Config0, Opts) ->
+outer_plan(Name, Config0, Opts, Host) ->
     Config = as_map(Config0), Dir = directory(maps:get("start_directory", Config, "~/")),
     Windows0 = as_map(maps:get("windows", Config, #{})),
-    Windows = case maps:to_list(Windows0) of
+    Windows = case mapping_entries(Windows0) of
         [] -> [{Name, maps:with(["shell_command"], Config)}];
-        Ws -> lists:sort(Ws)
+        Ws -> Ws
     end,
     {Out, Inner} = lists:unzip([begin
         WName = window_name(W0), WC = as_map(WC0),
@@ -279,7 +286,15 @@ outer_plan(Name, Config0, Opts) ->
                    command => configured_command(DirectCommand)}, []};
             error ->
                 InnerName = session_name(maps:get("session_name", WC, WName)),
-                Leaf = leaf_plan(InnerName, IC, Opts),
+                %% tmux.py resolves an omitted outer command by the named
+                %% top-level definition. Inline nested windows may override it.
+                Base = as_map(maps:get(InnerName, Host, #{})),
+                Merged = maps:merge(Base, WC),
+                InnerConfig = case maps:is_key("start_directory", Merged) of
+                    true -> Merged;
+                    false -> Merged#{"start_directory" => Dir}
+                end,
+                Leaf = leaf_plan(InnerName, InnerConfig, Opts),
                 Command = nested_command(InnerName, Opts),
                 {#{name => WName, directory => maps:get(directory, Leaf), command => Command}, [Leaf]}
         end
@@ -290,7 +305,7 @@ outer_plan(Name, Config0, Opts) ->
 leaf_plan(Name, Config0, Opts) ->
     Config = as_map(Config0), Dir = directory(maps:get("start_directory", Config, "~/")),
     Raw = as_map(maps:get("windows", Config, #{})),
-    Ws = case maps:to_list(Raw) of
+    Ws = case mapping_entries(Raw) of
         [] -> [#{name => window_name(Name), directory => Dir,
                  command => configured_command(maps:get("shell_command", Config, undefined))}];
         Entries -> [begin
@@ -298,7 +313,7 @@ leaf_plan(Name, Config0, Opts) ->
             #{name => window_name(K),
               directory => directory(maps:get("start_directory", WC, Dir)),
               command => configured_command(maps:get("shell_command", WC, undefined))}
-        end || {K, V} <- lists:sort(Entries)]
+        end || {K, V} <- Entries]
     end,
     pad_plan(#{name => Name, directory => Dir, windows => Ws}, Opts).
 
@@ -346,8 +361,76 @@ nested_opts(Opts) ->
     case maps:find(inner_config_file, Opts) of
         {ok, F} -> O1#{config_file => F}; error -> O1
     end.
-connection_args(#{config_file := undefined, socket_path := S}) -> ["-S", S];
-connection_args(#{config_file := C, socket_path := S}) -> ["-f", C, "-S", S].
+connection_args(C) ->
+    Flags = case maps:get(no_start_server, C, false) of true -> ["-N"]; false -> [] end,
+    Config = case maps:get(config_file, C) of undefined -> []; F -> ["-f", F] end,
+    Flags ++ Config ++ ["-S", maps:get(socket_path, C)].
+
+%% Managed-login servers live in their own user-manager cgroups. A restart of
+%% erm-user must not kill them; stopping graphical-session.target at logout
+%% does stop newly owned servers. Existing sockets are adopted without mutation.
+systemd_servers(Opts) ->
+    case maps:get(systemd_servers, Opts, auto) of
+        auto -> os:getenv("ERM_MANAGED_SESSION") =:= "1";
+        true -> true;
+        false -> false;
+        _ -> fail(invalid_systemd_servers_option)
+    end.
+ensure_server(#{no_start_server := false}, _Opts) -> ok;
+ensure_server(C, Opts) ->
+    Socket = maps:get(socket_path, C),
+    Result = global:trans({{?MODULE, server_owner, Socket}, self()}, fun() ->
+        case socket_state(Socket) of
+            present -> ok;
+            absent -> start_owned_server(C, Opts)
+        end
+    end, [node()]),
+    case Result of aborted -> fail(server_owner_lock_failed); Other -> Other end.
+start_owned_server(C, Opts) ->
+    SystemdRun = executable(maps:get(systemd_run_path, Opts)),
+    Socket = maps:get(socket_path, C),
+    Digest = binary:encode_hex(crypto:hash(sha256, unicode:characters_to_binary(Socket))),
+    Unit = "erm-tmux-" ++ string:lowercase(binary_to_list(binary:part(Digest, 0, 16))),
+    Env = environment(Opts),
+    Unset = ["TMUX", "TMUX_PANE"] ++ [K || {K, false} <- Env],
+    SetEnv = ["--setenv=" ++ K ++ "=" ++ V || {K, V} <- Env, V =/= false],
+    PathEnv = case os:getenv("PATH") of false -> []; Path -> ["--setenv=PATH=" ++ Path] end,
+    Config = case maps:get(config_file, C) of undefined -> []; F -> ["-f", F] end,
+    Args = ["--user", "--quiet", "--collect", "--unit=" ++ Unit,
+            "--property=Type=exec", "--property=UMask=0077",
+            "--property=KillMode=control-group", "--property=PartOf=graphical-session.target",
+            "--property=UnsetEnvironment=" ++ string:join(Unset, " ")] ++
+           SetEnv ++ PathEnv ++ ["--", maps:get(tmux_path, C), "-D"] ++
+           Config ++ ["-S", Socket],
+    case run_owner_command(SystemdRun, Args) of
+        ok -> wait_owned_socket(Socket, erlang:monotonic_time(millisecond) + ?TIMEOUT);
+        {error, Reason} -> fail({tmux_server_owner_failed, Unit, Reason})
+    end.
+run_owner_command(Exe, Args) ->
+    Port = open_port({spawn_executable, Exe},
+                     [binary, exit_status, stderr_to_stdout, {args, Args}]),
+    try wait_owner_command(Port, erlang:monotonic_time(millisecond) + ?TIMEOUT, <<>>)
+    after try port_close(Port) catch error:badarg -> ok end end.
+wait_owner_command(_Port, _Until, Output) when byte_size(Output) > 65536 ->
+    {error, output_too_large};
+wait_owner_command(Port, Until, Output) ->
+    Remaining = max(0, Until - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {data, Chunk}} -> wait_owner_command(Port, Until, <<Output/binary, Chunk/binary>>);
+        {Port, {exit_status, 0}} -> ok;
+        {Port, {exit_status, Status}} -> {error, {exit_status, Status, Output}}
+    after Remaining -> {error, timeout}
+    end.
+wait_owned_socket(Socket, Until) ->
+    case socket_state(Socket) of
+        present -> ok;
+        absent ->
+            case erlang:monotonic_time(millisecond) >= Until of
+                true -> fail({tmux_server_owner_not_ready, Socket});
+                false -> receive after 20 -> wait_owned_socket(Socket, Until) end
+            end
+    end.
+
 
 host_config(Opts) ->
     case windows_config(Opts) of
@@ -360,9 +443,10 @@ host_config(Opts) ->
                 {ok, [D]} -> D;
                 _ -> fail(expected_one_yaml_document)
             end,
-            M = as_map(yaml_value(Document)),
+            M = as_map(ordered_yaml_value(Document)),
             Host = as_map(maps:get("windows", M, #{})),
-            maps:from_list([{session_name(K), as_map(V)} || {K, V} <- maps:to_list(Host)])
+            Entries = [{session_name(K), as_map(V)} || {K, V} <- mapping_entries(Host)],
+            (maps:from_list(Entries))#{'$erm_order' => [K || {K, _} <- Entries]}
     end.
 
 %% Only mapping-shaped lists become maps. Scalar charlists and sequences keep
@@ -384,8 +468,86 @@ windows_config(Opts) ->
     case maps:get(windows_config, Opts, ?DEFAULT_YAML) of
         undefined -> undefined;
         false -> undefined;
-        F -> find_config(F, text(F) =/= ?DEFAULT_YAML)
+        F ->
+            case text(F) =:= ?DEFAULT_YAML of
+                true -> preferred_config(F, "configs/default.yml", Opts);
+                false -> find_config(F, true)
+            end
     end.
+%% A user file always wins. Bundled files are a fallback, never copied over
+%% an existing ~/.tmux tree. An explicitly supplied missing file is an error.
+preferred_config(File, BundledRelative, Opts) ->
+    case find_config(File, false) of
+        undefined -> bundled_config(BundledRelative, Opts);
+        Found -> Found
+    end.
+bundled_config(Relative, Opts) ->
+    case maps:get(use_bundled_config, Opts, true) of
+        false -> undefined;
+        true ->
+            Base = case maps:find(bundled_config_dir, Opts) of
+                {ok, Dir} -> absolute_path(Dir);
+                error -> case code:priv_dir(erm) of
+                    {error, _} -> undefined;
+                    Priv -> filename:join(Priv, "tmux")
+                end
+            end,
+            case Base of
+                undefined -> undefined;
+                _ ->
+                    Path = filename:join(Base, Relative),
+                    case filelib:is_regular(Path) of true -> Path; false -> undefined end
+            end;
+        _ -> fail(invalid_use_bundled_config)
+    end.
+
+%% yamerl's default mapping representation retains insertion order, unlike an
+%% Erlang map. Keep that order privately so numeric window shortcuts match
+%% tmux.py. Scalar strings and the public yaml_value/1 contract are unchanged.
+ordered_yaml_value(M) when is_map(M) ->
+    ordered_yaml_value(lists:sort(maps:to_list(M)));
+ordered_yaml_value([]) -> [];
+ordered_yaml_value(L) when is_list(L) ->
+    case lists:all(fun({_, _}) -> true; (_) -> false end, L) of
+        true ->
+            Pairs = [{text(K), ordered_yaml_value(V)} || {K, V} <- L],
+            (maps:from_list(Pairs))#{'$erm_order' => [K || {K, _} <- Pairs]};
+        false -> [ordered_yaml_value(V) || V <- L]
+    end;
+ordered_yaml_value(V) -> yaml_value(V).
+mapping_entries(M) ->
+    Keys = maps:get('$erm_order', M, lists:sort(maps:keys(M))),
+    [{K, maps:get(K, M)} || K <- unique(Keys), K =/= '$erm_order', maps:is_key(K, M)].
+unique(Names) ->
+    lists:reverse(lists:foldl(fun(N, Acc) ->
+        case lists:member(N, Acc) of true -> Acc; false -> [N | Acc] end
+    end, [], Names)).
+root_sessions(Host) ->
+    Names = [K || {K, _} <- mapping_entries(Host)],
+    Referenced = lists:append([begin
+        Windows = as_map(maps:get("windows", Config, #{})),
+        [session_name(maps:get("session_name", as_map(W), K))
+         || {K, W} <- mapping_entries(Windows),
+            not maps:is_key("shell_command", as_map(W)),
+            session_name(maps:get("session_name", as_map(W), K)) =/= ParentName]
+    end || {ParentName, Config} <- mapping_entries(Host)]),
+    case [N || N <- Names, not lists:member(N, Referenced)] of
+        [] when Names =:= [] -> ["main"];
+        [] -> fail(cyclic_workspace_roots);
+        Roots -> Roots
+    end.
+
+%% The same options work for public inner queries and nested attachments;
+%% config_file/socket_path always describe the outer side of the pair.
+server_opts(Server, Opts) ->
+    Outer = server_name(maps:get(outer_server, Opts)),
+    Inner = server_name(maps:get(inner_server, Opts)),
+    case Outer =:= Inner of true -> fail(identical_tmux_servers); false -> ok end,
+    case Server =:= Inner of
+        true -> nested_opts(Opts);
+        false -> Opts
+    end.
+
 find_config(F0, Required) ->
     F = expand(text(F0)), Base = filename:basename(F),
     %% Search order is intentionally the existing launcher's order.
@@ -410,18 +572,48 @@ socket_path(Server, Opts) ->
                     Base = case os:getenv("TMUX_TMPDIR") of
                         false -> "/tmp"; [] -> "/tmp"; B -> absolute_path(B)
                     end,
-                    Named = filename:join([Base, "tmux-" ++ integer_to_list(uid()), Server]),
-                    select_socket(Custom, socket_state(Custom), {Named, socket_state(Named)})
+                    Private = filename:join(Base, "tmux-" ++ integer_to_list(uid())),
+                    ensure_private_directory(Private),
+                    Named = filename:join(Private, Server),
+                    select_socket(Custom, legacy_socket_state(Custom), {Named, socket_state(Named)})
             end
     end.
 select_socket(Custom, present, {_Named, absent}) -> Custom;
 select_socket(_Custom, absent, {Named, present}) -> Named;
-select_socket(Custom, absent, {_Named, absent}) -> Custom;
+select_socket(_Custom, absent, {Named, absent}) -> Named;
 select_socket(Custom, present, {Named, present}) ->
     case same_file(Custom, Named) of
         true -> Custom;
         false -> fail({ambiguous_tmux_servers, Custom, Named})
     end.
+%% Legacy /tmp sockets are shared names. Another Unix account's legacy
+%% server must not prevent this user's login, and must never be adopted.
+legacy_socket_state(Path) ->
+    case file:read_link_info(Path) of
+        {ok, #file_info{uid = Owner}} ->
+            case Owner =:= uid() of true -> socket_state(Path); false -> absent end;
+        _ -> socket_state(Path)
+    end.
+ensure_private_directory(Path) ->
+    case file:make_dir(Path) of
+        ok ->
+            case file:change_mode(Path, 8#700) of
+                ok -> verify_private_directory(Path);
+                {error, Reason} -> fail({tmux_directory_unavailable, Path, Reason})
+            end;
+        {error, eexist} -> verify_private_directory(Path);
+        {error, Reason} -> fail({tmux_directory_unavailable, Path, Reason})
+    end.
+verify_private_directory(Path) ->
+    case file:read_link_info(Path) of
+        {ok, #file_info{type = directory, uid = Owner, mode = Mode}} ->
+            case Owner =:= uid() andalso (Mode band 8#077) =:= 0 of
+                true -> ok;
+                false -> fail({unsafe_tmux_directory, Path})
+            end;
+        _ -> fail({unsafe_tmux_directory, Path})
+    end.
+
 same_file(A, B) ->
     {ok, IA} = file:read_file_info(A), {ok, IB} = file:read_file_info(B),
     IA#file_info.inode =:= IB#file_info.inode andalso

@@ -1,0 +1,17 @@
+# Used only when the user's tmuxpy YAML is absent.
+# Existing ~/.tmux/configs/default.yml always takes precedence.
+windows:
+  term0:
+    windows:
+      system: {}
+  term1:
+    windows:
+      dev: {}
+      bdd: {}
+      home: {}
+      doco: {}
+  term2:
+    windows:
+      local: {}
+      staging: {}
+      prod: {}

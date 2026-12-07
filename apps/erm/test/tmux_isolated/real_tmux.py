@@ -24,8 +24,8 @@ def main():
         root = Path(directory)
         home = root / "home"
         (home / ".tmux").mkdir(parents=True)
-        for name in ["inner", "outer"]:
-            (home / ".tmux" / (name + ".conf")).write_text("# isolated integration\n")
+        for name, prefix in [("inner", "C-w"), ("outer", "C-q")]:
+            (home / ".tmux" / (name + ".conf")).write_text("set -g prefix " + prefix + "\n")
         yaml = root / "workspaces.yml"
         yaml.write_text("windows:\n  main:\n    windows:\n      code:\n"
                         "        windows:\n          shell:\n            shell_command: 'sleep 120'\n")
@@ -55,7 +55,33 @@ def main():
             initialize()
             after = [windows(endpoint, session) for endpoint, session in zip(endpoints, ["code", "main"])]
             assert before == after, (before, after)
-            print("PASS real tmux: actual ERM initializes nested sessions and reuses window IDs.")
+            for endpoint, prefix in zip(endpoints, ["C-w", "C-q"]):
+                result = subprocess.run([binary, "-S", endpoint, "show-options", "-gv", "prefix"],
+                                        env=env, check=True, capture_output=True, text=True, timeout=10)
+                assert result.stdout.strip() == prefix, result.stdout
+            print("PASS real tmux: user configs, nested sessions and unchanged window IDs.")
+            # A fresh server is needed to exercise -f fallback selection; tmux
+            # intentionally does not reload server config when a client attaches.
+            for name in ["inner", "outer"]:
+                (home / ".tmux" / (name + ".conf")).unlink()
+            bundled_root = root / "bundled"
+            bundled_root.mkdir()
+            bundle = Path(__file__).resolve().parents[2] / "priv/tmux"
+            options.update(tmpdir=str(bundled_root), bundled_config_dir=str(bundle))
+            bundled_endpoints = [str(bundled_root / ("tmux_" + name + "_socket"))
+                                 for name in ["inner", "outer"]]
+            endpoints.extend(bundled_endpoints)
+            initialize()
+            for endpoint, side, prefix, position in zip(
+                    bundled_endpoints, ["inner", "outer"], ["C-a", "C-b"], ["bottom", "top"]):
+                # Surface parser errors from the bundled common/config files.
+                subprocess.run([binary, "-S", endpoint, "source-file", str(bundle / (side + ".conf"))],
+                               env=env, check=True, capture_output=True, text=True, timeout=10)
+                for option, expected in [("prefix", prefix), ("status-position", position)]:
+                    result = subprocess.run([binary, "-S", endpoint, "show-options", "-gv", option],
+                                            env=env, check=True, capture_output=True, text=True, timeout=10)
+                    assert result.stdout.strip() == expected, (side, option, result.stdout)
+            print("PASS real tmux: bundled configs parse and preserve distinct inner/outer controls.")
         finally:
             for endpoint in endpoints:
                 subprocess.run([binary, "-S", endpoint, "kill-server"], env=env,

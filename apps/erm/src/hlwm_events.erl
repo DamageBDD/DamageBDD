@@ -441,8 +441,7 @@ launch_terminal(Name, Opts, Env) ->
         {ok, Ctl} ->
             try
                 TerminalOpts = Opts#{environment => Env,
-                    terminal_args => ["-f", "Hack:size=12", "-T", Name,
-                                      "-t", Name, "-c", Name] ++
+                    terminal_args => terminal_window_args(Name, Opts) ++
                                      maps:get(terminal_args, Opts)},
                 case tmux_py:attach(Server, Name, TerminalOpts) of
                     {ok, Port} when is_port(Port) -> {ok, Port};
@@ -451,6 +450,15 @@ launch_terminal(Name, Opts, Env) ->
             after tmux_control:stop(Ctl) end;
         Error -> Error
     end.
+terminal_window_args(Name, Opts) ->
+    case filename:basename(to_list(maps:get(terminal_path, Opts))) of
+        "xterm" -> ["-fa", "Hack", "-fs", "12", "-T", Name,
+                    "-name", Name, "-class", Name];
+        "uxterm" -> ["-fa", "Hack", "-fs", "12", "-T", Name,
+                     "-name", Name, "-class", Name];
+        _ -> ["-f", "Hack:size=12", "-T", Name, "-t", Name, "-c", Name]
+    end.
+
 to_list(B) when is_binary(B) -> unicode:characters_to_list(B);
 to_list(A) when is_atom(A) -> atom_to_list(A);
 to_list(L) when is_list(L) -> L.

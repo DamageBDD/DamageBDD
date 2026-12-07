@@ -1,118 +1,171 @@
-%%%-------------------------------------------------------------------
 %%% Xorg lifecycle without startx/xinit shell wrappers.
-%%%-------------------------------------------------------------------
 -module(erm_dm_xorg).
 
--export([start_user_display/0, start_greeter_display/0]).
+-include_lib("kernel/include/file.hrl").
+-export([start_user_display/0, start_greeter_display/0, cleanup/1]).
 
-start_user_display() -> start(display_number(), "erm-x11.auth").
-start_greeter_display() -> start(display_number(), "erm-greeter-x11.auth").
+start_user_display() -> start(display_number(), "erm-x11-").
+start_greeter_display() -> start(display_number(), "erm-greeter-x11-").
 
-start(N, AuthName) ->
-    case {os:find_executable("Xorg"), os:find_executable("xauth")} of
-        {false, _} ->
-            {error, xorg_not_found};
-        {_, false} ->
-            {error, xauth_not_found};
-        {Xorg, Xauth} ->
-            Display = ":" ++ integer_to_list(N),
-            case runtime_dir() of
-                {ok, Runtime} ->
-                    XA = filename:join(Runtime, AuthName),
-                    ok = ensure_private_file(XA),
-                    Cookie = hex_cookie(crypto:strong_rand_bytes(16)),
-                    case run(Xauth, ["-f", XA, "add", Display, ".", Cookie], 3000) of
-                        {ok, _} ->
-                            Args = [
-                                Display, "-auth", XA, "-nolisten", "tcp", "-keeptty" | vt_args()
-                            ],
-                            Port = open_port({spawn_executable, Xorg}, [
-                                binary, exit_status, stderr_to_stdout, {args, Args}
-                            ]),
-                            case wait_socket(N, Port, 10000) of
-                                ok ->
-                                    {ok, #{
-                                        port => Port,
-                                        display => list_to_binary(Display),
-                                        xauthority => list_to_binary(XA)
-                                    }};
-                                Error ->
-                                    _ =
-                                        try
-                                            port_close(Port)
-                                        catch
-                                            _:_ -> ok
-                                        end,
-                                    file:delete(XA),
-                                    Error
-                            end;
-                        Error ->
-                            file:delete(XA),
-                            Error
-                    end;
-                Error ->
-                    Error
+start(N, Prefix) when is_integer(N), N >= 0, N =< 65535 ->
+    case {launcher(), os:find_executable("xauth"),
+          os:find_executable("xdpyinfo")} of
+        {{error, _} = Error, _, _} -> Error;
+        {_, false, _} -> {error, xauth_not_found};
+        {_, _, false} -> {error, xdpyinfo_not_found};
+        {{ok, Launcher}, Xauth, Probe} ->
+            case file:read_link_info(socket_path(N)) of
+                {error, enoent} -> prepare(N, Prefix, Launcher, Xauth, Probe);
+                {ok, _} -> {error, {display_in_use, N}};
+                {error, Reason} -> {error, {display_socket, Reason}}
             end
+    end;
+start(_, _) -> {error, invalid_display_number}.
+
+launcher() ->
+    case erm_dm_config:get(xorg_launcher, broker) of
+        broker ->
+            Helper = erm_dm_config:get(tty_helper, default_tty_helper()),
+            case {os:getenv("ERM_DM_TTY_SOCKET"), filelib:is_regular(Helper)} of
+                {false, _} -> {error, tty_owner_required};
+                {"", _} -> {error, tty_owner_required};
+                {_, false} -> {error, tty_helper_missing};
+                {_, true} -> {ok, {broker, Helper}}
+            end;
+        direct ->
+            %% Isolated command-process tests only. Ordinary Erlang ports may
+            %% call setsid(), losing the controlling VT needed by rootless Xorg.
+            case os:find_executable("Xorg") of
+                false -> {error, xorg_not_found};
+                Path -> {ok, {direct, Path}}
+            end;
+        _ -> {error, invalid_xorg_launcher}
+    end.
+
+default_tty_helper() ->
+    case code:priv_dir(erm) of
+        {error, _} -> "apps/erm/priv/erm_tty_owner";
+        Dir -> filename:join(Dir, "erm_tty_owner")
+    end.
+
+prepare(N, Prefix, Xorg, Xauth, Probe) ->
+    case private_authority(Prefix) of
+        {ok, XA} ->
+            Display = ":" ++ integer_to_list(N),
+            Cookie = hex(crypto:strong_rand_bytes(16)),
+            %% Keep the cookie out of process listings and diagnostic argv.
+            Input = iolist_to_binary(["add ", Display, " . ", Cookie, "\nexit\n"]),
+            case erm_dm_ops:run(Xauth, ["-q", "-f", XA], 3000, #{input => Input}) of
+                {ok, _} -> launch(N, Display, XA, Xorg, Probe);
+                _ -> cleanup(XA), {error, xauthority_setup_failed}
+            end;
+        Error -> Error
+    end.
+
+launch(N, Display, XA, {Mode, Executable}, Probe) ->
+    try
+        Args = launcher_args(Mode, Display, XA),
+        Port = open_port({spawn_executable, Executable},
+                        [binary, exit_status, stderr_to_stdout, {args, Args}]),
+        Deadline = erlang:monotonic_time(millisecond) +
+                   erm_dm_config:get(xorg_timeout_ms, 15000),
+        case wait_display(N, Port, Display, XA, Probe, Deadline) of
+            ok ->
+                {ok, #{port => Port, display => list_to_binary(Display),
+                       xauthority => list_to_binary(XA)}};
+            Error ->
+                erm_dm_ops:stop_port(Port), cleanup(XA), Error
+        end
+    catch
+        error:Reason -> cleanup(XA), {error, {xorg_launch_failed, Reason}}
+    end.
+
+launcher_args(broker, Display, XA) ->
+    %% The pre-BEAM tty owner forks Xorg inside the original greetd terminal
+    %% session. This client is only its control/log channel; closing it reaps X.
+    ["--xorg", Display, XA, vt_number()];
+launcher_args(direct, Display, XA) ->
+    [Display, "-auth", XA, "-nolisten", "tcp", "-keeptty", "vt" ++ vt_number()].
+
+private_authority(Prefix) ->
+    case runtime_dir() of
+        {ok, Runtime} ->
+            Dir = filename:join(Runtime, Prefix ++ hex(crypto:strong_rand_bytes(12))),
+            case file:make_dir(Dir) of
+                ok ->
+                    case file:change_mode(Dir, 8#700) of
+                        ok -> create_file(filename:join(Dir, "Xauthority"));
+                        Error -> file:del_dir(Dir), Error
+                    end;
+                Error -> Error
+            end;
+        Error -> Error
+    end.
+
+create_file(Path) ->
+    case file:open(Path, [write, binary, raw, exclusive]) of
+        {ok, File} ->
+            ok = file:close(File),
+            case file:change_mode(Path, 8#600) of
+                ok -> {ok, Path};
+                Error -> cleanup(Path), Error
+            end;
+        Error -> file:del_dir(filename:dirname(Path)), Error
     end.
 
 runtime_dir() ->
     case os:getenv("XDG_RUNTIME_DIR") of
-        false ->
-            {error, xdg_runtime_dir_missing};
+        false -> {error, xdg_runtime_dir_missing};
         Dir ->
-            case filelib:is_dir(Dir) of
-                true -> {ok, Dir};
-                false -> {error, invalid_xdg_runtime_dir}
+            %% Refuse shared, symlinked, or foreign runtime directories.
+            case {filename:pathtype(Dir), file:read_link_info(Dir),
+                  file:read_file_info("/proc/self")} of
+                {absolute, {ok, #file_info{type = directory, uid = Uid, mode = Mode}},
+                 {ok, #file_info{uid = Uid}}} when Mode band 8#077 =:= 0 ->
+                    {ok, Dir};
+                _ -> {error, invalid_xdg_runtime_dir}
             end
     end.
 
-ensure_private_file(Path) ->
-    case file:write_file(Path, <<>>, [write, binary, raw]) of
-        ok -> file:change_mode(Path, 8#600);
-        Error -> Error
-    end.
-
-vt_args() ->
+vt_number() ->
     case os:getenv("XDG_VTNR") of
-        false -> [];
-        V -> ["vt" ++ V]
+        false -> error(missing_vt);
+        Value ->
+            try list_to_integer(Value) of
+                N when N > 0, N =< 63 -> integer_to_list(N);
+                _ -> error(invalid_vt)
+            catch error:badarg -> error(invalid_vt) end
     end.
 
-display_number() ->
-    Config = application:get_env(erm, display_manager, []),
-    proplists:get_value(display_number, Config, 0).
+display_number() -> erm_dm_config:get(display_number, 0).
+socket_path(N) -> filename:join("/tmp/.X11-unix", "X" ++ integer_to_list(N)).
 
-wait_socket(_N, _Port, Remaining) when Remaining =< 0 -> {error, xorg_start_timeout};
-wait_socket(N, Port, Remaining) ->
-    receive
-        {Port, {exit_status, Status}} -> {error, {xorg_exit, Status}};
-        {Port, {data, _}} -> wait_socket(N, Port, Remaining)
-    after 50 ->
-        Sock = filename:join("/tmp/.X11-unix", "X" ++ integer_to_list(N)),
-        case file:read_link_info(Sock) of
-            {ok, _} -> ok;
-            _ -> wait_socket(N, Port, Remaining - 50)
-        end
+wait_display(N, Port, Display, XA, Probe, Deadline) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    case Remaining =< 0 of
+        true -> {error, xorg_start_timeout};
+        false ->
+            receive
+                {Port, {exit_status, Status}} -> {error, {xorg_exit, Status}};
+                {'EXIT', Port, Reason} -> {error, {xorg_exit, Reason}};
+                {Port, {data, _}} -> wait_display(N, Port, Display, XA, Probe, Deadline)
+            after 50 ->
+                case file:read_link_info(socket_path(N)) of
+                    {ok, #file_info{type = other}} ->
+                        case erm_dm_ops:run(Probe, ["-display", Display], min(1000, Remaining),
+                                           #{env => [{"DISPLAY", Display}, {"XAUTHORITY", XA}]}) of
+                            {ok, _} -> ok;
+                            _ -> wait_display(N, Port, Display, XA, Probe, Deadline)
+                        end;
+                    _ -> wait_display(N, Port, Display, XA, Probe, Deadline)
+                end
+            end
     end.
 
-run(Exec, Args, Timeout) ->
-    collect(
-        open_port({spawn_executable, Exec}, [binary, exit_status, stderr_to_stdout, {args, Args}]),
-        <<>>,
-        Timeout
-    ).
-collect(P, A, T) ->
-    receive
-        {P, {data, D}} -> collect(P, <<A/binary, D/binary>>, T);
-        {P, {exit_status, 0}} -> {ok, A};
-        {P, {exit_status, S}} -> {error, {exit_status, S}}
-    after T ->
-        _ =
-            try
-                port_close(P)
-            catch
-                _:_ -> ok
-            end,
-        {error, timeout}
-    end.
-hex_cookie(Bin) -> lists:flatten([io_lib:format("~2.16.0b", [B]) || <<B>> <= Bin]).
+cleanup(undefined) -> ok;
+cleanup(XA) when is_binary(XA) -> cleanup(binary_to_list(XA));
+cleanup(XA) ->
+    _ = file:delete(XA),
+    _ = file:del_dir(filename:dirname(XA)),
+    ok.
+hex(Bin) -> lists:flatten([io_lib:format("~2.16.0b", [B]) || <<B>> <= Bin]).

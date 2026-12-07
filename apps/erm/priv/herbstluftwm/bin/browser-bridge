@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Local-only WebExtension native messaging host for the HLWM window index."""
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import signal
+import stat
+import struct
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+HOST_NAME = 'org.erm.hlwm_window_search'
+MAX_MESSAGE = 8 * 1024 * 1024
+MAX_TABS = 200
+MAX_TEXT = 16000
+MAX_TOTAL_TEXT = 800000
+
+
+def runtime_dir():
+    display = re.sub(r'[^A-Za-z0-9_.-]', '_', os.environ.get('DISPLAY', 'default'))
+    override = os.environ.get('HLWM_RUNTIME_DIR')
+    if override:
+        return Path(override).expanduser()
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    return Path(runtime) / ('herbstluftwm-' + display) if runtime else Path('/tmp') / ('hlwm-%s-%s' % (os.getuid(), display))
+
+
+def private_directory(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError('Runtime directory must be an owned directory, not a symlink')
+    path.chmod(0o700)
+    return path
+
+
+def atomic_json(path, data):
+    fd, temporary = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, ensure_ascii=False, separators=(',', ':'))
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def read_exact(stream, size):
+    chunks = bytearray()
+    while len(chunks) < size:
+        piece = stream.read(size - len(chunks))
+        if not piece:
+            if chunks:
+                raise EOFError('Truncated native message')
+            return None
+        chunks.extend(piece)
+    return bytes(chunks)
+
+
+def read_message(stream):
+    header = read_exact(stream, 4)
+    if header is None:
+        return None
+    size = struct.unpack('=I', header)[0]
+    if size < 2 or size > MAX_MESSAGE:
+        raise ValueError('Native message exceeds limit')
+    payload = read_exact(stream, size)
+    if payload is None:
+        raise EOFError('Truncated native message')
+    result = json.loads(payload.decode('utf-8'))
+    if not isinstance(result, dict):
+        raise ValueError('Native message must be an object')
+    return result
+
+
+def write_message(stream, message):
+    data = json.dumps(message, separators=(',', ':')).encode('utf-8')
+    stream.write(struct.pack('=I', len(data)))
+    stream.write(data)
+    stream.flush()
+
+
+def integer(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def text(value, maximum):
+    return value[:maximum] if isinstance(value, str) else ''
+
+
+def sanitize_snapshot(message, session, now=None):
+    now = time.time() if now is None else now
+    browser = message.get('browser')
+    if browser not in ('firefox', 'chromium') or not isinstance(message.get('tabs'), list):
+        raise ValueError('Invalid browser snapshot')
+    tabs, seen, remaining = [], set(), MAX_TOTAL_TEXT
+    for item in message['tabs'][:MAX_TABS]:
+        if not isinstance(item, dict) or item.get('incognito'):
+            continue
+        tab_id, window_id = item.get('id'), item.get('window_id')
+        url = text(item.get('url'), 8192)
+        if not integer(tab_id) or not integer(window_id) or tab_id in seen or not re.match(r'^https?://', url, re.I):
+            continue
+        seen.add(tab_id)
+        body = text(item.get('text'), min(MAX_TEXT, remaining))
+        remaining -= len(body)
+        tab = {'id': tab_id, 'window_id': window_id, 'url': url,
+               'title': text(item.get('title'), 2048), 'window_title': text(item.get('window_title'), 2048),
+               'active': bool(item.get('active')), 'text': body}
+        for field in ('last_accessed', 'text_updated'):
+            value = item.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= now + 60:
+                tab[field] = value
+        tabs.append(tab)
+    return {'version': 1, 'session': session, 'browser': browser, 'updated': now, 'tabs': tabs}
+
+
+def read_command(path, known_tabs, now=None):
+    now = time.time() if now is None else now
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+        info = os.fstat(handle.fileno())
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError('Invalid activation file')
+        data = json.load(handle)
+    if not isinstance(data, dict) or data.get('type') != 'activate':
+        raise ValueError('Invalid activation command')
+    created = data.get('created')
+    if not isinstance(created, (int, float)) or isinstance(created, bool) or not 0 <= now - created < 30:
+        raise ValueError('Expired activation command')
+    tab_id, window_id = data.get('tab_id'), data.get('window_id')
+    if not integer(tab_id) or not integer(window_id) or (tab_id, window_id) not in known_tabs:
+        raise ValueError('Activation target is not in current snapshot')
+    return {'type': 'activate', 'tab_id': tab_id, 'window_id': window_id}
+
+
+def main():
+    os.umask(0o077)
+    root = private_directory(runtime_dir())
+    directory = private_directory(root / 'browser')
+    commands = private_directory(directory / 'commands')
+    session = uuid.uuid4().hex
+    destination = directory / (session + '.json')
+    messages = queue.Queue(maxsize=4)
+    stopped = threading.Event()
+    def reader():
+        try:
+            while not stopped.is_set():
+                message = read_message(sys.stdin.buffer)
+                messages.put(message)
+                if message is None:
+                    return
+        except (OSError, ValueError, EOFError, UnicodeError) as exc:
+            messages.put(exc)
+    def stop(*_):
+        stopped.set()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    threading.Thread(target=reader, daemon=True).start()
+    known_tabs = set()
+    write_message(sys.stdout.buffer, {'type': 'ready', 'session': session})
+    try:
+        while not stopped.is_set():
+            try:
+                message = messages.get(timeout=0.25)
+                if message is None or isinstance(message, Exception):
+                    break
+                if message.get('type') == 'snapshot':
+                    snapshot = sanitize_snapshot(message, session)
+                    atomic_json(destination, snapshot)
+                    known_tabs = {(t['id'], t['window_id']) for t in snapshot['tabs']}
+            except queue.Empty:
+                pass
+            except ValueError:
+                continue
+            for path in commands.glob(session + '-*.json'):
+                try:
+                    write_message(sys.stdout.buffer, read_command(path, known_tabs))
+                except (OSError, ValueError, UnicodeError):
+                    pass
+                finally:
+                    path.unlink(missing_ok=True)
+    finally:
+        stopped.set()
+        destination.unlink(missing_ok=True)
+        for path in commands.glob(session + '-*.json'):
+            path.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        print('hlwm browser bridge: ' + str(exc), file=sys.stderr)
+        sys.exit(1)

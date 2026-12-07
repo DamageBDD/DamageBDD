@@ -1,6 +1,19 @@
 #!/usr/bin/env python3
-"""No windows; idle remains open until its owning Erlang port closes."""
+"""Recording peer: no real windows or X server; never executes commands."""
+import json
+import os
+from pathlib import Path
 import sys
 
-if "--idle" in sys.argv:
+args = sys.argv[1:]
+if os.environ.get("TMUX_HC_FIXTURE_LOG"):
+    with open(os.environ["TMUX_HC_FIXTURE_LOG"], "a") as output:
+        output.write(json.dumps(args) + "\n")
+if "--idle" in args:
     sys.stdin.read()
+elif args == ["get_attr", "my_erm_session_ready"]:
+    marker = os.environ.get("TMUX_HC_FIXTURE_MARKER")
+    if marker and Path(marker).is_file():
+        print(Path(marker).read_text().strip())
+    else:
+        sys.exit(1)

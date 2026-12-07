@@ -136,15 +136,14 @@ display_manager_specs() ->
                 }
             ];
         session_host ->
-            SessionId = maps:get(default_session, Config, <<"herbstluftwm">>),
             [
                 #{
-                    id => erm_dm_session_host,
-                    start => {erm_dm_session_host, start_link, [SessionId]},
-                    restart => transient,
+                    id => erm_dm_sup,
+                    start => {erm_dm_sup, start_link, [session_host]},
+                    restart => temporary,
                     shutdown => 15000,
-                    type => worker,
-                    modules => [erm_dm_session_host]
+                    type => supervisor,
+                    modules => [erm_dm_sup]
                 }
             ];
         Invalid ->

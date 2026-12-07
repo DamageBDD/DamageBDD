@@ -1,0 +1,5 @@
+-module(gtkgs).
+-export([server/0, create_tree/2, config/2]).
+server() -> fake.
+create_tree(fake, _Tree) -> {ok, [fake_window]}.
+config(_Name, _Options) -> ok.

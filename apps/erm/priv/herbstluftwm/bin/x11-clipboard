@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""tmux/X11 clipboard bridge with validated credentials and detached owner I/O."""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MAX_BYTES = 32 * 1024 * 1024
+TIMEOUT = 5
+
+
+def load_engine():
+    path = Path(__file__).resolve().with_name('x11-env')
+    loader = importlib.machinery.SourceFileLoader('hlwm_x11_clipboard_engine', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def validated_environment(environ=None, resolver_factory=None):
+    inherited = dict(os.environ if environ is None else environ)
+    engine = load_engine()
+    factory = engine.Resolver if resolver_factory is None else resolver_factory
+    resolved = factory(environ=inherited).resolve()
+    result = dict(inherited, **resolved)
+    for key in engine.X_KEYS:
+        if key not in resolved:
+            result.pop(key, None)
+    return result
+
+
+def require_command(command, env):
+    if not shutil.which(command, path=env.get('PATH')):
+        raise RuntimeError(f'{command} is required but was not found in PATH')
+
+
+def run_binary(argv, env, data=None, output=False, popen=None):
+    """Never leave the xclip owner holding a tmux stdout/stderr pipe.
+
+    xclip's default silent mode forks the owner after taking stdin. The parent
+    exits, while the owner retains the selection for later repeated pastes.
+    Temporary regular files deliberately replace inherited job pipes.
+    """
+    popen = subprocess.Popen if popen is None else popen
+    with tempfile.TemporaryFile() as errors, tempfile.TemporaryFile() as captured:
+        try:
+            with popen(argv, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                       stdout=captured if output else subprocess.DEVNULL, stderr=errors) as process:
+                try:
+                    process.communicate(input=data, timeout=TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise RuntimeError(Path(argv[0]).name + ' timed out')
+                if process.returncode:
+                    errors.seek(0)
+                    detail = errors.read(8192).decode('utf-8', 'replace').strip()
+                    raise RuntimeError(f'{Path(argv[0]).name} exited {process.returncode}' + (': ' + detail if detail else ''))
+        except FileNotFoundError:
+            raise RuntimeError(Path(argv[0]).name + ' was not found')
+        if output:
+            captured.seek(0)
+            value = captured.read(MAX_BYTES + 1)
+            if len(value) > MAX_BYTES:
+                raise RuntimeError('Clipboard/buffer exceeds the 32 MiB limit')
+            return value
+    return b''
+
+
+def tmux_prefix(env):
+    tmux = env.get('TMUX', '')
+    socket = tmux.split(',', 1)[0] if tmux else ''
+    return ['tmux', '-S', socket] if socket else ['tmux']
+
+
+def copy_data(data, env, runner=run_binary):
+    if len(data) > MAX_BYTES:
+        raise RuntimeError('Clipboard input exceeds the 32 MiB limit')
+    require_command('xclip', env)
+    # Do not use -loops 1: the owner must support repeated paste requests.
+    runner(['xclip', '-selection', 'clipboard', '-in'], env, data=data)
+
+
+def buffer_data(env, buffer=None, runner=run_binary):
+    require_command('tmux', env)
+    argv = tmux_prefix(env) + ['save-buffer']
+    if buffer is not None:
+        argv += ['-b', buffer]
+    return runner(argv + ['-'], env, output=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('copy', help='Copy stdin bytes to the X11 CLIPBOARD selection')
+    buffer = commands.add_parser('buffer', help='Copy the current tmux paste buffer')
+    buffer.add_argument('--buffer', help='Explicit tmux buffer name')
+    commands.add_parser('paste', help='Write the X11 CLIPBOARD bytes to stdout')
+    commands.add_parser('check', help='Validate X11 and show diagnostics without changing the clipboard')
+    args = parser.parse_args(argv)
+    # Test the actual pair at execution time, even when tmux's job environment
+    # was created before the interactive shell or manager was repaired.
+    env = validated_environment()
+    require_command('xclip', env)
+    if args.command == 'check':
+        print('X11 connection validated')
+        print('DISPLAY=' + env['DISPLAY'])
+        print('XAUTHORITY=' + env['XAUTHORITY'])
+        print('xclip=' + shutil.which('xclip', path=env.get('PATH')))
+        return 0
+    if args.command == 'paste':
+        value = run_binary(['xclip', '-selection', 'clipboard', '-out'], env, output=True)
+        sys.stdout.buffer.write(value)
+        return 0
+    if args.command == 'buffer':
+        value = buffer_data(env, args.buffer)
+    else:
+        value = sys.stdin.buffer.read(MAX_BYTES + 1)
+    copy_data(value, env)
+    return 0
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError) as error:
+        print('x11-clipboard: ' + str(error), file=sys.stderr)
+        sys.exit(1)

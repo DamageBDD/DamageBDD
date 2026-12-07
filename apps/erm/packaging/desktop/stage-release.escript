@@ -1,0 +1,98 @@
+#!/usr/bin/env escript
+%%! -noshell
+%% Add launch assets after relx, without replacing the parent build profile.
+main([Release0, Source0]) ->
+    try
+        Release = filename:absname(Release0),
+        Source = filename:absname(Source0),
+        {ok, Data} = file:read_file(filename:join([Release, "releases", "start_erl.data"])),
+        [Erts, Vsn] = string:lexemes(binary_to_list(Data), " \t\r\n"),
+        true = safe_component(Erts), true = safe_component(Vsn),
+        required(filename:join([Release, "releases", Vsn, "start_clean.boot"])),
+        clean_boot(Release, Vsn),
+        required(filename:join([Release, "erts-" ++ Erts, "bin", "erlexec"])),
+        required(filename:join([Release, "bin", "erm-user"])),
+        required(filename:join([Release, "share", "erm-user", "systemd", "user", "erm-user.service"])),
+        [Erm] = filelib:wildcard(filename:join([Release, "lib", "erm-*", "ebin", "erm.app"])),
+        Ebin = filename:dirname(Erm),
+        Priv = filename:join(filename:dirname(Ebin), "priv"),
+        lists:foreach(fun(M) -> required(filename:join(Ebin, M ++ ".beam")) end,
+            ["erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py"]),
+        required(filename:join(Priv, "erm_greetd_auth")),
+        required(filename:join(Priv, "erm_tty_owner")),
+        required(filename:join([Priv, "bin", "gtknode4"])),
+        required(filename:join([Priv, "herbstluftwm", "autostart"])),
+        required(filename:join([Priv, "tmux", "outer.conf"])),
+        verify_yamerl(Release, Vsn),
+        Package = filename:join([Source, "apps", "erm", "packaging"]),
+        Desktop = filename:join(Package, "desktop"),
+        UserPackage = filename:join(Package, "userspace"),
+        Share = filename:join([Release, "share", "erm-desktop"]),
+        UserShare = filename:join([Release, "share", "erm-user"]),
+        lists:foreach(fun(Name) -> copy(filename:join(Desktop, Name),
+            filename:join(Share, Name), 8#755) end,
+            ["install.sh", "erm_greeter", "erm_session"]),
+        copy(filename:join(Desktop, "erm-desktop"), filename:join([Release,"bin","erm-desktop"]), 8#755),
+        lists:foreach(fun(Name) -> copy(filename:join(Desktop, Name),
+            filename:join([Release,"bin",Name]), 8#755) end,
+            ["erm-setup", "erm-login-manager"]),
+        lists:foreach(fun(Name) -> copy(filename:join(UserPackage, Name),
+            filename:join([Release,"bin",Name]), 8#755) end,
+            ["erm-user", "erm-session", "erm-session-ready"]),
+        copy(filename:join(UserPackage,"install.sh"), filename:join(UserShare,"install.sh"), 8#755),
+        copy(filename:join(UserPackage,"erm-user.service"),
+            filename:join([UserShare,"systemd","user","erm-user.service"]), 8#644),
+        lists:foreach(fun(Name) -> copy(filename:join(UserPackage,Name),
+            filename:join(UserShare,Name),8#644) end,
+            ["erm-autostart.desktop", "erm-herbstluftwm.desktop"]),
+        copy(filename:join([Desktop,"postinst.d","40-erm-setup.sh"]),
+            filename:join([Share,"postinst.d","40-erm-setup.sh"]), 8#755),
+        copy(filename:join(Priv, "erm_tty_owner"), filename:join([Release,"bin","erm-tty-owner"]), 8#755),
+        lists:foreach(fun(Name) -> copy(filename:join([Package,"sysconfig",Name]),
+            filename:join(Share,Name), 8#644) end, ["greeter.config","session-host.config"]),
+        copy(filename:join([Package,"greetd","config.toml"]), filename:join(Share,"greetd.toml"), 8#644),
+        lists:foreach(fun(Name) -> copy(filename:join(Desktop,Name), filename:join(Share,Name),8#644) end,
+            ["erm-greeter.sysusers", "erm-greeter.tmpfiles", "greetd-erm.conf", "erm-session.target", "user.config.example"]),
+        copy(filename:join([Source,"apps","erm","doc","erm_display_manager.md"]),
+             filename:join(Share,"README.md"), 8#644),
+        copy(filename:join([Source,"apps","erm","doc","tmux-workspaces.md"]),
+             filename:join(Share,"tmux-workspaces.md"), 8#644),
+        io:format("ERM desktop entries and assets verified and staged.~n")
+    catch
+        C:R -> io:format(standard_error,"Desktop staging failed: ~p:~p~n",[C,R]), halt(1)
+    end;
+main(_) -> io:format(standard_error,"usage: stage-release.escript RELEASE SOURCE_ROOT~n",[]), halt(64).
+
+verify_yamerl(Release, Vsn) ->
+    case filelib:wildcard(filename:join([Release,"lib","yamerl-*","ebin","yamerl.app"])) of
+        [_] ->
+            {ok,[{script,_,Instructions}]} = file:consult(filename:join([Release,"releases",Vsn,"start.script"])),
+            Preloaded = lists:append([Mods || {primLoad,Mods} <- Instructions]),
+            case lists:member(yamerl_constr,Preloaded) of
+                true -> ok;
+                false -> error({yamerl_not_in_boot, "Add {yamerl, load} to the erm_user relx release goals"})
+            end;
+        [] -> error({missing_yamerl, "Add {yamerl, load} to the erm_user relx release goals"});
+        _ -> error(ambiguous_yamerl_versions)
+    end.
+clean_boot(Release,Vsn) ->
+    Directory = filename:join([Release,"releases",Vsn]),
+    {ok,Bytes} = file:read_file(filename:join(Directory,"start_clean.boot")),
+    {script,Name,Instructions} = binary_to_term(Bytes),
+    %% A standard clean boot can invoke c:erlangrc. Remove that one hook so
+    %% neither a home nor XDG .erlang file executes before authentication.
+    Minimal = [I || I <- Instructions, I =/= {apply,{c,erlangrc,[]}}],
+    Started = [App || {apply,{application,F,[App|_]}} <- Minimal,
+                      F =:= start_boot orelse F =:= start],
+    [] = Started -- [kernel,stdlib],
+    Script = {script,Name,Minimal},
+    ok = file:write_file(filename:join(Directory,"desktop_clean.boot"),term_to_binary(Script)),
+    ok = file:write_file(filename:join(Directory,"desktop_clean.script"),io_lib:format("~tp.~n",[Script])).
+required(Path) -> case filelib:is_regular(Path) of true -> ok; false -> error({missing,Path}) end.
+copy(From,To,Mode) ->
+    ok = filelib:ensure_dir(To), {ok,_} = file:copy(From,To), ok = file:change_mode(To,Mode).
+safe_component(S) when is_list(S), S =/= [] ->
+    S =/= "." andalso S =/= ".." andalso lists:all(fun(C) ->
+        (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z) orelse
+        (C >= $0 andalso C =< $9) orelse lists:member(C,"._+-") end,S);
+safe_component(_) -> false.

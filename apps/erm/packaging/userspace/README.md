@@ -1,59 +1,53 @@
-# ERM userspace release
+# Standalone ERM installation and startup
 
-The repository produces two independent OTP entry points. Damage remains the
-system service. `erm_user` is the per-user desktop runtime and reuses the compiled
-ERM modules without starting the Damage application locally.
+Use `apps/erm/packaging/userspace/build.sh release`, `tar`, or
+`pkg --target arch|deb|rpm`. Desktop staging is automatic in all three paths;
+`packaging/desktop/build.sh` delegates to the same entry. Native package builds
+require FPM and a matching distro/architecture build environment.
 
-Build the desktop release from the complete repository:
+The native package after-install hook runs `/opt/erm-user/bin/erm-setup post-install`.
+For a tar release run `sudo ./share/erm-user/install.sh`. Both automatically
+enable `erm-user.service` globally for graphical logins, install the validated
+XDG autostart hook and the **ERM (herbstluftwm)** session entry, and offer the
+next-boot login-manager switch. No user service enable command or linger setting
+is needed. Active graphical user managers receive a gated start request; an
+already-running ERM unit is left running. The desktop is not restarted.
 
-```sh
-apps/erm/packaging/userspace/build.sh release
-apps/erm/packaging/userspace/build.sh tar
-```
-
-The native build prerequisites remain the same as for the existing repository.
-The optional `ERM_NATIVE_VOICE=0` setting skips the existing native voice build
-when the corresponding speech SDKs are unavailable. This setting is unrelated
-to bridge authentication.
-
-The helper sets `ERM_USERSPACE_BUILD=1` for the isolated `prod+erm_user`
-profile. `erm.app.src.script` removes the system Damage dependency from the
-generated ERM `.app` resource before release dependency resolution. The ordinary
-ERM `.app.src` and ordinary builds retain their existing dependency contract.
-A pre-release guard rejects invocation of the userspace profile without the
-helper's explicit build context. A post-release verifier inspects the actual
-`.script` and allows only approved desktop/library applications to start; it
-rejects accidental transitive system-service dependencies. The separate
-`erm_user` application owns the constrained desktop supervisor.
-
-Install the built release:
+Use `--login-manager keep` or `--login-manager enable` for explicit install policy;
+without an interactive terminal the default is keep. Later commands:
 
 ```sh
-sudo _build/prod+erm_user/rel/erm_user/share/erm-user/install.sh
+/opt/erm-user/bin/erm-session start
+sudo /opt/erm-user/bin/erm-setup login-manager status
+sudo /opt/erm-user/bin/erm-setup login-manager enable
+sudo /opt/erm-user/bin/erm-setup login-manager restore
 ```
 
-This copies the release to `/opt/erm-user` and installs the vendor unit at
-`/usr/lib/systemd/user/erm-user.service`. It does not start a service, enable it
-for every account or create access grants. Existing root/system Damage unit
-settings are not changed.
+The first command runs as the desktop user. The other commands inspect or change
+system boot selection; enable and restore prompt unless `--yes` is supplied.
+Restore the saved previous manager before removing an active ERM login package.
 
-As each desktop user, enable the unit once:
+The complete setup, build-profile rationale, rollback and offline-image workflow
+are documented in [erm_display_manager.md](../../doc/erm_display_manager.md).
 
-```sh
-systemctl --user daemon-reload
-systemctl --user enable erm-user.service
-```
+## Existing user-runtime configuration and bridge
 
-If a previous `erm.service` desktop unit is enabled, review it and disable it
-before switching to `erm-user.service`; running both starts two desktop runtimes.
-The installer leaves legacy units untouched.
+Damage remains the system service. `erm_user` is a separate per-user entry that
+reuses ERM modules without starting Damage locally. The wrapper sets the scoped
+build context; `erm.app.src.script` removes the system dependency only from that
+standalone build's generated application resource. Ordinary builds preserve the
+existing application contract. A post-release verifier inspects the actual boot
+graph and rejects transitive system-service startup.
 
-After X login, the session owner must validate and publish `DISPLAY`,
-`XAUTHORITY`, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` before starting
-`graphical-session.target`. The existing ERM session host already publishes the
-session context and starts that target. For another X session manager, make the
-same handoff from its login/session entry, and stop the target on session exit.
-Do not start the target at machine boot or from every new shell.
+The ERM session host publishes credentials after desktop readiness and starts
+its own session target and the user service. Existing desktop environments use
+the installed XDG hook; minimal window managers should select the supplied ERM
+session entry. A graphical user service starts after login, not before an X server
+exists. The installer does not enable lingering or start GUI work as root.
+
+User-specific systemd overrides and masks retain systemd's normal precedence.
+A separately installed legacy `erm.service` is not silently removed; retire that
+old unit if it would start a second ERM runtime.
 
 Normal service control and logs use the user's manager:
 
@@ -117,7 +111,7 @@ must never be shared with Damage. Legacy modules which directly call Damage or
 ECAI APIs are not made remote automatically; expose each required capability
 through the bridge before enabling such a component.
 
-The user service has its own process group and uses normal group termination.
-Tmux servers requiring survival across ERM restarts must be owned by separate
-user services; they must not be spawned as persistent descendants of this unit.
-This build change does not rewrite existing nested tmux invocations.
+The user service retains normal control-group termination. In an ERM-managed
+login, new tmux servers run in separate transient user services and survive
+runtime restarts; graphical logout stops those owned services. Existing servers
+are adopted without changing ownership. See [tmux-workspaces.md](../../doc/tmux-workspaces.md) for details.

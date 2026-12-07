@@ -1,24 +1,15 @@
-%%%-------------------------------------------------------------------
 %%% Fixed operational actions. No shell, no caller supplied command text.
-%%%-------------------------------------------------------------------
 -module(erm_dm_ops).
 
--export([
-    logout/0,
-    restart_erm/0,
-    poweroff/0,
-    reboot/0,
-    suspend/0,
-    systemctl_user/1,
-    loginctl/1
-]).
+-export([logout/0, restart_erm/0, poweroff/0, reboot/0, suspend/0,
+         systemctl_user/1, loginctl/1, run/3, run/4, stop_port/1]).
 
 logout() ->
     case os:getenv("XDG_SESSION_ID") of
         false -> {error, no_session_id};
         Id -> loginctl(["terminate-session", Id])
     end.
-restart_erm() -> systemctl_user(["restart", "erm.service"]).
+restart_erm() -> systemctl_user(["--no-block", "restart", erm_dm_config:user_unit()]).
 poweroff() -> loginctl(["poweroff"]).
 reboot() -> loginctl(["reboot"]).
 suspend() -> loginctl(["suspend"]).
@@ -26,36 +17,83 @@ suspend() -> loginctl(["suspend"]).
 systemctl_user(Args) -> run("systemctl", ["--user" | Args], 10000).
 loginctl(Args) -> run("loginctl", Args, 10000).
 
-run(Name, Args, Timeout) ->
+run(Name, Args, Timeout) -> run(Name, Args, Timeout, #{}).
+run(Name, Args, Timeout, Options) ->
     case os:find_executable(Name) of
-        false ->
-            {error, {executable_not_found, Name}};
+        false -> {error, {executable_not_found, Name}};
         Exec ->
-            collect(
-                open_port({spawn_executable, Exec}, [
-                    binary, exit_status, stderr_to_stdout, {args, Args}
-                ]),
-                <<>>,
-                Timeout
-            )
+            try
+                Port = open_port({spawn_executable, Exec},
+                    [binary, exit_status, stderr_to_stdout, {args, Args},
+                     {env, maps:get(env, Options, [])}]),
+                case maps:get(input, Options, undefined) of
+                    undefined -> ok;
+                    Input -> true = port_command(Port, Input)
+                end,
+                collect(Port, <<>>, erlang:monotonic_time(millisecond) + Timeout,
+                        maps:get(timeout_cleanup, Options, terminate))
+            catch
+                error:Reason -> {error, {spawn_failed, Name, Reason}}
+            end
     end.
 
-collect(Port, Acc, Timeout) ->
+collect(Port, Acc, Deadline, Cleanup) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {Port, {data, D}} -> collect(Port, <<Acc/binary, D/binary>>, Timeout);
-        {Port, {exit_status, 0}} -> {ok, trim_output(Acc)};
-        {Port, {exit_status, Status}} -> {error, {exit_status, Status, truncate(Acc)}}
-    after Timeout ->
-        _ =
-            try
-                port_close(Port)
-            catch
-                _:_ -> ok
-            end,
+        {Port, {data, Data}} -> collect(Port, bounded_append(Acc, Data), Deadline, Cleanup);
+        {Port, {exit_status, 0}} -> {ok, string:trim(Acc)};
+        {Port, {exit_status, Status}} -> {error, {exit_status, Status, Acc}};
+        {'EXIT', Port, Reason} -> {error, {port_exit, Reason}}
+    after Remaining ->
+        case Cleanup of
+            close -> close(Port);
+            _ -> stop_port(Port)
+        end,
         {error, timeout}
     end.
-truncate(B) when byte_size(B) =< 1024 -> B;
-truncate(B) -> binary:part(B, 0, 1024).
 
-trim_output(B) when is_binary(B) ->
-    list_to_binary(string:trim(binary_to_list(B))).
+bounded_append(Acc, Data) ->
+    Space = max(0, 4096 - byte_size(Acc)),
+    <<Acc/binary, (binary:part(Data, 0, min(Space, byte_size(Data))))/binary>>.
+
+%% Xorg and the WM do not necessarily read stdin, so merely closing an Erlang
+%% port can leave them alive. Signal only the OS process owned by this port,
+%% allow a short orderly shutdown, then reap/close the port before handoff.
+stop_port(undefined) -> ok;
+stop_port(Port) when is_port(Port) ->
+    case erlang:port_info(Port, os_pid) of
+        {os_pid, Pid} ->
+            _ = signal(Pid, "-TERM"),
+            case await_exit(Port, erlang:monotonic_time(millisecond) + 1500) of
+                true -> ok;
+                false ->
+                    case erlang:port_info(Port, os_pid) of
+                        {os_pid, Pid} ->
+                            _ = signal(Pid, "-KILL"),
+                            _ = await_exit(Port, erlang:monotonic_time(millisecond) + 1000),
+                            ok;
+                        _ -> ok
+                    end
+            end;
+        undefined -> ok
+    end,
+    close(Port).
+
+signal(Pid, Signal) ->
+    %% A failed/stalled signal helper must not recursively start more signal
+    %% helpers while trying to time itself out. Its port gets a bounded close.
+    run("kill", [Signal, "--", integer_to_list(Pid)], 1000,
+        #{timeout_cleanup => close}).
+
+await_exit(Port, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {exit_status, _}} -> true;
+        {'EXIT', Port, _} -> true;
+        {Port, {data, _}} -> await_exit(Port, Deadline)
+    after Remaining -> erlang:port_info(Port) =:= undefined
+    end.
+
+close(Port) ->
+    try port_close(Port) catch error:badarg -> ok end,
+    ok.

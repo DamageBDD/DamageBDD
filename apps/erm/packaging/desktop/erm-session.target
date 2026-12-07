@@ -1,0 +1,6 @@
+[Unit]
+Description=ERM herbstluftwm graphical session
+Documentation=https://damagebdd.com
+BindsTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target

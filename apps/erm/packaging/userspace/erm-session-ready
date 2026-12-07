@@ -1,0 +1,88 @@
+#!/bin/sh
+# ExecCondition for the user unit; shared validation for the login import hook.
+# --library is used only by the adjacent trusted launchers when sourcing this file.
+
+erm_private_path() {
+    case "$1" in /*) ;; *) return 1 ;; esac
+    [ ! -L "$1" ] && [ -r "$1" ] || return 1
+    case "$2" in file) [ -f "$1" ] || return 1 ;; directory) [ -d "$1" ] || return 1 ;; esac
+    [ "$(stat -c %u -- "$1" 2>/dev/null)" = "$ERM_CHECK_UID" ] || return 1
+    erm_mode=$(stat -c %a -- "$1" 2>/dev/null) || return 1
+    case "$erm_mode" in ''|*[!0-7]*) return 1 ;; esac
+    [ "$((0$erm_mode & 077))" -eq 0 ]
+}
+
+erm_display_ready() {
+    ERM_CHECK_UID=$(id -u) || return 1
+    case "${DISPLAY:-}" in :*) erm_number=${DISPLAY#:} ;; *) return 1 ;; esac
+    case "$erm_number" in
+        *.*) erm_screen=${erm_number#*.}; erm_number=${erm_number%%.*}
+             case "$erm_screen" in ''|*[!0-9]*) return 1 ;; esac ;;
+    esac
+    case "$erm_number" in ''|*[!0-9]*) return 1 ;; esac
+    erm_private_path "${XDG_RUNTIME_DIR:-}" directory || return 1
+    XAUTHORITY=${XAUTHORITY:-${HOME:-}/.Xauthority}
+    erm_private_path "$XAUTHORITY" file || return 1
+    export DISPLAY XAUTHORITY XDG_RUNTIME_DIR
+    timeout 3s xdpyinfo -display "$DISPLAY" >/dev/null 2>&1
+}
+
+erm_owner_alive() {
+    case "$1:$2" in *[!0-9:]*|:*|*:) return 1 ;; esac
+    [ "$1" -gt 0 ] 2>/dev/null || return 1
+    [ "$(stat -c %u -- "/proc/$1" 2>/dev/null)" = "$ERM_CHECK_UID" ] || return 1
+    kill -0 "$1" 2>/dev/null || return 1
+    erm_started=$(awk '{sub(/^.*\) /, ""); print $20}' "/proc/$1/stat" 2>/dev/null) || return 1
+    [ "$erm_started" = "$2" ]
+}
+
+erm_login_ready() {
+    erm_display_ready || return 1
+    # An SSH-forwarded desktop variable is not a local graphical login.
+    [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] || return 1
+    if [ -z "${XDG_SESSION_ID:-}" ]; then
+        XDG_SESSION_ID=$(timeout 3s loginctl show-user "$ERM_CHECK_UID" --property=Display --value 2>/dev/null) || return 1
+    fi
+    case "$XDG_SESSION_ID" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+    erm_info=$(timeout 3s loginctl show-session "$XDG_SESSION_ID" \
+        --property=User --property=Remote --property=Active --property=Type --property=Display 2>/dev/null) || return 1
+    erm_user= erm_remote= erm_active= erm_type= erm_display=
+    while IFS= read -r erm_line; do
+        case "$erm_line" in
+            User=*) erm_user=${erm_line#User=} ;;
+            Remote=*) erm_remote=${erm_line#Remote=} ;;
+            Active=*) erm_active=${erm_line#Active=} ;;
+            Type=*) erm_type=${erm_line#Type=} ;;
+            Display=*) erm_display=${erm_line#Display=} ;;
+        esac
+    done <<EOF
+$erm_info
+EOF
+    [ "$erm_user" = "$ERM_CHECK_UID" ] && [ "$erm_remote" = no ] && [ "$erm_active" = yes ] || return 1
+    case "$erm_type" in x11|wayland) ;; *) return 1 ;; esac
+    [ -z "$erm_display" ] || [ "${erm_display%%.*}" = "${DISPLAY%%.*}" ] || return 1
+    XDG_SESSION_TYPE=$erm_type
+    export XDG_SESSION_ID XDG_SESSION_TYPE
+}
+
+erm_session_is_ready() {
+    erm_display_ready || return 1
+    if [ "${ERM_MANAGED_SESSION:-}" = 1 ] || [ -n "${ERM_SESSION_OWNER_PID:-}" ]; then
+        erm_owner_alive "${ERM_SESSION_OWNER_PID:-}" "${ERM_SESSION_OWNER_START:-}" || return 1
+        if [ "${ERM_MANAGED_SESSION:-}" = 1 ]; then
+            [ -n "${ERM_HLWM_SESSION_TOKEN:-}" ] || return 1
+            erm_ready_token=$(timeout 3s herbstclient get_attr my_erm_session_ready 2>/dev/null) || return 1
+            [ "$erm_ready_token" = "$ERM_HLWM_SESSION_TOKEN" ] || return 1
+        fi
+        return 0
+    fi
+    erm_login_ready
+}
+
+case "${1:-}" in
+    --library) ;;
+    --login) erm_login_ready ;;
+    --display) erm_display_ready ;;
+    '') erm_session_is_ready ;;
+    *) exit 64 ;;
+esac

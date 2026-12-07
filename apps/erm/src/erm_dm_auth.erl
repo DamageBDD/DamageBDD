@@ -27,7 +27,12 @@ status() -> gen_server:call(?MODULE, status).
 
 init([]) ->
     process_flag(trap_exit, true),
-    {ok, #state{}}.
+    Id = to_bin(erm_dm_config:get(default_session, "herbstluftwm")),
+    Session = case erm_dm_sessions:lookup(Id) of
+        {ok, _} -> Id;
+        _ -> undefined
+    end,
+    {ok, #state{session = Session}}.
 
 handle_call(status, _From, S) ->
     {reply, public_status(S), S};
@@ -61,8 +66,10 @@ handle_call(login, _From, S = #state{phase = idle}) ->
     {reply, {error, selection_incomplete}, S};
 handle_call(login, _From, S) ->
     {reply, {error, busy}, S};
+handle_call(cancel, _From, S = #state{phase = accepted}) ->
+    {reply, {error, session_starting}, S};
 handle_call(cancel, _From, S) ->
-    {reply, ok, cancel_helper(S)};
+    {reply, ok, request_cancel(S)};
 handle_call(_, _, S) ->
     {reply, {error, unsupported_call}, S}.
 
@@ -77,14 +84,18 @@ handle_info({Port, {data, {noeol, _Data}}}, S = #state{port = Port}) ->
 handle_info({Port, {exit_status, Status}}, S = #state{port = Port, phase = Phase}) ->
     case {Status, Phase} of
         {0, accepted} -> {noreply, S#state{port = undefined}};
+        {_, cancelling} -> {noreply, S#state{phase = idle, port = undefined, last_error = undefined}};
+        {_, failed} -> {noreply, S#state{phase = idle, port = undefined}};
         {0, _} -> {noreply, S#state{phase = idle, port = undefined}};
         _ -> {noreply, S#state{phase = idle, port = undefined, last_error = {helper_exit, Status}}}
     end;
 handle_info({'EXIT', Port, Reason}, S = #state{port = Port}) ->
     {noreply, S#state{phase = idle, port = undefined, last_error = sanitize(Reason)}};
+handle_info({cancel_timeout, Port}, S = #state{port = Port, phase = Phase}) when Phase =/= accepted ->
+    _ = erm_dm_ops:stop_port(Port),
+    {noreply, S#state{phase = idle, port = undefined, last_error = cancellation_timeout}};
 handle_info(stop_greeter, S = #state{phase = accepted}) ->
-    Config = application:get_env(erm, display_manager, []),
-    case proplists:get_value(exit_on_accept, Config, true) of
+    case erm_dm_config:get(exit_on_accept, true) of
         true ->
             spawn(fun() ->
                 timer:sleep(25),
@@ -103,14 +114,14 @@ terminate(_, S) ->
 code_change(_, S, _) -> {ok, S}.
 
 start_helper(User, SessionId) ->
-    Config = application:get_env(erm, display_manager, []),
-    Helper0 = proplists:get_value(auth_helper, Config, default_helper()),
+    Helper0 = erm_dm_config:get(auth_helper, default_helper()),
     Helper = path(Helper0),
     case filelib:is_regular(Helper) of
         false ->
             {error, {auth_helper_missing, Helper}};
         true ->
             Env = sanitized_env(["GREETD_SOCK", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]),
+            try
             Port = open_port({spawn_executable, Helper}, [
                 binary,
                 exit_status,
@@ -120,6 +131,7 @@ start_helper(User, SessionId) ->
                 {env, Env}
             ]),
             {ok, Port}
+            catch error:_ -> {error, auth_helper_start_failed} end
     end.
 
 default_helper() ->
@@ -128,6 +140,8 @@ default_helper() ->
         Dir -> filename:join(Dir, "erm_greetd_auth")
     end.
 
+helper_event(<<"state:prompt">>, S = #state{phase = cancelling}) -> S;
+helper_event(<<"state:authenticating">>, S = #state{phase = cancelling}) -> S;
 helper_event(<<"state:prompt">>, S) ->
     publish(prompt),
     S#state{phase = prompting};
@@ -140,33 +154,59 @@ helper_event(<<"state:accepted">>, S) ->
     S#state{phase = accepted};
 helper_event(<<"state:cancelled">>, S) ->
     publish(cancelled),
-    S#state{phase = idle, port = undefined};
+    S#state{phase = cancelling};
 helper_event(<<"error:auth_failed">>, S) ->
     publish(auth_failed),
-    S#state{phase = idle, last_error = auth_failed};
+    S#state{phase = failed, last_error = auth_failed};
 helper_event(<<"error:", Rest/binary>>, S) ->
     Err = {auth_helper, safe_token(Rest)},
     publish(Err),
-    S#state{phase = idle, last_error = Err};
+    S#state{phase = failed, last_error = Err};
 helper_event(_Unknown, S) ->
     S.
 
-cancel_helper(S = #state{port = undefined}) ->
+request_cancel(S = #state{port = undefined}) ->
+    publish(cancelled),
     S#state{phase = idle};
-cancel_helper(S = #state{port = Port}) ->
+request_cancel(S = #state{port = Port, phase = cancelling}) ->
+    %% An existing request already has its own bounded fallback timer.
+    S#state{port = Port};
+request_cancel(S = #state{port = Port}) ->
+    send_cancel(Port),
+    erlang:send_after(1500, self(), {cancel_timeout, Port}),
+    S#state{phase = cancelling};
+request_cancel(S) -> S.
+
+send_cancel(Port) ->
     _ =
         try
             port_command(Port, <<"cancel\n">>)
         catch
             _:_ -> false
         end,
-    _ =
-        try
-            port_close(Port)
-        catch
-            _:_ -> ok
-        end,
+    ok.
+
+cancel_helper(S = #state{port = undefined}) -> S;
+cancel_helper(S = #state{phase = accepted, port = Port}) ->
+    %% greetd has accepted StartSession; don't cancel it while the greeter's
+    %% normal shutdown is handing control to the authenticated session.
+    await_cancel_exit(Port, erlang:monotonic_time(millisecond) + 1000),
+    S#state{port = undefined};
+cancel_helper(S = #state{port = Port}) ->
+    send_cancel(Port),
+    %% Shutdown also gives the helper a chance to cancel the greetd session
+    %% before TERM. Simply disconnecting could leave authentication pending.
+    await_cancel_exit(Port, erlang:monotonic_time(millisecond) + 1000),
     S#state{phase = idle, port = undefined}.
+
+await_cancel_exit(Port, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {exit_status, _}} -> ok;
+        {'EXIT', Port, _} -> ok;
+        {Port, {data, _}} -> await_cancel_exit(Port, Deadline)
+    after Remaining -> erm_dm_ops:stop_port(Port)
+    end.
 
 public_status(S) ->
     #{

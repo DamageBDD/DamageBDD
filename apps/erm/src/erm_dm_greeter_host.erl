@@ -8,7 +8,9 @@
 -export([start_link/0, status/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
--record(state, {xorg = undefined, display = undefined, xauthority = undefined, phase = starting}).
+-record(state, {xorg = undefined, wm = undefined, display = undefined,
+                xauthority = undefined, phase = starting,
+                ui_deadline = undefined, wm_deadline = undefined}).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 status() -> gen_server:call(?MODULE, status).
@@ -23,7 +25,8 @@ handle_call(status, _F, S) ->
             phase => S#state.phase,
             display => S#state.display,
             xauthority_present => S#state.xauthority =/= undefined,
-            xorg_alive => is_port(S#state.xorg)
+            xorg_alive => is_port(S#state.xorg),
+            wm_alive => is_port(S#state.wm)
         },
         S};
 handle_call(_, _, S) ->
@@ -36,15 +39,47 @@ handle_info(start_xorg, S) ->
             os:putenv("DISPLAY", binary_to_list(D)),
             os:putenv("XAUTHORITY", binary_to_list(XA)),
             _ = erm_display:refresh(),
-            self() ! start_gtk,
+            self() ! start_wm,
             {noreply, S#state{xorg = P, display = D, xauthority = XA, phase = display_ready}};
         Error ->
             {stop, {greeter_xorg_failed, Error}, S}
     end;
+handle_info(start_wm, S) ->
+    %% A small unconfigured WM supplies input focus and modal-window handling.
+    %% Never execute a user's desktop autostart in the pre-login account.
+    case os:find_executable("herbstluftwm") of
+        false -> {stop, greeter_window_manager_missing, S};
+        Command ->
+            try open_port({spawn_executable, Command},
+                          [binary, exit_status, stderr_to_stdout,
+                           {args, ["--autostart", "/bin/true"]}]) of
+                Port ->
+                    erlang:send_after(50, self(), await_wm),
+                    {noreply, S#state{wm = Port,
+                        wm_deadline = erlang:monotonic_time(millisecond) + 10000}}
+            catch error:Reason -> {stop, {greeter_window_manager_failed, Reason}, S} end
+    end;
+handle_info(await_wm, S) ->
+    case erm_dm_ops:run("herbstclient", ["version"], 1000) of
+        {ok, _} ->
+            lists:foreach(fun(Args) -> _ = erm_dm_ops:run("herbstclient", Args, 1000) end,
+                          [["keyunbind", "--all"], ["mouseunbind", "--all"],
+                           ["rule", "focus=on", "floating=on"]]),
+            self() ! start_gtk,
+            {noreply, S};
+        _ ->
+            case erlang:monotonic_time(millisecond) >= S#state.wm_deadline of
+                true -> {stop, greeter_window_manager_timeout, S};
+                false -> erlang:send_after(100, self(), await_wm), {noreply, S}
+            end
+    end;
 handle_info(start_gtk, S) ->
-    _ = erm_sup:sync_gtknode4(),
-    erlang:send_after(250, self(), show_ui),
-    {noreply, S};
+    case erm_dm_sup:start_gtk() of
+        {ok, _} ->
+            erlang:send_after(250, self(), show_ui),
+            {noreply, S#state{ui_deadline = erlang:monotonic_time(millisecond) + 30000}};
+        Error -> {stop, {greeter_gtk_failed, Error}, S}
+    end;
 handle_info(show_ui, S) ->
     Result =
         try
@@ -56,29 +91,24 @@ handle_info(show_ui, S) ->
         ok ->
             {noreply, S#state{phase = running}};
         _ ->
-            erlang:send_after(500, self(), show_ui),
-            {noreply, S}
+            case erlang:monotonic_time(millisecond) >= S#state.ui_deadline of
+                true -> {stop, greeter_ui_timeout, S};
+                false -> erlang:send_after(500, self(), show_ui), {noreply, S}
+            end
     end;
 handle_info({P, {exit_status, Status}}, S = #state{xorg = P}) ->
     {stop, {xorg_exit, Status}, S};
 handle_info({'EXIT', P, Reason}, S = #state{xorg = P}) ->
     {stop, {xorg_exit, Reason}, S};
+handle_info({P, {exit_status, Status}}, S = #state{wm = P}) ->
+    {stop, {window_manager_exit, Status}, S};
+handle_info({'EXIT', P, Reason}, S = #state{wm = P}) ->
+    {stop, {window_manager_exit, Reason}, S};
 handle_info(_, S) ->
     {noreply, S}.
 terminate(_, S) ->
-    case S#state.xorg of
-        undefined ->
-            ok;
-        P when is_port(P) ->
-            try
-                port_close(P)
-            catch
-                _:_ -> ok
-            end
-    end,
-    case S#state.xauthority of
-        undefined -> ok;
-        XA -> file:delete(binary_to_list(XA))
-    end,
+    erm_dm_ops:stop_port(S#state.wm),
+    erm_dm_ops:stop_port(S#state.xorg),
+    erm_dm_xorg:cleanup(S#state.xauthority),
     ok.
 code_change(_, S, _) -> {ok, S}.

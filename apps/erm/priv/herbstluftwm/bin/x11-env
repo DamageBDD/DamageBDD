@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Validate and propagate the current herbstluftwm X11 session environment."""
+import argparse
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+X_KEYS = ('DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS')
+SERVICE_KEYS = X_KEYS + ('XDG_CURRENT_DESKTOP', 'XDG_DATA_DIRS', 'PATH')
+GUI_NAMES = {'herbstluftwm', 'plasmashell', 'kwin_x11', 'startplasma-x11',
+             'xfce4-session', 'openbox', 'i3', 'awesome', 'xmonad', 'sddm-helper'}
+PORTAL = re.compile(r'xdg-desktop-portal(?:-[A-Za-z0-9_-]+)?\.service\Z')
+LOCAL_DISPLAY = re.compile(r'^(?:unix)?:(\d+)(?:\.\d+)?$')
+
+
+def run_command(argv, env=None, timeout=3):
+    try:
+        return subprocess.run(argv, env=env, timeout=timeout, capture_output=True,
+                              encoding='utf-8', errors='replace', check=False)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, '', 'timed out')
+    except OSError:
+        return subprocess.CompletedProcess(argv, 127, '', 'unavailable')
+
+
+def canonical_display(display):
+    match = LOCAL_DISPLAY.fullmatch(display or '')
+    return ':' + str(int(match[1])) if match else (display or '')
+
+
+def valid_display(value):
+    return bool(isinstance(value, str) and len(value) < 256 and
+                not any(ord(c) < 32 for c in value) and
+                (LOCAL_DISPLAY.fullmatch(value) or re.fullmatch(r'[A-Za-z0-9_.-]+:\d+(?:\.\d+)?', value)))
+
+
+def owned_directory(path, uid=None):
+    try:
+        info = Path(path).stat()
+        return stat.S_ISDIR(info.st_mode) and info.st_uid == (os.getuid() if uid is None else uid) and info.st_mode & 0o077 == 0
+    except OSError:
+        return False
+
+
+def private_directory(path):
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError('X11 runtime directory must be owned and not a symlink')
+    path.chmod(0o700)
+    return path
+
+
+def runtime_dir(env):
+    if env.get('HLWM_RUNTIME_DIR'):
+        return Path(env['HLWM_RUNTIME_DIR']).expanduser()
+    display = re.sub(r'[^A-Za-z0-9_.-]', '_', env.get('DISPLAY', 'default'))
+    if env.get('XDG_RUNTIME_DIR'):
+        return Path(env['XDG_RUNTIME_DIR']) / ('herbstluftwm-' + display)
+    return Path('/tmp') / ('hlwm-%s-%s' % (os.getuid(), display))
+
+
+def atomic_write(path, value):
+    fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write(value)
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def read_process_env(path):
+    try:
+        raw = (Path(path) / 'environ').read_bytes()
+        return dict(part.decode('utf-8', 'surrogateescape').split('=', 1)
+                    for part in raw.split(b'\0') if b'=' in part)
+    except (OSError, ValueError):
+        return {}
+
+
+def process_name(path):
+    try:
+        return (Path(path) / 'comm').read_text().strip()
+    except OSError:
+        return ''
+
+
+def probe_pair(display, authority, env, runner=run_command):
+    if not valid_display(display) or not authority:
+        return False
+    trial = dict(env, DISPLAY=display, XAUTHORITY=authority)
+    if shutil.which('xdpyinfo', path=trial.get('PATH')):
+        argv = ['xdpyinfo', '-display', display]
+    elif shutil.which('xset', path=trial.get('PATH')):
+        argv = ['xset', '-display', display, 'q']
+    else:
+        return False
+    return runner(argv, env=trial, timeout=2).returncode == 0
+
+
+class Resolver:
+    def __init__(self, environ=None, runner=None, proc_root=Path('/proc'),
+                 socket_root=Path('/tmp/.X11-unix'), runtime_base=Path('/run/user'),
+                 uid=None, clock=time.monotonic):
+        self.environ = dict(os.environ if environ is None else environ)
+        self.runner = runner or run_command
+        self.proc_root, self.socket_root = Path(proc_root), Path(socket_root)
+        self.runtime_base = Path(runtime_base)
+        self.uid = os.getuid() if uid is None else uid
+        self.clock = clock
+        self._ancestor = None
+
+    def ancestor_environment(self):
+        if self._ancestor is not None:
+            return self._ancestor
+        self._ancestor = {}
+        pid, seen = os.getppid(), set()
+        for _ in range(32):
+            if pid <= 1 or pid in seen:
+                break
+            seen.add(pid)
+            path = self.proc_root / str(pid)
+            try:
+                if path.stat().st_uid == self.uid and process_name(path) == 'herbstluftwm':
+                    self._ancestor = read_process_env(path)
+                    break
+                # Everything after the final ')' starts with state then PPID.
+                tail = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+                pid = int(tail[1])
+            except (OSError, ValueError, IndexError):
+                break
+        return self._ancestor
+
+    def runtime(self):
+        for value in (self.environ.get('XDG_RUNTIME_DIR'), str(self.runtime_base / str(self.uid))):
+            if value and owned_directory(value, self.uid):
+                return value
+        return None
+
+    def systemd_environment(self):
+        result = self.runner(['systemctl', '--user', 'show-environment'], env=self.environ, timeout=2)
+        return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line) if result.returncode == 0 else {}
+
+    def candidates(self):
+        if self.environ.get('ERM_MANAGED_SESSION') == '1':
+            # greetd/ERM supplied the authenticated session's cookie. A broken
+            # managed pair is an error, never permission to adopt another login.
+            display = self.environ.get('DISPLAY', '')
+            authority = self.environ.get('XAUTHORITY', '')
+            try:
+                info = Path(authority).lstat()
+                usable = (stat.S_ISREG(info.st_mode) and info.st_uid == self.uid
+                          and os.access(authority, os.R_OK))
+            except OSError:
+                usable = False
+            if not valid_display(display) or not usable:
+                raise RuntimeError('Managed X11 session requires its own DISPLAY and owned XAUTHORITY file')
+            return [display], [authority]
+        displays, auths = [], []
+        def add_display(value):
+            if valid_display(value) and value not in displays:
+                displays.append(value)
+        def add_auth(value, trusted=False, allow_symlink=True):
+            if not value or value in auths:
+                return
+            try:
+                if not allow_symlink and Path(value).is_symlink():
+                    return
+                info = Path(value).stat()
+                if stat.S_ISREG(info.st_mode) and os.access(value, os.R_OK) and (info.st_uid == self.uid or trusted):
+                    auths.append(value)
+            except OSError:
+                pass
+        ancestor = self.ancestor_environment()
+        add_display(ancestor.get('DISPLAY'))
+        add_display(self.environ.get('HLWM_X11_DISPLAY'))
+        add_display(self.environ.get('DISPLAY'))
+        add_auth(ancestor.get('XAUTHORITY'))
+        add_auth(self.environ.get('XAUTHORITY'))
+        # Enumerate owned GUI environments exactly; no broad pgrep -f matches.
+        try:
+            paths = sorted((p for p in self.proc_root.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+        except OSError:
+            paths = []
+        for path in paths:
+            try:
+                owner = path.stat().st_uid
+            except OSError:
+                continue
+            name = process_name(path)
+            if owner == self.uid and name in GUI_NAMES:
+                process_env = read_process_env(path)
+                add_display(process_env.get('DISPLAY'))
+                add_auth(process_env.get('XAUTHORITY'))
+            # Rootful Xorg also exposes the authoritative -auth pathname.
+            if name == 'Xorg':
+                try:
+                    args = (path / 'cmdline').read_bytes().split(b'\0')
+                    for i, arg in enumerate(args[:-1]):
+                        if arg == b'-auth':
+                            add_auth(os.fsdecode(args[i + 1]), trusted=True)
+                        elif LOCAL_DISPLAY.fullmatch(os.fsdecode(arg)):
+                            add_display(os.fsdecode(arg))
+                except OSError:
+                    pass
+        manager = self.systemd_environment()
+        add_display(manager.get('DISPLAY'))
+        add_auth(manager.get('XAUTHORITY'))
+        try:
+            for path in sorted(self.socket_root.glob('X[0-9]*')):
+                if path.is_socket() and path.name[1:].isdigit():
+                    add_display(':' + path.name[1:])
+        except OSError:
+            pass
+        home = self.environ.get('HOME', str(Path.home()))
+        runtime = self.runtime()
+        for value in (str(Path(home) / '.Xauthority'),
+                      str(self.runtime_base / str(self.uid) / 'Xauthority'),
+                      str(self.runtime_base / str(self.uid) / 'gdm/Xauthority')):
+            add_auth(value)
+        roots = [self.runtime_base / str(self.uid)]
+        if runtime and Path(runtime) not in roots:
+            roots.append(Path(runtime))
+        for root in roots:
+            for pattern in ('xauth_*', 'Xauthority*', '.mutter-Xwaylandauth.*'):
+                for path in sorted(root.glob(pattern))[:64]:
+                    add_auth(str(path), allow_symlink=False)
+        # /tmp candidates must belong to this user; cookies themselves are never read.
+        for path in sorted(Path('/tmp').glob('xauth_*'))[:128]:
+            add_auth(str(path), allow_symlink=False)
+        return displays[:16], auths[:64]
+
+    def probe(self, display, authority):
+        return probe_pair(display, authority, self.environ, self.runner)
+
+    def resolve(self):
+        deadline = self.clock() + 12
+        ancestor = {} if self.environ.get('ERM_MANAGED_SESSION') == '1' else self.ancestor_environment()
+        anchor = ancestor.get('DISPLAY') or self.environ.get('HLWM_X11_DISPLAY')
+        displays, auths = self.candidates()
+        if anchor:
+            if not valid_display(anchor):
+                raise RuntimeError('Invalid pinned X11 display')
+            # Never silently jump into another live graphical session.
+            displays = [anchor] + [d for d in displays if canonical_display(d) == canonical_display(anchor) and d != anchor]
+        for display in displays:
+            for authority in auths:
+                if self.clock() >= deadline:
+                    raise RuntimeError('X11 discovery timed out without a validated session')
+                if self.probe(display, authority):
+                    result = {'DISPLAY': display, 'XAUTHORITY': authority,
+                              'HLWM_X11_DISPLAY': display, 'HLWM_X11_OK': '1'}
+                    runtime = self.runtime()
+                    if runtime:
+                        result['XDG_RUNTIME_DIR'] = runtime
+                    # A dbus-run-session bus is distinct from the shared user bus.
+                    # Prefer validated explicit session endpoints before the fallback.
+                    for address in (ancestor.get('DBUS_SESSION_BUS_ADDRESS', ''), self.environ.get('DBUS_SESSION_BUS_ADDRESS', '')):
+                        match = re.fullmatch(r'unix:path=([^,;]+)(?:,guid=[A-Za-z0-9]+)?', address)
+                        if match:
+                            try:
+                                bus = Path(match[1])
+                                if bus.is_socket() and bus.stat().st_uid == self.uid:
+                                    result['DBUS_SESSION_BUS_ADDRESS'] = address
+                                    break
+                            except OSError:
+                                pass
+                    if 'DBUS_SESSION_BUS_ADDRESS' not in result and runtime:
+                        bus = Path(runtime) / 'bus'
+                        try:
+                            if bus.is_socket() and bus.stat().st_uid == self.uid:
+                                result['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + str(bus)
+                        except OSError:
+                            pass
+                    complete = dict(self.environ, **result)
+                    result['HLWM_X11_ENV_FILE'] = str(runtime_dir(complete) / 'x11-env.sh')
+                    return result
+        raise RuntimeError('No validated DISPLAY/XAUTHORITY pair; install xdpyinfo or xset and check the active X11 session')
+
+
+def shell_exports(env):
+    keys = (*X_KEYS, 'HLWM_X11_DISPLAY', 'HLWM_X11_ENV_FILE', 'HLWM_X11_OK')
+    result = ''.join('export %s=%s\n' % (key, shlex.quote(env[key])) for key in keys if key in env)
+    result += ''.join('unset %s\n' % key for key in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if key not in env)
+    return result
+
+
+def fingerprint(env):
+    result = {key: env.get(key, '') for key in X_KEYS}
+    result['DISPLAY'] = canonical_display(result['DISPLAY'])
+    try:
+        info = Path(env['XAUTHORITY']).stat()
+        result['auth_stat'] = [info.st_ino, info.st_mtime_ns, info.st_size]
+    except (OSError, KeyError):
+        result['auth_stat'] = None
+    return result
+
+
+def tmux_socket_paths(env):
+    paths = []
+    if env.get('TMUX'):
+        paths.append(Path(env['TMUX'].split(',', 1)[0]))
+    roots = [Path(env.get('TMUX_TMPDIR', '/tmp')) / ('tmux-' + str(os.getuid()))]
+    # tmux.py uses flat /tmp/tmux_<server>_socket paths rather than the
+    # conventional /tmp/tmux-<uid>/<name> layout. Discover all owned servers.
+    flat_roots = {Path(env.get('TMPDIR', tempfile.gettempdir()))}
+    if env.get('TMUX_TMPDIR'):
+        flat_roots.add(Path(env['TMUX_TMPDIR']))
+    for root in flat_roots:
+        try:
+            paths.extend(sorted(root.glob('tmux_*_socket'))[:128])
+        except OSError:
+            pass
+    if env.get('XDG_RUNTIME_DIR'):
+        roots.append(Path(env['XDG_RUNTIME_DIR']) / 'tmux')
+        roots.extend(Path(env['XDG_RUNTIME_DIR']).glob('tmux-*'))
+    for root in roots:
+        try:
+            if root.is_dir() and root.stat().st_uid == os.getuid():
+                paths.extend(root.iterdir())
+        except OSError:
+            pass
+    result = []
+    for path in paths:
+        try:
+            if not path.is_symlink() and path.is_socket() and path.stat().st_uid == os.getuid() and str(path) not in result:
+                result.append(str(path))
+        except OSError:
+            pass
+    return result or [None]
+
+
+def parse_environment(output):
+    return dict(line.split('=', 1) for line in output.splitlines() if '=' in line and not line.startswith('-'))
+
+
+def sync_tmux(env, runner=run_command, socket_paths=None):
+    warnings = []
+    alive_sockets = []
+    for socket in tmux_socket_paths(env) if socket_paths is None else socket_paths:
+        prefix = ['tmux'] + (['-S', str(socket)] if socket is not None else [])
+        sessions = runner(prefix + ['list-sessions', '-F', '#{session_id}'], env=env, timeout=2)
+        if sessions.returncode:
+            continue  # No server is normal; never start one during repair.
+        alive_sockets.append(socket)
+        global_result = runner(prefix + ['show-environment', '-g'], env=env, timeout=2)
+        global_env = parse_environment(global_result.stdout)
+        def eligible(current):
+            display = current.get('DISPLAY', '')
+            if not display or canonical_display(display) == canonical_display(env['DISPLAY']):
+                return True
+            # Preserve a valid other graphical session sharing this tmux server.
+            return not probe_pair(display, current.get('XAUTHORITY', ''), dict(env, **current), runner)
+        targets, protected_session = [], False
+        for session in sessions.stdout.splitlines():
+            if not re.fullmatch(r'\$[0-9]+', session):
+                continue
+            result = runner(prefix + ['show-environment', '-t', session], env=env, timeout=2)
+            if result.returncode:
+                continue
+            current = dict(global_env, **parse_environment(result.stdout))
+            for line in result.stdout.splitlines():
+                if re.fullmatch(r'-[A-Z_][A-Z0-9_]*', line):
+                    current.pop(line[1:], None)
+            if eligible(current):
+                targets.append((['-t', session], current))
+            else:
+                protected_session = True
+        # Shared server globals can supply values absent from session overrides.
+        # Preserve those globals if any session belongs to a valid other X server.
+        if not protected_session:
+            targets.insert(0, (['-g'], global_env))
+        for flags, current in targets:
+            for key in X_KEYS + ('HLWM_X11_ENV_FILE', 'HLWM_X11_DISPLAY'):
+                if key not in env:
+                    if key not in X_KEYS or key not in current:
+                        continue
+                    # A session removal marker suppresses inherited globals.
+                    remove = ['-u'] if flags == ['-g'] else ['-r']
+                    result = runner(prefix + ['set-environment', *flags, *remove, key], env=env, timeout=2)
+                else:
+                    if current.get(key) == env[key]:
+                        continue
+                    result = runner(prefix + ['set-environment', *flags, key, env[key]], env=env, timeout=2)
+                if result.returncode:
+                    warnings.append('Could not update a tmux environment')
+    setup = Path(__file__).with_name('tmux-x11-setup')
+    if alive_sockets and setup.is_file() and env.get('ERM_HLWM_TMUX_CLIPBOARD') != '0':
+        loader = importlib.machinery.SourceFileLoader('_hlwm_clipboard_setup', str(setup))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        result = module.configure(env, runner=runner, socket_paths=alive_sockets)
+        warnings.extend(result.get('warnings', []))
+    return warnings
+
+
+def repair_portals(env, previous=None, runner=run_command, proc_root=Path('/proc')):
+    if env.get('ERM_HLWM_X11_RESTART_PORTALS') == '0':
+        return []
+    result = runner(['systemctl', '--user', 'list-units', '--type=service', '--all',
+                     '--plain', '--no-legend', '--no-pager'], env=env, timeout=3)
+    if result.returncode:
+        return []
+    changed = not previous or previous.get('fingerprint') != fingerprint(env) or previous.get('portal_retry', False)
+    units, failed_units = [], []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or not PORTAL.fullmatch(fields[0]) or fields[1] != 'loaded' or fields[2] not in ('active', 'failed'):
+            continue
+        unit = fields[0]
+        if fields[2] == 'failed':
+            failed_units.append(unit)
+            continue
+        pid_result = runner(['systemctl', '--user', 'show', unit, '--property=MainPID', '--value'], env=env, timeout=2)
+        process_env = read_process_env(Path(proc_root) / pid_result.stdout.strip()) if pid_result.returncode == 0 and pid_result.stdout.strip().isdigit() else {}
+        different = process_env.get('DISPLAY') and canonical_display(process_env['DISPLAY']) != canonical_display(env['DISPLAY'])
+        if different and probe_pair(process_env['DISPLAY'], process_env.get('XAUTHORITY', ''), dict(env, **process_env), runner):
+            continue
+        stale = bool(process_env) and (canonical_display(process_env.get('DISPLAY', '')) != canonical_display(env.get('DISPLAY', '')) or process_env.get('XAUTHORITY', '') != env.get('XAUTHORITY', ''))
+        if changed or stale:
+            units.append(unit)
+    if not units and not failed_units:
+        return []
+    # One systemd transaction restarts only already-running selected units.
+    # Dependencies are ordered by systemd, never by sleeping or broad pkill.
+    units.sort(key=lambda name: (name == 'xdg-desktop-portal.service', name))
+    warnings = []
+    if units:
+        result = runner(['systemctl', '--user', '--no-block', 'try-restart', *units], env=env, timeout=3)
+        if result.returncode:
+            warnings.append('Could not request portal backend restart')
+    if failed_units:
+        failed_units.sort(key=lambda name: (name == 'xdg-desktop-portal.service', name))
+        result = runner(['systemctl', '--user', '--no-block', 'restart', *failed_units], env=env, timeout=3)
+        if result.returncode:
+            warnings.append('Could not recover a failed portal backend')
+    return warnings
+
+
+def apply_environment(resolved, runner=run_command, proc_root=Path('/proc'), repair=True):
+    env = dict(os.environ, **resolved)
+    for key in X_KEYS:
+        if key not in resolved:
+            env.pop(key, None)
+    directory = private_directory(runtime_dir(env))
+    path = directory / 'x11-env.json'
+    previous = None
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_size < 65536:
+            previous = json.loads(path.read_text())
+    except (OSError, ValueError):
+        pass
+    warnings = []
+    if 'DBUS_SESSION_BUS_ADDRESS' in os.environ and 'DBUS_SESSION_BUS_ADDRESS' not in resolved:
+        warnings.append('No validated D-Bus socket; inherited bus address was excluded')
+    if 'XDG_RUNTIME_DIR' in os.environ and 'XDG_RUNTIME_DIR' not in resolved:
+        warnings.append('No owned private runtime directory; inherited runtime path was excluded')
+    publish = {key: env[key] for key in (*X_KEYS, 'HLWM_X11_DISPLAY', 'HLWM_X11_ENV_FILE', 'HLWM_X11_OK') if key in resolved}
+    publish['HLWM_X11_ENV_FILE'] = str(directory / 'x11-env.sh')
+    env.update(publish)
+    atomic_write(directory / 'x11-env.sh', '# Generated validated X11 environment; no cookies are stored here.\n' + shell_exports(publish))
+    names = [key for key in SERVICE_KEYS if key in env and (key not in X_KEYS or key in resolved)]
+    for argv in (['systemctl', '--user', 'import-environment', *names],
+                 ['dbus-update-activation-environment', '--systemd', *names]):
+        result = runner(argv, env=env, timeout=3)
+        if result.returncode not in (0, 127):
+            warnings.append('Could not import the validated graphical service environment')
+    missing = [key for key in X_KEYS if key not in resolved]
+    if missing:
+        runner(['systemctl', '--user', 'unset-environment', *missing], env=env, timeout=3)
+    for key in (*X_KEYS, 'HLWM_X11_DISPLAY', 'HLWM_X11_ENV_FILE'):
+        argv = ['herbstclient', 'setenv', key, publish[key]] if key in publish else ['herbstclient', 'unsetenv', key]
+        result = runner(argv, env=env, timeout=2)
+        if result.returncode not in (0, 127):
+            warnings.append('Could not update the window manager environment')
+    warnings.extend(sync_tmux(env, runner=runner))
+    portal_warnings = repair_portals(env, previous=previous, runner=runner, proc_root=proc_root) if repair else []
+    warnings.extend(portal_warnings)
+    state = {'version': 1, 'updated': time.time(), 'fingerprint': fingerprint(env),
+             'environment': publish, 'warnings': sorted(set(warnings)), 'portal_retry': bool(portal_warnings)}
+    atomic_write(path, json.dumps(state, indent=2) + '\n')
+    return state
+
+
+def watch(interval=20):
+    env = Resolver().resolve()
+    os.environ.update(env)
+    for key in X_KEYS:
+        if key not in env:
+            os.environ.pop(key, None)
+    # Preserve the spelling/screen because other HLWM helpers scope by DISPLAY.
+    os.environ['HLWM_X11_DISPLAY'] = env['DISPLAY']
+    directory = private_directory(runtime_dir(os.environ))
+    with (directory / 'x11-watch.lock').open('a') as lock:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    return 0
+                time.sleep(0.05)
+        hooks = subprocess.Popen(['herbstclient', '--idle', '--hook-ready-text', 'x11_ready', '^(reload)$'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        stopped, ready = threading.Event(), threading.Event()
+        class StopWatch(BaseException):
+            pass
+        def stop(*_):
+            # BaseException intentionally passes through ordinary probe/repair
+            # error handling. subprocess.run kills/waits its child on this path.
+            raise StopWatch()
+        signals = (signal.SIGUSR1, signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        previous_handlers = {sig: signal.getsignal(sig) for sig in signals}
+        for sig in signals:
+            signal.signal(sig, stop)
+        def read_hooks():
+            buffer = b''
+            try:
+                while not stopped.is_set():
+                    data = os.read(hooks.stdout.fileno(), 4096)
+                    if not data:
+                        break
+                    buffer += data
+                    while b'\n' in buffer:
+                        line, buffer = buffer.split(b'\n', 1)
+                        if line == b'x11_ready':
+                            ready.set()
+                        elif line.split(b'\t', 1)[0] == b'reload':
+                            if not stopped.is_set():
+                                os.kill(os.getpid(), signal.SIGUSR1)
+                            return
+            except OSError:
+                pass
+            if not stopped.is_set():
+                os.kill(os.getpid(), signal.SIGUSR1)
+        listener = threading.Thread(target=read_hooks, daemon=True)
+        try:
+            listener.start()
+            if not ready.wait(timeout=3):
+                raise RuntimeError('Could not subscribe to window-manager reload hooks')
+            while True:
+                try:
+                    current = Resolver().resolve()
+                    os.environ.update(current)
+                    for key in X_KEYS:
+                        if key not in current:
+                            os.environ.pop(key, None)
+                    state = apply_environment(current)
+                    for warning in state['warnings']:
+                        print('x11-env: ' + warning, file=sys.stderr)
+                except RuntimeError as error:
+                    print('x11-env: ' + str(error), file=sys.stderr)
+                stopped.wait(interval)
+        except StopWatch:
+            return 0
+        finally:
+            # Ignore a late EOF notification during cleanup, join the reader,
+            # then restore callers' handlers (useful when imported in tests).
+            for sig in signals:
+                signal.signal(sig, signal.SIG_IGN)
+            stopped.set()
+            hooks.terminate()
+            try:
+                hooks.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                hooks.kill()
+                hooks.wait()
+            if listener.ident is not None:
+                listener.join(timeout=1)
+            hooks.stdout.close()
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('resolve', 'apply'):
+        command = commands.add_parser(name)
+        command.add_argument('--shell', action='store_true')
+        if name == 'apply':
+            command.add_argument('--no-portals', action='store_true')
+    watcher = commands.add_parser('watch')
+    watcher.add_argument('--interval', type=float, default=20)
+    run = commands.add_parser('run')
+    run.add_argument('args', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command == 'watch':
+        return watch(max(5, args.interval))
+    resolved = Resolver().resolve()
+    if args.command == 'run':
+        argv = args.args[1:] if args.args[:1] == ['--'] else args.args
+        if not argv:
+            parser.error('run requires a command')
+        child_env = dict(os.environ, **resolved)
+        for key in X_KEYS:
+            if key not in resolved:
+                child_env.pop(key, None)
+        os.execvpe(argv[0], argv, child_env)
+    if args.command == 'apply':
+        state = apply_environment(resolved, repair=not args.no_portals)
+        for warning in state['warnings']:
+            print('x11-env: ' + warning, file=sys.stderr)
+        resolved = state['environment']
+    if args.shell:
+        print(shell_exports(resolved), end='')
+    else:
+        print(json.dumps(resolved, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError) as error:
+        print('x11-env: ' + str(error), file=sys.stderr)
+        sys.exit(1)

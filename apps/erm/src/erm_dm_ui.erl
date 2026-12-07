@@ -15,7 +15,6 @@ show() -> gen_server:call(?MODULE, show, 10000).
 status() -> gen_server:call(?MODULE, status).
 
 init([]) ->
-    self() ! build,
     {ok, #{window => undefined, users => [], sessions => [], message => <<"Select a user">>}}.
 handle_call(show, _F, S = #{window := undefined}) ->
     S1 = build(S),
@@ -24,8 +23,10 @@ handle_call(show, _F, S = #{window := undefined}) ->
         _ -> {reply, ok, S1}
     end;
 handle_call(show, _F, S) ->
-    _ = safe(fun() -> gtkgs:config(dm_window, [{map, true}]) end),
-    {reply, ok, S};
+    case safe(fun() -> gtkgs:config(dm_window, [{map, true}]) end) of
+        ok -> {reply, ok, S};
+        _ -> handle_call(show, _F, S#{window => undefined})
+    end;
 handle_call(status, _F, S) ->
     {reply, S, S};
 handle_call(_, _, S) ->
@@ -36,30 +37,41 @@ handle_info(build, S) ->
     {noreply, build(S)};
 handle_info({erm_dm_auth, Event}, S) ->
     {noreply, set_message(auth_message(Event), S)};
-handle_info({gtkgs, dm_users, selection_changed, Data, _}, S) ->
-    case selected_text(Data) of
+handle_info({gtkgs, dm_users, select, _Data, Args}, S) ->
+    case selected_text(Args) of
         undefined ->
             {noreply, S};
         User ->
             _ = erm_dm:select_user(User),
             {noreply, set_message(<<"Ready to sign in">>, S)}
     end;
-handle_info({gtkgs, dm_sessions, selection_changed, Data, _}, S) ->
-    case selected_text(Data) of
+handle_info({gtkgs, dm_sessions, select, _Data, Args}, S) ->
+    case selected_text(Args) of
         undefined -> {noreply, S};
         Label -> select_session_by_label(Label, S)
     end;
 handle_info({gtkgs, dm_login, click, _, _}, S) ->
-    _ = erm_dm:login(),
-    {noreply, set_message(<<"Authenticating…">>, S)};
+    Message = case erm_dm:login() of
+        {ok, authenticating} -> <<"Authenticating…">>;
+        {error, selection_incomplete} -> <<"Select a user and session">>;
+        {error, busy} -> <<"Authentication already in progress">>;
+        _ -> <<"Unable to start authentication">>
+    end,
+    {noreply, set_message(Message, S)};
 handle_info({gtkgs, dm_cancel, click, _, _}, S) ->
-    _ = erm_dm:cancel(),
-    {noreply, set_message(<<"Cancelled">>, S)};
+    Message = case erm_dm:cancel() of
+        ok -> <<"Cancelling…">>;
+        {error, session_starting} -> <<"Starting session…">>
+    end,
+    {noreply, set_message(Message, S)};
 handle_info({gtkgs, dm_power, click, _, _}, S) ->
     _ = erm_dm:poweroff(),
     {noreply, S};
 handle_info({gtkgs, dm_reboot, click, _, _}, S) ->
     _ = erm_dm:reboot(),
+    {noreply, S};
+handle_info({gtkgs, dm_window, hidden, _, _}, S) ->
+    _ = safe(fun() -> gtkgs:config(dm_window, [{map, true}]) end),
     {noreply, S};
 handle_info(_, S) ->
     {noreply, S}.
@@ -71,6 +83,8 @@ build(S0) ->
         {{ok, Users}, {ok, Sessions}} ->
             UserNames = [maps:get(username, U) || U <- Users],
             Labels = [maps:get(label, X) || X <- Sessions],
+            Default = unicode:characters_to_binary(erm_dm_config:get(default_session, "herbstluftwm")),
+            Selected = selected_index(Default, Sessions, 0),
             Tree = [
                 {window, dm_window,
                     [
@@ -89,7 +103,8 @@ build(S0) ->
                                     {items, UserNames}, {selection, single}, {expand, true}
                                 ]},
                                 {listbox, dm_sessions, [
-                                    {items, Labels}, {selection, single}, {min_height, 80}
+                                    {items, Labels}, {selection, single},
+                                    {selected_index, Selected}, {min_height, 80}
                                 ]},
                                 {label, dm_status, [
                                     {text, "Select a user"}, {wrap, true}, {align, start}
@@ -123,8 +138,12 @@ select_session_by_label(Label, S) ->
         [] ->
             {noreply, S}
     end.
+selected_text([_Index, Text, true | _]) -> Text;
 selected_text(Data) when is_map(Data) -> maps:get(text, Data, undefined);
 selected_text(_) -> undefined.
+selected_index(_Id, [], _N) -> -1;
+selected_index(Id, [#{id := Id} | _], N) -> N;
+selected_index(Id, [_ | Rest], N) -> selected_index(Id, Rest, N + 1).
 set_message(M, S) ->
     _ = safe(fun() -> gtkgs:config(dm_status, [{text, M}]) end),
     S#{message => M}.

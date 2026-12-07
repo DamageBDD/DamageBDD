@@ -1,4 +1,5 @@
 #include "gtknode4.h"
+#include "gtknode4_identity.h"
 #include "gtknode4_motion.h"
 
 #include <errno.h>
@@ -2023,7 +2024,8 @@ gboolean gn4_init_erlang(Gn4State *st) {
             erl_errno, strerror(erl_errno));
     return FALSE;
   }
-  if (ei_connect_init(&st->ec, st->alive_name, st->cookie, st->creation) < 0) {
+  if (gn4_connect_identity(&st->ec, st->node_name, st->alive_name,
+                           st->cookie, st->creation) < 0) {
     fprintf(stderr,
             "gtknode4: ei_connect_init for %s failed: erl_errno=%d (%s)\n",
             st->alive_name, erl_errno, strerror(erl_errno));

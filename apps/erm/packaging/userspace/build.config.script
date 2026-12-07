@@ -1,0 +1,30 @@
+%% Selected only by build.sh through REBAR_CONFIG. Ordinary root builds keep
+%% their original config and script. rebar_config:consult_file/1 evaluates a
+%% parent's rebar.config.script with Rebar's normal CONFIG and SCRIPT bindings.
+"1" = os:getenv("ERM_USERSPACE_BUILD"),
+{ok, Root} = file:get_cwd(),
+true = filelib:is_dir(filename:join([Root, "apps", "erm_user"])),
+Parent = rebar_config:consult_file(filename:join(Root, "rebar.config")),
+Selected = case os:getenv("ERM_USERSPACE_RELEASE") of
+    "erm_user" -> erm_user;
+    "erm-user" -> erm_pkg;
+    Other -> error({invalid_erm_release, Other})
+end,
+Profiles = proplists:get_value(profiles, Parent, []),
+SelectedOptions = proplists:get_value(Selected, Profiles),
+true = is_list(SelectedOptions),
+[_] = [R || R <- proplists:get_value(relx, SelectedOptions, []),
+             is_tuple(R), element(1, R) =:= release],
+%% Profiles concatenate relx releases/overlays instead of replacing them.
+%% Keep only the selected standalone release and its own packaging metadata;
+%% dependency, compiler and native-port settings still come from the parent.
+ScopedProfiles = [
+    {Name, [Entry || Entry = {Key, _} <- Options,
+        (Key =/= relx orelse Name =:= Selected),
+        (Key =/= pkg orelse Name =:= erm_pkg)]}
+    || {Name, Options} <- Profiles
+],
+Scoped = [Entry || Entry = {Key, _} <- Parent,
+                  Key =/= relx, Key =/= pkg, Key =/= profiles],
+true = os:putenv("ERM_USERSPACE_CONFIG_READY", "1"),
+[{profiles, ScopedProfiles} | Scoped].

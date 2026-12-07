@@ -93,7 +93,10 @@ class LauncherTests(unittest.TestCase):
 
     def test_admin_grant_wrapper_uses_bundled_escript_and_literal_arguments(self):
         grant = self.root / "bin" / "erm-bridge-grant"
-        shutil.copyfile(HERE.parents[3] / "apps" / "damage" / "scripts" / "erm-bridge-grant", grant)
+        grant_source = HERE.parents[3] / "apps" / "damage" / "scripts" / "erm-bridge-grant"
+        if not grant_source.is_file():
+            self.skipTest("Damage bridge admin wrapper is outside this standalone source tree")
+        shutil.copyfile(grant_source, grant)
         grant.chmod(0o755)
         escript = self.exec.parent / "escript"
         escript.write_text("#!/bin/sh\nprintf '%s\\n' \"${ERL_FLAGS-unset}\" \"$@\"\n")

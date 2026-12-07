@@ -1,0 +1,288 @@
+#!/bin/sh
+# Configure the NEXT boot. Never start, stop, restart, or reboot a live session.
+set -eu
+umask 077
+
+usage() {
+    printf '%s\n' 'usage: erm-login-manager [--root ABS_DIRECTORY] status|enable|restore [--yes]'
+}
+fail() { printf 'erm-login-manager: %s\n' "$*" >&2; exit 1; }
+root=/ action= yes=no
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root) [ "$#" -ge 2 ] || { usage >&2; exit 64; }; root=$2; shift 2 ;;
+        --yes) yes=yes; shift ;;
+        status|enable|restore) [ -z "$action" ] || { usage >&2; exit 64; }; action=$1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 64 ;;
+    esac
+done
+[ -n "$action" ] || { usage >&2; exit 64; }
+case "$root" in /*) ;; *) fail '--root must be an absolute directory' ;; esac
+[ -d "$root" ] || fail '--root directory does not exist'
+root=$(readlink -f -- "$root")
+if [ "$root" = / ]; then prefix=; offline=no; else prefix=$root; offline=yes; fi
+if [ "$action" != status ] && [ "$offline" = no ] && [ "$(id -u)" != 0 ]; then
+    fail 'run enable/restore as root; --root selects an offline image instead'
+fi
+command -v systemctl >/dev/null || fail 'systemctl is required'
+
+sctl() {
+    if [ "$offline" = yes ]; then systemctl --root "$root" "$@";
+    else systemctl "$@"; fi
+}
+reload() { [ "$offline" = yes ] || sctl daemon-reload; }
+valid_unit() {
+    case "$1" in ''|*[!A-Za-z0-9_.@:-]*) return 1 ;; *.service|*.target) return 0 ;; *) return 1 ;; esac
+}
+state=$prefix/var/lib/erm-desktop/login-manager
+original=$state/original
+alias_path=$prefix/etc/systemd/system/display-manager.service
+dropin=$prefix/etc/systemd/system/greetd.service.d/erm.conf
+source=$prefix/opt/erm-user/share/erm-desktop/greetd-erm.conf
+transaction= pending=no original_new=no
+
+# Resolve the actual unit name, including unit-file symlinks, without following
+# an absolute link outside an explicitly selected offline root.
+manager() (
+    path=$alias_path
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        for base in /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+            candidate=$prefix$base/display-manager.service
+            if [ -e "$candidate" ] || [ -L "$candidate" ]; then path=$candidate; break; fi
+        done
+    fi
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then printf '%s\n' none; exit; fi
+    count=0
+    while [ -L "$path" ]; do
+        count=$((count + 1)); [ "$count" -le 40 ] || exit 1
+        target=$(readlink -- "$path") || exit 1
+        case "$target" in
+            /dev/null) printf '%s\n' masked; exit ;;
+            /*) path=$prefix$target ;;
+            *) path=$(dirname -- "$path")/$target ;;
+        esac
+        path=$(readlink -m -s -- "$path") || exit 1
+        if [ "$offline" = yes ]; then
+            case "$path" in "$root"/*) ;; *) exit 1 ;; esac
+        fi
+    done
+    name=${path##*/}
+    valid_unit "$name" || exit 1
+    case "$name" in *.service) printf '%s\n' "$name" ;; *) exit 1 ;; esac
+)
+enabled_state() {
+    result=$(sctl is-enabled "$1" 2>/dev/null) || :
+    case "$result" in
+        enabled|enabled-runtime|disabled|static|indirect|alias|linked|linked-runtime|masked|masked-runtime|generated|transient|not-found) ;;
+        '') result=not-found ;;
+        *) fail 'unrecognized systemd enabled state' ;;
+    esac
+    printf '%s\n' "$result"
+}
+default_target() {
+    target=$(sctl get-default) || return 1
+    valid_unit "$target" || return 1
+    case "$target" in *.target) printf '%s\n' "$target" ;; *) return 1 ;; esac
+}
+safe_parent() {
+    path=$1
+    while [ "$path" != "$root" ] && [ "$path" != / ]; do
+        [ ! -L "$path" ] || fail "refusing symlink destination parent: $path"
+        path=$(dirname -- "$path")
+    done
+}
+copy_optional() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        [ ! -d "$1" ] || fail "expected a file: $1"
+        cp -a -- "$1" "$2"
+    fi
+}
+snapshot() (
+    destination=$1
+    mkdir -m 0700 -- "$destination"
+    mgr=$(manager) || fail 'cannot resolve display-manager.service'
+    printf '%s\n' "$mgr" > "$destination/manager"
+    default_target > "$destination/default-target"
+    enabled_state greetd.service > "$destination/greetd-enabled"
+    case "$mgr" in
+        none|masked) printf '%s\n' none > "$destination/manager-enabled" ;;
+        *) enabled_state "$mgr" > "$destination/manager-enabled" ;;
+    esac
+    copy_optional "$alias_path" "$destination/display-manager.service"
+    copy_optional "$dropin" "$destination/greetd-erm.conf"
+    printf '%s\n' 1 > "$destination/version"
+)
+restore_file() {
+    rm -f -- "$2"
+    if [ -e "$1" ] || [ -L "$1" ]; then cp -a -- "$1" "$2"; fi
+}
+# This restores enablement and the exact previous alias/drop-in. Runtime-only
+# enablement is left alone: this tool only changes persistent boot settings.
+restore_snapshot() (
+    saved=$1
+    [ "$(cat "$saved/version")" = 1 ] || exit 1
+    mgr=$(cat "$saved/manager")
+    target=$(cat "$saved/default-target")
+    prior=$(cat "$saved/manager-enabled")
+    greetd_prior=$(cat "$saved/greetd-enabled")
+    valid_unit "$target" || exit 1
+    case "$mgr" in none|masked) ;; *) valid_unit "$mgr" || exit 1 ;; esac
+    failed=no
+    restore_file "$saved/greetd-erm.conf" "$dropin" || failed=yes
+    sctl --no-reload disable greetd.service || failed=yes
+    # A custom regular display-manager unit must exist before re-enabling it.
+    restore_file "$saved/display-manager.service" "$alias_path" || failed=yes
+    if [ "$greetd_prior" = enabled ]; then
+        sctl --no-reload enable --force greetd.service || failed=yes
+    fi
+    case "$mgr:$prior" in
+        none:*|masked:*|greetd.service:*) ;;
+        *:enabled) sctl --no-reload enable --force "$mgr" || failed=yes ;;
+    esac
+    # enable may regenerate the alias; restore its exact original presence/value.
+    restore_file "$saved/display-manager.service" "$alias_path" || failed=yes
+    sctl --no-reload set-default "$target" || failed=yes
+    reload || failed=yes
+    [ "$failed" = no ]
+)
+cleanup() {
+    code=$1
+    trap - EXIT HUP INT TERM
+    if [ "$pending" = yes ] && [ -n "$transaction" ]; then
+        printf '%s\n' 'Activation did not complete; restoring the previous boot configuration.' >&2
+        if restore_snapshot "$transaction/before"; then
+            printf '%s\n' 'Previous boot configuration restored. The running login manager was not changed.' >&2
+            if [ "$original_new" = yes ]; then printf '%s\n' restored > "$state/restored"; fi
+        else
+            printf 'Rollback needs review; recovery snapshot retained at %s\n' "$transaction/before" >&2
+            transaction=
+            code=1
+        fi
+        [ "$code" -ne 0 ] || code=1
+    fi
+    [ -z "$transaction" ] || rm -rf -- "$transaction"
+    exit "$code"
+}
+trap 'cleanup "$?"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+current=$(manager) || fail 'cannot resolve the current display-manager.service'
+default=$(default_target) || fail 'cannot read the current default target'
+printf 'Display manager: %s\nDefault boot target: %s\n' "$current" "$default"
+if [ "$action" = status ]; then
+    printf 'greetd.service: %s\n' "$(enabled_state greetd.service)"
+    if [ -f "$original/version" ]; then
+        printf 'Saved original manager: %s\n' "$(cat "$original/manager")"
+        if [ -f "$state/restored" ]; then printf '%s\n' 'ERM manager selection has been restored.';
+        else printf '%s\n' 'An original configuration is available for restore.'; fi
+    else printf '%s\n' 'No ERM login-manager switch has been recorded.'; fi
+    exit 0
+fi
+if [ "$action" = restore ]; then
+    if [ ! -f "$original/version" ] || [ -f "$state/restored" ]; then
+        printf '%s\n' 'No active ERM login-manager change to restore.'
+        exit 0
+    fi
+    printf 'Restore saved manager %s and its original boot settings for the next boot.\n' "$(cat "$original/manager")"
+else
+    printf '%s\n' 'Select greetd with the ERM login screen and graphical.target for the next boot.' \
+        'The running desktop and login manager will continue unchanged.'
+fi
+if [ "$yes" != yes ]; then
+    if [ ! -t 0 ]; then
+        printf '%s\n' 'Kept the current login manager (no interactive terminal).' \
+            "To proceed explicitly: sudo /opt/erm-user/bin/erm-login-manager $action --yes"
+        if [ "$offline" = yes ]; then printf 'For this offline image, include: --root %s\n' "$root"; fi
+        exit 0
+    fi
+    printf 'Apply this next-boot change? [y/N] '
+    answer=
+    IFS= read -r answer || :
+    case "$answer" in y|Y|yes|YES) ;; *) printf '%s\n' 'Kept the current login manager.'; exit 0 ;; esac
+fi
+
+if [ "$action" = enable ]; then
+    [ -x "$prefix/opt/erm-user/bin/erm-desktop" ] || fail 'install the ERM desktop release first'
+    [ -f "$source" ] && [ ! -L "$source" ] || fail 'the packaged greetd drop-in is missing or is a symlink'
+    [ -f "$prefix/etc/greetd/erm.toml" ] || fail 'the installed ERM greetd configuration is missing'
+    [ -f "$prefix/etc/erm/greeter.config" ] && [ -f "$prefix/etc/erm/session-host.config" ] || fail 'the installed ERM role configuration is missing'
+    for config in "$prefix/etc/greetd/erm.toml" "$prefix/etc/erm/greeter.config" "$prefix/etc/erm/session-host.config"; do
+        [ ! -e "$config.erm-new" ] || fail "review the pending configuration conflict first: $config.erm-new"
+    done
+    if [ "$offline" = yes ]; then
+        greetd_path=
+        for candidate in /usr/bin/greetd /usr/sbin/greetd; do
+            if [ -x "$prefix$candidate" ]; then greetd_path=$candidate; break; fi
+        done
+        [ -n "$greetd_path" ] || fail 'the offline image has no executable greetd in /usr/bin or /usr/sbin'
+        printf '%s\n' 'Offline preflight checks files only; seat, PAM and graphics require a local login check.'
+    else
+        greetd_path=$(command -v greetd) || greetd_path=
+        if [ -z "$greetd_path" ]; then
+            for candidate in /usr/bin/greetd /usr/sbin/greetd; do
+                if [ -x "$candidate" ]; then greetd_path=$candidate; break; fi
+            done
+        fi
+        [ -n "$greetd_path" ] || fail 'install greetd first'
+        case "$greetd_path" in /*) ;; *) fail 'greetd must resolve to an absolute executable path' ;; esac
+        case "$greetd_path" in *[!A-Za-z0-9_./+-]*) fail 'greetd executable path contains unsupported characters' ;; esac
+        /opt/erm-user/bin/erm-desktop check || fail 'ERM desktop preflight failed; boot settings were not changed'
+    fi
+    greetd_state=$(enabled_state greetd.service)
+    case "$greetd_state" in masked|masked-runtime|not-found) fail 'greetd.service must be installed and unmasked before activation' ;; esac
+fi
+safe_parent "$state"
+safe_parent "$(dirname -- "$alias_path")"
+safe_parent "$(dirname -- "$dropin")"
+mkdir -p -- "$state" "$(dirname -- "$alias_path")" "$(dirname -- "$dropin")"
+chmod 0700 "$state"
+command -v flock >/dev/null || fail 'flock is required to serialize boot configuration changes'
+exec 9>"$state/lock"
+flock -n 9 || fail 'another login-manager change is in progress; retry when it finishes'
+transaction=$(mktemp -d "$state/transaction.XXXXXXXX")
+snapshot "$transaction/before"
+if [ "$action" = enable ]; then
+    if [ -f "$state/restored" ] && [ -d "$original" ]; then
+        mv -- "$original" "$state/original.restored.$(date +%Y%m%dT%H%M%S).$$"
+    fi
+    if [ ! -d "$original" ]; then
+        cp -a -- "$transaction/before" "$transaction/original-save"
+        mv -- "$transaction/original-save" "$original"
+        original_new=yes
+    fi
+fi
+pending=yes
+if [ "$action" = restore ]; then
+    restore_snapshot "$original" || fail 'restoring the original boot configuration failed'
+    printf '%s\n' restored > "$state/restored"
+    pending=no
+    printf '%s\n' 'Original login-manager boot settings restored. The running desktop was not changed.'
+    exit 0
+fi
+# A dedicated override is installed only after explicit consent and preflight.
+awk -v executable="$greetd_path" '
+    $0 == "ExecStart=/usr/bin/greetd --config /etc/greetd/erm.toml" {
+        print "ExecStart=" executable " --config /etc/greetd/erm.toml"; found++; next
+    }
+    {print}
+    END {if (found != 1) exit 1}
+' "$source" > "$transaction/greetd-erm.conf" || fail 'unexpected packaged greetd override format'
+rm -f -- "$dropin"
+install -m 0644 "$transaction/greetd-erm.conf" "$dropin"
+case "$current" in
+    none|masked|greetd.service) ;;
+    *) sctl --no-reload disable "$current" ;;
+esac
+# --force replaces conflicting aliases; an actual custom alias-unit file was
+# saved above and is explicitly removed to make room for the greetd alias.
+if [ -f "$alias_path" ] && [ ! -L "$alias_path" ]; then rm -f -- "$alias_path"; fi
+sctl --no-reload enable --force greetd.service
+sctl --no-reload set-default graphical.target
+reload
+rm -f -- "$state/restored"
+pending=no
+printf '%s\n' 'ERM login is selected for the next boot. No live login manager was stopped or restarted.' \
+    'Restore with: sudo /opt/erm-user/bin/erm-login-manager restore'

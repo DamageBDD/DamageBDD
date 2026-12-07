@@ -28,8 +28,7 @@ terminate(_, _) -> ok.
 code_change(_, S, _) -> {ok, S}.
 
 load() ->
-    Config = application:get_env(erm, display_manager, []),
-    Raw = proplists:get_value(sessions, Config, default_sessions()),
+    Raw = erm_dm_config:get(sessions, default_sessions()),
     maps:from_list([normalize(E) || E <- Raw]).
 
 default_sessions() ->
@@ -43,15 +42,20 @@ default_sessions() ->
         ]
     ].
 
-normalize(Props) ->
-    Id = to_bin(proplists:get_value(id, Props)),
-    Cmd = to_bin(proplists:get_value(command, Props)),
+normalize(Props0) ->
+    Props = erm_dm_config:options(Props0),
+    Id = to_bin(maps:get(id, Props)),
+    Cmd = to_bin(maps:get(command, Props)),
     true = valid_id(Id),
     true = absolute(Cmd),
-    Label = to_bin(proplists:get_value(label, Props, Id)),
-    Args = [to_bin(A) || A <- proplists:get_value(args, Props, [])],
-    Desktop = to_bin(proplists:get_value(desktop, Props, Id)),
-    {Id, #{id => Id, label => Label, command => Cmd, args => Args, desktop => Desktop}}.
+    Label = to_bin(maps:get(label, Props, Id)),
+    Args = [to_bin(A) || A <- maps:get(args, Props, [])],
+    Desktop = to_bin(maps:get(desktop, Props, Id)),
+    Managed = maps:get(managed_autostart, Props, Id =:= <<"herbstluftwm">>),
+    true = is_boolean(Managed),
+    true = lists:all(fun no_nul/1, [Cmd, Desktop | Args]),
+    {Id, #{id => Id, label => Label, command => Cmd, args => Args,
+           desktop => Desktop, managed_autostart => Managed}}.
 
 public_sessions(S) ->
     [maps:with([id, label, desktop], V) || {_K, V} <- lists:sort(maps:to_list(S))].
@@ -72,6 +76,7 @@ valid_id(_) ->
     false.
 absolute(<<$/, _/binary>>) -> true;
 absolute(_) -> false.
+no_nul(Bin) -> binary:match(Bin, <<0>>) =:= nomatch.
 to_bin(B) when is_binary(B) -> B;
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
 to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).

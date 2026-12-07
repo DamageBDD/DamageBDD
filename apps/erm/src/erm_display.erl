@@ -7,6 +7,8 @@
 %%% /tmp/.X11-unix/X* sockets with readable authority files discovered from the
 %%% owning Xorg/Xwayland process and configured fallback paths, then validate
 %%% each pair with a bounded X11 client probe.
+%%% A managed ERM login is stricter: only its exact inherited display/cookie
+%%% pair is probed. Failure must never select a different login's X server.
 %%%
 %%% The selected session is written into the BEAM environment only as an
 %%% adapter for libraries such as wx.  Native children should use child_env/0
@@ -359,6 +361,47 @@ remove_subscriber_ref(Pid, Ref, State) ->
 %%%===================================================================
 
 detect_x11(Config) ->
+    case managed_session() of
+        true -> detect_managed_x11(Config);
+        false -> discover_x11(Config)
+    end.
+
+managed_session() ->
+    Dm = application:get_env(erm, display_manager, []),
+    Mode = case Dm of
+        M when is_map(M) -> maps:get(mode, M, disabled);
+        L when is_list(L) -> proplists:get_value(mode, L, disabled);
+        _ -> disabled
+    end,
+    os:getenv("ERM_MANAGED_SESSION") =:= "1" orelse
+        Mode =:= greeter orelse Mode =:= session_host.
+
+detect_managed_x11(Config) ->
+    Display = env_string("DISPLAY"),
+    Authority = env_string("XAUTHORITY"),
+    Runtime = env_string("XDG_RUNTIME_DIR"),
+    case {current_uid(), Display, Authority, Runtime} of
+        {{ok, Uid}, D, A, R} when is_list(D), is_list(A), is_list(R) ->
+            Local = re:run(D, "^:[0-9]+(?:\\.[0-9]+)?$", [{capture, none}]) =:= match,
+            case Local andalso private_path(A, regular, Uid) andalso private_path(R, directory, Uid) of
+                true ->
+                    X11 = proplist_value(x11, Config, []),
+                    Timeout = positive_integer(proplists:get_value(probe_timeout_ms, X11,
+                        ?DEFAULT_PROBE_TIMEOUT_MS), ?DEFAULT_PROBE_TIMEOUT_MS),
+                    Commands = proplists:get_value(probe_commands, X11, ["xdpyinfo", "xset", "xprop"]),
+                    try_x11_pairs([{D, A}], R, Commands, Timeout, []);
+                false -> {error, invalid_managed_display_environment}
+            end;
+        _ -> {error, missing_managed_display_environment}
+    end.
+
+private_path(Path, Type, Uid) ->
+    case filename:pathtype(Path) =:= absolute andalso file:read_link_info(Path) of
+        {ok, #file_info{type = Type, uid = Uid, mode = Mode}} -> (Mode band 8#077) =:= 0;
+        _ -> false
+    end.
+
+discover_x11(Config) ->
     X11 = proplist_value(x11, Config, []),
     SocketDir = proplists:get_value(socket_dir, X11, "/tmp/.X11-unix"),
     ProbeTimeout = positive_integer(

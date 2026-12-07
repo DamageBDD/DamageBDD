@@ -8,6 +8,8 @@
 status() ->
     #{
         auth => safe(fun erm_dm_auth:status/0),
+        greeter => safe(fun erm_dm_greeter_host:status/0),
+        session_host => safe(fun erm_dm_session_host:status/0),
         display => safe(fun erm_display:status/0),
         gtknode4 => safe(fun gtknode4:status/0)
     }.

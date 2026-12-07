@@ -54,12 +54,17 @@ class WorkspaceTests(unittest.TestCase):
         )
         self.state = self.root / "state.json"
         self.log = self.root / "commands.jsonl"
+        self.owner_log = self.root / "owner-commands.jsonl"
         self.env = dict(os.environ, HOME=str(self.home), TMUX_WORKSPACE_FIXTURE_STATE=str(self.state),
                         TMUX_WORKSPACE_FIXTURE_LOG=str(self.log), TMUX_TMPDIR=str(self.root / "named"),
+                        TMUX_OWNER_FIXTURE_LOG=str(self.owner_log),
                         ERL_CRASH_DUMP=str(self.root / "erl_crash.dump"))
         self.env.pop("TMUX", None)
+        self.env.pop("ERM_MANAGED_SESSION", None)
+        self.env.pop("ERM_HLWM_SESSION_TOKEN", None)
         self.options = dict(tmux_path=os.environ["TMUX_WORKSPACE_FIXTURE_SCRIPT"],
-                            windows_config=str(self.yaml), tmpdir=str(self.sockets))
+                            windows_config=str(self.yaml), tmpdir=str(self.sockets),
+                            systemd_run_path=os.environ["TMUX_OWNER_FIXTURE_SCRIPT"])
 
     def erlang(self, expression):
         prefix = 'application:ensure_all_started(yamerl), '
@@ -112,6 +117,72 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(str(self.sockets / "tmux_inner_socket"), command_text)
         self.assertIn("env", command_text)
         self.assertIn("TMUX", command_text)
+
+    def test_flat_tmuxpy_definitions_resolve_inner_commands_and_keep_order(self):
+        self.yaml.write_text("windows:\n  main:\n    windows:\n      zebra: {}\n      alpha: {}\n"
+                            "  alpha:\n    windows:\n      zbuild:\n"
+                            "        shell_command: 'printf flat-build'\n      aedit:\n"
+                            "        shell_command: 'printf flat-editor'\n")
+        self.initialize(twice=True)
+        self.assertEqual(set(self.sessions("outer")), {"main"})
+        self.assertEqual(set(self.sessions("inner")), {"zebra", "alpha"})
+        outer = self.sessions("outer")["main"]["windows"]
+        inner = self.sessions("inner")["alpha"]["windows"]
+        self.assertEqual([w["name"] for w in outer[:2]], ["zebra", "alpha"])
+        self.assertEqual([w["name"] for w in inner[:2]], ["zbuild", "aedit"])
+        self.assertEqual(inner[0]["command"], ["printf flat-build"])
+        self.assertEqual(inner[1]["command"], ["printf flat-editor"])
+
+    def test_uploaded_tmuxpy_layout_uses_only_selected_outer_sessions(self):
+        supplied = Path(__file__).resolve().parents[2] / "priv/tmux/configs/tmuxpy-supplied.example.yml"
+        self.options.update(windows_config=str(supplied), sessions=["term0", "term1", "term2"])
+        # The fixture never executes commands; home-only directories keep the
+        # regression independent from the author's personal source directories.
+        self.erlang('{ok,P}=tmux_py:initialize(' + term(self.options) + '), '
+                    '["term0","term1","term2"]=maps:get(outer_sessions,P)')
+        self.assertEqual(set(self.sessions("outer")), {"term0", "term1", "term2"})
+        inner = self.sessions("inner")
+        self.assertEqual(inner["system"]["windows"][0]["name"], "btop")
+        self.assertEqual(inner["system"]["windows"][0]["command"], ["btop"])
+        self.assertEqual(inner["damage"]["windows"][0]["command"], ["rebar3 shell"])
+        self.assertEqual(inner["prod"]["windows"][0]["name"], "error")
+        outer = self.sessions("outer")["term1"]["windows"]
+        self.assertEqual([w["name"] for w in outer[:5]], ["dev", "bdd", "home", "doco", "damage"])
+        self.assertNotIn("node0", inner)  # Explicit SSH commands stay on the outer side.
+
+    def test_inner_public_endpoint_and_configs_are_independent_from_outer(self):
+        outer = self.root / "custom-outer.conf"
+        inner = self.root / "custom-inner.conf"
+        outer.write_text("# outer\n")
+        inner.write_text("# inner\n")
+        options = dict(self.options, config_file=str(outer), inner_config_file=str(inner),
+                       socket_path=str(self.sockets / "explicit-outer"),
+                       inner_socket_path=str(self.sockets / "explicit-inner"))
+        self.erlang('{ok,O}=tmux_py:connection_opts("outer",' + term(options) + '), '
+                    '{ok,I}=tmux_py:connection_opts("inner",' + term(options) + '), '
+                    + term(outer) + '=maps:get(config_file,O), '
+                    + term(inner) + '=maps:get(config_file,I), '
+                    + term(self.sockets / "explicit-outer") + '=maps:get(socket_path,O), '
+                    + term(self.sockets / "explicit-inner") + '=maps:get(socket_path,I), '
+                    '{ok,A}=tmux_py:attach_args("inner","code",' + term(options) + '), '
+                    'true=lists:member(' + term(self.sockets / "explicit-inner") + ',maps:get(args,A))')
+        self.assertFalse(self.log.exists())
+
+    def test_user_configs_override_bundle_and_missing_explicit_config_is_error(self):
+        bundle = Path(__file__).resolve().parents[2] / "priv/tmux"
+        options = dict(self.options, bundled_config_dir=str(bundle))
+        self.erlang('{ok,O}=tmux_py:connection_opts("outer",' + term(options) + '), '
+                    + term(self.home / ".tmux/outer.conf") + '=maps:get(config_file,O)')
+        for side in ["inner", "outer"]:
+            (self.home / ".tmux" / (side + ".conf")).unlink()
+        options["windows_config"] = "~/.tmux/configs/default.yml"
+        self.erlang('{ok,O}=tmux_py:connection_opts("outer",' + term(options) + '), '
+                    + term(bundle / "outer.conf") + '=maps:get(config_file,O), '
+                    + term(bundle / "configs/default.yml") + '=maps:get(windows_config,O)')
+        options["config_file"] = str(self.root / "missing-outer.conf")
+        self.erlang('{error,{tmux_config_not_found,_}}=tmux_py:connection_opts("outer",'
+                    + term(options) + ')')
+        self.assertFalse(self.log.exists())
 
     def test_reinitialize_does_not_duplicate_windows_or_pane_commands(self):
         self.initialize()
@@ -218,6 +289,42 @@ class WorkspaceTests(unittest.TestCase):
                     '{ok,P2}=erm_tmux:start_link(), Wait(100), gen_server:stop(P2)')
         self.assertFalse(self.log.exists())
 
+    def test_managed_login_waits_for_current_autostart_nonce_before_creating_sessions(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "herbstclient").symlink_to(os.environ["TMUX_HC_FIXTURE_SCRIPT"])
+        marker = self.root / "ready-marker"
+        marker.write_text("old-login")
+        hc_log = self.root / "herbst-commands.jsonl"
+        self.env.update(PATH=str(bin_dir) + os.pathsep + self.env["PATH"],
+                        ERM_MANAGED_SESSION="1", ERM_HLWM_SESSION_TOKEN="current-login",
+                        TMUX_HC_FIXTURE_MARKER=str(marker), TMUX_HC_FIXTURE_LOG=str(hc_log))
+        config = dict(self.options, enabled=True, launch_terminals=False, use_erm_display=False,
+                      sessions=["main"], retry_ms=100)
+        self.erlang('application:set_env(erm,tmux,' + term(config) + '), '
+                    '{ok,Pid}=erm_tmux:start_link(), '
+                    'Wait=fun F(0)->error(managed_login_did_not_wait); F(N)->'
+                    'case erm_tmux:status() of #{phase:=waiting,last_error:=wm_session_not_ready}->ok; '
+                    '_ -> timer:sleep(10),F(N-1) end end, Wait(200), '
+                    '{error,enoent}=file:read_file(' + term(self.log) + '), '
+                    'ok=file:write_file(' + term(marker) + ',<<"current-login">>), '
+                    'Ready=fun F(0)->error(managed_login_not_ready); F(N)->'
+                    'case erm_tmux:status() of #{phase:=ready}->ok; '
+                    '_ -> timer:sleep(10),F(N-1) end end, Ready(500), gen_server:stop(Pid)')
+        self.assertEqual(set(self.sessions("outer")), {"main"})
+        commands = [json.loads(line) for line in hc_log.read_text().splitlines()]
+        self.assertIn(["setenv", "ERM_TMUX_OUTER_SOCKET", str(self.sockets / "tmux_outer_socket")], commands)
+        self.assertIn(["setenv", "ERM_TMUX_INNER_SOCKET", str(self.sockets / "tmux_inner_socket")], commands)
+        self.assertIn(["setenv", "ERM_TMUX_PATH", self.options["tmux_path"]], commands)
+
+    def test_managed_login_defaults_match_supplied_desktop_terminal_names(self):
+        self.env["ERM_MANAGED_SESSION"] = "1"
+        self.erlang('["term0","term1","term2"]=maps:get(sessions,erm_tmux:options()), '
+                    'application:set_env(erm,tmux,#{sessions=>["custom"]}), '
+                    '["custom"]=maps:get(sessions,erm_tmux:options()), '
+                    '{error,managed_session_token_unavailable}=erm_tmux:ready_environment(#{use_erm_display=>false})')
+        self.assertFalse(self.log.exists())
+
     def test_sync_during_initialization_applies_the_new_configuration(self):
         self.env["TMUX_WORKSPACE_FIXTURE_DELAY"] = "0.12"
         config = dict(self.options, enabled=True, launch_terminals=False, use_erm_display=False)
@@ -280,6 +387,36 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(launches[0]["environment"]["DISPLAY"], ":88")
         self.assertIsNone(launches[0]["environment"]["TMUX"])
         self.assertIsNone(launches[0]["environment"]["TMUX_PANE"])
+
+    def test_xterm_uses_correct_title_class_and_nested_attachment_arguments(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "herbstclient").symlink_to(os.environ["TMUX_HC_FIXTURE_SCRIPT"])
+        (bin_dir / "xterm").symlink_to(os.environ["TMUX_TERMINAL_FIXTURE_SCRIPT"])
+        self.env["PATH"] = str(bin_dir) + os.pathsep + self.env["PATH"]
+        terminal_log = self.root / "terminals.jsonl"
+        self.env.update(DISPLAY=":88", TMUX_TERMINAL_FIXTURE_LOG=str(terminal_log))
+        config = dict(self.options, enabled=True, use_erm_display=False,
+                      terminal_path=str(bin_dir / "xterm"))
+        self.erlang('application:set_env(erm,tmux,' + term(config) + '), '
+                    'ok=hlwm_events:launch_st_tmux("main"), timer:sleep(100)')
+        launches = [json.loads(line) for line in terminal_log.read_text().splitlines()]
+        self.assertEqual(len(launches), 1)
+        args = launches[0]["args"]
+        self.assertEqual(args[:10], ["-fa", "Hack", "-fs", "12", "-T", "main",
+                                     "-name", "main", "-class", "main"])
+        self.assertEqual(args[args.index("-e") + 1], self.options["tmux_path"])
+        self.assertEqual(args[-4:], ["attach-session", "-E", "-t", "=main"])
+
+    def test_default_terminal_prefers_installed_st_then_packaged_xterm(self):
+        bin_dir = self.root / "terminal-bin"
+        bin_dir.mkdir()
+        self.env["TMUX_TEST_TERMINAL_BIN"] = str(bin_dir)
+        self.erlang('true=os:putenv("PATH",os:getenv("TMUX_TEST_TERMINAL_BIN")), '
+                    '"xterm"=maps:get(terminal_path,tmux_py:default_opts())')
+        (bin_dir / "st").symlink_to(os.environ["TMUX_TERMINAL_FIXTURE_SCRIPT"])
+        self.erlang('true=os:putenv("PATH",os:getenv("TMUX_TEST_TERMINAL_BIN")), '
+                    '"st"=maps:get(terminal_path,tmux_py:default_opts())')
 
     def test_live_terminal_is_not_duplicated_after_the_launch_cooldown(self):
         bin_dir = self.root / "bin"
@@ -352,7 +489,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_existing_named_server_is_reused_and_dual_servers_are_rejected(self):
         name = "ermtest-" + self.root.name
         named_parent = self.root / "named" / ("tmux-" + str(os.getuid()))
-        named_parent.mkdir(parents=True)
+        named_parent.mkdir(parents=True, mode=0o700)
         named = named_parent / name
         legacy = Path("/tmp") / ("tmux_" + name + "_socket")
         self.addCleanup(lambda: legacy.unlink(missing_ok=True))
@@ -366,6 +503,66 @@ class WorkspaceTests(unittest.TestCase):
         explicit = dict(options, socket_path=str(named))
         self.erlang('{ok,C}=tmux_py:connection_opts(' + term(name) + ',' + term(explicit) + '), '
                     + term(named) + '=maps:get(socket_path,C)')
+
+    def test_separate_server_units_survive_erm_reconcile_and_use_no_start_clients(self):
+        self.options["systemd_servers"] = True
+        self.initialize(twice=True)
+        owners = [json.loads(line) for line in self.owner_log.read_text().splitlines()]
+        self.assertEqual(len(owners), 2)
+        self.assertEqual({args[args.index("-S") + 1] for args in owners},
+                         {str(self.sockets / "tmux_inner_socket"), str(self.sockets / "tmux_outer_socket")})
+        self.assertEqual(len({next(a for a in args if a.startswith("--unit=")) for args in owners}), 2)
+        for args in owners:
+            self.assertIn("--user", args)
+            self.assertIn("--property=PartOf=graphical-session.target", args)
+            self.assertIn("--property=KillMode=control-group", args)
+            self.assertIn("--property=Type=exec", args)
+            self.assertIn("--property=UMask=0077", args)
+            self.assertIn("-D", args)
+            self.assertEqual(args[args.index("--") + 1], self.options["tmux_path"])
+        peer_calls = [event["args"] for event in self.events() if event["kind"] == "argv"]
+        self.assertTrue(peer_calls)
+        self.assertTrue(all("-N" in args for args in peer_calls))
+        self.assertIn("'-N'", self.sessions("outer")["main"]["windows"][0]["command"][0])
+        self.assertFalse(any("kill" in a for args in owners for a in args))
+
+    def test_existing_server_is_adopted_without_migration_to_a_unit(self):
+        self.initialize()
+        self.options["systemd_servers"] = True
+        self.initialize()
+        self.assertFalse(self.owner_log.exists())
+        self.assertEqual(len([event for event in self.events() if event["kind"] == "create_session"]), 3)
+
+    def test_owner_failure_never_falls_back_to_an_erm_owned_server(self):
+        self.options["systemd_servers"] = True
+        self.env["TMUX_OWNER_FIXTURE_FAIL"] = "1"
+        self.erlang('{error,{workspace_initialization_failed,#{cause:={tmux_server_owner_failed,_,_}}}}='
+                    'tmux_py:initialize(' + term(self.options) + ')')
+        self.assertTrue(self.owner_log.exists())
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_owner_success_without_socket_does_not_create_a_fallback_server(self):
+        self.options["systemd_servers"] = True
+        self.env["TMUX_OWNER_FIXTURE_NO_SOCKET"] = "1"
+        self.erlang('{error,{workspace_initialization_failed,#{cause:={tmux_server_owner_not_ready,_}}}}='
+                    'tmux_py:initialize(' + term(self.options) + ')')
+        self.assertTrue(self.owner_log.exists())
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.state.exists())
+
+    def test_new_default_endpoint_uses_private_user_directory(self):
+        (self.root / "named").mkdir()
+        name = "ermtest-" + self.root.name
+        options = dict(self.options, tmpdir="/tmp")
+        expected = self.root / "named" / ("tmux-" + str(os.getuid())) / name
+        self.erlang('{ok,C}=tmux_py:connection_opts(' + term(name) + ',' + term(options) + '), '
+                    + term(expected) + '=maps:get(socket_path,C)')
+        self.assertEqual(stat.S_IMODE(expected.parent.stat().st_mode), 0o700)
+        self.assertFalse(expected.exists())
+        expected.parent.chmod(0o755)
+        self.erlang('{error,{unsafe_tmux_directory,_}}=tmux_py:connection_opts('
+                    + term(name) + ',' + term(options) + ')')
 
     def test_symlink_endpoint_is_rejected(self):
         actual = self.sockets / "actual.sock"

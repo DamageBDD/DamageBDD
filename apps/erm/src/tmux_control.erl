@@ -153,7 +153,8 @@ startup_args(Opts, Env) ->
             First = checked_text(maps:get(bootstrap_window, Opts, "0")),
             Dir = checked_text(maps:get(bootstrap_directory, Opts, os:getenv("HOME", "/"))),
             Cmd = maps:get(bootstrap_command, Opts, undefined),
-            Base ++ ["new-session", "-A", "-E", "-s", Name, "-n", First, "-c", Dir] ++
+            NoStart = case maps:get(no_start_server, Opts, false) of true -> ["-N"]; false -> [] end,
+            Base ++ NoStart ++ ["new-session", "-A", "-E", "-s", Name, "-n", First, "-c", Dir] ++
                 %% tmux -e KEY (without =) is ignored; KEY= must shadow a
                 %% stale server-global value before the very first pane exists.
                 %% The facade subsequently unsets false values in both scopes.

@@ -1,0 +1,79 @@
+#!/bin/sh
+# Import this authenticated desktop's environment, then start the installed unit.
+set -eu
+[ "$#" -le 1 ] || exit 64
+action=${1:-start}
+case "$action" in start|check) ;; *) echo 'usage: erm-session [start|check]' >&2; exit 64 ;; esac
+bindir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+set -- --library
+. "$bindir/erm-session-ready"
+if [ "$action" = check ]; then erm_session_is_ready; exit; fi
+
+# Skip quietly at boot, on a text login, or without usable display credentials.
+erm_login_ready || exit 0
+[ -S "$XDG_RUNTIME_DIR/bus" ] || exit 0
+DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+export DBUS_SESSION_BUS_ADDRESS
+
+# Serialize duplicate desktop autostart/manual import requests for this user.
+lock=$XDG_RUNTIME_DIR/erm-session-import.lock
+[ ! -L "$lock" ] || exit 1
+umask 077
+exec 9>"$lock"
+flock -w 5 9 || exit 0
+
+erm_systemctl() { timeout 15s systemctl --user "$@"; }
+
+manager_env=$(erm_systemctl show-environment) || exit 1
+m_pid= m_start= m_display= m_authority= m_session= m_managed= m_token=
+while IFS= read -r line; do
+    case "$line" in
+        ERM_SESSION_OWNER_PID=*) m_pid=${line#*=} ;;
+        ERM_SESSION_OWNER_START=*) m_start=${line#*=} ;;
+        DISPLAY=*) m_display=${line#*=} ;;
+        XAUTHORITY=*) m_authority=${line#*=} ;;
+        XDG_SESSION_ID=*) m_session=${line#*=} ;;
+        ERM_MANAGED_SESSION=*) m_managed=${line#*=} ;;
+        ERM_HLWM_SESSION_TOKEN=*) m_token=${line#*=} ;;
+    esac
+done <<EOF
+$manager_env
+EOF
+
+# A live ERM login owns its WM, nonce and runtime. A conventional desktop hook
+# must not replace that session's manager environment or stop its service.
+if erm_owner_alive "$m_pid" "$m_start"; then exit 0; fi
+# systemctl uses $'...' for values containing spaces. Compare that literal
+# representation without eval. More complex escaped values safely take the
+# refresh path; no environment output is ever evaluated as shell code.
+erm_same_value() { [ "$1" = "$2" ] || [ "$1" = "\$'$2'" ]; }
+if erm_same_value "$m_display" "$DISPLAY" && erm_same_value "$m_authority" "$XAUTHORITY" && \
+   erm_same_value "$m_session" "$XDG_SESSION_ID" && [ "$m_managed" != 1 ] && erm_same_value "$m_token" "" && \
+   erm_systemctl is-active --quiet erm-user.service; then exit 0; fi
+
+erm_systemctl stop erm-user.service
+ERM_MANAGED_SESSION=0
+ERM_HLWM_SESSION_TOKEN= ERM_SESSION_OWNER_PID= ERM_SESSION_OWNER_START= ERM_SESSION_ID=
+export ERM_MANAGED_SESSION ERM_HLWM_SESSION_TOKEN ERM_SESSION_OWNER_PID ERM_SESSION_OWNER_START ERM_SESSION_ID
+unset ERM_TMUX_PATH ERM_TMUX_OUTER_SOCKET ERM_TMUX_INNER_SOCKET ERM_TMUX_OUTER_CONFIG ERM_TMUX_INNER_CONFIG
+set -- DISPLAY XAUTHORITY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS XDG_SESSION_ID XDG_SESSION_TYPE \
+    ERM_MANAGED_SESSION ERM_HLWM_SESSION_TOKEN ERM_SESSION_OWNER_PID ERM_SESSION_OWNER_START ERM_SESSION_ID
+for name in XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION XDG_SEAT XDG_VTNR; do
+    case "$name" in
+        XDG_CURRENT_DESKTOP) value=${XDG_CURRENT_DESKTOP-} ;;
+        XDG_SESSION_DESKTOP) value=${XDG_SESSION_DESKTOP-} ;;
+        DESKTOP_SESSION) value=${DESKTOP_SESSION-} ;;
+        XDG_SEAT) value=${XDG_SEAT-} ;;
+        XDG_VTNR) value=${XDG_VTNR-} ;;
+    esac
+    if [ -n "$value" ]; then set -- "$@" "$name";
+    else erm_systemctl unset-environment "$name"; fi
+done
+erm_systemctl unset-environment ERM_TMUX_PATH ERM_TMUX_OUTER_SOCKET ERM_TMUX_INNER_SOCKET \
+    ERM_TMUX_OUTER_CONFIG ERM_TMUX_INNER_CONFIG
+erm_systemctl import-environment "$@"
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    timeout 10s dbus-update-activation-environment --systemd "$@"
+fi
+# The owning desktop controls graphical-session.target. Do not start it here.
+erm_systemctl start erm-user.service

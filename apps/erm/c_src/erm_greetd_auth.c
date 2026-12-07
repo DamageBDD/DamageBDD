@@ -10,11 +10,14 @@
  */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
+#include <glib-unix.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/resource.h>
+#include <sys/time.h>
 #include <stdint.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -32,6 +35,9 @@ static GtkWidget *prompt_label;
 static GtkWidget *prompt_entry;
 static GMainLoop *prompt_loop;
 static int prompt_cancelled;
+static int parent_cancelled;
+static int awaiting_cancel_ack;
+static int starting_session;
 
 static void emit(const char *s) { fputs(s, stdout); fputc('\n', stdout); fflush(stdout); }
 static void wipe(void *p, size_t n) { volatile unsigned char *v = p; while (n--) *v++ = 0; }
@@ -51,11 +57,28 @@ static int write_all(int f, const void *buf, size_t n) {
 }
 static int read_all(int f, void *buf, size_t n) {
   unsigned char *p = buf;
-  while (n) { ssize_t r = read(f,p,n); if (r == 0) return -1; if (r < 0) { if(errno==EINTR) continue; return -1; } p += r; n -= (size_t)r; }
+  while (n) {
+    /* Cancellation must also work while greetd/PAM is processing a reply,
+     * not just while a GTK prompt runs its main loop. */
+    struct pollfd ready[2]={{f,POLLIN,0},{STDIN_FILENO,POLLIN|POLLHUP,0}};
+    int watch_parent = !awaiting_cancel_ack && !starting_session;
+    int pr=poll(ready,watch_parent ? 2 : 1,30000);
+    if(pr<0){if(errno==EINTR)continue;return -1;}
+    if(pr==0){errno=ETIMEDOUT;return -1;}
+    if(watch_parent && (ready[1].revents & (POLLIN|POLLHUP|POLLERR|POLLNVAL))){
+      if(ready[1].revents & POLLIN){char discard[32];ssize_t count=read(STDIN_FILENO,discard,sizeof discard);(void)count;}
+      parent_cancelled=1;errno=ECANCELED;return -1;
+    }
+    if(!(ready[0].revents & POLLIN))return -1;
+    ssize_t r = read(f,p,n); if (r == 0) return -1;
+    if (r < 0) { if(errno==EINTR) continue; return -1; }
+    p += r; n -= (size_t)r;
+  }
   return 0;
 }
 
 static int send_json(const char *json) {
+  /* greetd IPC uses a native-endian unsigned 32-bit length. */
   uint32_t n = (uint32_t)strlen(json);
   if (write_all(fd,&n,sizeof n) || write_all(fd,json,n)) return -1;
   return 0;
@@ -124,7 +147,23 @@ static char *field_string(const char *j, const char *key) {
 
 static void submit_clicked(GtkButton *b, gpointer data) { (void)b;(void)data; prompt_cancelled=0; if(prompt_loop) g_main_loop_quit(prompt_loop); }
 static void cancel_clicked(GtkButton *b, gpointer data) { (void)b;(void)data; prompt_cancelled=1; if(prompt_loop) g_main_loop_quit(prompt_loop); }
-static void entry_activate(GtkEntry *e, gpointer data) { (void)e;(void)data; prompt_cancelled=0; if(prompt_loop) g_main_loop_quit(prompt_loop); }
+static void entry_activate(GtkWidget *e, gpointer data) { (void)e;(void)data; prompt_cancelled=0; if(prompt_loop) g_main_loop_quit(prompt_loop); }
+static gboolean prompt_closed(GtkWindow *w, gpointer data) {
+  (void)w;(void)data; prompt_cancelled=1;
+  if(prompt_loop) g_main_loop_quit(prompt_loop);
+  return TRUE;
+}
+static gboolean parent_input(gint source, GIOCondition condition, gpointer data) {
+  (void)data;
+  char buf[32];
+  if (condition & (G_IO_IN|G_IO_HUP|G_IO_ERR)) {
+    if(condition & G_IO_IN) { ssize_t count=read(source,buf,sizeof buf); (void)count; }
+    parent_cancelled=1;
+    prompt_cancelled=1;
+    if(prompt_loop) g_main_loop_quit(prompt_loop);
+  }
+  return G_SOURCE_CONTINUE;
+}
 
 static char *prompt(const char *message, int secret) {
   prompt_cancelled=0;
@@ -135,12 +174,17 @@ static char *prompt(const char *message, int secret) {
   prompt_entry = secret ? gtk_password_entry_new() : gtk_entry_new(); gtk_widget_set_hexpand(prompt_entry,TRUE); gtk_box_append(GTK_BOX(box),prompt_entry);
   GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8); GtkWidget *cancel=gtk_button_new_with_label("Cancel"); GtkWidget *ok=gtk_button_new_with_label("Continue"); gtk_box_append(GTK_BOX(row),cancel); gtk_box_append(GTK_BOX(row),ok); gtk_box_append(GTK_BOX(box),row);
   g_signal_connect(ok,"clicked",G_CALLBACK(submit_clicked),NULL); g_signal_connect(cancel,"clicked",G_CALLBACK(cancel_clicked),NULL);
-  if (!secret) g_signal_connect(prompt_entry,"activate",G_CALLBACK(entry_activate),NULL);
+  g_signal_connect(prompt_entry,"activate",G_CALLBACK(entry_activate),NULL);
+  g_signal_connect(prompt_window,"close-request",G_CALLBACK(prompt_closed),NULL);
+  gtk_window_set_default_widget(GTK_WINDOW(prompt_window),ok);
   gtk_window_set_child(GTK_WINDOW(prompt_window),box); gtk_window_present(GTK_WINDOW(prompt_window)); gtk_widget_grab_focus(prompt_entry);
   emit("state:prompt");
+  guint input_watch=g_unix_fd_add(STDIN_FILENO,G_IO_IN|G_IO_HUP|G_IO_ERR,parent_input,NULL);
   prompt_loop=g_main_loop_new(NULL,FALSE); g_main_loop_run(prompt_loop); g_main_loop_unref(prompt_loop); prompt_loop=NULL;
+  if(input_watch) g_source_remove(input_watch);
   char *out=NULL;
   if(!prompt_cancelled){ const char *t = gtk_editable_get_text(GTK_EDITABLE(prompt_entry)); size_t n=strlen(t); if(n<=MAX_RESPONSE) out=g_strdup(t); }
+  gtk_editable_set_text(GTK_EDITABLE(prompt_entry),"");
   gtk_window_destroy(GTK_WINDOW(prompt_window)); prompt_window=NULL; prompt_entry=NULL; prompt_label=NULL;
   return out;
 }
@@ -148,12 +192,28 @@ static char *prompt(const char *message, int secret) {
 static int connect_greetd(void) {
   const char *path=getenv("GREETD_SOCK"); if(!path || !*path) return -1;
   int s=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0); if(s<0) return -1;
+  struct timeval timeout={30,0};
+  if(setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof timeout)<0 ||
+     setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof timeout)<0){close(s);return -1;}
   struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;
   if(strlen(path)>=sizeof(a.sun_path)){close(s);return -1;} strcpy(a.sun_path,path);
   if(connect(s,(struct sockaddr*)&a,sizeof a)<0){close(s);return -1;} return s;
 }
 
-static int cancel_session(void) { return send_json("{\"type\":\"cancel_session\"}"); }
+static int cancel_session(void) {
+  /* greetd's session context is shared across its client connections. A fresh
+   * cancellation connection has no partially consumed authentication frame,
+   * so its success reply is an unambiguous acknowledgement before retry. */
+  int auth_fd=fd, cancel_fd=connect_greetd(), ok=0;
+  if(cancel_fd<0)return -1;
+  fd=cancel_fd; awaiting_cancel_ack=1;
+  if(send_json("{\"type\":\"cancel_session\"}")==0){
+    char *reply=recv_json();
+    if(reply){ok=field_eq(reply,"type","success");free(reply);}
+  }
+  awaiting_cancel_ack=0; fd=auth_fd; close(cancel_fd);
+  return ok ? 0 : -1;
+}
 
 static int auth_flow(const char *username,const char *session_id) {
   char *u=json_escape(username); if(!u) return 1;
@@ -178,16 +238,16 @@ static int auth_flow(const char *username,const char *session_id) {
     if(info||error){
       char *ignored=prompt(message ? message : (error ? "Authentication error" : "Authentication information"),0);
       if(ignored){wipe(ignored,strlen(ignored));g_free(ignored);} free(message);
-      if(prompt_cancelled){cancel_session();emit("state:cancelled");return 3;}
+      if(prompt_cancelled)return 3;
       if(send_json("{\"type\":\"post_auth_message_response\"}")) return 1;
       continue;
     }
     if(!(secret||visible)){free(message);emit("error:protocol");return 1;}
     char *ans=prompt(message ? message : (secret ? "Password" : "Authentication response"),secret);
     free(message);
-    if(!ans){ cancel_session(); emit("state:cancelled"); return 3; }
-    char *e=json_escape(ans); wipe(ans,strlen(ans)); g_free(ans); if(!e){cancel_session();return 1;}
-    size_t rs=strlen(e)+96; char *r=malloc(rs); if(!r){wipe(e,strlen(e));free(e);cancel_session();return 1;}
+    if(!ans)return 3;
+    char *e=json_escape(ans); wipe(ans,strlen(ans)); g_free(ans); if(!e)return 1;
+    size_t rs=strlen(e)+96; char *r=malloc(rs); if(!r){wipe(e,strlen(e));free(e);return 1;}
     snprintf(r,rs,"{\"type\":\"post_auth_message_response\",\"response\":\"%s\"}",e);
     wipe(e,strlen(e));free(e); int wr=send_json(r); wipe(r,strlen(r));free(r); if(wr) return 1;
     emit("state:authenticating");
@@ -198,6 +258,9 @@ static int auth_flow(const char *username,const char *session_id) {
   snprintf(start,ns,
     "{\"type\":\"start_session\",\"cmd\":[\"/usr/lib/erm-session/bin/erm_session\",\"foreground\"],"
     "\"env\":[\"ERM_SESSION_ID=%s\",\"XDG_SESSION_TYPE=x11\"]}",sid);
+  /* Once StartSession is sent, finish that committed handoff. A late cancel
+   * must not strand greetd after it has accepted the authenticated command. */
+  starting_session=1;
   free(sid); if(send_json(start)){free(start);return 1;} free(start);
   char *reply=recv_json(); if(!reply) return 1;
   int ok=field_eq(reply,"type","success"); free(reply);
@@ -210,5 +273,15 @@ int main(int argc,char **argv){
   if(argc!=3 || !valid_id(argv[2])){emit("error:arguments");return 64;}
   gtk_init();
   fd=connect_greetd(); if(fd<0){emit("error:greetd_socket");return 1;}
-  int rc=auth_flow(argv[1],argv[2]); close(fd); fd=-1; return rc;
+  int rc=auth_flow(argv[1],argv[2]);
+  if(rc!=0 || parent_cancelled){
+    /* A clean socket EOF is not greetd's CancelSession. Send the request
+     * before reporting cancellation/closing so a subsequent login can start. */
+    int cancelled=cancel_session()==0;
+    if(rc==3 || parent_cancelled){
+      emit(cancelled ? "state:cancelled" : "error:cancel_failed");
+      rc=cancelled ? 3 : 1;
+    }
+  }
+  close(fd); fd=-1; return rc;
 }

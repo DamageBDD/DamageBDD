@@ -1,0 +1,165 @@
+---
+{
+    'bg': 'red',
+    'fg': 'white',
+    'windows': {
+        'term1': {
+            'windows': {
+                'dev': {},
+                'bdd': {},
+                'home': {},
+                'doco': {},
+                'damage': {},
+                'node0': {
+                    'shell_command': 'autossh.py node0.lan'
+                },
+                'razorjack': {
+                    'shell_command': 'autossh.py razorjack.lan'
+                },
+                'doombox': {
+                    'shell_command': 'autossh.py doombox.lan'
+                },
+                'yoga': {
+                    'shell_command': 'autossh.py yoga.lan'
+                },
+                'threadripper1': {
+                    'shell_command': 'autossh.py damage@threadripper1.lan'
+                },
+                'surface': {
+                    'shell_command': 'autossh.py surface0.lan'
+                },
+                'pinephone': {
+                    'shell_command': 'autossh.py pinephone'
+                },
+                'starlite': {
+                    'shell_command': 'autossh.py starlite.lan'
+                },
+                'lodgeit': {
+                    'shell_command': 'autossh.py -i ~/DamageInc/LodgeiT/lightning.pem ubuntu@52.62.89.113'
+                }
+            }
+        },
+        'term0': {
+            "start_directory": "~/devel/",
+            'windows': {
+                'system': {}
+            }
+        },
+        'term2': {
+            'windows': {
+                'local': {},
+                'staging': {},
+                'prod': {},
+            }
+        },
+        'prod': {
+            "start_directory": "~/DamageInc/DamageBDD/",
+            'windows': {
+                'error': {
+                    'shell_command': 'ssh damage@threadripper1.lan tail -F /var/log/damage/error.log'
+                },
+                'info': {
+                    'shell_command': 'ssh damage@threadripper1.lan tail -F /var/log/damage/info.log'
+                },
+                'debug': {
+                    'shell_command': 'ssh damage@threadripper1.lan tail -F /var/log/damage/debug.log'
+                },
+                'lightning': {
+                    'shell_command': 'ssh damage@threadripper1.lan tail -F ~/.lightning/logs/lightning.log'
+                },
+                'bitcoin': {
+                    'shell_command': 'ssh damage@threadripper1.lan journalctl -fu bitcoind'
+                }
+            }
+        },
+        'staging': {
+            "start_directory": "~/DamageInc/DamageBDD/"
+        },
+        'local': {
+            'windows': {
+                'dmesg': {
+                    'shell_command': 'sudo dmesg -w'
+                },
+                'journalctl': {
+                    'shell_command': 'journalctl -f'
+                },
+                'ae_miner': {
+                    'shell_command': 'journalctl --user -fu aeternity-miner'
+                },
+                'ae_mdw': {
+                    'shell_command': 'journalctl --user -fu aeternity-middleware'
+                },
+                'lightning': {
+                    'shell_command': 'tail -F ~/.lightning/logs/lightning.log'
+                },
+                'bitcoin': {
+                    'shell_command': 'journalctl -fu bitcoind'
+                },
+                'slim': {
+                    'shell_command': 'journalctl -fu slim'
+                }
+            }
+        },
+        'damage': {
+            'windows': {
+                'damage': {
+                    "start_directory": "~/DamageInc/DamageBDD/",
+                    'shell_command': 'rebar3 shell'
+                },
+                'debug': {
+                    "start_directory": "~/DamageInc/DamageBDD/",
+                    'shell_command': 'tail -F /var/log/damage/debug.log'
+                },
+                'error': {
+                    "start_directory": "~/DamageInc/DamageBDD/",
+                    'shell_command': 'tail -F /var/log/damage/error.log'
+                },
+                'info': {
+                    "start_directory": "~/DamageInc/DamageBDD/",
+                    'shell_command': 'tail -F /var/log/damage/info.log'
+                }
+            }
+        },
+        'system': {
+            "start_directory": "~/devel/",
+            'windows': {
+                'btop':{
+                    'shell_command': 'btop'
+                },
+                'htop':{
+                    'shell_command': 'htop'
+                },
+                'nvtop':{
+                    'shell_command': 'nvtop'
+                },
+                'nvidia': {
+                    'shell_command': 'nvidia-smi -l'
+                }
+            }
+        },
+        'test': {
+            'windows': {
+                'test_inner': {
+                },
+                'test2': {}
+            }
+        },
+        'test_inner': {
+            'windows': {
+                'ping': {
+                    'shell_command': 'ping google.com'
+                },
+                'htop': {
+                    'shell_command': 'htop'
+                }
+            }
+        },
+        'media': {
+            'windows': {
+                'mixer': {
+                    'shell_command': 'pulsemixer'
+                }
+            }
+        }
+    }
+}

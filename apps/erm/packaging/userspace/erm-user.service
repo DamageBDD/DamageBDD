@@ -6,6 +6,7 @@ After=graphical-session-pre.target
 
 [Service]
 Type=simple
+ExecCondition=/opt/erm-user/bin/erm-session-ready
 ExecStart=/opt/erm-user/bin/erm-user foreground
 WorkingDirectory=%h
 Environment=ERM_USER_RUNTIME_DIR=%t/erm-user

@@ -1,0 +1,221 @@
+-module(erm_dm_tests).
+-include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
+
+lifecycle_test_() ->
+    {timeout, 90, [
+        {"login waits for exact readiness token, publishes environment, starts user unit", fun ready_login/0},
+        {"a prior login's readiness token cannot start the desktop", fun stale_ready/0},
+        {"WM exit ends the lifetime supervisor and closes Xorg", fun wm_logout/0},
+        {"user runtime failure cleans the partially started session", fun unit_failure/0},
+        {"restarting user ERM leaves Xorg and the WM running", fun restart_user/0},
+        {"GREETD session selection is resolved through the catalog", fun selected_session/0},
+        {"GtkGS canonical select events update the login selection", fun ui_selection/0},
+        {"cancellation waits for native acknowledgement before allowing retry", fun auth_cancel/0},
+        {"Xauthority rejects a shared or symlinked runtime directory", fun invalid_runtime/0},
+        {"operation timeouts use a total deadline", fun total_timeout/0},
+        {"a stalled signal helper cannot recursively spawn more helpers", fun signal_timeout/0}
+    ]}.
+
+ready_login() ->
+    with_case("ready", fun() ->
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(running),
+        Log = events(),
+        ?assert(position(Log, <<"\"kind\": \"xprobe\"">>) < position(Log, <<"\"kind\": \"wm-start\"">>)),
+        ?assert(position(Log, <<"\"kind\": \"wm-ready\"">>) < position(Log, <<"\"import-environment\"">>)),
+        ?assert(position(Log, <<"\"stop\", \"erm-user.service\"">>) < position(Log, <<"\"import-environment\"">>)),
+        ?assert(position(Log, <<"\"import-environment\"">>) < position(Log, <<"\"start\", \"erm-session.target\", \"erm-user.service\"">>)),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"greetd_present\": false">>)),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"private_vars_present\": false">>)),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"cookie_in_argv\": false">>)),
+        XA = os:getenv("XAUTHORITY"),
+        {ok, #file_info{mode = Mode}} = file:read_file_info(XA),
+        ?assertEqual(8#600, Mode band 8#777),
+        ok = erm_dm_session_host:stop(),
+        wait_down(Sup),
+        ?assertNot(filelib:is_file(XA)),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>))
+    end).
+
+stale_ready() ->
+    with_case("stale", fun() ->
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_down(Sup),
+        ?assertEqual(nomatch, binary:match(events(), <<"\"import-environment\"">>)),
+        ?assertEqual(nomatch, binary:match(events(), <<"\"start\", \"erm-session.target\"">>)),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"kind\": \"wm-stop\"">>))
+    end).
+
+wm_logout() ->
+    with_case("ready", fun() ->
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(running),
+        ok = file:write_file(path("logout"), <<>>),
+        wait_down(Sup),
+        ?assertEqual(undefined, whereis(erm_dm_session_host)),
+        Log = events(),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"stop\", \"erm-user.service\", \"erm-session.target\", \"graphical-session.target\"">>)),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"unset-environment\"">>)),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"kind\": \"xorg-stop\"">>))
+    end).
+
+unit_failure() ->
+    with_case("unit-failure", fun() ->
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_down(Sup),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"stop\", \"erm-user.service\"">>)),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>))
+    end).
+
+restart_user() ->
+    with_case("ready", fun() ->
+        {ok, _Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(running),
+        Before = erm_dm_session_host:status(),
+        {ok, _} = erm_dm:restart_erm(),
+        ?assertEqual(Before, erm_dm_session_host:status()),
+        ?assertEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>)),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"--no-block\", \"restart\", \"erm-user.service\"">>))
+    end).
+
+selected_session() ->
+    with_case("ready", fun() ->
+        os:putenv("ERM_SESSION_ID", "not-in-catalog"),
+        ?assertMatch({error, _}, erm_dm_sup:start_link(session_host)),
+        ?assertEqual(<<>>, events()),
+        os:putenv("ERM_SESSION_ID", "herbstluftwm"),
+        {ok, _Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(running),
+        #{session := #{id := <<"herbstluftwm">>}} = erm_dm_session_host:status()
+    end).
+
+ui_selection() ->
+    with_case("ready", fun() ->
+        {ok, Catalog} = erm_dm_sessions:start_link(),
+        {ok, Auth} = erm_dm_auth:start_link(),
+        {ok, UI} = erm_dm_ui:start_link(),
+        try
+            ok = erm_dm_ui:show(),
+            ?assertMatch(#{session := <<"herbstluftwm">>, user := undefined}, erm_dm_auth:status()),
+            UI ! {gtkgs, dm_login, click, undefined, []},
+            _ = erm_dm_ui:status(),
+            ?assertMatch(#{message := <<"Select a user and session">>}, erm_dm_ui:status()),
+            UI ! {gtkgs, dm_users, select, undefined, [0, <<"test-user">>, true]},
+            UI ! {gtkgs, dm_sessions, select, undefined, [0, <<"herbstluftwm">>, true]},
+            _ = erm_dm_ui:status(),
+            ?assertMatch(#{user := <<"test-user">>, session := <<"herbstluftwm">>}, erm_dm_auth:status())
+        after
+            stop(UI), stop(Auth), stop(Catalog)
+        end
+    end).
+
+invalid_runtime() ->
+    with_case("ready", fun() ->
+        Runtime = os:getenv("XDG_RUNTIME_DIR"),
+        ok = file:change_mode(Runtime, 8#755),
+        ?assertEqual({error, invalid_xdg_runtime_dir}, erm_dm_xorg:start_user_display()),
+        ok = file:change_mode(Runtime, 8#700),
+        Link = path("runtime-link"),
+        ok = file:make_symlink(Runtime, Link),
+        os:putenv("XDG_RUNTIME_DIR", Link),
+        ?assertEqual({error, invalid_xdg_runtime_dir}, erm_dm_xorg:start_user_display()),
+        ?assertEqual(<<>>, events())
+    end).
+
+auth_cancel() ->
+    with_case("ready", fun() ->
+        {ok, Catalog} = erm_dm_sessions:start_link(),
+        {ok, Auth} = erm_dm_auth:start_link(),
+        try
+            ok = erm_dm:select_user(<<"test-user">>),
+            {ok, authenticating} = erm_dm:login(),
+            ok = erm_dm:cancel(),
+            ?assertMatch(#{phase := cancelling, helper_alive := true}, erm_dm_auth:status()),
+            ?assertEqual({error, busy}, erm_dm:login()),
+            wait_auth_idle(100),
+            ?assert(filelib:is_file(path("cancel-ack"))),
+            ?assertNot(filelib:is_file(path("cancel-killed"))),
+            ?assertMatch({ok, authenticating}, erm_dm:login())
+        after stop(Auth), stop(Catalog) end
+    end).
+
+wait_auth_idle(0) -> error(authentication_cancel_timeout);
+wait_auth_idle(N) ->
+    case erm_dm_auth:status() of
+        #{phase := idle, helper_alive := false} -> ok;
+        _ -> timer:sleep(20), wait_auth_idle(N - 1)
+    end.
+
+total_timeout() ->
+    with_case("ready", fun() ->
+        Start = erlang:monotonic_time(millisecond),
+        ?assertEqual({error, timeout}, erm_dm_ops:run("python3",
+            ["-c", "import time;\nfor _ in range(50):\n print('noise', flush=True); time.sleep(.02)"], 100)),
+        ?assert(erlang:monotonic_time(millisecond) - Start < 600)
+    end).
+
+signal_timeout() ->
+    with_case("ready", fun() ->
+        Bin = path("timeout-bin"),
+        _ = file:make_dir(Bin),
+        Kill = filename:join(Bin, "kill"),
+        ok = file:write_file(Kill, <<"#!/usr/bin/env python3\nimport time\ntime.sleep(1.2)\n">>),
+        ok = file:change_mode(Kill, 8#700),
+        OldPath = os:getenv("PATH"),
+        os:putenv("PATH", Bin ++ ":" ++ OldPath),
+        Start = erlang:monotonic_time(millisecond),
+        try
+            ?assertEqual({error, timeout}, erm_dm_ops:run("python3",
+                ["-c", "import time; time.sleep(.4)"], 50)),
+            ?assert(erlang:monotonic_time(millisecond) - Start < 2500)
+        after os:putenv("PATH", OldPath) end
+    end).
+
+with_case(Mode, Fun) ->
+    process_flag(trap_exit, true),
+    {ok, _} = application:ensure_all_started(crypto),
+    Root = os:getenv("ERM_DM_TEST_ROOT"),
+    Runtime = filename:join(Root, "runtime"),
+    _ = file:make_dir(Runtime),
+    ok = file:change_mode(Runtime, 8#700),
+    lists:foreach(fun(Name) -> file:delete(path(Name)) end,
+                  ["ready", "logout", "events", "runtime-link", "cancel-ack", "cancel-killed"]),
+    ok = file:write_file(path("mode"), Mode),
+    Auto = path("autostart"),
+    ok = file:write_file(Auto, <<"#!/bin/sh\nexit 0\n">>),
+    os:putenv("XDG_RUNTIME_DIR", Runtime),
+    os:putenv("XDG_VTNR", "2"),
+    os:putenv("XDG_SESSION_ID", "isolated-session"),
+    os:putenv("GREETD_SOCK", "/isolated/prelogin/socket"),
+    os:putenv("ERM_DESKTOP_RELEASE", "/isolated/private/release"),
+    os:putenv("ROOTDIR", "/isolated/private/runtime"),
+    os:putenv("BINDIR", "/isolated/private/runtime/bin"),
+    os:unsetenv("ERM_SESSION_ID"),
+    application:set_env(erm, display_manager, #{
+        mode => session_host, display_number => 40000 + (erlang:unique_integer([positive]) rem 10000),
+        xorg_launcher => direct,
+        default_session => "herbstluftwm", herbstluftwm_autostart => Auto,
+        auth_helper => filename:join([Root, "bin", "auth-helper"]),
+        sessions => [#{id => "herbstluftwm", label => "herbstluftwm",
+                      command => filename:join([Root, "bin", "herbstluftwm"]),
+                      desktop => "herbstluftwm"}],
+        xorg_timeout_ms => 2000, wm_ready_timeout_ms => 600, exit_on_accept => false}),
+    try Fun() after
+        case whereis(erm_dm_sup) of undefined -> ok; Pid -> stop(Pid) end
+    end.
+
+path(Name) -> filename:join(os:getenv("ERM_DM_TEST_ROOT"), Name).
+events() -> case file:read_file(path("events")) of {ok, B} -> B; _ -> <<>> end.
+position(B, Text) -> {Start, _} = binary:match(B, Text), Start.
+stop(Pid) -> try gen_server:stop(Pid, normal, 10000) catch exit:_ -> ok end.
+wait_phase(Phase) -> wait_phase(Phase, 80).
+wait_phase(_Phase, 0) -> error(session_phase_timeout);
+wait_phase(Phase, N) ->
+    case catch erm_dm_session_host:status() of
+        #{phase := Phase} -> ok;
+        _ -> timer:sleep(25), wait_phase(Phase, N - 1)
+    end.
+wait_down(Pid) ->
+    Ref = monitor(process, Pid),
+    receive {'DOWN', Ref, process, Pid, _} -> ok after 10000 -> error(session_shutdown_timeout) end.

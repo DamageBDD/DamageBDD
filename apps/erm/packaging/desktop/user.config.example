@@ -1,0 +1,15 @@
+%% Merge the erm.tmux entry into your existing user.config; do not replace
+%% bridge credentials, GTK settings or other existing application settings.
+[
+ {erm, [
+   {tmux, #{enabled => auto,
+            launch_terminals => true,
+            sessions => ["term0", "term1", "term2"],
+            windows_config => "~/.tmux/configs/default.yml",
+            %% Existing ~/.tmux/{outer,inner}.conf are resolved automatically.
+            %% Leave file overrides unset to retain release fallback.
+            outer_server => "outer",
+            inner_server => "inner",
+            use_erm_display => true}}
+ ]}
+].
