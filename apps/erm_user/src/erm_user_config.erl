@@ -5,6 +5,7 @@
 
 prepare() ->
     ok = restore_desktop_home(),
+    ok = clear_launcher_environment(),
     case [A || {A, _, _} <- application:which_applications(),
                A =:= damage orelse A =:= ecai] of
         [] -> prepare_user();
@@ -24,13 +25,30 @@ restore_desktop_home() ->
             end
     end.
 
+%% The launcher has already booted this VM using these values. Retaining
+%% them would redirect Erlang tools started by desktop terminals back into
+%% the compiler-free bundled runtime. The running VM keeps its root, code
+%% paths and private -home argument independently of the OS environment.
+%% erlexec also prepends its ERTS directory to PATH, so restore the exact
+%% pre-bootstrap value captured by our launcher. Preserve user build flags
+%% and the desktop/session environment.
+clear_launcher_environment() ->
+    case os:getenv("ERM_USER_DESKTOP_PATH") of
+        false -> ok;
+        Path ->
+            true = os:putenv("PATH", Path),
+            true = os:unsetenv("ERM_USER_DESKTOP_PATH")
+    end,
+    lists:foreach(fun os:unsetenv/1, ["ROOTDIR", "BINDIR", "EMU", "PROGNAME"]),
+    ok.
+
 prepare_user() ->
     case application:load(erm) of
         ok -> ok;
         {error, {already_loaded, erm}} -> ok;
         LoadError -> error({erm_code_unavailable, LoadError})
     end,
-    Defaults = [{media_enabled, false}, {tts, [{enabled, false}]},
+    Defaults = [{media_enabled, auto}, {tts, [{enabled, false}]},
                 {whisper_trigger, [{enabled, false}]}, {lens, [{enabled, false}]},
                 {share, [{enabled, false}]}, {gtknode4, [{enabled, false}]}],
     lists:foreach(fun({K, V}) ->
@@ -99,8 +117,28 @@ prepare_paths() ->
             end,
             application:set_env(erm_user, state_dir, State),
             application:set_env(erm_user, cache_dir, Cache),
-            ok;
+            prepare_media_runtime();
         _ -> {error, unsafe_user_state_directory}
+    end.
+
+%% The MPV service belongs to the graphical session and can outlive a restart
+%% of erm-user.service. Its IPC directory must therefore be outside that
+%% unit's RuntimeDirectory (which systemd removes when the unit stops).
+prepare_media_runtime() ->
+    case os:getenv("XDG_RUNTIME_DIR") of
+        Runtime when is_list(Runtime), Runtime =/= [] ->
+            MediaRuntime = filename:join(Runtime, "erm"),
+            case private_directory(MediaRuntime) of
+                ok ->
+                    case os:getenv("MPV_IPC") of
+                        false -> os:putenv("MPV_IPC", filename:join(MediaRuntime, "mpv.sock"));
+                        "" -> os:putenv("MPV_IPC", filename:join(MediaRuntime, "mpv.sock"));
+                        _ -> ok
+                    end,
+                    ok;
+                _ -> {error, unsafe_media_runtime_directory}
+            end;
+        _ -> ok
     end.
 
 private_directory(Path) ->
@@ -169,13 +207,14 @@ validate_distribution() ->
     Gtk = application:get_env(erm, gtknode4, []),
     Enabled = option(enabled, Gtk, false),
     Requires = Enabled =:= true andalso option(mode, Gtk, local_cnode) =/= fake,
-    Local = application:get_env(erm_user, local_distribution, false),
+    Local0 = application:get_env(erm_user, local_distribution, auto),
+    Local = case Local0 of auto -> Requires; _ -> Local0 end,
     case {Requires, Local} of
         {true, false} -> {error, gtk_requires_private_local_distribution};
         {_, false} when node() =:= nonode@nohost -> ok;
         {_, true} ->
             case erm_user_distribution:start() of
-                ok -> unique_cnode_name(Gtk), ok;
+                ok -> unique_cnode_name(Gtk);
                 Error -> Error
             end;
         {_, false} -> {error, distributed_boot_forbidden};
@@ -187,15 +226,31 @@ unique_cnode_name(Gtk0) ->
     case maps:get(mode, Gtk, local_cnode) of
         local_cnode ->
             Port = as_map(maps:get(port, Gtk, #{})),
-            case maps:get(cnode_node, Port, undefined) of
-                undefined ->
-                    [_Name, Host] = string:split(atom_to_list(node()), "@", all),
-                    CNode = "gtknode4_" ++ integer_to_list(uid()) ++ "@" ++ Host,
+            Default = "gtknode4_" ++ integer_to_list(uid()) ++ "_" ++ os:getpid() ++ "@127.0.0.1",
+            case local_cnode(maps:get(cnode_node, Port, Default)) of
+                {ok, CNode} ->
+                    %% Only this same-user GTK node may join the private VM.
+                    ok = net_kernel:allow([CNode]),
                     application:set_env(erm, gtknode4, Gtk#{port => Port#{cnode_node => CNode}});
-                _ -> ok
+                Error -> Error
             end;
         _ -> ok
     end.
+local_cnode(Node) when is_atom(Node) -> local_cnode(atom_to_list(Node));
+local_cnode(Node) when is_binary(Node) -> local_cnode(binary_to_list(Node));
+local_cnode(Node) when is_list(Node), length(Node) =< 255 ->
+    case string:split(Node, "@", all) of
+        [Name, "127.0.0.1"] when Name =/= [] ->
+            case lists:all(fun(C) -> (C >= $a andalso C =< $z) orelse
+                                    (C >= $A andalso C =< $Z) orelse
+                                    (C >= $0 andalso C =< $9) orelse
+                                    C =:= $_ orelse C =:= $- end, Name) of
+                true -> {ok, list_to_atom(Node)};
+                false -> {error, invalid_local_cnode_name}
+            end;
+        _ -> {error, cnode_requires_loopback_host}
+    end;
+local_cnode(_) -> {error, invalid_local_cnode_name}.
 as_map(M) when is_map(M) -> M;
 as_map(L) when is_list(L) -> maps:from_list(L).
 

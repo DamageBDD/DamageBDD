@@ -1,0 +1,28 @@
+%%% TEST-build transport only. Planner fixtures do not create live sockets.
+-module(socket_probe).
+-export([connect/1]).
+
+connect(Path) ->
+    case os:getenv("TMUX_SOCKET_PROBE_FIXTURE_LOG") of
+        false -> ok;
+        Log -> ok = file:write_file(Log, unicode:characters_to_binary(Path ++ "\n"), [append])
+    end,
+    Marker = Path ++ ".fixture-listener",
+    Reply = case file:read_file(Marker) of
+        {error, enoent} -> <<"econnrefused">>;
+        {ok, Data} ->
+            case binary:split(string:trim(Data), <<"\n">>, [global]) of
+                [One] -> One;
+                [One | Rest] ->
+                    ok = file:write_file(Marker, lists:join(<<"\n">>, Rest)), One
+            end
+    end,
+    case Reply of
+        <<"live">> -> ok;
+        <<"econnrefused">> -> {error, econnrefused};
+        <<"enoent">> -> {error, enoent};
+        <<"eacces">> -> {error, eacces};
+        <<"eperm">> -> {error, eperm};
+        <<"timeout">> -> {error, timeout};
+        <<"enotsup">> -> {error, enotsup}
+    end.

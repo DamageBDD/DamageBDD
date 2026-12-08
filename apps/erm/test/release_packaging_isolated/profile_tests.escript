@@ -23,6 +23,8 @@ main([Source, Rebar, Temporary, Plugin]) ->
         check(default_release, {release,{damage,git},element(3,hd(releases(Default)))}, hd(releases(Default))),
         check(default_package_hook, "apps/damage/priv/pkg/postinst.d", pkg(postinst_d,Default)),
         check(default_package_unit, "apps/damage/priv/pkg/damage.service", pkg(systemd_unit,Default)),
+        check(default_package_dependencies_unchanged,
+            proplists:get_value(depends,proplists:get_value(pkg,Raw)), pkg(depends,Default)),
         ok = file:write_file(Parent ++ ".script", <<
             "true = filename:pathtype(SCRIPT) =:= absolute,\n"
             "true = filename:basename(SCRIPT) =:= \"rebar.config.script\",\n"
@@ -107,7 +109,18 @@ plugin_checks(Source,Raw,State,Fixture) ->
         rebar3_pkg_prv:fpm_inputs(Vars,Release,"/opt/erm-user")),
     ArchDependencies = rebar3_pkg_prv:plat_specs(Metadata,depends,arch),
     check(plugin_arch_terminal,true,lists:member("xterm",ArchDependencies)),
+    check(plugin_arch_mpv,true,lists:member("mpv",ArchDependencies)),
+    check(plugin_deb_mpv,true,lists:member("mpv",rebar3_pkg_prv:plat_specs(Metadata,depends,deb))),
+    check(plugin_rpm_mpv,true,lists:member("mpv",rebar3_pkg_prv:plat_specs(Metadata,depends,rpm))),
+    lists:foreach(fun({Target,Expected}) ->
+        check({plugin_display_dependencies,Target}, [], Expected --
+            rebar3_pkg_prv:plat_specs(Metadata,depends,Target))
+        end,
+        [{arch,["xorg-xrandr","xorg-xinput","xorg-setxkbmap"]},
+         {deb,["x11-xserver-utils","x11-xkb-utils","xinput"]},
+         {rpm,["xrandr","xinput","setxkbmap"]}]),
     check(plugin_no_damage_dependencies,[],ArchDependencies --
-        ["bash","coreutils","util-linux","systemd","herbstluftwm","tmux","xterm","greetd",
-         "python","dbus","xorg-server","xf86-input-libinput","xorg-xauth","xorg-xdpyinfo","gtk4",
+        ["bash","coreutils","util-linux","systemd","herbstluftwm","tmux","xterm","greetd","mpv",
+         "python","dbus","xorg-server","xf86-input-libinput","xorg-xauth","xorg-xdpyinfo",
+         "xorg-xrandr","xorg-xinput","xorg-setxkbmap","gtk4",
          "libshumate","libx11","libxcb","openssl","ncurses","zlib","gcc-libs"]).

@@ -2,7 +2,8 @@
 -module(erm_dm_ops).
 
 -export([logout/0, restart_erm/0, poweroff/0, reboot/0, suspend/0,
-         systemctl_user/1, loginctl/1, run/3, run/4, stop_port/1]).
+         systemctl_user/1, loginctl/1, run/3, run/4, stop_port/1, stop_port/2,
+         port_identity/1, process_alive/1]).
 
 logout() ->
     case os:getenv("XDG_SESSION_ID") of
@@ -61,23 +62,60 @@ bounded_append(Acc, Data) ->
 %% allow a short orderly shutdown, then reap/close the port before handoff.
 stop_port(undefined) -> ok;
 stop_port(Port) when is_port(Port) ->
-    case erlang:port_info(Port, os_pid) of
-        {os_pid, Pid} ->
+    stop_port(Port, port_identity(Port)).
+
+stop_port(undefined, _) -> ok;
+stop_port(Port, Identity) when is_port(Port) ->
+    case port_matches(Port, Identity) of
+        true ->
+            {Pid, _Started} = Identity,
             _ = signal(Pid, "-TERM"),
             case await_exit(Port, erlang:monotonic_time(millisecond) + 1500) of
                 true -> ok;
                 false ->
-                    case erlang:port_info(Port, os_pid) of
-                        {os_pid, Pid} ->
+                    case port_matches(Port, Identity) of
+                        true ->
                             _ = signal(Pid, "-KILL"),
                             _ = await_exit(Port, erlang:monotonic_time(millisecond) + 1000),
                             ok;
-                        _ -> ok
+                        false -> ok
                     end
             end;
-        undefined -> ok
+        false -> ok
     end,
     close(Port).
+
+port_identity(Port) ->
+    case erlang:port_info(Port, os_pid) of
+        {os_pid, Pid} -> process_identity(Pid);
+        _ -> undefined
+    end.
+
+process_identity(Pid) ->
+    case file:read_file(filename:join(["/proc", integer_to_list(Pid), "stat"])) of
+        {ok, Stat} ->
+            try
+                {Pos, _} = lists:last(binary:matches(Stat, <<")">>)),
+                Rest = binary:part(Stat, Pos + 1, byte_size(Stat) - Pos - 1),
+                Fields = string:lexemes(binary_to_list(Rest), " \n"),
+                %% State is field 3, start time is field 22. A zombie has
+                %% already exited even if its /proc entry has not been reaped.
+                case hd(Fields) of
+                    "Z" -> undefined;
+                    "X" -> undefined;
+                    "x" -> undefined;
+                    _ -> {Pid, list_to_integer(lists:nth(20, Fields))}
+                end
+            catch error:_ -> undefined end;
+        _ -> undefined
+    end.
+
+process_alive(undefined) -> false;
+process_alive({Pid, _} = Identity) -> process_identity(Pid) =:= Identity.
+
+port_matches(_Port, undefined) -> false;
+port_matches(Port, {Pid, _} = Identity) ->
+    erlang:port_info(Port, os_pid) =:= {os_pid, Pid} andalso process_alive(Identity).
 
 signal(Pid, Signal) ->
     %% A failed/stalled signal helper must not recursively start more signal

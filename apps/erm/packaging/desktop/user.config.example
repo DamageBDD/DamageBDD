@@ -1,7 +1,12 @@
-%% Merge the erm.tmux entry into your existing user.config; do not replace
-%% bridge credentials, GTK settings or other existing application settings.
+%% Merge the needed entries into your existing user.config; preserve bridge
+%% credentials and other custom settings. These graphics settings are already
+%% enabled by the standalone package's sys.config, but update old explicit
+%% false values in user.config if upgrading from the headless service.
 [
  {erm, [
+   {media_enabled, auto},
+   {gtknode4, #{enabled => true, mode => local_cnode,
+               port => #{use_erm_display => true}}},
    {tmux, #{enabled => auto,
             launch_terminals => true,
             sessions => ["term0", "term1", "term2"],
@@ -10,6 +15,11 @@
             %% Leave file overrides unset to retain release fallback.
             outer_server => "outer",
             inner_server => "inner",
+            %% One ERM shell pane in a dedicated outer term0 window.
+            console_enabled => auto,
+            console_session => "term0",
+            console_window => "erm",
             use_erm_display => true}}
- ]}
+ ]},
+ {erm_user, [{local_distribution, auto}]}
 ].

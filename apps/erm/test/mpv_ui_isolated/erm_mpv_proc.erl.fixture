@@ -1,0 +1,18 @@
+%% Observe playback operations without starting MPV or binding any socket.
+-module(erm_mpv_proc).
+-export([ensure_started/1, ipc_path/0, command/3, operations/0, reset/0]).
+ensure_started(Path) ->
+    record({ensure_started, Path}),
+    ok.
+ipc_path() -> "/unused/erm-mpv-ui-test.sock".
+command(Function, Args, _Timeout) ->
+    record({Function, Args}),
+    case Function of
+        status -> {ok, #{idle_active => true, pause => false}};
+        _ -> {error, {unexpected_playback_operation, Function}}
+    end.
+operations() -> lists:reverse(persistent_term:get({?MODULE, operations}, [])).
+reset() -> persistent_term:erase({?MODULE, operations}), ok.
+record(Op) ->
+    persistent_term:put({?MODULE, operations},
+        [Op | persistent_term:get({?MODULE, operations}, [])]).

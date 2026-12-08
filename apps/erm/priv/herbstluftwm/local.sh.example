@@ -10,6 +10,15 @@
 # export HLWM_X11_DISPLAY=:1 # pin a particular local X11 session if necessary
 # ERM_HLWM_NOTIFY=1          # show reload notification
 # ERM_TERM_FONT='Hack:pixelsize=15'
+# ERM_TERM_FONT_SIZE=15      # xterm fallback font size
+# ERM_HLWM_DISPLAY_PROFILE=auto  # auto | cerebrus | keep
+# Auto uses the supplied four-screen layout only when all outputs/modes and a
+# Hotlotus pointer are detected. keep preserves RandR layout but maps input.
+# ERM_HOTLOTUS_OUTPUT=HDMI-0
+# ERM_HOTLOTUS_MASTER=auto   # auto | keep | actual master-pointer name or ID
+# ERM_HOTLOTUS_ENABLED=0     # preserve input properties/attachments
+# ERM_HOTLOTUS_ACCEL_SPEED=-0.5  # optional relative libinput pointer speed
+# ERM_MEDIA_ON_HOTLOTUS=0    # keep new ERM Media on the current visible tag
 # Mod=Mod4                  # alternate primary modifier
 # ERM's packaged desktop also reads this file and local-post.sh from
 # ${XDG_CONFIG_HOME:-$HOME/.config}/herbstluftwm without overwriting that tree.

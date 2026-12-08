@@ -42,16 +42,21 @@ def option(tokens, flag, default=None):
 
 def positionals(tokens):
     valued = {"-t", "-s", "-n", "-c", "-F", "-e"}
-    result, skip = [], False
+    result, skip, positional = [], False, False
     for token in tokens[1:]:
-        if skip:
+        if positional:
+            result.append(token)
+        elif skip:
             skip = False
+        elif token == "--":
+            positional = True
         elif token in valued:
             skip = True
         elif token.startswith("-"):
             pass
         else:
             result.append(token)
+            positional = True
     return result
 
 
@@ -60,6 +65,8 @@ def format_value(template, name, window=None):
     if window:
         values.update(window_id=window["id"], window_name=window["name"],
                       window_index=str(window.get("index", 0)), **window.get("options", {}))
+        values.update(pane_id=window.get("pane_id", "%" + window["id"][1:]),
+                      pane_dead=window.get("pane_dead", "0"), **window.get("pane_options", {}))
     return re.sub(r"#\{([^}]+)\}", lambda match: values.get(match.group(1), ""), template)
 
 
@@ -75,6 +82,14 @@ def run(tokens, startup=False):
         sessions = server["sessions"]
         name = target(tokens)
         log({"kind": "startup" if startup else "command", "tokens": tokens})
+        # These commands parse a window/pane target before looking up their
+        # option or applying list-panes -s. A bare '=name' is not the exact
+        # session component accepted by session-target commands: '=name:' is.
+        # Stripping '=' from every command used to hide this production bug.
+        raw_target = option(tokens, "-t", "")
+        if command in ("list-panes", "rename-window", "set-window-option", "set-option", "setw", "set") \
+                and raw_target.startswith("=") and ":" not in raw_target:
+            return [], "no such session: " + raw_target
         if command in ("new-session", "new"):
             name = option(tokens, "-s", name or "0")
             if name in sessions:
@@ -96,6 +111,7 @@ def run(tokens, startup=False):
                     os.mknod(socket, stat.S_IFSOCK | 0o600)
                 except FileExistsError:
                     pass
+                pathlib.Path(socket + ".fixture-listener").write_text("live")
             log({"kind": "create_session", "name": name, "window": first,
                  "environment": dict(server["environment"]), "session_environment": session_env})
             return ([format_value(option(tokens, "-F", "#{session_name}"), name, first)]
@@ -113,6 +129,11 @@ def run(tokens, startup=False):
             if name not in sessions:
                 return [], "can't find session: " + name
             template = option(tokens, "-F", "#{window_id}\t#{window_name}")
+            return [format_value(template, name, window) for window in sessions[name]["windows"]], None
+        if command == "list-panes":
+            if name not in sessions:
+                return [], "can't find session: " + name
+            template = option(tokens, "-F", "#{pane_id}")
             return [format_value(template, name, window) for window in sessions[name]["windows"]], None
         if command == "new-window":
             if name not in sessions:
@@ -141,14 +162,34 @@ def run(tokens, startup=False):
         if command in ("rename-window", "set-window-option", "set-option", "setw", "set"):
             selected = None
             for session in sessions.values():
-                selected = next((window for window in session["windows"] if window["id"] == name), None)
+                selected = next((window for window in session["windows"]
+                                 if window["id"] == name or "%" + window["id"][1:] == name), None)
                 if selected:
                     break
             values = positionals(tokens)
             if selected and command == "rename-window" and values:
                 selected["name"] = values[-1]
             elif selected and len(values) >= 2:
-                selected["options"][values[-2]] = values[-1]
+                selected.setdefault("pane_options" if "-p" in tokens else "options", {})[values[-2]] = values[-1]
+            elif command in ("set-option", "set") and len(values) >= 2 \
+                    and "-p" not in tokens and "-w" not in tokens:
+                if "-g" in tokens:
+                    server.setdefault("options", {})[values[-2]] = values[-1]
+                elif name in sessions:
+                    sessions[name].setdefault("options", {})[values[-2]] = values[-1]
+                else:
+                    return [], "no such session: " + raw_target
+            return [], None
+        if command == "respawn-pane":
+            selected = next((window for session in sessions.values() for window in session["windows"]
+                             if "%" + window["id"][1:] == name), None)
+            if not selected:
+                return [], "can't find pane: " + name
+            if selected.get("pane_dead", "0") == "0" and "-k" not in tokens:
+                return [], "pane is not dead"
+            selected["pane_dead"] = "0"
+            selected["command"] = positionals(tokens)
+            log({"kind": "respawn_pane", "pane": name, "command": selected["command"]})
             return [], None
         if command == "send-keys":
             log({"kind": "send_keys", "target": name, "keys": positionals(tokens)})

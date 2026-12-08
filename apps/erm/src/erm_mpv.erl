@@ -19,6 +19,7 @@
 -export([
     show/0,
     close/0,
+    status/0,
     start/1,
     start_link/0,
     set_layout/1,
@@ -71,7 +72,9 @@
     pending_seek = undefined,
     volume_timer = undefined,
     pending_volume = undefined,
-    mpv_errors = #{}
+    mpv_errors = #{},
+    show_requested = true,
+    last_ui_error = undefined
 }).
 
 %%%===================================================================
@@ -91,6 +94,23 @@ close() ->
     case whereis(?SERVER) of
         undefined -> ok;
         _Pid -> safe_server_call(close)
+    end.
+
+%% A diagnostic must not start the player, GTK, or a second MPV process. In
+%% particular, erm_mpv_proc:status/0 is a call-or-start API, so do not use it
+%% here. Keep this callable even when the media worker is absent or busy.
+status() ->
+    Runtime = ui_runtime_status(),
+    case whereis(?SERVER) of
+        undefined ->
+            Runtime#{server => not_started, ui => not_started};
+        Pid ->
+            try gen_server:call(Pid, status, 1500) of
+                StateStatus -> maps:merge(Runtime, StateStatus#{server => Pid})
+            catch
+                exit:Reason -> Runtime#{server => Pid, ui => unavailable,
+                                       status_error => Reason}
+            end
     end.
 
 stop_mpv() ->
@@ -137,13 +157,26 @@ init(_Config) ->
 
 handle_call(show, _From, State = #state{window = undefined}) ->
     self() ! build_ui,
-    {reply, ok, State};
+    {reply, ok, State#state{show_requested = true}};
 handle_call(show, _From, State) ->
-    _ = ui_config(mpv_window, [{show, true}]),
-    {reply, ok, State};
+    Reply = ui_config(mpv_window, [{show, true}]),
+    {reply, Reply, State#state{show_requested = true}};
 handle_call(close, _From, State) ->
     _ = ui_config(mpv_window, [{show, false}]),
-    {reply, ok, State};
+    {reply, ok, State#state{show_requested = false}};
+handle_call(status, _From, State) ->
+    Ui = case {State#state.window, State#state.show_requested} of
+        {undefined, _} -> waiting;
+        {_, true} -> ready;
+        {_, false} -> hidden
+    end,
+    {reply, #{ui => Ui, window => State#state.window,
+              show_requested => State#state.show_requested,
+              last_ui_error => State#state.last_ui_error,
+              ui_retry_pending => State#state.ui_retry =/= undefined,
+              mpv_connected => State#state.ipc =/= undefined,
+              playback_state => State#state.playback_state,
+              last_mpv_errors => State#state.mpv_errors}, State};
 handle_call(stop_mpv, _From, State) ->
     {Reply, State1} = stop_playback(State),
     {reply, Reply, State1};
@@ -169,27 +202,25 @@ handle_cast(_Message, State) ->
     {noreply, State}.
 
 handle_info(build_ui, State = #state{window = undefined}) ->
-    case build_ui() of
+    case build_ui(State#state.show_requested) of
         {ok, Window} ->
             cancel_timer(State#state.ui_retry),
             demonitor_ref(State#state.ui_monitor),
             ReadyState = State#state{
                 window = Window,
                 ui_monitor = monitor_registered_process(gtkgs),
-                ui_retry = undefined
+                ui_retry = undefined,
+                last_ui_error = undefined
             },
+            ?LOG_NOTICE("ERM media UI initialized (shown=~p)", [ReadyState#state.show_requested]),
             _ = apply_mpv_theme(ReadyState#state.theme),
             _ = apply_layout(ReadyState#state.layout),
             _ = refresh_playlist(ReadyState),
             {noreply, ReadyState};
         {retry, Reason} ->
-            ?LOG_DEBUG("gtkgs media UI not ready: ~p", [Reason]),
-            Timer = replace_timer(State#state.ui_retry, ?UI_RETRY_MS, build_ui),
-            {noreply, State#state{ui_retry = Timer}};
+            {noreply, retry_ui(Reason, State)};
         {error, Reason} ->
-            ?LOG_WARNING("Could not build gtkgs media UI: ~p", [Reason]),
-            Timer = replace_timer(State#state.ui_retry, ?UI_RETRY_MS, build_ui),
-            {noreply, State#state{ui_retry = Timer}}
+            {noreply, retry_ui(Reason, State)}
     end;
 handle_info(build_ui, State) ->
     {noreply, State};
@@ -385,9 +416,9 @@ handle_info({gtkgs, restart_backend_button, click, _Data, _Args}, State) ->
     {noreply, State1};
 handle_info({gtkgs, close_button, click, _Data, _Args}, State) ->
     _ = ui_config(mpv_window, [{show, false}]),
-    {noreply, State};
+    {noreply, State#state{show_requested = false}};
 handle_info({gtkgs, mpv_window, destroy, _Data, _Args}, State) ->
-    {noreply, State#state{window = undefined}};
+    {noreply, State#state{window = undefined, show_requested = false}};
 handle_info({gtkgs, _Object, _Event, _Data, _Args}, State) ->
     {noreply, State};
 handle_info(_Message, State) ->
@@ -418,21 +449,21 @@ init_logging() ->
 %%% GTK UI
 %%%===================================================================
 
-build_ui() ->
+build_ui(Show) ->
     case {whereis(gtkgs), whereis(gtknode4)} of
         {undefined, _} ->
-            {retry, gtkgs_not_started};
+            {retry, gtk_startup_reason()};
         {_, undefined} ->
             {retry, gtknode4_not_started};
         {Gtkgs, _Controller} ->
             case safe_gtknode4_ready() of
-                ok -> create_ui_tree(Gtkgs);
+                ok -> create_ui_tree(Gtkgs, Show);
                 {error, Reason} -> {retry, Reason}
             end
     end.
 
-create_ui_tree(Gtkgs) ->
-    Tree =
+create_ui_tree(Gtkgs, Show) ->
+    Tree0 =
         case load_player_tree() of
             {ok, LoadedTree} ->
                 LoadedTree;
@@ -447,6 +478,10 @@ create_ui_tree(Gtkgs) ->
                 ),
                 builtin_player_tree()
         end,
+    %% A close request can arrive while the C-node is still starting. Apply
+    %% its visibility before native creation, otherwise a later retry opens
+    %% the window again (and can briefly flash even if hidden afterwards).
+    Tree = player_tree_visibility(Tree0, Show),
     try gtkgs:create_tree(Gtkgs, Tree) of
         {ok, [Window]} -> {ok, Window};
         {error, CreateReason} -> {error, CreateReason};
@@ -454,6 +489,66 @@ create_ui_tree(Gtkgs) ->
     catch
         Class:ExceptionReason:Stacktrace ->
             {error, {create_tree_failed, Class, ExceptionReason, Stacktrace}}
+    end.
+
+player_tree_visibility(Tree, Show) ->
+    [case Node of
+         {window, mpv_window, Options, Children} when is_list(Options) ->
+             {window, mpv_window, lists:keystore(show, 1, Options, {show, Show}), Children};
+         _ -> Node
+     end || Node <- Tree].
+
+retry_ui(Reason, State) ->
+    case Reason =:= State#state.last_ui_error of
+        true -> ok;
+        false ->
+            ?LOG_WARNING(
+                "ERM media UI waiting: ~p. Inspect erm_mpv:status() and erm_sup:optional_status().",
+                [Reason])
+    end,
+    Timer = replace_timer(State#state.ui_retry, ?UI_RETRY_MS, build_ui),
+    State#state{ui_retry = Timer, last_ui_error = Reason}.
+
+gtk_startup_reason() ->
+    Config = gtk_config(),
+    case {maps:get(enabled, Config, false), maps:get(mode, Config, local_cnode), node()} of
+        {false, _, _} -> gtknode4_disabled;
+        {true, local_cnode, nonode@nohost} -> erlang_distribution_not_started;
+        _ -> gtkgs_not_started
+    end.
+
+gtk_config() ->
+    case application:get_env(erm, gtknode4, #{}) of
+        Map when is_map(Map) -> Map;
+        List when is_list(List) ->
+            try maps:from_list(List) catch _:_ -> #{} end;
+        _ -> #{}
+    end.
+
+ui_runtime_status() ->
+    Config = gtk_config(),
+    #{node => node(),
+      media_enabled => application:get_env(erm, media_enabled, auto),
+      display => os:getenv("DISPLAY"),
+      wayland_display => os:getenv("WAYLAND_DISPLAY"),
+      gtknode4_enabled => maps:get(enabled, Config, false),
+      gtknode4_mode => maps:get(mode, Config, local_cnode),
+      gtkgs => whereis(gtkgs),
+      gtknode4 => process_status(gtknode4),
+      gtknode4_port => process_status(gtknode4_port),
+      startup_blocker => case whereis(gtkgs) of
+          undefined -> gtk_startup_reason();
+          _ -> undefined
+      end}.
+
+process_status(Name) ->
+    case whereis(Name) of
+        undefined -> not_started;
+        Pid ->
+            try gen_server:call(Pid, status, 500) of
+                Result -> Result
+            catch exit:Reason -> {unavailable, Reason}
+            end
     end.
 
 builtin_player_tree() ->

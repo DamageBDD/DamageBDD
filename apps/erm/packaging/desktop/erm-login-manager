@@ -212,6 +212,11 @@ if [ "$action" = enable ]; then
     for config in "$prefix/etc/greetd/erm.toml" "$prefix/etc/erm/greeter.config" "$prefix/etc/erm/session-host.config"; do
         [ ! -e "$config.erm-new" ] || fail "review the pending configuration conflict first: $config.erm-new"
     done
+    # Validate the installed version selected by start_erl.data, including
+    # public read/traverse permissions. An offline image must not select ERM
+    # when only its wrapper exists or its active desktop boot is inaccessible.
+    "$prefix/opt/erm-user/bin/erm-desktop" check-release || \
+        fail 'ERM release preflight failed; boot settings were not changed'
     if [ "$offline" = yes ]; then
         greetd_path=
         for candidate in /usr/bin/greetd /usr/sbin/greetd; do
@@ -229,7 +234,11 @@ if [ "$action" = enable ]; then
         [ -n "$greetd_path" ] || fail 'install greetd first'
         case "$greetd_path" in /*) ;; *) fail 'greetd must resolve to an absolute executable path' ;; esac
         case "$greetd_path" in *[!A-Za-z0-9_./+-]*) fail 'greetd executable path contains unsupported characters' ;; esac
-        /opt/erm-user/bin/erm-desktop check || fail 'ERM desktop preflight failed; boot settings were not changed'
+        command -v runuser >/dev/null || fail 'runuser from util-linux is required for greeter preflight'
+        # Root can read a build accidentally packaged with mode 0600/0700.
+        # Exercise the real greeter identity before committing boot settings.
+        runuser -u erm-greeter -- /opt/erm-user/bin/erm-desktop check || \
+            fail 'ERM desktop preflight as erm-greeter failed; boot settings were not changed'
     fi
     greetd_state=$(enabled_state greetd.service)
     case "$greetd_state" in masked|masked-runtime|not-found) fail 'greetd.service must be installed and unmasked before activation' ;; esac

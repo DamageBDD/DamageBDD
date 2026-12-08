@@ -25,13 +25,20 @@ class LauncherTests(unittest.TestCase):
         self.exec = self.root / "erts-1.2.3" / "bin" / "erlexec"
         self.exec.write_text("#!/bin/sh\nprintf '%s\\n' \"${ERL_FLAGS-unset}\" \"${ERL_AFLAGS-unset}\" \"${ERL_ZFLAGS-unset}\"\nprintf '%s\\n' \"$HOME\" \"${ERM_USER_DESKTOP_HOME-unset}\"\nprintf '%s\\n' \"$@\"\n")
         self.exec.chmod(0o755)
+        runner = self.exec.with_name("run_erl")
+        runner.write_text('#!/bin/sh\nexec /bin/sh -c "$3"\n')
+        runner.chmod(0o755)
+        client = self.exec.with_name("to_erl")
+        client.write_text('#!/bin/sh\nexit 0\n')
+        client.chmod(0o755)
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def run_launcher(self, *args, **env):
         return subprocess.run([str(self.root / "bin" / "erm-user"), *args],
-                              env={**os.environ, "ERM_USER_RUNTIME_DIR": str(self.root / "runtime"), **env}, text=True,
+                              env={**os.environ, "ERM_USER_RUNTIME_DIR": str(self.root / "runtime"),
+                                   "XDG_STATE_HOME": str(self.root / "state"), **env}, text=True,
                               capture_output=True)
 
     def test_foreground_uses_bundled_boot_and_removes_inherited_vm_flags(self):
@@ -42,7 +49,9 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(lines[:3], ["unset", "unset", "unset"])
         self.assertEqual(lines[lines.index("-boot") + 1],
                          str(self.root / "releases" / "0.1.0" / "start"))
-        self.assertIn("-noinput", lines)
+        self.assertNotIn("-noinput", lines)
+        self.assertNotIn("-noshell", lines)
+        self.assertEqual(lines[-3:], ["-kernel", "shell_history", "disabled"])
         self.assertNotIn("-name", lines)
         self.assertNotIn("-setcookie", lines)
         cookie_home = Path(lines[3])

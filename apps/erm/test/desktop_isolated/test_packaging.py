@@ -11,6 +11,8 @@ APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
+HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/session-menu", "bin/term.sh",
+                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/x11-env")
 
 
 class LauncherTests(unittest.TestCase):
@@ -29,6 +31,10 @@ class LauncherTests(unittest.TestCase):
         stub.write_text('#!/bin/sh\nprintf "%s\\n" "${ERL_FLAGS-unset}" "${ERL_AFLAGS-unset}" '
                         '"${ERL_ZFLAGS-unset}" "$HOME" "${ERM_DM_DESKTOP_HOME-unset}" "$PWD" "$@"\n')
         stub.chmod(0o755)
+        for name in ("beam.smp", "run_erl", "to_erl"):
+            tool = self.root / "erts-1.2.3/bin" / name
+            tool.write_text('#!/bin/sh\nexit 99\n')
+            tool.chmod(0o755)
         owner = self.root / "bin/erm-tty-owner"
         owner.write_text('#!/bin/sh\n[ "$1" = --host ] && [ "$3" = -- ] || exit 64\n'
                          'printf "%s\\n" "$1" "$2" "$3" > "$ERM_TEST_OWNER_LOG"\n'
@@ -99,7 +105,63 @@ class LauncherTests(unittest.TestCase):
 
     def test_missing_cleaned_boot_rejected_before_exec(self):
         (self.root / "releases/0.1.0/desktop_clean.boot").unlink()
-        self.assertEqual(self.run_launcher("greeter").returncode, 66)
+        result = self.run_launcher("greeter")
+        self.assertEqual(result.returncode, 66)
+        self.assertIn(str(self.root / "releases/0.1.0/desktop_clean.boot"), result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def prepare_public_release(self):
+        # This fixture normally places a private runtime alongside the release.
+        # It is not a release payload and must not be made public or packaged.
+        (self.root / "runtime").rmdir()
+        self.root.chmod(0o755)
+
+    def test_check_release_never_boots_erl_or_creates_runtime(self):
+        self.prepare_public_release()
+        result = self.run_launcher("check-release", XDG_RUNTIME_DIR="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('layout and public permissions are valid', result.stdout)
+        self.assertNotIn('-run', result.stdout)
+        self.assertFalse((self.root / "runtime").exists())
+        self.assertFalse((self.root / "owner.log").exists())
+
+    def test_check_release_rejects_private_boot_directory_and_executable(self):
+        self.prepare_public_release()
+        for relative, mode in (("releases/0.1.0", 0o700),
+                               ("releases/0.1.0/desktop_clean.boot", 0o600),
+                               ("erts-1.2.3/bin/erlexec", 0o700)):
+            path = self.root / relative
+            before = path.stat().st_mode & 0o777
+            path.chmod(mode)
+            try:
+                result = self.run_launcher("check-release")
+                self.assertEqual(result.returncode, 66, result.stderr)
+                self.assertIn(str(path), result.stderr)
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                self.assertEqual(result.stdout, "")
+            finally:
+                path.chmod(before)
+
+    def test_missing_runtime_reports_exact_path(self):
+        path = self.root / "erts-1.2.3/bin/beam.smp"
+        path.unlink()
+        result = self.run_launcher("greeter")
+        self.assertEqual(result.returncode, 66)
+        self.assertIn(str(path), result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_unreadable_boot_rejected_before_runtime_exec(self):
+        if os.getuid() == 0:
+            self.skipTest("root bypasses DAC readability; public-mode test covers privileged preflight")
+        path = self.root / "releases/0.1.0/desktop_clean.boot"
+        path.chmod(0)
+        try:
+            result = self.run_launcher("greeter")
+            self.assertEqual(result.returncode, 66)
+            self.assertIn(str(path), result.stderr)
+            self.assertEqual(result.stdout, "")
+        finally:
+            path.chmod(0o644)
 
 
 @unittest.skipUnless(ERL and ESCRIPT, "Erlang/escript required for release staging tests")
@@ -109,17 +171,29 @@ class StagingTests(unittest.TestCase):
         self.release = Path(self.tmp.name)
         for part in ("bin", "releases/0.1.0", "erts-1.2.3/bin", "lib/erm-0.1.0/ebin",
                      "share/erm-user/systemd/user",
-                     "lib/erm-0.1.0/priv/bin", "lib/erm-0.1.0/priv/herbstluftwm", "lib/erm-0.1.0/priv/tmux",
+                     "lib/erm-0.1.0/priv/bin", "lib/erm-0.1.0/priv/tmux",
                      "lib/yamerl-0.10.0/ebin"):
             (self.release / part).mkdir(parents=True, exist_ok=True)
         (self.release / "releases/start_erl.data").write_text("1.2.3 0.1.0")
-        for name in ("bin/erm-user", "erts-1.2.3/bin/erlexec", "lib/erm-0.1.0/ebin/erm.app",
+        for name in ("bin/erm-user", "erts-1.2.3/bin/erlexec", "erts-1.2.3/bin/beam.smp", "erts-1.2.3/bin/run_erl",
+                     "erts-1.2.3/bin/to_erl", "lib/erm-0.1.0/ebin/erm.app",
                      "share/erm-user/systemd/user/erm-user.service", "lib/erm-0.1.0/priv/erm_tty_owner",
                      "lib/erm-0.1.0/priv/erm_greetd_auth", "lib/erm-0.1.0/priv/bin/gtknode4",
-                     "lib/erm-0.1.0/priv/herbstluftwm/autostart", "lib/erm-0.1.0/priv/tmux/outer.conf",
+                     "lib/erm-0.1.0/priv/tmux/outer.conf",
                      "lib/yamerl-0.10.0/ebin/yamerl.app"):
             (self.release / name).touch()
-        for name in ("erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py"):
+        for name in ("bin/erm-user", "erts-1.2.3/bin/erlexec", "erts-1.2.3/bin/beam.smp", "erts-1.2.3/bin/run_erl",
+                     "erts-1.2.3/bin/to_erl", "lib/erm-0.1.0/priv/erm_tty_owner",
+                     "lib/erm-0.1.0/priv/erm_greetd_auth", "lib/erm-0.1.0/priv/bin/gtknode4"):
+            (self.release / name).chmod(0o755)
+        self.herbst = self.release / "lib/erm-0.1.0/priv/herbstluftwm"
+        shutil.copytree(APP / "priv/herbstluftwm", self.herbst)
+        shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
+                        dirs_exist_ok=True)
+        shutil.copy2(APP / "priv/bin/erm_tmux_server",
+                     self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
+        for name in ("erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py",
+                     "erm_mpv", "erm_mpv_proc", "erm_mpv_service"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
         self.make_clean_boot()
@@ -137,9 +211,115 @@ class StagingTests(unittest.TestCase):
         subprocess.run([ERL, "+S", "2", "-noshell", "-eval", expr], check=True,
                        capture_output=True, env={**os.environ, "ERM_TEST_BOOT": str(path)})
 
-    def stage(self):
+    def stage(self, **options):
         return subprocess.run([ESCRIPT, str(PACKAGE / "stage-release.escript"),
-                               str(self.release), str(APP.parents[1])], text=True, capture_output=True)
+                               str(self.release), str(APP.parents[1])], text=True, capture_output=True,
+                              **options)
+
+    def test_restrictive_umask_and_cached_payload_modes_are_normalized(self):
+        # ERM terminals inherit the user runtime's UMask=0077. Model both
+        # already-cached relx output and the current staging process's mask.
+        for path in [self.release, *self.release.rglob("*")]:
+            mode = path.stat().st_mode
+            path.chmod(0o700 if path.is_dir() or mode & 0o111 else 0o600)
+        p = self.stage(umask=0o077)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for path in [self.release, *self.release.rglob("*")]:
+            with self.subTest(path=path.relative_to(self.release)):
+                mode = path.stat().st_mode & 0o7777
+                self.assertEqual(mode, 0o755 if path.is_dir() or mode & 0o111 else 0o644)
+        for name in ("desktop_clean.boot", "desktop_clean.script"):
+            self.assertEqual((self.release / "releases/0.1.0" / name).stat().st_mode & 0o777, 0o644)
+
+    def test_internal_relative_symlink_is_retained(self):
+        link = self.release / "lib/current-erm"
+        link.symlink_to("erm-0.1.0", target_is_directory=True)
+        p = self.stage(umask=0o077)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(link), "erm-0.1.0")
+        self.assertEqual(link.stat().st_mode & 0o777, 0o755)
+
+    def test_directory_manifest_covers_staged_payload_and_excludes_links(self):
+        link = self.release / "lib/current-erm"
+        link.symlink_to("erm-0.1.0", target_is_directory=True)
+        (self.release / "!fixture").mkdir()
+        (self.release / "share/fixture with spaces/écran").mkdir(parents=True)
+        p = self.stage(umask=0o077)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        manifest = self.release / "share/erm-desktop/public-directories.manifest"
+        expected = ["."] + sorted(str(path.relative_to(self.release))
+                                  for path in self.release.rglob("*")
+                                  if path.is_dir() and not path.is_symlink())
+        self.assertEqual(manifest.read_text(encoding="utf-8"),
+                         "".join(name + "\n" for name in expected))
+        self.assertEqual(manifest.stat().st_mode & 0o777, 0o644)
+        self.assertIn("postinst.d", expected)
+        self.assertIn("share/erm-desktop/postinst.d", expected)
+        self.assertNotIn("lib/current-erm", manifest.read_text(encoding="utf-8"))
+        original = manifest.read_bytes()
+        again = self.stage(umask=0o077)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(manifest.read_bytes(), original)
+
+    def test_manifest_rejects_ambiguous_directory_names(self):
+        (self.release / "share/invalid\nentry").mkdir()
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertFalse((self.release / "share/erm-desktop/public-directories.manifest").exists())
+
+    def test_manifest_cannot_overwrite_a_linked_release_file(self):
+        directory = self.release / "share/erm-desktop"
+        directory.mkdir()
+        target = self.release / "lib/manifest-target"
+        target.write_text("preserve this release file\n")
+        manifest = directory / "public-directories.manifest"
+        manifest.symlink_to("../../lib/manifest-target")
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("invalid_directory_manifest", p.stderr)
+        self.assertEqual(target.read_text(), "preserve this release file\n")
+
+    def test_external_symlink_is_rejected_without_changing_its_target(self):
+        with tempfile.TemporaryDirectory(prefix="erm private source ") as outside:
+            target = Path(outside) / "private.data"
+            target.write_text("private fixture; never publish")
+            target.chmod(0o600)
+            link = self.release / "external.data"
+            for value in (str(target), os.path.relpath(target, self.release)):
+                with self.subTest(target=value):
+                    link.symlink_to(value)
+                    try:
+                        p = self.stage()
+                        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                        self.assertIn("external_release_symlink", p.stderr)
+                        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(target.read_text(), "private fixture; never publish")
+                        self.assertFalse((self.release / "releases/0.1.0/desktop_clean.boot").exists())
+                    finally:
+                        link.unlink()
+
+    def test_runtime_cookie_is_rejected_without_publicizing_it(self):
+        cookie = self.release / ".erlang.cookie"
+        cookie.write_text("isolated fixture")
+        cookie.chmod(0o600)
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("runtime_cookie_in_release", p.stderr)
+        self.assertEqual(cookie.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.release / "bin/erm-desktop").exists())
+
+    def test_shared_hardlink_is_rejected_without_changing_its_target(self):
+        with tempfile.TemporaryDirectory(prefix="erm private source ") as outside:
+            target = Path(outside) / "private.data"
+            target.write_text("private fixture; never publish")
+            target.chmod(0o600)
+            os.link(target, self.release / "shared.data")
+            p = self.stage()
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("shared_hardlink_in_release", p.stderr)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertFalse((self.release / "bin/erm-desktop").exists())
 
     def test_stages_launchers_and_removes_user_rc_hook(self):
         p = self.stage()
@@ -149,13 +329,107 @@ class StagingTests(unittest.TestCase):
         self.assertIn("kernel", cleaned)
         self.assertTrue(os.access(self.release / "bin/erm-desktop", os.X_OK))
         self.assertTrue((self.release / "share/erm-desktop/erm_session").is_file())
-        for name in ("erm-setup", "erm-login-manager", "erm-session", "erm-session-ready"):
+        for name in ("erm-setup", "erm-login-manager", "erm-session", "erm-session-ready", "erm-session-menu"):
             self.assertTrue(os.access(self.release / "bin" / name, os.X_OK), name)
+        self.assertEqual((self.release / "bin/erm-session-menu").read_bytes(),
+                         (self.herbst / "bin/session-menu").read_bytes())
         for name in ("erm-autostart.desktop", "erm-herbstluftwm.desktop"):
             self.assertTrue((self.release / "share/erm-user" / name).is_file(), name)
         unit = (self.release / "share/erm-user/systemd/user/erm-user.service").read_text()
         self.assertIn("ExecCondition=/opt/erm-user/bin/erm-session-ready", unit)
         self.assertTrue(os.access(self.release / "share/erm-desktop/postinst.d/40-erm-setup.sh", os.X_OK))
+        self.assertTrue(os.access(self.release / "postinst.d/40-erm-setup.sh", os.X_OK))
+        self.assertEqual((self.release / "postinst.d/40-erm-setup.sh").read_bytes(),
+                         (self.release / "share/erm-desktop/postinst.d/40-erm-setup.sh").read_bytes())
+        self.assertTrue((self.release / "share/erm-user/shell-and-media.md").is_file())
+
+    def test_runtime_and_console_transport_must_be_bundled(self):
+        for tool in ("beam.smp", "run_erl", "to_erl"):
+            path = self.release / "erts-1.2.3/bin" / tool
+            path.unlink()
+            p = self.stage()
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn(tool, p.stderr)
+            path.touch()
+            path.chmod(0o755)
+
+    def test_missing_display_and_terminal_helpers_fail_before_launchers_are_staged(self):
+        for name in HERBST_EXECUTABLES:
+            with self.subTest(helper=name):
+                path = self.herbst / name
+                content = path.read_bytes()
+                mode = path.stat().st_mode & 0o777
+                path.unlink()
+                try:
+                    p = self.stage()
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(str(path), p.stderr)
+                    self.assertFalse((self.release / "bin/erm-desktop").exists())
+                finally:
+                    path.write_bytes(content)
+                    path.chmod(mode)
+
+    def test_nonexecutable_display_and_terminal_helpers_fail_staging(self):
+        for name in HERBST_EXECUTABLES:
+            with self.subTest(helper=name):
+                path = self.herbst / name
+                mode = path.stat().st_mode & 0o777
+                path.chmod(0o644)
+                try:
+                    p = self.stage()
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn("not_executable", p.stderr)
+                    self.assertIn(str(path), p.stderr)
+                    self.assertFalse((self.release / "bin/erm-desktop").exists())
+                finally:
+                    path.chmod(mode)
+
+    def test_monitor_configuration_must_be_bundled(self):
+        (self.herbst / "conf.d/70-monitors.sh").unlink()
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("70-monitors.sh", p.stderr)
+        self.assertFalse((self.release / "bin/erm-desktop").exists())
+
+    def test_every_nested_tmux_config_must_be_bundled(self):
+        for name in ("outer.conf", "inner.conf", "common.conf", "configs/default.yml"):
+            with self.subTest(config=name):
+                path = self.release / "lib/erm-0.1.0/priv/tmux" / name
+                content = path.read_bytes()
+                path.unlink()
+                try:
+                    p = self.stage()
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(str(path), p.stderr)
+                    self.assertFalse((self.release / "bin/erm-desktop").exists())
+                finally:
+                    path.write_bytes(content)
+
+    def test_tmux_server_helper_must_be_bundled_and_executable(self):
+        path = self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server"
+        content = path.read_bytes()
+        for mode in (None, 0o644):
+            with self.subTest(mode=mode):
+                if mode is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(content)
+                    path.chmod(mode)
+                p = self.stage()
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn(str(path), p.stderr)
+                self.assertFalse((self.release / "bin/erm-desktop").exists())
+        path.chmod(0o755)
+        p = self.stage()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(path.read_bytes(), content)
+        self.assertTrue(os.access(path, os.X_OK))
+
+    def test_media_service_module_must_be_staged(self):
+        (self.release / "lib/erm-0.1.0/ebin/erm_mpv_service.beam").unlink()
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("erm_mpv_service.beam", p.stderr)
 
     def test_dependency_files_without_embedded_preload_fail(self):
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[]}.\n')

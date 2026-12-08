@@ -210,6 +210,28 @@ class InstalledSessionTests(unittest.TestCase):
                        dict(ERM_HLWM_SESSION_TOKEN="old"), dict(ERM_HLWM_SESSION_TOKEN="")):
             self.assertNotEqual(self.run_script("erm-session-ready", (), {**env, **update}).returncode, 0)
 
+    def test_readiness_failures_report_static_reasons_without_session_values(self):
+        env = dict(self.env, ERM_MANAGED_SESSION="1", ERM_HLWM_SESSION_TOKEN="current-token", **self.owner())
+        cases = [
+            ({"DISPLAY": ""}, "display_missing_or_nonlocal"),
+            ({"DISPLAY": ":78"}, "display_probe_failed"),
+            ({"XAUTHORITY": str(self.root / "private-missing-authority")}, "authority_file_not_private_or_unavailable"),
+            ({"XDG_RUNTIME_DIR": str(self.root / "private-missing-runtime")}, "runtime_directory_not_private_or_unavailable"),
+            ({"ERM_SESSION_OWNER_START": "0"}, "session_owner_not_alive"),
+            ({"ERM_HLWM_SESSION_TOKEN": "private-stale-token"}, "wm_readiness_token_mismatch"),
+            ({"ERM_HLWM_SESSION_TOKEN": ""}, "wm_readiness_token_missing"),
+        ]
+        for update, reason in cases:
+            with self.subTest(reason=reason):
+                result = self.run_script("erm-session-ready", (), {**env, **update})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, f"ERM session readiness blocked: {reason}\n")
+                self.assertNotIn(str(self.root), result.stderr)
+                self.assertNotIn("private-stale-token", result.stderr)
+        result = self.run_script("erm-session-ready", (), env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+
     def test_repeated_same_desktop_import_does_not_restart_erm(self):
         self.assertEqual(self.run_script().returncode, 0)
         (self.root / "events").unlink()
@@ -239,6 +261,7 @@ class InstalledSessionTests(unittest.TestCase):
         erlexec = self.root / "erts-test/bin/erlexec"
         erlexec.write_text(f"#!{sys.executable}\nimport json,os,sys\nprint(json.dumps(dict(argv=sys.argv[1:],"
                            "home=os.environ['HOME'],desktop_home=os.environ['ERM_DM_DESKTOP_HOME'],"
+                           "path=os.environ['PATH'],desktop_path=os.environ['ERM_SESSION_DESKTOP_PATH'],"
                            "display=os.environ['DISPLAY'],authority=os.environ['XAUTHORITY'],"
                            "session=os.environ['ERM_SESSION_ID'])))\n")
         erlexec.chmod(0o755)
@@ -255,6 +278,9 @@ class InstalledSessionTests(unittest.TestCase):
         self.assertEqual(report["authority"], str(self.auth))
         self.assertEqual(report["session"], "herbstluftwm")
         self.assertEqual(report["desktop_home"], str(self.home))
+        expected_path = f"{self.home}/.local/bin:{self.home}/.bin:/usr/local/bin:/usr/bin:/bin"
+        self.assertEqual(expected_path, report["path"])
+        self.assertEqual(expected_path, report["desktop_path"])
         self.assertEqual(Path(report["home"]).parent, self.runtime / "erm-dm")
         self.assertTrue(self.auth.exists())
 

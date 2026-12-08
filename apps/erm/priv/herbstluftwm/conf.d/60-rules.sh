@@ -41,8 +41,11 @@ else
     hc rule class=pavucontrol tag=5 floating=on floatplacement=center
     hc rule class=pavucontrol-qt tag=5 floating=on floatplacement=center
     hc rule class=spotify tag=7 floating=on
-    hc rule class=erm_mpv tag=5
 fi
+
+# Keep ERM Media visible on the current tag until monitor setup selects a
+# dedicated display. The monitor module can replace this named rule.
+hc rule label=erm-media class=erm_mpv focus=on switchtag=on
 
 # Your specific rules
 hc rule title=erm-bar tag="${tag_names[0]}" floating=on focus=off manage=on

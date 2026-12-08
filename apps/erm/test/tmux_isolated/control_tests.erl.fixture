@@ -11,6 +11,19 @@ control_test_() ->
         fun native_bootstrap_arguments_are_explicit/0,
         fun attach_arguments_do_not_create_an_unnamed_session/0,
         fun startup_timeout_releases_readiness_waiter/0,
+        fun early_exit_keeps_stderr_and_unterminated_tail/0,
+        fun early_exit_without_output_keeps_compatible_reason/0,
+        fun delayed_readiness_receives_instant_native_failure/0,
+        fun delayed_command_receives_instant_native_failure/0,
+        fun delayed_readiness_keeps_no_output_compatibility/0,
+        fun abandoned_startup_failure_expires/0,
+        fun failed_startup_closes_when_owner_dies/0,
+        fun startup_timeout_keeps_unterminated_diagnostic/0,
+        fun startup_preamble_is_discarded_after_success/0,
+        fun startup_frame_error_keeps_preamble_and_compatible_shape/0,
+        fun oversized_startup_line_is_bounded/0,
+        fun oversized_startup_lines_are_bounded/0,
+        fun startup_notifications_are_not_diagnostics/0,
         fun embedded_command_delimiter_is_rejected/0,
         fun unlinked_controller_closes_when_owner_dies/0,
         fun command_timeout_finishes_and_closes_transport/0,
@@ -109,6 +122,141 @@ startup_timeout_releases_readiness_waiter() ->
     os:putenv("TMUX_CONTROL_FIXTURE_MODE", "no-startup"),
     with_control(#{startup_timeout_ms => 80}, fun(Pid) ->
         ?assertEqual({error, startup_timeout}, tmux_control:await_ready(Pid, 500)),
+        await_dead(Pid)
+    end).
+
+early_exit_keeps_stderr_and_unterminated_tail() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "early-error"),
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual({error, {startup_failed, {tmux_exit, 23},
+                              #{stderr => [<<"cannot connect to fixture socket">>,
+                                            <<"unterminated diagnostic">>],
+                                truncated => false}}},
+                     tmux_control:await_ready(Pid, 1000)),
+        await_dead(Pid)
+    end).
+
+early_exit_without_output_keeps_compatible_reason() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "early-silent"),
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual({error, {tmux_exit, 41}}, tmux_control:await_ready(Pid, 1000)),
+        await_dead(Pid)
+    end).
+
+delayed_readiness_receives_instant_native_failure() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "instant-error"),
+    with_control(#{}, fun(Pid) ->
+        timer:sleep(100),
+        ?assertEqual({error, instant_failure()}, tmux_control:await_ready(Pid, 1000)),
+        await_dead(Pid)
+    end).
+
+delayed_command_receives_instant_native_failure() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "instant-error"),
+    with_control(#{}, fun(Pid) ->
+        timer:sleep(100),
+        ?assertEqual({error, instant_failure(), #{stdout => [], stderr => []}},
+                     tmux_control:cmd(Pid, "never-sent", 1000)),
+        await_dead(Pid)
+    end).
+
+delayed_readiness_keeps_no_output_compatibility() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "instant-silent"),
+    with_control(#{}, fun(Pid) ->
+        timer:sleep(100),
+        ?assertEqual({error, {tmux_exit, 31}}, tmux_control:await_ready(Pid, 1000)),
+        await_dead(Pid)
+    end).
+
+abandoned_startup_failure_expires() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "instant-error"),
+    with_control(#{}, fun(Pid) ->
+        Ref = monitor(process, Pid),
+        timer:sleep(100),
+        ?assert(is_process_alive(Pid)),
+        receive {'DOWN', Ref, process, Pid, normal} -> ok
+        after 1500 -> error(failed_startup_retention_leaked) end
+    end).
+
+failed_startup_closes_when_owner_dies() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "instant-error"),
+    Parent = self(),
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        {ok, Ctl} = tmux_control:start(base_options()),
+        Parent ! {failed_owner_controller, self(), Ctl},
+        receive crash -> exit(simulated_owner_failure) end
+    end),
+    Pid = receive
+        {failed_owner_controller, Owner, Ctl} -> Ctl
+    after 1000 -> error(owner_did_not_return_controller) end,
+    try
+        timer:sleep(100),
+        ?assert(is_process_alive(Pid)),
+        Ref = monitor(process, Pid),
+        Owner ! crash,
+        receive {'DOWN', OwnerRef, process, Owner, simulated_owner_failure} -> ok
+        after 500 -> error(owner_did_not_die) end,
+        receive {'DOWN', Ref, process, Pid, normal} -> ok
+        after 500 -> error(failed_startup_outlived_owner) end
+    after
+        exit(Owner, kill),
+        tmux_control:stop(Pid)
+    end.
+
+instant_failure() ->
+    {startup_failed, {tmux_exit, 29},
+     #{stderr => [<<"instant native startup failure">>], truncated => false}}.
+
+startup_timeout_keeps_unterminated_diagnostic() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "early-timeout"),
+    with_control(#{startup_timeout_ms => 120}, fun(Pid) ->
+        ?assertEqual({error, {startup_failed, startup_timeout,
+                              #{stderr => [<<"waiting for fixture startup">>],
+                                truncated => false}}},
+                     tmux_control:await_ready(Pid, 500)),
+        await_dead(Pid)
+    end).
+
+startup_preamble_is_discarded_after_success() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "preamble-success"),
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual(ok, tmux_control:await_ready(Pid, 1000)),
+        ?assertEqual({ok, #{stdout => [<<"only-command-output">>], stderr => []}},
+                     tmux_control:cmd(Pid, "only-command-output", 1000)),
+        ?assertEqual({error, {tmux_exit, 17}, #{stdout => [], stderr => []}},
+                     tmux_control:cmd(Pid, "fixture-exit", 1000)),
+        await_dead(Pid)
+    end).
+
+startup_frame_error_keeps_preamble_and_compatible_shape() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "preamble-framed-error"),
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual({error, {startup_failed, [<<"native startup preamble">>,
+                                               <<"framed startup error">>]}},
+                     tmux_control:await_ready(Pid, 1000)),
+        await_dead(Pid)
+    end).
+
+oversized_startup_line_is_bounded() ->
+    check_startup_bound("early-long-line", <<"diagnostic:">>).
+oversized_startup_lines_are_bounded() ->
+    check_startup_bound("early-many-lines", <<"fixture diagnostic line">>).
+check_startup_bound(Mode, First) ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", Mode),
+    with_control(#{}, fun(Pid) ->
+        {error, {startup_failed, output_too_large, Diagnostic}} = tmux_control:await_ready(Pid, 1000),
+        ?assertEqual(true, maps:get(truncated, Diagnostic)),
+        Lines = maps:get(stderr, Diagnostic),
+        ?assertNotEqual([], Lines),
+        ?assertMatch({0, _}, binary:match(hd(Lines), First)),
+        ?assert(lists:sum([byte_size(Line) || Line <- Lines]) =< 65536),
+        await_dead(Pid)
+    end).
+
+startup_notifications_are_not_diagnostics() ->
+    os:putenv("TMUX_CONTROL_FIXTURE_MODE", "early-notifications"),
+    with_control(#{}, fun(Pid) ->
+        ?assertEqual({error, {tmux_exit, 12}}, tmux_control:await_ready(Pid, 1000)),
         await_dead(Pid)
     end).
 

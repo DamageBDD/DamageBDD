@@ -7,11 +7,14 @@
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 -define(MAX_QUEUE, 64).
 -define(MAX_OUTPUT, 1048576).
+-define(MAX_STARTUP_OUTPUT, 65536).
+-define(FAILED_START_RETENTION_MS, 1000).
 -define(MAX_LINE, 1048576).
 -define(MAX_COMMAND, 65536).
 -define(MAX_TIMEOUT, 60000).
 -record(st, {port, buffer = <<>>, ready = false, startup = undefined,
-             startup_out = [], startup_bytes = 0, startup_timer,
+             startup_out = [], startup_bytes = 0, startup_truncated = false, startup_timer,
+             startup_failure = undefined, failure_timer = undefined,
              waiters = #{}, queue = queue:new(), active = undefined,
              owner_monitor = undefined}).
 
@@ -73,6 +76,9 @@ init(Opts0) ->
 
 handle_call(stop, _From, St) ->
     {stop, normal, ok, fail_pending(stopped, St)};
+handle_call({await_ready, _T}, _From, #st{startup_failure = Failure} = St)
+  when Failure =/= undefined ->
+    {stop, normal, {error, Failure}, St};
 handle_call({await_ready, _T}, _From, #st{ready = true} = St) -> {reply, ok, St};
 handle_call({await_ready, T}, From, #st{waiters = Waiters} = St) ->
     case map_size(Waiters) < ?MAX_QUEUE of
@@ -81,6 +87,9 @@ handle_call({await_ready, T}, From, #st{waiters = Waiters} = St) ->
             {noreply, St#st{waiters = Waiters#{Ref => {From, Timer}}}};
         false -> {reply, {error, queue_full}, St}
     end;
+handle_call({cmd, _Line0, _T}, _From, #st{startup_failure = Failure} = St)
+  when Failure =/= undefined ->
+    {stop, normal, command_error(Failure, []), St};
 handle_call({cmd, Line0, T}, From, St) ->
     case command_line(Line0) of
         {ok, Line} ->
@@ -102,21 +111,29 @@ handle_cast(_, St) -> {noreply, St}.
 handle_info({'DOWN', Ref, process, _Owner, _Reason}, #st{owner_monitor = Ref} = St)
   when is_reference(Ref) ->
     {stop, normal, fail_pending(owner_down, St)};
+handle_info(startup_failure_expired, #st{startup_failure = Failure} = St)
+  when Failure =/= undefined ->
+    {stop, normal, St};
+handle_info(_Message, #st{startup_failure = Failure} = St)
+  when Failure =/= undefined ->
+    %% Port-close/exit and an already queued startup timer cannot replace or
+    %% extend the retained failure while its first caller is on the way.
+    {noreply, St};
 handle_info({Port, {data, Data}}, #st{port = Port} = St) when is_binary(Data) ->
     consume(<<(St#st.buffer)/binary, Data/binary>>, St#st{buffer = <<>>});
 handle_info({Port, {exit_status, Status}}, #st{port = Port} = St) ->
-    {stop, normal, fail_pending({tmux_exit, Status}, St)};
+    transport_failed({tmux_exit, Status}, St);
 handle_info({Port, closed}, #st{port = Port} = St) ->
-    {stop, normal, fail_pending(tmux_closed, St)};
+    transport_failed(tmux_closed, St);
 handle_info({'EXIT', Port, Reason}, #st{port = Port} = St) ->
-    {stop, normal, fail_pending({tmux_port_exit, Reason}, St)};
+    transport_failed({tmux_port_exit, Reason}, St);
 handle_info(startup_timeout, #st{ready = false} = St) ->
-    {stop, normal, fail_pending(startup_timeout, St)};
+    transport_failed(startup_timeout, St);
 handle_info(startup_timeout, St) -> {noreply, St};
 handle_info({ready_timeout, Ref}, #st{waiters = W} = St) ->
     case maps:take(Ref, W) of
         {{From, _}, Rest} ->
-            gen_server:reply(From, {error, startup_timeout}),
+            gen_server:reply(From, {error, startup_reason(startup_timeout, St)}),
             {noreply, St#st{waiters = Rest}};
         error -> {noreply, St}
     end;
@@ -133,6 +150,7 @@ handle_info(_, St) -> {noreply, St}.
 terminate(_, St) ->
     _ = fail_pending(stopped, St),
     cancel(St#st.startup_timer),
+    cancel(St#st.failure_timer),
     case St#st.owner_monitor of
         undefined -> ok;
         Ref -> erlang:demonitor(Ref, [flush])
@@ -212,17 +230,24 @@ dispatch_next(#st{ready = true, active = undefined, queue = Q, port = Port} = St
     end;
 dispatch_next(St) -> {noreply, St}.
 
+consume(_Data, #st{startup_failure = Failure} = St) when Failure =/= undefined ->
+    {noreply, St};
 consume(Data, St) ->
     case binary:match(Data, <<10>>) of
+        nomatch when St#st.ready =:= false,
+                     byte_size(Data) > ?MAX_STARTUP_OUTPUT - St#st.startup_bytes ->
+            Keep = max(0, ?MAX_STARTUP_OUTPUT - St#st.startup_bytes),
+            Limited = St#st{buffer = binary:part(Data, 0, Keep), startup_truncated = true},
+            transport_failed(output_too_large, Limited);
         nomatch when byte_size(Data) =< ?MAX_LINE -> {noreply, St#st{buffer = Data}};
-        nomatch -> {stop, normal, fail_pending(output_too_large, St)};
+        nomatch -> transport_failed(output_too_large, St);
         {Pos, 1} when Pos =< ?MAX_LINE ->
             <<Line:Pos/binary, 10, Rest/binary>> = Data,
             case process_line(strip_cr(Line), St) of
                 {noreply, St1} -> consume(Rest, St1);
                 Stop -> Stop
             end;
-        _ -> {stop, normal, fail_pending(output_too_large, St)}
+        _ -> transport_failed(output_too_large, St)
     end.
 strip_cr(<<>>) -> <<>>;
 strip_cr(B) ->
@@ -260,10 +285,10 @@ end_guard(G, Status, #st{ready = false, startup = G} = St) ->
             maps:foreach(fun(_, {From, Timer}) -> cancel(Timer), gen_server:reply(From, ok) end,
                          St#st.waiters),
             dispatch_next(St#st{ready = true, startup = undefined, startup_out = [],
-                                startup_bytes = 0, waiters = #{}});
+                                startup_bytes = 0, startup_truncated = false, waiters = #{}});
         _ ->
             Reason = {startup_failed, lists:reverse(St#st.startup_out)},
-            {stop, normal, fail_pending(Reason, St)}
+            transport_failed(Reason, St)
     end;
 end_guard(G, Status, #st{ready = true, active = #{guard := G} = Request} = St) ->
     Out = lists:reverse(maps:get(out, Request)),
@@ -277,6 +302,16 @@ end_guard(_, _, St) -> {noreply, St}.
 
 add_output(Line, St) ->
     [Kind | _] = binary:split(Line, <<" ">>),
+    case Kind of
+        <<"%exit">> -> transport_failed(tmux_detached, St);
+        _ ->
+            case notification(Line) of
+                true -> {noreply, St};
+                false -> collect_output(Line, St)
+            end
+    end.
+notification(Line) ->
+    [Kind | _] = binary:split(Line, <<" ">>),
     Notifications = [<<"%output">>, <<"%extended-output">>, <<"%window-add">>,
         <<"%window-close">>, <<"%window-renamed">>, <<"%unlinked-window-add">>,
         <<"%unlinked-window-close">>, <<"%unlinked-window-renamed">>,
@@ -284,20 +319,22 @@ add_output(Line, St) ->
         <<"%session-changed">>, <<"%session-renamed">>, <<"%sessions-changed">>,
         <<"%session-window-changed">>, <<"%client-session-changed">>,
         <<"%client-detached">>, <<"%subscription-changed">>, <<"%config-error">>],
-    case Kind of
-        <<"%exit">> -> {stop, normal, fail_pending(tmux_detached, St)};
-        _ ->
-            case lists:member(Kind, Notifications) of
-                true -> {noreply, St};
-                false -> collect_output(Line, St)
-            end
-    end.
-collect_output(Line, #st{ready = false, startup = G, startup_out = Out, startup_bytes = B} = St)
-  when G =/= undefined ->
+    lists:member(Kind, Notifications).
+collect_output(Line, #st{ready = false, startup_out = Out, startup_bytes = B} = St) ->
+    %% Native startup errors (socket, config, terminal or invocation failures)
+    %% can precede the first %begin. Keep them for the local readiness caller;
+    %% successful handshakes discard this separate bounded diagnostic buffer.
     Size = B + byte_size(Line) + 1,
-    case Size =< ?MAX_OUTPUT of
+    case Size =< ?MAX_STARTUP_OUTPUT of
         true -> {noreply, St#st{startup_out = [Line | Out], startup_bytes = Size}};
-        false -> {stop, normal, fail_pending(output_too_large, St)}
+        false ->
+            Keep = max(0, ?MAX_STARTUP_OUTPUT - B - 1),
+            Limited = case Keep of
+                0 -> St;
+                _ -> St#st{startup_out = [binary:part(Line, 0, Keep) | Out],
+                            startup_bytes = B + Keep + 1}
+            end,
+            transport_failed(output_too_large, Limited#st{startup_truncated = true})
     end;
 collect_output(Line, #st{active = #{guard := G, out := Out, bytes := Bytes} = R} = St)
   when G =/= undefined ->
@@ -310,7 +347,46 @@ collect_output(_, St) -> {noreply, St}.
 
 reply_request(R, Reply) -> cancel(maps:get(timer, R)), gen_server:reply(maps:get(from, R), Reply).
 command_error(Reason, Out) -> {error, Reason, #{stdout => [], stderr => Out}}.
-fail_pending(Reason, St) ->
+%% This port merges stderr into stdout, so the retained startup text is a
+%% diagnostic stream, not command output. Do not print it in normal logs: it
+%% may contain paths or values from user configuration. Preserve the historical
+%% no-output reasons and framed %error reply shape for existing callers.
+startup_reason({startup_failed, _} = Reason, _St) -> Reason;
+startup_reason(Reason, #st{ready = false, startup_out = Out, buffer = Buffer,
+                           startup_truncated = Truncated}) ->
+    Tail = strip_cr(Buffer),
+    Lines = lists:reverse(Out) ++ case Tail =:= <<>> orelse notification(Tail) of
+        true -> [];
+        false -> [Tail]
+    end,
+    case Lines of
+        [] when Truncated =:= false -> Reason;
+        _ -> {startup_failed, Reason, #{stderr => Lines, truncated => Truncated}}
+    end;
+startup_reason(Reason, _St) -> Reason.
+
+%% A native client can fail between start/1 returning and its caller sending
+%% await_ready/2. Preserve that already bounded failure briefly instead of
+%% replacing the useful native diagnostic with a race-dependent noproc exit.
+%% No client is kept alive: only the first pending API reply is retained.
+transport_failed(Reason, #st{ready = false, waiters = Waiters,
+                            active = undefined, queue = Queue} = St)
+  when map_size(Waiters) =:= 0 ->
+    case queue:is_empty(Queue) of
+        false -> {stop, normal, fail_pending(Reason, St)};
+        true ->
+            Failure = startup_reason(Reason, St),
+            cancel(St#st.startup_timer),
+            try port_close(St#st.port) catch error:badarg -> ok end,
+            Timer = erlang:send_after(?FAILED_START_RETENTION_MS, self(), startup_failure_expired),
+            {noreply, St#st{startup_failure = Failure, failure_timer = Timer,
+                           startup_timer = undefined, buffer = <<>>, startup_out = [],
+                           startup_bytes = 0, startup_truncated = false}}
+    end;
+transport_failed(Reason, St) -> {stop, normal, fail_pending(Reason, St)}.
+
+fail_pending(Reason0, St) ->
+    Reason = startup_reason(Reason0, St),
     cancel(St#st.startup_timer),
     maps:foreach(fun(_, {From, Timer}) ->
         cancel(Timer), gen_server:reply(From, {error, Reason}) end, St#st.waiters),

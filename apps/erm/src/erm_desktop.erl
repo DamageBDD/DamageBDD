@@ -133,7 +133,7 @@ setup_distribution(greeter) ->
 check() ->
     Binaries = [{list_to_atom(Name), executable(Name)} || Name <-
         ["Xorg", "xauth", "xdpyinfo", "herbstluftwm", "herbstclient", "tmux",
-         "systemctl", "systemd-run", "loginctl", "flock", "timeout", "python3"]],
+         "systemctl", "systemd-run", "loginctl", "flock", "timeout", "python3", "mpv"]],
     Modules = [{M, module_available(M)} || M <-
         [erm_dm_sup, erm_dm_session_host, erm_tmux, tmux_py, tmux_control, yamerl_constr]],
     Priv = priv_dir(),

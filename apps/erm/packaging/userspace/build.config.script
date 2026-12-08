@@ -2,6 +2,56 @@
 %% their original config and script. rebar_config:consult_file/1 evaluates a
 %% parent's rebar.config.script with Rebar's normal CONFIG and SCRIPT bindings.
 "1" = os:getenv("ERM_USERSPACE_BUILD"),
+%% Evaluate this inside the actual Rebar VM, before its global/project plugins
+%% are loaded. A separate `erl` probe can accidentally inspect another OTP.
+ToolchainFailure = fun(Reason) ->
+    io:format(standard_error,
+        "ERM build toolchain is incomplete (~p).~n"
+        "  OTP: ~ts~n  Erlang root: ~ts~n"
+        "  Compiler application: ~tp~n  Compiler module: ~tp~n"
+        "Use a complete development OTP with matching erl/escript/rebar3. "
+        "The packaged ERM runtime is not a build toolchain.~n"
+        "On Arch, compiler.app and compile.beam are supplied by erlang-core.~n",
+        [Reason, erlang:system_info(otp_release), code:root_dir(),
+         code:lib_dir(compiler), code:which(compile)]),
+    erlang:error({erm_build_toolchain_unavailable, Reason})
+end,
+case application:load(compiler) of
+    ok -> ok;
+    {error, {already_loaded, compiler}} -> ok;
+    _ -> ToolchainFailure(compiler_application_unavailable)
+end,
+CompilerVersion = case application:get_key(compiler, vsn) of
+    {ok, Vsn} when is_list(Vsn), Vsn =/= [] -> Vsn;
+    _ -> ToolchainFailure(compiler_version_unavailable)
+end,
+case code:ensure_loaded(compile) of
+    {module, compile} -> ok;
+    _ -> ToolchainFailure(compiler_module_unavailable)
+end,
+case erlang:function_exported(compile, forms, 1) andalso
+     erlang:function_exported(compile, forms, 2) andalso
+     erlang:function_exported(compile, noenv_forms, 2) of
+    true -> ok;
+    false -> ToolchainFailure(compiler_api_unavailable)
+end,
+CompilerForms = [
+    {attribute, 1, module, erm_build_compiler_probe},
+    {attribute, 2, export, [{check, 0}]},
+    {function, 3, check, 0, [{clause, 3, [], [], [{atom, 3, ok}]}]}
+],
+%% Do not apply project/global parse transforms to a dependency-free probe.
+%% Keep ERL_COMPILER_OPTIONS untouched for the real build, and write no files.
+CompilerProbe = try compile:noenv_forms(CompilerForms,
+                                      [binary, return_errors, return_warnings])
+                catch _:_ -> compiler_probe_failed end,
+case CompilerProbe of
+    {ok, erm_build_compiler_probe, Beam} when is_binary(Beam) -> ok;
+    {ok, erm_build_compiler_probe, Beam, _} when is_binary(Beam) -> ok;
+    _ -> ToolchainFailure(compiler_probe_failed)
+end,
+io:format("ERM build toolchain: OTP ~ts, compiler ~ts, root ~ts~n",
+          [erlang:system_info(otp_release), CompilerVersion, code:root_dir()]),
 {ok, Root} = file:get_cwd(),
 true = filelib:is_dir(filename:join([Root, "apps", "erm_user"])),
 Parent = rebar_config:consult_file(filename:join(Root, "rebar.config")),

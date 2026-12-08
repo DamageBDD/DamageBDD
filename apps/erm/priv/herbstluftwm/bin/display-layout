@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Apply the detected Cerebrus desktop layout and map Hotlotus absolute input."""
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+
+
+# Supplied cerebrus.sh geometry. Already active requested modes retain their
+# current refresh rate; an inactive output uses its advertised mode default.
+CEREBRUS = (
+    ('HDMI-0', '1920x1080', 5560, 0, 'normal', False),
+    ('DP-0', '2560x1440', 1920, 0, 'normal', True),
+    ('DP-3', '1920x1080', 4480, 0, 'left', False),
+    ('DP-5', '1920x1080', 0, 0, 'normal', False),
+)
+DISABLED = ('DP-1', 'DP-2', 'DP-4')
+ROTATIONS = {
+    'normal': (1, 0, 0, 0, 1, 0),
+    'left': (0, -1, 1, 1, 0, 0),
+    'right': (0, 1, 0, -1, 0, 1),
+    'inverted': (-1, 0, 1, 0, -1, 1),
+}
+
+
+def parse_outputs(text):
+    screen = None
+    outputs = {}
+    current = None
+    for line in text.splitlines():
+        match = re.search(r'^Screen \d+:.*\bcurrent (\d+) x (\d+)', line)
+        if match:
+            screen = tuple(map(int, match.groups()))
+        match = re.match(r'^(\S+) (connected|disconnected)\b(.*)$', line)
+        if match:
+            name, state, detail = match.groups()
+            current = {'connected': state == 'connected', 'primary': bool(re.search(r'\bprimary\b', detail)),
+                       'geometry': None, 'modes': [], 'current_mode': None, 'current_rate': None}
+            geometry = re.search(r'\b(\d+)x(\d+)([+-]\d+)([+-]\d+)', detail)
+            if geometry:
+                width, height, x, y = map(int, geometry.groups())
+                orientation = detail[geometry.end():].split('(', 1)[0]
+                rotation = re.search(r'\b(normal|left|right|inverted)\b', orientation)
+                current['geometry'] = {'width': width, 'height': height, 'x': x, 'y': y,
+                                       'rotation': rotation.group(1) if rotation else 'normal',
+                                       'reflected': 'x axis' in orientation or 'y axis' in orientation}
+            outputs[name] = current
+        elif current is not None:
+            mode = re.match(r'^\s+(\d+x\d+\S*)\s+(.+)$', line)
+            if mode:
+                current['modes'].append(mode.group(1))
+                if '*' in mode.group(2):
+                    current['current_mode'] = mode.group(1)
+                    rate = re.search(r'(\d+(?:\.\d+)?)\*', mode.group(2))
+                    current['current_rate'] = rate.group(1) if rate else None
+    return screen, outputs
+
+
+def parse_devices(text):
+    devices = []
+    for line in text.splitlines():
+        match = re.search(r'^(.*?)\s+id=(\d+)\s+\[([^]]+)\]', line)
+        if not match:
+            continue
+        name, ident, role = match.groups()
+        name = name.lstrip(' \t⎡⎣⎜↳').strip()
+        info = re.match(r'(master|slave)\s+(pointer|keyboard)\s+\((\d+)\)', role)
+        if info:
+            kind, device_type, parent = info.groups()
+            devices.append({'id': int(ident), 'name': name, 'role': kind,
+                            'type': device_type, 'parent': int(parent)})
+        elif role.strip() == 'floating slave':
+            devices.append({'id': int(ident), 'name': name, 'role': 'floating',
+                            'type': 'unknown', 'parent': None})
+    return devices
+
+
+def property_values(text, name):
+    match = re.search(r'^\s*' + re.escape(name) + r'\s+\(\d+\):\s*(.*)$', text, re.MULTILINE)
+    if not match:
+        return None
+    try:
+        values = [float(part.strip()) for part in match.group(1).split(',')]
+        return values if all(math.isfinite(value) for value in values) else None
+    except ValueError:
+        return None
+
+
+def input_matrix(screen, geometry):
+    if not screen or not geometry or geometry.get('reflected'):
+        return None
+    sw, sh = screen
+    w, h, x, y = (geometry[key] for key in ('width', 'height', 'x', 'y'))
+    if min(sw, sh, w, h) <= 0 or min(x, y) < 0 or x + w > sw or y + h > sh:
+        return None
+    a, b, c, d, e, f = ROTATIONS[geometry['rotation']]
+    # First rotate normalized device coordinates, then scale/translate them
+    # into the output's rectangle within the current X screen. This performs
+    # one CTM update and also works with NVIDIA's non-HEAD-N RandR output names.
+    return [w / sw * a, w / sw * b, (w * c + x) / sw,
+            h / sh * d, h / sh * e, (h * f + y) / sh, 0, 0, 1]
+
+
+def equal_values(before, after):
+    return before is not None and len(before) == len(after) and all(
+        abs(a - b) <= 0.00001 for a, b in zip(before, after))
+
+
+class Layout:
+    def __init__(self, environment=None):
+        self.env = dict(os.environ if environment is None else environment)
+        self.env['LC_ALL'] = 'C'
+        self.deadline = time.monotonic() + 12
+        self.result = {'profile': self.env.get('ERM_HLWM_DISPLAY_PROFILE', 'auto'),
+                       'layout': 'skipped', 'reason': None,
+                       'hotlotus': {'present': False, 'output': self.env.get('ERM_HOTLOTUS_OUTPUT', 'HDMI-0'),
+                                    'geometry': None, 'devices': []},
+                       'actions': [], 'warnings': []}
+        self.failed = False
+
+    def warn(self, message):
+        self.result['warnings'].append(message)
+
+    def command(self, argv, changing=False, timeout=2):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            self.warn('Display configuration deadline reached; retry after the desktop is ready.')
+            self.failed = True
+            return None
+        try:
+            process = subprocess.run(argv, env=self.env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, errors='replace',
+                                     timeout=min(timeout, remaining), check=False)
+        except FileNotFoundError:
+            self.warn(f'{argv[0]} is not installed; its display configuration was skipped.')
+            return None
+        except (OSError, subprocess.TimeoutExpired):
+            self.warn(f'{argv[0]} could not complete its display command.')
+            self.failed = True
+            return None
+        if process.returncode:
+            self.warn(f'{argv[0]} failed with exit status {process.returncode}.')
+            self.failed = True
+            return None
+        if changing:
+            self.result['actions'].append(argv)
+        return process.stdout
+
+    def inputs(self):
+        text = self.command(['xinput', 'list', '--short'])
+        devices = parse_devices(text or '')
+        pointers = []
+        for device in devices:
+            if 'hotlotus' not in device['name'].casefold() or device['role'] == 'master' or device['type'] == 'keyboard':
+                continue
+            detail = self.command(['xinput', 'list', '--long', str(device['id'])])
+            if detail is None:
+                continue
+            if device['role'] == 'floating' and ('XIKeyClass' in detail or not re.search(r'Mode:\s*(absolute|relative)', detail, re.I)):
+                continue
+            device['absolute'] = bool(re.search(r'Mode:\s*absolute', detail, re.I))
+            pointers.append(device)
+            if len(pointers) >= 16:
+                self.warn('Only the first 16 Hotlotus pointer devices are configured.')
+                break
+        self.result['hotlotus']['present'] = bool(pointers)
+        self.result['hotlotus']['devices'] = pointers
+        return devices, pointers
+
+    def profile_command(self, outputs, present):
+        profile = self.result['profile']
+        if profile not in ('auto', 'cerebrus', 'keep'):
+            raise ValueError('ERM_HLWM_DISPLAY_PROFILE must be auto, cerebrus or keep')
+        if profile == 'keep':
+            self.result['reason'] = 'layout_kept'
+            return None
+        if profile == 'auto' and not present:
+            self.result['reason'] = 'hotlotus_not_detected'
+            return None
+        for name, mode, *_ in CEREBRUS:
+            output = outputs.get(name, {})
+            if not output.get('connected') or mode not in output.get('modes', []):
+                self.result['reason'] = 'cerebrus_outputs_or_modes_unavailable'
+                return None
+        known = {row[0] for row in CEREBRUS} | set(DISABLED)
+        if any(name not in known and output['geometry'] for name, output in outputs.items()):
+            self.result['reason'] = 'additional_active_output'
+            return None
+        changes = False
+        argv = ['xrandr']
+        for name, mode, x, y, rotation, primary in CEREBRUS:
+            output = outputs[name]
+            w, h = map(int, mode.split('x'))
+            if rotation in ('left', 'right'):
+                w, h = h, w
+            expected = {'width': w, 'height': h, 'x': x, 'y': y, 'rotation': rotation, 'reflected': False}
+            changes |= output['geometry'] != expected or output['current_mode'] != mode or output['primary'] != primary
+            argv.extend(['--output', name, '--mode', mode, '--pos', f'{x}x{y}', '--rotate', rotation,
+                         '--reflect', 'normal'])
+            if output['current_mode'] == mode and output['current_rate']:
+                argv.extend(['--rate', output['current_rate']])
+            if primary:
+                argv.append('--primary')
+        for name in DISABLED:
+            if name in outputs and outputs[name]['geometry']:
+                argv.extend(['--output', name, '--off'])
+                changes = True
+        self.result['reason'] = 'cerebrus_detected' if profile == 'auto' else 'cerebrus_selected'
+        if not changes:
+            self.result['layout'] = 'unchanged'
+            return None
+        return argv
+
+    def master(self, devices, pointers):
+        requested = self.env.get('ERM_HOTLOTUS_MASTER', 'auto')
+        masters = {device['id']: device for device in devices if device['role'] == 'master' and device['type'] == 'pointer'}
+        if requested == 'keep':
+            return None
+        if requested != 'auto':
+            candidates = [device['id'] for device in masters.values()
+                          if str(device['id']) == requested or device['name'] == requested]
+            if len(candidates) == 1:
+                return candidates[0]
+            self.warn('ERM_HOTLOTUS_MASTER does not identify one existing master pointer; attachments were kept.')
+            return None
+        mouse_parents = {device['parent'] for device in pointers if 'mouse' in device['name'].casefold() and device['parent'] in masters}
+        if len(mouse_parents) == 1:
+            return next(iter(mouse_parents))
+        if not mouse_parents and len(masters) == 1:
+            return next(iter(masters))
+        if any(device['role'] == 'floating' for device in pointers):
+            self.warn('No unambiguous Hotlotus master pointer; floating devices were kept floating.')
+        return None
+
+    def configure_input(self, devices, pointers, screen, geometry):
+        enabled = self.env.get('ERM_HOTLOTUS_ENABLED', '1')
+        if enabled not in ('0', '1'):
+            raise ValueError('ERM_HOTLOTUS_ENABLED must be 0 or 1')
+        if enabled == '0' or not geometry:
+            return
+        matrix = input_matrix(screen, geometry)
+        master = self.master(devices, pointers)
+        acceleration = self.env.get('ERM_HOTLOTUS_ACCEL_SPEED')
+        if acceleration is not None:
+            acceleration = float(acceleration)
+            if not math.isfinite(acceleration) or not -1 <= acceleration <= 1:
+                raise ValueError('ERM_HOTLOTUS_ACCEL_SPEED must be a number from -1 to 1')
+        for device in pointers:
+            ident = str(device['id'])
+            properties = self.command(['xinput', 'list-props', ident])
+            if properties is None:
+                continue
+            header = re.search(r"^Device '(.+)':\s*$", properties, re.MULTILINE)
+            if not header or header.group(1) != device['name']:
+                self.warn(f'Hotlotus pointer {ident} changed identity during discovery; input was kept.')
+                continue
+            if master is not None and device['parent'] != master:
+                if self.command(['xinput', 'reattach', ident, str(master)], changing=True) is None:
+                    continue
+                device['parent'] = master
+                device['role'] = 'slave'
+            if device['absolute']:
+                before = property_values(properties, 'Coordinate Transformation Matrix')
+                if matrix is None or before is None or len(before) != 9:
+                    self.warn(f'Hotlotus pointer {ident} has no supported absolute output mapping.')
+                elif not equal_values(before, matrix):
+                    self.command(['xinput', 'set-prop', '--type=float', ident, 'Coordinate Transformation Matrix',
+                                  *[format(value, '.10g') for value in matrix]], changing=True)
+            elif acceleration is not None:
+                before = property_values(properties, 'libinput Accel Speed')
+                if before is None:
+                    self.warn(f'Hotlotus pointer {ident} has no libinput acceleration property; speed was kept.')
+                elif not equal_values(before, [acceleration]):
+                    self.command(['xinput', 'set-prop', '--type=float', ident, 'libinput Accel Speed',
+                                  format(acceleration, '.10g')], changing=True)
+
+    def execute(self, apply=False):
+        if self.result['profile'] not in ('auto', 'cerebrus', 'keep'):
+            raise ValueError('ERM_HLWM_DISPLAY_PROFILE must be auto, cerebrus or keep')
+        if self.env.get('ERM_HOTLOTUS_ENABLED', '1') not in ('0', '1'):
+            raise ValueError('ERM_HOTLOTUS_ENABLED must be 0 or 1')
+        if 'ERM_HOTLOTUS_ACCEL_SPEED' in self.env:
+            speed = float(self.env['ERM_HOTLOTUS_ACCEL_SPEED'])
+            if not math.isfinite(speed) or not -1 <= speed <= 1:
+                raise ValueError('ERM_HOTLOTUS_ACCEL_SPEED must be a number from -1 to 1')
+        if not self.env.get('DISPLAY') or self.env.get('XDG_SESSION_TYPE') == 'wayland':
+            self.result['reason'] = 'no_x11_session'
+            return self.result
+        text = self.command(['xrandr', '--query'])
+        if text is None:
+            self.result['reason'] = 'xrandr_unavailable'
+            return self.result
+        screen, outputs = parse_outputs(text)
+        devices, pointers = self.inputs()
+        command = self.profile_command(outputs, bool(pointers))
+        if command is not None:
+            self.result['layout'] = 'available'
+            if apply:
+                if self.command([command[0], '--dryrun', *command[1:]], timeout=3) is None:
+                    self.result['layout'] = 'failed'
+                else:
+                    result = self.command(command, changing=True, timeout=5)
+                    self.result['layout'] = 'applied' if result is not None else 'failed'
+                    # A failed mode set or hot-unplug can partially change RandR.
+                    # Never map input using the stale pre-change rectangle.
+                    text = self.command(['xrandr', '--query'])
+                    screen, outputs = parse_outputs(text or '')
+        output = outputs.get(self.result['hotlotus']['output'], {})
+        geometry = output.get('geometry') if output.get('connected') else None
+        self.result['hotlotus']['geometry'] = geometry
+        self.result['screen'] = {'width': screen[0], 'height': screen[1]} if screen else None
+        if apply:
+            self.configure_input(devices, pointers, screen, geometry)
+        return self.result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('apply', 'status'), nargs='?', default='status')
+    parser.add_argument('--rectangle', action='store_true', help='print only the active Hotlotus WxH+X+Y rectangle')
+    args = parser.parse_args()
+    layout = Layout()
+    try:
+        result = layout.execute(apply=args.action == 'apply')
+    except (ValueError, TypeError) as error:
+        layout.warn(str(error))
+        layout.failed = True
+        result = layout.result
+    for warning in result['warnings']:
+        print('ERM display: ' + warning, file=sys.stderr)
+    if args.rectangle:
+        geometry = result['hotlotus']['geometry']
+        if geometry and result['hotlotus']['present']:
+            print('{width}x{height}{x:+d}{y:+d}'.format(**geometry))
+        else:
+            return 1
+    else:
+        print(json.dumps(result, sort_keys=True))
+    return 1 if layout.failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

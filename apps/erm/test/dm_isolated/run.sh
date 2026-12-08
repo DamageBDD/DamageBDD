@@ -10,7 +10,7 @@ cp "$here/erm_dm_users.erl.fixture" "$tmp/erm_dm_users.erl"
 cp "$here/gtkgs.erl.fixture" "$tmp/gtkgs.erl"
 cp "$here/auth_helper.py.fixture" "$tmp/bin/auth-helper"
 chmod +x "$tmp/bin/auth-helper"
-for command in Xorg xauth xdpyinfo herbstluftwm herbstclient systemctl dbus-update-activation-environment; do
+for command in Xorg xauth xdpyinfo herbstluftwm herbstclient systemctl loginctl dbus-update-activation-environment; do
     cp "$here/fake_command.py.fixture" "$tmp/bin/$command"
     chmod +x "$tmp/bin/$command"
 done

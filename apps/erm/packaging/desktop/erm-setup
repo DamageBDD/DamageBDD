@@ -77,6 +77,18 @@ fi
 target=$prefix/opt/erm-user
 if [ "$action" = post-install ]; then source=$target; else source=${source:-$release_root}; fi
 source=$(readlink -f -- "$source")
+safe_destination() {
+    candidate=$1
+    while [ "$candidate" != "$install_root" ] && [ "$candidate" != / ]; do
+        [ ! -L "$candidate" ] || { echo "refusing symlink destination: $candidate" >&2; exit 73; }
+        candidate=$(dirname -- "$candidate")
+    done
+}
+for path in "$target" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
+    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
+    "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"; do
+    safe_destination "$path"
+done
 for name in erm-user erm-desktop erm-tty-owner erm-login-manager erm-session erm-session-ready erm-setup; do
     [ -x "$source/bin/$name" ] || { echo "prepared ERM release is missing bin/$name" >&2; exit 66; }
 done
@@ -105,18 +117,83 @@ check_links() {
     ' sh "$1" {} +
 }
 check_links "$source" || exit 73
-safe_destination() {
-    candidate=$1
-    while [ "$candidate" != "$install_root" ] && [ "$candidate" != / ]; do
-        [ ! -L "$candidate" ] || { echo "refusing symlink destination: $candidate" >&2; exit 73; }
-        candidate=$(dirname -- "$candidate")
-    done
+# Package managers can replace files while retaining an existing directory's
+# mode. Repair only directories declared in this package's staged manifest;
+# do not recursively make an installed tree (or private runtime data) public.
+# Source/tar installation still requires a valid release before any mutation.
+if [ "$action" = post-install ]; then
+    command -v python3 >/dev/null || { echo 'python3 is required for ERM package setup' >&2; exit 69; }
+    python3 - "$target" <<'PY'
+import os
+from pathlib import Path
+import stat
+import sys
+
+root = Path(sys.argv[1])
+owner = os.geteuid()
+validated = set()
+
+def directory(path):
+    if path in validated:
+        return
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"not a real directory (symlinks are refused): {path}")
+    if info.st_uid != owner or info.st_mode & 0o022:
+        raise ValueError(f"directory must be owned by UID {owner} and not group/world writable: {path}")
+    validated.add(path)
+
+try:
+    directory(root)
+    directory(root / "share")
+    directory(root / "share/erm-desktop")
+    manifest = root / "share/erm-desktop/public-directories.manifest"
+    with os.fdopen(os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or \
+                info.st_uid != owner or info.st_mode & 0o022:
+            raise ValueError(f"manifest must be an unshared regular file owned by UID {owner}, not group/world writable: {manifest}")
+        content = stream.read().decode("utf-8")
+    if not content.endswith("\n"):
+        raise ValueError(f"incomplete directory manifest: {manifest}")
+    entries = content.split("\n")[:-1]
+    if not entries or entries[0] != "." or len(entries) != len(set(entries)):
+        raise ValueError(f"directory manifest must start with '.' and contain unique paths: {manifest}")
+    paths = []
+    for relative in entries:
+        if relative == ".":
+            paths.append(root)
+            continue
+        components = relative.split("/")
+        if any(part in ("", ".", "..") for part in components) or \
+                any(ord(char) < 32 or ord(char) == 127 for char in relative):
+            raise ValueError(f"unsafe directory manifest path: {relative!r}")
+        path = root
+        for component in components:
+            path = path / component
+            directory(path)
+        paths.append(path)
+    # Validate the entire manifest before changing the first directory. Package
+    # files are already replaced with their staged modes during extraction.
+    changed = 0
+    for path in paths:
+        if stat.S_IMODE(path.lstat().st_mode) != 0o755:
+            os.chmod(path, 0o755, follow_symlinks=False)
+            changed += 1
+    if changed:
+        print(f"Restored public permissions on {changed} packaged ERM release directories.")
+except (OSError, UnicodeError, ValueError) as error:
+    print(f"ERM package directory repair failed: {error}", file=sys.stderr)
+    sys.exit(73)
+PY
+fi
+# Validate the active desktop boot/runtime and public payload permissions, not
+# just wrapper presence. This shell-only check neither boots Erlang nor starts
+# a display, and must finish before copying files or enabling user services.
+"$source/bin/erm-desktop" check-release || {
+    echo 'prepared ERM release failed desktop checks; setup stopped before service or login-manager changes' >&2
+    exit 66
 }
-for path in "$target" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
-    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
-    "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"; do
-    safe_destination "$path"
-done
 if [ "$source" != "$target" ]; then
     install -d -m 0755 "$prefix/opt"
     staged=$(mktemp -d "$prefix/opt/erm-user.install.XXXXXXXX")

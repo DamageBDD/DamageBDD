@@ -6,7 +6,7 @@
     {applications, [kernel, stdlib, crypto, jsx, gproc, erlexec]},
     {env, [{bridge_socket, "/run/damage-erm/bridge.sock"},
            {bridge_token_file, default}, {bridge_server_user, "damage"},
-           {local_distribution, false}]},
+           {local_distribution, auto}]},
     {modules, []},
     {licenses, ["Apache-2.0"]}
 ]}.

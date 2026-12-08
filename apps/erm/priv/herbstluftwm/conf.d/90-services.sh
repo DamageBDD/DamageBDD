@@ -19,8 +19,12 @@ if [[ ${ERM_HLWM_NOTIFY:-0} == 1 ]] && exists notify-send; then
     notify-send 'ERM / HLWM' "Platform: $PLATFORM | touch=$TOUCH_MODE"
 fi
 if [[ -x $HLWM_CONFIG/kde-fix.sh ]]; then "$HLWM_CONFIG/kde-fix.sh" & fi
-# X11 activation environments were imported by x11-env before services start.
-if exists systemctl; then
+# A new clipboard daemon belongs to this authenticated login, like dunst and
+# kdeconnectd. The distro clipmenud.service can be a persistent default.target
+# service and would otherwise survive logout. Leave pre-existing daemons alone.
+if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    run_once clipmenud clipmenud
+elif exists systemctl; then
     systemctl --user start clipmenud.service 2>/dev/null || true
 fi
 run_once kdeconnectd kdeconnectd

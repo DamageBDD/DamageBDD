@@ -5,6 +5,21 @@ Use `apps/erm/packaging/userspace/build.sh release`, `tar`, or
 `packaging/desktop/build.sh` delegates to the same entry. Native package builds
 require FPM and a matching distro/architecture build environment.
 
+The build selects umask `022` for public package artifacts, independently of an
+ERM terminal's private runtime umask. Staging also fixes cached release modes:
+directories/executables `0755`, data including the clean boot files `0644`.
+Only the selected immutable build release is normalized. Runtime cookies,
+user configuration and logs belong outside it; staging rejects a retained
+`.erlang.cookie` and links outside the release before changing permissions.
+
+`/opt/erm-user/bin/erm-desktop check-release` performs a shell-only layout and
+public-permission check, including the active version's `desktop_clean.boot`
+and bundled ERTS. Setup and login-manager activation use this check before their
+mutations. Live activation also checks the actual runtime as `erm-greeter`
+through `runuser`. An after-install failure cannot roll back files that the
+package manager already installed; the staging checks prevent producing the
+known private-permission payload in the first place.
+
 The native package after-install hook runs `/opt/erm-user/bin/erm-setup post-install`.
 For a tar release run `sudo ./share/erm-user/install.sh`. Both automatically
 enable `erm-user.service` globally for graphical logins, install the validated
@@ -30,6 +45,81 @@ Restore the saved previous manager before removing an active ERM login package.
 The complete setup, build-profile rationale, rollback and offline-image workflow
 are documented in [erm_display_manager.md](../../doc/erm_display_manager.md).
 
+## Build toolchain and inherited runtime environment
+
+Build with a complete development OTP. `build.sh` invokes the supplied
+`rebar3.sh`, which checks the `erl` candidates in PATH order and selects the
+first complete OTP installation. A compiler-free installed release is skipped.
+The selected OTP must provide `bin/erl`, `bin/escript`, `bin/erlc` and a loadable
+compiler. If PATH provides none, the helper also checks `/usr/lib/erlang` and
+`/usr/local/lib/erlang`.
+
+Rebar then runs through that installation's absolute `escript` path, with
+`ESCRIPT_EMULATOR` and `ERLC_EMULATOR` explicitly set to its `bin/erl`. Its `bin`
+directory is prepended to PATH for child build tools. This matters because the
+Rebar executable's shebang, the escript emulator override and PATH can otherwise
+select a different VM from a successful standalone `erl` compiler probe.
+
+To pin the system installation on Arch, run from the repository root:
+
+```sh
+ERM_BUILD_OTP_ROOT=/usr/lib/erlang \
+ERM_BUILD_REBAR3=/usr/bin/rebar3 \
+DIAGNOSTIC=1 \
+apps/erm/packaging/userspace/build.sh pkg --target arch
+```
+
+`ERM_BUILD_OTP_ROOT` is an absolute OTP installation directory, not its `erts-*`
+directory. An invalid explicit selection fails; it never silently switches to
+another version. `ERM_BUILD_REBAR3` identifies the actual Rebar escript. A shell
+or version-manager wrapper around Rebar is rejected with a message explaining
+how to select the escript directly. Without that override Rebar is resolved on
+the original PATH, before the selected OTP is prepended.
+
+Cleanup is limited to this helper process and its descendants. It removes
+inherited `ROOTDIR`, `BINDIR`, `EMU`, `PROGNAME`, `ERL_ROOTDIR`, emulator overrides,
+`ERL_FLAGS`, `ERL_AFLAGS`, `ERL_ZFLAGS`, `ERL_OTP<number>_FLAGS` and `ERL_LIBS`.
+These can otherwise point a build at the packaged runtime or its code paths.
+For deliberate build-specific tuning use `ERM_BUILD_ERL_FLAGS` and
+`ERM_BUILD_ERL_LIBS`; for example `ERM_BUILD_ERL_FLAGS='+S 4:4 +A 4'`.
+The wrapper preserves HOME, proxy variables, credentials, global Rebar
+configuration, `ERL_COMPILER_OPTIONS`, and the remaining PATH entries, including
+the location of FPM. It does not change the current shell or systemd manager.
+
+The same helper can run ordinary repository commands without selecting the
+standalone packaging configuration:
+
+```sh
+ERM_BUILD_OTP_ROOT=/usr/lib/erlang \
+ERM_BUILD_REBAR3=/usr/bin/rebar3 \
+apps/erm/packaging/userspace/rebar3.sh shell
+```
+
+Any application-specific environment required by the ordinary project shell
+still needs to be supplied in the normal way.
+
+The scoped config script verifies the compiler inside the actual Rebar VM,
+before reading the parent configuration and loading plugins. It checks the
+compiler application/version, loads the compiler module and compiles a small
+module to an in-memory binary. The probe ignores `ERL_COMPILER_OPTIONS` so a
+project parse transform does not run before its dependencies are available;
+that variable remains unchanged for the real build. No probe BEAM is written
+to the project or loaded as an application module.
+
+A successful check prints the OTP version, compiler version and Erlang root.
+A failed check reports `erm_build_toolchain_unavailable`, a specific reason,
+and the compiler application/module paths. This separates a wrong runtime
+selection from missing metadata, an unavailable module or an unusable compiler,
+before errors cascade through plugin compilation and Rebar alias generation.
+Both `compile:forms/1` and `compile:forms/2` remain available in OTP 29.
+
+On Arch, `erlang-core` provides both `compiler.app` and `compile.beam`. A healthy
+system probe followed by a Rebar error reporting `/opt/erm-user` identifies
+runtime selection as the problem. Verify that the build launch message and
+the same-VM compiler check both report the selected development installation
+before investigating a later build error. The system compiler need not be
+added to the installed ERM runtime.
+
 ## Existing user-runtime configuration and bridge
 
 Damage remains the system service. `erm_user` is a separate per-user entry that
@@ -54,27 +144,45 @@ Normal service control and logs use the user's manager:
 ```sh
 systemctl --user start erm-user.service
 systemctl --user status erm-user.service
-journalctl --user -u erm-user.service -f
+journalctl --user -u erm-user.service -b
+/opt/erm-user/bin/erm-user logs
 ```
 
-`bin/erm-user` provides the foreground service and fixed `credentials` and
-`check` actions. It directly
-boots the generated `start.boot` using the bundled ERTS. It clears inherited
-VM flags and does not assign a distributed node name or Damage cookie. Relx's
+`bin/erm-user` provides the foreground service, `shell [--reconnect]`, `logs`,
+and the fixed `credentials` and `check` actions. The service boots the generated
+`start.boot` using the bundled ERTS through OTP's foreground `run_erl`. Its
+private PTY permits `to_erl` to attach to the same VM without distribution.
+It clears inherited VM flags and does not assign a Damage cookie. Relx's
 generated `bin/erm_user` extended script requires distribution options; the
 service never uses that script. This separation also avoids writing generated
 configs, cookie files or release logs into the root-owned release directory.
 The launcher bootstraps OTP with a fresh private home beneath the user
 service's runtime directory. At the earliest application entry the runtime
 restores the actual desktop `HOME` before reading user configuration or starting
-workers; OTP's captured home remains private. Optional GTK distribution can
+workers. It also restores the incoming PATH captured before erlexec prepended
+the bundled ERTS directory, then removes its four bootstrap launcher variables
+before launching terminal/tmux children. The native session host likewise
+restores its captured desktop PATH before starting the window manager.
+The running VM keeps its root and code path, and OTP's
+captured home remains private. Optional GTK distribution can
 therefore initialize its own cookie without ever consulting the user's shared
 `.erlang.cookie`.
 
 The runtime reads the desktop user's `$XDG_CONFIG_HOME/erm/user.config` (default
 `~/.config/erm/user.config`) and its own token file. It never reads the system
-Damage startup config or Damage service account's XDG directory. Journal logging
-and per-user XDG state keep desktop writes outside `/opt/erm-user`.
+Damage startup config or Damage service account's XDG directory. Service events
+remain in the journal; Erlang output and the console transcript are in bounded,
+private logs under `$XDG_STATE_HOME/erm/console` (default
+`~/.local/state/erm/console`). `erm-user logs` prints the newest log's last 120
+lines. Per-user XDG state keeps desktop writes outside `/opt/erm-user`.
+
+The managed tmux workspace includes an `erm` window in outer session `term0`:
+use `Ctrl-b w` to select it. For a manual terminal, use
+`/opt/erm-user/bin/erm-user shell`. Only one attachment is permitted, so detach
+the tmux console first with **Ctrl-D**. This leaves the service running.
+`q().` and `init:stop().` stop the VM. The console pane follows service restarts;
+an upgrade from the old noninteractive launcher needs one deliberate service
+restart. See [console and media](../../doc/erm_shell_mpv.md) for diagnostics.
 
 Damage communication uses the authenticated local bridge at
 `/run/damage-erm/bridge.sock`. The default trusted service account is `damage`;
@@ -104,14 +212,20 @@ and exits with status 0 on success or 1 on failure. It does not open a remote
 console, evaluate arbitrary code or disclose the token. The same socket-owner
 and credential-file checks used by the running service apply.
 
-GTK's existing local C-node uses Erlang distribution internally. GTK is disabled
-by default in this userspace configuration. Enabling it requires the explicit
-`local_distribution` option, which initializes a private local node; that cookie
-must never be shared with Damage. Legacy modules which directly call Damage or
+GTK's existing local C-node uses Erlang distribution internally. The standalone
+package enables GTK and graphical-session media startup. `local_distribution`
+defaults to `auto`: native GTK starts a loopback-only node with a fresh private
+cookie and a single allowed GTK peer; disabling native GTK keeps distribution
+off. Both peer identities use `@127.0.0.1`, avoiding LAN hostname resolution.
+Explicit user overrides remain authoritative. The cookie is never shared with
+Damage, and shell attachment works without it. Legacy modules which directly call Damage or
 ECAI APIs are not made remote automatically; expose each required capability
 through the bridge before enabling such a component.
 
-The user service retains normal control-group termination. In an ERM-managed
-login, new tmux servers run in separate transient user services and survive
-runtime restarts; graphical logout stops those owned services. Existing servers
-are adopted without changing ownership. See [tmux-workspaces.md](../../doc/tmux-workspaces.md) for details.
+The user service retains normal control-group termination. New managed tmux
+servers and the user runtime's new MPV backend run in separate transient user
+services and survive runtime restarts; graphical logout stops those owned
+services. Existing external processes retain their ownership. MPV uses a private
+per-user IPC path outside the service's removable runtime directory. See
+[tmux-workspaces.md](../../doc/tmux-workspaces.md) and
+[console and media](../../doc/erm_shell_mpv.md) for details.

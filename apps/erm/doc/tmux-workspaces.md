@@ -59,6 +59,55 @@ erm_tmux:status().
 erm_tmux:sync().
 ```
 
+## ERM shell pane
+
+The standalone per-user service adds an `erm` window to outer session `term0`.
+If a custom workspace has no `term0`, it uses the first configured outer session.
+The window contains an Erlang console attached to the same running user VM:
+
+```sh
+/opt/erm-user/bin/erm-user shell --reconnect
+```
+
+From the outer tmux session, use `Ctrl-b w` to select `erm`. The outer prefix
+remains `Ctrl-b`; existing inner sessions retain their own `Ctrl-a` prefix and
+configuration. The console is added after all original YAML windows, including
+their padding, so their order and commands are preserved. If a user window is
+already named `erm`, the added window is named `erm-console`, with a numeric
+suffix when needed.
+
+The pane uses the packaged runtime's `run_erl`/`to_erl` terminal channel and does
+not start another ERM VM. `--reconnect` waits for the running service and follows
+service restarts. Detach using `Ctrl-d` as described by `erm-user shell`; calling
+`q().` or `init:stop().` stops the runtime rather than just closing the console.
+The console pane stays visible after detachment. Run `erm_tmux:sync()` from an
+attached shell, or use tmux's `respawn-pane` on the dead console pane, to attach
+again. Only one terminal attachment is allowed at a time; detach the pane before
+using the one-shot manual `erm-user shell` command in another terminal.
+
+These options extend the existing `tmux` map:
+
+```erlang
+#{console_enabled => auto,
+  console_session => auto,
+  console_window => "erm"}
+```
+
+`auto` enables the pane only when the per-user launcher sets `ERM_USER_SERVICE`,
+its exact `ERM_USER_LAUNCHER` path, and `ERM_USER_RUNTIME_DIR`. The greeter,
+session-owner VM, and raw `tmux_py:initialize/1` callers do not add it. Set
+`console_enabled => false` to skip automatic console setup; this leaves an
+already existing console pane untouched. `console_session` can name a configured
+outer session. `console_launcher` optionally overrides the exact executable path.
+
+The pane is identified by its private `@erm_console` tmux option, so manually
+renaming the window does not create duplicates. Reconciliation reattaches only
+an owned dead console pane; it never kills a live pane or repurposes a user
+window. `remain-on-exit` and disabled automatic renaming apply only to this
+console pane/window. `erm_tmux:status()` includes its session, window and pane IDs
+under `console`. An unavailable console is reported there and retried while the
+rest of the desktop workspace continues starting.
+
 ## Your existing tmuxpy files
 
 The supplied `~/.tmux/configs/default.yml`, `outer.conf`, `inner.conf`, and
@@ -74,7 +123,10 @@ When those files are absent, ERM uses release files under `priv/tmux`:
 - `inner.conf` keeps the inner `Ctrl-a` prefix and Alt-arrow/digit controls.
 - `common.conf` keeps the supplied common controls. The bundled copy quotes the
   backslash key, removes the invalid `update-environment -r` command, and selects
-  zsh only when `/usr/bin/zsh` is executable.
+  zsh only when `/usr/bin/zsh` is executable. It uses `tmux-256color` for panes
+  and the native `choose-tree -w` window chooser, so `Ctrl-b w` does not require
+  percol. The inner status bar is explicitly at the bottom; the outer bar is
+  at the top. Xterm launches advertise `xterm-256color` outside tmux.
 - `configs/default.yml` starts shell-only workspaces for a new account. It does
   not launch another account's SSH commands or assume personal source paths.
 - `configs/tmuxpy-supplied.example.yml` preserves the supplied personal YAML as an
@@ -89,6 +141,132 @@ absolute directory containing the same layout.
 ERM no longer forces `automatic-rename` globally, which previously overrode
 `outer.conf`. User configuration determines that setting. Session status colors
 and local/remote SSH markers retain the tmuxpy behavior.
+
+Release staging requires all four runtime assets: `outer.conf`, `inner.conf`,
+`common.conf` and `configs/default.yml`. A missing file stops packaging instead
+of allowing a release with only part of the nested workspace configuration.
+The executable `priv/bin/erm_tmux_server` is required too. It owns a newly
+created server inside its transient user service. It serializes ERM helpers
+with a separate `SOCKET.erm-owner.lock` and checks the Unix socket before
+starting tmux. Native tmux manages its own `SOCKET.lock`, repeats the connection
+check under that lock, and recovers an abandoned endpoint. The helper must
+never hold tmux's native lock while waiting for `tmux -D`: that makes the child
+wait for its parent and prevents the server from becoming ready.
+The helper remains responsible for startup if the ERM runtime restarts while
+the server is being created. Live servers are adopted without migration;
+permission errors, timeouts and other unknown probe failures never authorize
+replacement. Python is already included in the package dependencies.
+
+## A terminal on the default socket
+
+With the default ERM settings, `/tmp/tmux-UID/default` is a different server
+from the selected inner/outer endpoints. Having a `term2` session on that socket
+does not mean ERM created it. Check both the actual terminal and the WM:
+
+```sh
+tmux -N display-message -p 'socket=#{socket_path} session=#{session_name} window=#{window_name}'
+herbstclient getenv ERM_TMUX_OUTER_SOCKET
+herbstclient getenv ERM_TMUX_INNER_SOCKET
+herbstclient getenv ERM_TMUX_OUTER_CONFIG
+herbstclient getenv ERM_TMUX_INNER_CONFIG
+herbstclient list_keybinds | rg 'F11|F12|XF86Launch5'
+systemctl --user status erm-user.service --no-pager -l
+```
+
+An inactive service with `Result: exec-condition` has not initialized or
+published the ERM workspaces. From the current graphical login, validate and
+import its environment through the installed hook:
+
+```sh
+/opt/erm-user/bin/erm-session-ready --login &&
+/opt/erm-user/bin/erm-session start
+```
+
+The readiness helper prints a static reason on failure. A long-lived tmux
+server can retain an obsolete `XDG_SESSION_ID`. To request the helper's existing
+logind session discovery without altering the current shell's environment:
+
+```sh
+env -u XDG_SESSION_ID /opt/erm-user/bin/erm-session-ready --login &&
+env -u XDG_SESSION_ID /opt/erm-user/bin/erm-session start
+```
+
+Discovery still requires a local, active graphical session owned by this user
+and validates the display. If it fails, inspect the named reason and
+`loginctl list-sessions`; the service's readiness condition should remain in
+place. A fresh terminal spawned by the WM also avoids inheriting an old tmux
+server's environment. Minimal standalone window managers should use the supplied
+ERM session entry so its session host performs login initialization automatically.
+
+An active `erm-user.service` is not by itself proof that workspace initialization
+finished. The service's local Erlang console log is available without following
+the log indefinitely:
+
+```sh
+/opt/erm-user/bin/erm-user logs
+```
+
+If it reports `workspace_initialization_failed`, attach to that same VM with
+`/opt/erm-user/bin/erm-user shell` and inspect:
+
+```erlang
+erm_tmux:status().
+tmux_py:connection_opts("inner", erm_tmux:options()).
+tmux_py:connection_opts("outer", erm_tmux:options()).
+```
+
+The status identifies the failing server/session. The connection maps identify
+the exact selected socket and configuration paths. Detach the console with
+Ctrl-D. Native startup diagnostics emitted before the first tmux control frame
+are retained in the local error state, up to 64 KiB; the warning log keeps reason
+tags and exit codes without printing that diagnostic text.
+
+If a status-option command reports `no such session: =NAME` even though
+`list-sessions` shows that session, inspect its target form. Option commands
+accept pane targets, so use `=NAME:` to explicitly select that session. The
+console's `list-panes -s` scan likewise uses `=NAME:` because tmux resolves a
+window target before traversing the session. True session-target commands such
+as `has-session`, `attach-session` and `set-environment` retain `=NAME`.
+
+Query the selected endpoint without starting a server:
+
+```sh
+tmux -N -S /the/selected/socket show-options -s exit-empty
+```
+
+An owned socket file can survive after its server exits. A connection refusal
+must not be confused with a live `tmux -D` server that has no sessions yet:
+`list-sessions` can report `no sessions` for that live server. ERM-owned servers
+normally report `exit-empty off` through the server-option query above. Other
+errors, such as access or protocol failures, are not evidence that a socket may
+be replaced.
+
+The packaged named-terminal helper always goes through `--attach` and reads the
+WM's current outer endpoint. It never creates a default server when a shell
+marker is missing. Existing personal helpers remain separate; change their
+registered bindings explicitly or enter the ERM session at the next login.
+Existing terminals and panes are retained. Open a fresh terminal to test the
+proper endpoint rather than replacing a shell containing ongoing work.
+
+Configuration files are loaded when a tmux server starts. Adopting an existing
+server or restarting ERM preserves that server's settings. After confirming the
+published socket and selected config path, `tmux -N -S SOCKET source-file CONFIG`
+reloads that file into that server. User files have precedence over the bundled
+copies, so the published paths identify the files to inspect. The configured
+workspace windows are nested; the outer console, explicit commands and padding
+shells intentionally remain outer windows.
+
+In particular, an existing personal `common.conf` can override the bundled
+terminal type and chooser. The supplied older personal file uses
+`default-terminal "st-256color"`, an unquoted backslash binding, and
+`set-option -g update-environment -r`. The bundled copy corrects these, but
+installing a package does not edit the personal copy. When retaining that file,
+back it up and merge the compatibility corrections into it: use
+`default-terminal "tmux-256color"`, quote the backslash key, remove the invalid
+`update-environment -r` line while retaining the normal environment list, and
+use `bind-key w choose-tree -w` if the optional percol program is unavailable.
+Changing `default-terminal` affects newly created panes; it does not rewrite
+the environment of a running shell or recreate an exited nested client.
 
 ## Flat tmuxpy YAML and nested YAML
 
@@ -219,8 +397,9 @@ already running retain their own environments. Unset variables are initially
 shadowed with empty values for a newly bootstrapped first pane and then removed
 from tmux before later windows are created.
 
-Closing an Erlang control client does not kill its tmux server. For a managed
-login, a new server runs as `tmux -D` in its own transient user service, named
+Closing an Erlang control client does not kill its tmux server. From the packaged
+user service, including an ordinary XDG login and an ERM-managed login, a new
+server runs as `tmux -D` in its own transient user service, named
 `erm-tmux-<socket-hash>`. The user manager owns that foreground server and its
 panes in a separate cgroup. Restarting `erm-user.service` therefore preserves
 those servers and sessions. `PartOf=graphical-session.target` stops newly owned
@@ -235,7 +414,8 @@ retry. No daemon fallback is attempted.
 
 Existing servers are adopted in place. Their process ownership and lifetime
 remain as they were; ERM does not kill or migrate them. The `systemd_servers`
-option defaults to `auto` (enabled only for managed logins), accepts `true` to
+option defaults to `auto` (enabled for managed logins and the packaged per-user
+runtime), accepts `true` to
 request separate user services in another context, and accepts `false` for
 explicit caller-owned servers. That last mode retains the caller's cgroup
 lifetime. `systemd-run` is required for new managed servers.
@@ -249,7 +429,7 @@ startup.
 ## Validation
 
 `test/tmux_isolated/run.sh` compiles the real Erlang modules with warnings treated
-as errors, runs 14 control-stream EUnit tests and 30 workspace regressions, then
+as errors, runs 14 control-stream EUnit tests and 40 workspace regressions, then
 attempts a real-tmux smoke test. The fixture tests parse the supplied YAML with
 real yamerl but record rather than execute its pane commands. Separate-server
 fixtures verify the user-service argv, adoption of existing endpoints, `-N`,
@@ -257,6 +437,12 @@ and failure/readiness behavior without calling the live user manager. The real-s
 check uses private temporary sockets and reports a skip when Unix sockets are
 unavailable. It checks repeated initialization, user config precedence, and
 bundled prefixes/status positions when it can run.
+The server-owner tests also launch a real subprocess that must acquire tmux's
+native lock before announcing readiness. This exercises the parent/child lock
+dependency even when the environment does not permit Unix sockets.
+Console regressions cover its exact launcher arguments, automatic enablement,
+concurrent reconciliation, name collisions, renamed/dead pane reuse, preservation
+of configured panes, and visible failures without blocking the workspace.
 
 ## Terminal availability in the standalone package
 

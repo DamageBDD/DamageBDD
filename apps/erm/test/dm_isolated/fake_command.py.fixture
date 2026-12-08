@@ -58,9 +58,22 @@ elif name == 'xdpyinfo':
     log('xprobe')
 elif name == 'herbstluftwm':
     log('wm-start', pid=os.getpid(), token=os.environ.get('ERM_HLWM_SESSION_TOKEN'),
+        path=os.environ.get('PATH'), path_marker_present='ERM_SESSION_DESKTOP_PATH' in os.environ,
         greetd_present='GREETD_SOCK' in os.environ,
         private_vars_present=any(x in os.environ for x in ('ROOTDIR', 'BINDIR', 'ERM_DESKTOP_RELEASE')))
     signal.signal(signal.SIGTERM, exit_signal)
+    if mode == 'wm-child-stdout':
+        # Real fork: this child keeps the WM's port output descriptors open
+        # after its parent exits. OTP's exit_status is then delayed until this
+        # child also exits, just as with a graphical app launched by the WM.
+        if os.fork() == 0:
+            (root / 'wm-child.pid').write_text(str(os.getpid()))
+            log('wm-child-start', pid=os.getpid())
+            try:
+                time.sleep(30)
+            finally:
+                log('wm-child-stop')
+            sys.exit(0)
     try:
         if mode == 'wm-exit':
             sys.exit(0)
@@ -88,8 +101,39 @@ elif name == 'systemctl':
         print('graphical-session.target: RefuseManualStart=yes', file=sys.stderr)
         sys.exit(1)
     if mode == 'unit-failure' and 'start' in args:
+        print('fixture private runtime output must not enter the session warning', file=sys.stderr)
         sys.exit(1)
+    if 'is-active' in args:
+        sys.exit(0 if (root / 'runtime-active').exists() else 3)
+    if 'stop' in args:
+        (root / 'runtime-active').unlink(missing_ok=True)
+    if 'start' in args:
+        # systemd returns success when ExecCondition skips a unit. A later
+        # attempt is allowed once the test makes the dependency ready.
+        if mode != 'unit-skipped' or (root / 'allow-runtime').exists():
+            (root / 'runtime-active').write_text('active')
 elif name == 'dbus-update-activation-environment':
     log('dbus')
+elif name == 'loginctl':
+    log('loginctl')
+    if args[:2] == ['show-session', 'self']:
+        check = (root / 'logind-mode').read_text().strip() if (root / 'logind-mode').exists() else 'valid'
+        if check == 'unavailable':
+            sys.exit(1)
+        ident = '--all' if check == 'bad-id' else 'c-erm-fixture'
+        print('Id=' + ident)
+        print('User=' + str(os.getuid() + (1 if check == 'foreign-user' else 0)))
+        print('Remote=' + ('yes' if check == 'remote' else 'no'))
+        print('Class=' + ('greeter' if check == 'greeter' else 'user'))
+        print('Scope=session-' + ('another-login' if check == 'wrong-scope' else ident) + '.scope')
+    elif args == ['--no-ask-password', 'terminate-session', 'c-erm-fixture']:
+        child_file = root / 'wm-child.pid'
+        if child_file.exists():
+            try:
+                os.kill(int(child_file.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+    else:
+        raise SystemExit('unexpected loginctl arguments')
 else:
     raise SystemExit('unexpected command name ' + name)

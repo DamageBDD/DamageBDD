@@ -64,7 +64,8 @@
     os_pid = undefined,
     detached = false,
     survive_beam = mpv_survive_beam(),
-    last_error = undefined
+    last_error = undefined,
+    systemd_unit = undefined
 }).
 
 %% Public API
@@ -174,6 +175,7 @@ handle_call(status, _From, S) ->
         available => SocketAlive,
         owned => S#st.os_pid =/= undefined orelse S#st.detached,
         detached => S#st.detached,
+        systemd_unit => S#st.systemd_unit,
         survive_beam => S#st.survive_beam,
         preserve_live_playback => S#st.survive_beam,
         pid_file => mpv_pid_file(S#st.path),
@@ -380,14 +382,35 @@ start_managed_mpv(Path, S) ->
         false ->
             {error, mpv_not_found, S#st{last_error = mpv_not_found}};
         Mpv ->
-            safe_delete_socket(Path),
             Cmd = hidden_mpv_command(Mpv, Path),
-            case S#st.survive_beam of
-                true ->
+            case {S#st.survive_beam, erm_mpv_service:enabled()} of
+                {true, true} ->
+                    start_systemd_mpv(Path, Cmd, S);
+                {true, false} ->
+                    safe_delete_socket(Path),
                     start_detached_mpv(Path, Cmd, S);
-                false ->
+                {false, _} ->
+                    safe_delete_socket(Path),
                     start_erlexec_mpv(Path, Cmd, S)
             end
+    end.
+
+start_systemd_mpv(Path, Cmd, S) ->
+    %% ensure/2 first checks for an existing user unit. A temporarily missing
+    %% IPC socket is not permission to reset a track or launch another MPV.
+    case erm_mpv_service:ensure(Path, Cmd) of
+        {ok, Unit, OsPid} ->
+            S1 = S#st{path = Path, pid = undefined, os_pid = OsPid,
+                      detached = true, systemd_unit = Unit},
+            case wait_for_socket(Path, ?SOCKET_WAIT_MS) of
+                ok ->
+                    ?LOG_INFO("MPV user service ready unit=~s os_pid=~p ipc=~s", [Unit, OsPid, Path], ?LOG_META),
+                    {ok, S1#st{last_error = undefined}};
+                {error, Reason} ->
+                    {error, {mpv_unit_ipc_not_ready, Unit, Path, Reason}, S1}
+            end;
+        {error, Reason} ->
+            {error, Reason, S#st{last_error = Reason}}
     end.
 
 start_erlexec_mpv(Path, Cmd, S) ->
@@ -475,6 +498,11 @@ hidden_mpv_command(Mpv, Path) ->
         "--input-ipc-server=" ++ Path
     ] ++ erm_mpris:mpv_args().
 
+restart_mpv(Reason, S = #st{systemd_unit = Unit, path = Path}) when Unit =/= undefined ->
+    case stop_mpv(S) of
+        {ok, Stopped} -> start_managed_mpv(Path, Stopped#st{last_error = Reason});
+        {{error, StopReason}, Failed} -> {error, StopReason, Failed}
+    end;
 restart_mpv(Reason, S = #st{os_pid = undefined, path = Path}) ->
     case socket_alive(Path) of
         true ->
@@ -502,6 +530,14 @@ restart_mpv(Reason, S0) ->
     {_Reply, S1} = stop_mpv(S0),
     start_managed_mpv(S1#st.path, S1#st{last_error = Reason}).
 
+stop_mpv(S = #st{systemd_unit = Unit, path = Path}) when Unit =/= undefined ->
+    case erm_mpv_service:stop(Unit) of
+        ok ->
+            safe_delete_socket(Path),
+            {ok, S#st{pid = undefined, os_pid = undefined, detached = false,
+                      systemd_unit = undefined, last_error = undefined}};
+        {error, Reason} -> {{error, Reason}, S#st{last_error = Reason}}
+    end;
 stop_mpv(S = #st{detached = true}) ->
     stop_detached_mpv(S);
 stop_mpv(S = #st{os_pid = undefined, path = Path}) ->
@@ -858,6 +894,18 @@ fallback_mpv_ipc_call(Function, Args) ->
     end.
 
 adopt_external_mpv(Path, S) ->
+    Owner = case erm_mpv_service:enabled() of
+        true -> erm_mpv_service:owner(Path);
+        false -> not_running
+    end,
+    case Owner of
+        {ok, Unit, OsPid} ->
+            S#st{path = Path, pid = undefined, os_pid = OsPid, detached = true,
+                  systemd_unit = Unit, last_error = undefined};
+        _ -> adopt_legacy_mpv(Path, S)
+    end.
+
+adopt_legacy_mpv(Path, S) ->
     case pidfile_status(Path) of
         OsPid when is_integer(OsPid) ->
             ?LOG_INFO(
@@ -870,6 +918,7 @@ adopt_external_mpv(Path, S) ->
                 pid = undefined,
                 os_pid = OsPid,
                 detached = true,
+                systemd_unit = undefined,
                 last_error = undefined
             };
         _ ->
@@ -878,6 +927,7 @@ adopt_external_mpv(Path, S) ->
                 pid = undefined,
                 os_pid = undefined,
                 detached = false,
+                systemd_unit = undefined,
                 last_error = undefined
             }
     end.
@@ -1077,6 +1127,11 @@ wait_for_down(OsPid, Pid, Timeout) ->
         timeout
     end.
 
+managed_alive(#st{systemd_unit = Unit, path = Path}) when Unit =/= undefined ->
+    case erm_mpv_service:owner(Path) of
+        {ok, Unit, _Pid} -> true;
+        _ -> false
+    end;
 managed_alive(#st{detached = true, os_pid = OsPid}) when is_integer(OsPid) ->
     os_pid_alive(OsPid);
 managed_alive(#st{detached = true, path = Path}) ->

@@ -20,6 +20,7 @@
     ensure_tmux_terminal/1,
     ensure_tmux_terminal/2,
     window_exists/2,
+    terminal_exists/2,
     launch_st_tmux/1
 ]).
 -export([test/0]).
@@ -115,6 +116,13 @@ ensure_tmux_terminal(Pid, Name0) ->
 window_exists(Pid, Name0) ->
     Name = to_list(Name0),
     gen_server:call(Pid, {window_exists, Name}).
+
+%% Managed terminal identity survives title changes and tmux switch-client.
+%% Keep the general window/title lookup separate for existing callers.
+terminal_exists(Pid, Name0) ->
+    Name = to_list(Name0),
+    gen_server:call(Pid, {terminal_exists, Name}).
+
 start_link(Context) ->
     case lookup_monitor() of
         Existing when is_pid(Existing) -> link(Existing), {ok, Existing};
@@ -131,6 +139,9 @@ handle_call({ensure_tmux_terminal, Name}, _From, S) ->
 handle_call({window_exists, Name}, _From, S) ->
     Clients = refresh_clients(),
     {reply, client_exists(Name, Clients), S#state{clients = Clients}};
+handle_call({terminal_exists, Name}, _From, S) ->
+    Clients = refresh_clients(),
+    {reply, terminal_client_exists(Name, Clients), S#state{clients = Clients}};
 handle_call(refresh_clients, _From, S) ->
     Clients = refresh_clients(),
     {reply, {ok, Clients}, S#state{clients = Clients}};
@@ -335,14 +346,37 @@ client_exists(Name, Clients) ->
     Needle = string:lowercase(to_list(Name)),
     lists:any(
         fun({_WinId, Client}) ->
-            lists:any(fun(Value) -> string:lowercase(Value) =:= Needle end,
+            lists:any(fun(Value) -> string:lowercase(string:trim(Value)) =:= Needle end,
                       [maps:get(title, Client, ""), maps:get(class, Client, ""),
                        maps:get(instance, Client, "")])
         end,
         maps:to_list(Clients)
     ).
+
+terminal_client_exists(Name, Clients) ->
+    lists:any(fun(Client) -> terminal_identity(Name, Client) end,
+              maps:values(Clients)).
+
+terminal_identity(Name, Client) ->
+    Class = maps:get(class, Client, ""),
+    Instance = maps:get(instance, Client, ""),
+    %% Both ERM launch paths set class=Name. Older terminals may instead use
+    %% a generic terminal class and a named instance. A mutable title never
+    %% identifies a managed workspace, and case-distinct tmux names differ.
+    Class =:= Name orelse
+        (Instance =:= Name andalso
+         lists:member(string:lowercase(Class), ["st", "xterm", "uxterm"])).
+
 refresh_clients() ->
-    Ids0 = string:tokens(os:cmd("herbstclient list_clients 2>/dev/null"), "\n\r"),
+    %% list_clients without a tag only lists the currently focused tag. A
+    %% managed terminal on any other tag must still count as present, or the
+    %% workspace initializer keeps retrying after a successful launch.
+    %% Enumerate the global clients object, excluding its focus alias.
+    Output = os:cmd("herbstclient foreach C clients. "
+                    "'--filter-name=0x[0-9a-fA-F]+' echo C 2>/dev/null"),
+    Ids = lists:usort([WinId || Object <- string:tokens(Output, "\n\r"),
+        {match, [WinId]} <- [re:run(string:trim(Object),
+            "^clients\\.(0x[0-9a-fA-F]+)$", [{capture, [1], list}])]]),
     lists:foldl(
         fun(WinId, Acc) ->
             case read_client_safe(WinId) of
@@ -353,7 +387,7 @@ refresh_clients() ->
             end
         end,
         #{},
-        Ids0
+        Ids
     ).
 
 read_client_safe(WinId) ->
@@ -377,7 +411,13 @@ read_client(WinId) ->
 
 hc_attr(PathIo) ->
     Cmd = lists:flatten(["herbstclient attr ", PathIo, " 2>/dev/null"]),
-    string:trim(os:cmd(Cmd)).
+    Output = os:cmd(Cmd),
+    %% WM_CLASS is an identity, so preserve valid spaces in workspace names.
+    %% Remove only the newline herbstclient adds to the attribute value.
+    case lists:reverse(Output) of
+        [$\n | Value] -> lists:reverse(Value);
+        _ -> Output
+    end.
 maybe_start_pending_windows(S = #state{pending_windows = []}) ->
     S;
 maybe_start_pending_windows(S = #state{pending_windows = Names}) ->
@@ -385,7 +425,7 @@ maybe_start_pending_windows(S = #state{pending_windows = Names}) ->
     {Pending, S1} = lists:foldl(fun(Name, {Failed, Acc}) ->
         case ensure_terminal(Name, Acc) of
             {ok, Next} ->
-                case client_exists(Name, Next#state.clients) of
+                case terminal_client_exists(Name, Next#state.clients) of
                     true -> {Failed, Next};
                     false -> {[Name | Failed], Next}
                 end;
@@ -405,7 +445,7 @@ ensure_terminal(Name, S = #state{launching = Launching}) ->
     InFlight = Until > Now orelse
         (is_port(LaunchPort) andalso erlang:port_info(LaunchPort) =/= undefined),
     S1 = S#state{clients = Clients},
-    case client_exists(Name, Clients) orelse InFlight of
+    case terminal_client_exists(Name, Clients) orelse InFlight of
         true -> {ok, S1};
         false ->
             case launch_st_tmux_port(Name) of
@@ -436,12 +476,21 @@ launch_st_tmux_port(Name0) ->
     end.
 
 launch_terminal(Name, Opts, Env) ->
+    case terminal_helper(Opts) of
+        {ok, Helper} -> launch_terminal(Name, Opts, Env, Helper);
+        Error -> Error
+    end.
+
+launch_terminal(Name, Opts, Env, Helper) ->
     Server = maps:get(outer_server, Opts),
     case tmux_py:start(Server, Name, Opts#{detached => true}) of
         {ok, Ctl} ->
             try
                 TerminalOpts = Opts#{environment => Env,
-                    terminal_args => terminal_window_args(Name, Opts) ++
+                    terminal_path => Helper,
+                    terminal_args => ["--exec-terminal", Name, "--",
+                                      to_list(maps:get(terminal_path, Opts))] ++
+                                     terminal_window_args(Name, Opts) ++
                                      maps:get(terminal_args, Opts)},
                 case tmux_py:attach(Server, Name, TerminalOpts) of
                     {ok, Port} when is_port(Port) -> {ok, Port};
@@ -450,13 +499,28 @@ launch_terminal(Name, Opts, Env) ->
             after tmux_control:stop(Ctl) end;
         Error -> Error
     end.
+
+terminal_helper(Opts) ->
+    Path = case maps:find(terminal_helper_path, Opts) of
+        {ok, Custom} -> to_list(Custom);
+        error ->
+            case code:priv_dir(erm) of
+                {error, _} -> undefined;
+                Priv -> filename:join([Priv, "herbstluftwm", "bin", "term.sh"])
+            end
+    end,
+    case Path =/= undefined andalso filelib:is_regular(Path) of
+        true -> {ok, Path};
+        false -> {error, terminal_helper_unavailable}
+    end.
+
 terminal_window_args(Name, Opts) ->
     case filename:basename(to_list(maps:get(terminal_path, Opts))) of
-        "xterm" -> ["-fa", "Hack", "-fs", "12", "-T", Name,
+        "xterm" -> ["-tn", "xterm-256color", "-fa", "Hack", "-fs", "12", "-T", Name,
                     "-name", Name, "-class", Name];
-        "uxterm" -> ["-fa", "Hack", "-fs", "12", "-T", Name,
+        "uxterm" -> ["-tn", "xterm-256color", "-fa", "Hack", "-fs", "12", "-T", Name,
                      "-name", Name, "-class", Name];
-        _ -> ["-f", "Hack:size=12", "-T", Name, "-t", Name, "-c", Name]
+        _ -> ["-f", "Hack:size=12", "-T", Name, "-t", Name, "-c", Name, "-n", Name]
     end.
 
 to_list(B) when is_binary(B) -> unicode:characters_to_list(B);

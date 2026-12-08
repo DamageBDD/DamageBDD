@@ -1,0 +1,50 @@
+#!/bin/sh
+# Compatibility adapter for ERM's rebar3_pkg invocations only. Resolve and
+# export ERM_PKG_REAL_FPM in build.sh before prepending this directory to PATH.
+set -eu
+case "${ERM_PKG_REAL_FPM:-}" in
+    /*) ;;
+    *) echo 'Run the ERM FPM adapter through packaging/userspace/build.sh.' >&2; exit 69 ;;
+esac
+[ -x "$ERM_PKG_REAL_FPM" ] || { printf 'FPM is not executable: %s\n' "$ERM_PKG_REAL_FPM" >&2; exit 69; }
+[ "$(readlink -f -- "$ERM_PKG_REAL_FPM")" != "$(readlink -f -- "$0")" ] || {
+    echo 'The ERM FPM adapter cannot delegate to itself.' >&2
+    exit 69
+}
+
+target=
+after_install=
+after_upgrade=no
+value_for=
+for argument do
+    if [ -n "$value_for" ]; then
+        case "$value_for" in
+            target) target=$argument ;;
+            after_install) after_install=$argument ;;
+        esac
+        value_for=
+        continue
+    fi
+    case "$argument" in
+        --) break ;;
+        -t|--output-type) value_for=target ;;
+        --output-type=*) target=${argument#*=} ;;
+        --after-install) value_for=after_install ;;
+        --after-install=*) after_install=${argument#*=} ;;
+        --after-upgrade) after_upgrade=yes; value_for=ignore ;;
+        --after-upgrade=*) after_upgrade=yes ;;
+        # These are the other value-bearing options emitted by rebar3_pkg.
+        # Their values must not be mistaken for lifecycle/output options.
+        -s|--input-type|-n|--name|-v|--version|-a|--architecture|-p|--package|\
+        --maintainer|--license|--url|--description|--depends|\
+        --before-install|--before-remove|--after-remove)
+            value_for=ignore ;;
+    esac
+done
+
+if [ "$target" = pacman ] && [ -n "$after_install" ] && [ "$after_upgrade" = no ]; then
+    # Prepend options: FPM stops parsing options at the first payload operand.
+    # An explicit future plugin after-upgrade choice is always preserved.
+    exec "$ERM_PKG_REAL_FPM" --after-upgrade "$after_install" "$@"
+fi
+exec "$ERM_PKG_REAL_FPM" "$@"

@@ -29,8 +29,41 @@ fi
 # Keybindings
 ###############################################################################
 
-# Core
-hc keybind "$Mod-Shift-q" quit
+# XKB's Terminate_Server action bypasses the WM and any confirmation prompt.
+# Remove only its standard Ctrl+Alt+Backspace option in this X session. Keep
+# every other option, and let setxkbmap retain the current rules/model/layout.
+# No system keyboard configuration is written and no environment text is eval'd.
+erm_prepare_quit_key() {
+    local query key value option remove_terminate=0
+    local -a options retained=() args=(-option '')
+    exists setxkbmap || return 1
+    query=$(LC_ALL=C setxkbmap -query) || return 1
+    while IFS=: read -r key value; do
+        [[ $key == options ]] || continue
+        IFS=, read -r -a options <<< "$value"
+        for option in "${options[@]}"; do
+            option=${option#"${option%%[![:space:]]*}"}
+            option=${option%"${option##*[![:space:]]}"}
+            [[ -n $option ]] || continue
+            if [[ $option == terminate:ctrl_alt_bksp ]]; then
+                remove_terminate=1
+            else
+                retained+=("$option")
+            fi
+        done
+    done <<< "$query"
+    [[ $remove_terminate == 1 ]] || return 0
+    for option in "${retained[@]}"; do args+=(-option "$option"); done
+    setxkbmap "${args[@]}"
+}
+
+# Core. Both exit shortcuts choose Cancel, restart ERM, or quit the session.
+hc keybind "$Mod-Shift-q" spawn "$HLWM_BIN/session-menu"
+if erm_prepare_quit_key; then
+    hc keybind Control-Mod1-BackSpace spawn "$HLWM_BIN/session-menu"
+else
+    printf 'HLWM: could not prepare Ctrl+Alt+Backspace; an existing X-server termination action may remain. Check setxkbmap -query; use %s for the ERM session menu.\n' "$Mod-Shift-q" >&2
+fi
 hc keybind "$Mod-Shift-r" reload
 hc keybind "$Mod-q" close
 hc keybind "$Mod-Shift-Escape" spawn xkill
@@ -40,8 +73,9 @@ if exists flameshot || exists maim; then
     hc keybind "$Mod-Shift-c" spawn "$HLWM_BIN/screenshot.sh"
 fi
 
-# Terminal
-hc keybind "$Mod-Return" spawn st -f "$TOUCH_TERM_FONT"
+# Keep a plain terminal available while the ERM/tmux service is starting or
+# unavailable. Use the same st/xterm choice as the named terminal hotkeys.
+hc keybind "$Mod-Return" spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/term.sh" --plain
 
 # Window index daemon is started after unlocking; menus use its cache.
 if exists rofi; then

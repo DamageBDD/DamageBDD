@@ -10,6 +10,14 @@ They check fixed roles, private cookie homes, release path validation, cleaned
 boot hooks and yamerl preloading in the embedded user release. Erlang/escript
 are required for staging cases.
 
+The staging cases also exercise restrictive build umasks and cached payload
+modes, generation of the public-directory manifest, coverage of both staged
+hook directories, UTF-8/space-containing paths, and repeated staging. Symlink
+aliases are excluded from the directory manifest, the root entry is always
+first, and a manifest symlink cannot overwrite another release file. The
+installed-directory upgrade migration is exercised separately by
+`../packaging_install_isolated/test_setup.py`.
+
 Run the managed-display tests from the repository root with Erlang on `PATH`:
 
 ```sh
@@ -40,3 +48,9 @@ behavior. No distribution connection or EPMD process is opened.
 
 Neither suite authenticates a user or runs a real Xorg/systemd graphical
 session. Hardware/PAM/login smoke testing remains a separate host check.
+
+## Tmux staging requirements
+
+Staging requires the complete inner/outer/common tmux configuration and default
+workspace YAML, plus an executable `priv/bin/erm_tmux_server`. Missing or
+nonexecutable server ownership helpers fail before desktop launchers are staged.

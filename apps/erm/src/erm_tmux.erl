@@ -30,29 +30,41 @@ init([]) ->
     process_flag(trap_exit, true),
     self() ! reconcile,
     {ok, #{phase => waiting, job => undefined, timer => undefined, resync => false,
+           resume => undefined, job_options => undefined,
            outer_sessions => [], inner_sessions => [], pending_terminals => [],
            last_error => undefined}}.
 handle_call(status, _From, S) ->
-    {reply, maps:without([job, timer, resync], S), S};
+    {reply, maps:without([job, timer, resync, resume, job_options], S), S};
 handle_call(_, _From, S) -> {reply, {error, bad_request}, S}.
 handle_cast(sync, S) ->
     %% A running job holds a config snapshot: retain a request to reload it.
     case maps:get(job, S) of
-        undefined -> self() ! reconcile, {noreply, S};
-        _ -> {noreply, S#{resync => true}}
+        undefined -> self() ! reconcile, {noreply, S#{resume => undefined}};
+        _ -> {noreply, S#{resync => true, resume => undefined}}
     end;
 handle_cast(_, S) -> {noreply, S}.
 handle_info(reconcile, S = #{job := undefined}) ->
     cancel(maps:get(timer, S)),
     Parent = self(), Ref = make_ref(), Opts = options(),
-    {Pid, Mon} = spawn_opt(fun() -> Parent ! {result, Ref, run(Opts)} end, [monitor, link]),
+    Resume = case maps:get(resume, S, undefined) of
+        #{options := Opts} = Cached -> Cached;
+        _ -> undefined
+    end,
+    {Pid, Mon} = spawn_opt(fun() ->
+        {Result, NextResume} = run(Opts, Resume),
+        Parent ! {result, Ref, Result, NextResume}
+    end, [monitor, link]),
     Deadline = erlang:send_after(interval(init_timeout_ms, Opts, 60000), self(), {deadline, Ref}),
     {noreply, S#{phase => initializing, timer => undefined,
+                 resume => Resume, job_options => Opts,
                  job => {Ref, Pid, Mon, Deadline}}};
 handle_info(reconcile, S) -> {noreply, S};
-handle_info({result, Ref, Result}, S = #{job := {Ref, _Pid, Mon, Deadline}}) ->
+handle_info({result, Ref, Result, Resume}, S = #{job := {Ref, _Pid, Mon, Deadline}}) ->
     cancel(Deadline), erlang:demonitor(Mon, [flush]),
-    {noreply, completed(Result, S#{job => undefined})};
+    {noreply, completed(Result, S#{job => undefined, resume => Resume})};
+%% An initializer started before a code upgrade uses the original envelope.
+handle_info({result, Ref, Result}, S) ->
+    handle_info({result, Ref, Result, undefined}, S);
 handle_info({deadline, Ref}, S = #{job := {Ref, Pid, Mon, _}}) ->
     exit(Pid, kill), erlang:demonitor(Mon, [flush]),
     {noreply, completed({error, initialization_timeout}, S#{job => undefined})};
@@ -69,14 +81,14 @@ terminate(_, S) ->
     ok.
 code_change(_, S, _) -> {ok, S}.
 
-run(Opts) ->
+run(Opts, Resume) ->
     try
         case run_decision(Opts) of
-            disabled -> disabled;
-            {error, _} = Error -> Error;
-            run -> initialize(Opts)
+            disabled -> {disabled, undefined};
+            {error, _} = Error -> {Error, undefined};
+            run -> initialize(Opts, Resume)
         end
-    catch Class:Reason -> {error, {Class, Reason}} end.
+    catch Class:Reason -> {{error, {Class, Reason}}, Resume} end.
 
 run_decision(Opts) ->
     Dm = as_map(application:get_env(erm, display_manager, #{})),
@@ -96,21 +108,58 @@ run_decision(Opts) ->
         _ -> {error, invalid_enabled_option}
     end.
 
-initialize(Opts) ->
+initialize(Opts, Resume) ->
     Environment = ready_environment(Opts),
     NeedsDesktop = maps:get(enabled, Opts) =:= auto orelse managed_session(),
     case {NeedsDesktop, Environment} of
-        {true, {error, Reason}} -> {error, Reason};
+        {true, {error, Reason}} -> {{error, Reason}, Resume};
         _ ->
             InitOpts = case Environment of
                 {ok, Env} -> Opts#{environment => Env};
                 _ -> Opts#{environment => [{"DISPLAY", false}, {"XAUTHORITY", false}]}
             end,
-            case tmux_py:initialize(InitOpts) of
-                {ok, Plan} -> launch(Plan, Opts, Environment);
-                Error -> Error
+            %% A delayed graphical terminal must not replay workspace setup:
+            %% that attaches management clients and rewrites session options.
+            %% Reuse only a plan built with this config and validated display.
+            case Resume of
+                #{init_options := InitOpts, plan := Plan} ->
+                    resume_launch(Plan, Opts, InitOpts, Environment);
+                _ ->
+                    case tmux_py:initialize(InitOpts) of
+                        {ok, Plan} ->
+                            Pending = case maps:get(launch_terminals, Opts) of
+                                false -> [];
+                                true -> maps:get(outer_sessions, Plan)
+                            end,
+                            resume_launch(Plan#{pending_terminals => Pending},
+                                          Opts, InitOpts, Environment);
+                        Error -> {Error, undefined}
+                    end
             end
     end.
+
+resume_launch(Plan, Opts, InitOpts, Environment) ->
+    Console = case maps:get(console, Plan, undefined) of
+        undefined -> ensure_console(Plan, InitOpts);
+        #{phase := waiting} -> ensure_console(Plan, InitOpts);
+        Info -> Info
+    end,
+    ConsolePlan = Plan#{console => Console},
+    Resume = #{options => Opts, init_options => InitOpts, plan => ConsolePlan},
+    try
+        Result = launch(ConsolePlan, Opts, Environment),
+        NextPlan = case Result of
+            {ready, P} -> P;
+            {pending, P, _} -> P
+        end,
+        {Result, Resume#{plan => NextPlan}}
+    catch Class:Reason -> {{error, {Class, Reason}}, Resume} end.
+
+ensure_console(Plan, Opts) ->
+    try tmux_py:ensure_console(Plan, Opts) of
+        {ok, Info} -> Info;
+        {error, Why} -> #{phase => waiting, last_error => Why}
+    catch Class:Reason -> #{phase => waiting, last_error => {Class, Reason}} end.
 
 %% Refresh rather than trust a stale DISPLAY inherited before X login.
 %% Managed logins additionally require this login's autostart nonce: an X
@@ -168,11 +217,12 @@ prepare_launch(Plan, Opts, {ok, Env}) ->
     end.
 launch_terminals(Plan, #{launch_terminals := false}) -> {ready, Plan};
 launch_terminals(Plan, _Opts) ->
-    Names = maps:get(outer_sessions, Plan),
+    Names = maps:get(pending_terminals, Plan, maps:get(outer_sessions, Plan)),
     Failed = [{N, E} || N <- Names, E <- [ensure_terminal(N)], E =/= ok],
+    Next = Plan#{pending_terminals => [N || {N, _} <- Failed]},
     case Failed of
-        [] -> {ready, Plan};
-        _ -> {pending, Plan, {terminal_launch_failed, Failed}}
+        [] -> {ready, Next};
+        _ -> {pending, Next, {terminal_launch_failed, Failed}}
     end.
 
 %% Native WM hotkeys attach to the very same endpoints selected by Erlang.
@@ -203,14 +253,16 @@ publish_values([{Name, Value} | Rest], Env) ->
     end.
 
 ensure_terminal(Name) ->
-    case hlwm_events:ensure_tmux_terminal(Name) of
-        ok ->
-            case hlwm_events:window_exists(hlwm_events:get_or_start(#{}), Name) of
-                true -> ok;
-                false -> {error, terminal_starting}
-            end;
-        Error -> Error
-    end.
+    try
+        case hlwm_events:ensure_tmux_terminal(Name) of
+            ok ->
+                case hlwm_events:terminal_exists(hlwm_events:get_or_start(#{}), Name) of
+                    true -> ok;
+                    false -> {error, terminal_starting}
+                end;
+            Error -> Error
+        end
+    catch Class:Reason -> {error, {Class, Reason}} end.
 
 wm_ready(Env) ->
     case wm_command(Env, ["list_clients"]) of {ok, _} -> ok; Error -> Error end.
@@ -238,16 +290,30 @@ wait_wm(Port, Until, Output) ->
     end.
 
 completed(Result, S) ->
-    Next = finish(Result, S),
-    case maps:get(resync, Next) of
-        true -> self() ! reconcile, Next#{resync => false};
+    JobOptions = maps:get(job_options, S, undefined),
+    Reload = maps:get(resync, S) orelse
+        (JobOptions =/= undefined andalso JobOptions =/= options()),
+    Next = finish(Result, S#{job_options => undefined}),
+    log_transition(S, Next),
+    case Reload of
+        true ->
+            cancel(maps:get(timer, Next)),
+            self() ! reconcile,
+            Next#{resync => false, resume => undefined, timer => undefined};
         false -> Next
     end.
-finish(disabled, S) -> S#{phase => disabled, last_error => undefined};
-finish({ready, Plan}, S) -> maps:merge(S, Plan#{phase => ready,
-    pending_terminals => [], last_error => undefined});
+finish(disabled, S) -> S#{phase => disabled, pending_terminals => [],
+                         resume => undefined, last_error => undefined};
+finish({ready, Plan}, S) ->
+    Ready = maps:merge(S, Plan#{phase => ready, pending_terminals => [], last_error => undefined}),
+    case maps:get(console, Plan, #{phase => disabled}) of
+        #{phase := waiting, last_error := Reason} ->
+            retry(Ready#{phase => waiting, last_error => {console_not_ready, Reason}});
+        _ -> Ready
+    end;
 finish({pending, Plan, Reason}, S) -> retry(maps:merge(S, Plan#{phase => waiting,
-    pending_terminals => maps:get(outer_sessions, Plan), last_error => Reason}));
+    pending_terminals => maps:get(pending_terminals, Plan, maps:get(outer_sessions, Plan)),
+    last_error => Reason}));
 finish({error, Reason}, S) -> retry(S#{phase => waiting, last_error => Reason}).
 retry(S) ->
     Timer = erlang:send_after(interval(retry_ms, options(), 5000), self(), reconcile),
@@ -262,3 +328,44 @@ cancel(Timer) -> erlang:cancel_timer(Timer), ok.
 as_map(M) when is_map(M) -> M;
 as_map(L) when is_list(L) -> maps:from_list(L);
 as_map(_) -> #{}.
+
+%% A managed hotkey cannot attach until this worker publishes the endpoints.
+%% Report why it is waiting, once per changed failure, in the runtime logs.
+log_transition(S, Next) ->
+    Previous = maps:get(last_error, S),
+    case maps:get(last_error, Next) of
+        Previous -> ok;
+        undefined ->
+            case maps:get(phase, Next) of
+                ready -> logger:info("ERM tmux workspaces are ready again.");
+                _ -> ok
+            end;
+        Reason ->
+            logger:warning("ERM tmux workspace setup is waiting (~tp); retrying. "
+                           "See erm_tmux:status() for details.", [log_reason(Reason)])
+    end.
+
+%% Errors may contain YAML commands, environment values or subprocess output.
+%% Keep only reason tags and exit codes; detailed state remains available locally.
+log_reason({workspace_initialization_failed, #{cause := Cause}}) ->
+    {workspace_initialization_failed, log_reason(Cause)};
+log_reason(#{cause := Cause}) -> log_reason(Cause);
+log_reason({terminal_launch_failed, Failures}) when is_list(Failures) ->
+    {terminal_launch_failed, lists:usort([log_reason(Cause) || {_, Cause} <- Failures])};
+log_reason({tmux_server_owner_failed, _Unit, Cause}) ->
+    {tmux_server_owner_failed, log_reason(Cause)};
+log_reason({tmux_command_failed, Cause, _Output}) ->
+    {tmux_command_failed, log_reason(Cause)};
+log_reason({startup_failed, Cause, _Output}) ->
+    {startup_failed, log_reason(Cause)};
+log_reason({tmux_exit, Status}) when is_integer(Status) -> {tmux_exit, Status};
+log_reason({exit_status, Status, _Output}) when is_integer(Status) -> {exit_status, Status};
+log_reason({wm_unavailable, Status}) when is_integer(Status) -> {wm_unavailable, Status};
+log_reason({Tag, Cause}) when Tag =:= error; Tag =:= exit; Tag =:= throw;
+                              Tag =:= initializer_exit; Tag =:= console_not_ready;
+                              Tag =:= control_start_failed; Tag =:= tmux_command_failed ->
+    {Tag, log_reason(Cause)};
+log_reason(Reason) when is_atom(Reason) -> Reason;
+log_reason(Reason) when is_tuple(Reason), tuple_size(Reason) > 0,
+                        is_atom(element(1, Reason)) -> element(1, Reason);
+log_reason(_) -> unknown_error.

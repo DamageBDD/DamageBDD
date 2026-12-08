@@ -1,0 +1,120 @@
+-module(erm_mpv_service_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+ownership_test_() ->
+    {foreach, fun setup/0, fun cleanup/1,
+     [fun exact_user_service_gate/0,
+      fun starts_in_independent_graphical_service/0,
+      fun live_owner_is_adopted_without_restart/0,
+      fun pending_start_is_preserved/0,
+      fun manager_failure_does_not_launch/0,
+      fun launch_failure_has_no_process_fallback/0,
+      fun concurrent_launch_is_adopted/0,
+      fun failed_collected_unit_can_be_started_again/0,
+      fun stop_uses_owned_unit/0,
+      fun malformed_probe_cannot_authorize_launch/0]}.
+
+setup() ->
+    erm_dm_ops:reset(),
+    Names = ["ERM_USER_SERVICE", "ERM_USER_LAUNCHER", "ERM_USER_RUNTIME_DIR",
+             "HOME", "PULSE_SERVER"],
+    Saved = [{N, os:getenv(N)} || N <- Names],
+    os:putenv("ERM_USER_SERVICE", "1"),
+    os:putenv("ERM_USER_LAUNCHER", "/opt/erm-user/bin/erm-user"),
+    os:putenv("ERM_USER_RUNTIME_DIR", "/run/user/1000/erm-user"),
+    os:putenv("HOME", "/home/media user"),
+    os:unsetenv("PULSE_SERVER"),
+    Saved.
+
+cleanup(Saved) ->
+    lists:foreach(fun
+        ({Name, false}) -> os:unsetenv(Name);
+        ({Name, Value}) -> os:putenv(Name, Value)
+    end, Saved),
+    persistent_term:erase(erm_dm_ops).
+
+path() -> "/run/user/1000/erm/mpv.sock".
+cmd() -> ["/usr/bin/mpv", "--idle=yes", "--input-ipc-server=" ++ path()].
+
+exact_user_service_gate() ->
+    ?assertEqual(true, erm_mpv_service:enabled()),
+    os:putenv("ERM_USER_SERVICE", "true"),
+    ?assertEqual(false, erm_mpv_service:enabled()),
+    os:putenv("ERM_USER_SERVICE", "1"),
+    os:unsetenv("ERM_USER_LAUNCHER"),
+    ?assertEqual(false, erm_mpv_service:enabled()),
+    os:putenv("ERM_USER_LAUNCHER", "relative/erm-user"),
+    ?assertEqual(false, erm_mpv_service:enabled()),
+    ?assertEqual([], erm_dm_ops:calls()).
+
+starts_in_independent_graphical_service() ->
+    Path = "/run/user/1000/erm/$literal path.sock",
+    {ok, Unit, 4567} = erm_mpv_service:ensure(Path,
+        ["/usr/bin/mpv", "--input-ipc-server=" ++ Path]),
+    ?assertNotEqual(Unit, erm_mpv_service:unit(path())),
+    [{"systemd-run", Args, _}] = launches(),
+    ?assert(lists:member("--property=PartOf=graphical-session.target", Args)),
+    ?assert(lists:member("--property=Type=exec", Args)),
+    ?assert(lists:member("--property=KillMode=control-group", Args)),
+    ?assert(lists:member("--property=UMask=0077", Args)),
+    ?assert(lists:member("--setenv=HOME=/home/media user", Args)),
+    ?assert(lists:member("--unit=" ++ Unit, Args)),
+    ?assertEqual(["--", "/usr/bin/mpv", "--input-ipc-server=/run/user/1000/erm/$$literal path.sock"],
+        lists:dropwhile(fun(A) -> A =/= "--" end, Args)),
+    ?assertNot(lists:any(fun(A) -> string:find(A, "PartOf=erm-user") =/= nomatch end, Args)),
+    [Unset] = [A || A <- Args, lists:prefix("--property=UnsetEnvironment=", A)],
+    ?assertNotEqual(nomatch, string:find(Unset, "PULSE_SERVER")),
+    ?assertNotEqual(nomatch, string:find(Unset, "ERM_USER_COOKIE_HOME")).
+
+live_owner_is_adopted_without_restart() ->
+    erm_dm_ops:put(state, active),
+    {ok, Unit, 4567} = erm_mpv_service:ensure(path(), cmd()),
+    ?assertEqual({ok, Unit, 4567}, erm_mpv_service:owner(path())),
+    ?assertEqual([], launches()).
+
+pending_start_is_preserved() ->
+    erm_dm_ops:put(state, activating),
+    ?assertMatch({ok, _, undefined}, erm_mpv_service:ensure(path(), cmd())),
+    ?assertEqual([], launches()).
+
+manager_failure_does_not_launch() ->
+    erm_dm_ops:put(state, unavailable),
+    ?assertMatch({error, {mpv_user_manager_unavailable, _, _}},
+        erm_mpv_service:ensure(path(), cmd())),
+    ?assertEqual([], launches()).
+
+launch_failure_has_no_process_fallback() ->
+    erm_dm_ops:put(start_result, failed),
+    ?assertMatch({error, {mpv_unit_start_failed, _, _}},
+        erm_mpv_service:ensure(path(), cmd())),
+    ?assertEqual(1, length(launches())),
+    ?assert(lists:all(fun({Name, _, _}) ->
+        Name =:= "systemctl" orelse Name =:= "systemd-run"
+    end, erm_dm_ops:calls())).
+
+concurrent_launch_is_adopted() ->
+    erm_dm_ops:put(start_result, concurrent),
+    ?assertMatch({ok, _, 4567}, erm_mpv_service:ensure(path(), cmd())),
+    ?assertEqual(1, length(launches())).
+
+failed_collected_unit_can_be_started_again() ->
+    erm_dm_ops:put(state, failed),
+    ?assertMatch({ok, _, 4567}, erm_mpv_service:ensure(path(), cmd())),
+    Calls = erm_dm_ops:calls(),
+    ?assertMatch([{"systemctl", ["--user", "show" | _], _},
+                  {"systemctl", ["--user", "reset-failed", "--", _], _},
+                  {"systemd-run", _, _} | _], Calls).
+
+stop_uses_owned_unit() ->
+    Unit = erm_mpv_service:unit(path()),
+    ok = erm_mpv_service:stop(Unit),
+    ?assertEqual([{"systemctl", ["--user", "stop", "--", Unit], 8000}],
+        erm_dm_ops:calls()).
+
+malformed_probe_cannot_authorize_launch() ->
+    erm_dm_ops:put(state, malformed),
+    ?assertMatch({error, {mpv_user_manager_unavailable, _, _}},
+        erm_mpv_service:ensure(path(), cmd())),
+    ?assertEqual([], launches()).
+
+launches() -> [Call || Call = {"systemd-run", _, _} <- erm_dm_ops:calls()].

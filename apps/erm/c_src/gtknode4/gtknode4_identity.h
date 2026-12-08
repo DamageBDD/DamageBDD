@@ -6,7 +6,7 @@
 #include <string.h>
 
 /* ei_connect_init derives its host from gethostname(), ignoring --name's
- * explicit loopback host. Honour the isolated greeter identity in the actual
+ * explicit loopback host. Honour the isolated desktop/greeter identity in the actual
  * distribution handshake, not only in the hello message. Other modes retain
  * their existing identity behaviour. */
 static inline int gn4_connect_identity(ei_cnode *ec, const char *node_name,

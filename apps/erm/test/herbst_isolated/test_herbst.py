@@ -90,7 +90,7 @@ class ManagedDesktopTests(unittest.TestCase):
         shutil.copytree(ASSETS, self.config)
         self.home = self.root / 'home'
         self.home.mkdir()
-        for name in ('bash', 'dirname', 'tr', 'uname', 'hostname'):
+        for name in ('bash', 'dirname', 'tr', 'uname', 'hostname', 'env'):
             (self.bin / name).symlink_to(shutil.which(name))
         self.write_program(self.bin / 'herbstclient', '''
 import json, os, sys
@@ -98,8 +98,15 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\\n')
 if sys.argv[1:2] == ['list_monitors']:
     print('0: 1920x1080+0+0 with tag "1"')
+if sys.argv[1:2] == ['focus_monitor'] and os.environ.get('ERM_TEST_SINGLE_MONITOR') == '1':
+    if sys.argv[2] != '0':
+        sys.exit(1)
+if sys.argv[1:2] == ['list_clients']:
+    print(os.environ.get('ERM_TEST_CLIENTS', ''), end='')
 if sys.argv[1:2] == ['getenv']:
-    value = os.environ.get('ERM_TEST_SOCKET', '')
+    values = {'ERM_TMUX_OUTER_SOCKET': os.environ.get('ERM_TEST_SOCKET', ''),
+              'ERM_TMUX_PATH': os.environ.get('ERM_TEST_TMUX_PATH', '')}
+    value = values.get(sys.argv[2], '')
     if value:
         print(value)
     else:
@@ -118,6 +125,24 @@ if sys.argv[1] == 'resolve':
     for key in ('DISPLAY', 'XAUTHORITY'):
         print('export %s=%s' % (key, shlex.quote(os.environ[key])))
 ''')
+        self.write_program(self.bin / 'setxkbmap', '''
+import json, os, sys
+from pathlib import Path
+with open(os.environ['ERM_TEST_LOG'], 'a') as f:
+    f.write(json.dumps(['setxkbmap'] + sys.argv[1:]) + '\\n')
+state = Path(os.environ['ERM_TEST_LOG']).with_name('xkb-options')
+if sys.argv[1:] == ['-query']:
+    if os.environ.get('ERM_TEST_XKB_QUERY_FAIL') == '1':
+        sys.exit(1)
+    options = state.read_text() if state.exists() else os.environ.get('ERM_TEST_XKB_OPTIONS', '')
+    print('rules:      evdev\\nmodel:      pc105\\nlayout:     us,ru\\nvariant:    ,phonetic\\noptions:    ' + options)
+else:
+    if os.environ.get('ERM_TEST_XKB_APPLY_FAIL') == '1':
+        sys.exit(1)
+    assert sys.argv[1:3] == ['-option', '']
+    assert all(arg == '-option' for arg in sys.argv[3::2])
+    state.write_text(','.join(sys.argv[4::2]))
+''')
         for name in ('80-session', '90-services'):
             (self.config / 'conf.d' / (name + '.sh')).write_text('hc emit_hook test_optional_services\n')
 
@@ -134,6 +159,149 @@ if sys.argv[1] == 'resolve':
     def run_autostart(self):
         return subprocess.run([str(self.config / 'autostart')], env=self.env, capture_output=True,
                               text=True, timeout=15)
+
+    def invoke_binding(self, key):
+        result = self.run_autostart()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        binding = next(row for row in self.commands() if row[:2] == ['keybind', key])
+        self.assertEqual(binding[2], 'spawn')
+        # Execute the argv registered with the WM. Testing term.sh directly
+        # missed that Mod-Return bypassed it and still hardcoded missing st.
+        return subprocess.run(binding[3:], env=self.env, capture_output=True,
+                              text=True, timeout=5)
+
+    def record_program(self, name, execute_child=False):
+        source = '''
+import json, os, sys
+with open(os.environ['ERM_TEST_LOG'], 'a') as f:
+    f.write(json.dumps([os.path.basename(sys.argv[0])] + sys.argv[1:]) + '\\n')
+'''
+        if execute_child:
+            # Follow the command that the real terminal would run, so checks
+            # inside the visible terminal are covered as well as its launch.
+            source += '''
+child = sys.argv[sys.argv.index('-e') + 1:]
+os.execvpe(child[0], child, os.environ)
+'''
+        self.write_program(self.bin / name, source)
+
+    def assert_managed_attachment(self, terminal_name, endpoint, session):
+        rows = self.commands()
+        terminal = next(row for row in rows if row[0] == terminal_name)
+        tmux_rows = [row for row in rows if row[0] == 'tmux']
+        self.assertEqual(tmux_rows, [
+            ['tmux', '-N', '-S', str(endpoint), 'has-session', '-t', '=' + session],
+            ['tmux', '-N', '-S', str(endpoint), 'attach-session', '-E', '-t', '=' + session],
+        ])
+        # Readiness failures must occur in a visible terminal, not disappear
+        # before the terminal can present a recovery shell and instructions.
+        self.assertLess(rows.index(terminal), rows.index(tmux_rows[0]))
+        return terminal
+
+    def test_registered_plain_terminal_key_works_with_only_xterm(self):
+        self.record_program('xterm')
+        result = self.invoke_binding('Mod4-Return')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.commands()
+        terminal = next(row for row in rows if row[0] == 'xterm')
+        self.assertEqual(terminal[terminal.index('-tn') + 1], 'xterm-256color')
+        self.assertNotIn('tmux', terminal)
+        self.assertFalse(any(row[:1] == ['tmux'] for row in rows))
+        self.assertFalse(any(row[:2] == ['getenv', 'ERM_TMUX_OUTER_SOCKET'] for row in rows))
+
+    def test_registered_quit_keys_execute_session_menu(self):
+        self.write_program(self.config / 'bin' / 'session-menu', '''
+import json, os
+with open(os.environ['ERM_TEST_LOG'], 'a') as f:
+    f.write(json.dumps(['session-menu']) + '\\n')
+''')
+        for key in ('Mod4-Shift-q', 'Control-Mod1-BackSpace'):
+            with self.subTest(key=key):
+                result = self.invoke_binding(key)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(['keybind', key, 'spawn', str(self.config / 'bin' / 'session-menu')], self.commands())
+        rows = self.commands()
+        self.assertEqual(2, rows.count(['session-menu']))
+        self.assertFalse(any(row == ['quit'] or row[:3] == ['keybind', 'Mod4-Shift-q', 'quit'] for row in rows))
+
+    def test_quit_key_removes_only_server_termination_option_once(self):
+        self.env['ERM_TEST_XKB_OPTIONS'] = 'caps:escape, terminate:ctrl_alt_bksp,grp:alt_shift_toggle,compose:ralt'
+        for _ in range(2):
+            result = self.run_autostart()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        calls = [row for row in self.commands() if row[:1] == ['setxkbmap']]
+        self.assertEqual(calls, [
+            ['setxkbmap', '-query'],
+            ['setxkbmap', '-option', '', '-option', 'caps:escape',
+             '-option', 'grp:alt_shift_toggle', '-option', 'compose:ralt'],
+            ['setxkbmap', '-query'],
+        ])
+        self.assertEqual('caps:escape,grp:alt_shift_toggle,compose:ralt',
+                         (self.root / 'xkb-options').read_text())
+
+    def test_quit_key_without_server_termination_does_not_rewrite_keymap(self):
+        self.env['ERM_TEST_XKB_OPTIONS'] = 'caps:escape,grp:alt_shift_toggle'
+        result = self.run_autostart()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([['setxkbmap', '-query']],
+                         [row for row in self.commands() if row[:1] == ['setxkbmap']])
+
+    def test_quit_key_with_only_server_termination_clears_that_option(self):
+        self.env['ERM_TEST_XKB_OPTIONS'] = 'terminate:ctrl_alt_bksp'
+        result = self.run_autostart()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([['setxkbmap', '-query'], ['setxkbmap', '-option', '']],
+                         [row for row in self.commands() if row[:1] == ['setxkbmap']])
+
+    def test_quit_key_setup_failures_leave_super_quit_and_desktop_available(self):
+        for failure in ('query', 'apply', 'missing'):
+            with self.subTest(failure=failure):
+                self.log.unlink(missing_ok=True)
+                self.env.pop('ERM_TEST_XKB_QUERY_FAIL', None)
+                self.env.pop('ERM_TEST_XKB_APPLY_FAIL', None)
+                self.env['ERM_TEST_XKB_OPTIONS'] = 'terminate:ctrl_alt_bksp'
+                if failure == 'missing':
+                    (self.bin / 'setxkbmap').unlink()
+                else:
+                    self.env['ERM_TEST_XKB_' + failure.upper() + '_FAIL'] = '1'
+                result = self.run_autostart()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('could not prepare Ctrl+Alt+Backspace', result.stderr)
+                rows = self.commands()
+                self.assertIn(['keybind', 'Mod4-Shift-q', 'spawn', str(self.config / 'bin' / 'session-menu')], rows)
+                self.assertFalse(any(row[:2] == ['keybind', 'Control-Mod1-BackSpace'] for row in rows))
+                self.assertIn(['set_attr', 'my_erm_session_ready', 'login-token-1'], rows)
+
+    def test_registered_plain_terminal_key_retains_st_preference(self):
+        self.record_program('st')
+        self.record_program('xterm')
+        result = self.invoke_binding('Mod4-Return')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.commands()
+        self.assertTrue(any(row[:1] == ['st'] for row in rows))
+        self.assertFalse(any(row[:1] == ['xterm'] for row in rows))
+
+    def test_registered_f11_uses_single_monitor_and_exact_tmux_session(self):
+        endpoint = self.root / 'outer.sock'
+        os.mknod(endpoint, stat.S_IFSOCK | 0o600)
+        self.env.update(ERM_TMUX_OUTER_SOCKET=str(endpoint), ERM_TEST_SINGLE_MONITOR='1')
+        self.record_program('tmux')
+        self.record_program('xterm', execute_child=True)
+        result = self.invoke_binding('F11')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.commands()
+        self.assertLess(rows.index(['focus_monitor', '1']), rows.index(['focus_monitor', '0']))
+        self.assertIn(['use', '4'], rows)
+        self.assert_managed_attachment('xterm', endpoint, 'term0')
+
+    def test_registered_f12_focuses_existing_exact_title(self):
+        self.env['ERM_TEST_CLIENTS'] = '0x456\tterm10\n0x123\tterm1\n'
+        result = self.invoke_binding('F12')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.commands()
+        self.assertIn(['jumpto', '0x123'], rows)
+        self.assertNotIn(['jumpto', '0x456'], rows)
+        self.assertFalse(any(row[:1] in (['tmux'], ['st'], ['xterm']) for row in rows))
 
     def test_readiness_after_rules_unlock_and_environment(self):
         result = self.run_autostart()
@@ -186,56 +354,88 @@ if sys.argv[1] == 'resolve':
         # is exercised through the recorder below (no real tmux/server needed).
         os.mknod(endpoint, stat.S_IFSOCK | 0o600)
         self.env['ERM_TMUX_OUTER_SOCKET'] = str(endpoint)
-        self.write_program(self.bin / 'tmux', '''
-import json, os, sys
-with open(os.environ['ERM_TEST_LOG'], 'a') as f:
-    f.write(json.dumps(['tmux'] + sys.argv[1:]) + '\\n')
-''')
-        self.write_program(self.bin / 'st', '''
-import json, os, sys
-with open(os.environ['ERM_TEST_LOG'], 'a') as f:
-    f.write(json.dumps(['st'] + sys.argv[1:]) + '\\n')
-''')
+        self.record_program('tmux')
+        self.record_program('st', execute_child=True)
         result = subprocess.run([str(self.config / 'bin' / 'term.sh'), 'term1'], env=self.env,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
-        rows = self.commands()
-        self.assertIn(['tmux', '-N', '-S', str(endpoint), 'has-session', '-t', '=term1'], rows)
-        terminal = next(row for row in rows if row[0] == 'st')
-        self.assertEqual(terminal[terminal.index('-e') + 1:],
-                         ['env', '-u', 'TMUX', '-u', 'TMUX_PANE', 'tmux', '-N', '-S', str(endpoint),
-                          'attach-session', '-E', '-t', '=term1'])
-        self.assertNotIn('new-session', terminal)
-        self.assertNotIn('-L', terminal)
+        self.assert_managed_attachment('st', endpoint, 'term1')
 
     def test_hotkey_uses_xterm_when_st_is_not_installed(self):
         endpoint = self.root / 'outer.sock'
         os.mknod(endpoint, stat.S_IFSOCK | 0o600)
         self.env['ERM_TMUX_OUTER_SOCKET'] = str(endpoint)
-        self.write_program(self.bin / 'tmux', '''
-import json, os, sys
-with open(os.environ['ERM_TEST_LOG'], 'a') as f:
-    f.write(json.dumps(['tmux'] + sys.argv[1:]) + '\\n')
-''')
-        self.write_program(self.bin / 'xterm', '''
-import json, os, sys
-with open(os.environ['ERM_TEST_LOG'], 'a') as f:
-    f.write(json.dumps(['xterm'] + sys.argv[1:]) + '\\n')
-''')
+        self.record_program('tmux')
+        self.record_program('xterm', execute_child=True)
         result = subprocess.run([str(self.config / 'bin' / 'term.sh'), 'term2'], env=self.env,
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
-        terminal = next(row for row in self.commands() if row[0] == 'xterm')
+        terminal = self.assert_managed_attachment('xterm', endpoint, 'term2')
         self.assertEqual(terminal[1:11], ['-fa', 'Hack', '-fs', '12', '-T', 'term2',
                                           '-name', 'term2', '-class', 'term2'])
-        self.assertEqual(terminal[-4:], ['attach-session', '-E', '-t', '=term2'])
-        self.assertNotIn('new-session', terminal)
+        self.assertEqual(terminal[terminal.index('-tn') + 1], 'xterm-256color')
 
     def test_hotkey_missing_endpoint_does_not_create_other_server(self):
         result = subprocess.run([str(self.config / 'bin' / 'term.sh'), 'term1'], env=self.env,
                                 capture_output=True, text=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any(row[0] in ('tmux', 'st') for row in self.commands()))
+
+
+class DesktopServiceScopeTests(unittest.TestCase):
+    """Run the real service config without an X server or systemd manager."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='erm-hlwm-services-')
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        self.log = self.root / 'commands.jsonl'
+        for name in ('mkdir', 'id'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        for name in ('pgrep', 'clipmenud', 'systemctl'):
+            command = self.bin / name
+            command.write_text('#!' + sys.executable + '''
+import json, os, sys
+name = os.path.basename(sys.argv[0])
+with open(os.environ['ERM_TEST_LOG'], 'a') as stream:
+    stream.write(json.dumps([name] + sys.argv[1:]) + '\\n')
+if name == 'pgrep':
+    sys.exit(0 if os.environ.get('ERM_TEST_CLIPMENU_RUNNING') == '1' else 1)
+''')
+            command.chmod(0o755)
+        self.env = {'PATH': str(self.bin), 'HOME': str(self.root),
+                    'XDG_RUNTIME_DIR': str(self.root), 'DISPLAY': ':77',
+                    'HLWM_BIN': str(self.bin), 'HLWM_CONFIG': str(self.root),
+                    'ERM_MANAGED_SESSION': '1', 'ERM_HLWM_FIX_AUTH': '0',
+                    'TOUCH_MODE': '0', 'ERM_TEST_LOG': str(self.log),
+                    'ERM_TEST_COMMON': str(ASSETS / 'lib/common.sh'),
+                    'ERM_TEST_SERVICES': str(ASSETS / 'conf.d/90-services.sh')}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def service_commands(self):
+        result = subprocess.run([shutil.which('bash'), '-c',
+                                 '. "$ERM_TEST_COMMON"; . "$ERM_TEST_SERVICES"; wait'],
+                                env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_managed_clipboard_stays_in_login_scope(self):
+        commands = self.service_commands()
+        self.assertIn(['clipmenud'], commands)
+        self.assertFalse(any(row[0] == 'systemctl' for row in commands))
+
+    def test_managed_clipboard_does_not_adopt_existing_daemon(self):
+        self.env['ERM_TEST_CLIPMENU_RUNNING'] = '1'
+        commands = self.service_commands()
+        self.assertFalse(any(row[0] in ('clipmenud', 'systemctl') for row in commands))
+
+    def test_unmanaged_desktop_retains_service_start(self):
+        self.env['ERM_MANAGED_SESSION'] = '0'
+        commands = self.service_commands()
+        self.assertEqual(commands, [['systemctl', '--user', 'start', 'clipmenud.service']])
 
 
 if __name__ == '__main__':

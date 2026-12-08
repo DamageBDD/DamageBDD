@@ -15,6 +15,11 @@ if capture:
         output.write(b"\0".join(os.fsencode(arg) for arg in sys.argv[1:]))
 
 mode = os.environ.get("TMUX_CONTROL_FIXTURE_MODE", "normal")
+if mode == "instant-error":
+    os.write(sys.stderr.fileno(), b"instant native startup failure")
+    sys.exit(29)
+if mode == "instant-silent":
+    sys.exit(31)
 if mode == "no-startup":
     time.sleep(60)
     sys.exit(0)
@@ -22,6 +27,31 @@ if mode == "no-startup":
 # This response belongs to tmux's initial attach/new-session command, not to
 # the first Erlang caller. Delaying it exposes controllers that race startup.
 time.sleep(0.035)
+if mode == "early-error":
+    os.write(sys.stderr.fileno(), b"cannot connect to fixture socket\r\nunterminated ")
+    time.sleep(0.01)
+    os.write(sys.stderr.fileno(), b"diagnostic")
+    sys.exit(23)
+if mode == "early-silent":
+    sys.exit(41)
+if mode == "early-timeout":
+    os.write(sys.stderr.fileno(), b"waiting for fixture startup")
+    time.sleep(60)
+    sys.exit(0)
+if mode == "early-long-line":
+    emit(b"diagnostic:" + b"x" * 70000)
+    sys.exit(24)
+if mode == "early-many-lines":
+    emit(b"fixture diagnostic line\n" * 4000)
+    sys.exit(24)
+if mode == "early-notifications":
+    emit(b"%output %1 PRIVATE_PANE_CONTENT\n%extended-output %1 0 : PRIVATE_PANE_TAIL")
+    sys.exit(12)
+if mode in ("preamble-success", "preamble-framed-error"):
+    os.write(sys.stderr.fileno(), b"native startup preamble\n")
+if mode == "preamble-framed-error":
+    emit(b"%begin 1700000000 1 0\nframed startup error\n%error 1700000000 1 0\n")
+    sys.exit(1)
 emit(b"%begin 1700000000 1 0\nstartup-only\n%end 1700000000 1 0\n")
 emit(b"%session-changed $0 fixture\n")
 

@@ -5,7 +5,7 @@ app=$(CDPATH= cd -- "$here/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 mkdir "$tmp/ebin" "$tmp/bin"
-for command in Xorg xauth xdpyinfo herbstluftwm herbstclient systemctl dbus-update-activation-environment; do
+for command in Xorg xauth xdpyinfo herbstluftwm herbstclient systemctl loginctl dbus-update-activation-environment; do
     cp "$here/../dm_isolated/fake_command.py.fixture" "$tmp/bin/$command"
     chmod +x "$tmp/bin/$command"
 done

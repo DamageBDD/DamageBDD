@@ -1,7 +1,7 @@
 %%% Erlang workspace facade. Native tmux owns terminals; ERM only reconciles
 %%% missing sessions/windows and uses short-lived control clients for queries.
 -module(tmux_py).
--export([start/2, start/3, initialize/1, connection_opts/2, attach_args/3,
+-export([start/2, start/3, initialize/1, ensure_console/2, connection_opts/2, attach_args/3,
          kill/2, kill/3, list/1, list/2, attach/2, attach/3, default_opts/0]).
 -include_lib("kernel/include/file.hrl").
 -ifdef(TEST).
@@ -15,7 +15,9 @@ default_opts() ->
       tmux_path => "/usr/bin/tmux", tmpdir => "/tmp", min_windows => 10,
       outer_server => "outer", inner_server => "inner",
       terminal_path => default_terminal(), terminal_args => [], use_bundled_config => true,
-      systemd_servers => auto, systemd_run_path => "systemd-run"}.
+      console_enabled => auto, console_session => auto, console_window => "erm",
+      systemd_servers => auto, systemd_run_path => "systemd-run",
+      systemctl_path => "systemctl"}.
 
 start(Server, Session) -> start(Server, Session, #{}).
 start(Server0, Session0, Opts0) ->
@@ -55,6 +57,118 @@ initialize(Opts0) ->
         {ok, #{outer_sessions => [maps:get(name, O) || O <- Outers],
                inner_sessions => lists:sort(maps:keys(Inners))}}
     end).
+
+%% The console belongs to the already-running per-user VM.  A named, tagged
+%% pane keeps it separate from the user's YAML windows and survives VM restart.
+%% Raw tmux workspace callers remain unchanged; erm_tmux invokes this only
+%% after all configured sessions exist.
+ensure_console(Plan, Opts0) ->
+    guarded(fun() ->
+        Opts = options(Opts0),
+        case console_enabled(Opts) of
+            false -> {ok, #{phase => disabled}};
+            true ->
+                Session = console_session(Plan, Opts),
+                Server = server_name(maps:get(outer_server, Opts)),
+                C = connection(Server, Opts),
+                Launcher = executable(maps:get(console_launcher, Opts,
+                    os:getenv("ERM_USER_LAUNCHER", "/opt/erm-user/bin/erm-user"))),
+                Args = [Launcher, "shell", "--reconnect"],
+                Result = global:trans({{?MODULE, maps:get(socket_path, C), Session}, self()},
+                    fun() ->
+                        with_existing(C#{session => "=" ++ Session}, fun(Ctl) ->
+                            console_pane(Ctl, Session, Args, Opts)
+                        end)
+                    end, [node()]),
+                case Result of
+                    aborted -> fail(workspace_lock_failed);
+                    Pane -> {ok, Pane#{phase => ready, server => Server, session => Session}}
+                end
+        end
+    end).
+
+console_enabled(Opts) ->
+    case maps:get(console_enabled, Opts) of
+        auto -> user_service();
+        true -> true;
+        false -> false;
+        _ -> fail(invalid_console_enabled_option)
+    end.
+nonempty_env(Name) ->
+    case os:getenv(Name) of false -> false; "" -> false; _ -> true end.
+user_service() ->
+    os:getenv("ERM_USER_SERVICE") =:= "1" andalso
+        nonempty_env("ERM_USER_LAUNCHER") andalso nonempty_env("ERM_USER_RUNTIME_DIR").
+console_session(Plan, Opts) ->
+    Sessions = maps:get(outer_sessions, Plan),
+    Selected = case maps:get(console_session, Opts) of
+        auto ->
+            case lists:member("term0", Sessions) of
+                true -> "term0";
+                false -> case Sessions of [First | _] -> First; [] -> fail(no_console_session) end
+            end;
+        Name -> session_name(Name)
+    end,
+    case lists:member(Selected, Sessions) of
+        true -> Selected;
+        false -> fail({console_session_not_configured, Selected})
+    end.
+
+console_pane(Ctl, Session, Args, Opts) ->
+    %% list-panes still parses a window target even with -s. Keep the exact
+    %% session name in the session component and select its current window.
+    Listing = checked(Ctl, ["list-panes", "-s", "-t", "=" ++ Session ++ ":", "-F",
+        "#{pane_id}\t#{window_id}\t#{window_name}\t#{pane_dead}\t#{@erm_console}"]),
+    Panes = [parse_console_pane(L) || L <- maps:get(stdout, Listing, [])],
+    Owned = [P || P = #{marker := <<"erm-user-shell-v1">>} <- Panes],
+    case Owned of
+        [] -> create_console_pane(Ctl, Session, Args, Opts);
+        [Pane] ->
+            Id = maps:get(pane_id, Pane),
+            case maps:get(dead, Pane) of
+                true ->
+                    %% Never use -k: a live user process is never killed here.
+                    _ = checked(Ctl, ["respawn-pane", "-t", Id] ++ Args), ok;
+                false -> ok
+            end,
+            maps:without([marker, dead], Pane);
+        _ -> fail({multiple_console_panes, [maps:get(pane_id, P) || P <- Owned]})
+    end.
+parse_console_pane(Line) ->
+    case binary:split(line_binary(Line), <<"\t">>, [global]) of
+        [Pane, Window, Name, Dead, Marker] when Dead =:= <<"0">>; Dead =:= <<"1">> ->
+            #{pane_id => Pane, window_id => Window, window => unicode:characters_to_list(Name),
+              dead => Dead =:= <<"1">>, marker => Marker};
+        _ -> fail(invalid_pane_listing)
+    end.
+create_console_pane(Ctl, Session, Args, Opts) ->
+    Existing = existing_windows(Ctl, Session),
+    Base = window_name(maps:get(console_window, Opts)),
+    Name = free_console_name(Base, [N || {_, N} <- Existing], 0),
+    Result = checked(Ctl, ["new-window", "-d", "-P", "-F", "#{pane_id}\t#{window_id}",
+        "-t", "=" ++ Session ++ ":", "-n", Name, "-c", directory("~/")] ++ Args),
+    {PaneId, WindowId} = case maps:get(stdout, Result, []) of
+        [Line] ->
+            case binary:split(line_binary(Line), <<"\t">>, [global]) of
+                [P, W] -> {P, W};
+                _ -> fail(invalid_console_creation_response)
+            end;
+        _ -> fail(invalid_console_creation_response)
+    end,
+    _ = checked(Ctl, ["set-option", "-p", "-t", PaneId, "remain-on-exit", "on"]),
+    _ = checked(Ctl, ["set-option", "-p", "-t", PaneId, "@erm_console", "erm-user-shell-v1"]),
+    _ = checked(Ctl, ["set-option", "-w", "-t", WindowId, "automatic-rename", "off"]),
+    #{pane_id => PaneId, window_id => WindowId, window => Name}.
+free_console_name(Base, Existing, N) ->
+    Name = window_name(case N of
+        0 -> Base;
+        1 -> Base ++ "-console";
+        _ -> Base ++ "-console-" ++ integer_to_list(N)
+    end),
+    case lists:member(Name, Existing) of
+        true -> free_console_name(Base, Existing, N + 1);
+        false -> Name
+    end.
 
 %% One resolver serves startup, queries, native nested commands and terminals.
 %% Explicit socket_path always wins. A custom tmpdir never falls back into a
@@ -225,8 +339,11 @@ setup_session(Ctl, Session, Opts) ->
     Right = "#[fg=" ++ Fg ++ ",bg=" ++ Bg ++ ",bold] #h %H:%M:%S",
     Left = "#[fg=" ++ Fg ++ ",bg=" ++ Bg ++
            ",bold] #S #[fg=colour238,bg=colour234,nobold]",
-    _ = checked(Ctl, ["set-option", "-t", "=" ++ Session, "status-right", Right]),
-    _ = checked(Ctl, ["set-option", "-t", "=" ++ Session, "status-left", Left]),
+    %% set-option uses pane-target parsing even for a session option. A bare
+    %% =name is not an exact session component there; =name: is unambiguous.
+    Target = "=" ++ Session ++ ":",
+    _ = checked(Ctl, ["set-option", "-t", Target, "status-right", Right]),
+    _ = checked(Ctl, ["set-option", "-t", Target, "status-left", Left]),
     %% Respect outer.conf / inner.conf. Forcing automatic-rename here used
     %% to override the outer policy and made name-based reconciliation unstable.
     case maps:get(remote, Opts) of
@@ -366,12 +483,13 @@ connection_args(C) ->
     Config = case maps:get(config_file, C) of undefined -> []; F -> ["-f", F] end,
     Flags ++ Config ++ ["-S", maps:get(socket_path, C)].
 
-%% Managed-login servers live in their own user-manager cgroups. A restart of
+%% Packaged-user-runtime servers live in their own user-manager cgroups. A restart of
 %% erm-user must not kill them; stopping graphical-session.target at logout
-%% does stop newly owned servers. Existing sockets are adopted without mutation.
+%% does stop newly owned servers. Adopt a live socket without mutation; an
+%% owned socket inode alone may be left behind after its server has exited.
 systemd_servers(Opts) ->
     case maps:get(systemd_servers, Opts, auto) of
-        auto -> os:getenv("ERM_MANAGED_SESSION") =:= "1";
+        auto -> os:getenv("ERM_MANAGED_SESSION") =:= "1" orelse user_service();
         true -> true;
         false -> false;
         _ -> fail(invalid_systemd_servers_option)
@@ -380,14 +498,16 @@ ensure_server(#{no_start_server := false}, _Opts) -> ok;
 ensure_server(C, Opts) ->
     Socket = maps:get(socket_path, C),
     Result = global:trans({{?MODULE, server_owner, Socket}, self()}, fun() ->
-        case socket_state(Socket) of
-            present -> ok;
-            absent -> start_owned_server(C, Opts)
+        case server_liveness(Socket, Opts) of
+            live -> ok;
+            absent -> start_owned_server(C, Opts);
+            stale -> start_owned_server(C, Opts)
         end
     end, [node()]),
     case Result of aborted -> fail(server_owner_lock_failed); Other -> Other end.
 start_owned_server(C, Opts) ->
     SystemdRun = executable(maps:get(systemd_run_path, Opts)),
+    Helper = server_helper(Opts),
     Socket = maps:get(socket_path, C),
     Digest = binary:encode_hex(crypto:hash(sha256, unicode:characters_to_binary(Socket))),
     Unit = "erm-tmux-" ++ string:lowercase(binary_to_list(binary:part(Digest, 0, 16))),
@@ -395,21 +515,242 @@ start_owned_server(C, Opts) ->
     Unset = ["TMUX", "TMUX_PANE"] ++ [K || {K, false} <- Env],
     SetEnv = ["--setenv=" ++ K ++ "=" ++ V || {K, V} <- Env, V =/= false],
     PathEnv = case os:getenv("PATH") of false -> []; Path -> ["--setenv=PATH=" ++ Path] end,
-    Config = case maps:get(config_file, C) of undefined -> []; F -> ["-f", F] end,
+    Config = case maps:get(config_file, C) of undefined -> []; F -> ["--config", F] end,
+    Command = [Helper, "--tmux", maps:get(tmux_path, C), "--socket", Socket] ++ Config,
     Args = ["--user", "--quiet", "--collect", "--unit=" ++ Unit,
+            "--description=" ++ owner_description(Command),
             "--property=Type=exec", "--property=UMask=0077",
             "--property=KillMode=control-group", "--property=PartOf=graphical-session.target",
             "--property=UnsetEnvironment=" ++ string:join(Unset, " ")] ++
-           SetEnv ++ PathEnv ++ ["--", maps:get(tmux_path, C), "-D"] ++
-           Config ++ ["-S", Socket],
+           %% The helper serializes ERM starters with a separate owner lock.
+           %% tmux -D must acquire its own native .lock without the helper
+           %% holding it. This independent unit owns startup and cleanup.
+           %% systemd-run resolves the executable path before expansion.
+           %% Keep that path literal; only ExecStart arguments need $$.
+           SetEnv ++ PathEnv ++ ["--", Helper] ++ [owner_literal(A) || A <- tl(Command)],
     case run_owner_command(SystemdRun, Args) of
-        ok -> wait_owned_socket(Socket, erlang:monotonic_time(millisecond) + ?TIMEOUT);
-        {error, Reason} -> fail({tmux_server_owner_failed, Unit, Reason})
+        {ok, _} -> wait_owned_socket(Socket, Opts, erlang:monotonic_time(millisecond) + ?TIMEOUT + 1000);
+        {error, Reason} ->
+            %% A transient service name remains reserved while its unit is
+            %% loaded. --collect does not replace that unit. Recover only
+            %% after checking both the socket and the exact existing owner.
+            recover_owned_server(#{unit => Unit, command => Command, args => Args,
+                runner => SystemdRun, connection => C, options => Opts,
+                start_error => Reason, recreate => true, reset_done => false,
+                until => erlang:monotonic_time(millisecond) + owner_recovery_ms(Opts)})
+    end.
+
+owner_description(Command) ->
+    Digest = crypto:hash(sha256, unicode:characters_to_binary(lists:join([0], Command))),
+    "ERM tmux server owner v1 " ++ string:lowercase(binary_to_list(binary:encode_hex(Digest))).
+
+%% systemd expands dollars in ExecStart even though argv came over D-Bus.
+%% Escape them without requiring systemd 254's --expand-environment option.
+owner_literal(Arg) -> lists:flatten(string:replace(Arg, "$", "$$", all)).
+
+recover_owned_server(Owner = #{connection := C, options := Opts}) ->
+    case server_liveness(maps:get(socket_path, C), Opts) of
+        live -> ok;
+        _ ->
+            case owner_unit(Owner) of
+                {ok, #{"LoadState" := "not-found"}} -> recreate_owned_server(Owner);
+                {ok, State} -> recover_owner_state(State, Owner);
+                {error, Reason} -> owner_failed({unit_query_failed, Reason}, #{}, Owner)
+            end
+    end.
+
+recover_owner_state(State, Owner) ->
+    case matching_owner(State, Owner) of
+        false -> owner_failed(unit_identity_mismatch, State, Owner);
+        true ->
+            case maps:get("ActiveState", State) of
+                Active when Active =:= "active"; Active =:= "activating";
+                            Active =:= "reloading" ->
+                    wait_owner_recovery(owner_unit_not_ready, State, Owner);
+                "deactivating" -> owner_failed(owner_unit_stopping, State, Owner);
+                "failed" -> reset_failed_owner(State, Owner);
+                "inactive" ->
+                    case quiescent_owner(State) of
+                        true -> wait_owner_recovery(owner_unit_retained, State, Owner);
+                        false -> owner_failed(owner_unit_busy, State, Owner)
+                    end;
+                _ -> owner_failed(unexpected_owner_unit_state, State, Owner)
+            end
+    end.
+
+reset_failed_owner(State, Owner = #{reset_done := false, recreate := true}) ->
+    case quiescent_owner(State) of
+        false -> owner_failed(owner_unit_busy, State, Owner);
+        true ->
+            %% Recheck after the unit query: a competing starter may now
+            %% have a usable socket. Resetting is never a stop or restart.
+            C = maps:get(connection, Owner), Opts = maps:get(options, Owner),
+            case server_liveness(maps:get(socket_path, C), Opts) of
+                live -> ok;
+                _ ->
+                    Result = owner_systemctl(Owner,
+                        ["--user", "reset-failed", "--", maps:get(unit, Owner) ++ ".service"]),
+                    case Result of
+                        {ok, _} ->
+                            wait_owner_recovery(owner_unit_retained, State, Owner#{reset_done => true});
+                        {error, Reason} ->
+                            owner_failed({unit_reset_failed, Reason}, State, Owner)
+                    end
+            end
+    end;
+reset_failed_owner(State, Owner) -> owner_failed(owner_unit_failed, State, Owner).
+
+quiescent_owner(State) ->
+    maps:get("MainPID", State) =:= "0" andalso
+    maps:get("ControlPID", State) =:= "0" andalso
+    lists:member(maps:get("Job", State), ["", "0"]).
+
+wait_owner_recovery(Reason, State, Owner = #{until := Until}) ->
+    Remaining = Until - erlang:monotonic_time(millisecond),
+    case Remaining =< 100 of
+        true -> owner_failed(Reason, State, Owner);
+        false ->
+            receive after min(100, Remaining div 2) -> recover_owned_server(Owner) end
+    end.
+
+recreate_owned_server(Owner = #{recreate := false}) ->
+    owner_failed(owner_unit_creation_failed, #{"LoadState" => "not-found"}, Owner);
+recreate_owned_server(Owner = #{connection := C, options := Opts}) ->
+    case erlang:monotonic_time(millisecond) < maps:get(until, Owner) of
+        true -> ok;
+        false -> owner_failed(owner_recovery_timeout, #{"LoadState" => "not-found"}, Owner)
+    end,
+    Socket = maps:get(socket_path, C),
+    case server_liveness(Socket, Opts) of
+        live -> ok;
+        _ ->
+            case run_owner_command(maps:get(runner, Owner), maps:get(args, Owner)) of
+                {ok, _} ->
+                    wait_owned_socket(Socket, Opts, erlang:monotonic_time(millisecond) + ?TIMEOUT + 1000);
+                {error, Reason} ->
+                    recover_owned_server(Owner#{recreate => false, retry_error => Reason})
+            end
+    end.
+
+owner_properties() ->
+    ["Id", "LoadState", "ActiveState", "SubState", "Transient", "FragmentPath",
+     "Description", "MainPID", "ControlPID", "Job", "Result", "ExecMainStatus"].
+
+owner_unit(Owner) ->
+    Unit = maps:get(unit, Owner) ++ ".service",
+    Args = ["--user", "show", "--all"] ++
+           ["--property=" ++ P || P <- owner_properties()] ++ ["--", Unit],
+    case owner_systemctl(Owner, Args) of
+        {ok, Output} -> parse_owner_unit(Output, Unit);
+        {error, {exit_status, _, Output}} = Error ->
+            case parse_owner_unit(Output, Unit) of
+                {ok, #{"LoadState" := "not-found"}} = Missing -> Missing;
+                _ -> Error
+            end;
+        {error, _} = Error -> Error
+    end.
+
+parse_owner_unit(Output, Unit) ->
+    try
+        Rows = string:split(unicode:characters_to_list(Output), "\n", all),
+        Pairs = [case string:split(Row, "=", leading) of
+                     [Key, Value] -> {Key, Value};
+                     _ -> throw(invalid_unit_output)
+                 end || Row <- Rows, Row =/= ""],
+        State = maps:from_list(Pairs),
+        true = length(Pairs) =:= map_size(State),
+        Unit = maps:get("Id", State),
+        case maps:get("LoadState", State) of
+            "not-found" -> {ok, State};
+            _ ->
+                true = lists:all(fun(P) -> maps:is_key(P, State) end, owner_properties()),
+                {ok, State}
+        end
+    catch _:_ -> {error, invalid_unit_output} end.
+
+matching_owner(State, #{unit := Unit, command := Command}) ->
+    Runtime = os:getenv("XDG_RUNTIME_DIR", "/run/user/" ++ integer_to_list(uid())),
+    Fragment = filename:join([Runtime, "systemd", "transient", Unit ++ ".service"]),
+    Description = maps:get("Description", State),
+    maps:get("LoadState", State) =:= "loaded" andalso
+    maps:get("Transient", State) =:= "yes" andalso
+    maps:get("FragmentPath", State) =:= Fragment andalso
+    (Description =:= owner_description(Command) orelse legacy_owner_description(Description, Command)).
+
+legacy_owner_description(Description, Command) ->
+    %% Older packages used systemd-run's generated description. Only accept
+    %% unambiguous unquoted arguments; do not guess its shell escaping.
+    Simple = lists:all(fun(A) -> re:run(A, "^[A-Za-z0-9_./-]+$", [{capture, none}]) =:= match end,
+                       Command),
+    Joined = string:join(Command, " "),
+    Simple andalso (Description =:= Joined orelse Description =:= "[systemd-run] " ++ Joined).
+
+owner_systemctl(#{options := Opts, until := Until}, Args) ->
+    Remaining = max(0, Until - erlang:monotonic_time(millisecond)),
+    try run_owner_command(executable(maps:get(systemctl_path, Opts)), Args, min(?TIMEOUT, Remaining))
+    catch
+        throw:{tmux_py, Reason} -> {error, Reason};
+        Class:Reason -> {error, {Class, Reason}}
+    end.
+
+owner_failed(Reason, State, Owner) ->
+    Details = (maps:with([start_error, retry_error], Owner))#{cause => Reason,
+                unit_state => maps:without(["Description"], State)},
+    fail({tmux_server_owner_failed, maps:get(unit, Owner), Details}).
+
+-ifdef(TEST).
+owner_recovery_ms(Opts) -> maps:get(test_owner_recovery_ms, Opts, 3000).
+-else.
+owner_recovery_ms(_Opts) -> 3000.
+-endif.
+
+server_helper(Opts) ->
+    case maps:find(server_helper_path, Opts) of
+        {ok, Path} -> executable(Path);
+        error ->
+            case code:priv_dir(erm) of
+                {error, Reason} -> fail({tmux_server_helper_unavailable, Reason});
+                Priv -> executable(filename:join([Priv, "bin", "erm_tmux_server"]))
+            end
+    end.
+
+server_liveness(Socket, Opts) ->
+    case socket_state(Socket) of
+        absent -> absent;
+        present ->
+            case socket_probe(Socket, Opts) of
+                ok -> live;
+                {error, econnrefused} -> stale;
+                {error, enoent} -> absent;
+                {error, Reason} -> fail({tmux_socket_probe_failed, Socket, Reason})
+            end
+    end.
+
+%% Tests run where AF_UNIX may be denied. Only a TEST build can substitute
+%% the transport; no release option or environment variable bypasses probing.
+-ifdef(TEST).
+socket_probe(Socket, Opts) ->
+    case maps:find(test_socket_probe, Opts) of
+        {ok, Probe} when is_function(Probe, 1) -> Probe(Socket);
+        error -> connect_socket(Socket)
+    end.
+-else.
+socket_probe(Socket, _Opts) -> connect_socket(Socket).
+-endif.
+connect_socket(Socket) ->
+    %% The socket backend does not support local addresses on every OTP.
+    case gen_tcp:connect({local, Socket}, 0,
+                         [{inet_backend, inet}, binary, {active, false}], 1000) of
+        {ok, Peer} -> gen_tcp:close(Peer), ok;
+        {error, _} = Error -> Error
     end.
 run_owner_command(Exe, Args) ->
+    run_owner_command(Exe, Args, ?TIMEOUT).
+run_owner_command(_Exe, _Args, Timeout) when Timeout =< 0 -> {error, timeout};
+run_owner_command(Exe, Args, Timeout) ->
     Port = open_port({spawn_executable, Exe},
                      [binary, exit_status, stderr_to_stdout, {args, Args}]),
-    try wait_owner_command(Port, erlang:monotonic_time(millisecond) + ?TIMEOUT, <<>>)
+    try wait_owner_command(Port, erlang:monotonic_time(millisecond) + Timeout, <<>>)
     after try port_close(Port) catch error:badarg -> ok end end.
 wait_owner_command(_Port, _Until, Output) when byte_size(Output) > 65536 ->
     {error, output_too_large};
@@ -417,17 +758,17 @@ wait_owner_command(Port, Until, Output) ->
     Remaining = max(0, Until - erlang:monotonic_time(millisecond)),
     receive
         {Port, {data, Chunk}} -> wait_owner_command(Port, Until, <<Output/binary, Chunk/binary>>);
-        {Port, {exit_status, 0}} -> ok;
+        {Port, {exit_status, 0}} -> {ok, Output};
         {Port, {exit_status, Status}} -> {error, {exit_status, Status, Output}}
     after Remaining -> {error, timeout}
     end.
-wait_owned_socket(Socket, Until) ->
-    case socket_state(Socket) of
-        present -> ok;
-        absent ->
+wait_owned_socket(Socket, Opts, Until) ->
+    case server_liveness(Socket, Opts) of
+        live -> ok;
+        _ ->
             case erlang:monotonic_time(millisecond) >= Until of
                 true -> fail({tmux_server_owner_not_ready, Socket});
-                false -> receive after 20 -> wait_owned_socket(Socket, Until) end
+                false -> receive after 20 -> wait_owned_socket(Socket, Opts, Until) end
             end
     end.
 

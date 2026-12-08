@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Ask before restarting the ERM runtime or ending the current HLWM session."""
+import contextlib
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import tty
+
+
+TITLE = "ERM session"
+ROWS = "Cancel\nRestart ERM\nQuit session\n"
+EXPLANATION = ("Restart ERM keeps this desktop open.\n"
+               "Quit session closes this desktop and all its graphical apps,\n"
+               "then returns to the login screen.")
+SELF = str(Path(__file__).resolve())
+
+
+def private_directory(path, create=False, private=True):
+    if not path.is_absolute():
+        raise RuntimeError("The session menu needs an absolute runtime directory.")
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+    info = path.lstat()
+    permissions = 0o077 if private else 0o022
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & permissions:
+        raise RuntimeError("The session menu runtime directory must be private and user-owned.")
+    return path
+
+
+def runtime_directory():
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base:
+        parent = private_directory(Path(base), private=False)
+        return private_directory(parent / "erm-session-menu", create=True)
+    # Minimal X11 sessions may have no XDG runtime directory. Keep the fallback
+    # private; never follow a pre-existing link or accept another user's path.
+    return private_directory(Path("/tmp") / ("erm-session-menu-" + str(os.getuid())), create=True)
+
+
+def private_file(fd):
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise RuntimeError("The session menu requires a private, user-owned regular file.")
+
+
+@contextlib.contextmanager
+def menu_lock(directory):
+    identity = os.environ.get("DISPLAY", "") + "\0" + os.environ.get("ERM_HLWM_SESSION_TOKEN", "")
+    name = hashlib.sha256(identity.encode()).hexdigest()[:24] + ".lock"
+    fd = os.open(directory / name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        private_file(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        # Keep the lock inode on disk: unlinking it could permit a second lock
+        # while an already-open contender still holds the old inode.
+        os.close(fd)
+
+
+def read_key():
+    if not sys.stdin.isatty():
+        return ""
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        return sys.stdin.read(1)
+    except (EOFError, KeyboardInterrupt):
+        return ""
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, before)
+
+
+def terminal_prompt(result_path):
+    """The terminal child only records a choice; the locked parent acts."""
+    path = Path(result_path)
+    private_directory(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        private_file(fd)
+        print("\nERM session\n\n" + EXPLANATION)
+        print("\n  Enter / Esc — Cancel\n  R           — Restart ERM\n  Q           — Quit session\n", flush=True)
+        choice = {"r": "restart", "q": "quit"}.get(read_key().lower(), "cancel")
+        os.ftruncate(fd, 0)
+        os.write(fd, (choice + "\n").encode())
+    finally:
+        os.close(fd)
+    return 0
+
+
+def choose(directory):
+    rofi = shutil.which("rofi")
+    if rofi:
+        completed = subprocess.run(
+            [rofi, "-no-config", "-dmenu", "-no-custom", "-format", "i", "-selected-row", "0",
+             "-p", TITLE, "-mesg", EXPLANATION, "-l", "3"],
+            input=ROWS, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        if completed.returncode != 0:
+            return "cancel"
+        return {"1": "restart", "2": "quit"}.get(completed.stdout.strip(), "cancel")
+
+    xmessage = shutil.which("xmessage")
+    if xmessage:
+        completed = subprocess.run(
+            [xmessage, "-center", "-title", TITLE,
+             "-buttons", "Cancel:0,Restart ERM:10,Quit session:20", "-default", "Cancel",
+             "-xrm", "*translations: #override\\n<Key>Escape: exit(0)", EXPLANATION],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        return {10: "restart", 20: "quit"}.get(completed.returncode, "cancel")
+
+    xterm = shutil.which("xterm")
+    if not xterm:
+        raise RuntimeError("No session prompt is available. Install xterm, rofi or xmessage.")
+    # Do not infer the child's choice from xterm's exit code. The only result
+    # channel is a fresh private file containing one of three fixed words.
+    with tempfile.TemporaryDirectory(prefix="prompt-", dir=directory) as temporary:
+        result = Path(temporary) / "choice"
+        fd = os.open(result, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        completed = subprocess.run(
+            [xterm, "-T", TITLE, "-name", "erm-session-menu", "-geometry", "78x14",
+             "-e", sys.executable, SELF, "--tty-prompt", str(result)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        if completed.returncode != 0:
+            return "cancel"
+        fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            private_file(fd)
+            choice = os.read(fd, 32)
+        finally:
+            os.close(fd)
+        return {b"restart\n": "restart", b"quit\n": "quit"}.get(choice, "cancel")
+
+
+def message(text, error=False):
+    print(text, file=sys.stderr)
+    notify = shutil.which("notify-send")
+    if notify:
+        try:
+            completed = subprocess.run([notify, "-u", "normal", "--", TITLE, text],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+            if completed.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not error or not os.environ.get("DISPLAY"):
+        return
+    xmessage = shutil.which("xmessage")
+    if xmessage:
+        try:
+            completed = subprocess.run([xmessage, "-center", "-title", TITLE, "-buttons", "Close:0",
+                                        "-default", "Close", text], timeout=30,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if completed.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    xterm = shutil.which("xterm")
+    if xterm:
+        try:
+            subprocess.run([xterm, "-T", TITLE, "-name", "erm-session-menu", "-geometry", "78x14",
+                            "-e", sys.executable, SELF, "--tty-error", text], timeout=30,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def perform(choice):
+    if choice == "cancel":
+        return 0
+    if choice == "restart":
+        args = ["systemctl", "--user", "--no-block", "restart", "erm-user.service"]
+        failure = "ERM restart could not be requested. Check systemctl --user status erm-user.service."
+    elif choice == "quit":
+        # The authenticated host observes the WM's actual process lifetime,
+        # independently of inherited output pipes held by graphical children.
+        # It owns complete session cleanup; do not race it with a user-wide
+        # kill or a second logind termination path in this menu process.
+        args = ["herbstclient", "quit"]
+        failure = "The session could not be closed. Check that herbstluftwm is still running."
+    else:
+        return 0
+    try:
+        completed = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10)
+        if completed.returncode != 0:
+            raise RuntimeError(failure)
+    except (OSError, subprocess.TimeoutExpired, RuntimeError):
+        message(failure, error=True)
+        return 1
+    if choice == "restart":
+        message("ERM restart requested. The desktop remains open.")
+    return 0
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--tty-prompt":
+        return terminal_prompt(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] == "--tty-error":
+        print("\n" + sys.argv[2] + "\n\nPress any key to close.", flush=True)
+        read_key()
+        return 0
+    if len(sys.argv) != 1:
+        print("usage: session-menu", file=sys.stderr)
+        return 64
+    if not os.environ.get("DISPLAY"):
+        message("The ERM session menu needs the current X11 display.")
+        return 69
+    directory = runtime_directory()
+    with menu_lock(directory) as acquired:
+        if not acquired:
+            return 0
+        return perform(choose(directory))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except (OSError, RuntimeError, ValueError) as exc:
+        message(str(exc), error=True)
+        sys.exit(1)

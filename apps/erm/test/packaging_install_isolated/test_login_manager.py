@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -89,7 +90,16 @@ class LoginManagerTest(unittest.TestCase):
         self.state = {'default': 'multi-user.target', 'enabled': {
             'sddm.service': 'enabled', 'greetd.service': 'disabled'}}
         self.save_state()
-        self.write(self.root / 'opt/erm-user/bin/erm-desktop', '#!/bin/sh\nexit 0\n', 0o755)
+        desktop = self.root / 'opt/erm-user/bin/erm-desktop'
+        desktop.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ERM / 'packaging/desktop/erm-desktop', desktop)
+        self.write(self.root / 'opt/erm-user/releases/start_erl.data', '1.2.3 0.1.0\n')
+        self.write(self.root / 'opt/erm-user/lib/erm-0.1.0/ebin/erm.app', 'fixture application\n')
+        for name in ('desktop_clean.boot', 'start_clean.boot', 'start.boot'):
+            self.write(self.root / 'opt/erm-user/releases/0.1.0' / name, 'fixture boot\n')
+        for name in ('erlexec', 'beam.smp', 'run_erl', 'to_erl', 'erl'):
+            self.write(self.root / 'opt/erm-user/erts-1.2.3/bin' / name,
+                       '#!/bin/sh\necho "offline preflight must not run Erlang" >&2\nexit 99\n', 0o755)
         self.write(self.root / 'usr/bin/greetd', '#!/bin/sh\nexit 0\n', 0o755)
         self.write(self.root / 'usr/lib/systemd/system/sddm.service', '[Install]\nAlias=display-manager.service\n')
         self.write(self.root / 'usr/lib/systemd/system/greetd.service', '[Install]\nAlias=display-manager.service\n')
@@ -241,6 +251,35 @@ class LoginManagerTest(unittest.TestCase):
         self.assert_original()
         self.assertFalse(self.dropin.exists())
         self.assertFalse(self.original.exists())
+
+    def test_missing_active_desktop_boot_prevents_activation(self):
+        path = self.root / 'opt/erm-user/releases/0.1.0/desktop_clean.boot'
+        path.unlink()
+        result = self.run_helper('enable', '--yes', ok=False)
+        self.assertIn(str(path), result.stderr)
+        self.assert_original()
+        self.assertFalse(self.dropin.exists())
+        self.assertFalse(self.original.exists())
+        self.assertTrue(all(call[0] in ('get-default', 'is-enabled') for call in self.calls()))
+
+    def test_root_only_release_permissions_prevent_activation(self):
+        for relative, mode in (('releases/0.1.0/desktop_clean.boot', 0o600),
+                               ('releases/0.1.0', 0o700),
+                               ('erts-1.2.3/bin/erlexec', 0o700)):
+            with self.subTest(relative=relative):
+                path = self.root / 'opt/erm-user' / relative
+                original = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                try:
+                    result = self.run_helper('enable', '--yes', ok=False)
+                    self.assertIn(str(path), result.stderr)
+                    self.assertEqual(path.stat().st_mode & 0o777, mode)
+                    self.assert_original()
+                    self.assertFalse(self.dropin.exists())
+                    self.assertFalse(self.original.exists())
+                    self.assertTrue(all(call[0] in ('get-default', 'is-enabled') for call in self.calls()))
+                finally:
+                    path.chmod(original)
 
     def test_masked_greetd_prevents_changes(self):
         self.state['enabled']['greetd.service'] = 'masked'

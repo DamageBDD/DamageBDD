@@ -2,21 +2,65 @@
 # Fixed clean-boot roles from the same immutable ERM userspace release.
 set -eu
 case "${1:-}" in
-    greeter|session|xsession|check) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
-    *) echo 'usage: erm-desktop [greeter|session|xsession|check]' >&2; exit 64 ;;
+    greeter|session|xsession|check|check-release) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
+    *) echo 'usage: erm-desktop [greeter|session|xsession|check|check-release]' >&2; exit 64 ;;
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+release_error() {
+    printf 'ERM desktop release: %s: %s\n' "$1" "$2" >&2
+    exit 66
+}
+metadata=$root/releases/start_erl.data
+[ -f "$metadata" ] && [ -r "$metadata" ] || release_error 'metadata missing or unreadable' "$metadata"
 erts= vsn= rest=
-IFS=' ' read -r erts vsn rest < "$root/releases/start_erl.data" || true
+IFS=' ' read -r erts vsn rest < "$metadata" || true
 case "$erts:$vsn:$rest" in
     *[!A-Za-z0-9._+:-]*|::*|*::*|*:*:?*) echo 'invalid release metadata' >&2; exit 65 ;;
 esac
 [ -n "$erts" ] && [ -n "$vsn" ] && [ -z "$rest" ] || exit 65
+case "$erts" in .|..) echo 'invalid release metadata' >&2; exit 65 ;; esac
+case "$vsn" in .|..) echo 'invalid release metadata' >&2; exit 65 ;; esac
 rel="$root/releases/$vsn"
-[ -f "$rel/desktop_clean.boot" ] && [ -x "$root/erts-$erts/bin/erlexec" ] || {
-    echo 'incomplete ERM desktop release (bundled ERTS and desktop_clean.boot required)' >&2; exit 66;
-}
+boot=$rel/desktop_clean.boot
+[ -f "$boot" ] && [ -r "$boot" ] || release_error 'desktop clean boot missing or unreadable' "$boot"
+for tool in erlexec beam.smp; do
+    executable=$root/erts-$erts/bin/$tool
+    [ -f "$executable" ] && [ -r "$executable" ] && [ -x "$executable" ] || \
+        release_error 'bundled runtime executable missing or inaccessible' "$executable"
+done
+if [ "$role" = check-release ]; then
+    # Shell-only preflight, safe for offline images: do not execute their ERTS
+    # or create a runtime/cookie home. Check modes even when called by root.
+    # The source may be under a private build HOME; only its own tree becomes
+    # the shared installed release. The live greeter probe checks ancestors.
+    for tool in run_erl to_erl; do
+        executable=$root/erts-$erts/bin/$tool
+        [ -f "$executable" ] && [ -r "$executable" ] && [ -x "$executable" ] || \
+            release_error 'bundled runtime executable missing or inaccessible' "$executable"
+    done
+    [ -d "$root/lib" ] || release_error 'application library directory missing' "$root/lib"
+    find "$root" -type l -exec sh -c '
+        release=$1; shift
+        for link do
+            target=$(readlink -- "$link") || exit 66
+            case "$target" in /*) printf "ERM desktop release: absolute symlink: %s\n" "$link" >&2; exit 66 ;; esac
+            resolved=$(readlink -f -- "$link") || exit 66
+            case "$resolved" in "$release"/*) ;; *) printf "ERM desktop release: external symlink: %s\n" "$link" >&2; exit 66 ;; esac
+            [ -e "$link" ] || { printf "ERM desktop release: broken symlink: %s\n" "$link" >&2; exit 66; }
+        done
+    ' sh "$root" {} + || release_error 'invalid release symlink' "$root"
+    inaccessible=$(find "$root" -type d ! -perm -005 -print -quit) || \
+        release_error 'could not inspect release directories' "$root"
+    [ -z "$inaccessible" ] || release_error 'release directory is not publicly readable/searchable' "$inaccessible"
+    inaccessible=$(find "$root" -type f \( ! -perm -004 -o \( -perm /111 ! -perm -005 \) \) -print -quit) || \
+        release_error 'could not inspect release files' "$root"
+    [ -z "$inaccessible" ] || release_error 'release file is not publicly readable/executable' "$inaccessible"
+    private=$(find "$root" -name .erlang.cookie -print -quit) || release_error 'could not inspect release files' "$root"
+    [ -z "$private" ] || release_error 'private runtime cookie must not be packaged' "$private"
+    printf 'ERM desktop release layout and public permissions are valid: %s\n' "$root"
+    exit 0
+fi
 unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_EPMD_ADDRESS ERL_EPMD_PORT
 ROOTDIR=$root
 BINDIR=$root/erts-$erts/bin
@@ -28,6 +72,11 @@ export ROOTDIR BINDIR EMU PROGNAME ERM_DESKTOP_RELEASE ERL_EPMD_ADDRESS
 PATH=$BINDIR:/usr/local/bin:/usr/bin:/bin
 if [ "$role" = session ] || [ "$role" = xsession ]; then
     PATH=$HOME/.local/bin:$HOME/.bin:/usr/local/bin:/usr/bin:/bin
+    # Restore this session path after erlexec has prepended its ERTS directory.
+    ERM_SESSION_DESKTOP_PATH=$PATH
+    export ERM_SESSION_DESKTOP_PATH
+else
+    unset ERM_SESSION_DESKTOP_PATH
 fi
 export PATH
 ulimit -c 0

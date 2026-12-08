@@ -2,6 +2,12 @@
 # ExecCondition for the user unit; shared validation for the login import hook.
 # --library is used only by the adjacent trusted launchers when sourcing this file.
 
+erm_reject() {
+    # Static reason only: never include cookies, environment values or paths.
+    ERM_SESSION_READY_REASON=$1
+    return 1
+}
+
 erm_private_path() {
     case "$1" in /*) ;; *) return 1 ;; esac
     [ ! -L "$1" ] && [ -r "$1" ] || return 1
@@ -13,18 +19,19 @@ erm_private_path() {
 }
 
 erm_display_ready() {
-    ERM_CHECK_UID=$(id -u) || return 1
-    case "${DISPLAY:-}" in :*) erm_number=${DISPLAY#:} ;; *) return 1 ;; esac
+    ERM_SESSION_READY_REASON=
+    ERM_CHECK_UID=$(id -u) || { erm_reject user_identity_unavailable; return 1; }
+    case "${DISPLAY:-}" in :*) erm_number=${DISPLAY#:} ;; *) erm_reject display_missing_or_nonlocal; return 1 ;; esac
     case "$erm_number" in
         *.*) erm_screen=${erm_number#*.}; erm_number=${erm_number%%.*}
-             case "$erm_screen" in ''|*[!0-9]*) return 1 ;; esac ;;
+             case "$erm_screen" in ''|*[!0-9]*) erm_reject invalid_display; return 1 ;; esac ;;
     esac
-    case "$erm_number" in ''|*[!0-9]*) return 1 ;; esac
-    erm_private_path "${XDG_RUNTIME_DIR:-}" directory || return 1
+    case "$erm_number" in ''|*[!0-9]*) erm_reject invalid_display; return 1 ;; esac
+    erm_private_path "${XDG_RUNTIME_DIR:-}" directory || { erm_reject runtime_directory_not_private_or_unavailable; return 1; }
     XAUTHORITY=${XAUTHORITY:-${HOME:-}/.Xauthority}
-    erm_private_path "$XAUTHORITY" file || return 1
+    erm_private_path "$XAUTHORITY" file || { erm_reject authority_file_not_private_or_unavailable; return 1; }
     export DISPLAY XAUTHORITY XDG_RUNTIME_DIR
-    timeout 3s xdpyinfo -display "$DISPLAY" >/dev/null 2>&1
+    timeout 3s xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 || { erm_reject display_probe_failed; return 1; }
 }
 
 erm_owner_alive() {
@@ -39,13 +46,13 @@ erm_owner_alive() {
 erm_login_ready() {
     erm_display_ready || return 1
     # An SSH-forwarded desktop variable is not a local graphical login.
-    [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] || return 1
+    [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] || { erm_reject ssh_session; return 1; }
     if [ -z "${XDG_SESSION_ID:-}" ]; then
-        XDG_SESSION_ID=$(timeout 3s loginctl show-user "$ERM_CHECK_UID" --property=Display --value 2>/dev/null) || return 1
+        XDG_SESSION_ID=$(timeout 3s loginctl show-user "$ERM_CHECK_UID" --property=Display --value 2>/dev/null) || { erm_reject logind_session_unavailable; return 1; }
     fi
-    case "$XDG_SESSION_ID" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+    case "$XDG_SESSION_ID" in ''|*[!A-Za-z0-9_-]*) erm_reject invalid_logind_session; return 1 ;; esac
     erm_info=$(timeout 3s loginctl show-session "$XDG_SESSION_ID" \
-        --property=User --property=Remote --property=Active --property=Type --property=Display 2>/dev/null) || return 1
+        --property=User --property=Remote --property=Active --property=Type --property=Display 2>/dev/null) || { erm_reject logind_session_unavailable; return 1; }
     erm_user= erm_remote= erm_active= erm_type= erm_display=
     while IFS= read -r erm_line; do
         case "$erm_line" in
@@ -58,9 +65,9 @@ erm_login_ready() {
     done <<EOF
 $erm_info
 EOF
-    [ "$erm_user" = "$ERM_CHECK_UID" ] && [ "$erm_remote" = no ] && [ "$erm_active" = yes ] || return 1
-    case "$erm_type" in x11|wayland) ;; *) return 1 ;; esac
-    [ -z "$erm_display" ] || [ "${erm_display%%.*}" = "${DISPLAY%%.*}" ] || return 1
+    [ "$erm_user" = "$ERM_CHECK_UID" ] && [ "$erm_remote" = no ] && [ "$erm_active" = yes ] || { erm_reject logind_session_not_local_active_user; return 1; }
+    case "$erm_type" in x11|wayland) ;; *) erm_reject logind_session_not_graphical; return 1 ;; esac
+    [ -z "$erm_display" ] || [ "${erm_display%%.*}" = "${DISPLAY%%.*}" ] || { erm_reject logind_display_mismatch; return 1; }
     XDG_SESSION_TYPE=$erm_type
     export XDG_SESSION_ID XDG_SESSION_TYPE
 }
@@ -68,21 +75,31 @@ EOF
 erm_session_is_ready() {
     erm_display_ready || return 1
     if [ "${ERM_MANAGED_SESSION:-}" = 1 ] || [ -n "${ERM_SESSION_OWNER_PID:-}" ]; then
-        erm_owner_alive "${ERM_SESSION_OWNER_PID:-}" "${ERM_SESSION_OWNER_START:-}" || return 1
+        erm_owner_alive "${ERM_SESSION_OWNER_PID:-}" "${ERM_SESSION_OWNER_START:-}" || { erm_reject session_owner_not_alive; return 1; }
         if [ "${ERM_MANAGED_SESSION:-}" = 1 ]; then
-            [ -n "${ERM_HLWM_SESSION_TOKEN:-}" ] || return 1
-            erm_ready_token=$(timeout 3s herbstclient get_attr my_erm_session_ready 2>/dev/null) || return 1
-            [ "$erm_ready_token" = "$ERM_HLWM_SESSION_TOKEN" ] || return 1
+            [ -n "${ERM_HLWM_SESSION_TOKEN:-}" ] || { erm_reject wm_readiness_token_missing; return 1; }
+            erm_ready_token=$(timeout 3s herbstclient get_attr my_erm_session_ready 2>/dev/null) || { erm_reject wm_readiness_query_failed; return 1; }
+            [ "$erm_ready_token" = "$ERM_HLWM_SESSION_TOKEN" ] || { erm_reject wm_readiness_token_mismatch; return 1; }
         fi
         return 0
     fi
     erm_login_ready
 }
 
+erm_report_check() {
+    if "$1"; then
+        return 0
+    else
+        erm_check_status=$?
+        printf 'ERM session readiness blocked: %s\n' "${ERM_SESSION_READY_REASON:-validation_failed}" >&2
+        return "$erm_check_status"
+    fi
+}
+
 case "${1:-}" in
     --library) ;;
-    --login) erm_login_ready ;;
-    --display) erm_display_ready ;;
-    '') erm_session_is_ready ;;
+    --login) erm_report_check erm_login_ready ;;
+    --display) erm_report_check erm_display_ready ;;
+    '') erm_report_check erm_session_is_ready ;;
     *) exit 64 ;;
 esac

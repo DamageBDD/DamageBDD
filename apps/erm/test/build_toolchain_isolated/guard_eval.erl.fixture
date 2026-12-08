@@ -1,0 +1,76 @@
+%% Evaluated by a fresh actual OTP VM; no test module compilation is required.
+Runtime = os:getenv("ERM_TEST_REBAR_RUNTIME"),
+ok = code:add_paths(filelib:wildcard(filename:join([Runtime, "*", "ebin"]))),
+{module, rebar_config} = code:ensure_loaded(rebar_config),
+CompilerEbin = filename:join(code:lib_dir(compiler), "ebin"),
+Shadow = os:getenv("ERM_TEST_COMPILER_SHADOW"),
+RemoveCompiler = fun() ->
+    _ = application:unload(compiler),
+    _ = code:purge(compile),
+    _ = code:delete(compile),
+    true = code:del_path(CompilerEbin),
+    ok
+end,
+CopyMetadata = fun() ->
+    {ok, App} = file:read_file(filename:join(CompilerEbin, "compiler.app")),
+    ok = file:write_file(filename:join(Shadow, "compiler.app"), App)
+end,
+InstallStub = fun(Exports) ->
+    Forms = [{attribute, 1, module, compile}, {attribute, 2, export, Exports}] ++
+        [{function, 3, Name, Arity,
+          [{clause, 3,
+            [{var, 3, list_to_atom("_Arg" ++ integer_to_list(Index))}
+             || Index <- lists:seq(1, Arity)], [],
+            [{tuple, 3, [{atom, 3, error}, {atom, 3, fixture_probe_failure}]}]}]}
+         || {Name, Arity} <- Exports],
+    Result = compile:noenv_forms(Forms, [binary, return_errors, return_warnings]),
+    Binary = case Result of
+        {ok, compile, Bin} -> Bin;
+        {ok, compile, Bin, _} -> Bin
+    end,
+    _ = code:purge(compile),
+    _ = code:delete(compile),
+    {module, compile} = code:load_binary(compile, "private-compiler-fixture", Binary),
+    ok
+end,
+case os:getenv("ERM_TEST_COMPILER_MODE") of
+    "healthy" -> ok;
+    "no_application" -> RemoveCompiler();
+    "no_module" ->
+        CopyMetadata(),
+        RemoveCompiler(),
+        true = code:add_patha(Shadow);
+    "bad_module" ->
+        CopyMetadata(),
+        ok = file:write_file(filename:join(Shadow, "compile.beam"), <<"not a BEAM file">>),
+        RemoveCompiler(),
+        true = code:add_patha(Shadow);
+    "missing_api" -> InstallStub([{forms, 1}, {forms, 2}]);
+    "bad_probe" -> InstallStub([{forms, 1}, {forms, 2}, {noenv_forms, 2}])
+end,
+CompilerOptions = os:getenv("ERL_COMPILER_OPTIONS"),
+case CompilerOptions of
+    false -> ok;
+    _ ->
+        %% Positive control: the supplied transform really affects normal
+        %% compilation, while the production guard must ignore it for its probe.
+        {error, _, _} = compile:forms(
+            [{attribute, 1, module, erm_build_options_control}],
+            [binary, return_errors, return_warnings]),
+        io:format("TEST_COMPILER_OPTIONS_APPLIED=1~n")
+end,
+io:format("TEST_VM_OTP=~ts~nTEST_VM_ROOT=~ts~n",
+          [erlang:system_info(otp_release), code:root_dir()]),
+Adapter = os:getenv("ERM_TEST_ADAPTER"),
+Bindings = [{'CONFIG', []}, {'SCRIPT', Adapter}],
+case file:script(Adapter, Bindings) of
+    {ok, Config} ->
+        true = proplists:get_value(erm_parent_script_ran, Config),
+        "1" = os:getenv("ERM_USERSPACE_CONFIG_READY"),
+        CompilerOptions = os:getenv("ERL_COMPILER_OPTIONS"),
+        io:format("ERM_GUARD_RESULT=ok~n"),
+        halt(0);
+    {error, Reason} ->
+        io:format("ERM_GUARD_RESULT=error ~tp~n", [Reason]),
+        halt(42)
+end.

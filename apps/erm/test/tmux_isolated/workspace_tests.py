@@ -10,7 +10,13 @@ import tempfile
 import unittest
 
 
+class ErlangExpression(str):
+    """A test-only fun, kept separate from ordinary YAML/config strings."""
+
+
 def term(value):
+    if isinstance(value, ErlangExpression):
+        return str(value)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, int):
@@ -55,16 +61,22 @@ class WorkspaceTests(unittest.TestCase):
         self.state = self.root / "state.json"
         self.log = self.root / "commands.jsonl"
         self.owner_log = self.root / "owner-commands.jsonl"
+        self.probe_log = self.root / "socket-probes.log"
         self.env = dict(os.environ, HOME=str(self.home), TMUX_WORKSPACE_FIXTURE_STATE=str(self.state),
                         TMUX_WORKSPACE_FIXTURE_LOG=str(self.log), TMUX_TMPDIR=str(self.root / "named"),
                         TMUX_OWNER_FIXTURE_LOG=str(self.owner_log),
+                        TMUX_SOCKET_PROBE_FIXTURE_LOG=str(self.probe_log),
                         ERL_CRASH_DUMP=str(self.root / "erl_crash.dump"))
         self.env.pop("TMUX", None)
         self.env.pop("ERM_MANAGED_SESSION", None)
         self.env.pop("ERM_HLWM_SESSION_TOKEN", None)
+        for name in ["ERM_USER_SERVICE", "ERM_USER_LAUNCHER", "ERM_USER_RUNTIME_DIR"]:
+            self.env.pop(name, None)
         self.options = dict(tmux_path=os.environ["TMUX_WORKSPACE_FIXTURE_SCRIPT"],
                             windows_config=str(self.yaml), tmpdir=str(self.sockets),
-                            systemd_run_path=os.environ["TMUX_OWNER_FIXTURE_SCRIPT"])
+                            systemd_run_path=os.environ["TMUX_OWNER_FIXTURE_SCRIPT"],
+                            server_helper_path=str(Path(__file__).resolve().parents[2] / "priv/bin/erm_tmux_server"),
+                            test_socket_probe=ErlangExpression("fun socket_probe:connect/1"))
 
     def erlang(self, expression):
         prefix = 'application:ensure_all_started(yamerl), '
@@ -89,6 +101,124 @@ class WorkspaceTests(unittest.TestCase):
     def sessions(self, server):
         state = json.loads(self.state.read_text())
         return state["sockets"][str(self.sockets / ("tmux_" + server + "_socket"))]["sessions"]
+
+    def console_options(self):
+        launcher = self.root / "ERM user's release" / "bin" / "erm-user"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+        return dict(self.options, console_enabled=True, console_launcher=str(launcher))
+
+    def initialize_console(self, options):
+        self.erlang('{ok,P}=tmux_py:initialize(' + term(options) + '), '
+                    '{ok,#{phase:=ready}}=tmux_py:ensure_console(P,' + term(options) + ')')
+
+    def test_console_pane_is_added_without_changing_configured_nested_windows(self):
+        self.initialize()
+        before_inner = self.sessions("inner")
+        before_outer = self.sessions("outer")["main"]["windows"]
+        options = self.console_options()
+        self.initialize_console(options)
+        self.initialize_console(options)
+        after = self.sessions("outer")["main"]["windows"]
+        self.assertEqual(self.sessions("inner"), before_inner)
+        self.assertEqual(after[:-1], before_outer)
+        self.assertEqual(len(after), 11)
+        console = after[-1]
+        self.assertEqual(console["name"], "erm")
+        self.assertEqual(console["command"], [options["console_launcher"], "shell", "--reconnect"])
+        self.assertEqual(console["pane_options"],
+                         {"remain-on-exit": "on", "@erm_console": "erm-user-shell-v1"})
+        self.assertEqual(console["options"]["automatic-rename"], "off")
+        self.assertFalse(any(event["kind"] == "respawn_pane" for event in self.events()))
+
+    def test_console_reuses_renamed_owned_pane_and_respawns_only_if_dead(self):
+        options = self.console_options()
+        self.initialize_console(options)
+        state = json.loads(self.state.read_text())
+        windows = state["sockets"][str(self.sockets / "tmux_outer_socket")]["sessions"]["main"]["windows"]
+        windows[-1]["name"] = "my debug console"
+        windows[-1]["pane_dead"] = "1"
+        console_id = "%" + windows[-1]["id"][1:]
+        windows[0]["pane_dead"] = "1"
+        self.state.write_text(json.dumps(state))
+        self.initialize_console(options)
+        self.initialize_console(options)
+        after = self.sessions("outer")["main"]["windows"]
+        self.assertEqual(len(after), 11)
+        self.assertEqual(after[-1]["name"], "my debug console")
+        self.assertEqual(after[-1]["pane_dead"], "0")
+        self.assertEqual(after[0]["pane_dead"], "1")
+        respawns = [event for event in self.events() if event["kind"] == "respawn_pane"]
+        self.assertEqual(len(respawns), 1)
+        self.assertEqual(respawns[0]["pane"], console_id)
+        tokens = [event["tokens"] for event in self.events()
+                  if event["kind"] == "command" and event["tokens"][0] == "respawn-pane"]
+        self.assertNotIn("-k", tokens[0])
+
+    def test_console_preserves_unowned_window_with_same_name(self):
+        self.yaml.write_text(self.yaml.read_text().replace("      logs:", "      erm:"))
+        options = self.console_options()
+        self.initialize_console(options)
+        self.initialize_console(options)
+        windows = self.sessions("outer")["main"]["windows"]
+        existing = next(window for window in windows if window["name"] == "erm")
+        console = next(window for window in windows if window["name"] == "erm-console")
+        self.assertIn("attach-session", existing["command"][0])
+        self.assertNotIn("@erm_console", existing.get("pane_options", {}))
+        self.assertEqual(console["command"][1:], ["shell", "--reconnect"])
+        self.assertEqual(len(windows), 11)
+
+    def test_console_concurrent_reconcile_creates_only_one_pane(self):
+        options = self.console_options()
+        self.erlang('{ok,P}=tmux_py:initialize(' + term(options) + '), Parent=self(), '
+                    '[spawn(fun()->Parent!{N,tmux_py:ensure_console(P,' + term(options) + ')} end) '
+                    '|| N <- lists:seq(1,4)], '
+                    '[receive {N,{ok,#{phase:=ready}}}->ok after 15000->error(console_timeout) end '
+                    '|| N <- lists:seq(1,4)]')
+        windows = self.sessions("outer")["main"]["windows"]
+        self.assertEqual(len(windows), 11)
+        self.assertEqual(sum(window.get("pane_options", {}).get("@erm_console") == "erm-user-shell-v1"
+                             for window in windows), 1)
+
+    def test_console_auto_requires_actual_user_runtime_and_can_be_disabled(self):
+        options = self.console_options()
+        options.pop("console_enabled")
+        self.erlang('{ok,P}=tmux_py:initialize(' + term(options) + '), '
+                    '{ok,#{phase:=disabled}}=tmux_py:ensure_console(P,' + term(options) + ')')
+        self.assertEqual(len(self.sessions("outer")["main"]["windows"]), 10)
+        self.env.update(ERM_USER_SERVICE="1", ERM_USER_LAUNCHER=options["console_launcher"],
+                        ERM_USER_RUNTIME_DIR=str(self.root / "runtime"))
+        self.initialize_console(options)
+        disabled = dict(options, console_enabled=False)
+        self.erlang('{ok,P}=tmux_py:initialize(' + term(disabled) + '), '
+                    '{ok,#{phase:=disabled}}=tmux_py:ensure_console(P,' + term(disabled) + ')')
+        self.assertEqual(len(self.sessions("outer")["main"]["windows"]), 11)
+
+    def test_console_defaults_to_outer_term0_in_supplied_workspace(self):
+        options = self.console_options()
+        options.update(windows_config=str(Path(__file__).parents[2] / "priv/tmux/configs/tmuxpy-supplied.example.yml"),
+                       sessions=["term2", "term1", "term0"])
+        self.erlang('{ok,P}=tmux_py:initialize(' + term(options) + '), '
+                    '{ok,#{phase:=ready,session:="term0",server:="outer"}}='
+                    'tmux_py:ensure_console(P,' + term(options) + ')')
+        for name, session in self.sessions("outer").items():
+            owned = [window for window in session["windows"]
+                     if window.get("pane_options", {}).get("@erm_console") == "erm-user-shell-v1"]
+            self.assertEqual(len(owned), 1 if name == "term0" else 0)
+
+    def test_console_failure_is_reported_and_does_not_block_workspace_initialization(self):
+        options = dict(self.options, enabled=True, launch_terminals=False, use_erm_display=False,
+                       console_enabled=True, console_launcher=str(self.root / "missing-erm-user"))
+        self.erlang('application:set_env(erm,tmux,' + term(options) + '), '
+                    '{ok,Pid}=erm_tmux:start_link(), '
+                    'Wait=fun F(0)->error(console_error_not_reported); F(N)->'
+                    'case erm_tmux:status() of '
+                    '#{phase:=waiting,outer_sessions:=["main"],pending_terminals:=[], '
+                    'console:=#{phase:=waiting},last_error:={console_not_ready,_}}->ok; '
+                    '_ -> timer:sleep(10),F(N-1) end end, Wait(500), gen_server:stop(Pid)')
+        self.assertEqual(set(self.sessions("inner")), {"code", "logs"})
+        self.assertEqual(len(self.sessions("outer")["main"]["windows"]), 10)
 
     def test_inner_sessions_precede_outer_and_yaml_scalars_survive(self):
         self.initialize()
@@ -117,6 +247,35 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(str(self.sockets / "tmux_inner_socket"), command_text)
         self.assertIn("env", command_text)
         self.assertIn("TMUX", command_text)
+
+    def test_session_status_targets_use_a_session_component_for_pane_commands(self):
+        self.initialize()
+        for server in ["inner", "outer"]:
+            for name, session in self.sessions(server).items():
+                options = session["options"]
+                self.assertIn("fg=black,bg=green,bold", options["status-left"])
+                self.assertIn("#S", options["status-left"])
+                self.assertIn("#h %H:%M:%S", options["status-right"])
+                commands = [event["tokens"] for event in self.events()
+                            if event["kind"] == "command" and
+                            event["socket"].endswith("tmux_" + server + "_socket")]
+                for status in ["status-left", "status-right"]:
+                    self.assertTrue(any(tokens[:4] == ["set-option", "-t", "=" + name + ":", status]
+                                        for tokens in commands), (name, status))
+
+    def test_pane_target_fixture_rejects_a_bare_exact_session(self):
+        self.initialize()
+        self.erlang('{ok,C}=tmux_py:connection_opts("outer",' + term(self.options) + '), '
+                    '{ok,Ctl}=tmux_control:start(C#{session=>"=main"}), '
+                    'ok=tmux_control:await_ready(Ctl,1000), '
+                    '{error,tmux_error,#{stderr:=[<<"no such session: =main">>]}}='
+                    'tmux_control:cmd(Ctl,"set-option -t \'=main\' status-left wrong",1000), '
+                    '{error,tmux_error,#{stderr:=[<<"no such session: =main">>]}}='
+                    'tmux_control:cmd(Ctl,"list-panes -s -t \'=main\'",1000), '
+                    '{ok,_}=tmux_control:cmd(Ctl,"set-option -t \'=main:\' status-left correct",1000), '
+                    '{ok,_}=tmux_control:cmd(Ctl,"list-panes -s -t \'=main:\'",1000), '
+                    'ok=tmux_control:stop(Ctl)')
+        self.assertEqual(self.sessions("outer")["main"]["options"]["status-left"], "correct")
 
     def test_flat_tmuxpy_definitions_resolve_inner_commands_and_keep_order(self):
         self.yaml.write_text("windows:\n  main:\n    windows:\n      zebra: {}\n      alpha: {}\n"
@@ -392,21 +551,28 @@ class WorkspaceTests(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         (bin_dir / "herbstclient").symlink_to(os.environ["TMUX_HC_FIXTURE_SCRIPT"])
-        (bin_dir / "xterm").symlink_to(os.environ["TMUX_TERMINAL_FIXTURE_SCRIPT"])
         self.env["PATH"] = str(bin_dir) + os.pathsep + self.env["PATH"]
         terminal_log = self.root / "terminals.jsonl"
         self.env.update(DISPLAY=":88", TMUX_TERMINAL_FIXTURE_LOG=str(terminal_log))
-        config = dict(self.options, enabled=True, use_erm_display=False,
-                      terminal_path=str(bin_dir / "xterm"))
-        self.erlang('application:set_env(erm,tmux,' + term(config) + '), '
-                    'ok=hlwm_events:launch_st_tmux("main"), timer:sleep(100)')
-        launches = [json.loads(line) for line in terminal_log.read_text().splitlines()]
-        self.assertEqual(len(launches), 1)
-        args = launches[0]["args"]
-        self.assertEqual(args[:10], ["-fa", "Hack", "-fs", "12", "-T", "main",
-                                     "-name", "main", "-class", "main"])
-        self.assertEqual(args[args.index("-e") + 1], self.options["tmux_path"])
-        self.assertEqual(args[-4:], ["attach-session", "-E", "-t", "=main"])
+        for terminal in ("xterm", "uxterm"):
+            (bin_dir / terminal).symlink_to(os.environ["TMUX_TERMINAL_FIXTURE_SCRIPT"])
+            for custom in ([], ["-tn", "xterm-direct", "-fs", "15"]):
+                with self.subTest(terminal=terminal, terminal_args=custom):
+                    terminal_log.unlink(missing_ok=True)
+                    config = dict(self.options, enabled=True, use_erm_display=False,
+                                  terminal_path=str(bin_dir / terminal), terminal_args=custom)
+                    self.erlang('application:set_env(erm,tmux,' + term(config) + '), '
+                                'ok=hlwm_events:launch_st_tmux("main"), timer:sleep(100)')
+                    launches = [json.loads(line) for line in terminal_log.read_text().splitlines()]
+                    self.assertEqual(len(launches), 1)
+                    args = launches[0]["args"]
+                    self.assertEqual(args[:12], ["-tn", "xterm-256color", "-fa", "Hack", "-fs", "12",
+                                                "-T", "main", "-name", "main", "-class", "main"])
+                    # User terminal arguments remain later than the defaults,
+                    # so explicit terminal type/font choices retain precedence.
+                    self.assertEqual(args[12:args.index("-e")], custom)
+                    self.assertEqual(args[args.index("-e") + 1], self.options["tmux_path"])
+                    self.assertEqual(args[-4:], ["attach-session", "-E", "-t", "=main"])
 
     def test_default_terminal_prefers_installed_st_then_packaged_xterm(self):
         bin_dir = self.root / "terminal-bin"
@@ -509,7 +675,7 @@ class WorkspaceTests(unittest.TestCase):
         self.initialize(twice=True)
         owners = [json.loads(line) for line in self.owner_log.read_text().splitlines()]
         self.assertEqual(len(owners), 2)
-        self.assertEqual({args[args.index("-S") + 1] for args in owners},
+        self.assertEqual({args[args.index("--socket") + 1] for args in owners},
                          {str(self.sockets / "tmux_inner_socket"), str(self.sockets / "tmux_outer_socket")})
         self.assertEqual(len({next(a for a in args if a.startswith("--unit=")) for args in owners}), 2)
         for args in owners:
@@ -518,8 +684,8 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn("--property=KillMode=control-group", args)
             self.assertIn("--property=Type=exec", args)
             self.assertIn("--property=UMask=0077", args)
-            self.assertIn("-D", args)
-            self.assertEqual(args[args.index("--") + 1], self.options["tmux_path"])
+            self.assertEqual(args[args.index("--") + 1], self.options["server_helper_path"])
+            self.assertEqual(args[args.index("--tmux") + 1], self.options["tmux_path"])
         peer_calls = [event["args"] for event in self.events() if event["kind"] == "argv"]
         self.assertTrue(peer_calls)
         self.assertTrue(all("-N" in args for args in peer_calls))
@@ -532,6 +698,58 @@ class WorkspaceTests(unittest.TestCase):
         self.initialize()
         self.assertFalse(self.owner_log.exists())
         self.assertEqual(len([event for event in self.events() if event["kind"] == "create_session"]), 3)
+
+    def test_refused_owned_sockets_are_recovered_and_live_retry_is_adopted(self):
+        self.options["systemd_servers"] = True
+        for name in ["inner", "outer"]:
+            os.mknod(self.sockets / ("tmux_" + name + "_socket"), stat.S_IFSOCK | 0o600)
+        self.initialize(twice=True)
+        owners = [json.loads(line) for line in self.owner_log.read_text().splitlines()]
+        self.assertEqual(len(owners), 2)
+        self.assertEqual(set(self.sessions("inner")), {"code", "logs"})
+        self.assertEqual(set(self.sessions("outer")), {"main"})
+        self.assertTrue(self.probe_log.exists())
+        self.assertEqual(len([event for event in self.events() if event["kind"] == "create_session"]), 3)
+
+    def test_probe_permission_timeout_and_unsupported_errors_never_replace_socket(self):
+        self.options["systemd_servers"] = True
+        endpoint = self.sockets / "tmux_inner_socket"
+        os.mknod(endpoint, stat.S_IFSOCK | 0o600)
+        inode = endpoint.stat().st_ino
+        for reason in ["eacces", "eperm", "timeout", "enotsup"]:
+            with self.subTest(reason=reason):
+                Path(str(endpoint) + ".fixture-listener").write_text(reason)
+                self.erlang('{error,{workspace_initialization_failed,#{cause:='
+                            '{tmux_socket_probe_failed,_,' + reason + '}}}}='
+                            'tmux_py:initialize(' + term(self.options) + ')')
+                self.assertFalse(self.owner_log.exists())
+                self.assertFalse(self.log.exists())
+                self.assertEqual(endpoint.stat().st_ino, inode)
+
+    def test_owner_socket_inode_without_accepting_listener_is_not_ready(self):
+        self.options["systemd_servers"] = True
+        self.env["TMUX_OWNER_FIXTURE_NO_LISTENER"] = "1"
+        self.erlang('{error,{workspace_initialization_failed,#{cause:={tmux_server_owner_not_ready,_}}}}='
+                    'tmux_py:initialize(' + term(self.options) + ')')
+        self.assertTrue((self.sockets / "tmux_inner_socket").exists())
+        self.assertTrue(self.owner_log.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_standalone_user_service_uses_separate_tmux_units_without_managed_login(self):
+        options = self.console_options()
+        self.env.update(ERM_USER_SERVICE="1", ERM_USER_LAUNCHER=options["console_launcher"],
+                        ERM_USER_RUNTIME_DIR=str(self.root / "runtime"))
+        self.assertNotIn("ERM_MANAGED_SESSION", self.env)
+        self.initialize(twice=True)
+        owners = [json.loads(line) for line in self.owner_log.read_text().splitlines()]
+        self.assertEqual(len(owners), 2)
+        for args in owners:
+            self.assertIn("--user", args)
+            self.assertIn("--property=PartOf=graphical-session.target", args)
+            self.assertIn("--property=KillMode=control-group", args)
+        peer_calls = [event["args"] for event in self.events() if event["kind"] == "argv"]
+        self.assertTrue(all("-N" in args for args in peer_calls))
+        self.assertFalse(any("start" in args or "restart" in args for args in owners))
 
     def test_owner_failure_never_falls_back_to_an_erm_owned_server(self):
         self.options["systemd_servers"] = True

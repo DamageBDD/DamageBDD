@@ -1,6 +1,8 @@
 #!/usr/bin/env escript
 %%! -noshell
 %% Add launch assets after relx, without replacing the parent build profile.
+-include_lib("kernel/include/file.hrl").
+
 main([Release0, Source0]) ->
     try
         Release = filename:absname(Release0),
@@ -8,21 +10,39 @@ main([Release0, Source0]) ->
         {ok, Data} = file:read_file(filename:join([Release, "releases", "start_erl.data"])),
         [Erts, Vsn] = string:lexemes(binary_to_list(Data), " \t\r\n"),
         true = safe_component(Erts), true = safe_component(Vsn),
+        %% Validate before writing generated files: no source-tree link or
+        %% accidentally retained runtime cookie may become public package data.
+        _ = release_entries(Release),
         required(filename:join([Release, "releases", Vsn, "start_clean.boot"])),
         clean_boot(Release, Vsn),
-        required(filename:join([Release, "erts-" ++ Erts, "bin", "erlexec"])),
-        required(filename:join([Release, "bin", "erm-user"])),
+        required_executable(filename:join([Release, "erts-" ++ Erts, "bin", "erlexec"])),
+        required_executable(filename:join([Release, "erts-" ++ Erts, "bin", "beam.smp"])),
+        required_executable(filename:join([Release, "erts-" ++ Erts, "bin", "run_erl"])),
+        required_executable(filename:join([Release, "erts-" ++ Erts, "bin", "to_erl"])),
+        required_executable(filename:join([Release, "bin", "erm-user"])),
         required(filename:join([Release, "share", "erm-user", "systemd", "user", "erm-user.service"])),
         [Erm] = filelib:wildcard(filename:join([Release, "lib", "erm-*", "ebin", "erm.app"])),
         Ebin = filename:dirname(Erm),
         Priv = filename:join(filename:dirname(Ebin), "priv"),
         lists:foreach(fun(M) -> required(filename:join(Ebin, M ++ ".beam")) end,
-            ["erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py"]),
-        required(filename:join(Priv, "erm_greetd_auth")),
-        required(filename:join(Priv, "erm_tty_owner")),
-        required(filename:join([Priv, "bin", "gtknode4"])),
-        required(filename:join([Priv, "herbstluftwm", "autostart"])),
-        required(filename:join([Priv, "tmux", "outer.conf"])),
+            ["erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py",
+             "erm_mpv", "erm_mpv_proc", "erm_mpv_service"]),
+        required_executable(filename:join(Priv, "erm_greetd_auth")),
+        required_executable(filename:join(Priv, "erm_tty_owner")),
+        required_executable(filename:join([Priv, "bin", "gtknode4"])),
+        required_executable(filename:join([Priv, "bin", "erm_tmux_server"])),
+        Herbst = filename:join(Priv, "herbstluftwm"),
+        required_executable(filename:join(Herbst, "autostart")),
+        lists:foreach(fun(Name) ->
+            required_executable(filename:join([Herbst, "bin", Name])) end,
+            ["display-layout", "session-menu", "term.sh", "focus-term.sh", "focus-tag.sh", "x11-env"]),
+        required(filename:join([Herbst, "lib", "common.sh"])),
+        lists:foreach(fun(Name) ->
+            required(filename:join([Herbst, "conf.d", Name ++ ".sh"])) end,
+            ["00-platform", "10-environment", "20-behaviour", "30-theme", "40-tags",
+             "50-keybindings", "60-rules", "70-monitors", "80-session", "90-services"]),
+        lists:foreach(fun(Name) -> required(filename:join([Priv,"tmux",Name])) end,
+            ["outer.conf", "inner.conf", "common.conf", "configs/default.yml"]),
         verify_yamerl(Release, Vsn),
         Package = filename:join([Source, "apps", "erm", "packaging"]),
         Desktop = filename:join(Package, "desktop"),
@@ -33,6 +53,8 @@ main([Release0, Source0]) ->
             filename:join(Share, Name), 8#755) end,
             ["install.sh", "erm_greeter", "erm_session"]),
         copy(filename:join(Desktop, "erm-desktop"), filename:join([Release,"bin","erm-desktop"]), 8#755),
+        copy(filename:join([Herbst,"bin","session-menu"]),
+             filename:join([Release,"bin","erm-session-menu"]), 8#755),
         lists:foreach(fun(Name) -> copy(filename:join(Desktop, Name),
             filename:join([Release,"bin",Name]), 8#755) end,
             ["erm-setup", "erm-login-manager"]),
@@ -47,6 +69,11 @@ main([Release0, Source0]) ->
             ["erm-autostart.desktop", "erm-herbstluftwm.desktop"]),
         copy(filename:join([Desktop,"postinst.d","40-erm-setup.sh"]),
             filename:join([Share,"postinst.d","40-erm-setup.sh"]), 8#755),
+        %% rebar3_pkg copies these hooks into the release root after staging.
+        %% Stage our hook here too so its directory is included in the upgrade
+        %% permission manifest even when pacman retains an old private mode.
+        copy(filename:join([Desktop,"postinst.d","40-erm-setup.sh"]),
+            filename:join([Release,"postinst.d","40-erm-setup.sh"]), 8#755),
         copy(filename:join(Priv, "erm_tty_owner"), filename:join([Release,"bin","erm-tty-owner"]), 8#755),
         lists:foreach(fun(Name) -> copy(filename:join([Package,"sysconfig",Name]),
             filename:join(Share,Name), 8#644) end, ["greeter.config","session-host.config"]),
@@ -57,6 +84,11 @@ main([Release0, Source0]) ->
              filename:join(Share,"README.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","tmux-workspaces.md"]),
              filename:join(Share,"tmux-workspaces.md"), 8#644),
+        copy(filename:join([Source,"apps","erm","doc","erm_shell_mpv.md"]),
+             filename:join(UserShare,"shell-and-media.md"), 8#644),
+        copy(filename:join(UserPackage,"README.md"), filename:join(UserShare,"README.md"), 8#644),
+        write_public_directories(Release),
+        normalize_release_modes(Release),
         io:format("ERM desktop entries and assets verified and staged.~n")
     catch
         C:R -> io:format(standard_error,"Desktop staging failed: ~p:~p~n",[C,R]), halt(1)
@@ -86,11 +118,103 @@ clean_boot(Release,Vsn) ->
                       F =:= start_boot orelse F =:= start],
     [] = Started -- [kernel,stdlib],
     Script = {script,Name,Minimal},
-    ok = file:write_file(filename:join(Directory,"desktop_clean.boot"),term_to_binary(Script)),
-    ok = file:write_file(filename:join(Directory,"desktop_clean.script"),io_lib:format("~tp.~n",[Script])).
+    Boot = filename:join(Directory,"desktop_clean.boot"),
+    Text = filename:join(Directory,"desktop_clean.script"),
+    ok = file:write_file(Boot,term_to_binary(Script)),
+    ok = file:change_mode(Boot,8#644),
+    ok = file:write_file(Text,io_lib:format("~tp.~n",[Script])),
+    ok = file:change_mode(Text,8#644).
 required(Path) -> case filelib:is_regular(Path) of true -> ok; false -> error({missing,Path}) end.
+required_executable(Path) ->
+    required(Path),
+    case file:read_file_info(Path) of
+        {ok, #file_info{mode = Mode}} when (Mode band 8#111) =/= 0 -> ok;
+        {ok, _} -> error({not_executable,Path});
+        {error,Reason} -> error({unreadable,Path,Reason})
+    end.
 copy(From,To,Mode) ->
     ok = filelib:ensure_dir(To), {ok,_} = file:copy(From,To), ok = file:change_mode(To,Mode).
+
+%% Pacman preserves existing directory permissions during upgrades. Record
+%% the directories of the validated package payload, so post-install can
+%% migrate only those paths rather than chmod arbitrary installed data.
+write_public_directories(Release) ->
+    Root = filename:split(Release),
+    Paths = [public_relative_directory(Root,Path) ||
+                {Path,directory,_} <- release_entries(Release)],
+    Names = ["." | lists:usort(Paths -- ["."])],
+    Manifest = filename:join([Release,"share","erm-desktop","public-directories.manifest"]),
+    case file:read_link_info(Manifest) of
+        {error,enoent} -> ok;
+        {ok,#file_info{type=regular,links=1}} -> ok;
+        _ -> error({invalid_directory_manifest,Manifest})
+    end,
+    Bytes = unicode:characters_to_binary([[Name,$\n] || Name <- Names]),
+    true = is_binary(Bytes),
+    ok = file:write_file(Manifest,Bytes),
+    ok = file:change_mode(Manifest,8#644).
+
+public_relative_directory(Root,Path) ->
+    Parts = lists:nthtail(length(Root),filename:split(Path)),
+    case Parts of
+        [] -> ".";
+        _ ->
+            true = lists:all(fun(Part) ->
+                Part =/= [] andalso Part =/= "." andalso Part =/= ".." andalso
+                lists:all(fun(C) -> C >= 32 andalso C =/= 127 end,Part)
+            end,Parts),
+            string:join(Parts,"/")
+    end.
+
+%% This is the immutable, publicly readable release payload. Per-user config,
+%% credentials, cookies and logs live outside it. A build launched from ERM
+%% inherits UMask=0077; copying that mode into a root-owned package prevents
+%% both the greeter and the desktop user from traversing/reading the runtime.
+%% Normalize the complete selected payload, including cached relx output.
+%% First collect and validate every entry so a bad link cannot cause chmod
+%% outside this release or leave a partially normalized payload on failure.
+normalize_release_modes(Release) ->
+    Entries = release_entries(Release),
+    lists:foreach(fun
+        ({Path, directory, _}) -> ok = file:change_mode(Path,8#755);
+        ({Path, regular, Mode}) ->
+            Public = case Mode band 8#111 of 0 -> 8#644; _ -> 8#755 end,
+            ok = file:change_mode(Path,Public);
+        ({_, symlink, _}) -> ok
+    end, Entries).
+
+release_entries(Release) ->
+    {ok,#file_info{type=directory}} = file:read_link_info(Release),
+    release_entries(Release,Release,".").
+
+release_entries(Release,Path,Relative) ->
+    case filename:basename(Path) of
+        ".erlang.cookie" -> error({runtime_cookie_in_release,Path});
+        _ -> ok
+    end,
+    case file:read_link_info(Path) of
+        {ok,#file_info{type=directory,mode=Mode}} ->
+            {ok,Names} = file:list_dir(Path),
+            [{Path,directory,Mode} | lists:append([
+                release_entries(Release,filename:join(Path,Name),
+                    filename:join(Relative,Name)) || Name <- lists:sort(Names)])];
+        {ok,#file_info{type=regular,mode=Mode,links=1}} -> [{Path,regular,Mode}];
+        {ok,#file_info{type=regular}} -> error({shared_hardlink_in_release,Path});
+        {ok,#file_info{type=symlink,mode=Mode}} ->
+            {ok,Target} = file:read_link(Path),
+            case filename:pathtype(Target) =:= relative andalso
+                 filelib:safe_relative_path(Relative,Release) =/= unsafe of
+                true ->
+                    case file:read_file_info(Path) of
+                        {ok,#file_info{type=Type}} when Type =:= regular; Type =:= directory ->
+                            [{Path,symlink,Mode}];
+                        _ -> error({invalid_release_symlink,Path})
+                    end;
+                false -> error({external_release_symlink,Path})
+            end;
+        {ok,#file_info{type=Type}} -> error({unsupported_release_entry,Path,Type});
+        {error,Reason} -> error({unreadable_release_entry,Path,Reason})
+    end.
 safe_component(S) when is_list(S), S =/= [] ->
     S =/= "." andalso S =/= ".." andalso lists:all(fun(C) ->
         (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z) orelse

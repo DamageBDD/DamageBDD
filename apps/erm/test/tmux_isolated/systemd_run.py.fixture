@@ -13,5 +13,11 @@ if os.environ.get("TMUX_OWNER_FIXTURE_FAIL") == "1":
     print("simulated user-manager failure", file=sys.stderr)
     sys.exit(1)
 if os.environ.get("TMUX_OWNER_FIXTURE_NO_SOCKET") != "1":
-    endpoint = Path(args[args.index("-S") + 1])
+    endpoint = Path(args[args.index("--socket") + 1])
+    # Model the helper's replacement of a refused, owned socket. Real helper
+    # locking and kernel error classification have separate focused tests.
+    if endpoint.exists():
+        endpoint.unlink()
     os.mknod(endpoint, stat.S_IFSOCK | 0o600)
+    Path(str(endpoint) + ".fixture-listener").write_text(
+        "econnrefused" if os.environ.get("TMUX_OWNER_FIXTURE_NO_LISTENER") == "1" else "live")

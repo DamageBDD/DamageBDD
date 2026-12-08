@@ -1,0 +1,150 @@
+-module(erm_mpv_ui_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+ui_test_() ->
+    {foreach, fun setup/0, fun cleanup/1,
+     [fun status_does_not_start_workers/0,
+      fun disabled_gtk_is_reported/0,
+      fun missing_distribution_is_reported/0,
+      fun delayed_gtk_builds_real_player_tree/0,
+      fun close_before_ready_stays_hidden/0,
+      fun gtk_restart_recovers_without_playback_commands/0,
+      fun invalid_tree_rolls_back_and_recovers/0,
+      fun repeated_show_reuses_window/0]}.
+
+setup() ->
+    application:set_env(erm, log_to_file, false),
+    application:set_env(erm, gtknode4, #{enabled => true, mode => fake}),
+    application:set_env(erm, erm_mpv_resource_dir, os:getenv("ERM_MPV_UI_RESOURCE_DIR")),
+    erm_mpv_proc:reset(),
+    true = register(erm_mpv_proc, self()),
+    ok.
+
+cleanup(_) ->
+    stop(erm_mpv),
+    stop(gtknode4_sup),
+    case whereis(erm_mpv_proc) of
+        undefined -> ok;
+        _ -> unregister(erm_mpv_proc)
+    end,
+    [application:unset_env(erm, K) || K <- [gtknode4, erm_mpv_resource_dir, log_to_file]],
+    erm_mpv_proc:reset().
+
+status_does_not_start_workers() ->
+    ?assertMatch(#{server := not_started, ui := not_started}, erm_mpv:status()),
+    ?assertEqual(undefined, whereis(erm_mpv)),
+    ?assertEqual(undefined, whereis(gtknode4)),
+    ?assertEqual([], erm_mpv_proc:operations()).
+
+disabled_gtk_is_reported() ->
+    application:set_env(erm, gtknode4, #{enabled => false}),
+    start_player(),
+    Status = wait_status(fun(S) -> maps:get(last_ui_error, S) =:= gtknode4_disabled end),
+    ?assertMatch(#{ui := waiting, startup_blocker := gtknode4_disabled,
+                  gtknode4_enabled := false, ui_retry_pending := true}, Status).
+
+missing_distribution_is_reported() ->
+    ?assertEqual(nonode@nohost, node()),
+    application:set_env(erm, gtknode4, #{enabled => true, mode => local_cnode}),
+    start_player(),
+    ?assertMatch(#{ui := waiting, last_ui_error := erlang_distribution_not_started},
+        wait_status(fun(S) -> maps:get(last_ui_error, S) =:= erlang_distribution_not_started end)).
+
+delayed_gtk_builds_real_player_tree() ->
+    start_player(),
+    ?assertMatch(#{ui := waiting, last_ui_error := gtkgs_not_started}, erm_mpv:status()),
+    start_gtk(),
+    #{window := Window, last_ui_error := undefined} = ready(),
+    ?assertEqual(<<"ERM Media">>, gtkgs:read(Window, title)),
+    ?assertEqual(true, gtkgs:read(Window, shown)),
+    ?assertMatch([_ | _], gtkgs:read(Window, children)).
+
+close_before_ready_stays_hidden() ->
+    start_player(),
+    ok = erm_mpv:close(),
+    start_gtk(),
+    #{window := Window, show_requested := false} =
+        wait_status(fun(S) -> maps:get(ui, S) =:= hidden end),
+    ?assertEqual(false, gtkgs:read(Window, shown)),
+    ok = erm_mpv:show(),
+    ?assertEqual(Window, maps:get(window, ready())),
+    ?assertEqual(true, gtkgs:read(Window, shown)).
+
+gtk_restart_recovers_without_playback_commands() ->
+    start_gtk(),
+    start_player(),
+    #{window := OldWindow} = ready(),
+    Player = whereis(erm_mpv),
+    stop(gtknode4_sup),
+    wait_status(fun(S) -> maps:get(ui, S) =:= waiting end),
+    start_gtk(),
+    #{window := NewWindow} = ready(),
+    ?assertNotEqual(OldWindow, NewWindow),
+    ?assertEqual(Player, whereis(erm_mpv)),
+    ?assertEqual(true, gtkgs:read(NewWindow, shown)),
+    Operations = erm_mpv_proc:operations(),
+    ?assertMatch([_ | _], Operations),
+    ?assert(lists:all(fun
+        ({ensure_started, _}) -> true;
+        ({status, []}) -> true;
+        (_) -> false
+    end, Operations)).
+
+invalid_tree_rolls_back_and_recovers() ->
+    Root = filename:join(os:getenv("ERM_MPV_UI_TEST_ROOT"), "invalid-layout"),
+    Path = filename:join([Root, "layouts", "player.term"]),
+    ok = filelib:ensure_dir(Path),
+    ok = file:write_file(Path,
+        "[{window,mpv_window,[],[{unsupported_widget,bad_child,[]}]}].\n"),
+    application:set_env(erm, erm_mpv_resource_dir, Root),
+    start_gtk(),
+    start_player(),
+    Status = wait_status(fun(S) ->
+        case maps:get(last_ui_error, S) of
+            {tree_node_failed, {unsupported_widget, bad_child}, _, _} -> true;
+            _ -> false
+        end
+    end),
+    ?assertMatch(#{ui := waiting, window := undefined}, Status),
+    application:set_env(erm, erm_mpv_resource_dir, os:getenv("ERM_MPV_UI_RESOURCE_DIR")),
+    ?assertMatch(#{ui := ready, last_ui_error := undefined}, ready()).
+
+repeated_show_reuses_window() ->
+    start_gtk(),
+    start_player(),
+    #{window := Window} = ready(),
+    ok = erm_mpv:show(),
+    ok = erm_mpv:show(),
+    ?assertEqual(Window, maps:get(window, ready())),
+    ok = erm_mpv:close(),
+    ?assertMatch(#{ui := hidden}, erm_mpv:status()),
+    ok = erm_mpv:show(),
+    ?assertEqual(Window, maps:get(window, ready())).
+
+start_player() ->
+    {ok, Pid} = erm_mpv:start_link(),
+    unlink(Pid),
+    _ = erm_mpv:status(),
+    Pid.
+
+start_gtk() ->
+    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake}),
+    unlink(Sup),
+    ok = gtknode4:await_ready(1000),
+    Sup.
+
+ready() -> wait_status(fun(S) -> maps:get(ui, S) =:= ready end).
+wait_status(Fun) -> wait_status(Fun, 150).
+wait_status(_Fun, 0) -> error({ui_wait_timeout, erm_mpv:status()});
+wait_status(Fun, N) ->
+    S = erm_mpv:status(),
+    case Fun(S) of
+        true -> S;
+        false -> receive after 20 -> wait_status(Fun, N - 1) end
+    end.
+
+stop(Name) ->
+    case whereis(Name) of
+        undefined -> ok;
+        Pid -> gen_server:stop(Pid, normal, 3000)
+    end.

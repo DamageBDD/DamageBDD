@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Own one tmux server in a user unit, safely recovering an abandoned socket."""
+
+import argparse
+import errno
+import fcntl
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+
+class OwnerError(RuntimeError):
+    pass
+
+
+class Stopping(Exception):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+class StopState:
+    def __init__(self):
+        self.signum = None
+
+    def receive(self, signum, _frame):
+        self.signum = signum
+
+    def check(self):
+        if self.signum is not None:
+            raise Stopping(self.signum)
+
+
+def socket_state(path):
+    """Only kernel refusal/missing-path errors establish an absent listener."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+        raise OwnerError("unsafe tmux socket: " + path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(0.5)
+        try:
+            peer.connect(path)
+        except OSError as error:
+            if error.errno == errno.ENOENT:
+                return "absent"
+            if error.errno == errno.ECONNREFUSED:
+                return "stale"
+            raise OwnerError("cannot probe tmux socket %s: %s" % (path, error)) from error
+    return "live"
+
+
+def check_lock_info(info, path):
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise OwnerError("unsafe tmux lock file: " + path)
+
+
+def same_lock(fd, path):
+    held = os.fstat(fd)
+    if held.st_nlink == 0:
+        return False  # The pathname no longer refers to this lock inode.
+    check_lock_info(held, path)
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    check_lock_info(current, path)
+    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+
+
+def acquire_lock(path, until, stop):
+    """Serialize ERM owners with their own lock; never truncate its file."""
+    while True:
+        stop.check()
+        if time.monotonic() >= until:
+            raise OwnerError("timed out acquiring tmux lock: " + path)
+        try:
+            check_lock_info(os.lstat(path), path)
+        except FileNotFoundError:
+            pass
+        # O_NOFOLLOW also closes the lstat/open symlink race. O_NONBLOCK
+        # prevents a substituted FIFO from blocking before fstat rejects it.
+        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path, flags, 0o600)
+        keep = False
+        try:
+            if not same_lock(fd, path):
+                continue
+            while True:
+                stop.check()
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        raise OwnerError("timed out acquiring tmux lock: " + path)
+                    time.sleep(0.02)
+            # A replaced pathname must be locked again: an obsolete inode
+            # no longer serializes other ERM owners using the current path.
+            if not same_lock(fd, path):
+                continue
+            keep = True
+            return fd
+        finally:
+            if not keep:
+                os.close(fd)
+
+
+def stop_child(child, signum=signal.SIGTERM):
+    if child is None or child.poll() is not None:
+        return
+    child.send_signal(signum)
+    try:
+        child.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=3)
+
+
+def wait_listener(child, path, until, stop):
+    while True:
+        stop.check()
+        status = child.poll()
+        if status is not None:
+            raise OwnerError("tmux exited before accepting connections (status %s)" % status)
+        if socket_state(path) == "live":
+            return
+        if time.monotonic() >= until:
+            raise OwnerError("tmux did not accept connections: " + path)
+        time.sleep(0.02)
+
+
+def run_owner(tmux, path, config=None, timeout=5.0, stop=None):
+    stop = stop or StopState()
+    until = time.monotonic() + timeout
+    # tmux -D still acquires its own <socket>.lock during client startup.
+    # Holding that lock here would block the child until our readiness timeout.
+    fd = acquire_lock(path + ".erm-owner.lock", until, stop)
+    child = None
+    try:
+        stop.check()
+        if socket_state(path) == "live":
+            return 0  # Another starter won: preserve its server and config.
+        args = [tmux, "-D"]
+        if config is not None:
+            args.extend(["-f", config])
+        args.extend(["-S", path])
+        child = subprocess.Popen(args, close_fds=True)
+        wait_listener(child, path, until, stop)
+    except BaseException:
+        # Keep the lock until an unsuccessful/aborted child is reaped. The
+        # independent unit owns this whole interval even if ERM is restarted.
+        stop_child(child, stop.signum or signal.SIGTERM)
+        raise
+    finally:
+        os.close(fd)
+
+    try:
+        while True:
+            stop.check()
+            try:
+                return child.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        stop_child(child, stop.signum or signal.SIGTERM)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tmux", required=True)
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--config")
+    parser.add_argument("--timeout", type=float, default=5.0)
+    args = parser.parse_args()
+    if not 0 < args.timeout <= 60:
+        parser.error("timeout must be between 0 and 60 seconds")
+    if not os.path.isabs(args.tmux) or not os.path.isabs(args.socket):
+        parser.error("tmux and socket paths must be absolute")
+    os.umask(0o077)
+    stop = StopState()
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop.receive)
+    try:
+        status = run_owner(args.tmux, args.socket, args.config, args.timeout, stop)
+        return status if status >= 0 else 128 - status
+    except Stopping as error:
+        return 128 + error.signum
+    except (OwnerError, OSError) as error:
+        print("ERM tmux server: " + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

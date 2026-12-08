@@ -1,0 +1,32 @@
+%% Fixed systemd command protocol fixture: no host user manager is modified.
+-module(erm_dm_ops).
+-compile({no_auto_import,[put/2]}).
+-export([run/3, reset/0, calls/0, put/2]).
+reset() -> persistent_term:put(?MODULE, #{state => absent, calls => []}).
+put(Key, Value) -> persistent_term:put(?MODULE, (persistent_term:get(?MODULE))#{Key => Value}).
+get(Key, Default) -> maps:get(Key, persistent_term:get(?MODULE), Default).
+calls() -> lists:reverse(get(calls, [])).
+run(Name, Args, Timeout) ->
+    put(calls, [{Name, Args, Timeout} | get(calls, [])]),
+    case {Name, Args} of
+        {"systemctl", ["--user", "show" | _]} ->
+            case get(state, absent) of
+                absent -> {error, {exit_status, 4, <<"LoadState=not-found\nActiveState=inactive\nMainPID=0\n">>}};
+                active -> {ok, <<"LoadState=loaded\nActiveState=active\nMainPID=4567\n">>};
+                activating -> {ok, <<"LoadState=loaded\nActiveState=activating\nMainPID=0\n">>};
+                failed -> {ok, <<"LoadState=loaded\nActiveState=failed\nMainPID=0\n">>};
+                unavailable -> {error, {exit_status, 1, <<"Failed to connect to bus">>}};
+                malformed -> {ok, <<"LoadState=loaded\nUnknownState=true\n">>}
+            end;
+        {"systemd-run", _} ->
+            case get(start_result, success) of
+                success -> put(state, active), {ok, <<>>};
+                failed -> {error, {exit_status, 1, <<"fixture start failure">>}};
+                concurrent -> put(state, active), {error, {exit_status, 1, <<"Unit already exists">>}}
+            end;
+        {"systemctl", ["--user", "reset-failed", "--", _]} ->
+            put(state, absent), {ok, <<>>};
+        {"systemctl", ["--user", "stop", "--", _]} ->
+            put(state, absent), {ok, <<>>};
+        _ -> {error, {unexpected_command, Name, Args}}
+    end.

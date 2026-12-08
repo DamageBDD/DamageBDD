@@ -1,20 +1,26 @@
 -module(erm_dm_tests).
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
+-export([adding_handler/1, log/2]).
 
 lifecycle_test_() ->
     {timeout, 90, [
         {"login waits for exact readiness token, publishes environment, starts user unit", fun ready_login/0},
         {"a prior login's readiness token cannot start the desktop", fun stale_ready/0},
         {"WM exit ends the lifetime supervisor and closes Xorg", fun wm_logout/0},
-        {"user runtime failure cleans the partially started session", fun unit_failure/0},
+        {"WM exit is observed while a surviving app holds its output pipe open", fun wm_pipe_logout/0},
+        {"logout uses the captured actual logind session, not inherited environment", fun actual_session_logout/0},
+        {"invalid logind identities never terminate another session", fun invalid_session_logout/0},
+        {"user runtime failure retains the desktop for recovery", fun unit_failure/0},
+        {"a skipped user unit waits and recovers without duplicate stops or warning spam", fun unit_skipped/0},
         {"restarting user ERM leaves Xorg and the WM running", fun restart_user/0},
         {"GREETD session selection is resolved through the catalog", fun selected_session/0},
         {"GtkGS canonical select events update the login selection", fun ui_selection/0},
         {"cancellation waits for native acknowledgement before allowing retry", fun auth_cancel/0},
         {"Xauthority rejects a shared or symlinked runtime directory", fun invalid_runtime/0},
         {"operation timeouts use a total deadline", fun total_timeout/0},
-        {"a stalled signal helper cannot recursively spawn more helpers", fun signal_timeout/0}
+        {"a stalled signal helper cannot recursively spawn more helpers", fun signal_timeout/0},
+        {"port cleanup rejects a reused PID identity", fun stale_process_identity/0}
     ]}.
 
 ready_login() ->
@@ -57,16 +63,121 @@ wm_logout() ->
         Log = events(),
         ?assertNotEqual(nomatch, binary:match(Log, <<"\"stop\", \"erm-user.service\", \"erm-session.target\", \"graphical-session.target\"">>)),
         ?assertNotEqual(nomatch, binary:match(Log, <<"\"unset-environment\"">>)),
-        ?assertNotEqual(nomatch, binary:match(Log, <<"\"kind\": \"xorg-stop\"">>))
+        ?assertNotEqual(nomatch, binary:match(Log, <<"\"kind\": \"xorg-stop\"">>)),
+        assert_logout_order(Log)
     end).
 
-unit_failure() ->
-    with_case("unit-failure", fun() ->
+wm_pipe_logout() ->
+    with_case("wm-child-stdout", fun() ->
+        %% This unrelated process is deliberately outside the fake session
+        %% scope. The logout fixture must leave it running.
+        Other = open_port({spawn_executable, os:find_executable("python3")},
+            [binary, exit_status, {args, ["-c", "import time; time.sleep(30)"]}]),
+        Identity = erm_dm_ops:port_identity(Other),
+        try
+            {ok, Sup} = erm_dm_sup:start_link(session_host),
+            wait_phase(running),
+            wait_events(<<"\"kind\": \"wm-child-start\"">>, 1, 80),
+            Started = erlang:monotonic_time(millisecond),
+            ok = file:write_file(path("logout"), <<>>),
+            wait_down(Sup),
+            ?assert(erlang:monotonic_time(millisecond) - Started < 3000),
+            wait_events(<<"\"kind\": \"wm-child-stop\"">>, 1, 80),
+            ?assert(erm_dm_ops:process_alive(Identity)),
+            ?assertEqual(undefined, whereis(erm_dm_session_host)),
+            assert_logout_order(events())
+        after erm_dm_ops:stop_port(Other, Identity) end
+    end).
+
+assert_logout_order(Log) ->
+    Stop = <<"\"stop\", \"erm-user.service\", \"erm-session.target\", \"graphical-session.target\"">>,
+    Xorg = <<"\"kind\": \"xorg-stop\"">>,
+    Logout = <<"\"--no-ask-password\", \"terminate-session\", \"c-erm-fixture\"">>,
+    ?assert(position(Log, Stop) < position(Log, Xorg)),
+    ?assert(position(Log, <<"\"unset-environment\"">>) < position(Log, Xorg)),
+    ?assert(position(Log, Xorg) < position(Log, Logout)),
+    ?assertEqual(nomatch, binary:match(Log, <<"terminate-user">>)).
+
+actual_session_logout() ->
+    with_case("ready", fun() ->
+        os:putenv("XDG_SESSION_ID", "a-different-login"),
         {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(running),
+        ?assertMatch(#{session_scope_cleanup_available := true}, erm_dm_session_host:status()),
+        %% Changing the environment after capture must not change the target.
+        os:putenv("XDG_SESSION_ID", "yet-another-login"),
+        ok = erm_dm_session_host:stop(),
+        wait_down(Sup),
+        assert_logout_order(events())
+    end).
+
+invalid_session_logout() ->
+    lists:foreach(fun(Mode) ->
+        with_case("ready", fun() ->
+            ok = file:write_file(path("logind-mode"), Mode),
+            {ok, Sup} = erm_dm_sup:start_link(session_host),
+            wait_phase(running),
+            ?assertMatch(#{session_scope_cleanup_available := false}, erm_dm_session_host:status()),
+            ok = erm_dm_session_host:stop(),
+            wait_down(Sup),
+            ?assertEqual(nomatch, binary:match(events(), <<"terminate-session">>)),
+            ?assertNotEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>))
+        end)
+    end, ["unavailable", "foreign-user", "remote", "greeter", "wrong-scope", "bad-id"]).
+
+unit_failure() ->
+    with_logger(fun() -> with_case("unit-failure", fun() ->
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(waiting_for_runtime),
+        ?assertMatch(#{xorg_alive := true, wm_alive := true,
+                       runtime_last_error := {runtime_start_failed, {exit_status, 1}}},
+                     erm_dm_session_host:status()),
+        ?assertEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>)),
+        [Warning] = runtime_log_events(),
+        ?assertEqual(warning, maps:get(level, Warning)),
+        ?assertEqual(nomatch, binary:match(term_to_binary(Warning), <<"fixture private runtime output">>)),
+        ok = erm_dm_session_host:stop(),
         wait_down(Sup),
         ?assertNotEqual(nomatch, binary:match(events(), <<"\"stop\", \"erm-user.service\"">>)),
         ?assertNotEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>))
-    end).
+    end) end).
+
+unit_skipped() ->
+    with_logger(fun() -> with_case("unit-skipped", fun() ->
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(waiting_for_runtime),
+        ?assertMatch(#{xorg_alive := true, wm_alive := true, runtime_last_error := runtime_inactive},
+                     erm_dm_session_host:status()),
+        Start = <<"[\"--user\", \"start\", \"erm-session.target\", \"erm-user.service\"]">>,
+        Stop = <<"[\"--user\", \"stop\", \"erm-user.service\"]">>,
+        wait_events(Start, 2, 120),
+        %% Synchronize with completion of the second activity check.
+        ?assertMatch(#{phase := waiting_for_runtime}, erm_dm_session_host:status()),
+        ?assertEqual(1, event_count(Stop)),
+        ?assertEqual([warning], [maps:get(level, E) || E <- runtime_log_events()]),
+        ?assertEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>)),
+        ok = file:write_file(path("allow-runtime"), <<>>),
+        wait_phase(running, 160),
+        ?assertMatch(#{runtime_last_error := undefined}, erm_dm_session_host:status()),
+        ?assertEqual([info], [maps:get(level, E) || E <- runtime_log_events()]),
+        Starts = event_count(Start),
+        timer:sleep(1200),
+        ?assertEqual(Starts, event_count(Start)),
+        ?assertEqual(1, event_count(Stop)),
+        ?assertEqual([], runtime_log_events()),
+        ok = erm_dm_session_host:stop(),
+        wait_down(Sup),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"kind\": \"xorg-stop\"">>)),
+        ?assertNotEqual(nomatch, binary:match(events(), <<"\"unset-environment\"">>))
+    end) end).
+
+event_count(Text) -> length(binary:matches(events(), Text)).
+wait_events(_Text, _Count, 0) -> error(runtime_retry_not_observed);
+wait_events(Text, Count, Attempts) ->
+    case event_count(Text) >= Count of
+        true -> ok;
+        false -> timer:sleep(25), wait_events(Text, Count, Attempts - 1)
+    end.
 
 restart_user() ->
     with_case("ready", fun() ->
@@ -172,6 +283,24 @@ signal_timeout() ->
         after os:putenv("PATH", OldPath) end
     end).
 
+stale_process_identity() ->
+    with_case("ready", fun() ->
+        Port = open_port({spawn_executable, os:find_executable("python3")},
+            [binary, exit_status, {args, ["-c", "import time; time.sleep(30)"]}]),
+        {Pid, Started} = Identity = erm_dm_ops:port_identity(Port),
+        try
+            ?assert(erm_dm_ops:process_alive(Identity)),
+            ?assertNot(erm_dm_ops:process_alive({Pid, Started + 1})),
+            ok = erm_dm_ops:stop_port(Port, {Pid, Started + 1}),
+            ?assert(erm_dm_ops:process_alive(Identity))
+        after
+            case erm_dm_ops:process_alive(Identity) of
+                true -> erm_dm_ops:run("kill", ["-TERM", "--", integer_to_list(Pid)], 1000);
+                false -> ok
+            end
+        end
+    end).
+
 with_case(Mode, Fun) ->
     process_flag(trap_exit, true),
     {ok, _} = application:ensure_all_started(crypto),
@@ -180,7 +309,8 @@ with_case(Mode, Fun) ->
     _ = file:make_dir(Runtime),
     ok = file:change_mode(Runtime, 8#700),
     lists:foreach(fun(Name) -> file:delete(path(Name)) end,
-                  ["ready", "logout", "events", "runtime-link", "cancel-ack", "cancel-killed"]),
+                  ["ready", "logout", "events", "runtime-link", "cancel-ack", "cancel-killed",
+                   "runtime-active", "allow-runtime", "wm-child.pid", "logind-mode"]),
     ok = file:write_file(path("mode"), Mode),
     Auto = path("autostart"),
     ok = file:write_file(Auto, <<"#!/bin/sh\nexit 0\n">>),
@@ -200,7 +330,8 @@ with_case(Mode, Fun) ->
         sessions => [#{id => "herbstluftwm", label => "herbstluftwm",
                       command => filename:join([Root, "bin", "herbstluftwm"]),
                       desktop => "herbstluftwm"}],
-        xorg_timeout_ms => 2000, wm_ready_timeout_ms => 600, exit_on_accept => false}),
+        xorg_timeout_ms => 2000, wm_ready_timeout_ms => 600, user_runtime_retry_ms => 1000,
+        exit_on_accept => false}),
     try Fun() after
         case whereis(erm_dm_sup) of undefined -> ok; Pid -> stop(Pid) end
     end.
@@ -219,3 +350,30 @@ wait_phase(Phase, N) ->
 wait_down(Pid) ->
     Ref = monitor(process, Pid),
     receive {'DOWN', Ref, process, Pid, _} -> ok after 10000 -> error(session_shutdown_timeout) end.
+
+with_logger(Fun) ->
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, info),
+    ok = logger:add_handler(erm_dm_test_log, ?MODULE,
+                           #{level => all, config => #{observer => self()}}),
+    try Fun()
+    after
+        logger:remove_handler(erm_dm_test_log),
+        logger:set_primary_config(level, Level)
+    end.
+adding_handler(Config) -> {ok, Config}.
+log(#{msg := {Format, _}} = Event, #{config := #{observer := Observer}}) when is_list(Format) ->
+    case lists:prefix("ERM user runtime ", Format) of
+        true -> Observer ! {erm_dm_test_log, Event};
+        false -> ok
+    end,
+    ok;
+log(#{msg := {string, Message}} = Event, #{config := #{observer := Observer}}) when is_list(Message) ->
+    case lists:prefix("ERM user runtime ", Message) of
+        true -> Observer ! {erm_dm_test_log, Event};
+        false -> ok
+    end,
+    ok;
+log(_, _) -> ok.
+runtime_log_events() ->
+    receive {erm_dm_test_log, Event} -> [Event | runtime_log_events()] after 0 -> [] end.

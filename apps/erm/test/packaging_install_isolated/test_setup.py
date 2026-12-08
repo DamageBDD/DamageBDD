@@ -45,8 +45,15 @@ class SetupTests(unittest.TestCase):
             p.chmod(0o755)
         self.setup = self.release / "bin/erm-setup"
         shutil.copy2(PACKAGE / "desktop/erm-setup", self.setup)
+        # Run the real read-only release validation; a wrapper stub missed
+        # missing boot files and root-only permissions in installed payloads.
+        shutil.copy2(PACKAGE / "desktop/erm-desktop", self.release / "bin/erm-desktop")
         files = {
             "releases/start_erl.data": "1.2.3 0.1.0",
+            "releases/0.1.0/desktop_clean.boot": "fixture desktop boot\n",
+            "releases/0.1.0/start_clean.boot": "fixture clean boot\n",
+            "releases/0.1.0/start.boot": "fixture runtime boot\n",
+            "lib/erm-0.1.0/ebin/erm.app": "fixture application\n",
             "share/erm-user/systemd/user/erm-user.service": "[Unit]\\nDescription=Fixture\\n",
             "share/erm-user/erm-autostart.desktop": "[Desktop Entry]\\nName=ERM\\n",
             "share/erm-user/erm-herbstluftwm.desktop": "[Desktop Entry]\\nName=ERM (herbstluftwm)\\n",
@@ -55,6 +62,11 @@ class SetupTests(unittest.TestCase):
             p = self.release / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(contents)
+        for name in ("erlexec", "beam.smp", "run_erl", "to_erl", "erl"):
+            p = self.release / "erts-1.2.3/bin" / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("#!/bin/sh\nexit 0\n")
+            p.chmod(0o755)
         mappings = {
             "greetd.toml": PACKAGE / "greetd/config.toml",
             "greeter.config": PACKAGE / "sysconfig/greeter.config",
@@ -68,6 +80,10 @@ class SetupTests(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, p)
         shutil.copy2(PACKAGE / "userspace/install.sh", self.release / "share/erm-user/install.sh")
+        self.manifest = self.release / "share/erm-desktop/public-directories.manifest"
+        directories = sorted(str(path.relative_to(self.release))
+                             for path in self.release.rglob("*") if path.is_dir())
+        self.manifest.write_text(".\n" + "\n".join(directories) + "\n")
 
     def tearDown(self):
         self.temp.cleanup()
@@ -148,6 +164,32 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(self.calls(), [])
         self.assertFalse((self.root / "opt").exists())
 
+    def test_missing_active_desktop_boot_is_rejected_before_copy(self):
+        path = self.release / "releases/0.1.0/desktop_clean.boot"
+        path.unlink()
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 66, result.stdout)
+        self.assertIn(str(path), result.stdout)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse((self.root / "opt").exists())
+
+    def test_private_release_files_are_rejected_without_chmod(self):
+        for relative, mode in (("releases/0.1.0/desktop_clean.boot", 0o600),
+                               ("releases/0.1.0", 0o700)):
+            with self.subTest(relative=relative):
+                path = self.release / relative
+                original = path.stat().st_mode & 0o777
+                path.chmod(mode)
+                try:
+                    result = self.call("install", str(self.release), "--root", str(self.root))
+                    self.assertEqual(result.returncode, 66, result.stdout)
+                    self.assertIn(str(path), result.stdout)
+                    self.assertEqual(path.stat().st_mode & 0o777, mode)
+                    self.assertEqual(self.calls(), [])
+                    self.assertFalse((self.root / "opt").exists())
+                finally:
+                    path.chmod(original)
+
     def test_external_release_symlink_is_rejected(self):
         (self.release / "outside").symlink_to(self.base)
         result = self.call("install", str(self.release), "--root", str(self.root))
@@ -185,6 +227,165 @@ class SetupTests(unittest.TestCase):
         result = self.call("post-install", "--root", str(self.root), "--login-manager", "keep", entry=entry)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse(list((self.root / "opt").glob("erm-user.previous.*")))
+
+    def post_install(self):
+        return self.call("post-install", "--root", str(self.root),
+                         "--login-manager", "keep",
+                         entry=self.root / "opt/erm-user/bin/erm-setup")
+
+    def test_package_upgrade_repairs_retained_directory_modes(self):
+        self.install()
+        self.log.unlink()
+        installed = self.root / "opt/erm-user"
+        old_directories = [installed, installed / "bin", installed / "releases/0.1.0",
+                           installed / "erts-1.2.3/bin", installed / "lib/erm-0.1.0/ebin",
+                           installed / "share/erm-desktop"]
+        for path in old_directories:
+            path.chmod(0o700)
+        boot = installed / "releases/0.1.0/desktop_clean.boot"
+        boot.chmod(0o600)
+        private = self.root / "var/lib/erm/runtime"
+        private.mkdir(parents=True, mode=0o700)
+        secret = private / "credentials"
+        secret.write_text("private runtime data\n")
+        secret.chmod(0o600)
+        # Model package extraction: files get the new package's modes while
+        # already-existing directories keep their former installation modes.
+        for source in self.release.rglob("*"):
+            if source.is_file():
+                shutil.copy2(source, installed / source.relative_to(self.release))
+        for path in old_directories:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(boot.stat().st_mode & 0o777, 0o644)
+        check = self.call("check-release", entry=installed / "bin/erm-desktop")
+        self.assertEqual(check.returncode, 66, check.stdout)
+        result = self.post_install()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Restored public permissions", result.stdout)
+        for path in old_directories:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(secret.read_text(), "private runtime data\n")
+        self.assertIn(["systemctl", "--root", str(self.root), "--global", "enable",
+                       "erm-user.service"], self.calls())
+        # A package reinstall should be idempotent and never restart services.
+        result = self.post_install()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("Restored public permissions", result.stdout)
+        self.assertFalse(any("restart" in call or "stop" in call or "--now" in call
+                             for call in self.calls()))
+
+    def test_post_install_leaves_unlisted_private_paths_unchanged(self):
+        self.install()
+        self.log.unlink()
+        installed = self.root / "opt/erm-user"
+        private = installed / "operator-runtime"
+        private.mkdir(mode=0o700)
+        secret = private / "credentials"
+        secret.write_text("do not publish\n")
+        secret.chmod(0o600)
+        result = self.post_install()
+        self.assertEqual(result.returncode, 66, result.stdout)
+        self.assertIn(str(private), result.stdout)
+        self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(secret.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(secret.read_text(), "do not publish\n")
+        self.assertEqual(self.calls(), [])
+
+    def test_post_install_never_repairs_private_file_modes(self):
+        self.install()
+        self.log.unlink()
+        boot = self.root / "opt/erm-user/releases/0.1.0/desktop_clean.boot"
+        boot.chmod(0o600)
+        result = self.post_install()
+        self.assertEqual(result.returncode, 66, result.stdout)
+        self.assertIn(str(boot), result.stdout)
+        self.assertEqual(boot.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.calls(), [])
+
+    def test_post_install_validates_full_manifest_before_chmod(self):
+        self.install()
+        self.log.unlink()
+        installed = self.root / "opt/erm-user"
+        manifest = installed / self.manifest.relative_to(self.release)
+        original = manifest.read_text()
+        version = installed / "releases/0.1.0"
+        version.chmod(0o700)
+        # Internal links are legal in releases but must never be chmod targets
+        # or parent components of targets in a directory-repair manifest.
+        (installed / "linked-releases").symlink_to("releases", target_is_directory=True)
+        for invalid in ["../outside", "/outside", "releases//0.1.0", "releases/./0.1.0",
+                        "absent-directory", "releases/start_erl.data", "linked-releases",
+                        "linked-releases/0.1.0", "releases/0.1.0", ""]:
+            with self.subTest(invalid=invalid):
+                manifest.write_text(original + invalid + "\n")
+                result = self.post_install()
+                self.assertEqual(result.returncode, 73, result.stdout)
+                self.assertIn("directory repair failed", result.stdout)
+                self.assertEqual(version.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(self.calls(), [])
+        manifest.write_text(original)
+
+    def test_post_install_rejects_untrusted_or_missing_manifest(self):
+        self.install()
+        self.log.unlink()
+        installed = self.root / "opt/erm-user"
+        manifest = installed / self.manifest.relative_to(self.release)
+        original = manifest.read_bytes()
+        version = installed / "releases/0.1.0"
+        version.chmod(0o700)
+        for mode in (0o664, 0o666):
+            with self.subTest(mode=mode):
+                manifest.chmod(mode)
+                result = self.post_install()
+                self.assertEqual(result.returncode, 73, result.stdout)
+                self.assertEqual(version.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(self.calls(), [])
+        manifest.unlink()
+        result = self.post_install()
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(version.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.calls(), [])
+        alternate = installed / "manifest-copy"
+        alternate.write_bytes(original)
+        manifest.symlink_to("../../manifest-copy")
+        result = self.post_install()
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(version.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.calls(), [])
+
+    def test_post_install_rejects_writable_manifest_parent(self):
+        self.install()
+        self.log.unlink()
+        installed = self.root / "opt/erm-user"
+        version = installed / "releases/0.1.0"
+        version.chmod(0o700)
+        share = installed / "share/erm-desktop"
+        share.chmod(0o775)
+        result = self.post_install()
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertIn(str(share), result.stdout)
+        self.assertEqual(share.stat().st_mode & 0o777, 0o775)
+        self.assertEqual(version.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.calls(), [])
+
+    def test_post_install_rejects_fifo_manifest_without_blocking(self):
+        self.install()
+        self.log.unlink()
+        installed = self.root / "opt/erm-user"
+        version = installed / "releases/0.1.0"
+        version.chmod(0o700)
+        manifest = installed / self.manifest.relative_to(self.release)
+        manifest.unlink()
+        os.mkfifo(manifest, 0o644)
+        # No writer opens this FIFO. A blocking read would time out instead
+        # of rejecting the nonregular manifest and leaving modes untouched.
+        result = self.post_install()
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertIn("manifest must be an unshared regular file", result.stdout)
+        self.assertEqual(version.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.calls(), [])
 
     def test_source_installers_accept_an_explicit_built_release(self):
         for entry in ["userspace/install.sh", "desktop/install.sh"]:

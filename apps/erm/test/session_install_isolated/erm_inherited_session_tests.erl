@@ -4,10 +4,31 @@
 inherited_lifecycle_test_() ->
     {timeout, 30, [
         {"existing DM display and authority survive ERM logout", fun inherited_logout/0},
-        {"runtime failure leaves inherited display and authority intact", fun runtime_failure/0},
+        {"WM exit with surviving children ends only its authenticated session", fun inherited_pipe_logout/0},
+        {"desktop PATH is restored before WM children start", fun restored_desktop_path/0},
+        {"runtime failure retains the desktop and inherited authority for recovery", fun runtime_failure/0},
         {"invalid inherited credentials fail before WM or user runtime starts", fun invalid_authority/0},
         {"WM launch failure cannot remove inherited authority", fun missing_wm/0}
     ]}.
+
+restored_desktop_path() -> with_case("ready", fun(External, XA) ->
+    Path = os:getenv("PATH"),
+    Root = code:root_dir(), CodePath = code:get_path(),
+    true = os:putenv("ERM_SESSION_DESKTOP_PATH", Path),
+    true = os:putenv("PATH", "/packaged/erm-user/erts/bin:" ++ Path),
+    {ok, Sup} = erm_dm_sup:start_link(session_host),
+    wait_running(80),
+    ?assertEqual(Path, os:getenv("PATH")),
+    ?assertEqual(false, os:getenv("ERM_SESSION_DESKTOP_PATH")),
+    ?assertEqual(Root, code:root_dir()),
+    ?assertEqual(CodePath, code:get_path()),
+    ?assertNotEqual(nomatch, binary:match(events(),
+        list_to_binary("\"path\": \"" ++ Path ++ "\""))),
+    ?assertNotEqual(nomatch, binary:match(events(), <<"\"path_marker_present\": false">>)),
+    ok = erm_dm_session_host:stop(),
+    wait_down(Sup),
+    assert_inherited_intact(External, XA)
+end).
 
 inherited_logout() -> with_case("ready", fun(External, XA) ->
     {ok, Sup} = erm_dm_sup:start_link(session_host),
@@ -22,8 +43,38 @@ inherited_logout() -> with_case("ready", fun(External, XA) ->
     ?assertNotEqual(nomatch, binary:match(events(), <<"ERM_SESSION_OWNER_START">>))
 end).
 
+inherited_pipe_logout() -> with_case("wm-child-stdout", fun(External, XA) ->
+    {ok, Sup} = erm_dm_sup:start_link(session_host),
+    wait_running(80),
+    ?assertMatch(#{session_scope_cleanup_available := true}, erm_dm_session_host:status()),
+    Started = erlang:monotonic_time(millisecond),
+    ok = file:write_file(path("logout"), <<>>),
+    wait_down(Sup),
+    ?assert(erlang:monotonic_time(millisecond) - Started < 3000),
+    wait_child_stopped(80),
+    assert_inherited_intact(External, XA),
+    Log = events(),
+    ?assertNotEqual(nomatch, binary:match(Log,
+        <<"\"--no-ask-password\", \"terminate-session\", \"c-erm-fixture\"">>)),
+    ?assertNotEqual(nomatch, binary:match(Log,
+        <<"\"stop\", \"erm-user.service\", \"erm-session.target\", \"graphical-session.target\"">>)),
+    ?assertEqual(nomatch, binary:match(Log, <<"terminate-user">>))
+end).
+
+wait_child_stopped(0) -> error(graphical_child_survived_logout);
+wait_child_stopped(N) ->
+    case binary:match(events(), <<"\"kind\": \"wm-child-stop\"">>) of
+        nomatch -> timer:sleep(25), wait_child_stopped(N - 1);
+        _ -> ok
+    end.
+
 runtime_failure() -> with_case("unit-failure", fun(External, XA) ->
     {ok, Sup} = erm_dm_sup:start_link(session_host),
+    wait_waiting(80),
+    ?assertMatch(#{phase := waiting_for_runtime, wm_alive := true}, erm_dm_session_host:status()),
+    assert_inherited_intact(External, XA),
+    ?assertEqual(nomatch, binary:match(events(), <<"\"kind\": \"wm-stop\"">>)),
+    ok = erm_dm_session_host:stop(),
     wait_down(Sup),
     assert_inherited_intact(External, XA),
     ?assertNotEqual(nomatch, binary:match(events(), <<"\"stop\", \"erm-user.service\"">>))
@@ -62,7 +113,8 @@ with_case(Mode, Fun) ->
     Runtime = path("runtime"),
     _ = file:make_dir(Runtime),
     ok = file:change_mode(Runtime, 8#700),
-    lists:foreach(fun(Name) -> file:delete(path(Name)) end, ["events", "ready", "logout"]),
+    lists:foreach(fun(Name) -> file:delete(path(Name)) end,
+        ["events", "ready", "logout", "runtime-active", "allow-runtime", "wm-child.pid", "logind-mode"]),
     ok = file:write_file(path("mode"), Mode),
     XA = filename:join(Runtime, "inherited-authority"),
     ok = file:write_file(XA, <<"inherited cookie fixture">>),
@@ -95,6 +147,12 @@ wait_running(N) ->
     case catch erm_dm_session_host:status() of
         #{phase := running} -> ok;
         _ -> timer:sleep(25), wait_running(N - 1)
+    end.
+wait_waiting(0) -> error(runtime_wait_not_reported);
+wait_waiting(N) ->
+    case catch erm_dm_session_host:status() of
+        #{phase := waiting_for_runtime} -> ok;
+        _ -> timer:sleep(25), wait_waiting(N - 1)
     end.
 wait_down(Pid) ->
     Ref = monitor(process, Pid),

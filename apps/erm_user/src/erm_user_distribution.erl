@@ -47,11 +47,15 @@ start_private(Home) ->
 start_kernel() ->
     application:set_env(kernel, inet_dist_use_interface, {127, 0, 0, 1}),
     application:set_env(kernel, dist_auto_connect, never),
+    application:set_env(kernel, connect_all, false),
     %% Exactly one locally generated node-name atom per VM, never peer input.
-    Name = list_to_atom("erm_user_" ++ integer_to_list(erm_user_config:uid())),
+    %% Explicit loopback identity is essential: a short host name may resolve
+    %% to the LAN address while this listener deliberately binds only loopback.
+    Name = list_to_atom("erm_user_" ++ integer_to_list(erm_user_config:uid()) ++
+                        "_" ++ os:getpid() ++ "@127.0.0.1"),
     case ensure_local_epmd() of
         ok ->
-            case net_kernel:start([Name, shortnames]) of
+            case net_kernel:start(Name, #{name_domain => longnames}) of
                 {ok, _Pid} -> ok;
                 _ -> {error, private_distribution_unavailable}
             end;

@@ -1,12 +1,23 @@
 #!/bin/sh
-# Non-distributed boot entry for the ERM userspace release.
-# Release operations are handled by systemd; no cookie-based RPC commands.
+# Local boot/console entry for the ERM userspace release. run_erl owns the
+# service VM's PTY; to_erl attaches to it through private, per-user FIFOs.
+# Release operations stay with systemd; attaching needs no distribution cookie.
 set -eu
 action=${1:-foreground}
+reconnect=false
+usage() {
+    echo 'usage: erm-user [foreground|credentials|check|logs|shell [--reconnect]]'
+}
 case "$action" in
-    foreground|credentials|check) [ "$#" -le 1 ] || { echo 'usage: erm-user [foreground|credentials|check]' >&2; exit 64; } ;;
-    -h|--help|help) echo 'usage: erm-user [foreground|credentials|check]'; exit 0 ;;
-    *) echo 'usage: erm-user [foreground|credentials|check]; use systemctl --user for service control' >&2; exit 64 ;;
+    foreground|credentials|check|logs) [ "$#" -le 1 ] || { usage >&2; exit 64; } ;;
+    shell)
+        case "$#:${2-}" in
+            1:) ;;
+            2:--reconnect) reconnect=true ;;
+            *) usage >&2; exit 64 ;;
+        esac ;;
+    -h|--help|help) usage; exit 0 ;;
+    *) usage >&2; echo 'use systemctl --user for service control' >&2; exit 64 ;;
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
@@ -25,12 +36,16 @@ rel="$root/releases/$vsn"
 # Ignore inherited VM/distribution arguments, including those from a Damage
 # service wrapper or an administrator shell. Desktop policy is in erm_user.
 unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_EPMD_ADDRESS
+# erlexec prepends its bundled ERTS directory to PATH. Save the incoming
+# desktop path so the running application can restore it before child launches.
+ERM_USER_DESKTOP_PATH=${PATH-}
+export ERM_USER_DESKTOP_PATH
 ROOTDIR="$root"
 BINDIR="$root/erts-$erts/bin"
 EMU=beam
 PROGNAME=erl
 export ROOTDIR BINDIR EMU PROGNAME
-if [ "$action" != foreground ]; then
+if [ "$action" = credentials ] || [ "$action" = check ]; then
     # A fresh, clean VM executes a fixed local entry point. Never accept a
     # caller-supplied module, function, expression or remote evaluator.
     case "$action" in
@@ -42,6 +57,58 @@ if [ "$action" != foreground ]; then
         -mode interactive -pa "$root"/lib/*/ebin -noshell -noinput \
         -start_epmd false -run "$entry" main
 fi
+uid=$(id -u)
+private_dir() {
+    [ ! -L "$1" ] && [ -d "$1" ] && \
+    [ "$(stat -c %u -- "$1")" = "$uid" ] && \
+    [ "$(stat -c %a -- "$1")" = 700 ]
+}
+make_private_dir() {
+    [ ! -L "$1" ] || return 1
+    mkdir -p -m 0700 -- "$1" || return 1
+    private_dir "$1"
+}
+private_file() {
+    [ ! -L "$1" ] && [ -f "$1" ] && \
+    [ "$(stat -c %u -- "$1")" = "$uid" ] && \
+    [ "$(stat -c %a -- "$1")" = 600 ]
+}
+# The process start tick distinguishes a live owner from a recycled PID. Parse
+# after the last ')' because a Linux task name can contain spaces/parentheses.
+process_start() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    proc_stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+    proc_fields=${proc_stat##*) }
+    set -- $proc_fields
+    [ "$#" -ge 20 ] || return 1
+    case "$1" in Z|X) return 1 ;; esac
+    shift 19
+    printf '%s\n' "$1"
+}
+owner_alive() {
+    case "$1" in *[!0-9\ ]*|'') return 1 ;; esac
+    set -- $1
+    [ "$#" = 2 ] || return 1
+    [ "$(process_start "$1")" = "$2" ]
+}
+desktop_home=${HOME:?HOME is required}
+case "$desktop_home" in /*) ;; *) echo 'desktop HOME must be absolute' >&2; exit 73 ;; esac
+state_home=${XDG_STATE_HOME:-$desktop_home/.local/state}
+case "$state_home" in /*) ;; *) echo 'XDG_STATE_HOME must be absolute' >&2; exit 73 ;; esac
+log_dir="$state_home/erm/console"
+if [ "$action" = logs ]; then
+    private_dir "$log_dir" || { echo "no private ERM console logs at $log_dir" >&2; exit 69; }
+    latest=
+    # run_erl rotates numbered files, so the highest suffix is not necessarily
+    # current. Compare modification times and never evaluate filenames as code.
+    for candidate in "$log_dir"/erlang.log.*; do
+        [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
+        if [ -z "$latest" ] || [ "$candidate" -nt "$latest" ]; then latest=$candidate; fi
+    done
+    [ -n "$latest" ] || { echo 'ERM has not written a console log yet' >&2; exit 69; }
+    printf 'Latest ERM console log: %s\n' "$latest" >&2
+    exec tail -n 120 -- "$latest"
+fi
 # erlexec captures HOME into OTP's initial -home argument. Bootstrap using a
 # private home so optional local GTK distribution never reads a shared cookie.
 # The application restores desktop HOME before reading config/starting workers;
@@ -49,19 +116,113 @@ fi
 runtime=${ERM_USER_RUNTIME_DIR:-${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}/erm-user}
 case "$runtime" in /*) ;; *) echo 'runtime directory must be absolute' >&2; exit 73 ;; esac
 umask 077
-[ ! -L "$runtime" ] || { echo 'runtime directory must not be a symlink' >&2; exit 73; }
-mkdir -p -m 0700 -- "$runtime"
-[ "$(stat -c %u -- "$runtime")" = "$(id -u)" ] && \
-[ "$(stat -c %a -- "$runtime")" = 700 ] || {
-    echo 'runtime directory must be private and owned by this user' >&2; exit 73;
+console="$runtime/console"
+pipe="$console/erlang.pipe"
+if [ "$action" = shell ]; then
+    [ -x "$BINDIR/to_erl" ] || { echo 'bundled ERTS to_erl is missing' >&2; exit 66; }
+    [ -t 0 ] && [ -t 1 ] || { echo 'ERM shell requires an interactive terminal' >&2; exit 64; }
+    waiting=false
+    while :; do
+        # Waiting must not create a substitute runtime directory while systemd
+        # is stopping/recreating RuntimeDirectory on a service restart.
+        identity=
+        if [ -e "$runtime" ] || [ -L "$runtime" ]; then
+            private_dir "$runtime" || { echo 'unsafe ERM runtime directory' >&2; exit 73; }
+            if [ -e "$console" ] || [ -L "$console" ]; then
+                private_dir "$console" || { echo 'unsafe ERM console directory' >&2; exit 73; }
+                if private_file "$console/owner"; then identity=$(cat "$console/owner"); fi
+            fi
+        fi
+        ready=true
+        owner_alive "$identity" || ready=false
+        for fifo in "$pipe.r" "$pipe.w"; do
+            [ ! -L "$fifo" ] && [ -p "$fifo" ] && \
+            [ "$(stat -c %u -- "$fifo")" = "$uid" ] && \
+            [ "$(stat -c %a -- "$fifo")" = 600 ] || ready=false
+        done
+        if [ "$ready" = true ]; then
+            status=0
+            (
+                [ ! -L "$console/attach.lock" ] || exit 73
+                exec 8>>"$console/attach.lock"
+                private_file "$console/attach.lock" || exit 73
+                flock -n 8 || exit 75
+                # to_erl without -F never steals another console attachment.
+                "$BINDIR/to_erl" "$pipe"
+            ) || status=$?
+            case "$status" in
+                73) echo 'unsafe ERM console attachment lock' >&2; exit 73 ;;
+                75)
+                    if [ "$waiting" = false ]; then
+                        echo 'The ERM console is already attached in another terminal.' >&2
+                    fi ;;
+                *)
+                    waiting=false
+                    # OTP to_erl returns success both for Ctrl-D and VM EOF.
+                    # A still-live identical owner means the user detached.
+                    # Allow the old runner to reap its PTY before deciding.
+                    sleep 0.1
+                    if owner_alive "$identity" && \
+                       [ "$(cat "$console/owner" 2>/dev/null || true)" = "$identity" ]; then
+                        exit "$status"
+                    fi ;;
+            esac
+            [ "$reconnect" = true ] || exit "$status"
+        elif [ "$reconnect" != true ]; then
+            echo 'ERM service console is not running; start erm-user.service first.' >&2
+            exit 69
+        fi
+        if [ "$waiting" = false ]; then
+            echo 'Waiting for the ERM service console (Ctrl-C to stop waiting)...' >&2
+            waiting=true
+        fi
+        sleep 1
+    done
+fi
+make_private_dir "$runtime" && make_private_dir "$console" && \
+make_private_dir "$log_dir" || {
+    echo 'ERM runtime, console and log directories must be private and owned by this user' >&2; exit 73;
 }
+[ -x "$BINDIR/run_erl" ] && [ -x "$BINDIR/to_erl" ] || {
+    echo 'bundled ERTS run_erl and to_erl are required' >&2; exit 66;
+}
+[ ! -L "$console/service.lock" ] || { echo 'unsafe ERM service lock' >&2; exit 73; }
+exec 9>>"$console/service.lock"
+private_file "$console/service.lock" || { echo 'unsafe ERM service lock' >&2; exit 73; }
+flock -n 9 || { echo 'An ERM service already owns this console.' >&2; exit 75; }
+# Only the new service owner can clean stale FIFO names. Never remove a normal
+# file or symlink, and never ask run_erl to search a shared /tmp directory.
+for fifo in "$pipe.r" "$pipe.w"; do
+    if [ -e "$fifo" ] || [ -L "$fifo" ]; then
+        [ ! -L "$fifo" ] && [ -p "$fifo" ] && \
+        [ "$(stat -c %u -- "$fifo")" = "$uid" ] || {
+            echo 'unsafe stale ERM console FIFO' >&2; exit 73;
+        }
+        rm -f -- "$fifo"
+    fi
+done
+owner_tmp=$(mktemp "$console/owner.XXXXXXXX")
+printf '%s %s\n' "$$" "$(process_start "$$")" > "$owner_tmp"
+mv -f -- "$owner_tmp" "$console/owner"
 ERM_USER_COOKIE_HOME=$(mktemp -d "$runtime/cookie-home.XXXXXXXX")
-ERM_USER_DESKTOP_HOME=${HOME:?HOME is required}
-case "$ERM_USER_DESKTOP_HOME" in /*) ;; *) echo 'desktop HOME must be absolute' >&2; exit 73 ;; esac
+ERM_USER_DESKTOP_HOME=$desktop_home
 HOME=$ERM_USER_COOKIE_HOME
-export ERM_USER_COOKIE_HOME ERM_USER_DESKTOP_HOME HOME
-exec "$BINDIR/erlexec" \
-    -boot "$rel/start" -boot_var ERTS_LIB_DIR "$root/lib" \
-    -boot_var SYSTEM_LIB_DIR "$root/lib" -mode embedded \
-    -config "$rel/sys.config" -args_file "$rel/vm.args" \
-    -noshell -noinput
+ERM_USER_RELEASE=$rel
+ERM_USER_LAUNCHER=$script
+ERM_USER_SERVICE=1
+ERM_USER_RUNTIME_DIR=$runtime
+RUN_ERL_DISABLE_FLOWCNTRL=1
+RUN_ERL_LOG_GENERATIONS=5
+RUN_ERL_LOG_MAXSIZE=1048576
+TERM=${TERM:-xterm-256color}
+export ERM_USER_COOKIE_HOME ERM_USER_DESKTOP_HOME HOME ERM_USER_RELEASE
+export ERM_USER_LAUNCHER ERM_USER_SERVICE ERM_USER_RUNTIME_DIR
+export RUN_ERL_DISABLE_FLOWCNTRL RUN_ERL_LOG_GENERATIONS RUN_ERL_LOG_MAXSIZE TERM
+# Remain in the foreground: systemd owns run_erl and its child VM in one cgroup.
+# The shell command is a fixed literal; paths expand as quoted environment
+# variables in the child shell, never as caller-supplied shell expressions.
+# Console history is disabled; bounded run_erl logs are under the private state
+# directory. A console disconnect closes only to_erl, not this VM's PTY.
+printf 'ERM console logs: %s (erm-user logs)\n' "$log_dir" >&2
+exec "$BINDIR/run_erl" "$pipe" "$log_dir" \
+    'exec "$BINDIR/erlexec" -boot "$ERM_USER_RELEASE/start" -boot_var ERTS_LIB_DIR "$ROOTDIR/lib" -boot_var SYSTEM_LIB_DIR "$ROOTDIR/lib" -mode embedded -config "$ERM_USER_RELEASE/sys.config" -args_file "$ERM_USER_RELEASE/vm.args" -kernel shell_history disabled'

@@ -1,0 +1,124 @@
+%% Real callback transitions and a recording OTP logger handler; no display or
+%% tmux server is needed to check runtime log visibility and retry deduplication.
+-module(erm_tmux_log_tests).
+-include_lib("eunit/include/eunit.hrl").
+-export([adding_handler/1, log/2]).
+
+changed_failures_and_recovery_test() ->
+    with_logger(fun() ->
+        S1 = complete({error, wm_session_not_ready}, state()),
+        S2 = complete({error, wm_session_not_ready}, S1),
+        S3 = complete({error, herbstclient_not_found}, S2),
+        S4 = complete({error, herbstclient_not_found}, S3),
+        S5 = complete({ready, plan()}, S4),
+        _ = complete({ready, plan()}, S5),
+        Events = events(),
+        ?assertEqual([warning, warning, info], [maps:get(level, E) || E <- Events]),
+        [First, Changed, Recovered] = [message(E) || E <- Events],
+        ?assertNotEqual(nomatch, binary:match(First, <<"wm_session_not_ready">>)),
+        ?assertNotEqual(nomatch, binary:match(Changed, <<"herbstclient_not_found">>)),
+        ?assertEqual(<<"ERM tmux workspaces are ready again.">>, Recovered)
+    end).
+
+healthy_start_and_disabled_are_not_recovery_test() ->
+    with_logger(fun() ->
+        S1 = complete({ready, plan()}, state()),
+        ?assertEqual([], events()),
+        S2 = complete({error, initialization_timeout}, S1),
+        ?assertMatch([#{level := warning}], events()),
+        S3 = complete(disabled, S2),
+        _ = complete({ready, plan()}, S3),
+        ?assertEqual([], events())
+    end).
+
+log_omits_configuration_and_command_output_test() ->
+    with_logger(fun() ->
+        Secret = <<"DO_NOT_LOG_USER_COMMAND_OR_CREDENTIAL">>,
+        Cause = {tmux_server_owner_failed, Secret, {exit_status, 7, Secret}},
+        Reason = {workspace_initialization_failed,
+                  #{server => Secret, session => Secret, cause => Cause,
+                    configuration => #{password => Secret}}},
+        S1 = complete({error, Reason}, state()),
+        S2 = complete({error, {console_not_ready, {executable_not_found, Secret}}}, S1),
+        _ = complete({pending, plan(), {terminal_launch_failed,
+                          [{Secret, {error, {tmux_command_failed, command_error,
+                                            #{stdout => [Secret], stderr => [Secret]}}}}]}}, S2),
+        Events = events(),
+        ?assertEqual([warning, warning, warning], [maps:get(level, E) || E <- Events]),
+        [Workspace, Console, Terminal] = [message(E) || E <- Events],
+        ?assertNotEqual(nomatch, binary:match(Workspace, <<"tmux_server_owner_failed">>)),
+        ?assertNotEqual(nomatch, binary:match(Workspace, <<"{exit_status,7}">>)),
+        ?assertNotEqual(nomatch, binary:match(Console, <<"console_not_ready">>)),
+        ?assertNotEqual(nomatch, binary:match(Console, <<"executable_not_found">>)),
+        ?assertNotEqual(nomatch, binary:match(Terminal, <<"command_error">>)),
+        lists:foreach(fun(Event) ->
+            ?assertEqual(nomatch, binary:match(term_to_binary(Event), Secret))
+        end, Events)
+    end).
+
+startup_diagnostics_stay_local_while_log_keeps_exit_code_test() ->
+    with_logger(fun() ->
+        Secret = <<"DO_NOT_LOG_NATIVE_STARTUP_DIAGNOSTIC">>,
+        Cause = {control_start_failed, {startup_failed, {tmux_exit, 23},
+                                       #{stderr => [Secret], truncated => false}}},
+        Reason = {workspace_initialization_failed,
+                  #{server => "inner", session => "fixture", cause => Cause}},
+        Next = complete({error, Reason}, state()),
+        ?assertEqual(Reason, maps:get(last_error, Next)),
+        [Event] = events(),
+        ?assertEqual(nomatch, binary:match(term_to_binary(Event), Secret)),
+        ?assertNotEqual(nomatch, binary:match(message(Event), <<"{tmux_exit,23}">>))
+    end).
+
+state() ->
+    #{phase => waiting, job => undefined, timer => undefined, resync => false,
+      last_error => undefined, outer_sessions => [], inner_sessions => [],
+      pending_terminals => []}.
+plan() -> #{outer_sessions => ["term0"], inner_sessions => ["code"]}.
+
+complete(Result, Previous) ->
+    Ref = make_ref(),
+    Mon = erlang:monitor(process, self()),
+    S = Previous#{phase => initializing, job => {Ref, self(), Mon, undefined}},
+    {noreply, Next} = erm_tmux:handle_info({result, Ref, Result}, S),
+    case maps:get(timer, Next) of
+        undefined -> ok;
+        Timer -> erlang:cancel_timer(Timer)
+    end,
+    Next#{timer => undefined}.
+
+with_logger(Fun) ->
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, info),
+    ok = logger:add_handler(erm_tmux_test_log, ?MODULE,
+                           #{level => all, config => #{observer => self()}}),
+    try Fun()
+    after
+        logger:remove_handler(erm_tmux_test_log),
+        logger:set_primary_config(level, Level)
+    end.
+
+adding_handler(Config) -> {ok, Config}.
+log(#{msg := {Format, _}} = Event, #{config := #{observer := Observer}})
+  when is_list(Format) ->
+    case lists:prefix("ERM tmux ", Format) of
+        true -> Observer ! {erm_tmux_test_log, Event};
+        false -> ok
+    end,
+    ok;
+log(#{msg := {string, Message}} = Event, #{config := #{observer := Observer}})
+  when is_list(Message) ->
+    case lists:prefix("ERM tmux ", Message) of
+        true -> Observer ! {erm_tmux_test_log, Event};
+        false -> ok
+    end,
+    ok;
+log(_, _) -> ok.
+
+events() ->
+    receive
+        {erm_tmux_test_log, Event} -> [Event | events()]
+    after 0 -> []
+    end.
+message(#{msg := {string, Message}}) -> unicode:characters_to_binary(Message);
+message(#{msg := {Format, Args}}) -> iolist_to_binary(io_lib:format(Format, Args)).
