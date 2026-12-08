@@ -15,7 +15,9 @@ trails() ->
         {"/ntfy/v1/version",version},{"/ntfy/:topics/:mode",stream},
         {"/ntfy/:topics",topic}]].
 
-init(Req,State) ->
+init(Req,State0) ->
+    %% Capture before reading credentials; configuration apply replaces this PID.
+    State = State0#{broker_pid => whereis(damage_ntfy)},
     try
         case damage_ntfy_config:enabled() of false -> fail(503,disabled,Req); true -> ok end,
         case damage_ntfy_auth:rate(Req) of
@@ -105,7 +107,7 @@ format(<<"ws">>,_) -> ws;
 format(_,Req) -> fail(404,not_found,Req).
 
 publish(T,Data,Req,S) ->
-    case damage_ntfy:publish(T,Data) of
+    case damage_ntfy:publish(T,Data,maps:get(broker_pid,S,undefined)) of
         {ok,E} -> reply(200,E,Req,S);
         {error,overloaded} -> error_reply(429,overloaded,Req,S);
         {error,R} when R =:= unavailable; R =:= disabled; R =:= storage_unavailable ->
@@ -183,7 +185,8 @@ http_subscribe(Req,S) ->
             end;
         {error,R} -> error_reply(subscription_code(R),R,Req,S)
     end.
-subscribe(S) -> damage_ntfy:subscribe(maps:get(topics,S),maps:get(options,S),maps:get(subject,S)).
+subscribe(S) -> damage_ntfy:subscribe(maps:get(topics,S),maps:get(options,S),
+    maps:get(subject,S),maps:get(broker_pid,S,undefined)).
 subscription_code(too_many_subscribers) -> 429;
 subscription_code(overloaded) -> 429;
 subscription_code(_) -> 503.

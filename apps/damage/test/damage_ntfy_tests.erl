@@ -8,7 +8,7 @@ with_service(Overrides,Fun) ->
     Old = application:get_env(damage,ntfy),
     C = maps:merge(#{enabled => true,cache_file => memory,watched_processes => [],
         health_probes => [],supervisor_notifications => false},Overrides),
-    application:set_env(damage,ntfy,C),
+    application:set_env(damage,ntfy,damage_ntfy_config:to_proplist(C)),
     try
         {ok,Pid} = damage_ntfy:start_link(), unlink(Pid), Fun()
     after

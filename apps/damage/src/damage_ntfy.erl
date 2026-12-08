@@ -3,7 +3,7 @@
 -module(damage_ntfy).
 -license("Apache-2.0").
 -behaviour(gen_server).
--export([start_link/0,publish/2,subscribe/3,unsubscribe/1,ack/1,
+-export([start_link/0,publish/2,publish/3,subscribe/3,subscribe/4,unsubscribe/1,ack/1,
     emit/3,health/3,status/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 -define(ADMISSION,damage_ntfy_admission).
@@ -11,7 +11,14 @@
 
 start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
 publish(Topic,Input) -> request({publish,Topic,Input}).
+%% HTTP requests pin the broker before authentication. A delayed request cannot
+%% carry authority from a previous configuration into its replacement broker.
+publish(Topic,Input,Broker) when is_pid(Broker) -> request(Broker,{publish,Topic,Input});
+publish(_,_,_) -> {error,unavailable}.
 subscribe(Topics,Options,Subject) -> request({subscribe,self(),Topics,Options,Subject}).
+subscribe(Topics,Options,Subject,Broker) when is_pid(Broker) ->
+    request(Broker,{subscribe,self(),Topics,Options,Subject});
+subscribe(_,_,_,_) -> {error,unavailable}.
 status() -> request(status).
 unsubscribe(undefined) -> ok;
 unsubscribe(Ref) -> gen_server:cast(?MODULE,{unsubscribe,self(),Ref}).
@@ -19,11 +26,13 @@ ack(Ref) -> gen_server:cast(?MODULE,{ack,self(),Ref}).
 emit(Topic,Input,DedupeKey) -> enqueue({emit,Topic,Input,DedupeKey}).
 health(Category,ID,Status) -> enqueue({health,Category,ID,Status}).
 
-request(Op) ->
+request(Op) -> request(any,Op).
+request(Expected,Op) ->
     case reserve() of
-        {ok,Pid,Lease} ->
+        {ok,Pid,Lease} when Expected =:= any; Expected =:= Pid ->
             try gen_server:call(Pid,{request,Lease,Op},15000)
             catch exit:_ -> {error,unavailable} end;
+        {ok,_,Lease} -> _ = catch release(Lease), {error,unavailable};
         Error -> Error
     end.
 enqueue(Job) ->

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark"><title>Notifications · DamageBDD</title>
+  <link rel="stylesheet" href="/static/css/settings.css"><link rel="stylesheet" href="/static/css/ntfy.css">
+  <link rel="stylesheet" href="/api/themes/css?app=damage">
+  <script src="/static/js/qrcode.min.js" defer></script>
+  <script src="/static/js/ntfy-dashboard.js" type="module"></script>
+</head>
+<body>
+<main class="settings-layout ntfy-layout">
+  <nav class="settings-crumbs" aria-label="Breadcrumb"><a href="/dashboard">Dashboard</a><span>/</span><a href="/dashboard/node/settings">Node settings</a><span>/</span><span>Notifications</span></nav>
+  <header class="settings-heading"><div><p class="settings-eyebrow">DAMAGEBDD / NODE ADMINISTRATION</p><h1>Stay connected.</h1><p class="settings-subtitle">Configure notifications, give each device its own access, and scan a connection link from your phone.</p></div><button id="refresh" class="settings-secondary" type="button">Refresh</button></header>
+  <p id="notice" role="status" aria-live="polite" hidden></p>
+  <section class="settings-summary" aria-live="polite"><div><span class="settings-meta-label">Notification service</span><strong id="service-state">Loading…</strong></div><div><span class="settings-meta-label">Connected subscribers</span><strong id="subscriber-count">—</strong></div><div><span class="settings-meta-label">Retained messages</span><strong id="message-count">—</strong></div></section>
+  <div class="ntfy-grid">
+    <section class="ntfy-card"><div class="ntfy-step">01 / CONFIGURE</div><h2>Notification service</h2><p>Saved as Erlang tuple proplists in <code id="config-path">damage.config</code>. Other application settings are preserved.</p>
+      <form id="config-form"><fieldset id="config-fields" disabled>
+        <label class="ntfy-check"><input type="checkbox" id="enabled" data-key="enabled">Enable notifications</label>
+        <label>Public server URL<input id="public-url" data-key="public_url" type="url" placeholder="https://YOUR_HOST/ntfy" maxlength="512"></label><small>Use the address your phone can reach, including /ntfy. Production connections require HTTPS.</small>
+        <div class="ntfy-two"><label>System topic<input data-key="system_topic" required maxlength="64"></label><label>LLM health topic<input data-key="llm_topic" required maxlength="64"></label></div>
+        <details><summary>Retention and health alerts</summary>
+          <label>Replay cache file<input data-key="cache_file" required maxlength="512"></label><small>Use a private persistent path. Changing it switches the cache; it does not migrate messages. “memory” is for tests only.</small>
+          <div class="ntfy-two"><label>Retention (seconds)<input type="number" data-key="retention_seconds" min="1" max="2592000" required></label><label>Maximum messages<input type="number" data-key="max_messages" min="1" max="10000" required></label></div>
+          <div class="ntfy-two"><label>Failures before alert<input type="number" data-key="health_failure_threshold" min="1" max="100" required></label><label>Successes before recovery<input type="number" data-key="health_recovery_threshold" min="1" max="100" required></label></div>
+          <label>Event cooldown (seconds)<input type="number" data-key="event_cooldown_seconds" min="0" max="86400" required></label>
+          <label class="ntfy-check"><input type="checkbox" data-key="supervisor_notifications">Supervisor failure alerts</label>
+          <p id="probe-note"></p>
+        </details>
+        <details><summary>Account-topic mappings</summary><label>One account = topic per line<textarea id="account-topics" rows="4" placeholder="ak_YOUR_ACCOUNT = account-my-topic"></textarea></label><small>Map the AE account and notify_user username to the same topic when both should receive notices. Add that topic to the phone credential below.</small><label class="ntfy-check"><input type="checkbox" data-key="account_publish">Allow mapped Damage accounts to publish to their own topic</label></details>
+        <div class="settings-buttons"><button type="submit" class="settings-primary">Save and apply</button><button id="apply" type="button" class="settings-secondary">Apply saved settings</button></div>
+        <small>Applying reconnects notification subscribers. It does not restart the node, HTTP listener, or BDD workers.</small>
+      </fieldset></form>
+    </section>
+    <section class="ntfy-card"><div class="ntfy-step">02 / CONNECT</div><h2>Scan on your phone</h2><p>Select a topic, then scan the code with your phone camera. It opens a mobile setup page with copyable server and topic values.</p>
+      <label>Topic<select id="qr-topic" disabled></select></label>
+      <div id="qr-empty" class="ntfy-empty">Save a public server URL to generate the QR code.</div>
+      <div id="qr-panel" hidden><div id="connection-qr" class="ntfy-qr" role="img" aria-label="Notification connection QR code"></div>
+        <label>Server<input id="connection-server" readonly></label><label>Subscription URL<input id="connection-topic-url" readonly></label>
+        <a id="setup-link" target="_blank" rel="noopener noreferrer">Open mobile setup</a><button id="copy-link" type="button" class="settings-secondary">Copy setup link</button>
+      </div>
+      <p class="ntfy-note">The QR contains no credentials and grants no access. Add the device token below as the password for user <code>ntfy</code>. Android’s native deep links do not support the /ntfy prefix, so this page does not generate a broken ntfy:// link.</p>
+      <button id="send-test" type="button" class="settings-primary" disabled>Send test notification</button><small>Publishing confirms server acceptance, not delivery to a handset.</small>
+    </section>
+  </div>
+  <section class="ntfy-card ntfy-wide"><div class="ntfy-step">03 / AUTHORIZE</div><h2>Device access</h2><p>Create a credential for each phone. Only its SHA-256 hash is persisted; the full token is shown once.</p>
+    <form id="device-form"><fieldset id="device-fields" disabled><div class="ntfy-device-grid">
+      <label>Device label<input id="device-label" placeholder="My Android phone" maxlength="128" required></label>
+      <label>Read topics<input id="device-read" required placeholder="damage-system, damage-llm"></label>
+      <label>Expires after<select id="device-days"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="365">1 year</option><option value="0">Never</option></select></label>
+    </div><details><summary>Optional publishing permission</summary><label>Write topics<input id="device-write" placeholder="Leave empty for a read-only phone"></label><small>System and LLM topics are reserved; HTTP clients cannot publish to them.</small></details><button type="submit" class="settings-primary">Create device credential</button></fieldset></form>
+    <section id="secret-panel" class="ntfy-secret" hidden aria-live="polite"><h3>Copy this token now</h3><p>Username: <code>ntfy</code>. Use the token as the password for this server in the mobile app. It disappears when you leave this page or after five minutes.</p><label>One-time device token<input id="device-token" type="password" readonly autocomplete="off"></label><div class="settings-buttons"><button id="show-token" class="settings-secondary" type="button">Show token</button><button id="copy-token" class="settings-secondary" type="button">Copy token</button><button id="clear-token" class="settings-secondary" type="button">Clear</button></div></section>
+    <div id="devices" class="ntfy-devices" aria-live="polite"></div>
+  </section>
+  <details class="ntfy-card ntfy-wide"><summary>Erlang configuration preview</summary><p>Tuple proplists, including device records and account mappings. Contains hashes, never raw phone tokens. Operator-only probe callbacks are omitted and preserved when saving.</p><pre id="config-preview"></pre></details>
+</main>
+</body></html>

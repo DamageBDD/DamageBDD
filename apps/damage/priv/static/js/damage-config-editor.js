@@ -30,7 +30,7 @@ function setBusy(value) {
   discardButton.disabled = value;
   refreshButton.disabled = value;
   for (const control of controls.values()) {
-    control.input.disabled = value;
+    if (control.input) control.input.disabled = value;
     if (control.reset) control.reset.disabled = value;
   }
 }
@@ -90,6 +90,7 @@ function collectChanges() {
   if (!config) return {};
   const changes = {};
   for (const field of config.fields) {
+    if (field.type === 'ntfy_config') continue;
     const { input } = controls.get(field.name);
     const original = asInputValue(field);
     const isChanged = field.type === 'boolean' ? input.checked !== original :
@@ -140,6 +141,15 @@ function makeField(field) {
   const editor = document.createElement('div');
   editor.className = 'settings-field-edit';
   let input;
+  if (field.type === 'ntfy_config') {
+    const link = document.createElement('a');
+    link.href = '/dashboard/node/notifications';
+    link.textContent = 'Configure notifications and phone access →';
+    editor.append(link);
+    row.append(title, editor);
+    controls.set(field.name, {row, input: null, reset: null});
+    return row;
+  }
   if (field.type === 'tax_jurisdiction') {
     input = document.createElement('select');
     for (const option of (field.options || [])) {

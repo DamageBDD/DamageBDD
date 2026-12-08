@@ -43,6 +43,7 @@ start(_StartType, _StartArgs) ->
 get_trails() ->
     Handlers =
         [
+            damage_ntfy_admin_http,
             damage_ntfy_http,
             damage_context,
             damage_domains,

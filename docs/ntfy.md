@@ -12,108 +12,156 @@ tests and an actual Android-device exercise must be run in your checkout before
 production deployment. This is a scoped compatibility implementation, not a
 claim of complete ntfy-server equivalence.
 
-## 1. Apply without overwriting newer source modules
+## 1. Upgrade the existing ntfy installation
 
-From the DamageBDD repository root, with this bundle extracted elsewhere:
+Apply `damagebdd-ntfy-dashboard.patch` on top of the installed ntfy integration,
+including the WebSocket close-code fix (the rebased-v2 baseline). Do not reapply
+the old full integration patch or run its old installer over this version.
 
 ```sh
-python3 /path/to/damagebdd-ntfy/scripts/install.py "$PWD" --check
-python3 /path/to/damagebdd-ntfy/scripts/install.py "$PWD" --apply
-git diff --check
-git diff --stat
+PATCH="$HOME/Downloads/damagebdd-ntfy-dashboard.patch"
+git apply --check "$PATCH" && git apply "$PATCH" && git diff --check
 rebar3 compile
 rebar3 eunit --module=damage_ntfy_tests
 rebar3 eunit --module=damage_ntfy_http_tests
+rebar3 eunit --module=damage_ntfy_config_tests
+rebar3 eunit --module=damage_ntfy_admin_tests
+rebar3 eunit --module=damage_ntfy_admin_http_tests
+rebar3 eunit --module=damage_settings_tests
+rebar3 eunit --module=damage_settings_schema_tests
+node --test apps/damage/test/ntfy_dashboard_test.mjs
 ```
 
-The installer preflights every source anchor and every new-file destination. It
-then makes narrow call-site edits, preserves the rest of each module, backs up
-modified files under `.ntfy-backups/<timestamp>/`, and writes each file atomically.
-Ordinary write failures trigger rollback of completed writes. A multi-file
-installation is **not crash-atomic**; inspect the backup manifest after a machine
-or interpreter crash. Do not run concurrent source editors during installation.
-Re-running the installer with identical files is a no-op. It refuses to overwrite
-modified ntfy modules. Backups and `.ntfy-install.lock` are local operational files,
-not files to commit. Protect backups because they contain copies of your source.
-
-The required anchors are the supplied `damage_app`, `damage_sup`,
-`damage_accounts:notify_user/2`, and the runner's existing webhook call. Two
-additional hooks cover invoice-processing exceptions and vault-readiness
-rejections. A materially different branch produces an explicit preflight error
-and no partial source edits. `--skip-optional-hooks` explicitly omits only those
-two additional hooks; it does not invent replacements or silently claim them wired.
-
-`patches/full.patch` is a complete replacement rebased on the supplied `latest-damage.tar.gz`:
+Optional browser checks use the repository's Python Playwright pattern and a
+locally installed Chromium:
 
 ```sh
-git apply --check /path/to/damagebdd-ntfy/patches/full.patch
-git apply /path/to/damagebdd-ntfy/patches/full.patch
+python3 -m unittest discover -s apps/damage/test/scripts -p test_ntfy_dashboard_browser.py
 ```
 
-Use the installer OR the patch, not both. `patches/integration.patch` contains only
-the six existing-module edits, for review. `SOURCE_BASELINE.json` records the
-uploaded archive and file hashes; it does not assert that the checkout has remained unchanged since that archive was created.
+These browser tests load the real page/assets with fixture API responses. They
+do not replace authenticated HTTP integration tests or a real phone exercise.
 
-## 2. Configure the existing damage application
+Restart the release once after compiling: the router and ntfy supervision tree
+have changed. The page then works even when notification publishing is disabled.
+Use the existing authenticated node-admin session; phone credentials cannot
+configure the node. No dependency, port, external QR service, or new NIF is added.
 
-Merge `config/ntfy.config.example` into the existing `damage` application entry
-in your release configuration. Do not replace the rest of `sys.config`. The
-example is deliberately **disabled, with no credentials or account mappings**.
-Make the cache directory writable only by the service account; choose a distinct
-cache file per BEAM node. Enable `ntfy.enabled` after configuring scoped tokens.
-Restart the release after compiling, so both supervisor children and routes are
-installed. Structural settings are read at service startup.
+## 2. Configure with the dashboard or tuple proplists
 
-Generate a device credential in an Erlang shell with the new modules available:
+Open **Node administration → Notifications**, or `/dashboard/node/notifications`.
+The existing Node settings page also links here. Set the externally reachable
+server URL (for example `https://YOUR_DAMAGE_HOST/ntfy`), enable the service and
+save. Select a private persistent cache path writable by the service account.
+Changing that path selects a different store; it does not migrate old messages.
+
+The page configures service enablement, server URL, system/LLM topics, retention,
+health thresholds, cooldown, supervisor alerts and account-topic mappings. It
+creates scoped device credentials, lists and revokes them, generates a local QR
+code, and publishes a fixed test notification. Remaining advanced options can be
+set by the operator using `config/ntfy.config.example`.
+
+All operator ntfy configuration and dashboard-persisted ntfy configuration uses
+**tuple proplists**, including nested device records, account mappings and health
+probes. The loader accepts old maps only as an upgrade bridge. A dashboard save
+writes canonical proplists. Runtime process state and JSON HTTP objects remain
+maps; they are not Erlang configuration syntax. The credential generator's return
+value also remains unchanged for compatibility.
+
+Minimal entry inside the existing `damage` application options:
+
+```erlang
+{ntfy, [
+    {enabled, true},
+    {public_url, <<"https://YOUR_DAMAGE_HOST/ntfy">>},
+    {cache_file, "/var/lib/damagebdd/ntfy/messages.dets"},
+    {tokens, []},
+    {account_topics, []}
+]}
+```
+
+Alternatively, no ntfy entry is necessary to open the dashboard after installing
+and restarting: the publishing service defaults to disabled and deny-all. The
+page uses the existing Settings versioned transaction and private atomic
+`damage.config` overlay; it does not rewrite `sys.config`, replace unrelated
+settings, or create a separate credential database. Its displayed file path is
+the actual Settings overlay path (normally XDG config). A stale version receives
+HTTP 409 instead of overwriting another operator's changes. The page cannot edit
+rate-limit callbacks, health-probe MFAs or watched-process atoms, and preserves
+those existing operator-only options. Keep the overlay private: operator-supplied
+probe arguments are preserved, so refer to secrets rather than embedding them.
+
+**Save and apply** and device create/revoke operations restart only the ntfy
+runtime subtree. Existing notification subscriptions disconnect and reconnect;
+DETS replay is retained, but in-memory-only messages, deduplication history and
+health debounce counters are reset. The node, main HTTP listener, BDD workers,
+wallet and other services are not restarted. A failure to start the new runtime
+is reported as **saved but not applied** and leaves notification access closed,
+not rolled back to revoked credentials. Repair the configuration and use
+**Apply saved settings**. Settings changed outside this page remain pending
+until that action or a release restart; changing application env alone is not
+an immediate credential revocation mechanism.
+
+### Device credentials
+
+Create one credential per phone. Choose exact read topics; write permission is
+empty by default, and the system/LLM topics cannot be granted HTTP publishing.
+Credentials default to 90 days in the form; choose an appropriate expiry.
+The plaintext token is shown only in the creation response. It is not persisted
+or returned by GET, inserted in a QR/link, logged by these handlers, or stored in
+browser local/session storage. The page clears it on navigation or after five
+minutes. Clipboard copies and screenshots remain sensitive. A lost creation
+response requires revoking that device and creating another, not recovering the
+plaintext token.
+
+For shell generation the API remains:
 
 ```erlang
 #{token := PhoneToken, sha256 := PhoneHash} = damage_ntfy_auth:new_token().
 ```
 
-Keep `PhoneToken` on the phone. Put only `PhoneHash` in the server configuration:
+Put only `PhoneHash` in a record in the `tokens` list:
 
 ```erlang
-#{sha256 => <<"THE_64_LOWERCASE_HEX_HASH_FROM_THE_SHELL">>,
-  subject => <<"operator-phone">>,
-  read => [<<"damage-system">>, <<"damage-llm">>, <<"damage-test">>],
-  write => [<<"damage-test">>],
-  expires => 0}
+[{sha256, <<"THE_64_LOWERCASE_HEX_HASH_FROM_THE_SHELL">>},
+ {subject, <<"operator-phone">>},
+ {read, [<<"damage-system">>, <<"damage-llm">>]},
+ {write, []},
+ {expires, 0}]
 ```
 
-This is an example entry for `tokens`, not an additional top-level config key.
-`expires` is an absolute Unix timestamp in seconds, or zero for no expiry. The
-hash placeholder above is intentionally not valid configuration. The diagnostic
-write permission can be removed after testing. No HTTP credential can publish to
-`damage-system` or `damage-llm`, even when those topics appear in its write list.
-Only trusted in-process publishers produce system/LLM alerts.
-
-For account notifications, explicitly map the account's public key and any
-username passed to `notify_user/2` to the same unique topic:
+`expires` is a Unix timestamp in seconds, or zero for no expiry. The placeholder
+is intentionally not a valid hash. Account-topic mapping configuration is:
 
 ```erlang
-account_topics => #{
-    <<"ak_YOUR_ACCOUNT">> => <<"account-YOUR_UNIQUE_SUFFIX">>,
-    <<"you@example.invalid">> => <<"account-YOUR_UNIQUE_SUFFIX">>
-}
+{account_topics, [
+    {<<"ak_YOUR_ACCOUNT">>, <<"account-YOUR_UNIQUE_SUFFIX">>},
+    {<<"you@example.invalid">>, <<"account-YOUR_UNIQUE_SUFFIX">>}
+]}
 ```
 
-Add that topic to the correct device token's `read` list. Topic names are not
-passwords; access is enforced by ACLs. Reusing one account topic for multiple
-identities deliberately shares its contents, so do not do that accidentally.
-Existing Damage Bearer tokens and account Basic authentication are also supported,
-but grant access only to explicitly mapped account topics. They do not confer
-system-topic access or infer an administrator role. Do not map nonunique labels
-such as `wallet` to an account topic; use the public key instead. Account publishing is off
-unless `account_publish` is enabled. Device tokens are preferable for a phone:
-they can be long-lived, separately revoked, and narrowly scoped.
+The dashboard accepts the same mappings as `account = topic`, one per line. Add
+that topic to the phone's read ACL. Do not share topics across unrelated accounts
+or map a generic username such as `wallet`. Topics are not passwords; existing
+Damage authentication still grants access only to explicitly mapped accounts.
 
-For hot token rotation, update the `ntfy.tokens` value in the existing application
-environment and persist the same change to release configuration. New requests
-use current ACLs; existing streams reauthenticate on heartbeat. This is not an
-instantaneous global revocation mechanism, and a transport-blocked handler may
-not run its heartbeat immediately. Changing queue/cache/probe settings requires
-a notification-service/release restart. Setting `enabled => true` alone does not
-start children that were omitted at boot.
+### QR setup and the /ntfy prefix
+
+QR generation uses DamageBDD's bundled `qrcode.min.js` locally. The encoded URL is
+`https://YOUR_DAMAGE_HOST/ntfy/v1/connect#topic=damage-system`, with the chosen
+public server and topic. It opens a phone-friendly setup page with copyable
+server/topic values. The topic is only a URL fragment and the QR grants no access.
+The public setup page serves no account data or credentials and makes no admin
+API calls. Production setup URLs require HTTPS; HTTP is allowed only for local
+tests. Use the URL your phone can reach, not `localhost` from the server.
+
+**Scanning is not automatic ntfy account/token import.** The inspected Android
+`DetailActivity.maybeSubscribeAndLoadView` accepts one path segment in a native
+`ntfy://` link; `/ntfy/topic` has two. Emitting that deep link would discard or
+reject this mount. The HTTPS setup flow preserves `/ntfy` instead of claiming
+unsupported deep-link behaviour. Add the server/topic and separately enter the
+credential as described below. A real handset/background/reconnect exercise is
+still required on the deployed ntfy Android version.
 
 ## 3. Add the server in ntfy Android
 
@@ -195,7 +243,7 @@ remain unchanged.
 | Existing location | Added behaviour; original behaviour retained |
 | --- | --- |
 | `damage_app:get_trails/0` | Registers `damage_ntfy_http` before existing catch-all routes. |
-| `damage_sup:damage_jabber_base_init/1` | Adds the ntfy sub-supervisor to `Core`; retains settings/theme providers and Jabber/market-maker init wrappers. Its workers start only when ntfy is enabled. |
+| `damage_sup:damage_jabber_base_init/1` | Adds the ntfy sub-supervisor to `Core`; retains settings/theme providers and Jabber/market-maker init wrappers. The admin controller always runs; broker/monitor workers run only when ntfy is enabled. |
 | `damage_accounts:notify_user/2` | Sends a generic opt-in account notice; existing logging still runs. |
 | Runner before `damage_webhooks:trigger_webhooks(RunRecord)` | Sends `FinalContext` to the ntfy adapter (which reads `fail`), skips dry runs, and preserves analytics, the webhook `RunRecord` argument, and the final `RunRecord` return. Does not reintroduce legacy settlement. |
 | `damage_ae` invoice-paid exception handler | Emits a critical generic invoice-processing failure; does not retry payments or alter settlement logic. |
@@ -314,7 +362,7 @@ reported to `damage-system` and must not be confused with endpoint/model readine
 | Filters | Priority alternatives, required tags, exact ID/title/message. |
 | Metadata | Title, priority 1–5 and named aliases, tags, HTTP(S) click/icon, JSON view actions, external attachment URL, markdown flag, cache flag. |
 
-Not implemented: hosted ntfy web UI, account/token-management HTTP APIs, topic
+Not implemented: hosted upstream ntfy web UI, upstream ntfy account/token-management HTTP APIs, topic
 reservation/billing, message deletion/editing, delayed delivery, uploaded-file
 hosting, email/SMS/phone forwarding, HTTP/broadcast action buttons, UnifiedPush,
 Firebase/APNs integration, upstream federation, or every abbreviated ntfy header
@@ -346,7 +394,7 @@ replayed. Socket/proxy buffers and the shared listener's overall connection
 limits remain transport concerns. Readiness becomes false after a store error;
 repair the storage and restart the service. An invalid/unopenable cache fails
 startup when the feature is enabled. It never silently falls back to volatile
-storage. `cache_file => memory` is explicitly for tests/ephemeral deployments.
+storage. `{cache_file, memory}` is explicitly for tests/ephemeral deployments.
 
 Inspect node-local counters in the Erlang shell:
 
@@ -377,6 +425,8 @@ topic names alone does not replicate history or subscriptions.
   https://github.com/binwiederhier/ntfy-android/blob/main/app/src/main/java/io/heckel/ntfy/service/WsConnection.kt
 - Existing rate-limit API contract: https://github.com/lambdaclass/throttle
 - Cowboy loop lifecycle: https://ninenines.eu/docs/en/cowboy/2.21/guide/loop_handlers/
+
+- Android native link handling: https://github.com/binwiederhier/ntfy-android/blob/main/app/src/main/java/io/heckel/ntfy/ui/DetailActivity.kt
 
 These references informed the protocol subset. They are not a certification of
 compatibility with every Android version or of a full ntfy server implementation.

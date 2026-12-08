@@ -235,6 +235,7 @@ group_key(damage, K) ->
             K =:= <<"nsecbunker">>
         ->
             <<"security">>;
+        _ when K =:= <<"ntfy">> -> <<"integrations">>;
         _ when K =:= <<"l402_account">>; K =:= <<"lnpay_host">> -> <<"lightning">>;
         _ when K =:= <<"ipfs">>; K =:= <<"ipfs_runtime">> -> <<"storage">>;
         _ when K =:= <<"proxy">>; K =:= <<"proxy_exclude">> -> <<"network">>;

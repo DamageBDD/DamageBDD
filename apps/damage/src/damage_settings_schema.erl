@@ -71,6 +71,9 @@ fields(App) ->
 
 base_fields(damage) ->
     [
+        #{key => ntfy, label => <<"Mobile notifications (ntfy)">>,
+          type => ntfy_config, apply => restart, default => [],
+          help => <<"Use Notifications to configure proplists, device access and QR setup. Save and apply restarts only notification workers.">>},
         ?B(strict_no_catchall, <<"Require matching BDD steps">>, hot),
         ?I(ae_fee_multiplier, <<"Aeternity fee multiplier">>, 1, 100, hot),
         ?I(ae_gas_multiplier, <<"Aeternity gas multiplier">>, 1, 100, hot),
@@ -421,6 +424,11 @@ decode_pairs(_App, [{_Name, _} | _], _Acc) ->
     {error, invalid_key_type}.
 
 %% Reuse the exact same validation on existing sys.config/overlay Erlang values.
+decode_existing(damage, ntfy, Existing) ->
+    case damage_ntfy_config:from_term(Existing) of
+        {ok,C} -> {ok,damage_ntfy_config:to_proplist(C)};
+        Error -> Error
+    end;
 decode_existing(App, Key, Existing) ->
     case field(App, Key) of
         {ok, F} ->
@@ -432,6 +440,8 @@ decode_existing(App, Key, Existing) ->
             Error
     end.
 
+public_value(#{type := ntfy_config}, _Value) ->
+    {ok, <<"Open Notifications to configure">>};
 public_value(#{type := parallelism}, auto) ->
     {ok, <<"auto">>};
 public_value(#{type := parallelism}, N) when is_integer(N) -> {ok, N};
@@ -470,6 +480,7 @@ public_value(_, _) ->
     {error, wrong_type}.
 
 %% Country codes remain binary and can only come from the built-in registry.
+decode(#{type := ntfy_config}, _) -> {error,use_notifications_dashboard};
 decode(#{type := tax_jurisdiction}, B) when is_binary(B) ->
     case damage_tax_regions:valid(B) of
         true -> {ok, B};
