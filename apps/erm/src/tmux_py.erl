@@ -512,37 +512,52 @@ start_owned_server(C, Opts) ->
     Digest = binary:encode_hex(crypto:hash(sha256, unicode:characters_to_binary(Socket))),
     Unit = "erm-tmux-" ++ string:lowercase(binary_to_list(binary:part(Digest, 0, 16))),
     Env = environment(Opts),
-    Unset = ["TMUX", "TMUX_PANE"] ++ [K || {K, false} <- Env],
+    Unset = lists:usort(["TMUX", "TMUX_PANE"] ++ [K || {K, false} <- Env]),
     SetEnv = ["--setenv=" ++ K ++ "=" ++ V || {K, V} <- Env, V =/= false],
     PathEnv = case os:getenv("PATH") of false -> []; Path -> ["--setenv=PATH=" ++ Path] end,
     Config = case maps:get(config_file, C) of undefined -> []; F -> ["--config", F] end,
     Command = [Helper, "--tmux", maps:get(tmux_path, C), "--socket", Socket] ++ Config,
-    Args = ["--user", "--quiet", "--collect", "--unit=" ++ Unit,
-            "--description=" ++ owner_description(Command),
-            "--property=Type=exec", "--property=UMask=0077",
+    Settings = ["--property=Type=exec", "--property=UMask=0077",
             "--property=KillMode=control-group", "--property=PartOf=graphical-session.target",
             "--property=UnsetEnvironment=" ++ string:join(Unset, " ")] ++
+            lists:sort(SetEnv ++ PathEnv),
+    Profile = owner_digest(["erm-tmux-owner-v2"] ++ Command ++ ["<settings>"] ++ Settings),
+    Description = owner_description(Command, Profile),
+    Args = ["--user", "--quiet", "--collect", "--unit=" ++ Unit,
+            "--description=" ++ Description] ++ Settings ++
            %% The helper serializes ERM starters with a separate owner lock.
            %% tmux -D must acquire its own native .lock without the helper
            %% holding it. This independent unit owns startup and cleanup.
            %% systemd-run resolves the executable path before expansion.
            %% Keep that path literal; only ExecStart arguments need $$.
-           SetEnv ++ PathEnv ++ ["--", Helper] ++ [owner_literal(A) || A <- tl(Command)],
-    case run_owner_command(SystemdRun, Args) of
-        {ok, _} -> wait_owned_socket(Socket, Opts, erlang:monotonic_time(millisecond) + ?TIMEOUT + 1000);
-        {error, Reason} ->
-            %% A transient service name remains reserved while its unit is
-            %% loaded. --collect does not replace that unit. Recover only
-            %% after checking both the socket and the exact existing owner.
-            recover_owned_server(#{unit => Unit, command => Command, args => Args,
-                runner => SystemdRun, connection => C, options => Opts,
-                start_error => Reason, recreate => true, reset_done => false,
-                until => erlang:monotonic_time(millisecond) + owner_recovery_ms(Opts)})
+           ["--", Helper] ++ [owner_literal(A) || A <- tl(Command)],
+    Owner = #{unit => Unit, command => Command, args => Args,
+              runner => SystemdRun, connection => C, options => Opts,
+              recreate => true, reset_done => false,
+              base_unit => Unit, profile => Profile, description => Description,
+              migrated => false, start_attempted => false,
+              until => erlang:monotonic_time(millisecond) + owner_recovery_ms(Opts)},
+    case guard_owner_family(Owner) of
+        live -> ok;
+        clear ->
+            case run_owner_command(SystemdRun, Args) of
+                {ok, _} ->
+                    wait_owned_socket(Socket, Opts, erlang:monotonic_time(millisecond) + ?TIMEOUT + 1000);
+                {error, Reason} ->
+                    %% --collect does not replace a still-loaded unit. Check
+                    %% both the socket and the exact owner before recovery.
+                    recover_owned_server(Owner#{start_error => Reason,
+                        until => erlang:monotonic_time(millisecond) + owner_recovery_ms(Opts)})
+            end
     end.
 
 owner_description(Command) ->
-    Digest = crypto:hash(sha256, unicode:characters_to_binary(lists:join([0], Command))),
-    "ERM tmux server owner v1 " ++ string:lowercase(binary_to_list(binary:encode_hex(Digest))).
+    "ERM tmux server owner v1 " ++ owner_digest(Command).
+owner_description(Command, Profile) ->
+    "ERM tmux server owner v2 " ++ owner_digest(Command) ++ " " ++ Profile.
+owner_digest(Parts) ->
+    Digest = crypto:hash(sha256, unicode:characters_to_binary(lists:join([0], Parts))),
+    string:lowercase(binary_to_list(binary:encode_hex(Digest))).
 
 %% systemd expands dollars in ExecStart even though argv came over D-Bus.
 %% Escape them without requiring systemd 254's --expand-environment option.
@@ -570,15 +585,15 @@ recover_owner_state(State, Owner) ->
                 "deactivating" -> owner_failed(owner_unit_stopping, State, Owner);
                 "failed" -> reset_failed_owner(State, Owner);
                 "inactive" ->
-                    case quiescent_owner(State) of
-                        true -> wait_owner_recovery(owner_unit_retained, State, Owner);
+                    case quiescent_owner(State) andalso maps:get("SubState", State) =:= "dead" of
+                        true -> reuse_inactive_owner(State, Owner);
                         false -> owner_failed(owner_unit_busy, State, Owner)
                     end;
                 _ -> owner_failed(unexpected_owner_unit_state, State, Owner)
             end
     end.
 
-reset_failed_owner(State, Owner = #{reset_done := false, recreate := true}) ->
+reset_failed_owner(State, Owner = #{reset_done := false, recreate := true, start_attempted := false}) ->
     case quiescent_owner(State) of
         false -> owner_failed(owner_unit_busy, State, Owner);
         true ->
@@ -599,6 +614,128 @@ reset_failed_owner(State, Owner = #{reset_done := false, recreate := true}) ->
             end
     end;
 reset_failed_owner(State, Owner) -> owner_failed(owner_unit_failed, State, Owner).
+
+reuse_inactive_owner(State, Owner = #{description := Description}) ->
+    case maps:get("Description", State) =:= Description of
+        true -> start_existing_owner(State, Owner);
+        false -> migrate_inactive_owner(State, Owner)
+    end.
+
+start_existing_owner(State, Owner = #{start_attempted := true}) ->
+    owner_failed(owner_unit_start_failed, State, Owner);
+start_existing_owner(_State, Owner = #{connection := C, options := Opts}) ->
+    Socket = maps:get(socket_path, C),
+    case guard_owner_family(Owner) of
+        live -> ok;
+        clear ->
+            %% start is idempotent if another starter wins; fail mode refuses
+            %% to replace a stop job queued after the preceding state query.
+            Args = ["--user", "--job-mode=fail", "start", "--", maps:get(unit, Owner) ++ ".service"],
+            Next = Owner#{start_attempted => true},
+            case owner_systemctl(Next, Args) of
+                {ok, _} ->
+                    wait_owned_socket(Socket, Opts, erlang:monotonic_time(millisecond) + ?TIMEOUT + 1000);
+                {error, Reason} ->
+                    %% GC can remove an inactive unit between show and start.
+                    %% Recreate only when a fresh query explicitly says absent.
+                    recover_owned_server(Next#{reuse_error => Reason})
+            end
+    end.
+
+migrate_inactive_owner(State, Owner = #{migrated := true}) ->
+    owner_failed(owner_launch_profile_mismatch, State, Owner);
+migrate_inactive_owner(State, Owner = #{connection := C, options := Opts}) ->
+    case server_liveness(maps:get(socket_path, C), Opts) of
+        live -> ok;
+        _ ->
+            %% A legacy or older-profile unit has immutable captured execution
+            %% settings. Confirm it is still quiescent before selecting one
+            %% deterministic unit for the current settings. Never bypass an
+            %% active/stopping owner or create a fresh name on every retry.
+            case owner_unit(Owner) of
+                {ok, State} -> create_profile_owner(Owner);
+                {ok, #{"LoadState" := "not-found"}} -> recreate_owned_server(Owner);
+                {ok, Changed} -> recover_owner_state(Changed, Owner);
+                {error, Reason} -> owner_failed({unit_query_failed, Reason}, State, Owner)
+            end
+    end.
+
+create_profile_owner(Owner = #{base_unit := Base, profile := Profile, args := Args}) ->
+    Unit = Base ++ "-" ++ lists:sublist(Profile, 16),
+    NewArgs = [case lists:prefix("--unit=", Arg) of
+                  true -> "--unit=" ++ Unit;
+                  false -> Arg
+              end || Arg <- Args],
+    Next = Owner#{unit => Unit, args => NewArgs, migrated => true,
+                  reset_done => false, start_attempted => false},
+    %% Inspect before creating: this stable profile unit may itself have
+    %% survived a prior restart. A matching inactive one is started in place.
+    recover_owned_server(Next).
+
+%% A prior login may have left another profile unit for this same endpoint.
+%% Its socket can disappear while its process or stop job is still alive.
+%% Check siblings before every create/start; the helper lock covers startup,
+%% not the whole lifetime of an already-running server.
+guard_owner_family(Owner = #{connection := C, options := Opts}) ->
+    case server_liveness(maps:get(socket_path, C), Opts) of
+        live -> live;
+        _ ->
+            case owner_family(Owner) of
+                {ok, Units} ->
+                    Target = maps:get(unit, Owner) ++ ".service",
+                    check_owner_siblings([U || U <- Units, U =/= Target], Owner);
+                {error, Reason} -> owner_family_failed({owner_family_query_failed, Reason}, #{}, Owner)
+            end
+    end.
+
+owner_family(Owner = #{base_unit := Base}) ->
+    Args = ["--user", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
+            "--full", "--type=service", "--", Base ++ ".service", Base ++ "-*.service"],
+    case owner_systemctl(Owner, Args) of
+        {ok, Output} ->
+            try
+                Rows = [string:lexemes(Row, " \t\r") || Row <-
+                    string:split(unicode:characters_to_list(Output), "\n", all)],
+                Names = [case Row of
+                             [Name, _Load, _Active, _Sub | _] -> Name;
+                             _ -> throw(invalid_owner_family_output)
+                         end || Row <- Rows, Row =/= []],
+                %% Pattern matching only discovers candidates. Each accepted
+                %% unit is subsequently checked by its exact properties.
+                {ok, lists:usort([Name || Name <- Names,
+                    re:run(Name, "^" ++ Base ++ "(-[0-9a-f]{16})?\\.service$",
+                           [{capture, none}]) =:= match])}
+            catch _:_ -> {error, invalid_owner_family_output} end;
+        Error -> Error
+    end.
+
+check_owner_siblings([], #{connection := C, options := Opts}) ->
+    case server_liveness(maps:get(socket_path, C), Opts) of live -> live; _ -> clear end;
+check_owner_siblings([Unit | Rest], Owner) ->
+    Sibling = Owner#{unit => filename:rootname(Unit, ".service")},
+    case owner_unit(Sibling) of
+        {ok, #{"LoadState" := "not-found"}} -> check_owner_siblings(Rest, Owner);
+        {ok, State} ->
+            case matching_owner(State, Sibling) of
+                false -> owner_family_failed(unit_identity_mismatch, State, Sibling);
+                true ->
+                    QuietState = lists:member(
+                        {maps:get("ActiveState", State), maps:get("SubState", State)},
+                        [{"inactive", "dead"}, {"failed", "failed"}]),
+                    case QuietState andalso quiescent_owner(State) of
+                        true -> check_owner_siblings(Rest, Owner);
+                        false -> owner_family_failed(owner_sibling_not_quiescent, State, Sibling)
+                    end
+            end;
+        {error, Reason} -> owner_family_failed({unit_query_failed, Reason}, #{}, Sibling)
+    end.
+
+owner_family_failed(Reason, State, Owner = #{connection := C, options := Opts}) ->
+    %% A competing owner may have published its listener during inspection.
+    case server_liveness(maps:get(socket_path, C), Opts) of
+        live -> live;
+        _ -> owner_failed(Reason, State, Owner)
+    end.
 
 quiescent_owner(State) ->
     maps:get("MainPID", State) =:= "0" andalso
@@ -621,9 +758,9 @@ recreate_owned_server(Owner = #{connection := C, options := Opts}) ->
         false -> owner_failed(owner_recovery_timeout, #{"LoadState" => "not-found"}, Owner)
     end,
     Socket = maps:get(socket_path, C),
-    case server_liveness(Socket, Opts) of
+    case guard_owner_family(Owner) of
         live -> ok;
-        _ ->
+        clear ->
             case run_owner_command(maps:get(runner, Owner), maps:get(args, Owner)) of
                 {ok, _} ->
                     wait_owned_socket(Socket, Opts, erlang:monotonic_time(millisecond) + ?TIMEOUT + 1000);
@@ -675,7 +812,17 @@ matching_owner(State, #{unit := Unit, command := Command}) ->
     maps:get("LoadState", State) =:= "loaded" andalso
     maps:get("Transient", State) =:= "yes" andalso
     maps:get("FragmentPath", State) =:= Fragment andalso
-    (Description =:= owner_description(Command) orelse legacy_owner_description(Description, Command)).
+    (Description =:= owner_description(Command) orelse
+     profile_owner_description(Description, Command) orelse
+     legacy_owner_description(Description, Command)).
+
+profile_owner_description(Description, Command) ->
+    Prefix = "ERM tmux server owner v2 " ++ owner_digest(Command) ++ " ",
+    case lists:prefix(Prefix, Description) of
+        true -> re:run(lists:nthtail(length(Prefix), Description), "^[0-9a-f]{64}$",
+                       [{capture, none}]) =:= match;
+        false -> false
+    end.
 
 legacy_owner_description(Description, Command) ->
     %% Older packages used systemd-run's generated description. Only accept
@@ -687,14 +834,18 @@ legacy_owner_description(Description, Command) ->
 
 owner_systemctl(#{options := Opts, until := Until}, Args) ->
     Remaining = max(0, Until - erlang:monotonic_time(millisecond)),
-    try run_owner_command(executable(maps:get(systemctl_path, Opts)), Args, min(?TIMEOUT, Remaining))
+    %% Manager output is parsed as data, even when the desktop forces ANSI
+    %% colors or terminal hyperlinks for interactive commands.
+    Env = [{"SYSTEMD_COLORS", "0"}, {"SYSTEMD_URLIFY", "0"}],
+    try run_owner_command(executable(maps:get(systemctl_path, Opts)), Args,
+                          min(?TIMEOUT, Remaining), Env)
     catch
         throw:{tmux_py, Reason} -> {error, Reason};
         Class:Reason -> {error, {Class, Reason}}
     end.
 
 owner_failed(Reason, State, Owner) ->
-    Details = (maps:with([start_error, retry_error], Owner))#{cause => Reason,
+    Details = (maps:with([start_error, retry_error, reuse_error], Owner))#{cause => Reason,
                 unit_state => maps:without(["Description"], State)},
     fail({tmux_server_owner_failed, maps:get(unit, Owner), Details}).
 
@@ -746,10 +897,12 @@ connect_socket(Socket) ->
     end.
 run_owner_command(Exe, Args) ->
     run_owner_command(Exe, Args, ?TIMEOUT).
-run_owner_command(_Exe, _Args, Timeout) when Timeout =< 0 -> {error, timeout};
 run_owner_command(Exe, Args, Timeout) ->
+    run_owner_command(Exe, Args, Timeout, []).
+run_owner_command(_Exe, _Args, Timeout, _Env) when Timeout =< 0 -> {error, timeout};
+run_owner_command(Exe, Args, Timeout, Env) ->
     Port = open_port({spawn_executable, Exe},
-                     [binary, exit_status, stderr_to_stdout, {args, Args}]),
+                     [binary, exit_status, stderr_to_stdout, {args, Args}, {env, Env}]),
     try wait_owner_command(Port, erlang:monotonic_time(millisecond) + Timeout, <<>>)
     after try port_close(Port) catch error:badarg -> ok end end.
 wait_owner_command(_Port, _Until, Output) when byte_size(Output) > 65536 ->
