@@ -1196,6 +1196,7 @@ handle_info({cln_event, invoice_paid, Invoice}, State) ->
         damage_for_invoice(Invoice)
     catch
         _:Reason ->
+            _ = damage_ntfy_events:system(invoice_credit_failed, #{component => damage_ae}),
             ?LOG_WARNING("Failed to send damage for invoice: ~p", [Reason])
     end,
     {noreply, State};

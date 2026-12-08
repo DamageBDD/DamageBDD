@@ -1353,6 +1353,7 @@ delete_account(Email) ->
     end.
 
 notify_user(Username, Message) ->
+    _ = damage_ntfy_events:account(Username, Message),
     ?LOG_DEBUG(
         "NotifyUser recipient=~p message_bytes=~p",
         [Username, byte_size(wallet_to_binary(Message))]

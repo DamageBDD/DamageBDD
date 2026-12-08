@@ -1,0 +1,48 @@
+%% Merge the ntfy entry into your EXISTING damage application configuration.
+%% Do not replace the rest of sys.config. This example is disabled and deny-all.
+[{damage, [
+    {ntfy, #{
+        enabled => false,
+        cache_file => "/var/lib/damagebdd/ntfy/messages.dets",
+        retention_seconds => 86400,
+        max_messages => 2000,
+        system_topic => <<"damage-system">>,
+        llm_topic => <<"damage-llm">>,
+        %% Generate with damage_ntfy_auth:new_token/0. Store only the hash here.
+        tokens => [
+            %% #{sha256 => <<"COPY_64_LOWERCASE_HEX_SHA256_HERE">>,
+            %%   subject => <<"operator-phone">>,
+            %%   read => [<<"damage-system">>, <<"damage-llm">>, <<"damage-test">>],
+            %%   write => [<<"damage-test">>], expires => 0}
+        ],
+        %% Explicitly map public keys and/or existing notify_user usernames.
+        %% Use a distinct topic per account; add that topic to its device ACL.
+        account_topics => #{
+            %% <<"ak_YOUR_ACCOUNT">> => <<"account-YOUR_UNIQUE_SUFFIX">>,
+            %% <<"you@example.invalid">> => <<"account-YOUR_UNIQUE_SUFFIX">>
+        },
+        account_publish => false,
+        %% Uses the already-configured Damage API throttle; failures deny access.
+        rate_limiter => {throttle, check, [damage_api_rate]},
+        keepalive_ms => 30000,
+        max_subscribers => 256,
+        max_subscribers_per_subject => 8,
+        max_pending_per_subscriber => 128,
+        max_queue => 512,
+        startup_grace_ms => 60000,
+        monitor_interval_ms => 10000,
+        %% These are process-presence checks, not backend readiness checks.
+        %% Remove services not expected to run on this node / while sealed.
+        watched_processes => [damage_schedule, identity_server, cln_ws_mgr],
+        health_failure_threshold => 2,
+        health_recovery_threshold => 2,
+        event_cooldown_seconds => 300,
+        supervisor_notifications => true,
+        %% Prefer feeding results from the existing health-check loop instead.
+        health_probes => [
+            %% #{id => <<"primary-llm">>, category => llm,
+            %%   mfa => {your_existing_health_module, check, []},
+            %%   timeout_ms => 5000, interval_ms => 60000}
+        ]
+    }}
+]}].

@@ -47,6 +47,7 @@ audit_result({ok, duplicate_same_payload}, BaseAudit, PayloadHash) ->
     {duplicate_same_payload, #{payload_sha256 => PayloadHash, audit_line => AuditLine}};
 audit_result({error, Reason0}, BaseAudit, _PayloadHash) ->
     Reason = normalize_reason(Reason0),
+    _ = damage_ntfy_events:bunker_rejected(Reason),
     AuditLine =
         damage_nsecbunker_audit:canonical_line(
             BaseAudit#{

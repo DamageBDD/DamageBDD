@@ -473,6 +473,7 @@ execute_file_prepared(Config, Context, Filename) ->
                 },
             RunRecord = maps:merge(RunRecord0, release_record_fields(ReleaseInfo)),
             maybe_observe_analytics_run(RunRecord),
+            _ = damage_ntfy_events:run(Config, FinalContext),
             damage_webhooks:trigger_webhooks(RunRecord),
             %?LOG_DEBUG("RunRecord ~p", [RunRecord]),
             RunRecord;
