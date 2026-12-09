@@ -19,6 +19,7 @@
   <link rel="stylesheet" href="/static/css/ecai-math-kernel.css?v=elliptic-kernel-v1">
   <link rel="stylesheet" href="/static/css/ecai-math-3d.css?v=geometry-lab-v1">
   <link rel="stylesheet" href="/static/css/ecai-orbital.css?v=otv001-v1">
+  <link rel="stylesheet" href="/static/css/ecai-insect-brain.css?v=insect-v1">
   <link rel="stylesheet" href="/static/css/ecai-video.css?theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-market-maker.css?theme=semantic-v2">
   <link rel="stylesheet" href="/ecai/auth-assets/css/auth.css">
@@ -77,6 +78,7 @@
           </div>
           <div class="sidebar-group" role="group" aria-labelledby="navApplicationsLabel">
             <div class="sidebar-label" id="navApplicationsLabel">APPLICATIONS</div>
+            <button type="button" data-view="insect-brain" class="nav-link"><span class="nav-icon" aria-hidden="true">⌘</span>Insect brain <small>Demo</small></button>
             <button type="button" data-view="flight-routing" class="nav-link"><span class="nav-icon" aria-hidden="true">✈</span>Flight routing</button>
             <a href="/flow" class="nav-link" id="ecaiFlowNav"><span class="nav-icon" aria-hidden="true">↗</span>ECAI Flow <small>Sandbox</small></a>
             <button type="button" data-view="food-rescue" class="nav-link"><span class="nav-icon" aria-hidden="true">♧</span>Food Rescue &amp; Recall</button>
@@ -1020,6 +1022,7 @@
         {{{personalities_panel}}}
 
         {{{math_paths_panel}}}
+        <section class="view ib-view" data-panel="insect-brain" id="insectBrain" aria-labelledby="ibTitle" hidden></section>
         <!-- OTV-001 lives inside the existing ECAI control plane. Synthetic, public, no API calls. -->
         <section class="view otv-view" data-panel="orbital" id="otvChallenge" aria-labelledby="otvTitle" hidden>
           <div class="otv-hero">
@@ -1349,7 +1352,7 @@
   <script type="module" src="/static/js/ecai-compute-settings.js?v=compute-only-v1&aws-setup=automatic-aws-v1"></script>
   <script type="module" src="/static/js/ecai-keys.js"></script>
   <script type="module" src="/static/js/ecai-index-mint-settings.js?v=index-mint-settings-v1"></script>
-  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3"></script>
+  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1"></script>
   <script type="module" src="/static/js/ecai-flight-routing.js?v=flight-v3"></script>
 </body>
 </html>

@@ -193,6 +193,9 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let mathKernel = null;
   let math3D = null;
   let orbital = null;
+  VIEW_NAMES["insect-brain"] = "Applications / Insect brain";
+  let insectBrain = null, insectBrainLoad = null;
+  let insectBrainDisposed = false, insectBrainGeneration = 0, insectBrainImportAttempts = 0;
   let evaluation = null;
   let supplyChain = null;
   let personalities = null;
@@ -884,6 +887,56 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       return false;
     }
   }
+  function insectBrainStatus(message, retry = false) {
+    const panel = $("insectBrain");
+    if (!panel) return;
+    const card = element("div", "surface panel-pad ib-module-loading");
+    const title = element("h1", "", "Insect brain"); title.id = "ibTitle";
+    const status = element("p", "muted", message); status.setAttribute("role", "status");
+    card.append(title, status);
+    if (retry) {
+      const button = element("button", "button button-primary", "Retry loading");
+      button.type = "button"; button.addEventListener("click", () => { void ensureInsectBrain(); });
+      card.append(button);
+    }
+    panel.replaceChildren(card);
+  }
+  async function ensureInsectBrain() {
+    if (insectBrainDisposed || state.view !== "insect-brain" || document.hidden) return null;
+    if (insectBrain) { insectBrain.setVisible(true); return insectBrain; }
+    if (insectBrainLoad) return insectBrainLoad;
+    const panel = $("insectBrain");
+    if (!panel) return null;
+    const generation = ++insectBrainGeneration;
+    const attempt = insectBrainImportAttempts++;
+    panel.setAttribute("aria-busy", "true");
+    insectBrainStatus("Loading the insect-brain workspace…");
+    insectBrainLoad = (async () => {
+      try {
+        // Only this panel loads the renderer and anatomical data. A failed
+        // module fetch gets a new URL on retry instead of a cached rejection.
+        const module = await import(`/static/js/ecai-insect-brain.js?v=insect-v1${attempt ? `&retry=${attempt}` : ""}`);
+        if (insectBrainDisposed || generation !== insectBrainGeneration || state.view !== "insect-brain" || document.hidden) return null;
+        const controller = await module.initInsectBrain({root: panel});
+        if (insectBrainDisposed || generation !== insectBrainGeneration) { controller?.dispose(); return null; }
+        insectBrain = controller;
+        insectBrain?.setVisible(state.view === "insect-brain" && !document.hidden);
+        return insectBrain;
+      } catch (_error) {
+        if (!insectBrainDisposed && generation === insectBrainGeneration) {
+          insectBrainStatus("The insect-brain workspace could not be loaded. Check your connection and retry.", true);
+        }
+        return null;
+      } finally {
+        if (generation === insectBrainGeneration) { insectBrainLoad = null; panel.removeAttribute("aria-busy"); }
+      }
+    })();
+    return insectBrainLoad;
+  }
+  function disposeInsectBrain() {
+    insectBrainDisposed = true; insectBrainGeneration++;
+    insectBrain?.dispose(); insectBrain = null; insectBrainLoad = null;
+  }
   function navigate(view) {
     const codeSection = view === "code/model-internals" ? "model-internals" : "pipeline";
     if (view === "code/model-internals") view = "code";
@@ -927,6 +980,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     mathKernel?.setVisible(view === "math");
     math3D?.setVisible(view === "math");
     orbital?.setVisible(view === "orbital");
+    if (view === "insect-brain") void ensureInsectBrain(); else insectBrain?.setVisible(false);
     evaluation?.setVisible(view === "evaluation");
     supplyChain?.setVisible(view === "supply-chain");
     personalities?.setVisible(view === "personalities");
@@ -3657,6 +3711,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
 
   async function refreshView() {
+    // Public local demonstration: no session gate or server mutation.
+    if (state.view === "insect-brain") { await ensureInsectBrain(); return; }
     // ECAI EXTERNAL SERVICES REFRESH v1
     if (state.view === "external-services") {
       if (!(managedSession() && state.nodeAdmin)) {
@@ -3864,6 +3920,10 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     $("apiRequestForm").addEventListener("submit", apiExplorerRequest);
     $("apiCopyResponse").addEventListener("click", copyResponse);
     window.addEventListener("hashchange", () => navigate(location.hash.slice(1)));
+    window.addEventListener("pagehide", disposeInsectBrain);
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) { insectBrainDisposed = false; if (state.view === "insect-brain") void ensureInsectBrain(); }
+    });
     window.addEventListener("beforeunload", () => {
       foodRescue?.dispose();
       paymentGuard?.dispose();
@@ -3873,7 +3933,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       clearInterval(state.telemetryPoller); clearInterval(state.clockTicker);
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) { stopStream(); return; }
+      if (document.hidden) { insectBrain?.setVisible(false); stopStream(); return; }
+      if (state.view === "insect-brain") void ensureInsectBrain();
       if (state.authenticated && ["overview", "indexing", "code"].includes(state.view)) task(refreshView);
     });
   }
