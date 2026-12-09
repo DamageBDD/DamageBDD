@@ -13,6 +13,14 @@ cached_audio_payload_test() ->
           <<"access-references">>:=<<"no">>,<<"autoload-files">>:=<<"no">>,
           <<"ytdl">>:=<<"no">>,<<"demuxer-lavf-o">>:=<<"protocol_whitelist=file">>}}},Request).
 
+cancelled_dj_command_does_not_start_player_test() ->
+    %% The old job no longer exists. Reject before touching even the owner
+    %% state, so a queued stale load cannot start/reconnect the player.
+    ?assertEqual({reply,{error,cancelled},untouched},
+        erm_mpv_proc:handle_call({dj_command,make_ref(),load_file,
+                                 [<<"/tmp/song.mp3">>],3000},
+                                {self(),make_ref()},untouched)).
+
 %% The real IPC roundtrip additionally runs wherever the host permits Unix
 %% sockets. Some managed build sandboxes reject bind with eperm; the production
 %% command builder/encoder and validation tests above still run in that case.

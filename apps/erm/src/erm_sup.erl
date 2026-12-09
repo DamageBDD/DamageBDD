@@ -55,7 +55,7 @@ init([userspace]) ->
                    type => worker, modules => [hlwm_events]}];
         false -> []
     end,
-    Children = [erm_voice_events:child_spec()] ++ media_specs() ++
+    Children = [erm_voice_events:child_spec()] ++ dj_specs() ++ media_specs() ++
         erm_tts:child_specs() ++ whisper_child_specs() ++ Hlwm ++ [erm_tmux:child_spec()] ++
         [optional_services_child_spec()],
     {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Children}};
@@ -521,6 +521,7 @@ media_child_specs() ->
             type => worker,
             modules => [erm_mpv_proc]
         },
+        erm_dj_session:child_spec(),
         #{
             id => erm_mpv,
             start => {erm_mpv, start_link, []},

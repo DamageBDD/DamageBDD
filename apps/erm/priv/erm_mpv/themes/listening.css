@@ -1,0 +1,89 @@
+/* Native GTK4 listening surface. Scoped so other ERM windows keep their theme. */
+window.dj-window, .dj-scroll, .dj-scroll > viewport {
+    background: #10171b;
+    color: #eff4ed;
+}
+.dj-root {
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 14px;
+}
+.dj-wordmark {
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    color: #d4e3dc;
+}
+.dj-now { padding: 12px 4px 4px; }
+.dj-orbit {
+    color: #bbd8a0;
+    font-size: 70px;
+    font-weight: 300;
+}
+.dj-orbit-listening { color: #ffd48a; }
+.dj-orbit-working { color: #9acacb; }
+.dj-orbit-error { color: #edb0a4; }
+.dj-kicker {
+    color: #a7bab2;
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    font-weight: 600;
+}
+.dj-title {
+    color: #f2f4ed;
+    font-size: 28px;
+    font-weight: 700;
+}
+.dj-artist { color: #b7c6be; font-size: 16px; }
+.dj-muted, .dj-time { color: #93a69e; font-size: 12px; }
+.dj-time { font-variant-numeric: tabular-nums; }
+.dj-status { color: #adbbb4; font-size: 13px; min-height: 36px; }
+button.dj-button, button.dj-pill {
+    background: #202c30;
+    color: #e3ece5;
+    background-image: none;
+    border: 1px solid #344348;
+    border-radius: 16px;
+    box-shadow: none;
+    padding: 8px 12px;
+    font-size: 14px;
+    font-weight: 600;
+}
+button.dj-pill {
+    border-radius: 24px;
+    padding: 3px 12px;
+    font-size: 12px;
+}
+button.dj-auto-on { color: #d7edc6; border-color: #65875e; background: #25372b; }
+button.dj-primary { background: #c5dfa9; color: #17241c; border-color: #c5dfa9; }
+button.dj-button:hover, button.dj-pill:hover { background: #314147; }
+button.dj-primary:hover { background: #d4ebbb; }
+button.dj-button:active, button.dj-pill:active { background: #42585d; }
+button.dj-primary:active { background: #afcf90; }
+button.dj-listening { color: #ffe1b1; border-color: #e1af68; background: #463928; }
+button.dj-button:disabled, button.dj-pill:disabled { opacity: 0.5; }
+button.dj-button:focus-visible, button.dj-pill:focus-visible, entry.dj-entry:focus-within {
+    outline: 2px solid #c5dfa9;
+    outline-offset: 2px;
+}
+entry.dj-entry {
+    background: #172227;
+    color: #eff4ed;
+    border: 1px solid #344348;
+    border-radius: 14px;
+    box-shadow: none;
+    padding: 8px 12px;
+    font-size: 14px;
+}
+scale.dj-scale { padding: 4px 0; }
+scale.dj-scale trough { min-height: 3px; background: #344348; background-image: none; border: none; border-radius: 3px; }
+scale.dj-scale highlight { margin: 0; min-width: 0; min-height: 3px; background: #c5dfa9; background-image: none; border: none; border-radius: 3px; }
+scale.dj-scale slider {
+    margin: -5px 0;
+    background-image: none;
+    min-width: 14px;
+    min-height: 14px;
+    background: #d4e8bf;
+    border: none;
+    border-radius: 50%;
+    box-shadow: none;
+}

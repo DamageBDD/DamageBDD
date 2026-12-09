@@ -1,0 +1,81 @@
+-module(erm_dj_intent_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+genre_artist_tempo_test() ->
+    ?assertEqual({ok, #{action => select, context => #{tags => [<<"ambient">>],
+        artist => <<"Brian Eno">>, tempo => 90}}},
+        erm_dj_intent:parse(<<"Play ambient by Brian Eno at 90 BPM.">>)),
+    ?assertEqual({ok, #{action => select, context => #{tags => [<<"techno">>],
+        tempo => #{min => 120, max => 130}}}},
+        erm_dj_intent:parse(<<"play techno between 120 and 130 bpm">>)),
+    ?assertEqual({ok, #{action => select, context => #{tags => [<<"drum and bass">>]}}},
+        erm_dj_intent:parse(<<"play drum and bass">>)),
+    ?assertEqual({ok, #{action => select, context => #{tags => [<<"ambient">>, <<"dub">>]}}},
+        erm_dj_intent:parse(<<"play ambient and dub">>)),
+    ?assertEqual({ok, #{action => select, context => #{tempo => 120}}},
+        erm_dj_intent:parse(<<"play at 120 bpm">>)),
+    ?assertEqual({ok, #{action => select, context => #{tempo => 120}}},
+        erm_dj_intent:parse(<<"120 bpm">>)).
+
+unicode_artist_test() ->
+    Artist = unicode:characters_to_binary("Björk"),
+    ?assertEqual({ok, #{action => select, context => #{artist => Artist}}},
+        erm_dj_intent:parse(<<"play songs by ", Artist/binary>>)),
+    ?assertEqual({ok, #{action => select, context => #{artist => <<"AC/DC">>}}},
+        erm_dj_intent:parse(<<"play by AC/DC">>)),
+    ?assertEqual({ok, #{action => select, context => #{artist => <<"Not Waving">>}}},
+        erm_dj_intent:parse(<<"play by Not Waving">>)).
+
+explicit_genre_test() ->
+    ?assertEqual({ok, #{action => select, context => #{tags => [<<"forest psytrance">>]}}},
+        erm_dj_intent:parse(<<"play genre forest psytrance">>)).
+
+control_test() ->
+    ?assertEqual({ok, #{action => pause}}, erm_dj_intent:parse(<<"PAUSE!">>)),
+    ?assertEqual({ok, #{action => pause}}, erm_dj_intent:parse(<<"  pause   music  ">>)),
+    ?assertEqual({ok, #{action => next}}, erm_dj_intent:parse(<<"next track">>)),
+    ?assertEqual({ok, #{action => volume, value => 42}}, erm_dj_intent:parse(<<"set volume to 42 percent">>)),
+    ?assertEqual({error, invalid_volume}, erm_dj_intent:parse(<<"volume -5">>)),
+    ?assertEqual({error, invalid_volume}, erm_dj_intent:parse(<<"volume 3.5">>)),
+    ?assertEqual({error, volume_out_of_range}, erm_dj_intent:parse(<<"volume 101">>)).
+
+relative_tempo_test() ->
+    C = #{artist => <<"Globular">>, tags => [<<"psydub">>], tempo => 80},
+    ?assertEqual({ok, #{action => select, context => C#{tempo => 100}}},
+        erm_dj_intent:plan(<<"something faster">>, #{context => C, current_bpm => 90})),
+    ?assertEqual({ok, #{action => select, context => C#{tempo => 70}}},
+        erm_dj_intent:plan(<<"a little slower">>, #{context => C})),
+    ?assertEqual({error, needs_tempo_reference}, erm_dj_intent:plan(<<"faster">>, #{})).
+
+malformed_tempo_test() ->
+    [?assertMatch({error, _}, erm_dj_intent:parse(T)) || T <-
+        [<<"play at -120 bpm">>, <<"play at - 120 bpm">>, <<"play at 120.5 bpm">>,
+         <<"play 301 bpm">>, <<"play 19 bpm">>, <<"play 150-120 bpm">>,
+         <<"play 90 bpm and 120 bpm">>, <<"play jazz at nonsense bpm">>]].
+
+request_boundaries_test() ->
+    ?assertMatch({error, _}, erm_dj_intent:parse(<<255>>)),
+    ?assertMatch({error, _}, erm_dj_intent:parse(binary:copy(<<"a">>, 2049))),
+    ?assertMatch({error, _}, erm_dj_intent:parse(<<"play", 0, "jazz">>)),
+    ?assertEqual({error, unsupported_exclusion}, erm_dj_intent:parse(<<"do not play jazz">>)),
+    ?assertEqual({error, unsupported_exclusion}, erm_dj_intent:parse(<<"play jazz but not pop">>)),
+    ?assertEqual({error, unsupported_request}, erm_dj_intent:plan(<<"erase all files">>, #{llm_enabled => false})),
+    ?assertEqual({error, invalid_artist}, erm_dj_intent:parse(<<"play by">>)).
+
+model_schema_test() ->
+    Good = model(<<"select">>, <<"Globular">>, [<<"psydub">>], 80, 90, 0),
+    ?assertEqual({ok, #{action => select, context => #{artist => <<"Globular">>,
+        tags => [<<"psydub">>], tempo => #{min => 80, max => 90}}}}, erm_dj_intent:validate(Good)),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Good#{<<"url">> => <<"https://bad.test">>})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Good#{<<"action">> => <<"shell">>})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Good#{<<"tempo_min">> => 150})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Good#{<<"tags">> => [42]})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Good#{<<"artist">> => <<"/tmp/a">>})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(model(<<"pause">>, <<"Globular">>, [], 0, 0, 0))),
+    ?assertEqual({error, unsupported_request}, erm_dj_intent:validate(model(<<"select">>, <<>>, [], 0, 0, 0))),
+    ?assertEqual({ok, #{action => volume, value => 10}},
+        erm_dj_intent:validate(model(<<"volume">>, <<>>, [], 0, 0, 10))).
+
+model(Action, Artist, Tags, Lo, Hi, Value) ->
+    #{<<"action">> => Action, <<"artist">> => Artist, <<"tags">> => Tags,
+      <<"tempo_min">> => Lo, <<"tempo_max">> => Hi, <<"value">> => Value}.

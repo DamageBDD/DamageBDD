@@ -103,14 +103,20 @@ command(Function, Args, Timeout) when
     is_list(Args),
     Timeout =:= infinity
 ->
-    call_or_start({command, Function, Args, Timeout}, infinity);
+    call_or_start(command_request(Function, Args, Timeout), infinity);
 command(Function, Args, Timeout) when
     is_atom(Function),
     is_list(Args),
     is_integer(Timeout),
     Timeout >= 0
 ->
-    call_or_start({command, Function, Args, Timeout}, Timeout + 7000).
+    call_or_start(command_request(Function, Args, Timeout), Timeout + 7000).
+
+command_request(Function, Args, Timeout) ->
+    case get(erm_dj_job_ref) of
+        undefined -> {command, Function, Args, Timeout};
+        Ref -> {dj_command, Ref, Function, Args, Timeout}
+    end.
 
 %% gen_server
 
@@ -131,6 +137,16 @@ handle_call({ensure_started, Path}, _From, S0) ->
             {reply, ok, S1};
         {error, Reason, S1} ->
             {reply, {error, Reason}, S1#st{last_error = Reason}}
+    end;
+handle_call({dj_command, Ref, Function, Args, Timeout}, From, S0) ->
+    %% A command may have waited behind another MPV request after its DJ
+    %% worker was canceled. Check ownership again at the actual owner boundary.
+    case dj_permitted(Ref) of
+        false -> {reply, {error, cancelled}, S0};
+        true ->
+            put(erm_dj_command_ref, Ref),
+            try handle_call({command, Function, Args, Timeout}, From, S0)
+            after erase(erm_dj_command_ref) end
     end;
 handle_call({command, Function, Args, Timeout}, _From, S0) ->
     case ensure_mpv(S0#st.path, S0) of
@@ -628,12 +644,13 @@ force_detached_mpv_stop(OsPid, Path) when is_integer(OsPid) ->
     end.
 
 bounded_mpv_call(Function, Args, infinity, Path) ->
-    safe_mpv_call(Function, Args, Path);
+    permitted_mpv_call(get(erm_dj_command_ref), Function, Args, Path);
 bounded_mpv_call(Function, Args, Timeout, Path) when is_integer(Timeout), Timeout >= 0 ->
     Parent = self(),
     Ref = make_ref(),
+    DjRef = get(erm_dj_command_ref),
     {Worker, MonitorRef} = spawn_monitor(fun() ->
-        Parent ! {Ref, safe_mpv_call(Function, Args, Path)}
+        Parent ! {Ref, permitted_mpv_call(DjRef, Function, Args, Path)}
     end),
     receive
         {Ref, Result} ->
@@ -646,6 +663,15 @@ bounded_mpv_call(Function, Args, Timeout, Path) when is_integer(Timeout), Timeou
         _ = erlang:demonitor(MonitorRef, [flush]),
         {error, {mpv_command_timeout, Function, Timeout}}
     end.
+
+permitted_mpv_call(DjRef, Function, Args, Path) ->
+    case dj_permitted(DjRef) of
+        true -> safe_mpv_call(Function, Args, Path);
+        false -> {error, cancelled}
+    end.
+dj_permitted(undefined) -> true;
+dj_permitted(Ref) ->
+    try erm_dj_session:permit(Ref) catch _:_ -> false end.
 
 safe_mpv_call(Function, Args, Path) ->
     case direct_mpv_call(Function, Args, Path) of

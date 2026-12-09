@@ -4,7 +4,7 @@
 -include_lib("kernel/include/file.hrl").
 -export([start/0,start_link/0,start_link/1,child_spec/0,stop/0,status/0,
          discover/0,fetch/1,cache_release/1,releases/0,tracks/0,
-         recommend/2,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
+         recommend/2,recommend_tracks/3,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
          show/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 -define(MAX_STATE,8388608).
@@ -42,6 +42,9 @@ cache_release(Id)->call({cache,Id},185000).
 releases()->call(releases).
 tracks()->call(tracks).
 recommend(Context,Limit)->call({recommend,Context,Limit}).
+%% Session candidates have already been constrained to the user's request.
+%% Keep the same saved ECAI policy and feedback for local and cached music.
+recommend_tracks(Tracks,Context,Limit)->call({recommend_tracks,Tracks,Context,Limit}).
 rate(Id,Rating)->call({rate,Id,Rating}).
 set_policy(Policy)->call({policy,Policy}).
 export_policy()->call(export_policy).
@@ -96,6 +99,11 @@ handle_call({recommend,C,N},_,S) when is_map(C)->
     P=case maps:get(policy,D) of undefined->ecai_dj_package:default(); V->V end,
     Allowed=[T||T<-ordered(maps:get(tracks,D)),erm_dj_media:permitted(T,maps:get(opts,S))=:=ok],
     R=ecai_music_recommender:recommend(Allowed,C1,P,maps:get(feedback,D),N),
+    {reply,R,S};
+handle_call({recommend_tracks,Tracks,C,N},_,S) when is_list(Tracks),is_map(C)->
+    D=maps:get(data,S),
+    P=case maps:get(policy,D) of undefined->ecai_dj_package:default(); V->V end,
+    R=ecai_music_recommender:recommend(Tracks,C,P,maps:get(feedback,D),N),
     {reply,R,S};
 handle_call({rate,Id,V},_,S) when is_integer(V),V>=-2,V=<2->
     case lookup(Id,S) of

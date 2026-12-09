@@ -1,0 +1,23 @@
+-module(gtkgs).
+-export([create_tree/2,config/2,read/2,destroy/1,set_stylesheet/2]).
+create_tree(_,Tree)->
+    case persistent_term:get(dj_ui_capture_create,false) of
+        true->
+            [{window,mpv_window,Options,_}|_]=Tree,
+            persistent_term:get(dj_ui_owner)!{tree_created,proplists:get_value(show,Options)};
+        false->ok
+    end,
+    walk(Tree),{ok,[mpv_window]}.
+walk(Nodes)->lists:foreach(fun
+    ({_,Name,Options,Children})->ets:insert(dj_ui_widgets,{Name,maps:from_list(Options)}),walk(Children);
+    ({_,Name,Options})->ets:insert(dj_ui_widgets,{Name,maps:from_list(Options)})
+end,Nodes).
+config(Name,Options)->case ets:lookup(dj_ui_widgets,Name) of
+    [{_,Map}]->ets:insert(dj_ui_widgets,{Name,maps:merge(Map,maps:from_list(Options))}),ok;
+    []->{error,not_found}
+end.
+read(Name,Key)->case ets:lookup(dj_ui_widgets,Name) of
+    [{_,Map}]->maps:get(Key,Map,undefined);[]->{error,not_found}
+end.
+destroy(_)->ets:delete_all_objects(dj_ui_widgets),ok.
+set_stylesheet(_,_)->ok.

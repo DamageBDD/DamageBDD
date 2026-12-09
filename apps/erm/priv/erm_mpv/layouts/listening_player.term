@@ -1,0 +1,115 @@
+[
+    {window, mpv_window,
+        [{title, "ERM · Listen"}, {width, 460}, {height, 680},
+         {min_width, 320}, {min_height, 360}, {show, true},
+         {wm_class, "erm_mpv"}, {wm_instance, "erm_mpv"},
+         {window_role, "erm_mpv_player"}, {class, "erm_mpv dj-window"}],
+        [
+            {scrolled, listening_scroll,
+                [{orient, vertical}, {hscroll, never}, {vscroll, automatic},
+                 {hexpand, true}, {vexpand, true}, {class, "dj-scroll"}],
+                [
+                    {frame, player_root,
+                        [{orient, vertical}, {spacing, 16}, {margin, 20},
+                         {hexpand, true}, {vexpand, true}, {class, "dj-root"}],
+                        [
+                            {frame, dj_header,
+                                [{orient, horizontal}, {spacing, 8}, {hexpand, true}],
+                                [
+                                    {label, title_label,
+                                        [{text, "ERM / LISTEN"}, {align, start},
+                                         {hexpand, true}, {class, "dj-wordmark"}]},
+                                    {button, dj_auto_button,
+                                        [{label, "Auto · Off"}, {min_height, 44},
+                                         {tooltip, "Let the DJ keep choosing music"},
+                                         {class, "dj-pill"}]}
+                                ]},
+                            {frame, dj_now,
+                                [{orient, vertical}, {spacing, 12}, {hexpand, true},
+                                 {vexpand, true}, {class, "dj-now"}],
+                                [
+                                    {label, dj_orbit,
+                                        [{text, "◉"}, {align, center}, {height, 90},
+                                         {class, "dj-orbit"}]},
+                                    {label, playback_detail,
+                                        [{text, "Ready when you are"}, {align, center},
+                                         {class, "dj-kicker"}]},
+                                    {label, now_playing,
+                                        [{text, "Find your frequency"}, {align, center},
+                                         {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                         {class, "dj-title"}]},
+                                    {label, dj_artist,
+                                        [{text, "An artist. A genre. A feeling."},
+                                         {align, center}, {wrap, true}, {width_chars, 1},
+                                         {hexpand, true}, {class, "dj-artist"}]},
+                                    {label, dj_track_detail,
+                                        [{text, ""}, {align, center}, {wrap, true},
+                                         {width_chars, 1}, {class, "dj-muted"}]}
+                                ]},
+                            {frame, dj_progress,
+                                [{orient, vertical}, {spacing, 0}, {hexpand, true}],
+                                [
+                                    {scale, seek_scale,
+                                        [{orient, horizontal}, {min, 0}, {max, 1000},
+                                         {step, 1}, {value, 0}, {draw_value, false},
+                                         {min_height, 32}, {hexpand, true},
+                                         {tooltip, "Playback position"}, {class, "dj-scale"}]},
+                                    {frame, dj_times,
+                                        [{orient, horizontal}, {hexpand, true}],
+                                        [
+                                            {label, elapsed_label,
+                                                [{text, "0:00"}, {align, start},
+                                                 {hexpand, true}, {class, "dj-time"}]},
+                                            {label, duration_label,
+                                                [{text, "0:00"}, {align, 'end'},
+                                                 {class, "dj-time"}]}
+                                        ]}
+                                ]},
+                            {frame, dj_transport,
+                                [{orient, horizontal}, {spacing, 10}, {hexpand, true}],
+                                [
+                                    {button, dj_mic_button,
+                                        [{label, "Talk"}, {min_height, 56}, {hexpand, true},
+                                         {tooltip, "Record one music request; tap again to cancel"},
+                                         {class, "dj-button dj-mic"}]},
+                                    {button, play_button,
+                                        [{label, "Play"}, {min_height, 56}, {hexpand, true},
+                                         {tooltip, "Play / pause"}, {class, "dj-button dj-primary"}]},
+                                    {button, next_button,
+                                        [{label, "Next"}, {min_height, 56}, {hexpand, true},
+                                         {tooltip, "Choose the next matching song"},
+                                         {class, "dj-button"}]}
+                                ]},
+                            {frame, dj_request,
+                                [{orient, horizontal}, {spacing, 8}, {hexpand, true}],
+                                [
+                                    {entry, dj_request_entry,
+                                        [{text, ""}, {placeholder, "Play jazz around 90 BPM"},
+                                         {width_chars, 1}, {min_height, 48}, {hexpand, true},
+                                         {tooltip, "Ask for a genre, artist or tempo"},
+                                         {class, "dj-entry"}]},
+                                    {button, dj_request_button,
+                                        [{label, "Go"}, {min_width, 48}, {min_height, 48},
+                                         {tooltip, "Send music request"}, {class, "dj-button"}]}
+                                ]},
+                            {label, status_label,
+                                [{text, "Tell me what you want to hear."}, {align, center},
+                                 {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                 {class, "dj-status"}]},
+                            {frame, dj_volume,
+                                [{orient, horizontal}, {spacing, 10}, {hexpand, true}],
+                                [
+                                    {label, volume_label,
+                                        [{text, "Volume"}, {class, "dj-muted"}]},
+                                    {scale, volume_scale,
+                                        [{orient, horizontal}, {min, 0}, {max, 100},
+                                         {step, 1}, {value, 50}, {draw_value, false},
+                                         {min_height, 36}, {hexpand, true},
+                                         {tooltip, "Playback volume"}, {class, "dj-scale"}]},
+                                    {label, volume_value,
+                                        [{text, "50%"}, {width_chars, 4}, {class, "dj-time"}]}
+                                ]}
+                        ]}
+                ]}
+        ]}
+].

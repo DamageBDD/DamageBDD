@@ -36,6 +36,9 @@
                 %% by this integration bundle.
                 %% ECDJ starts idle; source fetches happen only on explicit calls.
                 {dj, #{enabled => false, commercial => false}},
+                %% Local Whisper capture is initiated by the microphone button.
+                %% A request starts continuous ECAI selection; boot stays idle.
+                {dj_session, #{llm_enabled => true}},
                 {display_manager, [
                     {mode, disabled},
                     {default_session, "herbstluftwm"},

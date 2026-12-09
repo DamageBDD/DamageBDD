@@ -1,0 +1,132 @@
+-module(erm_dj_session_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+session_test_()->
+    {foreach,fun setup/0,fun cleanup/1,[
+        fun idle_start/0,fun requested_music/0,fun owned_eof_advances/0,
+        fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
+        fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
+        fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
+        fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_cancel/0,
+        fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
+        fun keep_open_eof_advances/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0
+    ]}.
+setup()->
+    erm_dj_session_fixture:reset(),
+    M=erm_dj_session_fixture,
+    {ok,P}=erm_dj_session:start_link(#{intent_module=>M,match_module=>M,player_module=>M,
+        voice_module=>M,observe_player=>false}),P.
+cleanup(P)->gen_server:stop(P),ets:delete(erm_dj_session_fixture).
+idle_start()->
+    S=erm_dj_session:status(),?assertEqual(idle,maps:get(phase,S)),
+    ?assertEqual(false,maps:get(active,S)),?assertEqual(0,count(plays)),
+    ?assertEqual(0,count(captures)),?assertEqual(0,count(starts)).
+requested_music()->
+    play(),S=erm_dj_session:status(),?assertEqual(true,maps:get(active,S)),
+    ?assertMatch(#{tags:=[<<"ambient">>]},maps:get(context,S)),
+    ?assertMatch(#{title:=<<"a">>},maps:get(current,S)).
+owned_eof_advances()->
+    play(),ended(count(entry),<<"eof">>),wait(fun()->count(plays)=:=2 end),
+    wait_idle(),?assertMatch(#{title:=<<"b">>},maps:get(current,erm_dj_session:status())).
+foreign_eof_ignored()->
+    play(),ended(999,<<"eof">>),sync(),?assertEqual(1,count(plays)).
+external_stop_stays_stopped()->
+    play(),Id=count(entry),ended(Id,<<"stop">>),sync(),
+    ?assertEqual(false,maps:get(active,erm_dj_session:status())),
+    ended(Id,<<"eof">>),sync(),?assertEqual(1,count(plays)).
+external_pause_cancels_matching()->
+    play(),erm_dj_session_fixture:set(delay,300),ok=erm_dj_session:next(),
+    event(#{<<"event">>=><<"property-change">>,<<"name">>=><<"pause">>,<<"data">>=>true}),
+    sync(),timer:sleep(330),?assertEqual(1,count(plays)),
+    ?assertEqual(paused,maps:get(phase,erm_dj_session:status())).
+stale_plan_ignored()->
+    ok=erm_dj_session:request(<<"slow request">>),
+    #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
+    ok=erm_dj_session:request(<<"jazz">>),wait_idle(),
+    whereis(erm_dj_session)!{dj_result,Ref,{ok,#{action=>select,context=>#{tags=>[<<"bad">>]}}}},
+    sync(),?assertEqual(1,count(plays)),
+    ?assertEqual(#{tags=>[<<"jazz">>]},maps:get(context,erm_dj_session:status())).
+disabled_cancels_matching()->
+    play(),erm_dj_session_fixture:set(delay,300),ok=erm_dj_session:next(),
+    ok=erm_dj_session:enable(false),timer:sleep(330),
+    ?assertEqual(1,count(plays)),?assertEqual(false,maps:get(active,erm_dj_session:status())).
+no_match_preserves_playback()->
+    play(),erm_dj_session_fixture:set(missing,true),ok=erm_dj_session:request(<<"unknown">>),
+    wait_idle(),?assertEqual(1,count(plays)),
+    ?assertEqual(no_matching_music,maps:get(last_error,erm_dj_session:status())).
+playback_error_no_loop()->
+    play(),ended(count(entry),<<"error">>),sync(),
+    ?assertEqual(false,maps:get(active,erm_dj_session:status())),?assertEqual(1,count(plays)).
+explicit_voice()->
+    ?assertEqual(0,count(captures)),ok=erm_dj_session:listen(),wait_idle(),
+    ?assertEqual(1,count(captures)),?assertEqual(1,count(plays)).
+voice_cancel()->
+    erm_dj_session_fixture:set(voice_delay,1000),ok=erm_dj_session:listen(),
+    wait(fun()->count(captures)=:=1 end),ok=erm_dj_session:cancel_listen(),
+    timer:sleep(20),?assertEqual(0,count(plays)),?assertEqual(false,maps:get(busy,erm_dj_session:status())).
+manual_toggle()->
+    ok=erm_dj_session:toggle(),wait_idle(),?assertEqual(1,count(plays)),
+    ok=erm_dj_session:toggle(),wait_idle(),?assertEqual(true,count(pause)),
+    ?assertEqual(paused,maps:get(phase,erm_dj_session:status())),
+    ok=erm_dj_session:toggle(),wait_idle(),?assertEqual(false,count(pause)).
+stop_cancels_plan()->
+    play(),ok=erm_dj_session:request(<<"slow request">>),
+    ok=erm_dj_session:request(<<"stop">>),wait_idle(),timer:sleep(520),
+    ?assertEqual(1,count(plays)),?assertEqual(false,maps:get(active,erm_dj_session:status())).
+invalid_request()->
+    ?assertEqual({error,empty_request},erm_dj_session:request(<<" ">>)),
+    ?assertEqual({error,request_too_long},erm_dj_session:request(binary:copy(<<"a">>,2001))),
+    ?assertEqual(0,count(plays)).
+keep_open_eof_advances()->
+    play(),erm_dj_session_fixture:set(eof,true),
+    event(#{<<"event">>=><<"property-change">>,<<"name">>=><<"pause">>,<<"data">>=>true}),
+    eof_event(),wait(fun()->count(plays)=:=2 end),wait_idle().
+manual_pause_holds_eof()->
+    play(),ok=erm_dj_session:request(<<"pause">>),wait_idle(),
+    erm_dj_session_fixture:set(eof,true),eof_event(),sync(),
+    ?assertEqual(1,count(plays)),?assertEqual(paused,maps:get(phase,erm_dj_session:status())).
+selection_resumes_paused_player()->
+    erm_dj_session_fixture:set(pause,true),play(),?assertEqual(false,count(pause)).
+false_eof_ignored()->
+    play(),eof_event(),wait_idle(),?assertEqual(1,count(plays)).
+eof_event()->event(#{<<"event">>=><<"property-change">>,<<"name">>=><<"eof-reached">>,<<"data">>=>true}).
+socket_observer_test_()->
+    Probe="/tmp/erm-dj-probe-"++integer_to_list(erlang:unique_integer([positive]))++".sock",
+    case gen_tcp:listen(0,[{ifaddr,{local,Probe}},binary,{active,false}]) of
+        {ok,L}->gen_tcp:close(L),file:delete(Probe),
+            {setup,fun setup/0,fun cleanup/1,fun(_)->fun real_socket_observer/0 end};
+        {error,eperm}->io:format("DJ socket observer fixture skipped: host denies Unix socket binding.~n"),[];
+        {error,eacces}->io:format("DJ socket observer fixture skipped: host denies Unix socket binding.~n"),[];
+        E->error({observer_socket_probe,E})
+    end.
+real_socket_observer()->
+    Path="/tmp/erm-dj-test-"++integer_to_list(erlang:unique_integer([positive]))++".sock",
+    {ok,L}=gen_tcp:listen(0,[{ifaddr,{local,Path}},binary,{active,false},{packet,line}]),
+    try
+        Parent=self(),
+        spawn_link(fun()->{ok,Sock}=gen_tcp:accept(L,2000),
+            ok=gen_tcp:controlling_process(Sock,Parent),Parent!{accepted,Sock} end),
+        erm_dj_session_fixture:set(socket_path,Path),
+        sys:replace_state(erm_dj_session,fun(S)->S#{opts:=(maps:get(opts,S))#{observe_player=>true}} end),
+        ok=erm_dj_session:request(<<"ambient">>),
+        Sock=receive {accepted,Socket}->Socket after 2000->error(no_observer) end,
+        try
+            {ok,L1}=gen_tcp:recv(Sock,0,2000),{ok,L2}=gen_tcp:recv(Sock,0,2000),
+            ?assertMatch(#{<<"command">>:=[<<"observe_property">>,_,<<"pause">>]},jsx:decode(L1,[return_maps])),
+            ?assertMatch(#{<<"command">>:=[<<"observe_property">>,_,<<"eof-reached">>]},jsx:decode(L2,[return_maps])),
+            wait_idle(),?assertEqual(1,count(plays)),
+            erm_dj_session_fixture:set(eof,true),
+            E=#{<<"event">>=><<"property-change">>,<<"name">>=><<"eof-reached">>,<<"data">>=>true},
+            ok=gen_tcp:send(Sock,[jsx:encode(E),<<"\n">>]),
+            wait(fun()->count(plays)=:=2 end),wait_idle()
+        after gen_tcp:close(Sock) end
+    after gen_tcp:close(L),file:delete(Path) end.
+play()->ok=erm_dj_session:request(<<"ambient">>),wait_idle(),?assertEqual(1,count(plays)).
+count(K)->erm_dj_session_fixture:get(K).
+ended(Id,R)->event(#{<<"event">>=><<"end-file">>,<<"playlist_entry_id">>=>Id,<<"reason">>=>R}).
+event(E)->whereis(erm_dj_session)!{dj_mpv_event,E}.
+sync()->_=sys:get_state(erm_dj_session),ok.
+wait_idle()->wait(fun()->maps:get(busy,erm_dj_session:status())=:=false end).
+wait(F)->wait(F,100).
+wait(F,0)->?assert(F());
+wait(F,N)->case F() of true->ok;false->timer:sleep(10),wait(F,N-1) end.

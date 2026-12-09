@@ -1,0 +1,5 @@
+-module(gtknode4).
+-export([await_ready/1]).
+await_ready(_)->case persistent_term:get(dj_ui_ready,true) of
+    true->ok;false->{error,fixture_not_ready}
+end.

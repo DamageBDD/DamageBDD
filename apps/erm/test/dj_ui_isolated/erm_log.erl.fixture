@@ -1,0 +1,4 @@
+-module(erm_log).
+-export([ensure_handler/0,set_process_domain/1]).
+ensure_handler()->ok.
+set_process_domain(_)->ok.

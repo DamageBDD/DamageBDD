@@ -39,7 +39,7 @@
 ]).
 
 -define(SERVER, ?MODULE).
--define(APP_TITLE, "ERM Media").
+-define(APP_TITLE, "ERM · Listen").
 -define(UI_RETRY_MS, 1000).
 -define(REFRESH_MS, 1000).
 -define(MPV_RETRY_MS, 2000).
@@ -48,8 +48,8 @@
 -define(SEEK_DEBOUNCE_MS, 120).
 -define(VOLUME_DEBOUNCE_MS, 80).
 -define(DEFAULT_VOLUME, 50).
--define(DEFAULT_LAYOUT, classic).
--define(DEFAULT_THEME, "cyberpunk").
+-define(DEFAULT_LAYOUT, listening).
+-define(DEFAULT_THEME, "listening").
 -define(LOG_DOMAIN, ?ERM_LOG_DOMAIN_MPV_UI).
 -define(LOG_META, ?ERM_LOG_META(?LOG_DOMAIN)).
 
@@ -74,7 +74,10 @@
     pending_volume = undefined,
     mpv_errors = #{},
     show_requested = true,
-    last_ui_error = undefined
+    last_ui_error = undefined,
+    dj_status = #{},
+    dj_action = undefined,
+    dj_poll = undefined
 }).
 
 %%%===================================================================
@@ -119,7 +122,7 @@ stop_mpv() ->
 restart_mpv() ->
     call_or_start(restart_mpv).
 
-set_layout(Layout) when Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
+set_layout(Layout) when Layout =:= listening; Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
     call_or_start({set_layout, Layout});
 set_layout(Layout) ->
     {error, {bad_layout, Layout}}.
@@ -185,8 +188,7 @@ handle_call(restart_mpv, _From, State) ->
     {reply, Reply, State1};
 handle_call({set_layout, Layout}, _From, State) ->
     save_layout(Layout),
-    _ = apply_layout(Layout),
-    {reply, ok, State#state{layout = Layout}};
+    {reply, ok, change_layout(Layout, State)};
 handle_call(reload_layout, _From, State) ->
     {reply, apply_layout(State#state.layout), State};
 handle_call({set_theme, Theme}, _From, State) ->
@@ -202,7 +204,7 @@ handle_cast(_Message, State) ->
     {noreply, State}.
 
 handle_info(build_ui, State = #state{window = undefined}) ->
-    case build_ui(State#state.show_requested) of
+    case build_ui(State#state.layout, State#state.show_requested) of
         {ok, Window} ->
             cancel_timer(State#state.ui_retry),
             demonitor_ref(State#state.ui_monitor),
@@ -258,7 +260,7 @@ handle_info(refresh_playlist, State0) ->
     State1 = refresh_mpv_status(State0),
     _ = refresh_playlist(State1),
     Timer = replace_timer(State1#state.refresh_timer, ?REFRESH_MS, refresh_playlist),
-    {noreply, State1#state{refresh_timer = Timer}};
+    {noreply, poll_dj(State1#state{refresh_timer = Timer})};
 handle_info({mpv, status, Status}, State) when is_map(Status) ->
     {noreply, apply_playback_status(Status, State)};
 handle_info({mpv, disconnected, Reason}, State) ->
@@ -284,6 +286,44 @@ handle_info(
         ui_monitor = undefined,
         ui_retry = Timer
     }};
+%% DJ controls run outside the UI server, including startup and capture setup.
+handle_info({gtkgs, dj_request_button, click, _Data, _Args}, State) ->
+    {noreply, submit_dj_request(State)};
+handle_info({gtkgs, dj_request_entry, keypress, _Data, ['Return', _Text]}, State) ->
+    {noreply, submit_dj_request(State)};
+handle_info({gtkgs, dj_mic_button, click, _Data, _Args}, State) ->
+    {noreply, dj_action(listen, [], State)};
+handle_info({gtkgs, dj_auto_button, click, _Data, _Args}, State) ->
+    Enabled = maps:get(enabled, State#state.dj_status, false),
+    {noreply, dj_action(enable, [not Enabled], State)};
+handle_info({dj_action_done, Token, Result}, State = #state{dj_action = {_, Ref, Token}}) ->
+    demonitor_ref(Ref),
+    case Result of
+        {error, _} -> update_status("Could not complete that request. Please try again.");
+        _ -> ok
+    end,
+    {noreply, poll_dj(State#state{dj_action = undefined})};
+handle_info({dj_status, Token, Status}, State = #state{dj_poll = {_, Ref, Token}}) ->
+    demonitor_ref(Ref),
+    Next = State#state{dj_poll = undefined},
+    case Status of
+        Map when is_map(Map) ->
+            refresh_dj_labels(Map, Next),
+            {noreply, Next#state{dj_status = Map}};
+        _ ->
+            update_status("DJ is unavailable. Please try again shortly."),
+            {noreply, Next}
+    end;
+handle_info({'DOWN', Ref, process, _, Reason}, State = #state{dj_action = {_, Ref, _}}) ->
+    ?LOG_WARNING("DJ UI action stopped: ~p", [Reason]),
+    update_status("Could not complete that request. Please try again."),
+    {noreply, State#state{dj_action = undefined}};
+handle_info({'DOWN', Ref, process, _, _}, State = #state{dj_poll = {_, Ref, _}}) ->
+    {noreply, State#state{dj_poll = undefined}};
+handle_info({gtkgs, play_button, click, _Data, _Args}, State = #state{layout = listening}) ->
+    {noreply, dj_action(toggle, [], State)};
+handle_info({gtkgs, next_button, click, _Data, _Args}, State = #state{layout = listening}) ->
+    {noreply, dj_action(next, [], State)};
 %% Transport controls.
 handle_info({gtkgs, previous_button, click, _Data, _Args}, State) ->
     %% Peek first and only advance playlist state after MPV confirms the load.
@@ -398,16 +438,13 @@ handle_info({apply_volume, _StaleToken}, State) ->
     {noreply, State};
 handle_info({gtkgs, layout_classic_button, click, _Data, _Args}, State) ->
     save_layout(classic),
-    _ = apply_layout(classic),
-    {noreply, State#state{layout = classic}};
+    {noreply, change_layout(classic, State)};
 handle_info({gtkgs, layout_compact_button, click, _Data, _Args}, State) ->
     save_layout(compact),
-    _ = apply_layout(compact),
-    {noreply, State#state{layout = compact}};
+    {noreply, change_layout(compact, State)};
 handle_info({gtkgs, layout_playlist_button, click, _Data, _Args}, State) ->
     save_layout(playlist),
-    _ = apply_layout(playlist),
-    {noreply, State#state{layout = playlist}};
+    {noreply, change_layout(playlist, State)};
 handle_info({gtkgs, stop_button, click, _Data, _Args}, State) ->
     {_Reply, State1} = stop_playback(State),
     {noreply, State1};
@@ -432,6 +469,8 @@ terminate(_Reason, State) ->
     cancel_timer(State#state.volume_timer),
     demonitor_ref(State#state.ui_monitor),
     demonitor_ipc(State#state.ipc_monitor),
+    stop_ui_worker(State#state.dj_action),
+    stop_ui_worker(State#state.dj_poll),
     case State#state.window of
         undefined -> ok;
         _ -> best_effort(fun() -> gtkgs:destroy(mpv_window) end)
@@ -449,7 +488,7 @@ init_logging() ->
 %%% GTK UI
 %%%===================================================================
 
-build_ui(Show) ->
+build_ui(Layout, Show) ->
     case {whereis(gtkgs), whereis(gtknode4)} of
         {undefined, _} ->
             {retry, gtk_startup_reason()};
@@ -457,14 +496,14 @@ build_ui(Show) ->
             {retry, gtknode4_not_started};
         {Gtkgs, _Controller} ->
             case safe_gtknode4_ready() of
-                ok -> create_ui_tree(Gtkgs, Show);
+                ok -> create_ui_tree(Gtkgs, Layout, Show);
                 {error, Reason} -> {retry, Reason}
             end
     end.
 
-create_ui_tree(Gtkgs, Show) ->
+create_ui_tree(Gtkgs, Layout, Show) ->
     Tree0 =
-        case load_player_tree() of
+        case load_player_tree(Layout) of
             {ok, LoadedTree} ->
                 LoadedTree;
             {error, TreeReason} ->
@@ -476,7 +515,7 @@ create_ui_tree(Gtkgs, Show) ->
                     "ERM MPV player layout resource unavailable; using built-in fallback: ~p",
                     [TreeReason]
                 ),
-                builtin_player_tree()
+                builtin_player_tree(Layout)
         end,
     %% A close request can arrive while the C-node is still starting. Apply
     %% its visibility before native creation, otherwise a later retry opens
@@ -551,7 +590,127 @@ process_status(Name) ->
             end
     end.
 
-builtin_player_tree() ->
+builtin_listening_tree() ->
+[
+    {window, mpv_window,
+        [{title, "ERM · Listen"}, {width, 460}, {height, 680},
+         {min_width, 320}, {min_height, 360}, {show, true},
+         {wm_class, "erm_mpv"}, {wm_instance, "erm_mpv"},
+         {window_role, "erm_mpv_player"}, {class, "erm_mpv dj-window"}],
+        [
+            {scrolled, listening_scroll,
+                [{orient, vertical}, {hscroll, never}, {vscroll, automatic},
+                 {hexpand, true}, {vexpand, true}, {class, "dj-scroll"}],
+                [
+                    {frame, player_root,
+                        [{orient, vertical}, {spacing, 16}, {margin, 20},
+                         {hexpand, true}, {vexpand, true}, {class, "dj-root"}],
+                        [
+                            {frame, dj_header,
+                                [{orient, horizontal}, {spacing, 8}, {hexpand, true}],
+                                [
+                                    {label, title_label,
+                                        [{text, "ERM / LISTEN"}, {align, start},
+                                         {hexpand, true}, {class, "dj-wordmark"}]},
+                                    {button, dj_auto_button,
+                                        [{label, "Auto · Off"}, {min_height, 44},
+                                         {tooltip, "Let the DJ keep choosing music"},
+                                         {class, "dj-pill"}]}
+                                ]},
+                            {frame, dj_now,
+                                [{orient, vertical}, {spacing, 12}, {hexpand, true},
+                                 {vexpand, true}, {class, "dj-now"}],
+                                [
+                                    {label, dj_orbit,
+                                        [{text, "◉"}, {align, center}, {height, 90},
+                                         {class, "dj-orbit"}]},
+                                    {label, playback_detail,
+                                        [{text, "Ready when you are"}, {align, center},
+                                         {class, "dj-kicker"}]},
+                                    {label, now_playing,
+                                        [{text, "Find your frequency"}, {align, center},
+                                         {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                         {class, "dj-title"}]},
+                                    {label, dj_artist,
+                                        [{text, "An artist. A genre. A feeling."},
+                                         {align, center}, {wrap, true}, {width_chars, 1},
+                                         {hexpand, true}, {class, "dj-artist"}]},
+                                    {label, dj_track_detail,
+                                        [{text, ""}, {align, center}, {wrap, true},
+                                         {width_chars, 1}, {class, "dj-muted"}]}
+                                ]},
+                            {frame, dj_progress,
+                                [{orient, vertical}, {spacing, 0}, {hexpand, true}],
+                                [
+                                    {scale, seek_scale,
+                                        [{orient, horizontal}, {min, 0}, {max, 1000},
+                                         {step, 1}, {value, 0}, {draw_value, false},
+                                         {min_height, 32}, {hexpand, true},
+                                         {tooltip, "Playback position"}, {class, "dj-scale"}]},
+                                    {frame, dj_times,
+                                        [{orient, horizontal}, {hexpand, true}],
+                                        [
+                                            {label, elapsed_label,
+                                                [{text, "0:00"}, {align, start},
+                                                 {hexpand, true}, {class, "dj-time"}]},
+                                            {label, duration_label,
+                                                [{text, "0:00"}, {align, 'end'},
+                                                 {class, "dj-time"}]}
+                                        ]}
+                                ]},
+                            {frame, dj_transport,
+                                [{orient, horizontal}, {spacing, 10}, {hexpand, true}],
+                                [
+                                    {button, dj_mic_button,
+                                        [{label, "Talk"}, {min_height, 56}, {hexpand, true},
+                                         {tooltip, "Record one music request; tap again to cancel"},
+                                         {class, "dj-button dj-mic"}]},
+                                    {button, play_button,
+                                        [{label, "Play"}, {min_height, 56}, {hexpand, true},
+                                         {tooltip, "Play / pause"}, {class, "dj-button dj-primary"}]},
+                                    {button, next_button,
+                                        [{label, "Next"}, {min_height, 56}, {hexpand, true},
+                                         {tooltip, "Choose the next matching song"},
+                                         {class, "dj-button"}]}
+                                ]},
+                            {frame, dj_request,
+                                [{orient, horizontal}, {spacing, 8}, {hexpand, true}],
+                                [
+                                    {entry, dj_request_entry,
+                                        [{text, ""}, {placeholder, "Play jazz around 90 BPM"},
+                                         {width_chars, 1}, {min_height, 48}, {hexpand, true},
+                                         {tooltip, "Ask for a genre, artist or tempo"},
+                                         {class, "dj-entry"}]},
+                                    {button, dj_request_button,
+                                        [{label, "Go"}, {min_width, 48}, {min_height, 48},
+                                         {tooltip, "Send music request"}, {class, "dj-button"}]}
+                                ]},
+                            {label, status_label,
+                                [{text, "Tell me what you want to hear."}, {align, center},
+                                 {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                 {class, "dj-status"}]},
+                            {frame, dj_volume,
+                                [{orient, horizontal}, {spacing, 10}, {hexpand, true}],
+                                [
+                                    {label, volume_label,
+                                        [{text, "Volume"}, {class, "dj-muted"}]},
+                                    {scale, volume_scale,
+                                        [{orient, horizontal}, {min, 0}, {max, 100},
+                                         {step, 1}, {value, 50}, {draw_value, false},
+                                         {min_height, 36}, {hexpand, true},
+                                         {tooltip, "Playback volume"}, {class, "dj-scale"}]},
+                                    {label, volume_value,
+                                        [{text, "50%"}, {width_chars, 4}, {class, "dj-time"}]}
+                                ]}
+                        ]}
+                ]}
+        ]}
+].
+
+
+builtin_player_tree(listening) ->
+    builtin_listening_tree();
+builtin_player_tree(_) ->
     [
         {window, mpv_window,
             [
@@ -952,7 +1111,10 @@ builtin_player_tree() ->
             ]}
     ].
 
-apply_layout(Layout) when Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
+apply_layout(listening) ->
+    %% Natural wrapping and a vertical scroller keep controls usable at 320px.
+    ok;
+apply_layout(Layout) when Layout =:= listening; Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
     case load_layout_rules(Layout) of
         {ok, Rules} ->
             apply_layout_rules(Rules),
@@ -981,6 +1143,8 @@ apply_layout_rule(BadRule) ->
 %% Last-resort fallback only. The normal layout lives in
 %% priv/erm_mpv/layouts/<layout>.term so UI iteration does not require editing
 %% and recompiling erm_mpv.erl.
+apply_builtin_layout(listening) ->
+    ok;
 apply_builtin_layout(classic) ->
     _ = ui_config(mpv_window, [{width, 1040}, {height, 620}]),
     _ = ui_config(now_playing_strip, [{show, true}]),
@@ -1021,13 +1185,14 @@ layout_button_label(playlist, _Current) ->
 
 saved_layout() ->
     case application:get_env(erm, erm_mpv_layout, ?DEFAULT_LAYOUT) of
+        listening -> listening;
         classic -> classic;
         compact -> compact;
         playlist -> playlist;
         _ -> ?DEFAULT_LAYOUT
     end.
 
-save_layout(Layout) when Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
+save_layout(Layout) when Layout =:= listening; Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
     application:set_env(erm, erm_mpv_layout, Layout).
 
 saved_theme() ->
@@ -1054,6 +1219,8 @@ apply_mpv_theme(Theme) ->
                     "Could not load ERM MPV default theme ~ts; using built-in fallback: ~p",
                     [Theme, ThemeReason]
                 ),
+                {ok, builtin_listening_css()};
+            {error, _ThemeReason} when Theme =:= "cyberpunk" ->
                 {ok, builtin_theme_css()};
             {error, ThemeReason} ->
                 {error, ThemeReason}
@@ -1078,15 +1245,16 @@ apply_mpv_theme(Theme) ->
             {error, LoadReason}
     end.
 
-load_player_tree() ->
-    case consult_resource_term(["layouts", "player.term"]) of
+load_player_tree(Layout) ->
+    File = case Layout of listening -> "listening_player.term"; _ -> "player.term" end,
+    case consult_resource_term(["layouts", File]) of
         {ok, [Tree]} when is_list(Tree) -> {ok, Tree};
         {ok, Tree} when is_list(Tree) -> {ok, Tree};
         {ok, Other} -> {error, {bad_player_tree_resource, Other}};
         {error, _LoadReason} = Error -> Error
     end.
 
-load_layout_rules(Layout) when Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
+load_layout_rules(Layout) when Layout =:= listening; Layout =:= classic; Layout =:= compact; Layout =:= playlist ->
     Filename = atom_to_list(Layout) ++ ".term",
     case consult_resource_term(["layouts", Filename]) of
         {ok, [Rules]} when is_list(Rules) -> {ok, Rules};
@@ -1209,6 +1377,99 @@ valid_resource_char(C) when C >= $0, C =< $9 -> true;
 valid_resource_char($_) -> true;
 valid_resource_char($-) -> true;
 valid_resource_char(_) -> false.
+
+builtin_listening_css() ->
+    <<
+        "/* Native GTK4 listening surface. Scoped so other ERM windows keep their theme. */\n"
+        "window.dj-window, .dj-scroll, .dj-scroll > viewport {\n"
+        "    background: #10171b;\n"
+        "    color: #eff4ed;\n"
+        "}\n"
+        ".dj-root {\n"
+        "    font-family: \"Inter\", \"Noto Sans\", sans-serif;\n"
+        "    font-size: 14px;\n"
+        "}\n"
+        ".dj-wordmark {\n"
+        "    font-size: 12px;\n"
+        "    font-weight: 800;\n"
+        "    letter-spacing: 0.16em;\n"
+        "    color: #d4e3dc;\n"
+        "}\n"
+        ".dj-now { padding: 12px 4px 4px; }\n"
+        ".dj-orbit {\n"
+        "    color: #bbd8a0;\n"
+        "    font-size: 70px;\n"
+        "    font-weight: 300;\n"
+        "}\n"
+        ".dj-orbit-listening { color: #ffd48a; }\n"
+        ".dj-orbit-working { color: #9acacb; }\n"
+        ".dj-orbit-error { color: #edb0a4; }\n"
+        ".dj-kicker {\n"
+        "    color: #a7bab2;\n"
+        "    font-size: 11px;\n"
+        "    letter-spacing: 0.12em;\n"
+        "    font-weight: 600;\n"
+        "}\n"
+        ".dj-title {\n"
+        "    color: #f2f4ed;\n"
+        "    font-size: 28px;\n"
+        "    font-weight: 700;\n"
+        "}\n"
+        ".dj-artist { color: #b7c6be; font-size: 16px; }\n"
+        ".dj-muted, .dj-time { color: #93a69e; font-size: 12px; }\n"
+        ".dj-time { font-variant-numeric: tabular-nums; }\n"
+        ".dj-status { color: #adbbb4; font-size: 13px; min-height: 36px; }\n"
+        "button.dj-button, button.dj-pill {\n"
+        "    background: #202c30;\n"
+        "    color: #e3ece5;\n"
+        "    background-image: none;\n"
+        "    border: 1px solid #344348;\n"
+        "    border-radius: 16px;\n"
+        "    box-shadow: none;\n"
+        "    padding: 8px 12px;\n"
+        "    font-size: 14px;\n"
+        "    font-weight: 600;\n"
+        "}\n"
+        "button.dj-pill {\n"
+        "    border-radius: 24px;\n"
+        "    padding: 3px 12px;\n"
+        "    font-size: 12px;\n"
+        "}\n"
+        "button.dj-auto-on { color: #d7edc6; border-color: #65875e; background: #25372b; }\n"
+        "button.dj-primary { background: #c5dfa9; color: #17241c; border-color: #c5dfa9; }\n"
+        "button.dj-button:hover, button.dj-pill:hover { background: #314147; }\n"
+        "button.dj-primary:hover { background: #d4ebbb; }\n"
+        "button.dj-button:active, button.dj-pill:active { background: #42585d; }\n"
+        "button.dj-primary:active { background: #afcf90; }\n"
+        "button.dj-listening { color: #ffe1b1; border-color: #e1af68; background: #463928; }\n"
+        "button.dj-button:disabled, button.dj-pill:disabled { opacity: 0.5; }\n"
+        "button.dj-button:focus-visible, button.dj-pill:focus-visible, entry.dj-entry:focus-within {\n"
+        "    outline: 2px solid #c5dfa9;\n"
+        "    outline-offset: 2px;\n"
+        "}\n"
+        "entry.dj-entry {\n"
+        "    background: #172227;\n"
+        "    color: #eff4ed;\n"
+        "    border: 1px solid #344348;\n"
+        "    border-radius: 14px;\n"
+        "    box-shadow: none;\n"
+        "    padding: 8px 12px;\n"
+        "    font-size: 14px;\n"
+        "}\n"
+        "scale.dj-scale { padding: 4px 0; }\n"
+        "scale.dj-scale trough { min-height: 3px; background: #344348; background-image: none; border: none; border-radius: 3px; }\n"
+        "scale.dj-scale highlight { margin: 0; min-width: 0; min-height: 3px; background: #c5dfa9; background-image: none; border: none; border-radius: 3px; }\n"
+        "scale.dj-scale slider {\n"
+        "    margin: -5px 0;\n"
+        "    background-image: none;\n"
+        "    min-width: 14px;\n"
+        "    min-height: 14px;\n"
+        "    background: #d4e8bf;\n"
+        "    border: none;\n"
+        "    border-radius: 50%;\n"
+        "    box-shadow: none;\n"
+        "}\n"
+    >>.
 
 builtin_theme_css() ->
     <<
@@ -1342,6 +1603,185 @@ builtin_theme_css() ->
         "  border-radius: 8px;\n"
         "}\n"
     >>.
+
+%%%===================================================================
+%%% Listening surface
+%%%===================================================================
+
+change_layout(Layout, State = #state{layout = Old}) ->
+    case (Layout =:= listening) =:= (Old =:= listening) of
+        true ->
+            _ = apply_layout(Layout),
+            State#state{layout = Layout};
+        false ->
+            %% Widgets are owned by this process; rebuild only the view, never
+            %% the MPV owner or the autonomous listening session.
+            _ = best_effort(fun() -> gtkgs:destroy(mpv_window) end),
+            self() ! build_ui,
+            State#state{layout = Layout, window = undefined}
+    end.
+
+submit_dj_request(State) ->
+    case ui_read(dj_request_entry, text) of
+        {error, _} -> State;
+        Value when is_binary(Value); is_list(Value) ->
+            Text = unicode:characters_to_binary(string:trim(to_text(Value))),
+            case Text of
+                <<>> -> State;
+                _ when byte_size(Text) =< 2000 -> dj_action(request, [Text], State);
+                _ -> update_status("Please keep your request under 2,000 bytes."), State
+            end;
+        _ -> State
+    end.
+
+dj_action(_Function, _Args, State = #state{dj_action = Job}) when Job =/= undefined ->
+    State;
+dj_action(Function, Args, State) ->
+    %% An older status reply must not replace the new request's progress.
+    stop_ui_worker(State#state.dj_poll),
+    Parent = self(),
+    Token = make_ref(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Result = safe_apply_quiet(erm_dj_session, Function, Args),
+        Parent ! {dj_action_done, Token, Result}
+    end),
+    case Function of
+        request -> update_status("Finding your music…");
+        listen -> update_status("Opening the microphone…");
+        next -> update_status("Choosing the next song…");
+        _ -> ok
+    end,
+    State#state{dj_action = {Pid, Ref, Token}, dj_poll = undefined}.
+
+poll_dj(State = #state{layout = listening, window = Window,
+                       dj_action = undefined, dj_poll = undefined})
+  when Window =/= undefined ->
+    Parent = self(),
+    Token = make_ref(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Parent ! {dj_status, Token, safe_apply_quiet(erm_dj_session, status, [])}
+    end),
+    State#state{dj_poll = {Pid, Ref, Token}};
+poll_dj(State) -> State.
+
+stop_ui_worker(undefined) -> ok;
+stop_ui_worker({Pid, Ref, _Token}) ->
+    demonitor_ref(Ref),
+    exit(Pid, shutdown),
+    ok.
+
+refresh_dj_labels(_Status, #state{layout = Layout}) when Layout =/= listening -> ok;
+refresh_dj_labels(Status, _State) ->
+    Phase = maps:get(phase, Status, idle),
+    Enabled = maps:get(enabled, Status, false) =:= true,
+    Listening = Phase =:= listening,
+    Transcribing = Phase =:= transcribing,
+    Working = lists:member(Phase, [thinking, planning, matching, transcribing]),
+    Message = maps:get(message, Status, default_dj_message(Phase)),
+    _ = update_status(display_text(Message, default_dj_message(Phase))),
+    _ = ui_config(dj_auto_button, [
+        {label, case Enabled of true -> "Auto · On"; false -> "Auto · Off" end},
+        {class, case Enabled of true -> "dj-pill dj-auto-on"; false -> "dj-pill" end}
+    ]),
+    _ = ui_config(dj_mic_button, [
+        {label, case Listening orelse Transcribing of true -> "Cancel"; false -> "Talk" end},
+        {class, case Listening of true -> "dj-button dj-listening"; false -> "dj-button dj-mic" end}
+    ]),
+    OrbitClass = case {Listening, Working, Phase} of
+        {true, _, _} -> "dj-orbit dj-orbit-listening";
+        {_, true, _} -> "dj-orbit dj-orbit-working";
+        {_, _, error} -> "dj-orbit dj-orbit-error";
+        _ -> "dj-orbit"
+    end,
+    _ = ui_config(dj_orbit, [{class, OrbitClass}]),
+    %% MPV remains authoritative for play/pause. DJ phase only supplements its
+    %% status while capturing or selecting; a failed request can leave music on.
+    case phase_label(Phase) of
+        undefined -> ok;
+        Label -> _ = ui_config(playback_detail, [{text, Label}])
+    end,
+    update_listening_track(Status).
+
+default_dj_message(listening) -> "Listening… tell me what you want to hear.";
+default_dj_message(transcribing) -> "Turning your words into a request…";
+default_dj_message(thinking) -> "Finding your sound…";
+default_dj_message(planning) -> "Finding the right direction…";
+default_dj_message(matching) -> "Choosing music for you…";
+default_dj_message(playing) -> "The next song is taken care of.";
+default_dj_message(paused) -> "Take your time.";
+default_dj_message(error) -> "I couldn't find a match. Try another artist, genre or tempo.";
+default_dj_message(_) -> "Tell me what you want to hear.".
+
+phase_label(listening) -> "Listening";
+phase_label(transcribing) -> "Heard you";
+phase_label(thinking) -> "Finding your sound";
+phase_label(planning) -> "Finding your sound";
+phase_label(matching) -> "Choosing music";
+phase_label(_) -> undefined.
+
+update_listening_track(Status) ->
+    Current = maps:get(current, Status, undefined),
+    case Current of
+        Map when is_map(Map), map_size(Map) > 0 ->
+            Title = display_text(maps:get(title, Map, undefined), "Now playing"),
+            Artist = display_text(maps:get(artist, Map, undefined), "Unknown artist"),
+            Genre = track_genre(Map),
+            Bpm = case maps:get(bpm, Map, undefined) of
+                N when is_number(N), N > 0 -> integer_to_list(round(N)) ++ " BPM";
+                _ -> ""
+            end,
+            License = case maps:get(license, Map, #{}) of L when is_map(L) -> L; _ -> #{} end,
+            LicenseId = display_text(maps:get(id, License, undefined), ""),
+            Detail = join_details(join_details(Genre, Bpm), LicenseId),
+            set_listening_track(Title, Artist, Detail),
+            Attribution = unicode:characters_to_binary([
+                Artist, " — ", Title,
+                "\nSource: ", display_text(maps:get(source_url, Map, undefined), "Local music"),
+                "\nLicence: ", display_text(maps:get(id, License, undefined), "Not specified"),
+                "\n", display_text(maps:get(url, License, undefined), "")]),
+            _ = ui_config(dj_artist, [{tooltip, Attribution}]),
+            _ = ui_config(dj_track_detail, [{tooltip, Attribution}]),
+            ok;
+        _ ->
+            case safe_playlist(current) of
+                {ok, Track = #track{}} ->
+                    set_listening_track(display_text(Track#track.title, display_title(Track)),
+                        display_text(Track#track.artist, "Unknown artist"),
+                        display_text(Track#track.genre, ""));
+                _ ->
+                    set_listening_track("Find your frequency",
+                        "An artist. A genre. A feeling.", "")
+            end
+    end.
+
+set_listening_track(Title, Artist, Detail) ->
+    _ = ui_config(now_playing, [{text, Title}]),
+    _ = ui_config(dj_artist, [{text, Artist}, {tooltip, Artist}]),
+    _ = ui_config(dj_track_detail, [{text, Detail}, {tooltip, Detail}]),
+    ok.
+
+track_genre(Map) ->
+    case display_text(maps:get(genre, Map, undefined), "") of
+        "" ->
+            case maps:get(tags, Map, []) of
+                Tags when is_list(Tags) ->
+                    string:join([display_text(T, "") || T <- lists:sublist(Tags, 3)], " / ");
+                _ -> ""
+            end;
+        Genre -> Genre
+    end.
+
+join_details("", B) -> B;
+join_details(A, "") -> A;
+join_details(A, B) -> A ++ " · " ++ B.
+
+display_text(undefined, Default) -> Default;
+display_text(null, Default) -> Default;
+display_text(<<>>, Default) -> Default;
+display_text([], Default) -> Default;
+display_text(Value, Default) when is_binary(Value); is_list(Value) ->
+    try lists:sublist(to_text(Value), 512) catch _:_ -> Default end;
+display_text(_, Default) -> Default.
 
 %%%===================================================================
 %%% Media actions
@@ -1551,6 +1991,9 @@ share_current(_State) ->
     end.
 
 refresh_playlist(#state{window = undefined}) ->
+    ok;
+refresh_playlist(State = #state{layout = listening}) ->
+    update_listening_track(State#state.dj_status),
     ok;
 refresh_playlist(_State) ->
     Tracks =
@@ -1989,6 +2432,19 @@ update_playback_status(Status) ->
             _ -> "Connected"
         end,
     _ = ui_config(playback_detail, [{text, Detail}]),
+    PlayLabel = case {Idle, Paused} of
+        {true, _} -> "Play";
+        {_, false} -> "Pause";
+        _ -> "Play"
+    end,
+    _ = ui_config(play_button, [{label, PlayLabel}, {tooltip, PlayLabel}]),
+    Volume = map_value([volume, "volume", <<"volume">>], Status, undefined),
+    case Volume of
+        V when is_number(V) ->
+            _ = ui_config(volume_scale, [{value, clamp(V, 0, 100)}]),
+            _ = ui_config(volume_value, [{text, volume_text(round(V))}]);
+        _ -> ok
+    end,
     ok.
 
 %%%===================================================================

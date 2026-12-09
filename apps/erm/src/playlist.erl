@@ -646,27 +646,61 @@ new_track(Id, Path) ->
         album = maps:get(album, Tags, fallback_album(Dir)),
         genre = maps:get(genre, Tags, undefined),
         directory = Dir,
-        mtime = file_mtime(Path)
+        mtime = file_mtime(Path),
+        title = maps:get(title, Tags, undefined),
+        bpm = maps:get(bpm, Tags, undefined)
     }.
 
 refresh_track_file_fields(T = #track{path = Path}) ->
     Dir = filename:dirname(Path),
-    T#track{directory = Dir, mtime = file_mtime(Path)}.
+    Mtime = file_mtime(Path),
+    %% Rescanning upgrades older persisted rows and refreshes edited tags.
+    case not has_uri_scheme(Path) andalso
+         (T#track.mtime =/= Mtime orelse T#track.bpm =:= undefined orelse
+          T#track.title =:= undefined) of
+        true ->
+            Tags = probe_metadata(Path),
+            T#track{directory = Dir, mtime = Mtime,
+                    title = maps:get(title, Tags, T#track.title),
+                    artist = maps:get(artist, Tags, T#track.artist),
+                    album = maps:get(album, Tags, T#track.album),
+                    genre = maps:get(genre, Tags, T#track.genre),
+                    bpm = maps:get(bpm, Tags, undefined)};
+        false -> T#track{directory = Dir, mtime = Mtime}
+    end.
 
 probe_metadata(Path) ->
     case os:find_executable("ffprobe") of
         false ->
             #{};
         Ffprobe ->
-            Cmd = lists:flatten([
-                shell_quote(Ffprobe),
-                " -v error -show_entries ",
-                "format_tags=artist,album,genre:stream_tags=artist,album,genre ",
-                "-of default=noprint_wrappers=1 ",
-                shell_quote(Path),
-                " 2>/dev/null"
-            ]),
-            parse_ffprobe_tags(os:cmd(Cmd))
+            %% Bounded argv-only probing keeps a broken file from hanging a
+            %% playlist rescan or an asynchronous DJ playback preparation.
+            Args = ["-v","quiet","-protocol_whitelist","file",
+                    "-show_entries",
+                    "format_tags=title,artist,album,genre,bpm,TBPM,tempo:stream_tags=title,artist,album,genre,bpm,TBPM,tempo",
+                    "-of","default=noprint_wrappers=1","-i",to_text(Path)],
+            try open_port({spawn_executable,Ffprobe},
+                          [binary,exit_status,stderr_to_stdout,use_stdio,{args,Args}]) of
+                Port ->
+                    try probe_output(Port,erlang:monotonic_time(millisecond)+2000,<<>>)
+                    after try port_close(Port) catch error:badarg -> ok end end
+            catch _:_ -> #{} end
+    end.
+
+probe_output(Port, Deadline, Output) ->
+    Wait = max(0,Deadline-erlang:monotonic_time(millisecond)),
+    receive
+        {Port,{data,Data}} when byte_size(Output)+byte_size(Data) =< 65536 ->
+            probe_output(Port,Deadline,<<Output/binary,Data/binary>>);
+        {Port,{data,_}} -> #{};
+        {Port,{exit_status,0}} ->
+            case unicode:characters_to_list(Output) of
+                Text when is_list(Text) -> parse_ffprobe_tags(Text);
+                _ -> #{}
+            end;
+        {Port,{exit_status,_}} -> #{}
+    after Wait -> #{}
     end.
 
 parse_ffprobe_tags(Text) ->
@@ -682,6 +716,11 @@ parse_tag_line(Line0, Acc) ->
                 {undefined, _, _} -> Acc;
                 {_, [], _} -> Acc;
                 {_, _, true} -> Acc;
+                {bpm, _, false} ->
+                    case erm_dj_match:parse_bpm(Value) of
+                        undefined -> Acc;
+                        BPM -> maps:put(bpm, BPM, Acc)
+                    end;
                 {_, _, false} -> maps:put(Key, Value, Acc)
             end;
         _ ->
@@ -700,6 +739,10 @@ normalize_tag_key(Key0) ->
         "artist" -> artist;
         "album" -> album;
         "genre" -> genre;
+        "title" -> title;
+        "bpm" -> bpm;
+        "tbpm" -> bpm;
+        "tempo" -> bpm;
         _ -> undefined
     end.
 
@@ -832,7 +875,9 @@ track_to_map(T) ->
         album => T#track.album,
         genre => T#track.genre,
         directory => T#track.directory,
-        mtime => T#track.mtime
+        mtime => T#track.mtime,
+        title => T#track.title,
+        bpm => T#track.bpm
     }.
 
 map_to_track(Map) when is_map(Map) ->
@@ -849,7 +894,9 @@ map_to_track(Map) when is_map(Map) ->
                 album = maps:get(album, Map, undefined),
                 genre = maps:get(genre, Map, undefined),
                 directory = maps:get(directory, Map, filename:dirname(Path)),
-                mtime = maps:get(mtime, Map, file_mtime(Path))
+                mtime = maps:get(mtime, Map, file_mtime(Path)),
+                title = maps:get(title, Map, undefined),
+                bpm = erm_dj_match:parse_bpm(maps:get(bpm, Map, undefined))
             }};
         _ ->
             error
@@ -1061,14 +1108,6 @@ uniq_keep_order(List) ->
         List
     ),
     lists:reverse(Out).
-
-shell_quote(Value) ->
-    Text = to_text(Value),
-    [$' | shell_quote_chars(Text)] ++ [$'].
-
-shell_quote_chars([]) -> [];
-shell_quote_chars([$' | Rest]) -> [$', $\\, $', $' | shell_quote_chars(Rest)];
-shell_quote_chars([Ch | Rest]) -> [Ch | shell_quote_chars(Rest)].
 
 to_text(Value) when is_binary(Value) -> unicode:characters_to_list(Value);
 to_text(Value) when is_atom(Value) -> atom_to_list(Value);

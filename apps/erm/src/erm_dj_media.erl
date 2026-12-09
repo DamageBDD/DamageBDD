@@ -334,6 +334,12 @@ play(Track) ->
             Path = maps:get(local_path,Track),
             case whereis(playlist) of undefined->fail(playlist_not_started); _->ok end,
             _ = require(playlist:add_files([Path])),
+            %% A canceled asynchronous DJ selection must not load stale audio
+            %% after manifest verification or playlist metadata probing.
+            case get(erm_dj_job_ref) of
+                undefined -> ok;
+                JobRef -> check(erm_dj_session:permit(JobRef), cancelled)
+            end,
             case erm_mpv_proc:command(load_cached_audio,[Path,maps:get(media_format,Track)]) of
                 ok -> ok;
                 {ok,_} -> ok;
