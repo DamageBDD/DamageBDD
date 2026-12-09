@@ -82,7 +82,12 @@ export PATH
 ulimit -c 0
 ERL_CRASH_DUMP=/dev/null
 export ERL_CRASH_DUMP
-if [ "$role" != check ]; then
+if [ "$role" = check ]; then
+    # Preflight may inherit a private caller directory after switching user.
+    # Erlang probes '.' during startup; use a readable cwd after resolving
+    # the release paths, including when this launcher was invoked relatively.
+    cd / || { echo 'erm-desktop: cannot enter / for preflight' >&2; exit 73; }
+else
     if [ "$role" = xsession ]; then
         [ -x "$root/bin/erm-session-ready" ] || { echo 'graphical session validator is missing' >&2; exit 66; }
         set -- --library
