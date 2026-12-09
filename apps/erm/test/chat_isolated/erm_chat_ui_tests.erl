@@ -3,7 +3,7 @@
 -define(TOKEN, <<"erm-chat-ui-private-test-token">>).
 
 missing_token_opens_native_login_and_fetches_bearer_test_() -> {timeout, 15, fun() -> with_backend(2, fun() ->
-    {ok, _} = erm_chat:start(options()#{token => <<>>}),
+    {ok, _} = erm_chat:start(maps:put(token, <<>>, options())),
     await_status(fun(#{login_modal := Open, credentials_configured := C}) -> Open andalso not C end),
     ?assertMatch(#{modal := true, transient_for_class := <<"erm-chat">>},
                  maps:with([modal, transient_for_class], props(named(erm_chat_login_window)))),
@@ -25,7 +25,7 @@ missing_token_opens_native_login_and_fetches_bearer_test_() -> {timeout, 15, fun
 end) end}.
 
 login_failure_and_cancel_clear_secret_test_() -> {timeout, 15, fun() -> with_backend(2, fun() ->
-    {ok, _} = erm_chat:start(options()#{token => <<>>}),
+    {ok, _} = erm_chat:start(maps:put(token, <<>>, options())),
     await_status(fun(#{login_modal := V}) -> V end),
     type_text(erm_chat_login_email, <<"user@example.com">>),
     type_text(erm_chat_login_password, <<"bad-password">>),
@@ -274,8 +274,8 @@ with_backend(Capability, Fun) ->
     try
         ok = gtknode4:await_ready(1000), Fun()
     after
-        _ = catch erm_chat:stop(),
-        _ = catch gen_server:stop(Sup),
+        _ = try erm_chat:stop() catch _:_ -> ok end,
+        _ = try gen_server:stop(Sup) catch _:_ -> ok end,
         persistent_term:erase({erm_chat_test_api, owner}),
         restore_env(log_to_file, OldLog), restore_env(chat, OldChat)
     end.
