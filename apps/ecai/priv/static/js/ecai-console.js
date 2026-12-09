@@ -5,6 +5,7 @@ import {initFoodRescue} from "/static/js/ecai-food-rescue.js?v=food-rescue-v1";
 import {initPaymentGuard} from "/static/js/ecai-payment-guard.js?v=payment-guard-v1";
 // ENERGYFLEX_PUBLIC_V1
 import {initSensorFusion} from "/static/js/ecai-sensor-fusion.js?v=fusion-nav-v1";
+import {initCropLab} from "/static/js/ecai-crop-lab.mjs?v=crop-v1";
 import {initEnergyFlex} from "/static/js/ecai-energyflex.js?v=energyflex-v1";
 import {initSupplyChain, isPublicSupplyChainRequest} from "/static/js/ecai-supply-chain.js?v=recovery-lab-public-v2";
 import {mountAgentWorkspace} from "/ecai/agent-assets/js/agent-workspace.js";
@@ -196,6 +197,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let orbital = null;
   let sensorFusion = null;
   VIEW_NAMES["sensor-fusion"] = "Applications / Sensor fusion & navigation";
+  let cropLab = null;
+  VIEW_NAMES["crop-circle-lab"] = "Applications / Crop Circle Intelligence";
   VIEW_NAMES["insect-brain"] = "Applications / Insect brain";
   let insectBrain = null, insectBrainLoad = null;
   let insectBrainDisposed = false, insectBrainGeneration = 0, insectBrainImportAttempts = 0;
@@ -967,6 +970,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     }
     energyFlex?.setVisible(view === "energyflex");
     sensorFusion?.setVisible(view === "sensor-fusion");
+    cropLab?.setVisible(view === "crop-circle-lab");
     paymentGuard?.setVisible(view === "payment-guard");
     foodRescue?.setVisible(view === "food-rescue");
     put("viewBreadcrumb", internalsVisible ? "Code learning & repair / Model Internals" : VIEW_NAMES[view]);
@@ -3715,6 +3719,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
 
   async function refreshView() {
+    if (state.view === "crop-circle-lab") { cropLab?.refresh(); return; }
     // Public local simulation: no session gate, device command or server mutation.
     if (state.view === "sensor-fusion") { sensorFusion?.refresh(); return; }
     // Public local demonstration: no session gate or server mutation.
@@ -3927,12 +3932,15 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     $("apiCopyResponse").addEventListener("click", copyResponse);
     window.addEventListener("hashchange", () => navigate(location.hash.slice(1)));
     window.addEventListener("pagehide", disposeInsectBrain);
+    window.addEventListener("pagehide", () => cropLab?.setVisible(false));
+    window.addEventListener("pageshow", () => cropLab?.setVisible(state.view === "crop-circle-lab"));
     window.addEventListener("pagehide", () => sensorFusion?.setVisible(false));
     window.addEventListener("pageshow", () => sensorFusion?.setVisible(state.view === "sensor-fusion"));
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) { insectBrainDisposed = false; if (state.view === "insect-brain") void ensureInsectBrain(); }
     });
     window.addEventListener("beforeunload", () => {
+      cropLab?.dispose();
       sensorFusion?.dispose();
       foodRescue?.dispose();
       paymentGuard?.dispose();
@@ -3950,6 +3958,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   function init() {
     if (!$("ecaiConsole")) return;
     sensorFusion = initSensorFusion();
+    cropLab = initCropLab();
     foodRescue = initFoodRescue();
     paymentGuard = initPaymentGuard();
     energyFlex = initEnergyFlex();
