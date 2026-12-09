@@ -18,7 +18,7 @@
     <section class="ntfy-card"><div class="ntfy-step">01 / CONFIGURE</div><h2>Notification service</h2><p>Saved as Erlang tuple proplists in <code id="config-path">damage.config</code>. Other application settings are preserved.</p>
       <form id="config-form"><fieldset id="config-fields" disabled>
         <label class="ntfy-check"><input type="checkbox" id="enabled" data-key="enabled">Enable notifications</label>
-        <label>Public server URL<input id="public-url" data-key="public_url" type="url" placeholder="https://YOUR_HOST/ntfy" maxlength="512"></label><small>Use the address your phone can reach, including /ntfy. Production connections require HTTPS.</small>
+        <label>Public server URL override<input id="public-url" data-key="public_url" type="url" placeholder="https://YOUR_HOST/ntfy" maxlength="512"></label><small>Leave blank to inherit the node API URL + /ntfy. Override only if the phone uses a different address. Production connections require HTTPS.</small>
         <div class="ntfy-two"><label>System topic<input data-key="system_topic" required maxlength="64"></label><label>LLM health topic<input data-key="llm_topic" required maxlength="64"></label></div>
         <details><summary>Retention and health alerts</summary>
           <label>Replay cache file<input data-key="cache_file" required maxlength="512"></label><small>Use a private persistent path. Changing it switches the cache; it does not migrate messages. “memory” is for tests only.</small>
@@ -35,7 +35,7 @@
     </section>
     <section class="ntfy-card"><div class="ntfy-step">02 / CONNECT</div><h2>Scan on your phone</h2><p>Select a topic, then scan the code with your phone camera. It opens a mobile setup page with copyable server and topic values.</p>
       <label>Topic<select id="qr-topic" disabled></select></label>
-      <div id="qr-empty" class="ntfy-empty">Save a public server URL to generate the QR code.</div>
+      <div id="qr-empty" class="ntfy-empty">Configure a valid node API URL or save a public URL override to generate the QR code.</div>
       <div id="qr-panel" hidden><div id="connection-qr" class="ntfy-qr" role="img" aria-label="Notification connection QR code"></div>
         <label>Server<input id="connection-server" readonly></label><label>Subscription URL<input id="connection-topic-url" readonly></label>
         <a id="setup-link" target="_blank" rel="noopener noreferrer">Open mobile setup</a><button id="copy-link" type="button" class="settings-secondary">Copy setup link</button>
