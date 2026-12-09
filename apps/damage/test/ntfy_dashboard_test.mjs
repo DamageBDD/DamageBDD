@@ -168,3 +168,15 @@ test('bundled QR encoder produces matrices for prefixed connection URLs',()=>{
   // Optional artifact for an independent scanner round-trip, not a browser test.
   if(process.env.NTFY_QR_FIXTURES) writeFileSync(process.env.NTFY_QR_FIXTURES,JSON.stringify(fixtures));
 });
+
+test('inherited URL generates QR without persisting an override',async()=>{
+  const s=snapshot();s.values.public_url='';s.default_public_url=base;s.effective_public_url=base;
+  const h=await harness([s]);
+  assert.equal(h.els.get('public-url').value,'');
+  assert.equal(h.els.get('public-url').placeholder,base);
+  assert.equal(h.qrs[0],connection(base,'damage-system').setupURL);
+  h.inputs.find(x=>x.dataset.key==='enabled').checked=true;
+  h.responses.push({saved:true,applied:true},s);
+  h.els.get('config-form').emit('submit');await settle();
+  assert(!Object.hasOwn(JSON.parse(h.calls[1].opts.body).changes,'public_url'));
+});

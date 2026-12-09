@@ -430,3 +430,7 @@ topic names alone does not replicate history or subscriptions.
 
 These references informed the protocol subset. They are not a certification of
 compatibility with every Android version or of a full ntfy server implementation.
+
+### Inherited public URL
+
+An empty `public_url` (or an omitted key) inherits the configured `damage.api_url` plus `/ntfy`. The dashboard displays the inherited URL as a placeholder and uses the effective URL for QR generation. Clear the override to resume inheritance. Invalid or missing node URLs suppress the QR; no request Host header is used. Enable the service explicitly using the existing node settings transaction.

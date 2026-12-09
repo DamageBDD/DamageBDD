@@ -5,7 +5,7 @@
     {ntfy, [
         {enabled, false},
         %% Exact externally reachable server base, no trailing slash.
-        {public_url, <<"https://YOUR_DAMAGE_HOST/ntfy">>},
+        {public_url, <<>>},
         {cache_file, "/var/lib/damagebdd/ntfy/messages.dets"},
         {retention_seconds, 86400},
         {max_messages, 2000},

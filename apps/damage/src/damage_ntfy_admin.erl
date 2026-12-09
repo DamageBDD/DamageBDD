@@ -39,7 +39,7 @@ view0() ->
             end,
             {ok,V#{runtime => Status#{enabled => maps:get(enabled,Active)},
                 pending_apply => Active =/= Desired,
-                active_public_url => maps:get(public_url,Active)}};
+                active_public_url => damage_ntfy_config:effective_public_url(Active)}};
         Error -> Error
     end.
 mutate(A,V) ->

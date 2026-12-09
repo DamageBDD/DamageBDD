@@ -153,3 +153,24 @@ controller_death_does_not_expose_pending_acl_test() ->
         case OldActive of undefined -> persistent_term:erase(Key); _ -> persistent_term:put(Key,OldActive) end,
         case OldEnv of undefined -> application:unset_env(damage,ntfy); {ok,V} -> application:set_env(damage,ntfy,V) end
     end.
+
+public_url_inheritance_test() ->
+    Old = application:get_env(damage,api_url),
+    try
+        ok = application:set_env(damage,api_url,"https://node.example.invalid/"),
+        C = cfg([]),
+        ?assertEqual(<<"https://node.example.invalid/ntfy">>,
+            damage_ntfy_config:effective_public_url(C)),
+        ?assertEqual(<<>>,proplists:get_value(public_url,damage_ntfy_config:to_proplist(C))),
+        Override = <<"https://other.example.invalid/ntfy">>,
+        ?assertEqual(Override,damage_ntfy_config:effective_public_url(cfg([{public_url,Override}]))),
+        ok = application:set_env(damage,api_url,<<"https://new.example.invalid">>),
+        ?assertEqual(<<"https://new.example.invalid/ntfy">>,damage_ntfy_config:effective_public_url(C)),
+        ok = application:unset_env(damage,api_url),
+        ?assertEqual(<<>>,damage_ntfy_config:effective_public_url(C))
+    after
+        case Old of
+            {ok,V} -> application:set_env(damage,api_url,V);
+            undefined -> application:unset_env(damage,api_url)
+        end
+    end.

@@ -3,7 +3,7 @@
 -module(damage_ntfy_config).
 -license("Apache-2.0").
 -export([get/0, enabled/0, desired/0, defaults/0, from_term/1, to_proplist/1,
-    validate/1, public/1, change/2, valid_public_url/1, activate/1, deactivate/0]).
+    validate/1, public/1, effective_public_url/1, change/2, valid_public_url/1, activate/1, deactivate/0]).
 -compile({no_auto_import,[get/0]}).
 -define(ACTIVE, {?MODULE, active}).
 
@@ -104,6 +104,8 @@ public(Raw) ->
     %% Preview contains hashes, never plaintext device tokens or probe args.
     Preview = [{K,config_value(K,maps:get(K,C))} || K <- editable_keys() ++ [tokens]],
     #{values => Values, devices => Devices,
+      default_public_url => effective_public_url(#{public_url => <<>>}),
+      effective_public_url => effective_public_url(C),
       operator_probe_count => length(maps:get(health_probes,C)),
       config_preview => unicode:characters_to_binary(io_lib:format("{ntfy, ~tp}.", [Preview]))}.
 json_value(account_topics, M) ->
@@ -164,6 +166,21 @@ input(account_topics, Rows) when is_list(Rows),length(Rows)=<10000 ->
         {maps:get(<<"account">>,Row),maps:get(<<"topic">>,Row)}
     end || Row <- Rows], pairs(Pairs);
 input(_, V) -> V.
+
+%% Keep the empty override in durable configuration. Resolve the inherited
+%% URL only for presentation, so saving a device never freezes the node URL.
+effective_public_url(C) ->
+    case maps:get(public_url,C,<<>>) of
+        <<>> ->
+            try
+                {ok, Api} = application:get_env(damage,api_url),
+                Base = string:trim(unicode:characters_to_binary(Api),trailing,"/"),
+                URL = <<Base/binary,"/ntfy">>,
+                true = valid_public_url(URL),
+                URL
+            catch _:_ -> <<>> end;
+        URL -> URL
+    end.
 
 valid_public_url(<<>>) -> true;
 valid_public_url(B) when is_binary(B),byte_size(B)=<512 ->

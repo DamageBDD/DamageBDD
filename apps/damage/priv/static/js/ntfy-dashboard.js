@@ -31,7 +31,7 @@ async function run(fn) {
 function renderQR() {
   setup = null; $('connection-qr').replaceChildren(); $('qr-panel').hidden = true; $('qr-empty').hidden = false;
   try {
-    const base = snapshot?.values?.public_url, topic = $('qr-topic').value;
+    const base = snapshot?.effective_public_url ?? snapshot?.values?.public_url, topic = $('qr-topic').value;
     if (!base || !topic) return;
     setup = connection(base, topic);
     $('connection-server').value = setup.server; $('connection-topic-url').value = setup.topicURL;
@@ -69,6 +69,7 @@ async function refresh() {
     const value = v[input.dataset.key];
     if (input.type === 'checkbox') input.checked = value === true; else input.value = value ?? '';
   }
+  $('public-url').placeholder = snapshot.default_public_url || 'Node API URL unavailable';
   $('account-topics').value = (v.account_topics || []).map(r => `${r.account} = ${r.topic}`).join('\n');
   $('service-state').textContent = snapshot.pending_apply ? 'Saved changes pending apply' : snapshot.runtime?.ready ? 'Running' : snapshot.runtime?.enabled ? 'Unavailable' : 'Disabled';
   $('subscriber-count').textContent = snapshot.runtime?.subscribers ?? 0;
