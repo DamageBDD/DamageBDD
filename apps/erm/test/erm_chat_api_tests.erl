@@ -3,6 +3,33 @@
 -module(erm_chat_api_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+account_login_fetches_token_without_bearer_header_test() ->
+    with_server(json(200, #{access_token => <<"temporary-session-token">>, token_type => <<"Bearer">>}),
+        fun(Config, Ref) ->
+            {ok, #{<<"access_token">> := <<"temporary-session-token">>}} =
+                erm_chat_api:login(Config#{token => <<>>}, <<"user@example.com">>, <<"private-password">>),
+            Request = received(Ref),
+            ?assertMatch(<<"POST /accounts/auth/ HTTP/1.1\r\n", _/binary>>, Request),
+            ?assertEqual(nomatch, binary:match(Request, <<"authorization:">>)),
+            ?assertEqual(#{<<"username">> => <<"user@example.com">>,
+                           <<"password">> => <<"private-password">>}, request_json(Request))
+        end).
+
+account_login_rejects_bad_tokens_and_sanitizes_errors_test() ->
+    with_server(json(200, #{access_token => <<"broken\n token">>}), fun(Config, Ref) ->
+        ?assertMatch({error, #{kind := invalid_response}},
+                     erm_chat_api:login(Config, <<"x@y.z">>, <<"secret">>)),
+        _ = received(Ref)
+    end),
+    with_server(json(401, #{error => <<"private-password">>}), fun(Config, Ref) ->
+        {error, Error} = erm_chat_api:login(Config, <<"x@y.z">>, <<"private-password">>),
+        ?assertMatch(#{kind := unauthorized, status := 401, uncertain := false}, Error),
+        ?assertEqual(nomatch, binary:match(term_to_binary(Error), <<"private-password">>)),
+        _ = received(Ref)
+    end),
+    ?assertMatch({error, #{kind := invalid_credentials}},
+                 erm_chat_api:login(#{}, <<>>, <<"password">>)).
+
 configuration_test() ->
     {ok, C} = erm_chat_api:config(#{}),
     ?assertEqual(<<"http://127.0.0.1:9003">>, maps:get(base_url, C)),

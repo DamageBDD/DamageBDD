@@ -14,6 +14,7 @@
                 chats = #{}, order = [], active, jobs = #{}, sidebar_epoch = 0,
                 view_epoch = 0, personalities = [], projects = [],
                 sidebar = true, connection = false, selectors = false,
+                login = undefined, login_open = false,
                 delete_confirm = undefined, notice = <<"Ready">>, visible = true}).
 
 start() -> start(#{}).
@@ -83,9 +84,15 @@ init_ui(Config, Api, Options) ->
 
 handle_call(show, _From, S) ->
     ui(S#state.window, [{show, true}, {focus, true}]),
-    {reply, ok, S#state{visible = true}};
+    S1 = S#state{visible = true},
+    Next = case maps:get(token, S1#state.config, <<>>) of
+        <<>> -> open_login(<<"Sign in to ECAI to load your conversations.">>, S1);
+        _ -> S1
+    end,
+    {reply, ok, Next};
 handle_call(hide, _From, S) ->
-    ui(S#state.window, {show, false}), {reply, ok, S#state{visible = false}};
+    ui(S#state.window, {show, false}),
+    {reply, ok, close_login(S#state{visible = false})};
 handle_call(status, _From, S) -> {reply, public_status(S), S};
 handle_call(new, _From, S) -> {reply, ok, new_chat(save_draft(S))};
 handle_call({open, Id}, _From, S) -> {reply, ok, open_chat(Id, save_draft(S))};
@@ -110,6 +117,8 @@ handle_info({gtkgs, _, keypress, {action, search}, ['Return', Text]}, S) ->
     {noreply, search(Text, S)};
 handle_info({gtkgs, _, keypress, {action, rename}, ['Return', Text]}, S) ->
     {noreply, update_current(#{<<"title">> => Text}, S)};
+handle_info({gtkgs, _, keypress, {action, login_submit}, ['Return' | _]}, S) ->
+    {noreply, start_login(S)};
 handle_info({gtkgs, _, keypress, {action, shortcuts}, [Key, _]}, S) ->
     {noreply, shortcut(Key, S)};
 handle_info({gtkgs, _, select, {action, personality}, [Index | _]}, S) ->
@@ -121,7 +130,9 @@ handle_info({gtkgs, erm_chat_window, destroy, _, _}, S) ->
     %% logical ref during terminate would break the shared registry.
     {stop, normal, S#state{window = undefined}};
 handle_info({gtkgs, erm_chat_window, hidden, _, _}, S) ->
-    {noreply, S#state{visible = false}};
+    {noreply, close_login(S#state{visible = false})};
+handle_info({gtkgs, erm_chat_login_window, hidden, _, _}, S) ->
+    {noreply, close_login(S)};
 handle_info({chat_result, Ref, Result}, S) ->
     case maps:take(Ref, S#state.jobs) of
         error -> {noreply, S};
@@ -146,6 +157,10 @@ handle_info(_, S) -> {noreply, S}.
 
 terminate(_, S) ->
     cancel_jobs(S),
+    case S#state.login of
+        undefined -> ok;
+        LoginWindow -> _ = safe(fun() -> gtkgs:destroy(LoginWindow) end)
+    end,
     case S#state.window of
         undefined -> ok;
         Window -> _ = safe(fun() -> gtkgs:destroy(Window) end)
@@ -172,11 +187,11 @@ job(Kind, Context, Function, Arguments, S) ->
     {Ref, S#state{jobs = maps:put(Ref, J, S#state.jobs)}}.
 
 bootstrap(S) ->
+    update_auth_control(S),
     case maps:get(token, S#state.config, <<>>) of
         <<>> ->
-            ui(w(connection, S), {show, true}),
-            notice(<<"Connect to your ECAI account to load conversations.">>,
-                   S#state{connection = true});
+            open_login(<<"Sign in to ECAI to load your conversations.">>,
+                       notice(<<"Sign in to use ECAI Chat.">>, S));
         _ ->
             S1 = refresh_sidebar(S),
             {_, S2} = job(personalities, none, personalities, [], S1),
@@ -217,7 +232,9 @@ submit(Text0, S) ->
             case {maps:get(token, S#state.config, <<>>), maps:get(pending, C, none),
                   maps:get(loaded, C, true)} of
                 {<<>>, _, _} ->
-                    {{error, auth_required}, notice(<<"Open Connection and add your API token.">>, S)};
+                    ui(w(composer, S), {text, Text}),
+                    {{error, auth_required}, open_login(<<"Sign in before sending a message.">>,
+                        notice(<<"Sign in to send messages.">>, save_draft(S)))};
                 {_, none, true} ->
                     case mutation_busy(S#state.active, S) of
                         true -> {{error, conversation_busy}, notice(<<"Saving conversation settings…"/utf8>>, S)};
@@ -255,6 +272,20 @@ set_pending_ref(Id, Ref, S) ->
     C = maps:get(Id, S#state.chats), P = maps:get(pending, C),
     put_chat(Id, C#{pending => P#{ref => Ref}}, S).
 
+result(#{kind := login}, {ok, #{<<"access_token">> := Token}}, S) ->
+    %% Re-authenticate under a new identity and discard the old account cache.
+    case reconfigure(#{token => Token}, close_login(S)) of
+        {ok, Next} -> notice(<<"Signed in. Loading ECAI conversations…"/utf8>>, Next);
+        {error, E} -> open_login(error_text(E), S)
+    end;
+result(#{kind := login}, {error, E}, S) ->
+    login_error(E, S);
+result(#{kind := login}, _, S) ->
+    login_error(#{message => <<"The login response could not be verified.">>}, S);
+result(_Job, {error, #{status := 401} = E}, S) ->
+    unauthenticated(error_text(E), S);
+result(_Job, {error, #{kind := unauthorized} = E}, S) ->
+    unauthenticated(error_text(E), S);
 result(#{kind := list, context := Epoch}, {ok, Payload},
        #state{sidebar_epoch = Epoch} = S) ->
     Conversations = valid_conversations(maps:get(<<"conversations">>, Payload, [])),
@@ -480,9 +511,24 @@ action(recover_draft, S) ->
             notice(<<"Prompt copied into a new, unsent chat. Review it before sending.">>, save_draft(S1));
         _ -> S
     end;
-action(refresh, S) -> refresh_all(S);
+action(refresh, S) ->
+    case maps:get(token, S#state.config, <<>>) of
+        <<>> -> open_login(<<"Sign in to refresh conversations.">>, S);
+        _ -> refresh_all(S)
+    end;
 action(sidebar, S) ->
     Show = not S#state.sidebar, ui(w(sidebar, S), {show, Show}), S#state{sidebar = Show};
+action(auth_button, S) ->
+    case maps:get(token, S#state.config, <<>>) of
+        <<>> -> open_login(<<"Sign in to ECAI.">>, S);
+        _ -> unauthenticated(<<"Disconnected locally. Your server token has not been revoked.">>, S)
+    end;
+action(login_submit, S) -> start_login(S);
+action(login_cancel, S) -> close_login(S);
+action(login_bearer, S) ->
+    S1 = close_login(S),
+    ui(w(connection, S1), {show, true}),
+    S1#state{connection = true};
 action(connection, S) ->
     Show = not S#state.connection, ui(w(connection, S), {show, Show}),
     S#state{connection = Show};
@@ -511,13 +557,18 @@ action(_, S) -> S.
 shortcut(new_chat, S) -> action(new, S);
 shortcut(focus_composer, S) -> ui(w(composer, S), {focus, true}), S;
 shortcut(escape, S) ->
+    case S#state.login_open of
+        true -> close_login(S);
+        false -> shortcut_escape(S)
+    end;
+shortcut(_, S) -> S.
+shortcut_escape(S) ->
     case maps:get(pending, active_chat(S), none) of
         #{state := waiting} -> stop_current(S);
         _ ->
             ui(w(connection, S), {show, false}), ui(w(selectors, S), {show, false}),
             S#state{connection = false, selectors = false, delete_confirm = undefined}
-    end;
-shortcut(_, S) -> S.
+    end.
 
 delete_current(S) ->
     Id = S#state.active, C = active_chat(S),
@@ -578,13 +629,138 @@ reconfigure(Options, S) ->
                     %% Account/endpoint changes cannot display another account's cache.
                     ui(w(connection, S), {show, false}),
                     ui(w(endpoint, S), {text, maps:get(base_url, Config)}),
-                    S0 = new_chat(S#state{config = Config, chats = #{}, order = [],
+                    S0 = new_chat(close_login(S#state{config = Config, chats = #{}, order = [],
                          personalities = [], projects = [], connection = false,
-                         sidebar_epoch = S#state.sidebar_epoch + 1}),
+                         sidebar_epoch = S#state.sidebar_epoch + 1})),
                     {ok, bootstrap(S0)}
                     end
             end
     end.
+
+%% Login uses a separate GTK application-modal transient window, not a webview.
+%% The password and bearer never appear in status, labels, or persistent files.
+open_login(Message, #state{login = undefined} = S0) ->
+    try
+        LoginWindow = create(window, erm_chat_login_window, gtkgs:server(),
+            [{title, <<"Sign in to ECAI">>}, {width, 480}, {height, 490},
+             {min_width, 400}, {class, "erm-chat-login"},
+             {window_role, "chat-login"}, {modal, true},
+             {transient_for_class, "erm-chat"}]),
+        Box = frame(LoginWindow, vertical, "chat-login-panel", [{spacing, 12}]),
+        _ = label(Box, <<"Sign in to ECAI">>, "chat-login-title", []),
+        _ = label(Box, <<"Your account credentials stay in memory and are sent to the configured ECAI server.">>,
+                  "chat-muted", [{wrap, true}]),
+        _ = label(Box, <<"ECAI server">>, "chat-muted", []),
+        Endpoint = create(entry, erm_chat_login_endpoint, Box,
+            [{text, maps:get(base_url, S0#state.config)}, {hexpand, true}]),
+        _ = label(Box, <<"Email">>, "chat-muted", []),
+        Email = create(entry, erm_chat_login_email, Box,
+            [{placeholder, "Account email"}, {hexpand, true}]),
+        _ = label(Box, <<"Password">>, "chat-muted", []),
+        Password = create(entry, erm_chat_login_password, Box,
+            [{placeholder, "Account password"}, {secret, true}, {hexpand, true},
+             {data, {action, login_submit}}]),
+        Status = label(Box, Message, "chat-login-status", [{wrap, true}]),
+        Buttons = frame(Box, horizontal, "chat-login-buttons", [{spacing, 8}]),
+        _ = button(Buttons, <<"Use bearer token">>, login_bearer, "chat-quiet"),
+        _ = button(Buttons, <<"Cancel">>, login_cancel, "chat-quiet"),
+        Submit = button(Buttons, <<"Sign in">>, login_submit, "chat-primary"),
+        S1 = S0#state{login = LoginWindow,
+           widgets = maps:merge(S0#state.widgets, #{login_window => LoginWindow,
+             login_endpoint => Endpoint, login_email => Email,
+             login_password => Password, login_status => Status,
+             login_submit => Submit})},
+        open_login(Message, S1)
+    catch _:_ -> notice(<<"Could not display the ECAI sign-in window.">>, S0)
+    end;
+open_login(Message, #state{login = LoginWindow} = S) ->
+    ui(w(login_status, S), {text, Message}),
+    ui(w(login_endpoint, S), {text, maps:get(base_url, S#state.config)}),
+    ui(LoginWindow, [{show, true}, {focus, true}]),
+    case login_busy(S) of
+        true -> ok;
+        false -> ui(w(login_email, S), {focus, true})
+    end,
+    S#state{login_open = true}.
+
+close_login(#state{login = undefined} = S) -> S;
+close_login(S) ->
+    S1 = cancel_login(S),
+    ui(w(login_submit, S1), {enable, true}),
+    ui(w(login_password, S1), {text, <<>>}),
+    ui(w(login_window, S1), {show, false}),
+    S1#state{login_open = false}.
+
+cancel_login(S) ->
+    LoginJobs = maps:filter(fun(_, J) -> maps:get(kind, J) =:= login end,
+                            S#state.jobs),
+    Rest = maps:without(maps:keys(LoginJobs), S#state.jobs),
+    maps:foreach(fun(_, J) ->
+        exit(maps:get(pid, J), kill),
+        erlang:demonitor(maps:get(monitor, J), [flush])
+    end, LoginJobs),
+    S#state{jobs = Rest}.
+
+login_busy(S) ->
+    lists:any(fun(J) -> maps:get(kind, J) =:= login end, maps:values(S#state.jobs)).
+
+start_login(#state{login_open = false} = S) -> S;
+start_login(S) ->
+    case login_busy(S) of
+        true -> S;
+        false ->
+            Email = read_text(w(login_email, S)),
+            Password = read_text(w(login_password, S)),
+            Url = read_text(w(login_endpoint, S)),
+            ui(w(login_password, S), {text, <<>>}),
+            Candidate = maps:merge(S#state.config, #{base_url => Url, token => <<>>}),
+            case erm_chat_api:config(Candidate) of
+                {error, E} -> login_error(E, S);
+                {ok, AuthConfig} ->
+                    case {byte_size(Email) > 0, byte_size(Password) > 0} of
+                        {true, true} ->
+                            %% No session or conversation request runs until login completes.
+                            {_, S1} = job(login, none, login, [Email, Password],
+                                          S#state{config = AuthConfig}),
+                            ui(w(login_submit, S1), {enable, false}),
+                            ui(w(login_status, S1), {text, <<"Signing in…"/utf8>>}),
+                            S1;
+                        _ -> login_error(#{message => <<"Enter your email address and password.">>}, S)
+                    end
+            end
+    end.
+
+login_error(E, S) ->
+    ui(w(login_submit, S), {enable, true}),
+    ui(w(login_password, S), {text, <<>>}),
+    Message = case maps:get(status, E, undefined) of
+        404 -> <<"Account login is not available at this server URL. Check the ECAI gateway address or use a bearer token.">>;
+        _ -> error_text(E)
+    end,
+    open_login(Message, S).
+
+unauthenticated(Message, S0) ->
+    %% Revoke local access immediately. Never retain the previous account's
+    %% messages across a failed token validation or account switch.
+    Draft = case maps:get(S0#state.active, S0#state.chats, undefined) of
+        #{pending := #{text := PendingText}} -> PendingText;
+        #{draft := Existing} -> Existing;
+        _ -> <<>>
+    end,
+    cancel_jobs(S0),
+    Config = (S0#state.config)#{token => <<>>},
+    S1 = new_chat(S0#state{jobs = #{}, config = Config,
+            chats = #{}, order = [], projects = [], personalities = [],
+            sidebar_epoch = S0#state.sidebar_epoch + 1}),
+    ui(w(composer, S1), {text, Draft}),
+    update_auth_control(S1),
+    open_login(Message, notice(<<"ECAI authentication required.">>, save_draft(S1))).
+
+update_auth_control(S) ->
+    Label = case maps:get(token, S#state.config, <<>>) of
+        <<>> -> <<"Sign in">>; _ -> <<"Disconnect">>
+    end,
+    ui(w(auth_button, S), {label, Label}).
 
 %% Native layout. All dynamic server IDs remain data, never atoms.
 build_ui(Config, Options) ->
@@ -605,6 +781,8 @@ build_ui(Config, Options) ->
         [{vexpand, true}, {hscroll, never}, {vscroll, automatic}]),
     _ = button(Sidebar, <<"↻  Refresh history"/utf8>>, refresh, "chat-sidebar-button"),
     _ = button(Sidebar, <<"Connection">>, connection, "chat-sidebar-button"),
+    AuthButton = button(Sidebar, case maps:get(token, Config, <<>>) of
+        <<>> -> <<"Sign in">>; _ -> <<"Disconnect">> end, auth_button, "chat-sidebar-button"),
     _ = label(Sidebar, <<"ERM  /  Native GTK">>, "chat-muted", []),
     Main = frame(Root, vertical, "chat-main", [{expand, true}]),
     Header = frame(Main, horizontal, "chat-header", [{hexpand, true}, {spacing, 10}]),
@@ -657,7 +835,7 @@ build_ui(Config, Options) ->
     ui(Window, {show, true}), ui(Composer, {focus, true}),
     {Window, #{sidebar => Sidebar, history => History, title => Title,
         personality => Personality, pin => Pin, connection => Connection,
-        endpoint => Endpoint, token => Token, selectors => Selectors,
+        endpoint => Endpoint, token => Token, auth_button => AuthButton, selectors => Selectors,
         personalities => Personalities, projects => Projects, transcript => Transcript,
         composer => Composer, stop => Stop, check => Check, recover => Recover, send => Send, status => Status}}.
 
@@ -884,6 +1062,7 @@ public_status(S) -> #{visible => S#state.visible, active =>
     conversations => maps:size(S#state.chats), requests => maps:size(S#state.jobs),
     pending => length([ok || C <- maps:values(S#state.chats), maps:get(pending, C, none) =/= none]),
     credentials_configured => maps:get(token, S#state.config, <<>>) =/= <<>>,
+    login_modal => S#state.login_open,
     message_count => length(maps:get(messages, active_chat(S), []))}.
 prepare(Options) ->
     Env = application:get_env(erm, chat, #{}),
@@ -912,7 +1091,7 @@ ensure_backend() ->
     catch _:_ -> {error, gtk_unavailable} end.
 require_backend() ->
     try gtknode4:status() of
-        #{ready := true, capabilities := #{chat_ui := V}} when V >= 1 -> ok;
+        #{ready := true, capabilities := #{chat_ui := V}} when V >= 2 -> ok;
         #{ready := true} -> {error, {gtknode4_rebuild_required, chat_ui}};
         _ -> {error, gtk_not_ready}
     catch _:_ -> {error, gtk_unavailable} end.

@@ -2,6 +2,61 @@
 -include_lib("eunit/include/eunit.hrl").
 -define(TOKEN, <<"erm-chat-ui-private-test-token">>).
 
+missing_token_opens_native_login_and_fetches_bearer_test_() -> {timeout, 15, fun() -> with_backend(2, fun() ->
+    {ok, _} = erm_chat:start(options()#{token => <<>>}),
+    await_status(fun(#{login_modal := Open, credentials_configured := C}) -> Open andalso not C end),
+    ?assertMatch(#{modal := true, transient_for_class := <<"erm-chat">>},
+                 maps:with([modal, transient_for_class], props(named(erm_chat_login_window)))),
+    type_text(erm_chat_login_email, <<"user@example.com">>),
+    type_text(erm_chat_login_password, <<"private-login-password">>),
+    key(erm_chat_login_password, 'Return', <<>>),
+    Login = api_call(login),
+    ?assertEqual([<<"user@example.com">>, <<"private-login-password">>], args(Login)),
+    ?assertEqual(<<>>, text(erm_chat_login_password)),
+    ?assertEqual(true, maps:get(login_modal, erm_chat:status())),
+    answer(Login, {ok, #{<<"access_token">> => ?TOKEN}}),
+    answer(api_call(list), list_reply()),
+    answer(api_call(personalities), {ok, #{<<"items">> => []}}),
+    answer(api_call(projects), {ok, #{<<"projects">> => []}}),
+    await_idle(),
+    ?assertMatch(#{credentials_configured := true, login_modal := false}, erm_chat:status()),
+    ?assertEqual(<<>>, text(erm_chat_login_password)),
+    ?assertEqual(nomatch, binary:match(term_to_binary(objects()), ?TOKEN))
+end) end}.
+
+login_failure_and_cancel_clear_secret_test_() -> {timeout, 15, fun() -> with_backend(2, fun() ->
+    {ok, _} = erm_chat:start(options()#{token => <<>>}),
+    await_status(fun(#{login_modal := V}) -> V end),
+    type_text(erm_chat_login_email, <<"user@example.com">>),
+    type_text(erm_chat_login_password, <<"bad-password">>),
+    key(erm_chat_login_password, 'Return', <<>>),
+    Login = api_call(login),
+    answer(Login, {error, #{kind => unauthorized, status => 401,
+                            message => <<"Incorrect credentials">>}}),
+    await_idle(),
+    ?assertMatch(#{login_modal := true, credentials_configured := false}, erm_chat:status()),
+    ?assertEqual(<<>>, text(erm_chat_login_password)),
+    type_text(erm_chat_login_password, <<"retry-password">>),
+    key(erm_chat_login_password, 'Return', <<>>),
+    Pending = api_call(login), WorkerMonitor = monitor(process, worker(Pending)),
+    click_label(<<"Cancel">>), await_down(WorkerMonitor),
+    await_status(fun(#{login_modal := Open, requests := N}) -> not Open andalso N =:= 0 end),
+    ?assertEqual(<<>>, text(erm_chat_login_password))
+end) end}.
+
+expired_token_clears_account_and_preserves_unsent_prompt_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    open_loaded(<<"a">>, []),
+    {ok, _} = erm_chat:send(<<"write safely">>),
+    Send = api_call(send),
+    answer(Send, {error, #{status => 401, kind => unauthorized,
+                           uncertain => false, message => <<"Session expired">>}}),
+    await_status(fun(#{login_modal := Modal, credentials_configured := C, requests := N}) ->
+        Modal andalso not C andalso N =:= 0 end),
+    ?assertEqual(<<"write safely">>, text(erm_chat_composer)),
+    ?assertEqual(<<>>, text(erm_chat_login_password)),
+    ?assertEqual(1, maps:get(conversations, erm_chat:status()))
+end) end}.
+
 native_structure_and_actions_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
     Objects = objects(),
     [Window] = [I || {I, #{type := window}} <- maps:to_list(Objects)],
@@ -160,7 +215,7 @@ window_close_stops_workers_and_cleans_widgets_test_() -> {timeout, 15, fun() -> 
     ?assertEqual(#{}, objects())
 end) end}.
 
-single_window_rule_is_enforced_test_() -> {timeout, 10, fun() -> with_backend(1, fun() ->
+single_window_rule_is_enforced_test_() -> {timeout, 10, fun() -> with_backend(2, fun() ->
     Result = gtkgs:create_tree(gtkgs:server(), [
         {window, bad_window, [], [{label, first_child, []}, {label, second_child, []}]}
     ]),
@@ -176,7 +231,7 @@ old_native_binary_is_rejected_test_() -> {timeout, 10, fun() -> with_backend(abs
     ?assertEqual(not_started, erm_chat:status())
 end) end}.
 
-initial_auth_error_is_visible_test_() -> {timeout, 10, fun() -> with_backend(1, fun() ->
+initial_auth_error_is_visible_test_() -> {timeout, 10, fun() -> with_backend(2, fun() ->
     {ok, _} = erm_chat:start(options()),
     List = api_call(list),
     answer(List, {error, #{kind => unauthenticated, uncertain => false,
@@ -199,7 +254,7 @@ search_uses_standard_result_shape_test_() -> {timeout, 10, fun() -> with_ui(fun(
     answer(Get, history(<<"found">>, [])), await_idle()
 end) end}.
 
-with_ui(Fun) -> with_backend(1, fun() ->
+with_ui(Fun) -> with_backend(2, fun() ->
     {ok, _} = erm_chat:start(options()),
     answer(api_call(list), list_reply()),
     answer(api_call(personalities), {ok, #{<<"items">> => [#{<<"ref">> => <<"default">>, <<"name">> => <<"ECAI">>}]}}),

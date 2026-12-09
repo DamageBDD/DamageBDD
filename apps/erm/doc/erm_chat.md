@@ -18,7 +18,7 @@ rebar3 as erm compile
 
 The `make` target installs the rebuilt executable into
 `apps/erm/priv/bin/gtknode4`. Both Erlang code and the native node must be rebuilt:
-the client requires the new `chat_ui => 1` capability and reports
+the client requires the new `chat_ui => 2` capability and reports
 `{gtknode4_rebuild_required, chat_ui}` for a stale native executable.
 
 For a separate ERM development shell, keep using the existing profile:
@@ -52,10 +52,13 @@ chat. Restarting the shared GTK session also closes its other windows.
 
 ## Connection settings
 
-With no token, the application opens its **Connection** panel. Enter the base
-URL and an ECAI API bearer token, then click **Connect**. The token entry is
-masked, is cleared immediately after reading, and is not included in keyboard
-activation events. There is no local credential or conversation-history file.
+With no token, the application automatically opens its **Sign in to ECAI**
+native modal. Enter the account email and password; the client requests a
+bearer from `POST /accounts/auth/` on the configured gateway and then loads
+conversations. Click **Use bearer token** to open the original **Connection**
+panel instead. Its token entry is masked, cleared immediately after reading,
+and excluded from keyboard activation events. There is no local credential or
+conversation-history file.
 
 Configuration precedence is defaults, `ECAI_API_URL`/`ECAI_API_TOKEN`,
 `application:get_env(erm, chat)`, then explicit startup options.
@@ -190,7 +193,7 @@ used to infer these routes. No ECAI server code is modified by this patch.
 - `erm_chat_markdown`: bounded pure Erlang Markdown parsing and safe Pango text.
 - `priv/chat/chat.css`: scoped dark GTK stylesheet.
 - `gtknode4_chat.h`: opt-in keyboard, IME, clipboard, selection, secret-entry and
-  scrolling support. The native node advertises `chat_ui => 1`.
+  scrolling support. The native node advertises `chat_ui => 2`.
 
 Public lifecycle and automation calls:
 
@@ -247,3 +250,36 @@ On your real ECAI account, complete a normal sign-in/token setup, open a saved
 conversation, send a message, switch chats during generation, and reload the
 result. This final service check depends on your deployed API and credentials;
 the included transport tests use a local HTTP fixture.
+
+
+## Account sign-in modal
+
+When ERM Chat starts without `ECAI_API_TOKEN` or a configured in-memory token,
+it opens a separate native GTK4 sign-in window. Enter the ECAI gateway URL,
+email and password. The client makes `POST /accounts/auth/` on the **same
+configured origin**, with JSON `{"username":"...","password":"..."}` and
+accepts `access_token` from the response. It then loads conversations through
+the normal bearer-authenticated API. The modal can also be opened from **Sign in**
+on the sidebar. **Use bearer token** opens the original Connection panel for
+servers without the account auth route.
+
+The password field is masked and cleared on submit, failure and dismissal. The
+bearer token stays in the current ERM process only; it is never put in a widget,
+configuration file or diagnostic output. `ECAI_API_TOKEN` remains supported
+for externally managed sessions. The login HTTP transport allows HTTPS, or
+plaintext HTTP only for loopback, and rejects URL-embedded credentials and
+redirects. Do not use a remote HTTP URL for password login.
+
+If ECAI responds with HTTP 401 to a conversation request, Chat clears the
+previous account's in-memory conversation data, cancels its outstanding calls,
+retains only the current unsent prompt as a local draft, and reopens sign-in.
+**Disconnect** clears the local token and conversation cache; it does not
+invalidate the server's issued bearer. Revoke server tokens separately if
+needed. Cancel hides the modal and leaves Chat disconnected.
+
+The documented DamageBDD login endpoint and the ECAI conversation endpoints
+must be exposed by the same gateway for password sign-in. When running a
+standalone ECAI listener without `/accounts/auth/`, configure its gateway URL
+instead or paste a bearer token via Connection.
+
+This version requires `gtknode4` capability `chat_ui >= 2` for native transient/modal windows; rebuild the GTK C-node after applying the patch.

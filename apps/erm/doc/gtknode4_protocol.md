@@ -401,3 +401,13 @@ Offsets are cumulative to allow coalescing. Scroll uses GTK's discrete mode for
 consistent wheel/touchpad zoom increments. Consumers must not reinterpret a
 cancelled drag or a drag over the threshold as a click. These events are scoped
 to the opted-in picture, not global input capture.
+
+### Native transient authentication windows
+
+Chat uses a separate `window` with `{modal, true}` and
+`{transient_for_class, "erm-chat"}`. The GTK backend resolves the already-created
+parent window by CSS class, sets `gtk_window_set_transient_for`, then
+`gtk_window_set_modal`. If no such parent exists, creation fails instead of
+showing an application-wide orphan modal. The login window belongs to Chat;
+closing Chat destroys it without affecting other users of the shared GTK node.
+Do not use `{modal, true}` on ordinary shared application windows.

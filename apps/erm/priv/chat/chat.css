@@ -55,3 +55,15 @@ window.erm-chat { background: #212121; color: #ececec; font-family: "Inter", "No
 .erm-chat .chat-status { color: #9c9c9c; font-size: 11px; padding: 10px 4px 0; }
 .erm-chat scrollbar { background: transparent; }
 .erm-chat scrollbar slider { background: #555555; border-radius: 8px; min-width: 6px; min-height: 30px; }
+
+/* Separate native, application-modal sign-in window tied to the chat parent. */
+window.erm-chat-login { background: #242424; color: #ececec; font-family: "Inter", "Noto Sans", sans-serif; }
+.erm-chat-login .chat-login-panel { padding: 28px; min-width: 370px; background: #242424; }
+.erm-chat-login .chat-login-title { font-size: 24px; font-weight: 650; padding-bottom: 6px; }
+.erm-chat-login .chat-muted { color: #b4b4b4; font-size: 12px; }
+.erm-chat-login .chat-login-status { color: #b8d9ce; font-size: 12px; }
+.erm-chat-login entry { background: #303030; color: #f4f4f4; border: 1px solid #555; border-radius: 9px; padding: 10px; }
+.erm-chat-login entry:focus { outline: 2px solid #83c8b6; }
+.erm-chat-login button { background: transparent; border-radius: 9px; padding: 9px 12px; color: #ececec; }
+.erm-chat-login .chat-primary { background: #b2d7ca; color: #15221d; font-weight: 600; }
+.erm-chat-login .chat-login-buttons { padding-top: 6px; }

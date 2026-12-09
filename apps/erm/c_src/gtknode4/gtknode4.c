@@ -84,6 +84,7 @@ typedef struct {
   char *wm_class;
   char *wm_instance;
   char *window_role;
+  char *transient_for_class;
   char *align;
   char *valign;
   char *selection;
@@ -108,6 +109,8 @@ typedef struct {
   gboolean selectable;
   gboolean has_submit_on_enter;
   gboolean submit_on_enter;
+  gboolean has_modal;
+  gboolean modal;
   gboolean has_chat_shortcuts;
   gboolean chat_shortcuts;
   gboolean has_scroll_end;
@@ -247,6 +250,7 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->wm_class);
   g_free(opts->wm_instance);
   g_free(opts->window_role);
+  g_free(opts->transient_for_class);
   g_free(opts->align);
   g_free(opts->valign);
   g_free(opts->selection);
@@ -387,6 +391,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("wm_class", wm_class)
     GN4_STRING_OPTION("wm_instance", wm_instance)
     GN4_STRING_OPTION("window_role", window_role)
+    GN4_STRING_OPTION("transient_for_class", transient_for_class)
     GN4_STRING_OPTION("align", align)
     GN4_STRING_OPTION("valign", valign)
     GN4_STRING_OPTION("selection", selection)
@@ -424,6 +429,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_BOOL_OPTION("selectable", has_selectable, selectable)
     GN4_BOOL_OPTION("submit_on_enter", has_submit_on_enter, submit_on_enter)
     GN4_BOOL_OPTION("chat_shortcuts", has_chat_shortcuts, chat_shortcuts)
+    GN4_BOOL_OPTION("modal", has_modal, modal)
     GN4_BOOL_OPTION("scroll_end", has_scroll_end, scroll_end)
     GN4_BOOL_OPTION("follow_bottom", has_follow_bottom, follow_bottom)
     GN4_BOOL_OPTION("shown", has_shown, shown)
@@ -1189,6 +1195,8 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if ((opts->has_selectable && !GTK_IS_LABEL(target)) ||
       (opts->has_submit_on_enter && !GTK_IS_TEXT_VIEW(target)) ||
       (opts->has_chat_shortcuts && !GTK_IS_WINDOW(widget)) ||
+      (opts->has_modal && !GTK_IS_WINDOW(widget)) ||
+      (opts->transient_for_class && !GTK_IS_WINDOW(widget)) ||
       (opts->has_secret && !GTK_IS_ENTRY(target)) ||
       ((opts->has_follow_bottom || opts->has_scroll_end || opts->has_scroll_value) &&
        !GTK_IS_SCROLLED_WINDOW(widget)) ||
@@ -1302,6 +1310,25 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if (GTK_IS_WINDOW(widget) &&
       (opts->wm_class || opts->wm_instance || opts->window_role))
     gn4_apply_window_identity(entry, opts);
+  if (GTK_IS_WINDOW(widget) && opts->transient_for_class) {
+    gboolean found_parent = FALSE;
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, entry->state->widgets);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+      Gn4Widget *other = value;
+      if (other != entry && !other->destroying && GTK_IS_WINDOW(other->widget) &&
+          gtk_widget_has_css_class(other->widget, opts->transient_for_class)) {
+        gtk_window_set_transient_for(GTK_WINDOW(widget), GTK_WINDOW(other->widget));
+        found_parent = TRUE;
+        break;
+      }
+    }
+    if (!found_parent)
+      return FALSE;
+  }
+  if (GTK_IS_WINDOW(widget) && opts->has_modal)
+    gtk_window_set_modal(GTK_WINDOW(widget), opts->modal);
   if (opts->tooltip)
     gtk_widget_set_tooltip_text(widget, opts->tooltip);
   if (opts->placeholder && GTK_IS_ENTRY(target))
@@ -2326,7 +2353,7 @@ gboolean gn4_send_hello(Gn4State *st) {
   ei_x_encode_atom(&hello, st->node_name);
   ei_x_encode_map_header(&hello, 10);
   ei_x_encode_atom(&hello, "chat_ui");
-  ei_x_encode_long(&hello, 1);
+  ei_x_encode_long(&hello, 2);
   ei_x_encode_atom(&hello, "motion"); ei_x_encode_long(&hello, 1);
   ei_x_encode_atom(&hello, "protocol");
   ei_x_encode_long(&hello, GN4_PROTOCOL_VERSION);

@@ -5,7 +5,7 @@
 -export([init/1, handle_command/2, handle_cast/2, terminate/2]).
 init(Options) ->
     {ok, Fake, Caps0} = gtknode4_fake:init(Options),
-    Caps = case maps:get(chat_ui, Options, 1) of
+    Caps = case maps:get(chat_ui, Options, 2) of
         absent -> Caps0; Version -> Caps0#{chat_ui => Version}
     end,
     {ok, #{fake => Fake, ids => [], stylesheets => #{}}, Caps}.

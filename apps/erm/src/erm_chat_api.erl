@@ -5,7 +5,7 @@
 -module(erm_chat_api).
 
 -export([config/1, list/1, create/2, get/2, send/3, update/3, delete/2,
-         search/2, personalities/1, projects/1]).
+         search/2, personalities/1, projects/1, login/3]).
 
 -define(MAX_MESSAGE_BYTES, 16384).
 -define(MAX_REQUEST_BYTES, 65536).
@@ -140,6 +140,27 @@ personalities(Cfg) ->
 projects(Cfg) ->
     with_config(Cfg, fun(C) -> request(C, <<"GET">>, <<"/ecai/projects">>, undefined, projects) end).
 
+%% Same-origin DamageBDD account authentication. The documented endpoint
+%% returns an access_token; no bearer is sent with a password login.
+%% Never keep a password in config, persistent storage, or a log.
+login(Cfg, Username0, Password0) ->
+    case config(Cfg) of
+        {ok, C} ->
+            try
+                Username = utf8(Username0), Password = utf8(Password0),
+                true = byte_size(Username) > 0 andalso byte_size(Username) =< 320,
+                true = byte_size(Password) > 0 andalso byte_size(Password) =< 1024,
+                true = binary:match(Username, <<0>>) =:= nomatch,
+                true = binary:match(Password, <<0>>) =:= nomatch,
+                request(C#{max_response_bytes => 16384}, <<"POST">>,
+                        <<"/accounts/auth/">>,
+                        #{<<"username">> => Username, <<"password">> => Password}, login)
+            catch _:_ -> fail(invalid_credentials,
+                             <<"Enter an email address and password to sign in.">>, false)
+            end;
+        E -> E
+    end.
+
 conversation_request(Cfg, Method, Id, Body, Shape) ->
     with_config(Cfg, fun(C) ->
         with_id(Id, fun(Encoded, ValidId) ->
@@ -192,7 +213,7 @@ request(C, Method, Path, Body0, Shape) ->
     Sensitive = process_flag(sensitive, true),
     %% Search is read-only despite POST. A failed modifying call may have reached
     %% the server; callers must reload history instead of automatically resending.
-    Write = Method =/= <<"GET">> andalso Shape =/= results,
+    Write = Method =/= <<"GET">> andalso Shape =/= results andalso Shape =/= login,
     try
         Body = case Body0 of undefined -> <<>>; _ -> jsx:encode(Body0) end,
         case byte_size(Body) =< ?MAX_REQUEST_BYTES of
@@ -229,8 +250,11 @@ perform(C, Method, Path, Body, Shape, Write, Deadline) ->
                 case gun:await_up(Conn, min(maps:get(connect_timeout_ms, C), remaining(Deadline))) of
                     {ok, http} ->
                         Token = maps:get(token, C),
-                        Headers = [{<<"authorization">>, <<"Bearer ", Token/binary>>},
-                                   {<<"accept">>, <<"application/json">>},
+                        AuthHeaders = case Shape of
+                            login -> [];
+                            _ -> [{<<"authorization">>, <<"Bearer ", Token/binary>>}]
+                        end,
+                        Headers = AuthHeaders ++ [{<<"accept">>, <<"application/json">>},
                                    {<<"accept-encoding">>, <<"identity">>},
                                    {<<"content-type">>, <<"application/json">>},
                                    {<<"user-agent">>, <<"ERM-ECAI-Chat/1">>}],
@@ -305,6 +329,11 @@ valid_headers(H, Max) ->
 
 decode(Status, Bytes, Shape, Write) when Status >= 200, Status < 300 ->
     try jsx:decode(Bytes, [return_maps]) of
+        #{<<"access_token">> := _} = Data when Shape =:= login ->
+            case valid_shape(login, Data) of
+                true -> {ok, #{<<"access_token">> => maps:get(<<"access_token">>, Data)}};
+                false -> fail(invalid_response, <<"The server did not return a valid bearer token.">>, false, Status)
+            end;
         #{<<"ok">> := true} = Data ->
             case valid_shape(Shape, Data) of
                 true -> {ok, Data};
@@ -313,6 +342,8 @@ decode(Status, Bytes, Shape, Write) when Status >= 200, Status < 300 ->
         _ -> fail(invalid_response, <<"ECAI returned an unexpected conversation response.">>, Write, Status)
     catch _:_ -> fail(invalid_response, <<"ECAI returned invalid JSON.">>, Write, Status)
     end;
+decode(401, _Bytes, login, _Write) ->
+    fail(unauthorized, <<"Incorrect credentials or an expired account. Try signing in again.">>, false, 401);
 decode(Status, _Bytes, _Shape, Write) ->
     %% Server bodies and transport reasons can contain secrets or user input.
     %% Display fixed status messages instead of reflecting untrusted strings.
@@ -332,6 +363,9 @@ decode(Status, _Bytes, _Shape, Write) ->
     end,
     fail(Kind, Message, Uncertain, Status).
 
+valid_shape(login, #{<<"access_token">> := Token}) when is_binary(Token) ->
+    byte_size(Token) >= 10 andalso byte_size(Token) =< 16384 andalso
+    re:run(Token, <<"[\\x00-\\x20\\x7f]">>) =:= nomatch;
 valid_shape({Shape, ExpectedId}, #{<<"conversation">> := #{<<"id">> := ExpectedId}} = P) ->
     valid_shape(Shape, P);
 valid_shape({_, _}, _) -> false;
