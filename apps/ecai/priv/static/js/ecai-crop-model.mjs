@@ -1,8 +1,10 @@
-// ECAI crop geometry experiment v1. No photograph is encoded as a claim of origin.
+import {WORLD_CASES,ATLAS_CANDIDATES,ATLAS_DATE,atlasPaths,atlasLabel,DECODERS,decode} from './ecai-crop-atlas.mjs?v=crop-v2';
+// ECAI crop geometry experiment v2. No photograph is encoded as a claim of origin.
 export const TAU=2*Math.PI;
-export const VERSION='crop-lab-v1';
+export const VERSION='crop-lab-v2';
+const LEGACY='crop-lab-v1';
 export const ARCHIVE='https://temporarytemples.co.uk/project/crop-circles-2026-season-info';
-export const CASES=[
+const LEGACY_CASES=[
  {id:'roundway-13',title:'Roundway Hill (2)',date:'2026-07-18',place:'Wiltshire, UK',note:'Reported thirteenfold star and crescent. Star traversal and crescent dimensions are illustrative choices.',source:'https://www.cropcircleconnector.com/2026/roundway2/roundwayhill2026b.html',model:'star:13:5:moon',status:'Reported formation / schematic'},
  {id:'wayland-knot',title:'Wayland’s Smithy',date:'2026-07-16',place:'Oxfordshire, UK',note:'Reported overlapping square knot inside a ring. A toroidal projection is a candidate motif, not a traced knot.',source:ARCHIVE,model:'knot:3:4',status:'Reported formation / schematic'},
  {id:'fox-hill',title:'Fox Hill',date:'2026-07-21',place:'Wiltshire, UK',note:'Reported circular pictogram and woven region. Loop positions, radii and connectors are stylized.',source:'https://temporarytemples.co.uk/project/fox-hill-2026',model:'graph:4',status:'Reported formation / schematic'},
@@ -10,6 +12,7 @@ export const CASES=[
  {id:'hackpen-control',title:'Hackpen Hill · control',date:'2026-06-26',place:'Wiltshire, UK',note:'Archive identifies a commissioned human-made tenfold design. The rosette here is synthetic, not measured from the formation.',source:ARCHIVE,model:'rose:10',status:'Human-made reported / schematic'},
  {id:'synthetic-null',title:'Irregular null control',date:null,place:'Synthetic dataset',note:'Seeded uniform points unrelated to any candidate geometry. The engine must be able to return no supported match.',source:null,model:null,status:'Synthetic negative control'}
 ];
+export const CASES=[...LEGACY_CASES,...WORLD_CASES];
 export function gcd(a,b){while(b)[a,b]=[b,a%b];return Math.abs(a);}
 const polar=(r,a)=>[r*Math.cos(a),r*Math.sin(a)];
 const arc=(r,x=0,y=0,start=0,end=TAU,n=96)=>Array.from({length:n+1},(_,i)=>{const a=start+(end-start)*i/n;return [x+r*Math.cos(a),y+r*Math.sin(a)];});
@@ -19,10 +22,11 @@ export function paths(id){const [family,a,b,c]=id.split(':'),n=Number(a),k=Numbe
  if(family==='rose'){return [Array.from({length:361},(_,i)=>{const t=TAU*i/360;return polar(.69+.23*Math.cos(n*t),t);}),arc(.34)];}
  if(family==='knot'){return [Array.from({length:481},(_,i)=>{const t=TAU*i/480,r=(.68+.22*Math.cos(k*t));return [r*Math.cos(n*t),r*Math.sin(n*t)];}),arc(.96)];}
  if(family==='graph'){const nodes=[[-.71,0,.23],[-.18,0,.34],[.42,0,.26],[.74,-.49,.13],[.69,.48,.12]].slice(0,n);return [...nodes.map(([x,y,r])=>arc(r,x,y,0,TAU,64)),...nodes.slice(1).map(([x,y],i)=>[[nodes[Math.min(i,2)][0],nodes[Math.min(i,2)][1]],[x,y]])];}
- throw new Error('Unknown model '+id);
+ return atlasPaths(id);
 }
-export const CANDIDATES=[...([3,5,7,8,10,11,12,13,14,16,21,28].flatMap(n=>[1,2,3,5,7,9].filter(k=>k<n/2&&gcd(n,k)===1).map(k=>`star:${n}:${k}`))), 'star:13:5:moon','star:7:2:moon','star:11:3:moon','star:14:3:moon', ...[3,4,5,6,8,10,12,13].map(n=>`rose:${n}`), ...[[2,3],[3,2],[3,4],[4,3],[4,5],[5,4]].map(([m,n])=>`knot:${m}:${n}`),'graph:3','graph:4','graph:5'];
-export function label(id){if(!id)return 'No supported match';const [f,a,b,c]=id.split(':');return f==='star'?`Star {${a}/${b}}${c?' + crescent':''}`:f==='rose'?`${a}-fold rosette`:f==='knot'?`Toroidal projection (${a}, ${b})`:`Pictogram · ${a} loops`;}
+const LEGACY_CANDIDATES=[...([3,5,7,8,10,11,12,13,14,16,21,28].flatMap(n=>[1,2,3,5,7,9].filter(k=>k<n/2&&gcd(n,k)===1).map(k=>`star:${n}:${k}`))), 'star:13:5:moon','star:7:2:moon','star:11:3:moon','star:14:3:moon', ...[3,4,5,6,8,10,12,13].map(n=>`rose:${n}`), ...[[2,3],[3,2],[3,4],[4,3],[4,5],[5,4]].map(([m,n])=>`knot:${m}:${n}`),'graph:3','graph:4','graph:5'];
+export const CANDIDATES=[...LEGACY_CANDIDATES,...ATLAS_CANDIDATES];
+export function label(id){if(!id)return 'No supported match';const [f,a,b,c]=id.split(':');return f==='star'?`Star {${a}/${b}}${c?' + crescent':''}`:f==='rose'?`${a}-fold rosette`:f==='knot'?`Toroidal projection (${a}, ${b})`:f==='graph'?`Pictogram · ${a} loops`:atlasLabel(id);}
 export function samplePaths(ps,n=144){let edges=[],total=0;for(const p of ps)for(let i=1;i<p.length;i++){const a=p[i-1],b=p[i],l=Math.hypot(b[0]-a[0],b[1]-a[1]);if(l>1e-10){edges.push({a,b,l,start:total});total+=l;}}if(!edges.length)throw new Error('Empty geometry');let j=0;return Array.from({length:n},(_,i)=>{const s=total*(i+.5)/n;while(j<edges.length-1&&edges[j].start+edges[j].l<s)j++;const {a,b,l,start}=edges[j],t=(s-start)/l;return [a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];});}
 export function rng(seed){let x=seed>>>0;return ()=>{x=(x+0x6d2b79f5)>>>0;let t=x;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return ((t^(t>>>14))>>>0)/4294967296;};}
 export function rotate([x,y],angle){const c=Math.cos(angle),s=Math.sin(angle);return [x*c-y*s,x*s+y*c];}
@@ -36,11 +40,12 @@ function nearest(p,qs){let d=Infinity;for(const q of qs){const x=p[0]-q[0],y=p[1
 function meanNearest(ps,qs){let sum=0;for(const p of ps)sum+=nearest(p,qs);return sum/ps.length;}
 function fitScore(train,model,coverage){const forward=meanNearest(train,model);const back=model.map(p=>nearest(p,train)).sort((a,b)=>a-b);const count=Math.max(1,Math.ceil(back.length*coverage));let reverse=0;for(let i=0;i<count;i++)reverse+=back[i];return forward+.45*reverse/count;}
 export const FIT_SETTINGS=Object.freeze({angleStep:15,complexityWeight:.00004,maxHoldoutRms:.08,maxScore:.0045,minCoverage:.38,coverageDistance:.11,minGap:.00012,trainFraction:.8});
-export function fit(obs){validateObservation(obs);const train=obs.points.filter((_,i)=>i%5!==0),holdout=obs.points.filter((_,i)=>i%5===0);const coverage=obs.kind==='schematic'?Math.max(.3,1-obs.parameters.missing/100):.6;let ranks=[];
- for(const candidate of cache){let best=null;for(let angle=0;angle<360;angle+=FIT_SETTINGS.angleStep){const points=candidate.points.map(p=>rotate(p,angle*Math.PI/180)),score=fitScore(train,points,coverage)+FIT_SETTINGS.complexityWeight*candidate.complexity;if(!best||score<best.score)best={id:candidate.id,angle,score,points};}ranks.push(best);}
+export function fit(obs,version=VERSION){validateObservation(obs);if(![VERSION,LEGACY].includes(version))throw new Error('Unsupported fit version');const bank=version===LEGACY?cache.slice(0,LEGACY_CANDIDATES.length):cache;const train=obs.points.filter((_,i)=>i%5!==0),holdout=obs.points.filter((_,i)=>i%5===0);const coverage=obs.kind==='schematic'?Math.max(.3,1-obs.parameters.missing/100):.6;let ranks=[];
+ for(const candidate of bank){let best=null;for(let angle=0;angle<360;angle+=FIT_SETTINGS.angleStep){const points=candidate.points.map(p=>rotate(p,angle*Math.PI/180)),score=fitScore(train,points,coverage)+FIT_SETTINGS.complexityWeight*candidate.complexity;if(!best||score<best.score)best={id:candidate.id,angle,score,points};}ranks.push(best);}
  ranks.sort((a,b)=>a.score-b.score||(a.id<b.id?-1:1));const best=ranks[0],runner=ranks[1];const holdoutRms=Math.sqrt(meanNearest(holdout,best.points)),modelCoverage=best.points.filter(p=>nearest(p,obs.points)<=FIT_SETTINGS.coverageDistance**2).length/best.points.length,gap=runner.score-best.score;
- const supported=quant(best.score)<=FIT_SETTINGS.maxScore&&quant(holdoutRms)<=FIT_SETTINGS.maxHoldoutRms&&quant(modelCoverage)>=FIT_SETTINGS.minCoverage&&quant(gap)>=FIT_SETTINGS.minGap;
- return {supported,best:best.id,angle:best.angle,score:quant(best.score),holdoutRms:quant(holdoutRms),modelCoverage:quant(modelCoverage),gap:quant(gap),trainCount:train.length,holdoutCount:holdout.length,candidateCount:cache.length,rankings:ranks.slice(0,5).map(x=>({id:x.id,angle:x.angle,score:quant(x.score)}))};
+ const rasterNeedsBits=version===VERSION&&best.id.startsWith('grid:');
+ const supported=!rasterNeedsBits&&quant(best.score)<=FIT_SETTINGS.maxScore&&quant(holdoutRms)<=FIT_SETTINGS.maxHoldoutRms&&quant(modelCoverage)>=FIT_SETTINGS.minCoverage&&quant(gap)>=FIT_SETTINGS.minGap;
+ return {supported,...(version===VERSION?{abstentionReason:rasterNeedsBits?'Raster identity requires explicit bit comparison':supported?null:'Insufficient fit, coverage or model separation'}:{}),best:best.id,angle:best.angle,score:quant(best.score),holdoutRms:quant(holdoutRms),modelCoverage:quant(modelCoverage),gap:quant(gap),trainCount:train.length,holdoutCount:holdout.length,candidateCount:bank.length,rankings:ranks.slice(0,5).map(x=>({id:x.id,angle:x.angle,score:quant(x.score)}))};
 }
 // Exact toy elliptic curve over F19: y²=x³+2, generator G=(4,3), order 13.
 export const TOY={p:19,a:0,b:2,g:[4,3],n:13};
@@ -62,5 +67,15 @@ const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
 export function sha256Fallback(s){const data=new TextEncoder().encode(s);if(data.length>1000000)throw new Error('Evidence hash input too large');const size=Math.ceil((data.length+9)/64)*64,padded=new Uint8Array(size);padded.set(data);padded[data.length]=128;const view=new DataView(padded.buffer);view.setUint32(size-4,data.length*8);const state=Uint32Array.from([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]),w=new Uint32Array(64);for(let o=0;o<size;o+=64){for(let i=0;i<16;i++)w[i]=view.getUint32(o+4*i);for(let i=16;i<64;i++){const a=w[i-15],b=w[i-2];w[i]=(w[i-16]+(rotr(a,7)^rotr(a,18)^(a>>>3))+w[i-7]+(rotr(b,17)^rotr(b,19)^(b>>>10)))>>>0;}let [a,b,c,d,e,f,g,h]=state;for(let i=0;i<64;i++){const t1=(h+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^(~e&g))+SHA_K[i]+w[i])>>>0,t2=((rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b)^(a&c)^(b&c)))>>>0;[a,b,c,d,e,f,g,h]=[(t1+t2)>>>0,a,b,c,(d+t1)>>>0,e,f,g];}for(const [i,x] of [a,b,c,d,e,f,g,h].entries())state[i]=(state[i]+x)>>>0;}return Array.from(state,x=>x.toString(16).padStart(8,'0')).join('');}
 export async function sha256(s){if(!globalThis.crypto?.subtle)return sha256Fallback(s);return Array.from(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),x=>x.toString(16).padStart(2,'0')).join('');}
 export async function identity(descriptor){const digest=await sha256('ECAI-CROP-DESCRIPTOR-v1\n'+canonical(descriptor));return {method:'SHA256/nonzero scalar/secp256k1 compressed point',digest,point:secpMultiply(1n+BigInt('0x'+digest)%(N-1n))};}
-export async function receipt(observation,result=fit(observation)){validateObservation(observation);const descriptor=result.supported?{version:VERSION,model:result.best}:null;const content={version:VERSION,observation,settings:FIT_SETTINGS,fit:result,descriptor,identity:descriptor?await identity(descriptor):null,toyChecks:toyOrbit(5).checks};return {...content,evidenceSha256:await sha256('ECAI-CROP-EVIDENCE-v1\n'+canonical(content))};}
-export async function replay(r){if(!r||r.version!==VERSION)throw new Error('Unsupported receipt');const expected=await receipt(r.observation);return canonical(expected)===canonical(r);}
+export async function receipt(observation,result=fit(observation),version=VERSION){validateObservation(observation);if(![VERSION,LEGACY].includes(version))throw new Error('Unsupported receipt');if(version===LEGACY&&observation.kind==='schematic'&&!LEGACY_CASES.some(c=>c.id===observation.id))throw new Error('Case not in legacy atlas');const descriptor=result.supported?{version,model:result.best}:null;const content={version,observation,settings:FIT_SETTINGS,fit:result,descriptor,identity:descriptor?await identity(descriptor):null,toyChecks:toyOrbit(5).checks};if(version===VERSION){const c=CASES.find(x=>x.id===observation.id);content.provenance=c?{catalogDate:ATLAS_DATE,caseId:c.id,source:c.source,status:c.status,model:c.model,note:c.note,study:c.study??null,dataSource:c.dataSource??null}:{status:'Local trace; unverified origin'};}return {...content,evidenceSha256:await sha256('ECAI-CROP-EVIDENCE-v1\n'+canonical(content))};}
+export async function replay(r){if(!r||![VERSION,LEGACY].includes(r.version))throw new Error('Unsupported receipt');const expected=await receipt(r.observation,fit(r.observation,r.version),r.version);return canonical(expected)===canonical(r);}
+
+// Code evidence is independent of shape fitting. A valid decode is not evidence of authorship.
+export async function decoderReceipt(caseId,input,width=23){
+ const c=CASES.find(c=>c.id===caseId),d=DECODERS[c?.decoder];
+ if(!c||!d)throw new Error('No decoder for case');
+ const mode=d.mode,w=mode==='matrix'?width:null,result=decode(mode,input,w);
+ const content={version:'crop-code-v1',caseId,mode,input,width:w,result,provenance:{catalogDate:ATLAS_DATE,source:c.source,dataSource:c.dataSource??null,status:input===d.input?'Bundled reference or reported transcription':'User-supplied transcription; unverified',note:d.note}};
+ return {...content,evidenceSha256:await sha256('ECAI-CROP-CODE-v1\n'+canonical(content))};
+}
+export async function replayDecoder(r){if(!r||r.version!=='crop-code-v1')throw new Error('Unsupported decoder receipt');return canonical(await decoderReceipt(r.caseId,r.input,r.width))===canonical(r);}

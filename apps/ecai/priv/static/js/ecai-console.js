@@ -5,7 +5,7 @@ import {initFoodRescue} from "/static/js/ecai-food-rescue.js?v=food-rescue-v1";
 import {initPaymentGuard} from "/static/js/ecai-payment-guard.js?v=payment-guard-v1";
 // ENERGYFLEX_PUBLIC_V1
 import {initSensorFusion} from "/static/js/ecai-sensor-fusion.js?v=fusion-nav-v1";
-import {initCropLab} from "/static/js/ecai-crop-lab.mjs?v=crop-v1";
+import {initCropLab} from "/static/js/ecai-crop-lab.mjs?v=crop-v2";
 import {initEnergyFlex} from "/static/js/ecai-energyflex.js?v=energyflex-v1";
 import {initSupplyChain, isPublicSupplyChainRequest} from "/static/js/ecai-supply-chain.js?v=recovery-lab-public-v2";
 import {mountAgentWorkspace} from "/ecai/agent-assets/js/agent-workspace.js";
