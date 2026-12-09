@@ -3,6 +3,7 @@
 #include "gtknode4_motion.h"
 
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,20 @@ typedef struct {
   GtkEventController *pointer_scroll;
   guint pointer_button;
   gboolean pointer_events;
+  GtkEventController *chat_keys;
+  GtkAdjustment *chat_adjustment;
+  gboolean submit_on_enter;
+  gboolean chat_shortcuts;
+  gboolean chat_preedit;
+  guint chat_pressed_key;
+  gboolean follow_bottom;
+  gboolean chat_bottom_pinned;
+  gboolean chat_scroll_force;
+  gboolean chat_scroll_restore;
+  double chat_scroll_value;
+  gboolean chat_scroll_applying;
+  guint chat_scroll_tick;
+  guint chat_scroll_frames;
 } Gn4Widget;
 
 typedef struct {
@@ -76,6 +91,8 @@ typedef struct {
   char *source_id;
   char *hscroll;
   char *vscroll;
+  char *markup;
+  char *clipboard_text;
   char **items;
   int item_count;
   gboolean has_items;
@@ -85,6 +102,20 @@ typedef struct {
   gboolean enabled;
   gboolean has_editable;
   gboolean editable;
+  gboolean has_secret;
+  gboolean secret;
+  gboolean has_selectable;
+  gboolean selectable;
+  gboolean has_submit_on_enter;
+  gboolean submit_on_enter;
+  gboolean has_chat_shortcuts;
+  gboolean chat_shortcuts;
+  gboolean has_scroll_end;
+  gboolean scroll_end;
+  gboolean has_follow_bottom;
+  gboolean follow_bottom;
+  gboolean has_scroll_value;
+  double scroll_value;
   gboolean has_shown;
   gboolean shown;
   gboolean has_focus;
@@ -143,9 +174,13 @@ static char *gn4_strdup(const char *value) {
   return value ? g_strdup(value) : NULL;
 }
 
+static void gn4_chat_disconnect(Gn4Widget *entry);
+
 static void gn4_disconnect_widget_signals(Gn4Widget *entry) {
   if (!entry)
     return;
+
+  gn4_chat_disconnect(entry);
 
   GtkEventController *controllers[] = {
       entry->pointer_drag, entry->pointer_click, entry->pointer_scroll};
@@ -219,6 +254,8 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->source_id);
   g_free(opts->hscroll);
   g_free(opts->vscroll);
+  g_free(opts->markup);
+  g_free(opts->clipboard_text);
   for (i = 0; i < opts->item_count; i++)
     g_free(opts->items[i]);
   g_free(opts->items);
@@ -357,6 +394,8 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("source_id", source_id)
     GN4_STRING_OPTION("hscroll", hscroll)
     GN4_STRING_OPTION("vscroll", vscroll)
+    GN4_STRING_OPTION("markup", markup)
+    GN4_STRING_OPTION("clipboard_text", clipboard_text)
 
 #undef GN4_STRING_OPTION
 
@@ -381,6 +420,12 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
 
     GN4_BOOL_OPTION("enabled", has_enabled, enabled)
     GN4_BOOL_OPTION("editable", has_editable, editable)
+    GN4_BOOL_OPTION("secret", has_secret, secret)
+    GN4_BOOL_OPTION("selectable", has_selectable, selectable)
+    GN4_BOOL_OPTION("submit_on_enter", has_submit_on_enter, submit_on_enter)
+    GN4_BOOL_OPTION("chat_shortcuts", has_chat_shortcuts, chat_shortcuts)
+    GN4_BOOL_OPTION("scroll_end", has_scroll_end, scroll_end)
+    GN4_BOOL_OPTION("follow_bottom", has_follow_bottom, follow_bottom)
     GN4_BOOL_OPTION("shown", has_shown, shown)
     GN4_BOOL_OPTION("focus", has_focus, focus)
     GN4_BOOL_OPTION("pointer_events", has_pointer_events, pointer_events)
@@ -408,6 +453,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     }
 
     GN4_NUMBER_OPTION("value", has_value, value)
+    GN4_NUMBER_OPTION("scroll_value", has_scroll_value, scroll_value)
     GN4_NUMBER_OPTION("min", has_min, min)
     GN4_NUMBER_OPTION("max", has_max, max)
     GN4_NUMBER_OPTION("step", has_step, step)
@@ -698,6 +744,7 @@ static void gn4_on_button_clicked(GtkButton *button, gpointer user_data) {
 }
 
 #include "erm_voice_notes_keys.h"
+#include "gtknode4_chat.h"
 
 static void gn4_on_entry_activate(GtkEntry *widget, gpointer user_data) {
   Gn4Widget *entry = user_data;
@@ -705,7 +752,10 @@ static void gn4_on_entry_activate(GtkEntry *widget, gpointer user_data) {
   ei_x_buff event;
   if (entry->suppress_events)
     return;
-  text = gtk_editable_get_text(GTK_EDITABLE(widget));
+  /* Secret fields must not put credentials in gtkgs event history. The
+   * owning UI reads them explicitly, then clears the native entry. */
+  text = gtk_entry_get_visibility(widget)
+             ? gtk_editable_get_text(GTK_EDITABLE(widget)) : "";
   gn4_event_begin(entry, &event, "activate", 2);
   ei_x_encode_atom(&event, "key");
   ei_x_encode_atom(&event, "return");
@@ -1130,6 +1180,28 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   int width = -1;
   int height = -1;
   int i;
+  PangoAttrList *markup_attributes = NULL;
+  char *markup_text = NULL;
+  GError *markup_error = NULL;
+
+  /* Validate markup and chat option target types before mutating widgets.
+   * pango_parse_markup does not permit HTML links, scripts or resources. */
+  if ((opts->has_selectable && !GTK_IS_LABEL(target)) ||
+      (opts->has_submit_on_enter && !GTK_IS_TEXT_VIEW(target)) ||
+      (opts->has_chat_shortcuts && !GTK_IS_WINDOW(widget)) ||
+      (opts->has_secret && !GTK_IS_ENTRY(target)) ||
+      ((opts->has_follow_bottom || opts->has_scroll_end || opts->has_scroll_value) &&
+       !GTK_IS_SCROLLED_WINDOW(widget)) ||
+      (opts->has_scroll_value && !isfinite(opts->scroll_value)) ||
+      (opts->clipboard_text && !g_utf8_validate(opts->clipboard_text, -1, NULL)))
+    return FALSE;
+  if (opts->markup &&
+      (!GTK_IS_LABEL(target) ||
+       !pango_parse_markup(opts->markup, -1, 0, &markup_attributes,
+                           &markup_text, NULL, &markup_error))) {
+    g_clear_error(&markup_error);
+    return FALSE;
+  }
 
   entry->suppress_events = TRUE;
 
@@ -1165,13 +1237,16 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if (opts->label) {
     if (GTK_IS_BUTTON(target))
       gtk_button_set_label(GTK_BUTTON(target), opts->label);
-    else if (GTK_IS_LABEL(target))
+    else if (GTK_IS_LABEL(target)) {
       gtk_label_set_text(GTK_LABEL(target), opts->label);
+      gtk_label_set_attributes(GTK_LABEL(target), NULL);
+    }
   }
   if (opts->text) {
-    if (GTK_IS_LABEL(target))
+    if (GTK_IS_LABEL(target)) {
       gtk_label_set_text(GTK_LABEL(target), opts->text);
-    else if (GTK_IS_EDITABLE(target))
+      gtk_label_set_attributes(GTK_LABEL(target), NULL);
+    } else if (GTK_IS_EDITABLE(target))
       gtk_editable_set_text(GTK_EDITABLE(target), opts->text);
     else if (GTK_IS_TEXT_VIEW(target))
       gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(target)),
@@ -1180,6 +1255,48 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
       gtk_picture_set_filename(GTK_PICTURE(target),
                                opts->text[0] ? opts->text : NULL);
   }
+  if (opts->markup) {
+    gtk_label_set_text(GTK_LABEL(target), markup_text);
+    gtk_label_set_attributes(GTK_LABEL(target), markup_attributes);
+    pango_attr_list_unref(markup_attributes);
+    g_free(markup_text);
+  }
+  if (opts->has_selectable)
+    gtk_label_set_selectable(GTK_LABEL(target), opts->selectable);
+  if (opts->has_secret) {
+    gtk_entry_set_visibility(GTK_ENTRY(target), !opts->secret);
+    gtk_entry_set_input_purpose(GTK_ENTRY(target), opts->secret
+        ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM);
+  }
+  if (opts->has_submit_on_enter) {
+    entry->submit_on_enter = opts->submit_on_enter;
+    gn4_chat_install_keys(entry);
+  }
+  if (opts->has_chat_shortcuts) {
+    entry->chat_shortcuts = opts->chat_shortcuts;
+    gn4_chat_install_keys(entry);
+  }
+  if (opts->has_follow_bottom || opts->has_scroll_end || opts->has_scroll_value) {
+    gn4_chat_install_scroll(entry);
+    if (opts->has_follow_bottom) {
+      entry->follow_bottom = opts->follow_bottom;
+      entry->chat_bottom_pinned = gn4_chat_near_bottom(entry->chat_adjustment);
+    }
+    if (opts->has_scroll_end && opts->scroll_end) {
+      entry->chat_scroll_restore = FALSE;
+      entry->chat_scroll_force = TRUE;
+      entry->chat_bottom_pinned = TRUE;
+      gn4_chat_queue_scroll(entry);
+    }
+    if (opts->has_scroll_value) {
+      entry->chat_scroll_restore = TRUE;
+      entry->chat_scroll_value = opts->scroll_value;
+      entry->chat_scroll_force = FALSE;
+      gn4_chat_queue_scroll(entry);
+    }
+  }
+  if (opts->clipboard_text)
+    gdk_clipboard_set_text(gtk_widget_get_clipboard(widget), opts->clipboard_text);
   if (opts->title && GTK_IS_WINDOW(widget))
     gtk_window_set_title(GTK_WINDOW(widget), opts->title);
   if (GTK_IS_WINDOW(widget) &&
@@ -1243,9 +1360,12 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if (opts->has_homogeneous && GTK_IS_BOX(target))
     gtk_box_set_homogeneous(GTK_BOX(target), opts->homogeneous);
   if (opts->has_wrap) {
-    if (GTK_IS_LABEL(target))
+    if (GTK_IS_LABEL(target)) {
       gtk_label_set_wrap(GTK_LABEL(target), opts->wrap);
-    else if (GTK_IS_TEXT_VIEW(target))
+      /* Long URLs and identifiers must not force transcript width beyond
+       * its viewport. Match the editor's word/character wrapping policy. */
+      gtk_label_set_wrap_mode(GTK_LABEL(target), PANGO_WRAP_WORD_CHAR);
+    } else if (GTK_IS_TEXT_VIEW(target))
       gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(target),
           opts->wrap ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
   }
@@ -1679,6 +1799,22 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
     gn4_send_reply_ok_bool(st, ref, gtk_text_view_get_editable(GTK_TEXT_VIEW(target)));
   } else if (strcmp(key, "editable") == 0 && GTK_IS_EDITABLE(target)) {
     gn4_send_reply_ok_bool(st, ref, gtk_editable_get_editable(GTK_EDITABLE(target)));
+  } else if (strcmp(key, "secret") == 0 && GTK_IS_ENTRY(target)) {
+    gn4_send_reply_ok_bool(st, ref, !gtk_entry_get_visibility(GTK_ENTRY(target)));
+  } else if (strcmp(key, "selectable") == 0 && GTK_IS_LABEL(target)) {
+    gn4_send_reply_ok_bool(st, ref, gtk_label_get_selectable(GTK_LABEL(target)));
+  } else if (strcmp(key, "submit_on_enter") == 0 && GTK_IS_TEXT_VIEW(target)) {
+    gn4_send_reply_ok_bool(st, ref, entry->submit_on_enter);
+  } else if (strcmp(key, "chat_shortcuts") == 0 && GTK_IS_WINDOW(widget)) {
+    gn4_send_reply_ok_bool(st, ref, entry->chat_shortcuts);
+  } else if (strcmp(key, "follow_bottom") == 0 && GTK_IS_SCROLLED_WINDOW(widget)) {
+    gn4_send_reply_ok_bool(st, ref, entry->follow_bottom);
+  } else if (strcmp(key, "scroll_value") == 0 && GTK_IS_SCROLLED_WINDOW(widget)) {
+    gn4_send_reply_ok_double(st, ref, gtk_adjustment_get_value(
+        gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget))));
+  } else if (strcmp(key, "scroll_at_end") == 0 && GTK_IS_SCROLLED_WINDOW(widget)) {
+    gn4_send_reply_ok_bool(st, ref, gn4_chat_near_bottom(
+        gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget))));
   } else if ((strcmp(key, "hscroll") == 0 || strcmp(key, "vscroll") == 0) &&
              GTK_IS_SCROLLED_WINDOW(widget)) {
     GtkPolicyType horizontal, vertical;
@@ -2188,7 +2324,9 @@ gboolean gn4_send_hello(Gn4State *st) {
   ei_x_encode_tuple_header(&hello, 2);
   ei_x_encode_atom(&hello, st->register_name);
   ei_x_encode_atom(&hello, st->node_name);
-  ei_x_encode_map_header(&hello, 9);
+  ei_x_encode_map_header(&hello, 10);
+  ei_x_encode_atom(&hello, "chat_ui");
+  ei_x_encode_long(&hello, 1);
   ei_x_encode_atom(&hello, "motion"); ei_x_encode_long(&hello, 1);
   ei_x_encode_atom(&hello, "protocol");
   ei_x_encode_long(&hello, GN4_PROTOCOL_VERSION);

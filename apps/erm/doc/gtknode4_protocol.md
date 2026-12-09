@@ -77,9 +77,10 @@ window, box, button, label, entry, text_view, list_view, scale,
 picture, scrolled_box, map (when built with libshumate)
 ```
 
-A `window` native object owns an implicit root `GtkBox`; children whose parent
-is the window ID are appended to that box. A `box` maps to `GtkBox`. This keeps
-the GS hierarchy stable while avoiding GTK4's removed generic-container API.
+A `window` accepts one immediate native child. Create a root logical `frame`
+under the window and append the remaining layout below it. A `box` maps to
+`GtkBox`. This keeps the GS hierarchy stable while avoiding GTK4's removed
+generic-container API.
 Child layout keys such as `expand`, `border`, and `align` are interpreted when
 the child is attached to its parent.
 
@@ -103,6 +104,58 @@ boolean also applies to editors (`true` uses word/character wrapping, `false`
 uses no wrapping). Native reads support editor `text` and `editable`, and
 scrolled `hscroll`/`vscroll` return the policy atoms above. These options require
 rebuilding the native executable as well as loading the Erlang changes.
+
+### Chat UI capability
+
+Native builds supporting ERM Chat advertise `chat_ui => 1` in the hello
+capability map. These options are opt-in; existing ERM applications retain
+their current behavior. Rebuild `c_src/gtknode4` and restart the GTK session
+before starting a client which requires this capability.
+
+| Logical widget | Option | Behavior |
+| --- | --- | --- |
+| `editor` | `{submit_on_enter, true}` | Bare Return or keypad Enter submits the current UTF-8 text. Shift+Enter and other modified Return keys retain normal editing behavior. |
+| `window` | `{chat_shortcuts, true}` | Ctrl+N emits `new_chat`; Ctrl+L emits `focus_composer`; Escape emits `escape`. |
+| `label` | `{selectable, true}` | Enables native selection and copying. |
+| `label` | `{markup, PangoText}` | Validates Pango markup before applying it. Plain `label`/`text` updates clear the previous markup attributes. |
+| `entry` | `{secret, true}` | Masks the text and sets the native input purpose to password. Activation events omit its text. |
+| Any widget | `{clipboard_text, Text}` | Writes UTF-8 text to the widget display's clipboard. |
+| `scrolled` or `listbox` | `{scroll_end, true}` | Moves to the end after the next layout/frame cycle. This is a one-shot action. |
+| `scrolled` or `listbox` | `{scroll_value, Number}` | Restores a vertical scroll position after layout, clamped to the current range. Overrides `scroll_end` in the same update. |
+| `scrolled` or `listbox` | `{follow_bottom, true}` | Follows appended content while the view is within 24 pixels of the bottom. Scrolling up releases the follow behavior; returning to the bottom resumes it. |
+
+The canonical editor event is:
+
+```erlang
+{gtkgs, ComposerNameOrRef, keypress, Data, ['Return', Text]}.
+```
+
+Window shortcut events use the same shape, with `new_chat`, `focus_composer`
+or `escape` as the key and `<<>>` as text. Held keys do not repeatedly submit.
+While a text view has active input-method preedit text, Return and window
+shortcuts are left to GTK so confirming/cancelling a composition does not send
+a message. The owner decides what Escape means; ERM Chat stops waiting for a
+synchronous request and does not claim server-side cancellation.
+
+`markup` is formatted text only. It is parsed using `pango_parse_markup`,
+without HTML links or external resources. Escape model/user text and generate
+only supported Pango tags in the Erlang renderer. Invalid markup or a chat
+option applied to the wrong widget type rejects configuration with
+`{error, config_failed}`. For creation the error is `{error, create_failed}`.
+
+Reads support `selectable`, `secret`, `submit_on_enter`, `chat_shortcuts` and
+`follow_bottom` on the respective widget types. Scrolled objects also expose
+`scroll_value` (number) and `scroll_at_end` (boolean, within 24 pixels). Read
+these before replacing transcript widgets, then restore `scroll_value` when
+the reader was above the bottom; use `scroll_end` when they were at the end.
+`text` on a markup label
+returns its displayed plain text. Do not prefill secret fields through GTKGS
+options or diagnostics: the owning UI reads `text` explicitly on submission,
+clears the entry immediately, and keeps credentials out of saved settings.
+
+The scroll callbacks and keyboard controllers are disconnected before native
+widget state is released, including when a window is closed with pending
+scroll work.
 
 When gtknode4 is built with libshumate, `map` maps to `ShumateSimpleMap` and
 the hello capability map includes `libshumate => true`. Its canonical map

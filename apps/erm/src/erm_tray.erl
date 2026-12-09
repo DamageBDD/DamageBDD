@@ -74,6 +74,7 @@ do_init(Opts) ->
 
     Menu0 = proplists:get_value(menu, Opts, [
         {submenu, {apps, "Apps"}, [
+            {open_ecai_chat, "ECAI Chat"},
             {{app_start, erm}, "Start ERM"},
             {{app_stop, erm}, "Stop ERM"},
             {{app_start, damage}, "Start Damage"},
@@ -172,6 +173,7 @@ create_popup() ->
 
 default_menu() ->
     [
+        {open_ecai_chat, "ECAI Chat"},
         {open_dashboard, "Open Dashboard"},
         sep,
         {quit, "Quit"}
@@ -197,6 +199,15 @@ build_menu_items(Menu, [{IdTerm, Label} | Rest]) ->
     wxMenu:append(Menu, Id, Label, ""),
     build_menu_items(Menu, Rest).
 
+dispatch_menu(open_ecai_chat, _S) ->
+    _ = spawn(fun() ->
+        case erm_chat:show() of
+            ok -> ok;
+            {ok, _} -> ok;
+            _ -> ?LOG_WARNING("ECAI Chat could not open; check the GTK session", [])
+        end
+    end),
+    ok;
 dispatch_menu({app_start, App}, _S) ->
     maybe_start_app(App),
     notify("ERM Tray", io_lib:format("Started ~p", [App]));

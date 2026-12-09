@@ -44,6 +44,11 @@ get_favourites() ->
 get_apps() ->
     [
         #{
+            module => erm_chat,
+            icon => create_bitmap("ECAI Chat"),
+            label => "ECAI Chat"
+        },
+        #{
             module => erm_dose,
             icon => create_bitmap("Dose"),
             label => "dose"
@@ -122,6 +127,7 @@ show() ->
 show(AppModule) ->
     case erm_otp_compat:catch_value(fun() -> AppModule:show() end) of
         ok -> ok;
+        {ok, Pid} when is_pid(Pid) -> ok;
         Res -> ?LOG_ERROR("Error: Unable to show app ~p ~p~n", [AppModule, Res])
     end.
 
