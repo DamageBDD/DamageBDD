@@ -16,6 +16,18 @@ recording or replaces playback.
 
 ## Install
 
+For an installation already containing the rebased DJ redesign, apply the
+incremental autoscan fix from the repository root, then rebuild and restart ERM:
+
+```sh
+git apply --check ~/Downloads/erm-dj-autoscan-fix.patch
+git apply ~/Downloads/erm-dj-autoscan-fix.patch
+rebar3 compile
+```
+
+The commands and baseline details below describe the original DJ installation.
+Do not reapply that original replacement over an already patched tree.
+
 This replacement patch is rebased onto the supplied
 `erm_mpv(20261209-121442).erl`, SHA-256
 `6aba21699d3b4c6b0c94dd96d79cffdc87f785b6b71b4cc2478f62a1706b5718`.
@@ -42,10 +54,10 @@ rebar3 compile
 Use your usual ERM build/restart procedure if running the separate desktop
 release. Rebuild all ERM modules and restart the ERM application because the
 shared track record gained optional title/BPM fields. Old persisted playlist
-maps remain readable. Rescan once to populate those new fields:
+maps remain readable. The playlist now scans and refreshes metadata automatically
+on startup, including restored nonempty queues:
 
 ```erlang
-playlist:rescan_all().
 erm_mpv:set_layout(listening).
 erm_mpv:set_theme("listening").
 erm_mpv:show().
@@ -74,8 +86,10 @@ Examples:
 - `Faster`, `slower`, `next`, `pause`, `stop`, `volume 35`
 
 Playback requires matching recordings in the available catalogue. An artist
-request does not download that artist's discography. An empty playlist is
-indexed from ERM's configured media folders on the first selection request.
+request does not download that artist's discography. The playlist scans in the
+background at startup and every 60 seconds, merging saved source folders with
+ERM's current configured folders. Selection waits for the current scan before
+filtering, including when a saved queue already contains tracks.
 The existing fallback folders are Music, Videos and Downloads; DJ candidates
 are limited to local audio files and the ECDJ cache.
 
@@ -87,6 +101,43 @@ read with bounded ffprobe execution during playlist indexing. Decimal tag
 precision is preserved during filtering. Tempo is metadata, not an inferred
 beat analysis; existing cache entries without BPM cannot satisfy a tempo filter.
 
+## Automatic scanning and diagnostics
+
+The background scanner keeps playback reads responsive and preserves queue order,
+current position, likes and CIDs. Concurrent requests share one scan. Structural
+queue changes cancel older scan results. Unchanged files with successfully read
+metadata, including files with no genre/BPM tags, reuse persisted scan fingerprints
+instead of launching ffprobe again every minute. File or probe changes cause a
+refresh. Temporarily unavailable folders and existing queue entries are retained;
+the DJ excludes missing files when matching and rechecks them before playback.
+
+`playlist_scan_interval_ms` defaults to 60000 and accepts integers from 1000.
+`false` disables periodic scans; startup and request-triggered checks still run.
+`playlist:rescan_all/0` requests an immediate scan and shares any scan already in
+progress. A scan reads embedded metadata; it does not infer missing genre or BPM.
+
+To identify the exact remaining blockage on the running desktop:
+
+```erlang
+playlist:scan_status().
+erm_dj_match:diagnostics().
+erm_dj_session:status().
+```
+
+Scan status includes phase, source folders, unavailable folders, discovered and
+processed counts, ffprobe availability, probe failures and the last error. Matching
+diagnostics count playable audio tracks and populated genre/BPM tags. A failed
+request retains its filters and metadata counts in the session's `last_error`.
+The UI distinguishes unavailable folders, missing ffprobe, failed tag reads,
+missing requested metadata and a genuine no-match result. Existing cache licence
+checks and strict artist/genre/tempo constraints still apply.
+
+Folder traversal stops directory symlink cycles. Shared ffprobe execution uses
+literal arguments, a two-second deadline and bounded output; cancelling a scan
+also terminates its active probe. The first scan of a large collection may exceed
+the DJ's `match_timeout_ms`; scanning continues and can be inspected using the
+calls above before retrying the request.
+
 ## Configuration
 
 Merge these entries into the existing ERM configuration and substitute actual
@@ -97,6 +148,7 @@ paths. Do not replace unrelated application settings:
     {erm_mpv_layout, listening},
     {erm_mpv_theme, "listening"},
     {media_dirs, ["/home/USER/Music"]},
+    {playlist_scan_interval_ms, 60000},
     {dj_session, #{
         llm_enabled => true,
         model => <<"qwen3:1.7b">>,
@@ -166,6 +218,13 @@ erm_mpv:set_layout(classic). % optional legacy view
 ```
 
 ## Verification
+
+The autoscan update passes 93 isolated tests on OTP 27, including the real ECAI
+ranker, scanner startup/periodic discovery, stale nonempty queues, source changes,
+probe caching and failures, cancellation/crash cleanup, autoplay, session messages
+and the existing UI/voice/intent suites. Changed production modules compile with
+warnings as errors. Unix socket fixtures remain skipped on this restricted host;
+full desktop/audio and full umbrella build checks need the running installation.
 
 With Erlang/EUnit and the umbrella dependencies available:
 

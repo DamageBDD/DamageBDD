@@ -1,6 +1,6 @@
 -module(erm_dj_session_fixture).
 -compile({no_auto_import,[get/1]}).
--export([reset/0,set/2,get/1,plan/2,recommend/3,play/1,ensure_started/0,command/3,capture/2,ipc_path/0]).
+-export([reset/0,set/2,get/1,plan/2,recommend/3,recommend/4,play/1,ensure_started/0,command/3,capture/2,ipc_path/0]).
 reset()->
     ets:new(?MODULE,[named_table,public,set]),
     lists:foreach(fun({K,V})->set(K,V) end,
@@ -13,10 +13,13 @@ plan(<<"pause">>,_)->{ok,#{action=>pause}};
 plan(<<"stop">>,_)->{ok,#{action=>stop}};
 plan(<<"bad">>,_)->{error,unclear_request};
 plan(T,_)->{ok,#{action=>select,context=>#{tags=>[T]}}}.
+recommend(C,Recent,N,Notify)->
+    Notify(scanning),R=recommend(C,Recent,N),Notify(matching),R.
 recommend(C,Recent,_)->
     timer:sleep(get(delay)),
     case get(missing) of
         true->{ok,[]};
+        {error,R}->{error,R};
         _->N=case Recent of [<<"a">>|_]-><<"b">>;_-><<"a">> end,
             {ok,[#{id=>N,path=><<"/music/",N/binary,".mp3">>,title=>N,
                 artist=><<"Artist">>,tags=>maps:get(tags,C,[]),bpm=>110}]}

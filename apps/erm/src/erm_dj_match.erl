@@ -2,17 +2,23 @@
 %% No model output becomes a path, URL, executable or fabricated recording.
 -module(erm_dj_match).
 -include("erm_playlist.hrl").
--export([recommend/3, play/1, candidates/0, matches/2, parse_bpm/1,
+-export([recommend/3, recommend/4, play/1, candidates/0, diagnostics/0, matches/2, parse_bpm/1,
          from_playlist/1, constrain/3]).
 
-recommend(Context, Recent, Limit) when is_map(Context), is_list(Recent),
-                                      is_integer(Limit), Limit > 0, Limit =< 100 ->
+recommend(Context, Recent, Limit) ->
+    recommend(Context, Recent, Limit, fun(_) -> ok end).
+
+recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent),
+        is_integer(Limit), Limit > 0, Limit =< 100, is_function(Progress,1) ->
     guarded(fun() ->
+        Progress(scanning),
         case candidates() of
-            {ok, []} -> {error, empty_library};
             {ok, Tracks} ->
+                Progress(matching),
                 case constrain(Tracks, Context, Recent) of
-                    [] -> {error, no_matching_tracks};
+                    [] ->
+                        Kind = case Tracks of [] -> empty_library; _ -> no_matching_tracks end,
+                        {error, {Kind, match_diagnostics(Tracks,Context)}};
                     Allowed ->
                         C = rank_context(Context, Recent),
                         rank(Allowed, C, Limit)
@@ -20,40 +26,61 @@ recommend(Context, Recent, Limit) when is_map(Context), is_list(Recent),
             Error -> Error
         end
     end);
-recommend(_, _, _) -> {error, invalid_music_request}.
+recommend(_, _, _, _) -> {error, invalid_music_request}.
 
 candidates() -> guarded(fun() ->
     case erm_dj:start() of
         {ok, _} ->
             case erm_dj:tracks() of
                 {ok, Cached} ->
-                    Opts = application:get_env(erm, dj, #{}),
-                    %% A cache row also appears in playlist after playback.
-                    %% Never route it around the cache's manifest/licence checks.
-                    CachePaths = [text(maps:get(local_path,T,<<>>)) || T <- Cached],
-                    Local = [from_playlist(T) || {_,T=#track{path=P}} <- local_rows(),
-                        local_audio(P), not lists:member(text(P), CachePaths),
-                        not in_cache(P, Opts)],
-                    Trusted = [cached(T) || T <- Cached,
-                                erm_dj_media:permitted(T, Opts) =:= ok],
-                    {ok, lists:sublist(Trusted ++ Local, 10000)};
+                    %% A restored queue is not proof of a current music index.
+                    %% Coalesce with the background scan and wait for metadata.
+                    %% Offline roots must not prevent usable explicit/cache rows
+                    %% from playing; scan_status retains the failure details.
+                    case playlist:ensure_scanned() of
+                        {ok,_} -> {ok, available_tracks(Cached)};
+                        {error,{no_media_dirs_available,_}} -> {ok, available_tracks(Cached)};
+                        Error -> Error
+                    end;
                 Error -> Error
             end;
         Error -> Error
     end
 end).
 
-local_rows() ->
-    case playlist:all() of
-        [] ->
-            %% Use ERM's configured/default library on the first request.
-            %% Loading the logical catalogue does not issue a playback command.
-            case playlist:load_default(keep_order) of
-                {ok,_} -> playlist:all();
-                _ -> []
-            end;
-        Rows -> Rows
-    end.
+available_tracks(Cached) ->
+    Opts = application:get_env(erm, dj, #{}),
+    %% Never route cached audio around its manifest/licence checks.
+    CachePaths = [text(maps:get(local_path,T,<<>>)) || T <- Cached],
+    Local = [from_playlist(T) || {_,T=#track{path=P}} <- playlist:all(),
+        local_audio(P), not lists:member(text(P), CachePaths), not in_cache(P, Opts)],
+    Trusted = [cached(T) || T <- Cached, erm_dj_media:permitted(T, Opts) =:= ok],
+    lists:sublist(Trusted ++ Local, 10000).
+
+%% Read-only inspection: never start the DJ, trigger a scan or change playback.
+diagnostics() -> guarded(fun() ->
+    Cached = case whereis(erm_dj) of
+        undefined -> [];
+        _ -> case erm_dj:tracks() of {ok,Ts} -> Ts; _ -> [] end
+    end,
+    catalogue_diagnostics(available_tracks(Cached))
+end).
+
+catalogue_diagnostics(Tracks) ->
+    #{audio_tracks => length(Tracks),
+      local_audio_tracks => length([T || T <- Tracks, maps:get(source,T) =:= playlist]),
+      genre_tagged => length([T || T <- Tracks, maps:get(tags,T,[]) =/= []]),
+      bpm_tagged => length([T || T <- Tracks, maps:is_key(bpm,T)]),
+      scan => playlist:scan_status()}.
+
+match_diagnostics(Tracks, Context) ->
+    BeforeTempo = [T || T <- Tracks, matches(T,maps:remove(tempo,Context))],
+    BeforeGenre = [T || T <- Tracks, matches(T,maps:remove(tags,Context))],
+    (catalogue_diagnostics(Tracks))#{request => maps:with([artist,tags,tempo],Context),
+        before_tempo => length(BeforeTempo),
+        before_genre => length(BeforeGenre),
+        bpm_tagged_before_tempo => length([T || T <- BeforeTempo,maps:is_key(bpm,T)]),
+        genre_tagged_before_genre => length([T || T <- BeforeGenre,maps:get(tags,T,[]) =/= []])}.
 
 from_playlist(#track{id=Id,path=P,title=Title,artist=Artist,genre=Genre,bpm=Bpm}) ->
     Fallback = filename:rootname(filename:basename(P)),

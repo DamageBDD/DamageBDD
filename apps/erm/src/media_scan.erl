@@ -7,12 +7,15 @@
 %%%-------------------------------------------------------------------
 -module(media_scan).
 
+-include_lib("kernel/include/file.hrl").
+
 -export([
     ensure_started/0,
     scan_and_index/1,
     discover/1,
     discover/2,
     is_media/1,
+    probe/2,
     normalize_path/1
 ]).
 
@@ -42,21 +45,44 @@ discover(Root0, Recurse) when Recurse =:= true; Recurse =:= false ->
     end.
 
 discover_dir(Dir, Recurse) ->
+    discover_dir(Dir, Recurse, #{}).
+
+discover_dir(Dir, Recurse, Ancestors) when map_size(Ancestors) < 256 ->
+    %% Follow ordinary directory symlinks, but stop cycles by identifying the
+    %% target directory. The depth bound also covers filesystems without stable
+    %% inode numbers. Track ancestors, not all visited directories, so aliases
+    %% remain usable and traversal order stays unchanged.
+    case file:read_file_info(Dir) of
+        {ok, #file_info{type = directory, major_device = Device,
+                       minor_device = Minor, inode = Inode}} ->
+            Key = case Inode of
+                N when is_integer(N), N > 0 -> {Device, Minor, Inode};
+                _ -> Dir
+            end,
+            case maps:is_key(Key, Ancestors) of
+                true -> [];
+                false -> discover_entries(Dir, Recurse, Ancestors#{Key => true})
+            end;
+        _ -> []
+    end;
+discover_dir(_Dir, _Recurse, _Ancestors) -> [].
+
+discover_entries(Dir, Recurse, Ancestors) ->
     case file:list_dir(Dir) of
         {ok, Entries0} ->
             %% file:list_dir/1 order is filesystem-dependent. Stable sorting
             %% keeps initial playlist population deterministic.
             Entries = lists:sort(Entries0),
             Paths = [filename:join(Dir, Entry) || Entry <- Entries],
-            lists:append([discover_entry(Path, Recurse) || Path <- Paths]);
+            lists:append([discover_entry(Path, Recurse, Ancestors) || Path <- Paths]);
         {error, _Reason} ->
             []
     end.
 
-discover_entry(Path, Recurse) ->
+discover_entry(Path, Recurse, Ancestors) ->
     case path_kind(Path) of
         directory when Recurse =:= true ->
-            discover_dir(Path, true);
+            discover_dir(Path, true, Ancestors);
         directory ->
             [];
         file ->
@@ -97,22 +123,92 @@ is_media(Path0) ->
     end.
 
 probe_kind(Path) ->
-    case run_probe(Path, "a:0") of
-        "audio" ->
-            audio;
-        _ ->
-            case run_probe(Path, "v:0") of
-                "video" -> video;
+    %% One bounded invocation covers every stream; uncommon extensions do not
+    %% trigger separate audio and video processes.
+    Args = ["-v", "quiet", "-protocol_whitelist", "file",
+            "-show_entries", "stream=codec_type", "-of", "csv=p=0", "-i", Path],
+    case probe(Args, 16384) of
+        {ok, Output} ->
+            Types = [string:trim(T) || T <- binary:split(Output, <<"\n">>, [global])],
+            case {lists:member(<<"audio">>, Types), lists:member(<<"video">>, Types)} of
+                {true, _} -> audio;
+                {_, true} -> video;
                 _ -> unknown
-            end
+            end;
+        {error, _} -> unknown
     end.
 
-run_probe(Path, Sel) ->
-    Cmd = io_lib:format(
-        "ffprobe -v error -select_streams ~s -show_entries stream=codec_type -of csv=p=0 -- ~ts",
-        [Sel, shell_quote(Path)]
-    ),
-    string:trim(os:cmd(lists:flatten(Cmd))).
+%% Shared with playlist metadata extraction. A separate port owner monitors its
+%% caller so killing a scan cannot leave a hung ffprobe process behind. Closing
+%% an Erlang port alone only closes its pipes; it does not terminate the child.
+probe(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
+    Caller = self(), Ref = make_ref(),
+    {Worker, Monitor} = spawn_monitor(fun() ->
+        CallerMonitor = monitor(process, Caller),
+        Result = run_probe(Args, MaxBytes, CallerMonitor),
+        Caller ! {Ref, Result}
+    end),
+    receive
+        {Ref, Result} -> demonitor(Monitor, [flush]), Result;
+        {'DOWN', Monitor, process, Worker, _Reason} -> {error, probe_start_failed}
+    end.
+
+run_probe(Args, MaxBytes, CallerMonitor) ->
+    case {os:find_executable("ffprobe"), os:find_executable("kill")} of
+        {false, _} -> {error, ffprobe_not_found};
+        {_, false} -> {error, probe_termination_unavailable};
+        {Ffprobe, Kill} ->
+            try open_port({spawn_executable, Ffprobe},
+                          [binary, exit_status, stderr_to_stdout, use_stdio,
+                           {args, Args}]) of
+                Port ->
+                    try
+                        probe_output(Port, erlang:monotonic_time(millisecond) + 2000,
+                                     <<>>, MaxBytes, CallerMonitor, Kill)
+                    after
+                        try port_close(Port) catch error:badarg -> ok end
+                    end
+            catch _:_ -> {error, probe_start_failed} end
+    end.
+
+probe_output(Port, Deadline, Output, MaxBytes, CallerMonitor, Kill) ->
+    Wait = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {data, Data}} when byte_size(Output) + byte_size(Data) =< MaxBytes ->
+            probe_output(Port, Deadline, <<Output/binary, Data/binary>>,
+                         MaxBytes, CallerMonitor, Kill);
+        {Port, {data, _}} ->
+            terminate_probe(Port, Kill), {error, output_limit};
+        {Port, {exit_status, 0}} -> {ok, Output};
+        {Port, {exit_status, Status}} -> {error, {exit_status, Status}};
+        {'DOWN', CallerMonitor, process, _Pid, _Reason} ->
+            terminate_probe(Port, Kill), {error, cancelled}
+    after Wait ->
+        terminate_probe(Port, Kill), {error, timeout}
+    end.
+
+terminate_probe(Port, Kill) ->
+    case erlang:port_info(Port, os_pid) of
+        {os_pid, Pid} when is_integer(Pid), Pid > 0 ->
+            %% Pid comes from the live owned port, never from a request or path.
+            %% ffprobe does not spawn subprocesses; kill its process directly.
+            try open_port({spawn_executable, Kill},
+                          [binary, exit_status, stderr_to_stdout, use_stdio,
+                           {args, ["-KILL", integer_to_list(Pid)]}]) of
+                Killer ->
+                    try await_termination(Killer, erlang:monotonic_time(millisecond) + 500)
+                    after try port_close(Killer) catch error:badarg -> ok end end
+            catch _:_ -> ok end;
+        _ -> ok
+    end.
+
+await_termination(Port, Deadline) ->
+    Wait = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {exit_status, _}} -> ok;
+        {Port, {data, _}} -> await_termination(Port, Deadline)
+    after Wait -> ok
+    end.
 
 %% ---------- Extension fallback ----------
 
@@ -256,11 +352,3 @@ path_kind(Path) ->
                 false -> other
             end
     end.
-
-shell_quote(Path) ->
-    L = normalize_path(Path),
-    [$' | shell_quote_chars(L)] ++ [$'].
-
-shell_quote_chars([]) -> [];
-shell_quote_chars([$' | Rest]) -> [$', $\\, $', $' | shell_quote_chars(Rest)];
-shell_quote_chars([Ch | Rest]) -> [Ch | shell_quote_chars(Rest)].

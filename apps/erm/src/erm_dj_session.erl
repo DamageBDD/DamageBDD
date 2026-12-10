@@ -90,6 +90,14 @@ handle_info({dj_result,Ref,Result},S=#{job:=#{ref:=Ref,kind:=K}})->
 handle_info({voice_phase,Ref,Phase},S=#{job:=#{ref:=Ref,kind:=voice}})->
     Message=case Phase of transcribing-><<"Understanding your request…">>;_-><<"Listening…">> end,
     {noreply,set_phase(case Phase of transcribing->transcribing;_->listening end,Message,S)};
+handle_info({match_phase,Ref,Phase},S=#{job:=#{ref:=Ref,kind:=match}})->
+    Message=case Phase of
+        scanning-><<"Checking your music library…">>;
+        _-><<"Choosing the next track…">>
+    end,
+    {noreply,set_phase(thinking,Message,S#{match_stage=>Phase})};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=match},match_stage:=scanning})->
+    {noreply,failed(music_scan_timeout,cancel_job(S))};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref}})->
     {noreply,failed(timeout,cancel_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon}})->
@@ -119,8 +127,15 @@ plan(T,S)->
         bounded(plan_timeout_ms,O,20000,1000,60000)).
 choose(S)->
     M=module(match_module,erm_dj_match,S),C=maps:get(context,S),Recent=maps:get(recent,S),
-    launch(match,fun(_,_) ->M:recommend(C,Recent,8) end,
-        set_phase(thinking,<<"Choosing the next track…">>,S#{enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false}),
+    launch(match,fun(Ref,Parent) ->
+        _=code:ensure_loaded(M),
+        case erlang:function_exported(M,recommend,4) of
+            true->M:recommend(C,Recent,8,fun(P)->Parent!{match_phase,Ref,P} end);
+            false->M:recommend(C,Recent,8)
+        end
+    end,
+        set_phase(thinking,<<"Checking your music library…">>,S#{enabled=>true,last_error=>undefined,
+            match_stage=>scanning,manual_pause=>false,eof_pending=>false}),
         bounded(match_timeout_ms,maps:get(opts,S),120000,1000,300000)).
 accept(plan,{ok,#{action:=select,context:=C}},S) when is_map(C)->choose(S#{context=>C});
 accept(plan,{ok,#{action:=volume}=A},S)->
@@ -328,8 +343,11 @@ cancel_job(S=#{job:=#{pid:=Pid,kind:=voice}})->
 cancel_job(S=#{job:=#{pid:=Pid}})->exit(Pid,kill),finish_job(S).
 set_phase(P,M,S)->S#{phase=>P,message=>M}.
 failed(R,S)->set_phase(error,error_message(R),(cancel_job(S))#{enabled=>false,last_error=>R}).
-error_message(empty_library)-><<"No music is indexed yet. Add an audio folder to your ERM playlist and rescan it.">>;
-error_message(no_matching_tracks)-><<"No tracks match that request. Genre and tempo need tagged music; try another request or rescan your library.">>;
+error_message({Kind,D}) when (Kind=:=empty_library orelse Kind=:=no_matching_tracks),is_map(D)->
+    library_message(Kind,D);
+error_message(empty_library)-><<"No audio files were found. Check your configured music folders.">>;
+error_message(no_matching_tracks)-><<"No indexed tracks match that artist, genre or tempo.">>;
+error_message(scan_cancelled)-><<"Your music library changed during scanning. Try the request again.">>;
 error_message(needs_tempo_reference)-><<"Choose a tempo first, such as 110 BPM, then ask for faster or slower.">>;
 error_message(configure_local_whisper_cli_and_model)-><<"Voice needs a local Whisper executable and model. You can type a request meanwhile.">>;
 error_message(configure_arecord)-><<"The microphone recorder is unavailable. Configure arecord or type a request.">>;
@@ -340,6 +358,7 @@ error_message(whisper_unavailable)-><<"Voice needs a local Whisper executable an
 error_message({voice_configuration,_})-><<"Check your local Whisper model and microphone settings, or type a request.">>;
 error_message(music_library_unavailable)-><<"The music library is unavailable. Start the playlist service and try again.">>;
 error_message(music_backend_timeout)-><<"The music matcher took too long. Please try again.">>;
+error_message(music_scan_timeout)-><<"Checking the music library took too long. Check scan status before trying again.">>;
 error_message(music_backend_unavailable)-><<"The ECAI music matcher is unavailable. Start ECAI and try again.">>;
 error_message(capture_timeout)-><<"The microphone did not finish recording. Try again or type a request.">>;
 error_message(transcription_timeout)-><<"Whisper took too long. Try again or type a request.">>;
@@ -351,6 +370,32 @@ error_message(player_disconnected)-><<"Player disconnected. Press play to reconn
 error_message(playback_changed)-><<"Playback changed outside the DJ. Auto DJ is off.">>;
 error_message({player_events,_})-><<"Could not connect to the player. Please try again.">>;
 error_message(_)-><<"Could not complete that request. Try again or type a request.">>.
+library_message(Kind,D)->
+    Scan=maps:get(scan,D,#{}),Request=maps:get(request,D,#{}),
+    Local=maps:get(local_audio_tracks,D,0),
+    MissingTempo=maps:is_key(tempo,Request) andalso maps:get(before_tempo,D,0)>0
+        andalso maps:get(bpm_tagged_before_tempo,D,0)=:=0,
+    MissingGenre=maps:get(tags,Request,[])=/=[] andalso maps:get(before_genre,D,0)>0
+        andalso maps:get(genre_tagged_before_genre,D,0)=:=0,
+    case {maps:get(last_error,Scan,undefined),Kind,maps:get(ffprobe_available,Scan,true),
+          maps:get(probe_failures,Scan,0),MissingTempo,MissingGenre} of
+        {{no_media_dirs_available,_},empty_library,_,_,_,_}->
+            <<"Music folders are unavailable. Check your mounts and ERM media paths.">>;
+        {_,empty_library,_,_,_,_}->
+            <<"No playable audio files were found. Check your configured music folders.">>;
+        {_,_,false,_,_,_} when Local>0->
+            <<"ffprobe is unavailable. Install FFmpeg so ERM can read local artist, genre and BPM tags.">>;
+        {_,_,_,Failures,_,_} when Failures>0,Local>0->
+            unicode:characters_to_binary(io_lib:format(
+                "No tracks match. Tags could not be read from ~p media files; check the scan status.",[Failures]));
+        {_,_,_,_,true,_}->
+            <<"The matching tracks have no BPM tags. Choose a request without tempo or add BPM tags.">>;
+        {_,_,_,_,_,true}->
+            <<"The matching tracks have no genre tags. Choose an artist or add genre tags.">>;
+        _->unicode:characters_to_binary(io_lib:format(
+            "No tracks match. ~p audio tracks available; ~p have genre tags and ~p have BPM tags.",
+            [maps:get(audio_tracks,D,0),maps:get(genre_tagged,D,0),maps:get(bpm_tagged,D,0)]))
+    end.
 idle_after_cancel(S)->set_phase(playback_phase(S),<<"Voice request cancelled.">>,S).
 playback_phase(#{paused:=true})->paused;
 playback_phase(#{current:=T}) when is_map(T)->playing;

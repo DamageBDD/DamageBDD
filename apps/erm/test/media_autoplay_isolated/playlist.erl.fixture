@@ -1,0 +1,15 @@
+-module(playlist).
+-export([progression/0, ensure_scanned/0, all/0, sync_current_path/1,
+         default_media_dirs/0]).
+
+progression() -> get(autoplay_tracks).
+ensure_scanned() ->
+    record(scan),
+    Tracks = get(autoplay_scanned_tracks),
+    put(autoplay_tracks, Tracks),
+    {ok, length(Tracks)}.
+all() -> lists:zip(lists:seq(0, length(progression()) - 1), progression()).
+sync_current_path(Path) -> record({sync, Path}), {ok, Path}.
+default_media_dirs() -> [].
+
+record(Event) -> put(autoplay_events, get(autoplay_events) ++ [Event]), ok.

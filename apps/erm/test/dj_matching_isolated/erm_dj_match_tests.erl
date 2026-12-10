@@ -93,12 +93,12 @@ ffprobe_invalid_bpm_does_not_invent_tempo_test() -> with_root(fun(D) ->
 end).
 
 real_ecai_ranking_uses_only_hard_matches_test() -> with_root(fun(D) ->
+    probe_script(D,"for track do :; done\ncase \"$track\" in\n"
+        "*one.flac) printf 'TAG:title=One\\nTAG:artist=Requested\\nTAG:genre=house\\nTAG:bpm=120\\n' ;;\n"
+        "*two.flac) printf 'TAG:title=Two\\nTAG:artist=Requested\\nTAG:genre=house\\nTAG:bpm=125\\n' ;;\n"
+        "*) printf 'TAG:title=Wrong\\nTAG:artist=Other\\nTAG:genre=ambient\\nTAG:bpm=120\\n' ;;\nesac\n"),
     Paths=[audio(D,N)||N<-["one.flac","two.flac","other.flac"]],
     start_playlist(D),{ok,3}=playlist:add_files(Paths),
-    [{_,A},{_,B},{_,C}]=playlist:all(),
-    true=ets:insert(playlist,[A#track{title="One",artist="Requested",genre="house",bpm=120},
-        B#track{title="Two",artist="Requested",genre="house",bpm=125},
-        C#track{title="Wrong",artist="Other",genre="ambient",bpm=120}]),
     start_dj(D,#{}),
     P=(ecai_dj_package:default())#{preferred_tags=>[<<"ambient">>]},
     ok=erm_dj:set_policy(P),
@@ -109,7 +109,7 @@ real_ecai_ranking_uses_only_hard_matches_test() -> with_root(fun(D) ->
         ?assertEqual(<<"Requested">>,maps:get(artist,T)),
         ?assertEqual(<<"ecai-music-metadata/v1">>,maps:get(algorithm,maps:get(reasons,T)))
     end,Ranked),
-    ?assertEqual({error,no_matching_tracks},erm_dj_match:recommend(#{artist=><<"Absent">>},[],10))
+    ?assertMatch({error,{no_matching_tracks,_}},erm_dj_match:recommend(#{artist=><<"Absent">>},[],10))
 end).
 
 first_request_indexes_configured_library_test() -> with_root(fun(D) ->
@@ -120,21 +120,57 @@ first_request_indexes_configured_library_test() -> with_root(fun(D) ->
     Old=application:get_env(erm,media_dirs),
     try
         application:set_env(erm,media_dirs,[Music]),
-        ?assertEqual([],playlist:all()),
         {ok,[T]}=erm_dj_match:recommend(#{tags=>[<<"ambient">>],tempo=>90},[],1),
         ?assertEqual(<<"First request">>,maps:get(title,T)),
         ?assertEqual(90,maps:get(bpm,T))
     after restore_env(media_dirs,Old) end
 end).
 
+nonempty_saved_playlist_is_refreshed_before_matching_test() -> with_root(fun(D) ->
+    Music=filename:join(D,"music"),ok=file:make_dir(Music),
+    Existing=audio(Music,"existing.flac"),_=audio(Music,"new.flac"),
+    Id=erlang:phash2(Existing,16#7fffffff),
+    Snapshot=#{version=>2,order=>[Id],cur=>Id,src_dirs=>[],
+        tracks=>[#{id=>Id,path=>Existing,liked=>true,artist=>"Old folder name"}]},
+    ok=file:write_file(filename:join(D,"playlist.term"),term_to_binary(Snapshot)),
+    fake_probe(D,"TAG:title=Indexed track\nTAG:artist=Actual artist\nTAG:genre=ambient\nTAG:BPM=90\n"),
+    application:set_env(erm,media_dirs,[Music]),
+    start_playlist(D),start_dj(D,#{}),
+    {ok,Tracks}=erm_dj_match:recommend(#{artist=><<"Actual artist">>,
+        tags=>[<<"ambient">>],tempo=>90},[],8),
+    ?assertEqual(2,length(Tracks)),
+    ?assertMatch({ok,#track{id=Id,liked=true}},playlist:current()),
+    ?assertMatch(#{audio_tracks:=2,genre_tagged:=2,bpm_tagged:=2},erm_dj_match:diagnostics())
+end).
+
+missing_metadata_is_reported_after_scan_test() -> with_root(fun(D) ->
+    fake_probe(D,"TAG:artist=Artist\n"),
+    Path=audio(D,"untagged.flac"),start_playlist(D),
+    {ok,1}=playlist:add_files([Path]),start_dj(D,#{}),
+    ?assertMatch({error,{no_matching_tracks,#{audio_tracks:=1,bpm_tagged:=0,
+        before_tempo:=1,bpm_tagged_before_tempo:=0}}},
+        erm_dj_match:recommend(#{artist=><<"Artist">>,tempo=>120},[],1)),
+    ?assertMatch({error,{no_matching_tracks,#{genre_tagged:=0,before_genre:=1,
+        genre_tagged_before_genre:=0}}},
+        erm_dj_match:recommend(#{tags=>[<<"house">>]},[],1))
+end).
+
+diagnostics_does_not_start_dj_or_rescan_test() -> with_root(fun(D) ->
+    start_playlist(D),_=playlist:ensure_scanned(),
+    Before=playlist:scan_status(),
+    ?assertMatch(#{audio_tracks:=0},erm_dj_match:diagnostics()),
+    ?assertEqual(undefined,whereis(erm_dj)),
+    ?assertEqual(Before,playlist:scan_status())
+end).
+
 real_ecai_ranking_preserves_fractional_bpm_test() -> with_root(fun(D) ->
+    fake_probe(D,"TAG:title=Fractional\nTAG:bpm=123.5\n"),
     Path=audio(D,"fractional.flac"),start_playlist(D),{ok,1}=playlist:add_files([Path]),
-    [{_,T}]=playlist:all(),true=ets:insert(playlist,T#track{title="Fractional",bpm=123.5}),
     start_dj(D,#{}),
     {ok,[Ranked]}=erm_dj_match:recommend(#{tempo=>#{min=>123,max=>124}},[],10),
     ?assertEqual(123.5,maps:get(bpm,Ranked)),
     ?assert(maps:is_key(reasons,Ranked)),
-    ?assertEqual({error,no_matching_tracks},erm_dj_match:recommend(#{tempo=>#{min=>124,max=>125}},[],10))
+    ?assertMatch({error,{no_matching_tracks,_}},erm_dj_match:recommend(#{tempo=>#{min=>124,max=>125}},[],10))
 end).
 
 cached_rows_cannot_reenter_as_local_tracks_test() -> with_root(fun(D) ->
@@ -190,17 +226,21 @@ write_catalogue(D,Tracks)->
     State=#{releases=>#{},tracks=>maps:from_list([{maps:get(id,T),T}||T<-Tracks]),
         feedback=>#{},recent=>[],policy=>undefined},
     file:write_file(filename:join(D,"catalogue.term"),term_to_binary({ecdj_state,1,State})).
-fake_probe(D,Text)->
+fake_probe(D,Text)->probe_script(D,["cat <<'ERM_TAGS'\n",Text,"ERM_TAGS\n"]).
+probe_script(D,Script)->
     Bin=filename:join(D,"bin"),ok=file:make_dir(Bin),P=filename:join(Bin,"ffprobe"),
-    ok=file:write_file(P,["#!/bin/sh\ncat <<'ERM_TAGS'\n",Text,"ERM_TAGS\n"]),
+    ok=file:write_file(P,["#!/bin/sh\n",Script]),
     ok=file:change_mode(P,8#700),true=os:putenv("PATH",Bin++":"++os:getenv("PATH","")),ok.
 with_root(F)->
     D=filename:join("/tmp","erm-dj-match-"++integer_to_list(erlang:unique_integer([positive]))),
     ok=file:make_dir(D),OldPath=os:getenv("PATH"),
     OldDj=application:get_env(erm,dj),OldPlaylist=application:get_env(erm,playlist_state_file),
+    OldDirs=application:get_env(erm,media_dirs),OldInterval=application:get_env(erm,playlist_scan_interval_ms),
+    application:set_env(erm,media_dirs,[]),application:set_env(erm,playlist_scan_interval_ms,false),
     try F(D)
     after
         stop(erm_dj),stop(playlist),restore_env(dj,OldDj),restore_env(playlist_state_file,OldPlaylist),
+        restore_env(media_dirs,OldDirs),restore_env(playlist_scan_interval_ms,OldInterval),
         case OldPath of false->os:unsetenv("PATH");_->os:putenv("PATH",OldPath) end,
         file:del_dir_r(D)
     end.

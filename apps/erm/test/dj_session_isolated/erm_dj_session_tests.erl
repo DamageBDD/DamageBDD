@@ -9,7 +9,9 @@ session_test_()->
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
         fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_cancel/0,
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
-        fun keep_open_eof_advances/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0
+        fun keep_open_eof_advances/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
+        fun missing_metadata_explained/0,fun unavailable_probe_explained/0,fun stale_scan_progress_ignored/0,
+        fun cache_mismatch_not_reported_as_scan_failure/0,fun failed_probe_explained/0,fun unavailable_empty_library_explained/0
     ]}.
 setup()->
     erm_dj_session_fixture:reset(),
@@ -54,6 +56,45 @@ no_match_preserves_playback()->
     play(),erm_dj_session_fixture:set(missing,true),ok=erm_dj_session:request(<<"unknown">>),
     wait_idle(),?assertEqual(1,count(plays)),
     ?assertEqual(no_matching_music,maps:get(last_error,erm_dj_session:status())).
+missing_metadata_explained()->
+    D=#{audio_tracks=>2,bpm_tagged=>0,request=>#{tempo=>120},
+        before_tempo=>2,bpm_tagged_before_tempo=>0,scan=>#{ffprobe_available=>true}},
+    R={no_matching_tracks,D},erm_dj_session_fixture:set(missing,{error,R}),
+    ok=erm_dj_session:next(),wait_idle(),S=erm_dj_session:status(),
+    ?assertEqual(R,maps:get(last_error,S)),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"no BPM tags">>)),
+    ?assertEqual(0,count(starts)),?assertEqual(0,count(plays)).
+unavailable_probe_explained()->
+    D=#{audio_tracks=>2,local_audio_tracks=>2,scan=>#{ffprobe_available=>false}},
+    erm_dj_session_fixture:set(missing,{error,{no_matching_tracks,D}}),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),<<"ffprobe is unavailable">>)).
+cache_mismatch_not_reported_as_scan_failure()->
+    D=#{audio_tracks=>2,local_audio_tracks=>0,genre_tagged=>2,bpm_tagged=>2,
+        scan=>#{ffprobe_available=>false,probe_failures=>1,
+            last_error=>{no_media_dirs_available,["/offline"]}}},
+    erm_dj_session_fixture:set(missing,{error,{no_matching_tracks,D}}),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),<<"2 audio tracks available">>)).
+failed_probe_explained()->
+    D=#{audio_tracks=>2,local_audio_tracks=>2,request=>#{tempo=>120},
+        before_tempo=>2,bpm_tagged_before_tempo=>0,
+        scan=>#{ffprobe_available=>true,probe_failures=>2,last_error=>ffprobe_timeout}},
+    erm_dj_session_fixture:set(missing,{error,{no_matching_tracks,D}}),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),<<"Tags could not be read">>)).
+unavailable_empty_library_explained()->
+    D=#{audio_tracks=>0,scan=>#{last_error=>{no_media_dirs_available,["/offline"]}}},
+    erm_dj_session_fixture:set(missing,{error,{empty_library,D}}),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),<<"Music folders are unavailable">>)).
+stale_scan_progress_ignored()->
+    erm_dj_session_fixture:set(delay,300),ok=erm_dj_session:next(),
+    #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
+    wait(fun()->maps:get(message,erm_dj_session:status())=:=<<"Checking your music library…">> end),
+    ok=erm_dj_session:enable(false),Before=erm_dj_session:status(),
+    whereis(erm_dj_session)!{match_phase,Ref,matching},sync(),
+    ?assertEqual(Before,erm_dj_session:status()),?assertEqual(0,count(plays)).
 playback_error_no_loop()->
     play(),ended(count(entry),<<"error">>),sync(),
     ?assertEqual(false,maps:get(active,erm_dj_session:status())),?assertEqual(1,count(plays)).

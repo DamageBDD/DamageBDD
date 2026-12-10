@@ -17,6 +17,9 @@ trap 'rm -rf "$DJ_LISTEN_TMP"' EXIT INT TERM
  true=code:add_patha(Tmp),
  case eunit:test(Tests,[verbose]) of ok->halt(0);_->halt(1) end.'
 sh "$DJ_LISTEN_APP/test/dj_intent_isolated/run.sh"
+sh "$DJ_LISTEN_APP/test/media_scan_isolated/run.sh"
+sh "$DJ_LISTEN_APP/test/dj_scan_isolated/run.sh"
+sh "$DJ_LISTEN_APP/test/media_autoplay_isolated/run.sh"
 sh "$DJ_LISTEN_APP/test/dj_matching_isolated/run.sh"
 sh "$DJ_LISTEN_APP/test/dj_session_isolated/run.sh"
 "${ESCRIPT:-escript}" "$DJ_LISTEN_APP/test/dj_ui_isolated/run.escript"
