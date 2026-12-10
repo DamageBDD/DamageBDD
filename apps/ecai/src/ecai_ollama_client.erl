@@ -18,7 +18,8 @@
 
 -ifdef(TEST).
 -export([decode_json/1, ollama_generation_options/1, anthropic_payload/3,
-         decode_anthropic_response/3, anthropic_headers/1, anthropic_native_options/1]).
+         decode_anthropic_response/3, anthropic_headers/1, anthropic_native_options/1,
+         bounded_native_request/2]).
 -endif.
 
 -define(DEFAULT_HOST, "localhost").
@@ -26,6 +27,10 @@
 -define(DEFAULT_MODEL, "qwen3-coder:30b").
 -define(DEFAULT_TIMEOUT, 180000).
 -define(DEFAULT_CONNECT_TIMEOUT, 5000).
+-define(CATALOG_MAX_MODELS, 4096).
+-define(CATALOG_MAX_PAGES, 8).
+-define(CATALOG_MAX_PAGE_BYTES, 1048576).
+-define(CATALOG_MAX_TOTAL_BYTES, 4194304).
 
 %% Backwards-compatible raw inference client. Despite the historical module name,
 %% requests can target native Ollama, OpenAI Responses or Anthropic Messages. Pool
@@ -102,7 +107,8 @@ tags(Opts) when is_map(Opts) ->
     probe(Opts#{provider => ollama}).
 
 probe(Opts0) when is_map(Opts0) ->
-    Opts = provider_defaults(Opts0),
+    %% Provider catalog keys are untrusted data, never new Erlang atoms.
+    Opts = (provider_defaults(Opts0))#{response_decode => json_binary},
     case maps:get(provider, Opts) of
         ollama -> ollama_probe(Opts);
         openai -> openai_probe(Opts);
@@ -184,26 +190,27 @@ ollama_probe(Opts) ->
         {error, _} = Error ->
             Error;
         {ok, AuthHeaders} ->
-            Headers = [{<<"accept">>, <<"application/json">>} | AuthHeaders],
+            Headers = catalog_headers(AuthHeaders),
             case
                 damage_gun:get(
                     maps:get(host, Opts),
                     maps:get(port, Opts),
                     "/api/tags",
                     Headers,
-                    request_opts(Opts, maps:get(health_timeout, Opts, 5000))
+                    catalog_request_opts(Opts, catalog_timeout(Opts))
                 )
             of
-                {ok, #{status := Status, json := Json, body := RawBody}} when
+                {ok, #{status := Status, json := Json} = Response} when
                     Status >= 200, Status < 300
                 ->
-                    decode_ollama_tags(Json, RawBody);
+                    decode_ollama_tags(Json, maps:get(body, Response, <<>>));
                 {ok, #{status := Status, json := Json, body := RawBody}} ->
                     {error, {ollama_http_status, Status, provider_error(Json, RawBody)}};
                 {ok, #{status := Status, body := RawBody}} ->
                     {error, {ollama_http_status, Status, RawBody}};
                 {error, Reason} ->
-                    {error, {ollama_request_failed, Reason}}
+                    {error, {ollama_request_failed, Reason}};
+                _ -> {error, invalid_model_catalog}
             end
     end.
 
@@ -212,7 +219,7 @@ openai_probe(Opts) ->
         {error, _} = Error ->
             Error;
         {ok, Headers0} ->
-            Headers = [{<<"accept">>, <<"application/json">>} | Headers0],
+            Headers = catalog_headers(Headers0),
             Path = api_path(Opts, "/models"),
             case
                 damage_gun:get(
@@ -220,19 +227,20 @@ openai_probe(Opts) ->
                     maps:get(port, Opts),
                     Path,
                     Headers,
-                    request_opts(Opts, maps:get(health_timeout, Opts, 5000))
+                    catalog_request_opts(Opts, catalog_timeout(Opts))
                 )
             of
-                {ok, #{status := Status, json := Json, body := RawBody}} when
+                {ok, #{status := Status, json := Json} = Response} when
                     Status >= 200, Status < 300
                 ->
-                    decode_openai_models(Json, RawBody);
+                    decode_openai_models(Json, maps:get(body, Response, <<>>));
                 {ok, #{status := Status, json := Json, body := RawBody}} ->
                     {error, {openai_http_status, Status, provider_error(Json, RawBody)}};
                 {ok, #{status := Status, body := RawBody}} ->
                     {error, {openai_http_status, Status, RawBody}};
                 {error, Reason} ->
-                    {error, {openai_request_failed, Reason}}
+                    {error, {openai_request_failed, Reason}};
+                _ -> {error, invalid_model_catalog}
             end
     end.
 
@@ -284,6 +292,29 @@ ollama_request(Prompt, JsonMode, Opts) ->
     end.
 
 ollama_native_request(Kind, Request0, Opts) ->
+    case bounded_native_request(Request0, Opts) of
+        {ok, Request} -> ollama_native_request_ready(Kind, Request, Opts);
+        Error -> Error
+    end.
+
+%% Applied only at the Ollama wire boundary. Other provider protocols have
+%% different option schemas and receive their cap through max_output_tokens.
+bounded_native_request(Request, #{enforce_node_limits := true} = Opts) ->
+    Native = mget(<<"options">>, Request, #{}),
+    Limit = maps:get(max_output_tokens, Opts, 4096),
+    case is_map(Native) andalso is_integer(Limit) andalso Limit > 0 of
+        true ->
+            Requested = mget(<<"num_predict">>, Native, Limit),
+            Bounded = case Requested of
+                N when is_integer(N), N > 0 -> min(N, Limit);
+                _ -> Limit
+            end,
+            {ok, json_put(<<"options">>, json_put(<<"num_predict">>, Bounded, Native), Request)};
+        false -> {error, invalid_native_options}
+    end;
+bounded_native_request(Request, _) -> {ok, Request}.
+
+ollama_native_request_ready(Kind, Request0, Opts) ->
     case auth_headers(Opts) of
         {error, _} = Error ->
             Error;
@@ -814,48 +845,70 @@ response_header(Name, #{headers := Headers}) when is_list(Headers) ->
 response_header(_Name, _HttpResult) ->
     undefined.
 
-decode_ollama_tags(Json, _RawBody) when is_map(Json) ->
-    Models0 = mget(<<"models">>, Json, []),
-    Models = maps:from_list([
-        begin
-            Name = to_binary(mget(<<"name">>, M, mget(<<"model">>, M, <<>>))),
-            {Name, #{
+decode_ollama_tags(Json, _RawBody) ->
+    case catalog_entries(<<"models">>, Json, fun ollama_catalog_id/1) of
+        {ok, Entries} ->
+            %% Direct cloud and local aliases differ. Keep the returned ID verbatim.
+            Models = maps:from_list([{ollama_catalog_id(M), #{
                 provider => ollama,
                 digest => to_binary(mget(<<"digest">>, M, <<>>)),
                 size => mget(<<"size">>, M, undefined),
                 modified_at => mget(<<"modified_at">>, M, undefined),
                 details => json_binary_keys(mget(<<"details">>, M, #{})),
                 capabilities => json_binary_keys(mget(<<"capabilities">>, M, []))
-            }}
-        end
-     || M <- Models0,
-        is_map(M),
-        to_binary(mget(<<"name">>, M, mget(<<"model">>, M, <<>>))) =/= <<>>
-    ]),
-    {ok, #{provider => ollama, models => Models}};
-decode_ollama_tags(Json, RawBody) ->
-    {error, {bad_ollama_tags_json, Json, RawBody}}.
+            }} || M <- Entries]),
+            {ok, #{provider => ollama, models => Models}};
+        error -> {error, invalid_model_catalog}
+    end.
 
-decode_openai_models(Json, _RawBody) when is_map(Json) ->
-    Models0 = mget(<<"data">>, Json, []),
-    Models = maps:from_list([
-        begin
-            Id = to_binary(mget(<<"id">>, M, <<>>)),
-            {Id, #{
+decode_openai_models(Json, _RawBody) ->
+    case catalog_entries(<<"data">>, Json, fun catalog_id/1) of
+        {ok, Entries} ->
+            Models = maps:from_list([{catalog_id(M), #{
                 provider => openai,
                 digest => <<>>,
                 created => mget(<<"created">>, M, undefined),
                 owned_by => mget(<<"owned_by">>, M, undefined),
                 shutdown_date => mget(<<"shutdown_date">>, M, undefined)
-            }}
-        end
-     || M <- Models0,
-        is_map(M),
-        to_binary(mget(<<"id">>, M, <<>>)) =/= <<>>
-    ]),
-    {ok, #{provider => openai, models => Models}};
-decode_openai_models(Json, RawBody) ->
-    {error, {bad_openai_models_json, Json, RawBody}}.
+            }} || M <- Entries]),
+            {ok, #{provider => openai, models => Models}};
+        error -> {error, invalid_model_catalog}
+    end.
+
+catalog_entries(Key, Json, IdFun) ->
+    case mget(Key, Json, undefined) of
+        Entries when is_list(Entries), length(Entries) =< ?CATALOG_MAX_MODELS ->
+            case lists:all(fun(M) -> is_map(M) andalso valid_catalog_id(IdFun(M)) end, Entries) of
+                true -> {ok, Entries};
+                false -> error
+            end;
+        _ -> error
+    end.
+
+ollama_catalog_id(M) -> mget(<<"name">>, M, mget(<<"model">>, M, undefined)).
+catalog_id(M) -> mget(<<"id">>, M, undefined).
+valid_catalog_id(Id) when is_binary(Id), byte_size(Id) > 0, byte_size(Id) =< 256 ->
+    binary:match(Id, [<<0>>, <<10>>, <<13>>]) =:= nomatch andalso
+        is_binary(unicode:characters_to_binary(Id));
+valid_catalog_id(_) -> false.
+
+catalog_headers(Headers) ->
+    [{<<"cache-control">>, <<"no-cache">>}, {<<"accept">>, <<"application/json">>}
+     | proplists:delete(<<"accept">>, Headers)].
+
+catalog_timeout(Opts) ->
+    case maps:get(health_timeout, Opts, 5000) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> 5000
+    end.
+
+catalog_request_opts(Opts, Remaining) ->
+    MaxBytes = case maps:get(max_response_bytes, Opts, ?CATALOG_MAX_PAGE_BYTES) of
+        N when is_integer(N), N > 0 -> min(N, ?CATALOG_MAX_PAGE_BYTES);
+        _ -> ?CATALOG_MAX_PAGE_BYTES
+    end,
+    request_opts(Opts#{max_response_bytes => MaxBytes,
+        connect_timeout => min(maps:get(connect_timeout, Opts), Remaining)}, Remaining).
 
 decode_json(Response0) when is_binary(Response0) ->
     Response = normalize_json_response(Response0),
@@ -1025,26 +1078,67 @@ anthropic_headers(Opts) ->
 anthropic_probe(Opts) ->
     case anthropic_headers(Opts) of
         {ok, Headers} ->
-            case damage_gun:get(maps:get(host, Opts), maps:get(port, Opts),
-                    api_path(Opts, "/models?limit=1000"), Headers,
-                    request_opts(Opts, maps:get(health_timeout, Opts, 5000))) of
-                {ok, #{status := 200, json := #{<<"data">> := Entries} = Json}}
-                  when is_list(Entries) ->
-                    %% Never treat an incomplete list as authoritative availability.
-                    case maps:get(<<"has_more">>, Json, false) of
-                        true -> {error, anthropic_model_list_incomplete};
-                        false ->
-                            Models = maps:from_list([{Id, #{provider => anthropic,
-                                digest => <<>>, created => maps:get(<<"created_at">>, M, undefined)}}
-                                || M <- Entries, is_map(M),
-                                   Id <- [maps:get(<<"id">>, M, undefined)], is_binary(Id)]),
-                            {ok, #{provider => anthropic, models => Models}}
-                    end;
-                {ok, #{status := Status}} -> {error, {anthropic_http_status, Status}};
-                {error, Reason} -> {error, {anthropic_request_failed, Reason}}
-            end;
+            Deadline = erlang:monotonic_time(millisecond) + catalog_timeout(Opts),
+            anthropic_catalog_page(Opts, catalog_headers(Headers), Deadline,
+                undefined, #{}, #{}, 0, 0, 0);
         Error -> Error
     end.
+
+anthropic_catalog_page(Opts, Headers, Deadline, Cursor, Seen, Models, Pages, Count, Bytes) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    case {Remaining > 0, Pages < ?CATALOG_MAX_PAGES} of
+        {false, _} -> {error, {anthropic_request_failed, timeout}};
+        {_, false} -> {error, anthropic_model_list_incomplete};
+        {true, true} ->
+            Query = case Cursor of
+                undefined -> "";
+                _ -> "&" ++ uri_string:compose_query([{"after_id", unicode:characters_to_list(Cursor)}])
+            end,
+            case damage_gun:get(maps:get(host, Opts), maps:get(port, Opts),
+                    api_path(Opts, "/models?limit=1000" ++ Query), Headers,
+                    catalog_request_opts(Opts, Remaining)) of
+                {ok, #{status := 200, json := Json} = Response} ->
+                    PageBytes = catalog_response_bytes(Response),
+                    case {erlang:monotonic_time(millisecond) < Deadline,
+                          PageBytes =< ?CATALOG_MAX_PAGE_BYTES andalso
+                          Bytes + PageBytes =< ?CATALOG_MAX_TOTAL_BYTES} of
+                        {false, _} -> {error, {anthropic_request_failed, timeout}};
+                        {_, false} -> {error, anthropic_model_list_incomplete};
+                        {true, true} ->
+                            anthropic_catalog_result(Json, Opts, Headers, Deadline,
+                                Seen, Models, Pages + 1, Count, Bytes + PageBytes)
+                    end;
+                {ok, #{status := Status}} -> {error, {anthropic_http_status, Status}};
+                {error, Reason} -> {error, {anthropic_request_failed, Reason}};
+                _ -> {error, invalid_model_catalog}
+            end
+    end.
+
+anthropic_catalog_result(Json, Opts, Headers, Deadline, Seen, Models, Pages, Count, Bytes) ->
+    case catalog_entries(<<"data">>, Json, fun catalog_id/1) of
+        {ok, Entries} when Count + length(Entries) =< ?CATALOG_MAX_MODELS ->
+            PageModels = maps:from_list([{catalog_id(M), #{provider => anthropic,
+                digest => <<>>, created => mget(<<"created_at">>, M, undefined)}} || M <- Entries]),
+            Combined = maps:merge(Models, PageModels),
+            case mget(<<"has_more">>, Json, undefined) of
+                false -> {ok, #{provider => anthropic, models => Combined}};
+                true ->
+                    Last = mget(<<"last_id">>, Json, undefined),
+                    case Entries =/= [] andalso valid_catalog_id(Last) andalso
+                            Last =:= catalog_id(lists:last(Entries)) andalso
+                            not maps:is_key(Last, Seen) of
+                        true -> anthropic_catalog_page(Opts, Headers, Deadline, Last,
+                            Seen#{Last => true}, Combined, Pages, Count + length(Entries), Bytes);
+                        false -> {error, anthropic_model_list_incomplete}
+                    end;
+                _ -> {error, invalid_model_catalog}
+            end;
+        {ok, _} -> {error, anthropic_model_list_incomplete};
+        error -> {error, invalid_model_catalog}
+    end.
+
+catalog_response_bytes(#{body := Body}) when is_binary(Body) -> byte_size(Body);
+catalog_response_bytes(#{json := Json}) -> byte_size(term_to_binary(Json)).
 
 anthropic_request(Prompt, JsonMode, Opts) ->
     case {anthropic_headers(Opts), anthropic_payload(Prompt, JsonMode, Opts)} of

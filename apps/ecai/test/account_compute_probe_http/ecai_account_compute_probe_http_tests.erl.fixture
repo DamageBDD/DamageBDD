@@ -1,0 +1,116 @@
+-module(ecai_account_compute_probe_http_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+authenticated_owner_and_saved_revision_test() ->
+    R = run(request(#{<<"revision">> => 3})),
+    ?assertEqual(200, maps:get(response_code, R)),
+    ?assertEqual({<<"account-a">>, <<"saved-provider">>, 3}, get(probe_call)),
+    B = maps:get(response_body, R),
+    ?assertEqual(false, maps:get(<<"generation_tested">>, maps:get(<<"data">>, B))),
+    ?assertEqual(<<"no-store">>, maps:get(<<"cache-control">>, maps:get(response_headers, R))).
+
+cookie_only_never_probes_test() ->
+    R0 = request(#{<<"revision">> => 3}),
+    R = run(R0#{headers := #{<<"content-type">> => <<"application/json">>,
+                             <<"cookie">> => <<"session=account-a">>}}),
+    ?assertEqual(401, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call)).
+
+wallet_only_never_probes_test() ->
+    R0 = request(#{<<"revision">> => 3}),
+    R = run(R0#{headers := (maps:get(headers, R0))#{
+        <<"authorization">> => <<"Bearer wallet-only-bearer">>}}),
+    ?assertEqual(401, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call)).
+
+extra_authority_or_credentials_rejected_test() ->
+    [begin
+        R = run(request(#{<<"revision">> => 3, K => V})),
+        ?assertEqual(400, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call))
+    end || {K,V} <- [{<<"owner">>,<<"account-b">>}, {<<"host">>,<<"127.0.0.1">>},
+                    {<<"api_key">>,<<"do-not-forward-this-key">>}]].
+
+get_cannot_trigger_network_test() ->
+    R = run((request(#{<<"revision">> => 3}))#{method := <<"GET">>}),
+    ?assertEqual(405, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call)).
+
+invalid_body_rejected_before_probe_test() ->
+    [begin
+        R = run(request(B)),
+        ?assertEqual(400, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call))
+    end || B <- [#{}, #{<<"revision">> => -1}, #{<<"revision">> => <<"3">>}]],
+    R = run((request(#{}))#{body := <<"not-json">>}),
+    ?assertEqual(400, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call)).
+
+non_json_cannot_probe_test() ->
+    R0 = request(#{<<"revision">> => 3}),
+    R = run(R0#{headers := (maps:get(headers, R0))#{<<"content-type">> => <<"text/plain">>}}),
+    ?assertEqual(415, maps:get(response_code, R)), ?assertEqual(undefined, get(probe_call)).
+
+provider_auth_failure_does_not_log_out_account_test() ->
+    put(probe_result, {error, connection_auth_failed}),
+    R = run(request(#{<<"revision">> => 3})), erase(probe_result),
+    ?assertEqual(502, maps:get(response_code, R)),
+    ?assertEqual(<<"connection_auth_failed">>, maps:get(<<"error">>, maps:get(response_body,R))).
+
+draft_models_use_authenticated_owner_without_saving_test() ->
+    B = draft_body(), R = run_models(request(B)),
+    ?assertEqual(200, maps:get(response_code, R)),
+    ?assertEqual({<<"account-a">>, B}, get(models_call)),
+    ?assertEqual(undefined, get(probe_call)),
+    Data = maps:get(<<"data">>, maps:get(response_body,R)),
+    ?assertEqual([<<"exact-provider-id">>], maps:get(<<"models">>, Data)),
+    ?assertEqual(false, maps:get(<<"generation_tested">>, Data)),
+    ?assertNot(maps:is_key(<<"api_key">>, Data)),
+    ?assertEqual(<<"no-store">>, maps:get(<<"cache-control">>, maps:get(response_headers, R))).
+
+draft_models_reject_ambient_or_wallet_auth_test() ->
+    R0 = request(draft_body()), H = maps:get(headers,R0),
+    [begin
+        R = run_models(R0#{headers := Headers}),
+        ?assertEqual(401, maps:get(response_code,R)), ?assertEqual(undefined, get(models_call))
+    end || Headers <- [maps:remove(<<"authorization">>, H),
+        H#{<<"authorization">> := <<"Bearer wallet-only-bearer">>}]].
+
+draft_models_reject_invalid_body_and_method_test() ->
+    B = draft_body(),
+    [begin
+        R = run_models(request(Invalid)),
+        ?assertEqual(400, maps:get(response_code,R)), ?assertEqual(undefined, get(models_call))
+    end || Invalid <- [#{}, B#{<<"owner">> => <<"other">>}, B#{<<"revision">> := -1},
+        B#{<<"revision">> := <<"3">>}, B#{<<"connector">> := []}]],
+    R = run_models((request(B))#{method := <<"GET">>}),
+    ?assertEqual(405, maps:get(response_code,R)), ?assertEqual(undefined, get(models_call)).
+
+draft_models_translate_validation_and_provider_errors_test() ->
+    [begin
+        put(models_result, {error, Why}), R = run_models(request(draft_body())),
+        erase(models_result),
+        ?assertEqual(Code, maps:get(response_code, R)),
+        ?assertEqual(atom_to_binary(Why, utf8), maps:get(<<"error">>, maps:get(response_body,R)))
+    end || {Why,Code} <- [{stale_revision,409}, {credential_destination_changed,409},
+        {unexpected_connector_fields,400}, {account_endpoint_not_allowed,400},
+        {credential_required,400}, {account_compute_busy,429},
+        {connection_test_rate_limited,429}, {connection_auth_failed,502},
+        {account_credential_unavailable,503}]].
+
+draft_models_route_precedes_saved_connector_route_test() ->
+    Paths = [maps:get(path,R) || R <- ecai_compute_settings_http:trails()],
+    Prefix = lists:takewhile(fun(P) -> P =/= "/ecai/compute/connectors/:id/test" end, Paths),
+    ?assert(lists:member("/ecai/compute/connectors/models", Prefix)).
+
+draft_body() -> #{<<"revision">> => 3, <<"connector">> => #{<<"id">> => <<"draft">>,
+    <<"provider">> => <<"openai">>, <<"host">> => <<"api.openai.com">>, <<"port">> => 443,
+    <<"transport">> => <<"tls">>, <<"api_key">> => <<"transient-key-not-returned">>}}.
+
+request(Body) -> #{method => <<"POST">>,
+    headers => #{<<"authorization">> => <<"Bearer account-a-bearer">>,
+                 <<"content-type">> => <<"application/json">>},
+    bindings => #{id => <<"saved-provider">>}, body => jsx:encode(Body)}.
+run(Req) ->
+    run_route(Req, "/ecai/compute/connectors/:id/test").
+run_models(Req) -> run_route(Req, "/ecai/compute/connectors/models").
+run_route(Req, Path) ->
+    erase(probe_call), erase(models_call),
+    [Route] = [R || R <- ecai_compute_settings_http:trails(),
+        maps:get(path,R) =:= Path],
+    {ok, Result, _} = ecai_compute_settings_http:init(Req, maps:get(state,Route)),
+    Result.

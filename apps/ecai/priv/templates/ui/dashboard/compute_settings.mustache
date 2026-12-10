@@ -1,9 +1,55 @@
 <section id="computePanel" class="view" data-compute-ui-version="compute-only-v1" data-panel="compute" data-ecai-managed aria-labelledby="computeTitle" hidden>
   <div class="page-intro">
-    <div class="eyebrow">ACCOUNT SETTINGS · CLOUD COMPUTE</div>
+    <div class="eyebrow">ACCOUNT SETTINGS · COMPUTE</div>
     <h1 id="computeTitle">Compute</h1>
-    <p>Connect a cloud provider, set compute limits and reserve capacity for eligible index jobs.</p>
+    <p>Use node compute with DAMAGE metering, connect your own inference provider, or manage cloud indexing reservations.</p>
   </div>
+  <section class="surface panel-pad account-compute" aria-labelledby="accountComputeTitle">
+    <div class="account-compute-summary">
+      <div><div class="eyebrow">INFERENCE · YOUR ACCOUNT</div><h2 id="accountComputeTitle">Your compute provider</h2><p class="context-hint">Use the shared node or connect a provider with your own API key.</p></div>
+      <button id="accountComputeRefresh" class="button button-outline button-sm" type="button">Refresh</button>
+    </div>
+    <p id="accountComputeNotice" class="context-hint" role="status" aria-live="polite">Sign in to manage your compute providers.</p>
+    <fieldset id="accountComputeDefaults" disabled>
+      <div class="account-compute-default"><label for="accountComputeDefault">Default provider<select id="accountComputeDefault"><option value="node">Shared node · DAMAGE metered</option></select></label><button id="accountComputeApplyDefault" type="button" class="button button-outline" disabled>Save default</button></div>
+      <p id="accountComputeRouteHelp" class="context-hint">Ready to use with DAMAGE. Connect your own provider below to use its API key instead.</p>
+    </fieldset>
+    <div class="account-compute-price"><strong id="accountComputePrice">Sign in to view the node tariff</strong><small id="accountComputeAvailability"></small></div>
+    <div class="account-compute-section-heading"><h3>Your providers</h3><button id="accountComputeAdd" class="button button-primary" type="button" disabled>Add provider</button></div>
+    <div id="accountComputeEmpty" class="account-compute-empty"><strong>Connect your first provider</strong><p>Add OpenAI, Claude or Ollama. Fetch its current models, choose one and save it as your default.</p></div>
+    <div id="accountComputeConnections" class="account-compute-providers" aria-label="Saved account providers"></div>
+    <section id="accountComputeEditor" class="account-compute-editor" aria-labelledby="accountComputeEditorTitle" hidden>
+      <h3 id="accountComputeEditorTitle">Connect a provider</h3>
+      <form id="accountComputeForm" autocomplete="off">
+        <fieldset id="accountComputeFields" disabled>
+          <div class="account-compute-grid">
+            <label>Provider<select id="accountComputeProvider"><option value="openai">OpenAI</option><option value="anthropic">Claude / Anthropic</option><option value="ollama">Ollama</option></select></label>
+            <label class="account-compute-wide">API key<input id="accountComputeApiKey" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" placeholder="Paste a key, or leave blank to keep the saved key"></label>
+          </div>
+          <p id="accountComputeKeyStatus" class="account-compute-key-status" role="status">No API key saved</p>
+          <div id="accountComputeCatalog" class="account-compute-catalog" aria-busy="false">
+            <div class="account-compute-model-picker"><label>Model<select id="accountComputeModel" aria-describedby="accountComputeCatalogStatus accountComputeCatalogWarning" required disabled><option value="">Fetch models first</option></select></label><button id="accountComputeFetchModels" class="button button-outline" type="button">Fetch models</button></div>
+            <p id="accountComputeCatalogStatus" class="context-hint" role="status" aria-live="polite">Fetch models from this provider to choose a model.</p>
+            <p id="accountComputeCatalogWarning" class="context-hint account-compute-catalog-warning" role="status" hidden></p>
+            <p class="context-hint">Model lists come from the provider and can change. Fetching a list does not verify your API key or generation access. No generation request or DAMAGE charge.</p>
+          </div>
+          <label class="account-compute-check"><input id="accountComputeUseDefault" type="checkbox" checked>Use this provider as my default</label>
+          <p id="accountComputeDefaultHelp" class="context-hint" hidden>This is your current default. Cancel editing and choose another provider above to switch.</p>
+          <details id="accountComputeAdvanced"><summary>Advanced settings</summary><p class="context-hint">A private Ollama endpoint needs approval from your node operator. Cloud provider destinations are fixed.</p><div class="account-compute-grid">
+            <label>Host<input id="accountComputeHost" maxlength="253" autocomplete="off" spellcheck="false" required></label>
+            <label>Port<input id="accountComputePort" type="number" min="1" max="65535" step="1" required></label>
+            <label>Transport<select id="accountComputeTransport"><option value="tls">HTTPS / TLS</option><option value="tcp">HTTP · approved Ollama only</option></select></label>
+            <label>Maximum output tokens<input id="accountComputeOutputTokens" type="number" min="1" max="32768" step="1" value="4096" required></label>
+            <label class="account-compute-check"><input id="accountComputeEnabled" type="checkbox" checked>Enable this provider</label>
+          </div></details>
+        </fieldset>
+        <p id="accountComputeEditorNotice" class="context-hint" role="status" aria-live="polite"></p>
+        <div class="account-compute-editor-actions"><button id="accountComputeSave" class="button button-primary" type="submit" disabled>Save &amp; use provider</button><button id="accountComputeTestEditor" class="button button-outline" type="button" disabled>Test connection</button><button id="accountComputeCancel" class="button button-outline" type="button">Cancel</button><button id="accountComputeRemove" class="text-button account-compute-remove" type="button" hidden>Remove provider</button></div>
+        <p id="accountComputeEditorTestHelp" class="context-hint">Save this provider to test its connection.</p>
+      </form>
+    </section>
+  </section>
+  <div><div class="eyebrow">CLOUD INDEXING · OPTIONAL</div><h2>Cloud providers &amp; reservations</h2><p class="context-hint">These cloud indexing settings are separate from your inference route and DAMAGE metering.</p></div>
   <p id="computeNotice" class="context-hint" role="status" aria-live="polite">Sign in to manage compute connections and reservation limits.</p>
   <p id="computeAssetNotice" class="context-hint compute-asset-notice" role="status" aria-live="polite">Loading cloud setup… If this message remains, reload the dashboard. A cached or missing dashboard asset may be preventing setup from initializing.</p>
   <aside class="compute-mode-notice" aria-label="Remote execution availability">

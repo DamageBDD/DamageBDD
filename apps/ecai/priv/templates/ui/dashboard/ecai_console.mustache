@@ -28,6 +28,7 @@
   <link rel="stylesheet" href="/static/css/ecai-auth.css?v=auth-colours-v1&theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-quick-index.css?v=quick-index-v2&index-mint=index-mint-v1&theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-index-pool.css?theme=semantic-v2">
+  <link rel="stylesheet" href="/static/css/ecai-account-compute.css?v=account-compute-v3">
   <link rel="stylesheet" href="/static/css/ecai-compute-settings.css?v=compute-only-v1&theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-keys.css?theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-index-mint-settings.css?v=index-mint-settings-v1&theme=semantic-v2">
@@ -1218,7 +1219,7 @@
               <div class="settings-links">
                 <button type="button" class="settings-link" data-settings-go="keys" data-settings-managed disabled><strong>API keys</strong><small>Create, rotate and revoke account-scoped API keys.</small></button>
                 <button type="button" class="settings-link" data-settings-go="knowledge" data-settings-managed disabled><strong>Knowledge &amp; privacy</strong><small>Open your private corpus tools and access controls.</small></button>
-                <button type="button" class="settings-link" data-settings-go="compute" data-settings-managed disabled><strong>Compute</strong><small>Cloud connections, budgets and reservations for your account.</small></button>
+                <button type="button" class="settings-link" data-settings-go="compute" data-settings-managed disabled><strong>Compute</strong><small>Node compute, account connectors, DAMAGE metering and cloud reservations.</small></button>
                 <button type="button" class="settings-link" data-settings-action="mint" data-settings-managed disabled><strong>Mint preferences</strong><small>Open fee allowances and review requests within Index jobs.</small></button>
               </div>
             </section>
@@ -1355,10 +1356,11 @@
   <script type="module" src="/static/js/ecai-quick-index.js?v=quick-index-v2&index-mint=index-mint-v1"></script>
   <script type="module" src="/static/js/ecai-index-pool.js"></script>
   <script type="module" src="/static/js/ecai-aws-setup.js?v=automatic-aws-v1-runtime-v1"></script>
+  <script type="module" src="/static/js/ecai-account-compute.js?v=account-compute-v3"></script>
   <script type="module" src="/static/js/ecai-compute-settings.js?v=compute-only-v1&aws-setup=automatic-aws-v1"></script>
   <script type="module" src="/static/js/ecai-keys.js"></script>
   <script type="module" src="/static/js/ecai-index-mint-settings.js?v=index-mint-settings-v1"></script>
-  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2"></script>
+  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2&account-compute=account-compute-v3"></script>
   <script type="module" src="/static/js/ecai-flight-routing.js?v=flight-v3"></script>
 </body>
 </html>

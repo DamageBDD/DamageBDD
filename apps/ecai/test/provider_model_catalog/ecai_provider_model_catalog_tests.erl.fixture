@@ -1,0 +1,145 @@
+-module(ecai_provider_model_catalog_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+opts(Provider) -> #{provider => Provider, auth => #{type => bearer, token => <<"catalog-fixture-key">>},
+    host => case Provider of ollama -> "ollama.com"; openai -> "api.openai.com";
+        anthropic -> "api.anthropic.com" end,
+    port => 443, transport => tls, health_timeout => 1000, connect_timeout => 3000}.
+response(Json) -> {ok, #{status => 200, json => Json, body => jsx:encode(Json)}}.
+ollama(Ids) -> response(#{<<"models">> => [#{<<"name">> => Id} || Id <- Ids]}).
+openai(Ids) -> response(#{<<"data">> => [#{<<"id">> => Id} || Id <- Ids]}).
+anthropic(Ids, More) -> response(#{<<"data">> => [#{<<"id">> => Id} || Id <- Ids],
+    <<"has_more">> => More, <<"last_id">> => case Ids of [] -> null; _ -> lists:last(Ids) end}).
+models({ok, #{models := Models}}) -> lists:sort(maps:keys(Models)).
+
+ollama_exact_ids_and_fresh_requests_test() ->
+    damage_gun:responses([
+        response(#{<<"models">> => [#{<<"name">> => <<"fixture:35b-a3b">>,
+                                    <<"model">> => <<"do-not-use-alternate-alias:cloud">>},
+                                  #{<<"model">> => <<"fallback-field:cloud">>}]}),
+        ollama([<<"newly-published-model">>])]),
+    ?assertEqual([<<"fallback-field:cloud">>, <<"fixture:35b-a3b">>],
+        models(ecai_ollama_client:probe(opts(ollama)))),
+    ?assertEqual([<<"newly-published-model">>], models(ecai_ollama_client:probe(opts(ollama)))),
+    Calls = damage_gun:calls(), ?assertEqual(2, length(Calls)),
+    [begin
+        ?assertEqual("/api/tags", maps:get(path, Call)),
+        ?assertEqual("ollama.com", maps:get(host, Call)),
+        ?assertEqual(<<"no-cache">>, proplists:get_value(<<"cache-control">>, maps:get(headers, Call))),
+        ?assertEqual(<<"Bearer catalog-fixture-key">>,
+            proplists:get_value(<<"authorization">>, maps:get(headers, Call))),
+        ?assertMatch(#{decode := json_binary, max_response_bytes := 1048576,
+            timeout := 1000, connect_timeout := 1000}, maps:get(options, Call))
+    end || Call <- Calls].
+
+openai_exact_ids_and_endpoint_test() ->
+    damage_gun:responses([openai([<<"vendor/model.variant:2026-12">>])]),
+    ?assertEqual([<<"vendor/model.variant:2026-12">>], models(ecai_ollama_client:probe(opts(openai)))),
+    [Call] = damage_gun:calls(),
+    ?assertEqual("/v1/models", maps:get(path, Call)),
+    ?assertEqual(<<"no-cache">>, proplists:get_value(<<"cache-control">>, maps:get(headers, Call))).
+
+genuine_empty_catalogs_test() ->
+    [begin
+        damage_gun:responses([Response]),
+        ?assertEqual([], models(ecai_ollama_client:probe(opts(P))))
+    end || {P, Response} <- [{ollama,ollama([])}, {openai,openai([])},
+                            {anthropic,anthropic([],false)}]].
+
+malformed_catalogs_are_not_empty_success_test() ->
+    Cases = [{ollama,<<"models">>,<<"name">>}, {openai,<<"data">>,<<"id">>},
+             {anthropic,<<"data">>,<<"id">>}],
+    [begin
+        Invalid = [#{}, #{ListKey => null}, #{ListKey => #{}}, #{ListKey => [42]},
+                   #{ListKey => [#{}]}, #{ListKey => [#{IdKey => 42}]},
+                   #{ListKey => [#{IdKey => <<>>}]},
+                   #{ListKey => [#{IdKey => <<"injected\nID">>}]},
+                   #{ListKey => [#{IdKey => binary:copy(<<"x">>,257)}]}],
+        [begin
+            damage_gun:responses([response(Json)]),
+            ?assertEqual({error, invalid_model_catalog}, ecai_ollama_client:probe(opts(P)))
+        end || Json <- Invalid]
+    end || {P,ListKey,IdKey} <- Cases].
+
+anthropic_follows_cursor_without_changing_ids_test() ->
+    Cursor = <<"model:/a?x=1&bad=yes">>,
+    damage_gun:responses([anthropic([Cursor],true), anthropic([<<"later-model">>],false)]),
+    ?assertEqual([<<"later-model">>,Cursor], models(ecai_ollama_client:probe(opts(anthropic)))),
+    [First,Second] = damage_gun:calls(),
+    ?assertEqual("/v1/models?limit=1000", maps:get(path,First)),
+    ?assertEqual("/v1/models?limit=1000&after_id=model%3A%2Fa%3Fx%3D1%26bad%3Dyes",
+        maps:get(path,Second)),
+    [begin
+        Headers = maps:get(headers,Call),
+        ?assertEqual(<<"catalog-fixture-key">>, proplists:get_value(<<"x-api-key">>, Headers)),
+        ?assertEqual(undefined, proplists:get_value(<<"authorization">>, Headers)),
+        ?assertEqual(<<"no-cache">>, proplists:get_value(<<"cache-control">>, Headers))
+    end || Call <- [First,Second]].
+
+anthropic_invalid_cursor_cannot_return_partial_test() ->
+    Base = #{<<"data">> => [#{<<"id">> => <<"first">>}], <<"has_more">> => true},
+    [begin
+        damage_gun:responses([response(Json)]),
+        ?assertEqual({error, anthropic_model_list_incomplete}, ecai_ollama_client:probe(opts(anthropic))),
+        ?assertEqual(1, length(damage_gun:calls()))
+    end || Json <- [Base, Base#{<<"last_id">> => null}, Base#{<<"last_id">> => <<"other">>},
+                   Base#{<<"data">> => [], <<"last_id">> => <<"first">>}]],
+    damage_gun:responses([anthropic([<<"same">>],true),anthropic([<<"same">>],true)]),
+    ?assertEqual({error, anthropic_model_list_incomplete}, ecai_ollama_client:probe(opts(anthropic))),
+    ?assertEqual(2, length(damage_gun:calls())).
+
+anthropic_invalid_has_more_rejected_test() ->
+    damage_gun:responses([response(#{<<"data">> => [], <<"has_more">> => <<"false">>})]),
+    ?assertEqual({error, invalid_model_catalog}, ecai_ollama_client:probe(opts(anthropic))).
+
+anthropic_later_failure_discards_partial_test() ->
+    damage_gun:responses([anthropic([<<"first">>],true), {ok,#{status => 401}}]),
+    ?assertEqual({error,{anthropic_http_status,401}}, ecai_ollama_client:probe(opts(anthropic))),
+    ?assertEqual(2,length(damage_gun:calls())).
+
+anthropic_page_count_bound_test() ->
+    damage_gun:responses([anthropic([integer_to_binary(N)],true) || N <- lists:seq(1,8)]),
+    ?assertEqual({error,anthropic_model_list_incomplete}, ecai_ollama_client:probe(opts(anthropic))),
+    ?assertEqual(8,length(damage_gun:calls())).
+
+anthropic_model_count_bound_test() ->
+    damage_gun:responses([anthropic([integer_to_binary(N) || N <- lists:seq(P*1000+1,P*1000+1000)],
+        P < 4) || P <- lists:seq(0,4)]),
+    ?assertEqual({error,anthropic_model_list_incomplete}, ecai_ollama_client:probe(opts(anthropic))),
+    ?assertEqual(5,length(damage_gun:calls())).
+
+anthropic_total_bytes_bound_test() ->
+    damage_gun:responses([begin
+        {ok,R} = anthropic([integer_to_binary(N)],true),
+        {ok,R#{body := binary:copy(<<" ">>,1048576)}}
+    end || N <- lists:seq(1,5)]),
+    ?assertEqual({error,anthropic_model_list_incomplete}, ecai_ollama_client:probe(opts(anthropic))),
+    ?assertEqual(5,length(damage_gun:calls())).
+
+anthropic_deadline_is_not_reset_per_page_test() ->
+    damage_gun:responses([fun(_) -> timer:sleep(25), anthropic([<<"first">>],true) end,
+        anthropic([<<"last">>],false)]),
+    ?assertMatch({ok,_},ecai_ollama_client:probe((opts(anthropic))#{health_timeout := 200})),
+    [First,Second] = damage_gun:calls(),
+    FirstOpts=maps:get(options,First), SecondOpts=maps:get(options,Second),
+    ?assert(maps:get(timeout,SecondOpts) < maps:get(timeout,FirstOpts)),
+    ?assert(maps:get(timeout,SecondOpts) =< 180),
+    ?assert(maps:get(connect_timeout,SecondOpts) =< maps:get(timeout,SecondOpts)).
+
+anthropic_late_response_is_timeout_test() ->
+    damage_gun:responses([fun(_) -> timer:sleep(25), anthropic([<<"late">>],false) end]),
+    ?assertEqual({error,{anthropic_request_failed,timeout}},
+        ecai_ollama_client:probe((opts(anthropic))#{health_timeout := 10})),
+    ?assertEqual(1,length(damage_gun:calls())).
+
+stricter_caller_size_limit_preserved_test() ->
+    damage_gun:responses([openai([])]),
+    ?assertMatch({ok,_},ecai_ollama_client:probe((opts(openai))#{max_response_bytes => 512})),
+    [Call]=damage_gun:calls(),
+    ?assertEqual(512,maps:get(max_response_bytes,maps:get(options,Call))).
+
+http_failures_preserved_test() ->
+    [begin
+        damage_gun:responses([{ok,#{status => 429, body => <<"rate limited">>}}]),
+        ?assertEqual({error,{Tag,429,<<"rate limited">>}},ecai_ollama_client:probe(opts(P)))
+    end || {P,Tag} <- [{ollama,ollama_http_status},{openai,openai_http_status}]].

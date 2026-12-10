@@ -1,0 +1,17 @@
+-module(ecai_account_compute).
+-export([probe/3, models/2]).
+probe(Owner, Id, Revision) ->
+    put(probe_call, {Owner, Id, Revision}),
+    case get(probe_result) of
+        undefined -> {ok, #{id => Id, revision => Revision, models => [<<"saved-model">>],
+            default_model_available => true, generation_tested => false, elapsed_ms => 12}};
+        Result -> Result
+    end.
+models(Owner, Body) ->
+    put(models_call, {Owner, Body}),
+    case get(models_result) of
+        undefined -> {ok, #{id => maps:get(<<"id">>, maps:get(<<"connector">>, Body)),
+            revision => maps:get(<<"revision">>, Body), models => [<<"exact-provider-id">>],
+            generation_tested => false, elapsed_ms => 9}};
+        Result -> Result
+    end.
