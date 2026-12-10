@@ -1,0 +1,11 @@
+{
+  "interface": "enp3s0",
+  "realm": "0123456789abcdef0123456789abcdef",
+  "seed_file": "/absolute/path/to/local.seed",
+  "peer_mac": "02:00:00:00:00:02",
+  "peer_public_key": "REPLACE_WITH_OTHER_NODE_64_HEX_CHAR_PUBLIC_KEY",
+  "rpc_port": 18443,
+  "rpc_cookie": "/absolute/path/to/bitcoin/regtest/.cookie",
+  "window": 16,
+  "timeout": 5
+}
