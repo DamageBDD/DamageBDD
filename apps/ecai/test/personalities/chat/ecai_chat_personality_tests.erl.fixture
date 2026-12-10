@@ -105,6 +105,30 @@ legacy_call_stays_default_test() ->
         ?assertEqual(<<"BASE SYSTEM RULES">>, maps:get(<<"system">>, Request))
     end).
 
+trusted_compute_owner_overrides_display_user_and_legacy_model_test() ->
+    with_worker(fun(_Worker) ->
+        ?assertEqual({ok, <<"account compute reply">>},
+            ecai_chat:get_reply(<<"session">>, <<"display-user">>, <<"Question">>,
+                #{compute_owner => <<"authenticated-owner">>, self_store => false,
+                  idempotency_key => <<"request-123">>})),
+        {<<"authenticated-owner">>, text, chat, _Prompt, Opts} =
+            persistent_term:get(ecai_chat_test_compute),
+        ?assertEqual(<<"request-123">>, maps:get(idempotency_key, Opts)),
+        ?assertEqual(false, maps:is_key(model, Opts)),
+        ?assertEqual([], calls())
+    end).
+
+invalid_or_unfunded_compute_never_falls_back_to_legacy_ollama_test() ->
+    with_worker(fun(_Worker) ->
+        lists:foreach(fun({Owner, Error}) ->
+            ?assertEqual({error, Error}, ecai_chat:get_reply(<<"session">>,
+                <<"spoofed-owner">>, <<"Question">>,
+                #{compute_owner => Owner, self_store => false}))
+        end, [{undefined, authenticated_account_required},
+              {<<"empty-account">>, insufficient_damage}]),
+        ?assertEqual([], calls())
+    end).
+
 calls() -> [Body || {_Id, Body} <- lists:sort(ets:tab2list(ecai_chat_test_calls))].
 
 with_worker(F) ->
@@ -117,5 +141,6 @@ with_worker(F) ->
         gen_server:stop(Worker),
         persistent_term:erase(ecai_chat_test_worker),
         persistent_term:erase(ecai_chat_test_revoked),
+        persistent_term:erase(ecai_chat_test_compute),
         ets:delete(ecai_chat_test_calls)
     end.

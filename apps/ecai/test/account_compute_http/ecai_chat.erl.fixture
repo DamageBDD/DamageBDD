@@ -1,0 +1,8 @@
+-module(ecai_chat).
+-export([get_reply/4]).
+get_reply(Session, Owner, Message, Options) ->
+    persistent_term:put(account_http_chat_call, {Session, Owner, Message, Options}),
+    case persistent_term:get(account_http_error, undefined) of
+        undefined -> {ok, <<"answer">>};
+        Why -> {error, Why}
+    end.

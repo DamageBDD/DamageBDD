@@ -1,0 +1,9 @@
+-module(ecai_compute).
+-export([execute/5]).
+execute(Owner, Kind, Role, Prompt, Opts) ->
+    persistent_term:put(ecai_chat_test_compute, {Owner, Kind, Role, Prompt, Opts}),
+    case Owner of
+        undefined -> {error, authenticated_account_required};
+        <<"empty-account">> -> {error, insufficient_damage};
+        _ -> {ok, <<"account compute reply">>, #{scope => account}}
+    end.

@@ -810,6 +810,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       // A guest-to-guest session probe must not abort an in-flight public demo.
       if (wasAuthenticated) supplyChain?.reset();
       window.EcaiComputeSettings?.clear();
+      window.EcaiAccountCompute?.clear();
       window.EcaiOllamaKeys?.clear();
       put("codeReviewDetail", "Select a validated repair from the review queue.");
       put("codeReviewDiff", "No patch selected.");
@@ -880,7 +881,10 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       evaluation?.accessChanged(); supplyChain?.accessChanged();
       if (state.view === "evaluation" && managedSession()) await evaluation?.refresh();
       if (state.view === "supply-chain") await supplyChain?.refresh();
-      if (state.view === "compute" && managedSession()) await window.EcaiComputeSettings?.refresh();
+      if (state.view === "compute" && managedSession()) {
+        await window.EcaiAccountCompute?.refresh();
+        await window.EcaiComputeSettings?.refresh();
+      }
       if (state.view === "keys" && managedSession()) await window.EcaiOllamaKeys?.refresh();
       const result = await request("/ecai/index-jobs/status", { ignoreAuth: true });
       state.services.queue = "online";
@@ -3763,7 +3767,12 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       case "evaluation": await evaluation?.refresh(); break;
       case "supply-chain": await supplyChain?.refresh(); break;
       case "personalities": await personalities?.refresh(); break;
-      case "compute": if (managedSession()) await window.EcaiComputeSettings?.refresh(); else window.EcaiComputeSettings?.clear(); break;
+      case "compute":
+        if (managedSession()) {
+          await window.EcaiAccountCompute?.refresh();
+          await window.EcaiComputeSettings?.refresh();
+        } else { window.EcaiAccountCompute?.clear(); window.EcaiComputeSettings?.clear(); }
+        break;
       case "keys": if (managedSession()) await window.EcaiOllamaKeys?.refresh(); else window.EcaiOllamaKeys?.clear(); break;
       case "code": if (state.codeSection === "model-internals") await modelInternals?.refresh(); else await refreshCode(); break;
       case "marketplace": await refreshMarket(); break;
@@ -3964,6 +3973,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     energyFlex = initEnergyFlex();
     window.EcaiIndexPool?.init({request, toast, openLogin, currentToken});
     window.EcaiComputeSettings?.init({request, toast, openLogin, currentToken});
+    window.EcaiAccountCompute?.init({request, toast, openLogin, currentToken});
     window.EcaiOllamaKeys?.init({request, toast, openLogin, currentToken});
     personalities = initPersonalities({request, currentToken, managedSession, openLogin});
     supplyChain = initSupplyChain({request, currentToken, managedSession, openLogin});

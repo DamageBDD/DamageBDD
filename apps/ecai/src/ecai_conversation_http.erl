@@ -1,7 +1,8 @@
 %%%-------------------------------------------------------------------
 %%% Authenticated conversation/project API for the ECAI dashboard.
-%%% Anonymous chat remains on /ecai/chat; durable history never accepts an
-%%% owner from the browser and is always scoped to the authenticated principal.
+%%% Chat inference requires an authenticated account, including /ecai/chat.
+%%% Durable history never accepts an owner from the browser and is always
+%%% scoped to the authenticated principal.
 %%%-------------------------------------------------------------------
 -module(ecai_conversation_http).
 
@@ -271,6 +272,8 @@ send_persistent_message(Principal, ConversationId, Message, Indexes, Req) ->
 send_validated_message(Principal, ConversationId, Message, Context, PersonalityRef, Indexes, Req) ->
             History = maps:get(recent, Context, []) ++ maps:get(related, Context, []),
             Options = #{
+                compute_owner => Principal,
+                idempotency_key => cowboy_req:header(<<"idempotency-key">>, Req, undefined),
                 history_context => History,
                 project_instructions => maps:get(project_instructions, Context, <<>>),
                 personality_ref => PersonalityRef,
@@ -475,10 +478,22 @@ authenticated_principal(State) ->
             end
     end.
 
+reply_error({chat_failed, {compute_failed, _, Billing}}, Req, State) when is_map(Billing) ->
+    reply_json(502, #{ok => false, error => <<"compute_failed">>,
+        billing => maps:with([receipt_id, price_units, decimals, currency,
+                              unit, replayed], Billing)}, Req, State);
 reply_error(Reason0, Req, State) ->
     Reason = public_reason(Reason0),
     reply_json(status(Reason), #{ok => false, error => reason_binary(Reason)}, Req, State).
 
+public_reason({chat_failed, Why}) when Why =:= authenticated_account_required;
+        Why =:= insufficient_damage; Why =:= idempotency_conflict;
+        Why =:= billing_unavailable; Why =:= compute_unavailable;
+        Why =:= node_compute_unavailable; Why =:= account_provider_failed;
+        Why =:= compute_reconciliation_required; Why =:= compute_request_in_progress;
+        Why =:= account_compute_busy; Why =:= damage_payment_unavailable;
+        Why =:= damage_payment_reverted; Why =:= damage_payment_rejected;
+        Why =:= payment_not_submitted; Why =:= invalid_idempotency_key -> Why;
 public_reason({chat_failed, _}) -> chat_unavailable;
 public_reason({unknown_fields, _}) -> invalid_request;
 public_reason({unsupported_request, _}) -> invalid_request;
@@ -486,6 +501,16 @@ public_reason(Reason) when is_atom(Reason) -> Reason;
 public_reason(_) -> conversation_operation_failed.
 
 status(unauthenticated) -> 401;
+status(authenticated_account_required) -> 401;
+status(insufficient_damage) -> 402;
+status(idempotency_conflict) -> 409;
+status(compute_reconciliation_required) -> 409;
+status(compute_request_in_progress) -> 409;
+status(account_compute_busy) -> 409;
+status(account_provider_failed) -> 502;
+status(invalid_idempotency_key) -> 400;
+status(damage_payment_reverted) -> 402;
+status(damage_payment_rejected) -> 402;
 status(forbidden) -> 403;
 status(not_found) -> 404;
 status(project_not_found) -> 404;

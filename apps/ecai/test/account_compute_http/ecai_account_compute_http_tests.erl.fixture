@@ -1,0 +1,104 @@
+-module(ecai_account_compute_http_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+ollama_anonymous_cannot_execute_even_with_auth_disabled_test() ->
+    reset(),
+    application:set_env(ecai, ollama_api_auth_required, false),
+    try
+        {401, _} = response(ecai_ollama_http:from_json(ollama_request(), #{action => chat})),
+        ?assertEqual(undefined, persistent_term:get(account_http_compute_call, undefined))
+    after application:unset_env(ecai, ollama_api_auth_required) end.
+
+ollama_authenticated_actor_and_key_reach_compute_test() ->
+    reset(),
+    {200, Body} = response(ecai_ollama_http:from_json(ollama_request(),
+        #{action => chat, ollama_api_owner => <<"alice">>})),
+    {<<"alice">>, native_chat, chat, _, Opts} = persistent_term:get(account_http_compute_call),
+    ?assertEqual(<<"one-request">>, maps:get(idempotency_key, Opts)),
+    ?assertEqual(<<"public-model">>, maps:get(<<"model">>, Body)).
+
+ollama_payment_error_is_402_test() ->
+    reset(), persistent_term:put(account_http_error, insufficient_damage),
+    {402, _} = response(ecai_ollama_http:from_json(ollama_request(),
+        #{action => chat, verified_owner => <<"alice">>})).
+
+chat_authentication_guards_generation_but_not_health_test() ->
+    reset(),
+    ?assertMatch({{false, _}, _, _}, ecai_chat_http_handler:is_authorized(#{}, #{})),
+    ?assertMatch({true, _, _}, ecai_chat_http_handler:is_authorized(#{method => <<"GET">>}, #{})),
+    {401, _} = response(ecai_chat_http_handler:from_json(chat_request(), #{action => chat})),
+    ?assertEqual(undefined, persistent_term:get(account_http_chat_call, undefined)).
+
+chat_ignores_json_owner_and_propagates_authenticated_compute_test() ->
+    reset(),
+    {200, Body} = response(ecai_chat_http_handler:from_json(chat_request(),
+        #{action => chat, verified_owner => <<"alice">>})),
+    {_, <<"alice">>, <<"hello">>, Opts} = persistent_term:get(account_http_chat_call),
+    ?assertEqual(<<"alice">>, maps:get(compute_owner, Opts)),
+    ?assertEqual(false, maps:get(self_store, Opts)),
+    ?assertEqual(<<"one-request">>, maps:get(idempotency_key, Opts)),
+    ?assertEqual(<<"alice">>, maps:get(<<"user_id">>, Body)),
+    ?assertEqual({<<"alice">>, all}, persistent_term:get(account_http_indexes)).
+
+chat_payment_error_is_402_test() ->
+    reset(), persistent_term:put(account_http_error, insufficient_damage),
+    {402, Body} = response(ecai_chat_http_handler:from_json(chat_request(),
+        #{action => chat, verified_owner => <<"alice">>})),
+    ?assertEqual(<<"insufficient_damage">>, maps:get(<<"error">>, Body)).
+
+chat_provider_error_is_redacted_test() ->
+    reset(), persistent_term:put(account_http_error, {provider_error, <<"SECRET">>}),
+    {503, Body} = response(ecai_chat_http_handler:from_json(chat_request(),
+        #{action => chat, verified_owner => <<"alice">>})),
+    ?assertEqual(<<"compute_unavailable">>, maps:get(<<"error">>, Body)).
+
+charged_failure_returns_receipt_without_provider_details_test() ->
+    reset(),
+    Billing = #{receipt_id => <<"receipt-1">>, price_units => 100, decimals => 8,
+                currency => <<"DAMAGE">>, secret => <<"SECRET">>},
+    persistent_term:put(account_http_error, {compute_failed, {private, <<"SECRET">>}, Billing}),
+    {502, Ollama} = response(ecai_ollama_http:from_json(ollama_request(),
+        #{action => chat, verified_owner => <<"alice">>})),
+    {502, Chat} = response(ecai_chat_http_handler:from_json(chat_request(),
+        #{action => chat, verified_owner => <<"alice">>})),
+    lists:foreach(fun(Body) ->
+        B = maps:get(<<"billing">>, Body),
+        ?assertEqual(<<"receipt-1">>, maps:get(<<"receipt_id">>, B)),
+        ?assertEqual(100, maps:get(<<"price_units">>, B)),
+        ?assertEqual(false, maps:is_key(<<"secret">>, B))
+    end, [Ollama, Chat]).
+
+account_model_catalog_accepts_model_without_node_timestamp_test() ->
+    {Bytes, _, _} = ecai_ollama_http:to_json(#{},
+        #{action => tags, verified_owner => <<"alice">>}),
+    #{<<"models">> := [Model]} = jsx:decode(Bytes, [return_maps]),
+    ?assertEqual(<<"account-only">>, maps:get(<<"name">>, Model)).
+
+openai_compatible_api_uses_authenticated_compute_owner_test() ->
+    reset(),
+    {200, _} = response(ecai_api:from_json(chat_request(),
+        #{action => chat_completions, verified_owner => <<"alice">>})),
+    {_, <<"alice">>, <<"hello">>, Options} = persistent_term:get(account_http_chat_call),
+    ?assertEqual(<<"alice">>, maps:get(compute_owner, Options)),
+    ?assertEqual(<<"one-request">>, maps:get(idempotency_key, Options)),
+    ?assertEqual(true, maps:get(include_retrieval_meta, Options)).
+
+openai_compatible_api_rejects_missing_actor_and_reports_pending_payment_test() ->
+    reset(),
+    {401, _} = response(ecai_api:from_json(chat_request(), #{action => chat_completions})),
+    ?assertEqual(undefined, persistent_term:get(account_http_chat_call, undefined)),
+    persistent_term:put(account_http_error, compute_reconciliation_required),
+    {409, Body} = response(ecai_api:from_json(chat_request(),
+        #{action => chat_completions, verified_owner => <<"alice">>})),
+    ?assertEqual(<<"compute_reconciliation_required">>,
+        maps:get(<<"message">>, maps:get(<<"error">>, Body))).
+
+ollama_request() -> req(#{<<"model">> => <<"public-model">>,
+    <<"messages">> => [#{<<"role">> => <<"user">>, <<"content">> => <<"hello">>}],
+    <<"stream">> => false, <<"owner">> => <<"victim">>}).
+chat_request() -> req(#{<<"message">> => <<"hello">>, <<"user_id">> => <<"victim">>}).
+req(Body) -> #{body => jsx:encode(Body), headers => #{<<"idempotency-key">> => <<"one-request">>}}.
+response({stop, #{response := {Code, _, Body}}, _}) -> {Code, jsx:decode(Body, [return_maps])}.
+reset() ->
+    [persistent_term:erase(K) || K <- [account_http_compute_call, account_http_chat_call,
+        account_http_error, account_http_indexes]], ok.

@@ -1,0 +1,7 @@
+-module(damage_http).
+-export([is_authorized/2]).
+is_authorized(Req, State) ->
+    case maps:get(authenticated, Req, false) of
+        true -> {true, Req, State#{verified_owner => <<"alice">>}};
+        false -> {{false, <<"Bearer">>}, Req, State}
+    end.

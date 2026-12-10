@@ -35,7 +35,7 @@
 ]).
 
 -ifdef(TEST).
--export([output_options/1, inference_request_id/5]).
+-export([output_options/1, inference_request_id/5, client_opts/2]).
 -endif.
 
 -define(SERVER, ?MODULE).
@@ -684,7 +684,10 @@ client_opts(Lease, Opts) ->
         {ok, Auth} -> Merged1#{auth => Auth};
         error -> Merged1
     end,
-    ecai_model_internals:apply_policy(Resolved).
+    Tuned = ecai_model_internals:apply_policy(Resolved),
+    %% Policy tuning is applied after route selection, but an admitted account
+    %% request must retain its output/transport bounds after that tuning too.
+    bounded_client_opts(Tuned, Resolved, Opts).
 
 enrich_meta(Role, Lease, ClientMeta) ->
     ClientMeta#{
@@ -1600,7 +1603,14 @@ inference_request_id(Kind, Role, Prompt0, Lease, Opts) ->
         Prompt,
         output_options(client_opts(Lease, Opts))
     },
-    sha256_hex(term_to_binary(Fingerprint, [deterministic])).
+    %% Account-facing requests must never share a provider receipt across
+    %% payers or distinct paid requests. Legacy node-internal calls retain
+    %% their existing content-addressed receipt identity.
+    Scoped = case maps:get(compute_request_scope, Opts, undefined) of
+        undefined -> Fingerprint;
+        Scope when is_binary(Scope) -> {account_compute, Scope, Fingerprint}
+    end,
+    sha256_hex(term_to_binary(Scoped, [deterministic])).
 
 output_options(Opts) ->
     maps:with(

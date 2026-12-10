@@ -1,0 +1,5 @@
+-module(ecai_knowledge).
+-export([authorize_indexes/2]).
+authorize_indexes(Owner, Indexes) ->
+    persistent_term:put(account_http_indexes, {Owner, Indexes}),
+    {ok, Indexes}.

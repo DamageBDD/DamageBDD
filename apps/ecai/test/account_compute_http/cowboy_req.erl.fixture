@@ -1,0 +1,6 @@
+-module(cowboy_req).
+-export([read_body/2, header/3, reply/4, method/1]).
+read_body(Req, _) -> {ok, maps:get(body, Req, <<>>), Req}.
+header(Name, Req, Default) -> maps:get(Name, maps:get(headers, Req, #{}), Default).
+reply(Code, Headers, Body, Req) -> Req#{response => {Code, Headers, Body}}.
+method(Req) -> maps:get(method, Req, <<"POST">>).

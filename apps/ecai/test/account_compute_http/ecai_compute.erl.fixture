@@ -1,0 +1,13 @@
+-module(ecai_compute).
+-export([execute/5, resolve_model/2, models/1]).
+execute(Owner, Kind, Role, Payload, Opts) ->
+    persistent_term:put(account_http_compute_call, {Owner, Kind, Role, Payload, Opts}),
+    case persistent_term:get(account_http_error, undefined) of
+        undefined -> {ok, #{<<"model">> => <<"private-model">>, <<"done">> => true}, #{}};
+        Why -> {error, Why}
+    end.
+resolve_model(_, Model) ->
+    {ok, #{name => Model, backend_model => <<"private-model">>, provider => openai,
+           profile => passthrough}}.
+models(_) -> [#{name => <<"account-only">>, backend_model => <<"account-only">>,
+                 provider => openai, profile => passthrough}].

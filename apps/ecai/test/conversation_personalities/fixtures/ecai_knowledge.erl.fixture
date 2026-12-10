@@ -1,0 +1,7 @@
+%% Personality HTTP fixtures do not execute a knowledge backend.
+-module(ecai_knowledge).
+-export([validate_indexes/1, authorize_indexes/2]).
+validate_indexes(all) -> {ok, all};
+validate_indexes(Ids) when is_list(Ids) -> {ok, Ids};
+validate_indexes(_) -> {error, invalid_index_selection}.
+authorize_indexes(_Owner, Selection) -> validate_indexes(Selection).
