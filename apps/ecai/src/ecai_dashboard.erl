@@ -78,8 +78,7 @@ to_html(Req, #{action := dashboard} = State) ->
 to_html(Req, #{action := search} = State) ->
     {render_tpl(?DASH_TPL("ecai_search.mustache"), base_context(Req)), Req, State};
 to_html(Req, #{action := chat} = State) ->
-    Ctx = base_context(Req),
-    {render_tpl(?DASH_TPL("ecai_chat.mustache"), Ctx), Req, State};
+    {render_dashboard_page("ecai_chat.mustache", base_context(Req)), Req, State};
 to_html(Req, #{action := indexer} = State) ->
     Ctx = base_context(Req),
     #{component := Component} = cowboy_req:match_qs([{component, [], undefined}], Req),
@@ -200,18 +199,27 @@ render_advanced_indexer_component(<<"page">>, Ctx) ->
 render_advanced_indexer_component(_, _) ->
     <<>>.
 
-render_dashboard_page("ecai_console.mustache", Ctx) ->
+browser_auth_modal(Callback) ->
     AuthCtx = #{
         logo_image => <<"/static/img/ecai-brain.svg">>,
         auth_brand_name => <<"ECAI">>,
         auth_brand_label => <<"INTELLIGENCE FABRIC">>,
         auth_brand_alt => <<"ECAI brain mark">>,
         auth_auto_open => <<"false">>,
-        auth_callback_path => <<"/dashboard">>,
         auth_allow_guest => true,
         auth_hide_node_wallet => true
     },
-    AuthHtml = damage_utils:load_template(damage, "ui/dashboard/auth_modal.mustache", AuthCtx),
+    damage_utils:load_template(damage, "ui/dashboard/auth_modal.mustache", maps:merge(AuthCtx, Callback)).
+
+render_dashboard_page("ecai_chat.mustache", Ctx) ->
+    %% The shared mobile wallet accepts only / and /dashboard as return paths.
+    AuthHtml = browser_auth_modal(#{auth_callback_path => <<"/">>}),
+    History = application:get_env(ecai, conversation_history_enabled, true) =:= true,
+    render_tpl(?DASH_TPL("ecai_chat.mustache"), Ctx#{
+        browser_auth_modal => AuthHtml, has_chat_history => History
+    });
+render_dashboard_page("ecai_console.mustache", Ctx) ->
+    AuthHtml = browser_auth_modal(#{auth_callback_path => <<"/dashboard">>}),
     %% The Video Studio markup lives in the console template itself. Older
     %% running ecai_dashboard beams therefore cannot omit it accidentally.
     Routing = damage_utils:load_template(damage, "ui/dashboard/bdd_routing.mustache", Ctx),
