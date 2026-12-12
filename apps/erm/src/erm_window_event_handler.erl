@@ -1,104 +1,94 @@
 -module(erm_window_event_handler).
 -behaviour(gen_server).
 
-%% API
+%% Compatibility API. Event callbacks still receive a list of event tokens.
 -export([start_link/0, stop/0, subscribe/1, unsubscribe/0]).
-
-%% gen_server callbacks
 -export([init/1, handle_info/2, handle_cast/2, handle_call/3, terminate/2, code_change/3]).
 
 -record(state, {
-    port,
-    current_tag = "unknown",
-    %% [{Pid, CallbackFun}]
-    subscribers = []
+    source = undefined,
+    source_monitor = undefined,
+    retry_timer = undefined,
+    subscribers = #{}
 }).
 
--define(HERBSCLIENT, "herbstclient").
-
-%%% Public API
-
-start_link() ->
-    gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
-
-stop() ->
-    gen_server:cast(?MODULE, stop).
-
-%% Allow external modules to subscribe to herbst events
+start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+stop() -> gen_server:cast(?MODULE, stop).
 subscribe(Fun) when is_function(Fun, 1) ->
     gen_server:call(?MODULE, {subscribe, self(), Fun}).
-
-unsubscribe() ->
-    gen_server:call(?MODULE, {unsubscribe, self()}).
-
-%%% GenServer Callbacks
+unsubscribe() -> gen_server:call(?MODULE, {unsubscribe, self()}).
 
 init([]) ->
-    Port = open_port({spawn, "herbstclient --idle"}, [stream, {line, 16384}, use_stdio]),
-    {ok, #state{port = Port}}.
+    %% All listeners share the single supervised/standalone hlwm_events owner.
+    %% Opening another raw --idle port here used to leak on handler failure.
+    {ok, connect(#state{})}.
 
-handle_info({Port, {data, Line}}, State = #state{port = Port, subscribers = Subs}) ->
-    Event = parse_event(Line),
-    [erm_otp_compat:catch_value(fun() -> apply(Fun, [Event]) end) || {_Pid, Fun} <- Subs],
-    {noreply, State};
-handle_info({_Port, closed}, State) ->
-    io:format("⚠️  herbstclient port closed.~n"),
-    {stop, normal, State};
-handle_info({'EXIT', Port, Reason}, State = #state{port = Port}) ->
-    io:format("💥 herbstclient port died: ~p~n", [Reason]),
-    {stop, normal, State};
-handle_info({port, _Port, {data, Data}}, State) ->
-    Line = binary_to_list(Data),
-    case string:tokens(Line, " ") of
-        ["tag_changed" | _] ->
-            CurrentTag = get_tag(),
-            NewState = State#state{current_tag = CurrentTag},
-            update_xsetroot(CurrentTag),
-            {noreply, NewState};
-        _ ->
-            {noreply, State}
+handle_info({hlwm_event, Source, Event},
+            S = #state{source = Source, subscribers = Subs}) when is_pid(Source) ->
+    Tokens = string:tokens(maps:get(raw, Event, ""), " \t"),
+    maps:foreach(fun(_Pid, {_Ref, Fun}) ->
+        try Fun(Tokens) catch _:_ -> ok end
+    end, Subs),
+    {noreply, S};
+handle_info({'DOWN', Ref, process, Source, _},
+            S = #state{source = Source, source_monitor = Ref}) ->
+    {noreply, schedule_connect(S#state{source = undefined, source_monitor = undefined})};
+handle_info({'DOWN', Ref, process, Pid, _}, S = #state{subscribers = Subs}) ->
+    case maps:get(Pid, Subs, undefined) of
+        {Ref, _Fun} -> {noreply, S#state{subscribers = maps:remove(Pid, Subs)}};
+        _ -> {noreply, S}
     end;
-handle_info(timeout, State) ->
-    %% Initial set of tag
-    CurrentTag = get_tag(),
-    update_xsetroot(CurrentTag),
-    {noreply, State#state{current_tag = CurrentTag}};
-handle_info(_, State) ->
-    {noreply, State}.
+handle_info({timeout, Ref, connect}, S = #state{retry_timer = Ref}) ->
+    {noreply, connect(S#state{retry_timer = undefined})};
+handle_info(_, S) -> {noreply, S}.
 
-handle_call({subscribe, Pid, Fun}, _From, State) ->
-    NewSubs = lists:keystore(Pid, 1, State#state.subscribers, {Pid, Fun}),
-    {reply, ok, State#state{subscribers = NewSubs}};
-handle_call({unsubscribe, Pid}, _From, State) ->
-    NewSubs = lists:keydelete(Pid, 1, State#state.subscribers),
-    {reply, ok, State#state{subscribers = NewSubs}};
-handle_call(_, _From, State) ->
-    {reply, ok, State}.
+handle_call({subscribe, Pid, Fun}, {Pid, _}, S) when is_function(Fun, 1) ->
+    S1 = remove_subscriber(Pid, S),
+    Ref = erlang:monitor(process, Pid),
+    {reply, ok, S1#state{subscribers = (S1#state.subscribers)#{Pid => {Ref, Fun}}}};
+handle_call({unsubscribe, Pid}, {Pid, _}, S) ->
+    {reply, ok, remove_subscriber(Pid, S)};
+handle_call(_, _From, S) -> {reply, ok, S}.
 
-handle_cast(stop, State = #state{port = Port}) ->
-    port_close(Port),
-    {stop, normal, State}.
+handle_cast(stop, S) -> {stop, normal, S};
+handle_cast(_, S) -> {noreply, S}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, S) ->
+    cancel_timer(S#state.retry_timer),
+    case S#state.source of
+        Pid when is_pid(Pid) ->
+            try hlwm_events:unsubscribe(Pid) catch _:_ -> ok end;
+        _ -> ok
+    end,
     ok.
 
-code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
+code_change(_OldVsn, S, _Extra) -> {ok, S}.
 
-%%%===================================================================
-%%% Internal Functions
-%%%===================================================================
-
-get_tag() ->
-    case os:cmd(?HERBSCLIENT ++ " attr tags.focus.name") of
-        [] -> "unknown";
-        Tag -> string:trim(Tag)
+connect(S) ->
+    try hlwm_events:get_or_start(#{}) of
+        Pid when is_pid(Pid) ->
+            Ref = erlang:monitor(process, Pid),
+            try hlwm_events:subscribe(Pid) of
+                ok -> S#state{source = Pid, source_monitor = Ref}
+            catch _:_ ->
+                erlang:demonitor(Ref, [flush]),
+                schedule_connect(S)
+            end;
+        _ -> schedule_connect(S)
+    catch _:_ -> schedule_connect(S)
     end.
 
-update_xsetroot(Tag) ->
-    _ = os:cmd("xsetroot -name '" ++ Tag ++ "'").
+schedule_connect(S) ->
+    cancel_timer(S#state.retry_timer),
+    S#state{retry_timer = erlang:start_timer(1000, self(), connect)}.
 
-%%% Event Parsing
+cancel_timer(undefined) -> ok;
+cancel_timer(Ref) -> erlang:cancel_timer(Ref), ok.
 
-parse_event(Line) ->
-    string:tokens(string:trim(Line), " ").
+remove_subscriber(Pid, S = #state{subscribers = Subs}) ->
+    case maps:take(Pid, Subs) of
+        {{Ref, _Fun}, Rest} ->
+            erlang:demonitor(Ref, [flush]),
+            S#state{subscribers = Rest};
+        error -> S
+    end.
