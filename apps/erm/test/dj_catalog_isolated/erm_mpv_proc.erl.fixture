@@ -1,0 +1,12 @@
+%% Record the exact verified file loaded by the production DJ media boundary.
+-module(erm_mpv_proc).
+-export([ensure_started/0,command/2,command/3]).
+
+ensure_started() -> ok.
+command(load_cached_audio,[Path,Format]) ->
+    Id=ets:update_counter(dj_playback_fixture,count,1,{count,0}),
+    true=ets:insert(dj_playback_fixture,{entry,Id,Path,Format}), ok.
+command(play,[],_) -> ok;
+command(get_property,[<<"playlist">>],_) ->
+    [{entry,Id,Path,_}]=ets:lookup(dj_playback_fixture,entry),
+    {ok,[#{<<"id">>=>Id,<<"current">>=>true,<<"filename">>=>Path}]}.

@@ -2,7 +2,7 @@
 %% No model output becomes a path, URL, executable or fabricated recording.
 -module(erm_dj_match).
 -include("erm_playlist.hrl").
--export([recommend/3, recommend/4, play/1, candidates/0, diagnostics/0, matches/2, parse_bpm/1,
+-export([recommend/3, recommend/4, prepare/1, play/1, candidates/0, diagnostics/0, matches/2, parse_bpm/1,
          from_playlist/1, constrain/3,index_tracks/2]).
 
 recommend(Context, Recent, Limit) ->
@@ -24,9 +24,15 @@ recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent
                         {error, {Kind, match_diagnostics(All,Context)}};
                     Allowed ->
                         C = rank_context(Context, Recent),
-                        %% Bound scoring after hard constraints and repeat
-                        %% avoidance, so late catalogue rows remain discoverable.
-                        rank(lists:sublist(Allowed,10000), C, Limit)
+                        %% The local index bounds scoring after its constraints
+                        %% and history filters. Mixed catalogs rank in batches.
+                        Input = case lists:any(fun(T) ->
+                            maps:get(source,T) =:= ektoplazm_catalog
+                        end,Allowed) of
+                            true -> Allowed;
+                            false -> lists:sublist(Allowed,10000)
+                        end,
+                        rank(Input, C, Limit)
                 end;
             Error -> Error
         end
@@ -38,14 +44,29 @@ candidates() -> candidates(#{}).
 candidates(Context) -> guarded(fun() ->
     case erm_dj:start() of
         {ok, _} ->
-            case index_start() of
-                {ok,_} -> erm_music_index:select(Context);
-                {error,music_index_not_started} -> legacy_candidates();
+            LocalResult = local_candidates(Context),
+            Remote = erm_dj:catalog_tracks(),
+            case LocalResult of
+                {ok,Local} -> first_candidates(Local ++ Remote);
+                _ when Remote =/= [] -> {ok,Remote};
                 Error -> Error
             end;
         Error -> Error
     end
 end).
+
+%% Local search keeps its existing revision-based postings. The independent
+%% Ektoplazm catalog supplies metadata even without a running playlist.
+local_candidates(Context) ->
+    case {whereis(playlist),whereis(erm_dj_catalog)} of
+        {undefined,Pid} when is_pid(Pid) -> {ok,[]};
+        _ ->
+            case index_start() of
+                {ok,_} -> erm_music_index:select(Context);
+                {error,music_index_not_started} -> legacy_candidates();
+                Error -> Error
+            end
+    end.
 
 index_start() ->
     case code:ensure_loaded(erm_music_index) of
@@ -57,21 +78,40 @@ index_start() ->
 %% Normal ERM media sessions own erm_music_index under erm_sup.
 legacy_candidates() ->
     case erm_dj:tracks() of
-                {ok, Cached} ->
-                    %% A restored queue is not proof of a current music index.
-                    %% Coalesce with the background scan and wait for metadata.
-                    %% Offline roots must not prevent usable explicit/cache rows
-                    %% from playing; scan_status retains the failure details.
-                    case playlist:ensure_scanned() of
-                        {ok,_} -> {ok, available_tracks(Cached)};
-                        {error,{no_media_dirs_available,_}} -> {ok, available_tracks(Cached)};
-                        Error -> Error
-                    end;
+        {ok,Cached} ->
+            case playlist:ensure_scanned() of
+                {ok,_} -> {ok,available_tracks(Cached)};
+                {error,{no_media_dirs_available,_}} -> {ok,available_tracks(Cached)};
                 Error -> Error
+            end;
+        Error -> Error
+    end.
+
+%% With an empty local library, a first request can arrive while the new
+%% catalog has its first HTML page in flight. Wait in the matching worker;
+%% diagnostics and matches with any existing candidates return immediately.
+first_candidates([]) ->
+    case whereis(erm_dj_catalog) of
+        undefined -> {ok,[]};
+        _ -> await_first_page(erlang:monotonic_time(millisecond) + 15000)
+    end;
+first_candidates(Tracks) -> {ok,Tracks}.
+
+await_first_page(Deadline) ->
+    case erm_dj_catalog:status() of
+        #{candidates:=N} when N > 0 -> {ok,erm_dj:catalog_tracks()};
+        #{last_error:=#{crawl:=Reason}} -> {error,{catalog_index,Reason}};
+        #{crawl_state:=indexing} ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(200),await_first_page(Deadline);
+                false -> {error,catalog_indexing}
+            end;
+        _ -> {ok,[]}
     end.
 
 available_tracks(Cached) ->
-    index_tracks([T || {_,T} <- playlist:all()],Cached).
+    Rows = case whereis(playlist) of undefined -> []; _ -> playlist:all() end,
+    index_tracks([T || {_,T} <- Rows],Cached).
 
 %% Called only by the background index builder. Resolve filesystem and licence
 %% eligibility once per catalogue revision; playback revalidates the selection.
@@ -104,15 +144,16 @@ diagnostics() -> guarded(fun() ->
         undefined -> [];
         _ -> case erm_dj:tracks() of {ok,Ts} -> Ts; _ -> [] end
     end,
-    catalogue_diagnostics(available_tracks(Cached))
+    catalogue_diagnostics(available_tracks(Cached) ++ erm_dj:catalog_tracks())
 end).
 
 catalogue_diagnostics(Tracks) ->
     #{audio_tracks => length(Tracks),
       local_audio_tracks => length([T || T <- Tracks, maps:get(source,T) =:= playlist]),
+      catalog_tracks => length([T || T <- Tracks, maps:get(source,T) =:= ektoplazm_catalog]),
       genre_tagged => length([T || T <- Tracks, maps:get(tags,T,[]) =/= []]),
       bpm_tagged => length([T || T <- Tracks, maps:is_key(bpm,T)]),
-      scan => playlist:scan_status()}.
+      scan => case whereis(playlist) of undefined -> #{}; _ -> playlist:scan_status() end}.
 
 match_diagnostics(Tracks, Context) ->
     BeforeTempo = [T || T <- Tracks, matches(T,maps:remove(tempo,Context))],
@@ -148,7 +189,7 @@ rank(Tracks, Context, Limit) ->
     Input = [case maps:find(bpm,T) of
                  {ok,B} -> T#{bpm => round(B)}; error -> T end || T <- Tracks],
     ById = maps:from_list([{maps:get(id,T),T} || T <- Tracks]),
-    case erm_dj:recommend_tracks(Input, Context, Limit) of
+    case erm_dj:recommend_indexed(Input, Context, Limit) of
         {ok, Ranked} -> {ok,[maps:merge(T,maps:get(maps:get(id,T),ById)) || T <- Ranked]};
         Error -> Error
     end.
@@ -198,6 +239,25 @@ rank_context(C, Recent) ->
         _ -> Base
     end.
 
+prepare(#{source:=ektoplazm_catalog,id:=Id,score:=Score}=Track) ->
+    case erm_dj_catalog:prepare(Id,Score) of
+        {ok,Media} -> {ok,Track#{media=>Media,path=>text(maps:get(local_path,Media))}};
+        Error -> Error
+    end;
+prepare(Track) -> {ok,Track}.
+
+play(#{source:=ektoplazm_catalog,id:=Id,media:=Media}=Track) -> guarded(fun() ->
+    Opts=application:get_env(erm,dj,#{}),
+    case erm_dj_media:permitted(Media,Opts) of
+        ok -> case erm_dj_media:play_managed(Media) of
+            ok ->
+                _=erm_dj:record_play(Id),
+                {ok,(maps:remove(media,Track))#{ipfs_cid=>maps:get(ipfs_cid,Media)}};
+            Error -> Error
+        end;
+        Error -> Error
+    end
+end);
 play(#{source:=ecdj,id:=Id}) ->
     case permitted_job() of
         false -> {error,cancelled};
@@ -227,7 +287,10 @@ end);
 play(_) -> {error, invalid_track}.
 
 played(Id, Track) ->
-    case playlist:set_current(Id) of ok -> {ok,Track}; Error -> Error end.
+    case playlist:set_current(Id) of
+        ok -> erm_dj:player_changed(), {ok,Track};
+        Error -> Error
+    end.
 
 local_audio(P) ->
     Ext = string:lowercase(filename:extension(unicode:characters_to_list(P))),

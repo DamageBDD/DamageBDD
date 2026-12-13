@@ -49,6 +49,19 @@ invalid_requests_and_oversize_library_do_not_crash_test()->with_dj(#{},fun(Pid,_
     assert_backend(Pid,erm)
 end).
 
+indexed_ranking_covers_entire_catalog_and_rotates_equal_genres_test()->
+    Base=#{source=>ektoplazm_catalog,title=><<"Music">>,tags=>[<<"ambient">>]},
+    Ambient=[Base#{id=>integer_to_binary(N)} || N<-lists:seq(1,10001)],
+    Tail=Base#{id=><<"tail">>,tags=>[<<"techno">>]},
+    Disco=Base#{id=><<"disco">>,tags=>[<<"disco">>]},
+    Tracks=Ambient ++ [Disco,Tail],
+    { {ok,[Winner]},_}=erm_dj_engine:recommend_indexed(Tracks,#{},erm_dj_policy:default(),
+        #{<<"tail">>=>2},1,#{ranking_backend=>erm}),
+    ?assertEqual(<<"tail">>,maps:get(id,Winner)),
+    {{ok,Top},_}=erm_dj_engine:recommend_indexed(Tracks,#{},erm_dj_policy:default(),
+        #{},3,#{ranking_backend=>erm}),
+    ?assertEqual([[<<"ambient">>],[<<"disco">>],[<<"techno">>]],lists:sort([maps:get(tags,T)||T<-Top])).
+
 missing_and_incompatible_optional_interfaces_test_()->
     [?_test(with_dj(#{},fun(Pid,_)->
         case Package of absent->ok;_->fixture(ecai_dj_package,Package) end,

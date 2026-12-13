@@ -4,6 +4,7 @@
 session_test_()->
     {foreach,fun setup/0,fun cleanup/1,[
         fun idle_start/0,fun requested_music/0,fun owned_eof_advances/0,
+        fun indexed_queue_prefetch_and_eof/0,fun failed_download_uses_next_slot/0,fun canceled_fetch_never_plays/0,
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
@@ -30,6 +31,29 @@ requested_music()->
 owned_eof_advances()->
     play(),ended(count(entry),<<"eof">>),wait(fun()->count(plays)=:=2 end),
     wait_idle(),?assertMatch(#{title:=<<"b">>},maps:get(current,erm_dj_session:status())).
+indexed_queue_prefetch_and_eof()->
+    catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
+    wait(fun()->count({prepare,<<"two">>})=:=1 end),
+    S=erm_dj_session:status(),?assertMatch(#{current:=#{id:=<<"one">>}},S),
+    ?assertEqual([<<"two">>,<<"three">>],[maps:get(id,T)||T<-maps:get(queue,S)]),
+    ?assertEqual(undefined,count({prepare,<<"three">>})),
+    ?assertEqual(undefined,count({prepare,<<"four">>})),
+    ended(count(entry),<<"eof">>),wait(fun()->count(plays)=:=2 end),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()).
+failed_download_uses_next_slot()->
+    catalog_rows(),erm_dj_session_fixture:set({fail,<<"one">>},true),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()),
+    ?assertEqual(1,count(plays)).
+canceled_fetch_never_plays()->
+    catalog_rows(),erm_dj_session_fixture:set({delay,<<"one">>},250),
+    ok=erm_dj_session:next(),wait(fun()->count({prepare,<<"one">>})=:=1 end),
+    ok=erm_dj_session:enable(false),timer:sleep(280),
+    ?assertEqual(0,count(plays)),?assertEqual([],maps:get(queue,erm_dj_session:status())).
+catalog_rows()->
+    Rows=[#{id=>Id,source=>ektoplazm_catalog,tags=>[<<"ambient">>],title=>Id,
+            artist=><<"Artist">>,score=>17}||Id<-[<<"one">>,<<"two">>,<<"three">>,<<"four">>]],
+    erm_dj_session_fixture:set(missing,{rows,Rows}).
 foreign_eof_ignored()->
     play(),ended(999,<<"eof">>),sync(),?assertEqual(1,count(plays)).
 external_stop_stays_stopped()->

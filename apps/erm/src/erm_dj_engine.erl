@@ -1,7 +1,7 @@
 %% Optional ECAI integration boundary. ERM owns its portable policy format and
 %% deterministic baseline so a standalone user node can always rank music.
 -module(erm_dj_engine).
--export([recommend/6,status/1]).
+-export([recommend/6,recommend_indexed/6,status/1]).
 
 status(Opts) ->
     case requested(Opts) of
@@ -34,6 +34,53 @@ recommend(Tracks,Context,Policy,Feedback,Limit,Opts) ->
                 end
             end
     end.
+
+%% The portable ranker accepts at most 10,000 rows per call. Rank each
+%% catalog style in bounded batches, then merge the best scores globally.
+%% Equal scores alternate styles, so a large release or genre cannot fill
+%% every slot by winning the deterministic ID tie-break.
+recommend_indexed(Tracks,Context,Policy,Feedback,Limit,Opts)
+  when is_integer(Limit), Limit >= 0, Limit =< 100 ->
+    case lists:any(fun(T) -> maps:get(source,T,undefined) =:= ektoplazm_catalog end, Tracks) of
+        false -> recommend(Tracks,Context,Policy,Feedback,Limit,Opts);
+        true ->
+            Groups = maps:groups_from_list(fun style_group/1, Tracks),
+            Rank = fun(Batch) -> recommend(Batch,Context,Policy,Feedback,Limit,Opts) end,
+            try
+                {GroupsRanked,Engine} = lists:mapfoldl(fun(Group,_) ->
+                    {Rows,Info} = rank_batches(Group,Rank,[]),
+                    Best = lists:sublist(lists:sort(fun score_order/2, Rows),Limit),
+                    {lists:enumerate(Best),Info}
+                end, status(Opts), maps:values(Groups)),
+                Final = lists:sort(fun({IA,A},{IB,B}) ->
+                    {-maps:get(score,A),IA,maps:get(id,A)} <
+                    {-maps:get(score,B),IB,maps:get(id,B)}
+                end, lists:append(GroupsRanked)),
+                {{ok,[T || {_,T} <- lists:sublist(Final,Limit)]},Engine}
+            catch throw:{rank_failed,Error} -> Error end
+    end;
+recommend_indexed(_,_,_,_,_,Opts) -> {{error,invalid_recommendation_input},status(Opts)}.
+
+style_group(#{source:=ektoplazm_catalog,tags:=[Style|_]}) -> Style;
+style_group(#{source:=ektoplazm_catalog}) -> untagged;
+style_group(_) -> local.
+
+rank_batches(Tracks,Rank,Acc) when length(Tracks) > 5000 ->
+    {Batch,Rest} = lists:split(5000,Tracks),
+    {Rows,_} = rank_batch(Batch,Rank),
+    rank_batches(Rest,Rank,Rows ++ Acc);
+rank_batches(Tracks,Rank,Acc) ->
+    {Rows,Engine} = rank_batch(Tracks,Rank),
+    {Rows ++ Acc,Engine}.
+
+rank_batch(Tracks,Rank) ->
+    case Rank(Tracks) of
+        {{ok,Rows},Engine} -> {Rows,Engine};
+        Error -> throw({rank_failed,Error})
+    end.
+
+score_order(A,B) ->
+    {-maps:get(score,A),maps:get(id,A)} < {-maps:get(score,B),maps:get(id,B)}.
 
 local_rank(T,C,P,F,N) ->
     %% Defensive guard also covers a stale/incompatible hot-loaded local module.

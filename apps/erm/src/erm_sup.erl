@@ -576,10 +576,10 @@ wait_unregistered(Name, Attempts) ->
 %%%===================================================================
 
 dj_specs() ->
-    case application:get_env(erm, dj, #{}) of
-        #{enabled := true} -> [erm_dj:child_spec()];
-        _ -> []
-    end.
+    Opts = application:get_env(erm, dj, #{}),
+    DJ = case Opts of #{enabled := true} -> [erm_dj:child_spec()]; _ -> [] end,
+    Cat = case Opts of #{catalog := #{enabled := true}} -> [erm_dj_catalog:child_spec()]; _ -> [] end,
+    DJ ++ Cat.
 
 media_specs() ->
     case media_enabled() of

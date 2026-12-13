@@ -81,7 +81,7 @@ init_ui(Window,Server) ->
         Root=ref(gtkgs:create(frame,Scroll,
             [{orient,vertical},{spacing,10},{margin,18},{expand,true}])),
         _=label(Root,"ECDJ · open music discovery"),
-        _=label(Root,"Fetch a release, cache its licensed audio, then recommend and play."),
+        _=label(Root,"Choose a recommendation to fetch and play its licensed audio."),
         _=label(Root,"Ektoplazm release URL"),
         URL=ref(gtkgs:create(entry,erm_dj_url,Root,
             [{text,""},{hexpand,true}])),
@@ -159,17 +159,18 @@ action(recommend,S) ->
         Error -> message(format(Error),S)
     end;
 action(play,S) -> play_selection(S);
-action(next,S=#{recommendations:=[]}) -> message("Recommend some cached music first.",S);
+action(next,S=#{recommendations:=[]}) -> message("Choose Recommend first.",S);
 action(next,S=#{recommendations:=Tracks,index:=I}) ->
     play_selection(S#{index=>(I+1) rem length(Tracks)});
 action(like,S) -> rate(1,S);
 action(dislike,S) -> rate(-1,S);
 action(_,S) -> S.
 
-play_selection(S=#{recommendations:=[]}) -> message("Recommend some cached music first.",S);
+play_selection(S=#{recommendations:=[]}) -> message("Choose Recommend first.",S);
 play_selection(S=#{recommendations:=Tracks,index:=I}) ->
     T=lists:nth(I+1,Tracks),
-    work(play,fun()->erm_dj:play(maps:get(id,T)) end,S).
+    Key=case T of #{source:=ektoplazm_catalog}->T; _->maps:get(id,T) end,
+    work(play,fun()->erm_dj:play(Key) end,S).
 rate(_,S=#{current:=undefined}) -> message("Play a track before rating it.",S);
 rate(Rating,S=#{current:=T}) ->
     work(rate,fun()->erm_dj:rate(maps:get(id,T),Rating) end,S).
@@ -197,7 +198,7 @@ result(cache,{ok,Tracks},S) when is_list(Tracks) ->
 result(recommend,{ok,Tracks},S) when is_list(Tracks) ->
     Lines=[io_lib:format("~B. ~ts — ~ts",[N,maps:get(artist,T,<<"Unknown artist">>),
                          maps:get(title,T,<<"Untitled">>)]) || {N,T}<-lists:zip(lists:seq(1,length(Tracks)),Tracks)],
-    Text=case Lines of []->"No cached music matches. Fetch and cache a release first.";
+    Text=case Lines of []->"No matching indexed music yet.";
                           _->lists:join("\n",Lines) end,
     ok=gtkgs:config(maps:get(recommendations_label,S),{label,unicode:characters_to_binary(Text)}),
     message("Recommendations ready. Play selection starts the first result.",

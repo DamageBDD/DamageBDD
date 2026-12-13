@@ -1,6 +1,6 @@
 -module(erm_dj_session_fixture).
 -compile({no_auto_import,[get/1]}).
--export([reset/0,set/2,get/1,plan/2,recommend/3,recommend/4,play/1,ensure_started/0,command/3,capture/2,ipc_path/0]).
+-export([reset/0,set/2,get/1,plan/2,recommend/3,recommend/4,prepare/1,play/1,ensure_started/0,command/3,capture/2,ipc_path/0]).
 reset()->
     ets:new(?MODULE,[named_table,public,set]),
     lists:foreach(fun({K,V})->set(K,V) end,
@@ -20,9 +20,17 @@ recommend(C,Recent,_)->
     case get(missing) of
         true->{ok,[]};
         {error,R}->{error,R};
+        {rows,Rows}->{ok,Rows};
         _->N=case Recent of [<<"a">>|_]-><<"b">>;_-><<"a">> end,
             {ok,[#{id=>N,path=><<"/music/",N/binary,".mp3">>,title=>N,
                 artist=><<"Artist">>,tags=>maps:get(tags,C,[]),bpm=>110}]}
+    end.
+prepare(#{id:=Id}=T)->
+    ets:update_counter(?MODULE,{prepare,Id},1,{{prepare,Id},0}),
+    case get({fail,Id}) of
+        true->{error,quota_exhausted};
+        _->case get({delay,Id}) of undefined->ok;Ms->timer:sleep(Ms) end,
+            {ok,T#{path=><<"/music/",Id/binary,".mp3">>}}
     end.
 play(T)->
     case erm_dj_session:permit(erlang:get(erm_dj_job_ref)) of

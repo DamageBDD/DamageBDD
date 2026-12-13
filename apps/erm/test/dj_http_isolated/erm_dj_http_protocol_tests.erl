@@ -2,10 +2,12 @@
 -include_lib("eunit/include/eunit.hrl").
 
 request(Scenario, Extra) ->
+    request(Scenario,Extra,<<"https://ektoplazm.com/source">>).
+request(Scenario,Extra,URL) ->
     flush(),
     application:set_env(erm,dj_http_test_report,self()),
     application:set_env(erm,dj_http_test_scenario,Scenario),
-    erm_dj_http:get(<<"https://ektoplazm.com/source">>,maps:merge(#{max_bytes=>6,timeout=>1000},Extra)).
+    erm_dj_http:get(URL,maps:merge(#{max_bytes=>6,timeout=>1000},Extra)).
 flush() -> receive _ -> flush() after 0 -> ok end.
 
 normal_and_tls_test() ->
@@ -61,3 +63,12 @@ trapping_caller_mailbox_test() ->
         ?assertEqual({ok,<<"abcdef">>},request(normal,#{})),
         receive {'EXIT',_,_}->?assert(false) after 30->ok end
     after process_flag(trap_exit,Old) end.
+
+signed_file_server_test() ->
+    Source = <<"https://ektoplazm.com/files/Some%20Album%20-%20MP3.zip">>,
+    ?assertEqual({ok,<<"abcdef">>},request(file_server,#{},Source)),
+    receive {opened,"ziggurat.ektoplazm.com",443,#{transport:=tls}} -> ok
+    after 1000 -> ?assert(false) end,
+    ?assertEqual({error,untrusted_url},request(wrong_file,#{},Source)),
+    ?assertEqual({error,untrusted_url},request(file_server,#{})),
+    ?assertEqual({error,untrusted_url},erm_dj_http:validate_url(<<"https://ziggurat.ektoplazm.com/files/a.zip">>)).

@@ -4,7 +4,8 @@
 -include_lib("kernel/include/file.hrl").
 -export([start/0,start_link/0,start_link/1,child_spec/0,stop/0,status/0,
          discover/0,fetch/1,cache_release/1,releases/0,tracks/0,
-         recommend/2,recommend_tracks/3,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
+         recommend/2,recommend_tracks/3,recommend_indexed/3,catalog_tracks/0,record_play/1,
+         player_changed/0,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
          show/0,music_revision/0,cache_root/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 -define(MAX_STATE,8388608).
@@ -12,6 +13,25 @@
 child_spec()->#{id=>?MODULE,start=>{?MODULE,start_link,[]},restart=>permanent,
                 shutdown=>5000,type=>worker,modules=>[?MODULE]}.
 start()->
+    case start_core() of
+        {ok,_}=OK ->
+            maybe_start_catalog(),
+            OK;
+        Error -> Error
+    end.
+maybe_start_catalog() ->
+    case {whereis(erm_dj_catalog),whereis(erm_sup),application:get_env(erm,dj,#{})} of
+        {undefined,Sup,#{catalog:=#{enabled:=Enabled}}}
+          when is_pid(Sup),(Enabled=:=true orelse Enabled=:=on_demand) ->
+            case supervisor:start_child(Sup,erm_dj_catalog:child_spec()) of
+                {ok,_}->ok;
+                {error,{already_started,_}}->ok;
+                {error,already_present}->supervisor:restart_child(Sup,erm_dj_catalog);
+                {error,R}->logger:warning("Ektoplazm index unavailable: ~p",[R])
+            end;
+        _ -> ok
+    end.
+start_core()->
     case whereis(?MODULE) of
         P when is_pid(P)->{ok,P};
         undefined->case whereis(erm_sup) of
@@ -20,6 +40,7 @@ start()->
               #{mode:=Mode} when Mode=:=greeter; Mode=:=session_host->{error,not_a_user_session};
               _->case supervisor:start_child(erm_sup,child_spec()) of
                 {error,already_present}->supervisor:restart_child(erm_sup,?MODULE);
+                {error,{already_started,Pid}}->{ok,Pid};
                 R->R
               end
             end
@@ -45,7 +66,63 @@ tracks()->call(tracks).
 %% do not change the catalogue and must not trigger an index rebuild.
 music_revision()->call(music_revision).
 cache_root()->call(cache_root).
-recommend(Context,Limit)->call({recommend,Context,Limit}).
+recommend(Context,Limit) when is_map(Context) ->
+    case catalog_tracks() of
+        [] -> call({recommend,Context,Limit});
+        Remote -> case call(recommend_inputs) of
+            {ok,Allowed,Recent} -> recommend_indexed(Allowed ++ Remote,Context#{recent_ids=>Recent},Limit);
+            Error -> Error
+        end
+    end;
+recommend(_,_) -> {error,bad_request}.
+
+catalog_tracks() ->
+    case whereis(erm_dj_catalog) of
+        undefined -> [];
+        _ -> case erm_dj_catalog:candidates() of {ok,Tracks} -> Tracks; _ -> [] end
+    end.
+
+%% Large-catalog scoring runs in the requesting worker, so status, pause and
+%% feedback keep responding during an all-genres recommendation.
+recommend_indexed(Tracks,Context,Limit) ->
+    case call(ranking_settings) of
+        {ok,Policy,Feedback,Opts} ->
+            {Result,Backend} = erm_dj_engine:recommend_indexed(Tracks,Context,Policy,Feedback,Limit,Opts),
+            gen_server:cast(?MODULE,{ranking_backend,Backend}),
+            case {whereis(erm_dj_catalog),Result} of
+                {Pid,{ok,Rows}} when is_pid(Pid) ->
+                    %% Retained tracks outside the shortlist still need a real
+                    %% eviction order. Evaluate all matching residents with
+                    %% the same policy, context and backend as the selector.
+                    Winners = score_map(Rows),
+                    Retained = maps:from_keys(erm_dj_catalog:cached_ids(),true),
+                    Others = [T || #{source:=ektoplazm_catalog,id:=Id}=T <- Tracks,
+                                   is_map_key(Id,Retained), not is_map_key(Id,Winners)],
+                    case rank_retained(Others,Context,Policy,Feedback,Opts,Winners) of
+                        {ok,Scores} -> erm_dj_catalog:scores(Scores);
+                        _ -> ok
+                    end;
+                _ -> ok
+            end,
+            Result;
+        Error -> Error
+    end.
+
+score_map(Rows) ->
+    maps:from_list([{Id,Score} || #{source:=ektoplazm_catalog,id:=Id,score:=Score} <- Rows]).
+
+%% Backend result limit is 100. Asking for every item in a batch preserves
+%% the score of the worst retained file too. Policy exclusions are omitted.
+rank_retained([],_,_,_,_,Acc) -> {ok,Acc};
+rank_retained(Tracks,C,P,F,O,Acc) ->
+    {Batch,Rest}=lists:split(min(100,length(Tracks)),Tracks),
+    case erm_dj_engine:recommend(Batch,C,P,F,length(Batch),O) of
+        {{ok,Rows},_} -> rank_retained(Rest,C,P,F,O,maps:merge(Acc,score_map(Rows)));
+        {Error,_} -> Error
+    end.
+
+record_play(Id) -> call({played,Id}).
+player_changed() -> gen_server:cast(?MODULE,player_changed).
 %% Session candidates have already been constrained to the user's request.
 %% Keep the same saved ECAI policy and feedback for local and cached music.
 recommend_tracks(Tracks,Context,Limit)->call({recommend_tracks,Tracks,Context,Limit}).
@@ -57,13 +134,37 @@ import_policy(Bin)->case erm_dj_policy:import(Bin) of
 show()->erm_dj_widget:show().
 
 %% Playback happens in the caller, never while holding the catalogue loop.
+play(#{source:=ektoplazm_catalog,id:=Id,score:=Score}) when is_integer(Score) ->
+    manual_play(Id,Score);
+play(#{id:=Id}) when is_binary(Id) -> play(Id);
 play(Id)->
     case call({track,Id}) of
         {ok,T}->case erm_dj_media:play(T) of
             ok->case call({played,Id}) of ok->{ok,T}; E->E end;
             E->E
         end;
+        {error,unknown_track} -> manual_play(Id,0);
         E->E
+    end.
+
+manual_play(Id,Score) ->
+    case call({manual_start,Id}) of
+        {ok,Ref} ->
+            Result = try
+                case erm_dj_catalog:prepare(Id,Score) of
+                    {ok,T} -> case erm_dj_media:play_managed(T) of
+                        ok -> {ok,T#{id=>Id,source=>ektoplazm_catalog}};
+                        Error -> Error
+                    end;
+                    Error -> Error
+                end
+            catch exit:_ -> {error,catalog_unavailable} end,
+            Played = case Result of {ok,_} -> true; _ -> false end,
+            case call({manual_done,Ref,Played}) of
+                ok -> Result;
+                Error1 -> Error1
+            end;
+        Error -> Error
     end.
 call(M)->call(M,5000).
 call(M,T)->case whereis(?MODULE) of
@@ -111,6 +212,33 @@ handle_call(music_revision,_,S)->
 handle_call(cache_root,_,S)->
     {reply,{ok,filename:join(maps:get(dir,S),"audio")},S};
 handle_call({track,Id},_,S)->{reply,lookup(Id,S),S};
+handle_call(recommend_inputs,_,S)->
+    D=maps:get(data,S), Opts=maps:get(opts,S),
+    Ts=[T || T<-ordered(maps:get(tracks,D)),erm_dj_media:permitted(T,Opts)=:=ok],
+    {reply,{ok,Ts,maps:get(recent,D)},S};
+handle_call(ranking_settings,_,S)->
+    D=maps:get(data,S),
+    P=case maps:get(policy,D) of undefined->erm_dj_policy:default(); V->V end,
+    {reply,{ok,P,maps:get(feedback,D),maps:get(opts,S)},S};
+handle_call({manual_start,_},_,S=#{manual_job:=#{}})->{reply,{error,busy},S};
+handle_call({manual_start,Id},{Pid,_},S)->
+    case known_remote(Id) of
+        true ->
+            Previous=maps:get(manual_current,S,[]),
+            case erm_dj_catalog:set_queue(manual,[Id|Previous]) of
+                ok ->
+                    Ref=monitor(process,Pid),
+                    {reply,{ok,Ref},S#{manual_job=>#{ref=>Ref,id=>Id}}};
+                Error -> {reply,Error,S}
+            end;
+        false -> {reply,{error,unknown_track},S}
+    end;
+handle_call({manual_done,Ref,Ok},_,S=#{manual_job:=#{ref:=Ref,id:=Id}})->
+    demonitor(Ref,[flush]),
+    Current=case Ok of true->[Id]; false->maps:get(manual_current,S,[]) end,
+    _=erm_dj_catalog:set_queue(manual,Current),
+    S1=maps:remove(manual_job,S#{manual_current=>Current}),
+    case Ok of true->record_played(Id,S1); false->{reply,ok,S1} end;
 handle_call({recommend,C,N},_,S) when is_map(C)->
     D=maps:get(data,S), C1=C#{recent_ids=>maps:get(recent,D)},
     P=case maps:get(policy,D) of undefined->erm_dj_policy:default(); V->V end,
@@ -123,19 +251,16 @@ handle_call({recommend_tracks,Tracks,C,N},_,S) when is_list(Tracks),is_map(C)->
     {R,Engine}=erm_dj_engine:recommend(Tracks,C,P,maps:get(feedback,D),N,maps:get(opts,S)),
     {reply,R,S#{ranking_backend=>Engine}};
 handle_call({rate,Id,V},_,S) when is_integer(V),V>=-2,V=<2->
-    case lookup(Id,S) of
-        {ok,_}->D=maps:get(data,S), F=maps:get(feedback,D),
+    case known_track(Id,S) of
+        ok->D=maps:get(data,S), F=maps:get(feedback,D),
             Old=maps:get(Id,F,#{plays=>0,rating=>0}),
             commit(D#{feedback=>F#{Id=>Old#{rating=>V}}},S);
         E->{reply,E,S}
     end;
 handle_call({played,Id},_,S)->
-    case lookup(Id,S) of
-        {ok,_}->D=maps:get(data,S),F=maps:get(feedback,D),
-            Old=maps:get(Id,F,#{plays=>0,rating=>0}),
-            Recent=lists:sublist([Id|lists:delete(Id,maps:get(recent,D))],100),
-            commit(D#{recent=>Recent,feedback=>F#{Id=>Old#{plays=>maps:get(plays,Old)+1}}},S);
-        E->{reply,E,S}
+    case known_track(Id,S) of
+        ok->record_played(Id,release_manual(S));
+        Error->{reply,Error,S}
     end;
 handle_call({policy,P},_,S)->case erm_dj_policy:validate(P) of
     {ok,V}->commit((maps:get(data,S))#{policy=>V},S);
@@ -157,6 +282,26 @@ handle_call({cache,Id},From,S)->
     end;
 handle_call(stop,_,S)->{stop,normal,ok,S};
 handle_call(_,_,S)->{reply,{error,bad_request},S}.
+
+record_played(Id,S) ->
+    D=maps:get(data,S), F=maps:get(feedback,D), Old=maps:get(Id,F,#{plays=>0,rating=>0}),
+    Recent=lists:sublist([Id|lists:delete(Id,maps:get(recent,D))],100),
+    commit(D#{recent=>Recent,feedback=>F#{Id=>Old#{plays=>min(1000000000,maps:get(plays,Old)+1)}}},S).
+
+release_manual(S=#{manual_current:=[_|_]}) ->
+    Pending=case maps:get(manual_job,S,undefined) of #{id:=Id}->[Id]; _->[] end,
+    _=erm_dj_catalog:set_queue(manual,Pending),
+    S#{manual_current=>[]};
+release_manual(S) -> S.
+
+known_track(Id,S) ->
+    case lookup(Id,S) of
+        {ok,_} -> ok;
+        {error,unknown_track}=Error -> case known_remote(Id) of true->ok; false->Error end;
+        Error -> Error
+    end.
+
+known_remote(Id) -> whereis(erm_dj_catalog) =/= undefined andalso erm_dj_catalog:has_track(Id).
 
 job(_,_,S=#{job:=J}) when J=/=undefined->{reply,{error,busy},S};
 job(Op,From,S)->
@@ -187,7 +332,12 @@ handle_info({'DOWN',Mon,process,_,R},S=#{job:=#{mon:=Mon}=J})->
     erlang:cancel_timer(maps:get(timer,J)),
     gen_server:reply(maps:get(from,J),{error,{worker_down,R}}),
     {noreply,S#{job=>undefined,last_error=>{worker_down,R}}};
+handle_info({'DOWN',Ref,process,_,_},S=#{manual_job:=#{ref:=Ref}})->
+    _=erm_dj_catalog:set_queue(manual,maps:get(manual_current,S,[])),
+    {noreply,maps:remove(manual_job,S)};
 handle_info(_,S)->{noreply,S}.
+handle_cast(player_changed,S)->{noreply,release_manual(S)};
+handle_cast({ranking_backend,Backend},S)->{noreply,S#{ranking_backend=>Backend}};
 handle_cast(_,S)->{noreply,S}.
 
 accept({fetch,_},{ok,R},S)->
@@ -221,7 +371,8 @@ persist_result(Reply,D,S)->case persist(D,S) of
     E->{E,S}
 end.
 persist(D,S) when map_size(D)=:=5->
-    case map_size(maps:get(releases,D))=<500 andalso map_size(maps:get(tracks,D))=<10000 of
+    case map_size(maps:get(releases,D))=<500 andalso map_size(maps:get(tracks,D))=<10000 andalso
+         map_size(maps:get(feedback,D))=<10000 of
         false->{error,catalogue_full};
         true->B=term_to_binary({ecdj_state,1,D}),
             case byte_size(B)=< ?MAX_STATE of

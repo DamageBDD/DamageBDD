@@ -1,0 +1,87 @@
+-module(erm_dj_catalog_playback_tests).
+-include_lib("eunit/include/eunit.hrl").
+-define(F,erm_dj_catalog_fixture).
+
+catalog_to_autonomous_playback_test() ->
+    with_catalog(fun(_) ->
+        Goa=?F:id(2),
+        ok=erm_dj:set_policy(#{preferred_tags=>[<<"goa">>]}),
+        {ok,[#{id:=Goa,source:=ektoplazm_catalog}]}=erm_dj:recommend(#{},1),
+        ?assertEqual(0,?F:count({fetch,Goa})),
+        {ok,_}=erm_dj_session:start_link(#{observe_player=>false}),
+        ok=erm_dj_session:enable(true),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{current:=#{id:=Goa,path:=Path,ipfs_cid:=<<"QmFixtureAudio">>},queue:=[Next|_]}=erm_dj_session:status(),
+        [{entry,1,Loaded,<<"mp3">>}]=ets:lookup(dj_playback_fixture,entry),
+        ?assertEqual(Path,unicode:characters_to_binary(Loaded)),
+        ?assertEqual({ok,?F:audio()},file:read_file(Loaded)),
+        ?assertEqual([],playlist:all()),
+        ?assertEqual(1,?F:count({fetch,Goa})),?assertEqual(1,?F:count({put,Goa})),
+        NextId=maps:get(id,Next),
+        until(fun()->?F:count({put,NextId})=:=1 end),
+        whereis(erm_dj_session)!{dj_mpv_event,#{<<"event">>=><<"end-file">>,
+            <<"playlist_entry_id">>=>1,<<"reason">>=><<"eof">>}},
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=NextId}}->true;_->false end end),
+        ?assertEqual(1,?F:count({fetch,NextId})),
+        ?assertEqual(2,ets:lookup_element(dj_playback_fixture,count,2)),
+        ok=erm_dj:rate(Goa,2)
+    end).
+
+local_index_and_remote_catalog_recommendations_test() ->
+    with_catalog(fun(Root) ->
+        LocalPath=filename:join(Root,"owned.wav"),
+        %% One sample of PCM keeps this fixture independent of metadata tools.
+        PCM= <<"RIFF",38:32/little,"WAVEfmt ",16:32/little,1:16/little,
+              1:16/little,8000:32/little,16000:32/little,2:16/little,16:16/little,
+              "data",2:32/little,0:16>>,
+        ok=file:write_file(LocalPath,PCM),
+        {ok,1}=playlist:add_files([LocalPath]),
+        {ok,[#{source:=playlist,id:=LocalId,path:=Path}]}=erm_music_index:select(#{}),
+        ?assertEqual(unicode:characters_to_binary(LocalPath),Path),
+        Generation=maps:get(generation,erm_music_index:status()),
+        Goa=?F:id(2),
+        {ok,All}=erm_dj_match:recommend(#{},[],8),
+        ?assertEqual(lists:sort([LocalId,?F:id(1),Goa,?F:id(3)]),
+                     lists:sort([maps:get(id,T)||T<-All])),
+        ?assertMatch({ok,[#{source:=ektoplazm_catalog,id:=Goa}]},
+                     erm_dj_match:recommend(#{tags=>[<<"goa">>]},[],8)),
+        ?assertEqual(Generation,maps:get(generation,erm_music_index:status())),
+        ?assertEqual(0,?F:count({fetch,Goa}))
+    end).
+
+with_catalog(Fun) ->
+    Root=filename:join(os:getenv("TMPDIR","/tmp"),
+        "ecdj-playback-"++os:getpid()++"-"++integer_to_list(erlang:unique_integer([positive]))),
+    ok=file:make_dir(Root),
+    Env=[{K,application:get_env(erm,K)} || K<-[dj,music_index,media_dirs,playlist_state_file,playlist_scan_interval_ms]],
+    _=?F:start(),_=ets:new(dj_playback_fixture,[named_table,public]),
+    try
+        Opts=#{data_dir=>Root,ranking_backend=>erm},
+        application:set_env(erm,dj,Opts),
+        application:set_env(erm,music_index,#{path=>filename:join(Root,"music.index")}),
+        application:set_env(erm,media_dirs,[]),
+        application:set_env(erm,playlist_state_file,filename:join(Root,"playlist.term")),
+        application:set_env(erm,playlist_scan_interval_ms,false),
+        {ok,_}=playlist:start_link(),
+        {ok,_}=erm_dj:start_link(Opts),
+        {ok,_}=erm_music_index:start_link(),
+        {ok,_}=erm_dj_catalog:start_link(Opts#{provider_module=>?F,media_module=>?F,
+            ipfs_module=>?F,page_interval_ms=>2}),
+        until(fun()->length(erm_dj:catalog_tracks())=:=3 end),
+        Fun(Root)
+    after
+        lists:foreach(fun(M)->case whereis(M) of undefined->ok; P->gen_server:stop(P) end end,
+                      [erm_dj_session,erm_dj_catalog,erm_music_index,erm_dj,playlist]),
+        lists:foreach(fun({K,undefined})->application:unset_env(erm,K);
+                         ({K,{ok,V}})->application:set_env(erm,K,V) end,Env),
+        ets:delete(?F),ets:delete(dj_playback_fixture),file:del_dir_r(Root)
+    end.
+
+until(F) -> until(F,erlang:monotonic_time(millisecond)+3000).
+until(F,Deadline) ->
+    case F() of true->ok; false->
+        case erlang:monotonic_time(millisecond)<Deadline of
+            true->timer:sleep(10),until(F,Deadline);false->error(wait_timed_out)
+        end
+    end.

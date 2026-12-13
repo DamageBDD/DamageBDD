@@ -53,3 +53,59 @@ discovery_filters_test() ->
           "<a href='https://evil.example/free-music/no'>evil</a>",
           "<a href='https://ektoplazm.com/free-music/page/2'>page</a>">>),
     ?assertEqual([url()], URLs).
+
+catalog_page_test() ->
+    Next = <<"<link rel='next' href='https://ektoplazm.com/section/free-music/page/2'>">>,
+    Second = binary:replace(fixture(), <<"example-release">>, <<"compilation">>, [global]),
+    Page = iolist_to_binary([fixture(), Second, Next]),
+    {ok, #{releases := [R1, R2], next := Cursor, skipped := 0}} =
+        erm_dj_ektoplazm:parse_catalog_page(Page, <<"https://ektoplazm.com/free-music">>),
+    ?assertEqual(<<"https://ektoplazm.com/section/free-music/page/2">>, Cursor),
+    ?assertEqual(url(), maps:get(source_url, R1)),
+    ?assertNotEqual(maps:get(id, R1), maps:get(id, R2)),
+    [A, B] = maps:get(tracks, R1),
+    ?assertEqual([95,100], [maps:get(bpm,T) || T <- [A,B]]),
+    ?assertEqual(<<"https://ektoplazm.com/files/Example%20-%20MP3.zip">>, maps:get(archive_url,A)),
+    ?assertMatch([#{encoding := mp3},#{encoding := flac}], maps:get(downloads,R1)),
+    {ok, #{releases := [Same], next := none}} =
+        erm_dj_ektoplazm:parse_catalog_page(fixture(), <<"https://ektoplazm.com/style/ambient">>),
+    ?assertEqual(R1, Same).
+
+unsigned_catalog_metadata_test() ->
+    Html = binary:replace(fixture(), <<"Released under a">>, <<"An unrelated link to a">>),
+    {ok,#{releases := [R]}} = erm_dj_ektoplazm:parse_catalog_page(Html, <<"https://ektoplazm.com/free-music">>),
+    [T | _] = maps:get(tracks,R),
+    ?assertEqual(missing_release_license, maps:get(license_status, T)),
+    ?assertNot(maps:is_key(license_evidence,T)),
+    ?assertNot(maps:is_key(license,T)),
+    ?assertEqual({error,missing_licence},erm_dj_media:permitted(T,#{})).
+
+artist_and_source_alignment_test() ->
+    Html = binary:replace(fixture(), <<"https:\\/\\/ektoplazm.com\\/audio\\/example-first.mp3">>,
+                                      <<"https:\\/\\/example.org\\/audio\\/example-first.mp3">>),
+    VA = binary:replace(Html, <<"<span class=\"t\">Second">>,
+         <<"<span class=\"a\">Guest Artist</span> - <span class=\"t\">Second">>),
+    {ok,#{releases := [R]}} = erm_dj_ektoplazm:parse_catalog_page(VA, <<"https://ektoplazm.com/style/goa">>),
+    [F,S] = maps:get(tracks,R),
+    ?assertNot(maps:is_key(media_url,F)),
+    ?assertEqual(<<"Second Track">>,maps:get(title,S)),
+    ?assertEqual(<<"Guest Artist">>,maps:get(artist,S)),
+    ?assertEqual(<<"https://ektoplazm.com/audio/example-second.mp3">>,maps:get(media_url,S)).
+
+album_teaser_test() ->
+    Html = binary:replace(fixture(), <<",&quot;https:\\/\\/ektoplazm.com\\/audio\\/example-second.mp3&quot;">>, <<>>),
+    {ok,#{releases := [R]}} = erm_dj_ektoplazm:parse_catalog_page(Html, <<"https://ektoplazm.com/style/goa">>),
+    Ts = maps:get(tracks,R),
+    ?assertEqual(2,length(Ts)),
+    ?assert(lists:all(fun(T)->maps:is_key(archive_url,T) andalso not maps:is_key(media_url,T) end,Ts)).
+
+catalog_cursor_validation_test() ->
+    URL = <<"https://ektoplazm.com/style/techno">>,
+    Next = fun(H) -> erm_dj_ektoplazm:parse_catalog_page(
+        iolist_to_binary([fixture(),<<"<link rel='next' href='">>, H, <<"'>">>]),URL) end,
+    ?assertMatch({ok,#{next := <<"https://ektoplazm.com/style/techno/page/2">>}},Next(<<"/style/techno/page/2">>)),
+    lists:foreach(fun(H)->?assertEqual({error,invalid_catalog_next},Next(H)) end,
+        [<<"/style/goa/page/2">>,<<"/style/techno/page/3">>,<<"/style/techno">>,
+         <<"https://example.org/style/techno/page/2">>]),
+    ?assertMatch({error,_},erm_dj_ektoplazm:parse_catalog_page(fixture(), <<"https://ektoplazm.com/audio/t.mp3">>)),
+    ?assertMatch({error,_},erm_dj_ektoplazm:parse_catalog_page(<<"<h1>Not found</h1>">>, URL)).

@@ -7,7 +7,7 @@ open(Host, Port, Opts) ->
     Report ! {opened, Host, Port, Opts},
     {ok, Scenario} = application:get_env(erm, dj_http_test_scenario),
     Owner = self(), Report ! {http_worker, Owner},
-    {ok, spawn(fun() -> loop(Owner, Report, Scenario, undefined, []) end)}.
+    {ok, spawn(fun() -> loop(Owner, Report, scenario(Scenario, Host), undefined, []) end)}.
 await_up(_, _) -> {ok,http}.
 get(P, _, _, #{flow := 1}) -> S=make_ref(), P!{get,S}, S.
 update_flow(P,S,1) -> P!{next,S}, ok.
@@ -35,6 +35,12 @@ send_chunk(O,R,S,[B|Rest]) ->
     R!{chunk,byte_size(B)},
     Fin=case Rest of []->fin; _->nofin end,
     O!{gun_data,self(),S,Fin,B}, Rest.
+scenario(file_server, "ziggurat.ektoplazm.com") -> normal;
+scenario(S, _) -> S.
+response(file_server) ->
+    {302,[{<<"location">>,<<"https://ziggurat.ektoplazm.com/files/Some Album - MP3.zip?md5=test&expires=123">>}],[]};
+response(wrong_file) ->
+    {302,[{<<"location">>,<<"https://ziggurat.ektoplazm.com/files/other.zip">>}],[]};
 response(normal) -> {200,[],[<<"abc">>,<<"def">>]};
 response(body_limit) -> {200,[],[<<"abcd">>,<<"efgh">>,<<"ijkl">>]};
 response(declared_limit) -> {200,[{<<"content-length">>,<<"999">>}],[<<"a">>]};

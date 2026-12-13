@@ -8,6 +8,8 @@ This is an integrated foundational implementation. The recommender is an
 explainable deterministic metadata baseline owned by ERM, with optional
 ECAI backend selection. It does not claim that content hashes encode musical similarity.
 
+The current Auto DJ also supports metadata-first Ektoplazm indexing, a bounded IPFS audio cache and recommendation-driven fetches. See [Ektoplazm in ERM Auto DJ](ektoplazm-ipfs.md) for configuration and playback.
+
 ## Source baseline and installation
 
 The patch targets the supplied ERM snapshot `latest-erm.tar(20261023-015241).gz`
@@ -40,8 +42,7 @@ erm_dj:show().                         % optional native GTKGS controls
 erm_dj:status().
 ```
 
-The core is supervised by `erm_sup`. It starts idle and makes no network
-requests until explicitly asked. The native window offers source discovery,
+The core is supervised by `erm_sup`. When the IPFS catalog is enabled, its separate worker crawls metadata in the background. The native window offers source discovery,
 fetch, cache, tags/mood, recommendations, play/next, and local ratings, with
 artist, source and licence attribution. GTK is optional; headless use works
 through the same API. Display-manager greeter/session-host modes do not start
@@ -189,7 +190,7 @@ can be lowered in `dj` configuration; trusted operator limits cannot exceed
 compiled ceilings. The catalogue caps at 500 releases, 10,000 cached tracks,
 and 8 MiB state. Downloads beyond these limits return errors.
 
-There is no automatic disk eviction yet. Normal failures remove staging files;
+Manual full-album imports stay in the legacy cache. Automatic recommendation downloads use the separate quota-managed catalog. Normal manual import failures remove staging files;
 an untrappable process kill or host crash can leave `.part-*` directories.
 Stop ECDJ and remove only such incomplete directories beneath its private cache
 when reclaiming space. They never qualify as complete cached releases. Back up

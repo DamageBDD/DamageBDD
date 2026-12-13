@@ -51,7 +51,9 @@ flush_exit(Pid) ->
 
 %% HTTPS and exact hosts only. In particular suffix matches, userinfo,
 %% nonstandard ports, fragments and URL control characters are rejected.
-validate_url(Url0) ->
+validate_url(Url0) -> validate_url(Url0, source).
+
+validate_url(Url0, Role) ->
     try
         Url = unicode:characters_to_binary(Url0),
         true = is_binary(Url) andalso byte_size(Url) =< 8192,
@@ -59,7 +61,8 @@ validate_url(Url0) ->
         P = uri_string:parse(Url),
         <<"https">> = maps:get(scheme, P),
         Host = string:lowercase(maps:get(host, P)),
-        true = lists:member(Host, [<<"ektoplazm.com">>, <<"www.ektoplazm.com">>]),
+        true = lists:member(Host, [<<"ektoplazm.com">>, <<"www.ektoplazm.com">>])
+               orelse (Role =:= redirect andalso Host =:= <<"ziggurat.ektoplazm.com">>),
         true = maps:get(port, P, 443) =:= 443,
         false = maps:is_key(userinfo, P),
         false = maps:is_key(fragment, P),
@@ -69,7 +72,7 @@ validate_url(Url0) ->
 
 request(_, _, _, N) when N < 0 -> {error, too_many_redirects};
 request(Url0, Max, Deadline, Redirects) ->
-    case validate_url(Url0) of
+    case validate_url(Url0, redirect) of
         {error, _} = E -> E;
         {ok, Url} ->
             #{host := Host} = P = uri_string:parse(Url),
@@ -92,7 +95,8 @@ request(Url0, Max, Deadline, Redirects) ->
                                     error -> Path
                                 end,
                                 Stream = gun:get(Conn, Target,
-                                    [{<<"accept-encoding">>, <<"identity">>},
+                                    [{<<"cache-control">>, <<"no-cache">>},
+                                     {<<"accept-encoding">>, <<"identity">>},
                                      {<<"user-agent">>, <<"DamageBDD-ERM-ECDJ/0.1 (+https://damagebdd.com)">>}],
                                     #{flow => 1}),
                                 response(Conn, Stream, Url, Max, Deadline, Redirects);
@@ -119,7 +123,10 @@ response(C, S, Url, Max, D, Redirects) ->
                     %% Close the old response before following; redirect bodies
                     %% are never downloaded or buffered.
                     gun:close(C),
-                    request(uri_string:resolve(Location, Url), Max, D, Redirects - 1);
+                    case redirect_url(Location, Url) of
+                        {ok, Safe} -> request(Safe, Max, D, Redirects - 1);
+                        E -> E
+                    end;
                 false -> {error, missing_redirect_location}
             end;
         {gun_response, C, S, _, Code, _} -> {error, {http_status, Code}};
@@ -129,6 +136,23 @@ response(C, S, Url, Max, D, Redirects) ->
         {gun_down, C, _, Reason, _} -> {error, {transport, Reason}}
     after remaining(D) -> {error, timeout}
     end.
+
+%% Ektoplazm signs media GETs on a separate file server. Its ZIP
+%% Location headers can contain unescaped spaces in the official filename.
+redirect_url(Location, Source) ->
+    try
+        Escaped = binary:replace(Location, <<" ">>, <<"%20">>, [global]),
+        {ok, URL} = validate_url(uri_string:resolve(Escaped, Source), redirect),
+        case uri_string:parse(URL) of
+            #{host := <<"ziggurat.ektoplazm.com">>, path := P} ->
+                Path = uri_string:percent_decode(P),
+                SourcePath = maps:get(path, uri_string:parse(Source), <<>>),
+                true = Path =:= uri_string:percent_decode(SourcePath),
+                {match, _} = re:run(Path, <<"^/(?:audio|mp3|files)/[^/]+\\.(?:mp3|ogg|flac|wav|zip)$">>, [caseless]);
+            _ -> ok
+        end,
+        {ok, URL}
+    catch _:_ -> {error, untrusted_url} end.
 
 body(C, S, Max, D, N, Acc) ->
     receive
