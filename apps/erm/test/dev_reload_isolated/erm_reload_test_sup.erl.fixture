@@ -1,0 +1,7 @@
+%% Minimal parent proving dev reload does not require Damage's application tree.
+-module(erm_reload_test_sup).
+-behaviour(supervisor).
+-export([start_link/0,start_link/1,init/1]).
+start_link()->start_link(erm_sup).
+start_link(Name)->supervisor:start_link({local,Name},?MODULE,[]).
+init([])->{ok,{#{strategy=>one_for_one,intensity=>10,period=>10},[]}}.

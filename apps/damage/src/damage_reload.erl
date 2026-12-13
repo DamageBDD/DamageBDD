@@ -1,7 +1,7 @@
 %% Supervised, node-local fs coordinator. This is an operator tool, not a sandbox.
 -module(damage_reload).
 -behaviour(gen_server).
--export([start/0, stop/0, reconfigure/0, status/0, reload/0, pause/0, resume/0]).
+-export([start/0, start/2, stop/0, stop/1, reconfigure/0, status/0, reload/0, pause/0, resume/0]).
 -export([
     start_link/1,
     init/1,
@@ -19,29 +19,60 @@ start() ->
             {ok, disabled};
         {error, _} = Error ->
             Error;
-        {ok, Cfg} ->
-            Spec = #{
-                id => ?MODULE,
-                start => {?MODULE, start_link, [Cfg]},
-                restart => transient,
-                shutdown => 10000,
-                type => worker,
-                modules => [?MODULE]
-            },
-            case supervisor:start_child(damage_sup, Spec) of
-                {ok, Pid} -> {ok, Pid};
-                {error, {already_started, Pid}} -> {ok, Pid};
-                {error, already_present} -> supervisor:restart_child(damage_sup, ?MODULE);
-                Error -> Error
+        {ok, Cfg} -> start(damage_sup, Cfg)
+    end.
+
+%% Reuse the same coordinator in a standalone ERM user VM, whose lifetime is
+%% owned by erm_sup. Never adopt or stop a coordinator owned by another tree.
+start(Parent, Cfg) when is_atom(Parent), is_map(Cfg) ->
+    case whereis(Parent) of
+        undefined -> {error, {supervisor_not_running, Parent}};
+        _ ->
+            case whereis(?MODULE) of
+                Pid when is_pid(Pid) ->
+                    case owns(Parent, Pid) of
+                        true -> {ok, Pid};
+                        false -> {error, reload_owned_by_another_supervisor}
+                    end;
+                undefined ->
+                    Spec = #{id => ?MODULE, start => {?MODULE,start_link,[Cfg]},
+                             restart => transient, shutdown => 10000,
+                             type => worker, modules => [?MODULE]},
+                    try supervisor:start_child(Parent,Spec) of
+                        {ok,Pid} -> {ok,Pid};
+                        {error,already_present} -> supervisor:restart_child(Parent,?MODULE);
+                        Error -> Error
+                    catch exit:_ -> {error,{supervisor_not_running,Parent}} end
             end
     end.
 
-stop() ->
-    case supervisor:terminate_child(damage_sup, ?MODULE) of
-        ok -> supervisor:delete_child(damage_sup, ?MODULE);
-        {error, not_found} -> ok;
-        Error -> Error
+stop() -> stop(damage_sup).
+stop(Parent) when is_atom(Parent) ->
+    case whereis(Parent) of
+        undefined -> {error,{supervisor_not_running,Parent}};
+        _ ->
+            case whereis(?MODULE) of
+                Pid when is_pid(Pid) ->
+                    case owns(Parent,Pid) of
+                        true -> stop_child(Parent);
+                        false -> {error,reload_owned_by_another_supervisor}
+                    end;
+                undefined -> stop_child(Parent)
+            end
     end.
+
+stop_child(Parent) ->
+    try supervisor:terminate_child(Parent,?MODULE) of
+        ok -> supervisor:delete_child(Parent,?MODULE);
+        {error,not_found} -> ok;
+        Error -> Error
+    catch exit:_ -> {error,{supervisor_not_running,Parent}} end.
+
+owns(Parent,Pid) ->
+    try lists:keyfind(?MODULE,1,supervisor:which_children(Parent)) of
+        {?MODULE,Pid,worker,_}->true;
+        _->false
+    catch exit:_->false end.
 
 reconfigure() ->
     %% Validate first: a typo must not tear down a working development reloader.
@@ -112,6 +143,7 @@ handle_call(status, _From, S) ->
     ],
     Reply = #{
         configuration => maps:get(cfg, S),
+        event_backend => case maps:get(fs_active,S,false) of true->filesystem; false->polling end,
         watchers => Ws,
         paused => maps:get(paused, S),
         building => maps:get(worker, S) =/= none,
@@ -135,7 +167,6 @@ handle_info(setup, S) ->
     %% Optional tooling failures never make damage_app's startup fail.
     Result =
         try
-            {module, fs} = code:ensure_loaded(fs),
             {ok, _} = application:ensure_all_started(crypto),
             {ok, _} = application:ensure_all_started(compiler),
             case maps:get(mode, Cfg) of
@@ -152,7 +183,15 @@ handle_info(setup, S) ->
                 "Local code reload enabled mode=~p paths=~p; trusted operator sources only",
                 [maps:get(mode, Cfg), maps:get(watch_dirs, Cfg)]
             ),
-            S1 = maintain_watchers(S#{observed := Baseline, last_result := watching}),
+            FsActive = case maps:get(watcher,Cfg,auto) of
+                poll -> false;
+                auto -> case code:ensure_loaded(fs) of
+                    {module,fs}->true;
+                    _->?LOG_NOTICE("Code reload fs backend unavailable; using content-hash polling",[]),false
+                end
+            end,
+            S1 = maintain_watchers(S#{observed := Baseline, last_result := watching,
+                                     fs_active => FsActive}),
             S2 = arm_poll(S1),
             case maps:get(load_on_start, Cfg) of
                 true -> {noreply, queue(S2, true)};
@@ -326,7 +365,10 @@ arm_poll(S) ->
     S#{poll := Ref}.
 
 maintain_watchers(S) ->
-    S#{watchers := [maintain_watcher(W) || W <- maps:get(watchers, S)]}.
+    case maps:get(fs_active,S,false) of
+        true -> S#{watchers := [maintain_watcher(W) || W <- maps:get(watchers,S)]};
+        false -> S
+    end.
 
 maintain_watcher({Name, Dir, Pid}) when is_pid(Pid) ->
     case is_process_alive(Pid) of

@@ -1,0 +1,3 @@
+-module(erm_share).
+-export([sync/0]).
+sync()->ok.
