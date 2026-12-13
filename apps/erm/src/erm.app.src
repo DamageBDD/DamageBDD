@@ -30,11 +30,15 @@
         {
             env,
             [
-                %% Keep the native session opt-in until the C-node implements
-                %% the complete protocol in doc/gtknode4_protocol.md. Enable it
-                %% in sys.config with the local/fake/visual examples supplied
-                %% by this integration bundle.
+                %% Start the native desktop session automatically when a display
+                %% is available. erm_sup still skips GTK in headless sessions;
+                %% an explicit gtknode4.enabled=false remains an opt-out.
                 %% ECDJ starts idle; source fetches happen only on explicit calls.
+                %% ECAI Operator opens from the native launcher. In a separate
+                %% trusted ERM VM, set autonomy_damage_node to the existing
+                %% Damage node atom and autonomy_owner_token_file to a private
+                %% LOCAL owner capability file. Without it the panel is read-only.
+                %% Do not expose owner configuration through erm_http app routes.
                 {dj, #{enabled => false, commercial => false}},
                 %% Local Whisper capture is initiated by the microphone button.
                 %% A request starts continuous ECAI selection; boot stays idle.
@@ -56,7 +60,7 @@
                     ]}
                 ]},
                 {gtknode4, [
-                    {enabled, false},
+                    {enabled, true},
                     {mode, local_cnode},
                     {port, [
                         {cnode_regname, gtknode4},

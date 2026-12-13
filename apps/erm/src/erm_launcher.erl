@@ -49,6 +49,11 @@ get_apps() ->
             label => "ECAI Chat"
         },
         #{
+            module => erm_ecai_operator,
+            icon => create_bitmap("ECAI Operator"),
+            label => "ECAI Operator"
+        },
+        #{
             module => erm_dose,
             icon => create_bitmap("Dose"),
             label => "dose"

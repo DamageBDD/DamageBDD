@@ -120,7 +120,7 @@ configured(share) ->
     maps:get(enabled, C, false) =:= true;
 configured(gtknode4) ->
     C = options_map(application:get_env(erm, gtknode4, #{})),
-    maps:get(enabled, C, false) =:= true;
+    maps:get(enabled, C, true) =:= true;
 configured(lens) ->
     C = options_map(application:get_env(erm, lens, #{})),
     maps:get(enabled, C, true) =:= true.

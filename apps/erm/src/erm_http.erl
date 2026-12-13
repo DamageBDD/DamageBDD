@@ -45,7 +45,7 @@ trails() ->
             #{
                 get => #{
                     tags => ?TRAILS_TAG,
-                    description => "Interact with app adapters.",
+                    description => "Show a public desktop app adapter (chat or dose).",
                     produces => ["application/json"],
                     parameters => []
                 }
@@ -122,14 +122,20 @@ to_json(Req, #{action := list_windows} = State) ->
     Windows = x11:list_windows(),
     {jsx:encode(Windows), Req, State};
 to_json(Req, #{action := app} = State) ->
-    case cowboy_req:binding(app, Req) of
-        undefined ->
-            {jsx:encode(#{error => <<"app required">>}), Req, State};
-        App ->
-            Func = cowboy_req:binding(function, Req, <<"show">>),
-            AppModule = binary_to_atom(<<"erm_", App/binary>>),
-            _ = apply(AppModule, binary_to_atom(Func), []),
-            {jsx:encode(#{status => <<"ok">>}), Req, State}
+    %% This route is unauthenticated. Never resolve request text to an atom or
+    %% dispatch arbitrary erm_* modules: an operator window has local authority
+    %% which must not become remotely launchable through a generic app route.
+    App = cowboy_req:binding(app, Req),
+    Action = cowboy_req:binding(action, Req, <<"show">>),
+    case public_app(App) of
+        {ok, Show} when Action =:= <<"show">> ->
+            case try Show() catch _:_ -> {error, app_unavailable} end of
+                {error, _} -> {stop, reply_error(503, <<"app_unavailable">>, Req), State};
+                _ -> {jsx:encode(#{status => <<"ok">>}), Req, State}
+            end;
+        {ok, _} -> {stop, reply_error(405, <<"only_show_is_supported">>, Req), State};
+        {error, missing_app} -> {stop, reply_error(400, <<"app_required">>, Req), State};
+        {error, _} -> {stop, reply_error(403, <<"app_not_public">>, Req), State}
     end;
 to_json(Req, #{action := schedule_call} = State) ->
     Duration = parse_duration(Req),
@@ -146,6 +152,13 @@ to_json(Req, #{action := schedule_call} = State) ->
         <<"writes_to">> => list_to_binary(org_path())
     },
     {jsx:encode(Schema), Req, State}.
+
+%% Keep the existing innocuous launcher adapters available. New applications,
+%% especially owner policy/configuration surfaces, are native-only by default.
+public_app(<<"chat">>) -> {ok, fun erm_chat:show/0};
+public_app(<<"dose">>) -> {ok, fun erm_dose:show/0};
+public_app(undefined) -> {error, missing_app};
+public_app(_) -> {error, app_not_public}.
 
 to_html(Req, #{action := schedule_call} = State) ->
     %% Allow ?format=html to force HTML in UAs that prefer JSON

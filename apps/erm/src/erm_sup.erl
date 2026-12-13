@@ -22,6 +22,7 @@
     start_link/1,
     sync_gtknode4/0,
     start_gtknode4/0,
+    start_gtknode4_on_demand/0,
     stop_gtknode4/0,
     gtknode4_status/0,
     sync_lens/0,
@@ -35,7 +36,12 @@
 ]).
 -export([init/1]).
 
+-ifdef(TEST).
+-export([gtknode4_run_decision/1]).
+-endif.
+
 -define(SERVER, ?MODULE).
+-define(GTK_DEMAND, {?MODULE, gtknode4_on_demand}).
 
 start_link() ->
     supervisor:start_link({local, ?SERVER}, ?MODULE, []).
@@ -57,7 +63,7 @@ init([userspace]) ->
     end,
     Children = [erm_voice_events:child_spec()] ++ dj_specs() ++ media_specs() ++
         erm_tts:child_specs() ++ whisper_child_specs() ++ Hlwm ++ [erm_tmux:child_spec()] ++
-        [optional_services_child_spec()],
+        [erm_cli_server:child_spec(), optional_services_child_spec()],
     {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Children}};
 init([]) ->
     SupFlags = #{
@@ -163,8 +169,8 @@ sync_gtknode4() ->
     Config = options_map(application:get_env(erm, gtknode4, #{})),
     case gtknode4_run_decision(Config) of
         run -> start_gtknode4(maps:remove(enabled, Config));
-        disabled -> stop_gtknode4();
-        headless -> stop_gtknode4()
+        disabled -> sync_disabled_gtknode4();
+        headless -> sync_disabled_gtknode4()
     end.
 
 start_gtknode4() ->
@@ -173,6 +179,80 @@ start_gtknode4() ->
         run -> start_gtknode4(maps:remove(enabled, Config));
         disabled -> {error, disabled};
         headless -> {error, display_unavailable}
+    end.
+
+%% Opening a native window is an explicit request, independent of the boot
+%% opt-in flag. Keep the configured transport/options and do not rewrite env.
+%% The lease is bound to this live supervisor and child only; it cannot cause
+%% a fresh boot to start GTK or resurrect an explicitly stopped session.
+start_gtknode4_on_demand() ->
+    Config = options_map(application:get_env(erm, gtknode4, #{})),
+    case gtknode4_status() of
+        {running, Pid} ->
+            persistent_term:put(?GTK_DEMAND, {running, whereis(?SERVER), Pid}),
+            {ok, Pid};
+        supervisor_not_running ->
+            {error, erm_sup_not_running};
+        _ ->
+            case gtknode4_on_demand_allowed(Config) of
+                ok -> request_gtknode4(maps:remove(enabled, Config));
+                Error -> Error
+            end
+    end.
+
+gtknode4_on_demand_allowed(Config) ->
+    case maps:get(mode, Config, local_cnode) of
+        %% An existing external C node owns its own graphical session; the
+        %% deterministic fake transport has no graphical display at all.
+        external_cnode -> ok;
+        fake -> ok;
+        local_cnode ->
+            case maps:get(allow_headless, Config, false) orelse graphical_session_available() of
+                true -> ok;
+                false -> {error, display_unavailable}
+            end;
+        _ -> {error, invalid_gtknode4_mode}
+    end.
+
+request_gtknode4(Config) ->
+    Supervisor = whereis(?SERVER),
+    Request = {starting, Supervisor, self(), make_ref()},
+    %% Reconciliation can run while supervisor:start_child is in progress.
+    %% Hold that intent only while its caller and this supervisor are alive.
+    persistent_term:put(?GTK_DEMAND, Request),
+    try start_gtknode4(Config) of
+        {ok, Pid} = Result ->
+            case persistent_term:get(?GTK_DEMAND, undefined) of
+                Request -> persistent_term:put(?GTK_DEMAND, {running, Supervisor, Pid});
+                _ -> ok
+            end,
+            Result;
+        Error -> clear_gtknode4_request(Request), Error
+    catch Class:Reason:Stacktrace ->
+        clear_gtknode4_request(Request),
+        erlang:raise(Class, Reason, Stacktrace)
+    end.
+
+clear_gtknode4_request(Request) ->
+    case persistent_term:get(?GTK_DEMAND, undefined) of
+        Request -> persistent_term:erase(?GTK_DEMAND);
+        _ -> ok
+    end.
+
+sync_disabled_gtknode4() ->
+    Supervisor = whereis(?SERVER),
+    case persistent_term:get(?GTK_DEMAND, undefined) of
+        {running, Supervisor, Pid} when is_pid(Supervisor), is_pid(Pid) ->
+            case gtknode4_status() of
+                {running, Pid} -> {ok, Pid};
+                _ -> stop_gtknode4()
+            end;
+        {starting, Supervisor, Caller, _} when is_pid(Supervisor), is_pid(Caller) ->
+            case is_process_alive(Caller) of
+                true -> ok;
+                false -> stop_gtknode4()
+            end;
+        _ -> stop_gtknode4()
     end.
 
 start_gtknode4(SessionConfig) ->
@@ -192,6 +272,7 @@ start_gtknode4(SessionConfig) ->
     end.
 
 stop_gtknode4() ->
+    persistent_term:erase(?GTK_DEMAND),
     case gtknode4_status() of
         supervisor_not_running ->
             ok;
@@ -199,7 +280,13 @@ stop_gtknode4() ->
             ok;
         _ ->
             case supervisor:terminate_child(?SERVER, gtknode4_sup) of
-                ok -> supervisor:delete_child(?SERVER, gtknode4_sup);
+                ok ->
+                    %% OTP removes temporary child specifications when they
+                    %% terminate. That already achieves the requested stop.
+                    case supervisor:delete_child(?SERVER, gtknode4_sup) of
+                        {error, not_found} -> ok;
+                        Result -> Result
+                    end;
                 {error, not_found} -> ok;
                 Error -> Error
             end
@@ -403,7 +490,7 @@ fallback_lens_child_spec(LensConfig) ->
     end.
 
 gtknode4_run_decision(Config) ->
-    case maps:get(enabled, Config, false) of
+    case maps:get(enabled, Config, true) of
         false ->
             disabled;
         true ->
