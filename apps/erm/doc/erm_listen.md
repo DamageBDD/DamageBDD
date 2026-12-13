@@ -46,6 +46,7 @@ Examples:
 
 - `Play ektoplasm tracks` or `Play Ektoplazm tracks`
 - `Play ambient from Ektoplazm`
+- `Play progressive morning from ektoplasm` selects tracks tagged with both **Progressive** and **Morning**. The local planner recognizes adjacent Ektoplazm style names, including multiword names such as **Deep Trance**.
 - `Play ambient`
 - `Play music by Globular`
 - `Play jazz around 90 BPM`

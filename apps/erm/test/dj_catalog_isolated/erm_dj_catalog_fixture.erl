@@ -26,14 +26,19 @@ catalog_page(URL) ->
             {ok,#{releases => [release(N) || N <- Ns], next => none, skipped => 0}}
     end.
 
+styles(6) -> [<<"progressive">>,<<"morning">>];
+styles(7) -> [<<"morning">>,<<"progressive">>,<<"psytrance">>];
+styles(8) -> [<<"progressive">>];
+styles(9) -> [<<"morning">>];
+styles(N) -> [lists:nth(1 + ((N-1) rem 3),[<<"ambient">>,<<"goa">>,<<"downtempo">>])].
+
 release(N) ->
-    Tag = lists:nth(1 + ((N-1) rem 3),[<<"ambient">>,<<"goa">>,<<"downtempo">>]),
     Num = integer_to_binary(N),
     Page = <<"https://ektoplazm.com/free-music/test-",Num/binary>>,
     Zip = <<"https://ektoplazm.com/files/Test%20",Num/binary,"%20-%20MP3.zip">>,
     CC = <<"https://creativecommons.org/licenses/by/4.0/">>,
     Album = <<"Album ",Num/binary>>,
-    Base = #{source => ektoplazm, source_url => Page, artist => <<"Artist">>, tags => [Tag],
+    Base = #{source => ektoplazm, source_url => Page, artist => <<"Artist">>, tags => styles(N),
              license => #{id => <<"CC-BY-4.0">>,url => CC},
              license_evidence => #{page_url => Page,html_sha256 => id(N),license_url => CC}},
     Rights = case N=:=1 andalso enabled(withdraw_license) of

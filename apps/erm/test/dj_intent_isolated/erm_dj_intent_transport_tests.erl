@@ -102,6 +102,19 @@ no_second_provider_after_dispatch_test() ->
         after os:unsetenv("ERM_DJ_MODEL_FIXTURE_KEY") end
     end).
 
+malformed_and_wrong_shape_are_distinct_test() ->
+    O = #{intent_backend => ollama},
+    Envelope = jsx:encode(#{message => #{content => <<"Here is your playlist.">>}}),
+    with_http(200, Envelope, fun(Port) ->
+        ?assertEqual({error, invalid_dj_json}, plan(O#{ollama_port => Port})),
+        received()
+    end),
+    with_http(200, reply(#{type => <<"object">>, properties => #{}}), fun(Port) ->
+        ?assertEqual({error, invalid_dj_intent}, plan(O#{ollama_port => Port})),
+        {_, _, #{<<"messages">> := [#{<<"content">> := Instruction}, _]}} = received(),
+        ?assertNotEqual(nomatch, binary:match(Instruction, <<"Return exactly one JSON object">>))
+    end).
+
 untrusted_response_test() ->
     O = #{intent_backend => ollama},
     with_http(200, reply((result())#{url => <<"https://example.test/untrusted.mp3">>}), fun(Port) ->

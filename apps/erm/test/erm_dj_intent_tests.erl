@@ -35,6 +35,37 @@ ektoplazm_source_test() ->
     ?assertEqual(unknown, erm_dj_intent:parse(<<"play ektoplazmania">>)),
     ?assertEqual({error, unsupported_exclusion}, erm_dj_intent:parse(<<"play tracks except Ektoplazm">>)).
 
+ektoplazm_style_combinations_test() ->
+    Source = #{source => ektoplazm},
+    Both = Source#{tags => [<<"morning">>, <<"progressive">>]},
+    lists:foreach(fun(Text) ->
+        ?assertEqual({ok, #{action => select, context => Both}},
+                     erm_dj_intent:plan(Text, #{llm_enabled => false}))
+    end, [<<"play progressive morning from ektoplasm">>,
+          <<"play Ektoplazm morning and progressive tracks">>,
+          <<"play genres progressive morning from Ektoplazm">>,
+          <<"progressive, Morning music from Ektoplazm">>]),
+    ?assertEqual({ok, #{action => select, context => Both#{artist => <<"Morning Star">>,
+                                                          tempo => #{min => 132, max => 138}}}},
+        erm_dj_intent:parse(<<"Play progressive morning by Morning Star from Ektoplazm between 132 and 138 BPM">>)),
+    ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"deep trance">>, <<"morning">>]}}},
+        erm_dj_intent:parse(<<"play deep trance morning on ektoplazm">>)),
+    ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"bass music">>, <<"psy dub">>]}}},
+        erm_dj_intent:parse(<<"play psy dub and bass music from ektoplazm">>)),
+    ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"drum 'n bass">>]}}},
+        erm_dj_intent:parse(<<"play drum and bass from Ektoplazm">>)),
+    ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"progressive house">>]}}},
+        erm_dj_intent:parse(<<"play progressive house from ektoplazm">>)).
+
+ektoplazm_style_boundaries_test() ->
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play progressive morning from Ektoplazmania">>)),
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play progressive mourning from Ektoplazm">>)),
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play progressive morning or ambient from Ektoplazm">>)),
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play morning and from Ektoplazm">>)),
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play progressive morning">>)),
+    ?assertEqual({error, unsupported_exclusion},
+        erm_dj_intent:parse(<<"play progressive without morning from ektoplazm">>)).
+
 model_source_test() ->
     Request = (model(<<"select">>, <<>>, [], 0, 0, 0))#{<<"source">> => <<"ektoplazm">>},
     ?assertEqual({ok, #{action => select, context => #{source => ektoplazm}}},

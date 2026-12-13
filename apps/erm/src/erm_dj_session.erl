@@ -441,7 +441,8 @@ error_message(empty_library)-><<"No audio files were found. Check your configure
 error_message(unsupported_request)-><<"Try a genre, artist, tempo, or 'play Ektoplazm tracks'.">>;
 error_message(unsupported_exclusion)-><<"Choose the artist or genre you want to hear. Exclusions are unsupported.">>;
 error_message(unclear_request)-><<"Specify a genre, artist, tempo, or music source.">>;
-error_message(invalid_dj_intent)-><<"The planner returned an unreadable DJ action. Try a genre, artist or tempo.">>;
+error_message(invalid_dj_json)-><<"The planner returned malformed JSON. Try a direct request such as 'play ambient from Ektoplazm'.">>;
+error_message(invalid_dj_intent)-><<"The planner returned an invalid DJ action. Try a direct request such as 'play ambient from Ektoplazm'.">>;
 error_message(invalid_volume)-><<"Choose a volume from 0 to 100.">>;
 error_message(volume_out_of_range)->error_message(invalid_volume);
 error_message(invalid_tempo)-><<"Choose a tempo such as 110 BPM or 100 to 120 BPM.">>;

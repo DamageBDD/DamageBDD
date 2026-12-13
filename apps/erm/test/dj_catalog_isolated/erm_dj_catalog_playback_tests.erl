@@ -28,6 +28,29 @@ catalog_to_autonomous_playback_test() ->
         ok=erm_dj:rate(Goa,2)
     end).
 
+progressive_morning_request_queues_only_both_styles_test() ->
+    with_catalog(fun(_) ->
+        ?F:toggle(large_catalog,true),
+        ok=erm_dj_catalog:refresh(),
+        until(fun()->maps:get(candidates,erm_dj_catalog:status())=:=20 end),
+        Matching=lists:sort([?F:id(6),?F:id(7)]),
+        SingleStyle=[?F:id(8),?F:id(9)],
+        ok=erm_dj:set_policy(#{seed_ids=>SingleStyle}),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        ok=erm_dj_session:request(<<"play progressive morning from ektoplasm">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{context:=#{source:=ektoplazm,tags:=Tags},current:=#{id:=Current},
+          queue:=[#{id:=Next}]}=erm_dj_session:status(),
+        ?assertEqual([<<"morning">>,<<"progressive">>],lists:sort(Tags)),
+        ?assertEqual(Matching,lists:sort([Current,Next])),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=Next},context:=#{source:=ektoplazm,tags:=Tags}} -> true;
+            _ -> false
+        end end),
+        lists:foreach(fun(Id)->?assertEqual(0,?F:count({fetch,Id})) end,SingleStyle)
+    end).
+
 local_index_and_remote_catalog_recommendations_test() ->
     with_catalog(fun(Root) ->
         LocalPath=filename:join(Root,"owned.wav"),
