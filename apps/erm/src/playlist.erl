@@ -22,6 +22,8 @@
 -export([start_link/0]).
 -export([
     all/0,
+    music_revision/0,
+    music_snapshot/0,
     progression/0,
     position/0,
     previous/0,
@@ -96,6 +98,10 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 all() -> gen_server:call(?MODULE, all).
+%% A cheap catalogue token for discovery; queue position/order is not metadata.
+%% The owner PID distinguishes a restarted playlist from its previous lifetime.
+music_revision() -> gen_server:call(?MODULE, music_revision).
+music_snapshot() -> gen_server:call(?MODULE, music_snapshot).
 progression() -> gen_server:call(?MODULE, progression).
 position() -> gen_server:call(?MODULE, position).
 previous() -> gen_server:call(?MODULE, previous).
@@ -146,6 +152,7 @@ state_file() ->
 init([]) ->
     _ = ensure_table(),
     seed_rand(),
+    put({?MODULE, music_revision}, 0),
     StateFile = state_file(),
     self() ! scan_tick,
     S0 = #st{state_file = StateFile},
@@ -155,14 +162,18 @@ init([]) ->
                 "Restored ERM playlist state tracks=~p current=~p previous=~p file=~s",
                 [length(S1#st.order), S1#st.cur, S1#st.previous, StateFile]
             ),
-            {ok, S1};
+            {ok, music_changed(S1)};
         {error, enoent} ->
-            {ok, S0};
+            {ok, music_changed(S0)};
         {error, Reason} ->
             ?LOG_WARNING("Could not restore ERM playlist state ~s: ~p", [StateFile, Reason]),
-            {ok, S0}
+            {ok, music_changed(S0)}
     end.
 
+handle_call(music_revision, _From, S) ->
+    {reply, music_token(), S};
+handle_call(music_snapshot, _From, S = #st{order = Order}) ->
+    {reply, {music_token(), tracks_for_order(Order)}, S};
 handle_call(scan_status, _From, S) ->
     {reply, S#st.scan_status, S};
 handle_call(ensure_scanned, From, S) ->
@@ -220,12 +231,12 @@ handle_call({sync_from_paths, Paths0, CurrentPath0}, _From, S0) ->
     ets:delete_all_objects(?TAB),
     Ids = [insert_or_keep_track(P, ExistingByPath) || P <- Paths, is_media_ref(P)],
     CurrentId = current_id_for_path(CurrentPath0, Ids),
-    S1 = persist(S#st{
+    S1 = persist(music_changed(S#st{
         order = Ids,
         previous = preserve_id_or_undefined(S#st.previous, Ids),
         cur = CurrentId,
         mode = mpv_live
-    }),
+    })),
     {reply, {ok, length(Ids)}, S1};
 handle_call(current, _From, S = #st{cur = undefined}) ->
     {reply, error, S};
@@ -261,7 +272,7 @@ handle_call({load_default, Mode}, _From, S0) ->
     AvailableDirs = valid_source_dirs(RequestedDirs),
     Files = collect_dirs(AvailableDirs, true),
     {Count, S1} = rebuild(Files, RequestedDirs, Mode, S),
-    S2 = persist(S1),
+    S2 = persist(music_changed(S1)),
     ?LOG_INFO(
         "Loaded default ERM media playlist mode=~p tracks=~p current=~p sources=~p available=~p",
         [Mode, Count, S2#st.cur, RequestedDirs, AvailableDirs]
@@ -281,7 +292,7 @@ handle_call(toggle_like_current, _From, S = #st{cur = Id}) ->
 handle_call(clear, _From, S0) ->
     S = cancel_scan(S0),
     ets:delete_all_objects(?TAB),
-    S1 = persist(S#st{order = [], cur = undefined, previous = undefined, scan_cache = #{}}),
+    S1 = persist(music_changed(S#st{order = [], cur = undefined, previous = undefined, scan_cache = #{}})),
     {reply, ok, S1};
 handle_call({update_cid, Id, Cid}, _From, S) ->
     case ets:lookup(?TAB, Id) of
@@ -303,7 +314,7 @@ handle_call({add_files, Paths0}, _From, S0) ->
         "Added ERM media sources requested=~p dirs=~p files=~p",
         [Paths, AddedDirs, Count]
     ),
-    {reply, {ok, Count}, persist(S1#st{src_dirs = Dirs1})};
+    {reply, {ok, Count}, persist(music_changed(S1#st{src_dirs = Dirs1}))};
 handle_call({add_dir, Dir0, Recurse}, _From, S0) ->
     S = #st{src_dirs = Dirs0} = cancel_scan(S0),
     Dir = normalize_path(Dir0),
@@ -318,7 +329,7 @@ handle_call({add_dir, Dir0, Recurse}, _From, S0) ->
                 "Added ERM media directory dir=~s recurse=~p tracks=~p",
                 [Dir, Recurse, Count]
             ),
-            {reply, {ok, Count}, persist(S1#st{src_dirs = Dirs1})}
+            {reply, {ok, Count}, persist(music_changed(S1#st{src_dirs = Dirs1}))}
     end;
 handle_call(_Req, _From, S) ->
     {reply, error, S}.
@@ -536,8 +547,11 @@ finish_scan({ok, Rows, Cache, Status}, S = #st{scan = Scan}) ->
         {[], {no_media_dirs_available, _} = Error} -> {error, Error};
         _ -> {ok, length(Order)}
     end,
+    %% Even identical tags may now refer to an offline/deleted/restored file.
+    %% Advance availability freshness after each completed scan.
+    S2 = music_changed(S1),
     reply_scan_waiters(Reply, Scan),
-    schedule_scan(persist(S1));
+    schedule_scan(persist(S2));
 finish_scan({error, Reason}, S = #st{scan = Scan}) ->
     reply_scan_waiters({error, Reason}, Scan),
     schedule_scan(S#st{scan = undefined, scan_last = undefined,
@@ -565,6 +579,26 @@ reply_scan_waiters(Reply, Scan) ->
 
 valid_scan_cache(Cache) when is_map(Cache) -> Cache;
 valid_scan_cache(_) -> #{}.
+
+%% Keep the revision outside #st so source reload does not change its tuple
+%% shape. Older running owners acquire the counter lazily on first mutation.
+music_token() ->
+    Revision = case get({?MODULE, music_revision}) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> 0
+    end,
+    {self(), Revision}.
+
+music_changed(S) ->
+    {_, Revision} = music_token(),
+    put({?MODULE, music_revision}, Revision + 1),
+    %% Notification is optional and asynchronous: playlist startup/mutations
+    %% never start the index service or depend on its code being installed.
+    case whereis(erm_music_index) of
+        undefined -> ok;
+        Pid -> Pid ! catalogue_changed
+    end,
+    S.
 
 %%%===================================================================
 %%% Position/progression helpers

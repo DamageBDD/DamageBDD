@@ -173,8 +173,9 @@ On Arch, `erlang-core` provides both `compiler.app` and `compile.beam`. A health
 system probe followed by a Rebar error reporting `/opt/erm-user` identifies
 runtime selection as the problem. Verify that the build launch message and
 the same-VM compiler check both report the selected development installation
-before investigating a later build error. The system compiler need not be
-added to the installed ERM runtime.
+before investigating a later build error. The generated application resource
+also declares the OTP compiler as a runtime dependency for source reload, so
+the release must bundle that application.
 
 ## Existing user-runtime configuration and bridge
 
@@ -184,6 +185,13 @@ build context; `erm.app.src.script` removes the system dependency only from that
 standalone build's generated application resource. Ordinary builds preserve the
 existing application contract. A post-release verifier inspects the actual boot
 graph and rejects transitive system-service startup.
+
+The verifier explicitly permits OTP `compiler` for ERM's local source reload.
+An older verifier can reject an otherwise assembled release with
+`error:{badmatch,[compiler]}`; update the verifier and rerun the release hook.
+Unexpected services, including `damage` and `ecai`, remain rejected and are
+reported as `{unexpected_started_applications, Apps}`. The user application and
+the `bin/erm-user` launcher must still be present.
 
 The ERM session host publishes credentials after desktop readiness and starts
 its own session target and the user service. Existing desktop environments use

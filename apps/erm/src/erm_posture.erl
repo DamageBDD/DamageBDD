@@ -230,7 +230,7 @@ code_change(_, _, State) -> {stop, ignore, State}.
 
 terminate(_Reason, #state{parent = Frame}) ->
     wxFrame:destroy(Frame),
-    wx:destroy(),
+    erm_otp_compat:destroy_wx(),
     ok.
 
 %%% ==================================================================

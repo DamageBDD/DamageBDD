@@ -600,6 +600,7 @@ media_child_specs() ->
             type => worker,
             modules => [playlist]
         },
+        erm_music_index:child_spec(),
         #{
             id => erm_mpv_proc,
             start => {erm_mpv_proc, start_link, []},

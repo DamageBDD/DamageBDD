@@ -5,7 +5,7 @@
 -export([start/0,start_link/0,start_link/1,child_spec/0,stop/0,status/0,
          discover/0,fetch/1,cache_release/1,releases/0,tracks/0,
          recommend/2,recommend_tracks/3,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
-         show/0]).
+         show/0,music_revision/0,cache_root/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 -define(MAX_STATE,8388608).
 
@@ -41,6 +41,10 @@ fetch(URL)->call({fetch,URL},65000).
 cache_release(Id)->call({cache,Id},185000).
 releases()->call(releases).
 tracks()->call(tracks).
+%% Cheap invalidation token for metadata discovery; feedback and play counts
+%% do not change the catalogue and must not trigger an index rebuild.
+music_revision()->call(music_revision).
+cache_root()->call(cache_root).
 recommend(Context,Limit)->call({recommend,Context,Limit}).
 %% Session candidates have already been constrained to the user's request.
 %% Keep the same saved ECAI policy and feedback for local and cached music.
@@ -81,6 +85,7 @@ init(Opts)->
     end.
 
 init_store(Opts)->
+    put(erm_music_revision,0),
     Dir=filename:absname(maps:get(data_dir,Opts,default_dir())),
     case private_dir(Dir) of
         ok->
@@ -101,6 +106,10 @@ handle_call(status,_,S)->
              ranking_backend=>engine_status(S)},S};
 handle_call(releases,_,S)->{reply,{ok,ordered(maps:get(releases,maps:get(data,S)))},S};
 handle_call(tracks,_,S)->{reply,{ok,ordered(maps:get(tracks,maps:get(data,S)))},S};
+handle_call(music_revision,_,S)->
+    {reply,{self(),music_revision_counter()},S};
+handle_call(cache_root,_,S)->
+    {reply,{ok,filename:join(maps:get(dir,S),"audio")},S};
 handle_call({track,Id},_,S)->{reply,lookup(Id,S),S};
 handle_call({recommend,C,N},_,S) when is_map(C)->
     D=maps:get(data,S), C1=C#{recent_ids=>maps:get(recent,D)},
@@ -199,7 +208,16 @@ commit(D,S)->case persist(D,S) of
     E->{reply,E,S}
 end.
 persist_result(Reply,D,S)->case persist(D,S) of
-    ok->{Reply,S#{data=>D}};
+    ok->
+        case maps:get(tracks,D) =:= maps:get(tracks,maps:get(data,S)) of
+            true->ok;
+            false->
+                put(erm_music_revision,music_revision_counter()+1),
+                case whereis(erm_music_index) of
+                    undefined->ok; Pid->Pid ! catalogue_changed
+                end
+        end,
+        {Reply,S#{data=>D}};
     E->{E,S}
 end.
 persist(D,S) when map_size(D)=:=5->
@@ -280,4 +298,8 @@ options_map(_)->#{}.
 engine_status(S)->case maps:find(ranking_backend,S) of
     {ok,Info}->Info;
     error->erm_dj_engine:status(maps:get(opts,S))
+end.
+
+music_revision_counter()->case get(erm_music_revision) of
+    N when is_integer(N)->N; _->0
 end.

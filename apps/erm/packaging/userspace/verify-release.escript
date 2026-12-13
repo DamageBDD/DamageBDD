@@ -11,12 +11,24 @@ main([Root]) ->
         %% Fail closed if a future dependency accidentally pulls a system
         %% service into the desktop boot graph. Review new local dependencies
         %% explicitly instead of accepting every app except today's services.
-        Allowed = [kernel, stdlib, sasl, crypto, inets, ssl, asn1, public_key,
+        %% Source reload intentionally uses the OTP compiler in the user VM.
+        %% It is a local runtime dependency, not the Damage/ECAI service graph.
+        Allowed = [kernel, stdlib, sasl, compiler, crypto, inets, ssl, asn1, public_key,
                    jsx, gproc, erlexec, cowboy, cowlib, ranch, trails,
                    cowboy_swagger, erm_user],
-        [] = Started -- Allowed,
-        true = lists:member(erm_user, Started),
-        true = filelib:is_regular(filename:join([Root, "bin", "erm-user"])),
+        case Started -- Allowed of
+            [] -> ok;
+            Unexpected -> error({unexpected_started_applications, Unexpected})
+        end,
+        case lists:member(erm_user, Started) of
+            true -> ok;
+            false -> error(erm_user_not_started)
+        end,
+        Launcher = filename:join([Root, "bin", "erm-user"]),
+        case filelib:is_regular(Launcher) of
+            true -> ok;
+            false -> error({missing_userspace_launcher, Launcher})
+        end,
         io:format("ERM userspace boot graph verified; started apps: ~p~n", [Started])
     catch
         Class:Reason ->

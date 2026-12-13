@@ -160,7 +160,7 @@ handle_info(_, State) -> {noreply, State}.
 code_change(_, _, State) -> {ok, State}.
 terminate(_Reason, _State = #state{frame = F}) ->
     wxFrame:destroy(F),
-    wx:destroy().
+    erm_otp_compat:destroy_wx().
 
 %% Helpers
 add_row(Grid) ->

@@ -239,7 +239,7 @@ cleanup(State = #state{fh = Fh, timer = Tmr, parent = Frame}) ->
     erm_otp_compat:catch_value(fun() -> (Fh =/= undefined andalso file:close(Fh)) end),
     erm_otp_compat:catch_value(fun() -> wxTimer:stop(Tmr) end),
     erm_otp_compat:catch_value(fun() -> wxFrame:destroy(Frame) end),
-    erm_otp_compat:catch_value(fun() -> wx:destroy() end),
+    erm_otp_compat:catch_value(fun() -> erm_otp_compat:destroy_wx() end),
     State.
 
 %% ------------------------------------------------------------------

@@ -3,7 +3,7 @@
 -module(erm_dj_match).
 -include("erm_playlist.hrl").
 -export([recommend/3, recommend/4, play/1, candidates/0, diagnostics/0, matches/2, parse_bpm/1,
-         from_playlist/1, constrain/3]).
+         from_playlist/1, constrain/3,index_tracks/2]).
 
 recommend(Context, Recent, Limit) ->
     recommend(Context, Recent, Limit, fun(_) -> ok end).
@@ -12,26 +12,51 @@ recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent
         is_integer(Limit), Limit > 0, Limit =< 100, is_function(Progress,1) ->
     guarded(fun() ->
         Progress(scanning),
-        case candidates() of
+        case candidates(Context) of
             {ok, Tracks} ->
                 Progress(matching),
                 case constrain(Tracks, Context, Recent) of
                     [] ->
-                        Kind = case Tracks of [] -> empty_library; _ -> no_matching_tracks end,
-                        {error, {Kind, match_diagnostics(Tracks,Context)}};
+                        %% Indexed retrieval has already applied the request.
+                        %% Inspect metadata only when explaining an empty result.
+                        All = case candidates(#{}) of {ok,Ts}->Ts; _->Tracks end,
+                        Kind = case All of [] -> empty_library; _ -> no_matching_tracks end,
+                        {error, {Kind, match_diagnostics(All,Context)}};
                     Allowed ->
                         C = rank_context(Context, Recent),
-                        rank(Allowed, C, Limit)
+                        %% Bound scoring after hard constraints and repeat
+                        %% avoidance, so late catalogue rows remain discoverable.
+                        rank(lists:sublist(Allowed,10000), C, Limit)
                 end;
             Error -> Error
         end
     end);
 recommend(_, _, _, _) -> {error, invalid_music_request}.
 
-candidates() -> guarded(fun() ->
+candidates() -> candidates(#{}).
+
+candidates(Context) -> guarded(fun() ->
     case erm_dj:start() of
         {ok, _} ->
-            case erm_dj:tracks() of
+            case index_start() of
+                {ok,_} -> erm_music_index:select(Context);
+                {error,music_index_not_started} -> legacy_candidates();
+                Error -> Error
+            end;
+        Error -> Error
+    end
+end).
+
+index_start() ->
+    case code:ensure_loaded(erm_music_index) of
+        {module,erm_music_index} -> erm_music_index:start();
+        _ -> {error,music_index_not_started}
+    end.
+
+%% Manually started, unsupervised media clients retain their existing API.
+%% Normal ERM media sessions own erm_music_index under erm_sup.
+legacy_candidates() ->
+    case erm_dj:tracks() of
                 {ok, Cached} ->
                     %% A restored queue is not proof of a current music index.
                     %% Coalesce with the background scan and wait for metadata.
@@ -43,19 +68,35 @@ candidates() -> guarded(fun() ->
                         Error -> Error
                     end;
                 Error -> Error
-            end;
-        Error -> Error
-    end
-end).
+    end.
 
 available_tracks(Cached) ->
+    index_tracks([T || {_,T} <- playlist:all()],Cached).
+
+%% Called only by the background index builder. Resolve filesystem and licence
+%% eligibility once per catalogue revision; playback revalidates the selection.
+%% A malformed metadata row must not prevent other music being discovered.
+index_tracks(Rows,Cached) ->
     Opts = application:get_env(erm, dj, #{}),
+    CacheRoots = cache_roots(Opts),
     %% Never route cached audio around its manifest/licence checks.
-    CachePaths = [text(maps:get(local_path,T,<<>>)) || T <- Cached],
-    Local = [from_playlist(T) || {_,T=#track{path=P}} <- playlist:all(),
-        local_audio(P), not lists:member(text(P), CachePaths), not in_cache(P, Opts)],
-    Trusted = [cached(T) || T <- Cached, erm_dj_media:permitted(T, Opts) =:= ok],
-    lists:sublist(Trusted ++ Local, 10000).
+    CachePaths = maps:from_list([{text(maps:get(local_path,T,<<>>)),true} || T <- Cached]),
+    Local = lists:filtermap(fun(T) ->
+        try
+            #track{path=P}=T,
+            case local_audio(P) andalso not maps:is_key(text(P),CachePaths) andalso
+                 not in_cache_roots(P,CacheRoots) of
+                true->{true,from_playlist(T)}; false->false
+            end
+        catch _:_ -> false end
+    end,Rows),
+    Trusted = lists:filtermap(fun(T) ->
+        try case local_audio(maps:get(local_path,T)) andalso
+                 erm_dj_media:permitted(T,Opts) =:= ok of
+            true->{true,cached(T)}; false->false end
+        catch _:_ -> false end
+    end,Cached),
+    Trusted ++ Local.
 
 %% Read-only inspection: never start the DJ, trigger a scan or change playback.
 diagnostics() -> guarded(fun() ->
@@ -82,11 +123,13 @@ match_diagnostics(Tracks, Context) ->
         bpm_tagged_before_tempo => length([T || T <- BeforeTempo,maps:is_key(bpm,T)]),
         genre_tagged_before_genre => length([T || T <- BeforeGenre,maps:get(tags,T,[]) =/= []])}.
 
-from_playlist(#track{id=Id,path=P,title=Title,artist=Artist,genre=Genre,bpm=Bpm}) ->
+from_playlist(#track{id=Id,path=P,title=Title,artist=Artist,album=Album,
+                     genre=Genre,bpm=Bpm,mtime=Mtime}) ->
     Fallback = filename:rootname(filename:basename(P)),
     T = #{id => <<"local:",(integer_to_binary(Id))/binary>>, source => playlist,
           playlist_id => Id, path => text(P), title => fallback(Title, Fallback),
           artist => fallback(Artist, <<"Unknown artist">>),
+          album => fallback(Album, <<>>),mtime=>Mtime,
           tags => genre_tags(Genre)},
     with_bpm(T, Bpm).
 
@@ -192,15 +235,31 @@ local_audio(P) ->
                       ".aac",".aiff",".aif",".alac",".ape",".wv",".wma"]) andalso
     filename:pathtype(P) =:= absolute andalso filelib:is_regular(P).
 
-in_cache(P, Opts) ->
+in_cache(P, Opts) -> in_cache_roots(P,cache_roots(Opts)).
+
+cache_roots(Opts) ->
     Data = case os:getenv("XDG_DATA_HOME") of
         false -> filename:join(env("HOME","."),".local/share");
         "" -> filename:join(env("HOME","."),".local/share");
         D -> D
     end,
-    Root = filename:join(maps:get(data_dir,Opts,filename:join(Data,"erm/ecdj")),"audio"),
-    case {resolved_path(Root),resolved_path(P)} of
-        {{ok,R},{ok,Path}} -> lists:prefix(filename:split(R),filename:split(Path));
+    Configured = filename:join(maps:get(data_dir,Opts,filename:join(Data,"erm/ecdj")),"audio"),
+    %% A runtime configuration edit does not move an already running DJ's
+    %% private cache. Protect both roots until that catalogue is restarted.
+    Active = case whereis(erm_dj) of
+        undefined -> [];
+        _ -> case erm_dj:cache_root() of {ok,Root}->[Root]; _->[] end
+    end,
+    lists:usort([Configured|Active]).
+
+in_cache_roots(P, Roots) ->
+    case resolved_path(P) of
+        {ok,Path} -> lists:any(fun(Root) ->
+            case resolved_path(Root) of
+                {ok,R} -> lists:prefix(filename:split(R),filename:split(Path));
+                _ -> true
+            end
+        end,Roots);
         _ -> true
     end.
 
