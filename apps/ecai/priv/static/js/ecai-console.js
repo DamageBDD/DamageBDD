@@ -1,9 +1,11 @@
+import {initBitcoinL2} from "/static/js/ecai-bitcoin-l2.js?v=bitcoin-l2-v2";
 import {initExternalServices} from "/static/js/ecai-external-services.js?v=external-services-v1";
 // FOOD_RESCUE_PUBLIC_V1
 import {initFoodRescue} from "/static/js/ecai-food-rescue.js?v=food-rescue-v1";
 // PAYMENT_GUARD_PUBLIC_V1
 import {initPaymentGuard} from "/static/js/ecai-payment-guard.js?v=payment-guard-v1";
 // ENERGYFLEX_PUBLIC_V1
+import {initStellarLab} from "/static/js/ecai-stellar.js?v=stellar-v1";
 import {initSensorFusion} from "/static/js/ecai-sensor-fusion.js?v=fusion-nav-v1";
 import {initCropLab} from "/static/js/ecai-crop-lab.mjs?v=crop-v2";
 import {initEnergyFlex} from "/static/js/ecai-energyflex.js?v=energyflex-v1";
@@ -35,6 +37,9 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
 
   const $ = (id) => document.getElementById(id);
   const routes = [
+    {group: "Stellar research", method: "GET", path: "/ecai/stellar/info", description: "Laboratory defaults, catalogue and native index availability."},
+    {group: "Stellar research", method: "POST", path: "/ecai/stellar/run", description: "Run a bounded blind attitude and retrieval comparison.", body: {modes:["sorted","scan","native"], seed:1, trials:1}},
+    {group: "Stellar research", method: "POST", path: "/ecai/stellar/verify", description: "Replay an exported JSON receipt (replace the sample with the full receipt).", body: {evidence:{},sha256:""}},
     {group: "Public Supply Chain", method: "GET", path: "/ecai/supply-chain/public", description: "Temporary guest workspace. No sign-in; same-origin demo cookie."},
     {group: "Public Supply Chain", method: "GET", path: "/ecai/supply-chain/public/evidence", description: "Export only this guest workspace evidence."},
     {group: "Public Supply Chain", method: "POST", path: "/ecai/supply-chain/public/reset", description: "Load/reset synthetic guest scenario.", body: {"expected_revision": 0, "seed": 42, "keep_cases": true}},
@@ -190,11 +195,13 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let energyFlex = null;
   let paymentGuard = null;
   let foodRescue = null;
-  const VIEW_NAMES = { "external-services": "External services", "flight-routing": "Flight routing", "food-rescue": "Food Rescue & Recall", "payment-guard": "Agent Payment Guard", energyflex: "EnergyFlex", "supply-chain": "Applications / Supply chain / Recovery Lab", agents: "Agents", "ai-providers": "AI providers & roles", account: "Account settings", "node-settings": "Node settings", personalities: "AI personalities", evaluation: "LLM evaluation", math: "Mathematical paths", orbital: "Applications / Orbital verification", overview: "Overview", search: "Knowledge search", chat: "Conversation", indexing: "Index jobs", wikimedia: "Wikimedia", knowledge: "Knowledge & privacy", marketplace: "Marketplace", "market-maker": "Market Maker", video: "Video Studio", operations: "Operations", code: "Code learning & repair", api: "API explorer", network: "Funded indexing", compute: "Compute", keys: "API keys" };
+  const VIEW_NAMES = { "bitcoin-l2": "Bitcoin L2", "external-services": "External services", "flight-routing": "Flight routing", "food-rescue": "Food Rescue & Recall", "payment-guard": "Agent Payment Guard", energyflex: "EnergyFlex", "supply-chain": "Applications / Supply chain / Recovery Lab", agents: "Agents", "ai-providers": "AI providers & roles", account: "Account settings", "node-settings": "Node settings", personalities: "AI personalities", evaluation: "LLM evaluation", math: "Mathematical paths", orbital: "Applications / Orbital verification", overview: "Overview", search: "Knowledge search", chat: "Conversation", indexing: "Index jobs", wikimedia: "Wikimedia", knowledge: "Knowledge & privacy", marketplace: "Marketplace", "market-maker": "Market Maker", video: "Video Studio", operations: "Operations", code: "Code learning & repair", api: "API explorer", network: "Funded indexing", compute: "Compute", keys: "API keys" };
   let mathPaths = null;
   let mathKernel = null;
   let math3D = null;
   let orbital = null;
+  let stellarLab = null;
+  VIEW_NAMES["stellar-navigation"] = "Applications / Stellar navigation laboratory";
   let sensorFusion = null;
   VIEW_NAMES["sensor-fusion"] = "Applications / Sensor fusion & navigation";
   let cropLab = null;
@@ -682,6 +689,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     "GET /ecai/auth/session", "GET /ai/bdd/routing", "GET /ecai/chat", "POST /ecai/chat",
     "POST /ecai/search", "POST /ecai/knowledge/search", "POST /ecai/knowledge/source",
     "GET /ecai/knowledge/indexes",
+    "GET /ecai/stellar/info", "POST /ecai/stellar/run", "POST /ecai/stellar/verify",
     "GET /yelp/status", "GET /ecai/personalities"
   ]);
   function walletRequestAllowed(path, method = "GET") {
@@ -975,6 +983,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1;
     }
     energyFlex?.setVisible(view === "energyflex");
+    stellarLab?.setVisible(view === "stellar-navigation");
     sensorFusion?.setVisible(view === "sensor-fusion");
     cropLab?.setVisible(view === "crop-circle-lab");
     paymentGuard?.setVisible(view === "payment-guard");
@@ -3950,6 +3959,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     window.addEventListener("pagehide", disposeInsectBrain);
     window.addEventListener("pagehide", () => cropLab?.setVisible(false));
     window.addEventListener("pageshow", () => cropLab?.setVisible(state.view === "crop-circle-lab"));
+    window.addEventListener("pagehide", () => stellarLab?.setVisible(false));
+    window.addEventListener("pageshow", () => stellarLab?.setVisible(state.view === "stellar-navigation"));
     window.addEventListener("pagehide", () => sensorFusion?.setVisible(false));
     window.addEventListener("pageshow", () => sensorFusion?.setVisible(state.view === "sensor-fusion"));
     window.addEventListener("pageshow", (event) => {
@@ -3957,6 +3968,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     });
     window.addEventListener("beforeunload", () => {
       cropLab?.dispose();
+      stellarLab?.dispose();
       sensorFusion?.dispose();
       foodRescue?.dispose();
       paymentGuard?.dispose();
@@ -3973,6 +3985,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
   function init() {
     if (!$("ecaiConsole")) return;
+    stellarLab = initStellarLab();
     sensorFusion = initSensorFusion();
     cropLab = initCropLab();
     foodRescue = initFoodRescue();
