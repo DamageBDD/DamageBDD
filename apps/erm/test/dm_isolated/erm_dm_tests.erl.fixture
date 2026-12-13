@@ -15,7 +15,10 @@ lifecycle_test_() ->
         {"a skipped user unit waits and recovers without duplicate stops or warning spam", fun unit_skipped/0},
         {"restarting user ERM leaves Xorg and the WM running", fun restart_user/0},
         {"GREETD session selection is resolved through the catalog", fun selected_session/0},
-        {"GtkGS canonical select events update the login selection", fun ui_selection/0},
+        {"greeter disclosure preserves the selected desktop", fun ui_selection/0},
+        {"native prompt and cancellation update the available greeter actions", fun ui_cancel/0},
+        {"a failed sign-in can be retried from the greeter", fun ui_retry_denied/0},
+        {"a helper exit without a protocol status permits another sign-in", fun ui_retry_interrupted/0},
         {"cancellation waits for native acknowledgement before allowing retry", fun auth_cancel/0},
         {"Xauthority rejects a shared or symlinked runtime directory", fun invalid_runtime/0},
         {"operation timeouts use a total deadline", fun total_timeout/0},
@@ -202,20 +205,91 @@ selected_session() ->
     end).
 
 ui_selection() ->
-    with_case("ready", fun() ->
+    with_greeter("ready", fun(UI) ->
+        ?assertMatch(#{session := <<"herbstluftwm">>, user := undefined}, erm_dm_auth:status()),
+        ?assertEqual(false, gtkgs:read(dm_advanced, map)),
+        ?assertEqual(false, gtkgs:read(dm_login, enable)),
+        ?assertEqual(1, gtkgs:read(dm_sessions, selected_index)),
+        application:set_env(erm, reduced_motion, true),
+        try ui_event(UI, dm_options, click, [])
+        after application:unset_env(erm, reduced_motion) end,
+        ?assertEqual(true, gtkgs:read(dm_advanced, map)),
+        ?assertMatch({play, {_, true, _}}, gtkgs:read(dm_advanced, last_motion)),
+        ui_event(UI, dm_sessions, select, [0, <<"Alternate desktop">>, true]),
+        ui_event(UI, dm_options, click, []),
+        ui_event(UI, dm_users, select, [0, <<"Test User (test-user)">>, true]),
+        ?assertEqual(false, gtkgs:read(dm_advanced, map)),
+        ?assertMatch(#{user := <<"test-user">>, session := <<"alternate">>}, erm_dm_auth:status()),
+        ?assertEqual(true, gtkgs:read(dm_login, enable))
+    end).
+
+ui_cancel() ->
+    with_greeter("ready", fun(UI) ->
+        select_and_login(UI),
+        wait_ui(fun() -> widget_text(dm_status) =:= <<"Continue in the verification window.">> end),
+        ?assertEqual(false, gtkgs:read(dm_login, enable)),
+        ?assertEqual(true, gtkgs:read(dm_cancel, map)),
+        ui_event(UI, dm_cancel, click, []),
+        wait_ui(fun() -> widget_text(dm_status) =:= <<"Sign-in cancelled. You can try again.">>
+            andalso gtkgs:read(dm_login, enable) =:= true end),
+        ?assert(filelib:is_file(path("cancel-ack"))),
+        ?assertEqual(false, gtkgs:read(dm_cancel, map)),
+        ?assertMatch(#{phase := idle, helper_alive := false}, erm_dm_auth:status())
+    end).
+
+ui_retry_denied() ->
+    ui_retry("auth-denied", fun() ->
+        ?assertEqual(<<"Sign-in failed. Check your details and try again.">>, widget_text(dm_status))
+    end).
+
+ui_retry_interrupted() ->
+    ui_retry("auth-interrupted", fun() ->
+        ?assertEqual(<<"Sign-in was interrupted. Please try again.">>, widget_text(dm_status))
+    end).
+
+ui_retry(Mode, CheckError) ->
+    with_greeter(Mode, fun(UI) ->
+        select_and_login(UI),
+        wait_ui(fun() -> gtkgs:read(dm_login, enable) =:= true end),
+        CheckError(),
+        ok = file:write_file(path("mode"), "ready"),
+        ui_event(UI, dm_login, click, []),
+        wait_ui(fun() -> widget_text(dm_status) =:= <<"Continue in the verification window.">> end),
+        ?assertMatch(#{phase := prompting, helper_alive := true}, erm_dm_auth:status())
+    end).
+
+select_and_login(UI) ->
+    ui_event(UI, dm_users, select, [0, <<"Test User (test-user)">>, true]),
+    ui_event(UI, dm_login, click, []).
+
+ui_event(UI, Widget, Event, Args) ->
+    UI ! {gtkgs, Widget, Event, undefined, Args},
+    _ = erm_dm_ui:status(),
+    ok.
+
+widget_text(Widget) ->
+    unicode:characters_to_binary(gtkgs:read(Widget, text)).
+
+wait_ui(Condition) -> wait_ui(Condition, 150).
+wait_ui(_, 0) -> error(greeter_update_timeout);
+wait_ui(Condition, Attempts) ->
+    case Condition() of
+        true -> ok;
+        false -> timer:sleep(20), wait_ui(Condition, Attempts - 1)
+    end.
+
+with_greeter(Mode, Fun) ->
+    with_case(Mode, fun() ->
+        Config = application:get_env(erm, display_manager, #{}),
+        [Default] = maps:get(sessions, Config),
+        Alternate = Default#{id => "alternate", label => "Alternate desktop"},
+        ok = application:set_env(erm, display_manager, Config#{sessions => [Default, Alternate]}),
         {ok, Catalog} = erm_dm_sessions:start_link(),
         {ok, Auth} = erm_dm_auth:start_link(),
         {ok, UI} = erm_dm_ui:start_link(),
         try
             ok = erm_dm_ui:show(),
-            ?assertMatch(#{session := <<"herbstluftwm">>, user := undefined}, erm_dm_auth:status()),
-            UI ! {gtkgs, dm_login, click, undefined, []},
-            _ = erm_dm_ui:status(),
-            ?assertMatch(#{message := <<"Select a user and session">>}, erm_dm_ui:status()),
-            UI ! {gtkgs, dm_users, select, undefined, [0, <<"test-user">>, true]},
-            UI ! {gtkgs, dm_sessions, select, undefined, [0, <<"herbstluftwm">>, true]},
-            _ = erm_dm_ui:status(),
-            ?assertMatch(#{user := <<"test-user">>, session := <<"herbstluftwm">>}, erm_dm_auth:status())
+            Fun(UI)
         after
             stop(UI), stop(Auth), stop(Catalog)
         end

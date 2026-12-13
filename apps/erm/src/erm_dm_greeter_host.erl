@@ -62,9 +62,20 @@ handle_info(start_wm, S) ->
 handle_info(await_wm, S) ->
     case erm_dm_ops:run("herbstclient", ["version"], 1000) of
         {ok, _} ->
-            lists:foreach(fun(Args) -> _ = erm_dm_ops:run("herbstclient", Args, 1000) end,
-                          [["keyunbind", "--all"], ["mouseunbind", "--all"],
-                           ["rule", "focus=on", "floating=on"]]),
+            %% This WM owns only the greeter display. Keep both the chooser and
+            %% the native PAM prompt centered on a single, quiet background.
+            _ = erm_dm_ops:run("herbstclient", [
+                "chain", ",", "keyunbind", "--all",
+                ",", "mouseunbind", "--all",
+                ",", "rule", "focus=on", "floating=on", "floatplacement=center",
+                ",", "attr", "theme.floating.title_when", "never",
+                ",", "attr", "theme.floating.border_width", "0",
+                ",", "set", "frame_gap", "0",
+                ",", "set", "frame_border_width", "0",
+                ",", "set", "frame_bg_active_color", "#f1f5f1",
+                ",", "set", "frame_bg_normal_color", "#f1f5f1",
+                ",", "set", "show_frame_decorations", "all"
+            ], 1000),
             self() ! start_gtk,
             {noreply, S};
         _ ->

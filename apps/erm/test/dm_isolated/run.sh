@@ -17,7 +17,7 @@ done
 export ERM_DM_TEST_ROOT="$tmp"
 export PATH="$tmp/bin:$PATH"
 erlc -Werror -o "$tmp/ebin" \
-    "$root/apps/erm/src"/erm_dm*.erl \
+    "$root/apps/erm/src"/erm_dm*.erl "$root/apps/erm/src/gtkgs_motion.erl" \
     "$tmp/erm_dm_tests.erl" "$tmp/erm_dm_users.erl" "$tmp/gtkgs.erl"
 erl +S 2:2 -noshell -pa "$tmp/ebin" -eval '
 case eunit:test(erm_dm_tests, [verbose]) of ok -> halt(0); _ -> halt(1) end.'

@@ -45,6 +45,43 @@ Restore the saved previous manager before removing an active ERM login package.
 The complete setup, build-profile rationale, rollback and offline-image workflow
 are documented in [erm_display_manager.md](../../doc/erm_display_manager.md).
 
+## Commands on PATH
+
+Both native packages and the tar installer install `erm` and `erm-shell` in
+`/usr/bin`. Run these as your desktop user:
+
+```sh
+erm start
+erm apps
+erm lens
+erm chat
+erm dj
+erm player
+erm shell
+```
+
+`erm open APP` is equivalent to `erm APP`. Available apps are Lens, Chat, DJ,
+Player, Maps, Anatomy and Voice; `erm apps` lists their command names without
+requiring a running service. `erm status`, `erm logs`, `erm check`, `erm stop`
+and `erm credentials` expose the existing service helpers.
+
+`erm-shell` is an alias for `erm shell`; both accept `--reconnect`. Only one
+terminal can attach to the service console. Ctrl-D detaches without stopping
+the VM. App commands open windows in the existing user runtime and leave it
+running after the command exits. They respect disabled GTK/media settings.
+
+After upgrading a running older package, restart `erm-user.service` once to
+load the new CLI endpoint. Package setup leaves a running desktop alone. The
+endpoint is a private socket under `$XDG_RUNTIME_DIR/erm-user`, or the same
+`ERM_USER_RUNTIME_DIR` override used by the service. It supports fixed app
+names only and does not enable network RPC or evaluate Erlang expressions.
+
+Setup refuses to replace an unrelated `/usr/bin/erm` or `/usr/bin/erm-shell`.
+Native package removal cleans up only the exact aliases installed by ERM;
+upgrades preserve them. The release also works through `bin/erm` before system
+installation. See [erm_cli.md](../../doc/erm_cli.md) for validation details;
+the installed copy is `/opt/erm-user/share/erm-user/cli.md`.
+
 ## Build toolchain and inherited runtime environment
 
 Build with a complete development OTP. `build.sh` invokes the supplied

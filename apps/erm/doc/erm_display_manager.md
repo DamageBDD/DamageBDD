@@ -540,6 +540,12 @@ original greetd override. The running session is not terminated by the hook.
 
 ## Authentication and display boundaries
 
+Choose an account and select **Sign in**. The configured default desktop is
+already selected. Open **Session & power** to choose another desktop, restart,
+or power off. The status line shows when to answer the native verification
+prompt, when the desktop is opening, and when you can retry. The short fades
+respect the GTK animation setting.
+
 Greetd owns PAM and account policy; ERM owns the UI and session lifecycle. Only
 the native `erm_greetd_auth` helper handles password responses. Erlang sends the
 username and catalog session ID and receives fixed state tokens. Responses

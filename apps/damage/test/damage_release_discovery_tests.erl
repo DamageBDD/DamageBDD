@@ -318,6 +318,44 @@ arch_target_uses_its_own_package_test() ->
     ?assertEqual(Platform, maps:get(platform, Installed)),
     ?assertEqual(<<"damage.pkg.tar.zst">>, maps:get(asset_path, Installed)).
 
+erm_user_arch_discovery_test() ->
+    Platform = <<"erm-user-archlinux-x86_64">>,
+    R = (record())#{platform := Platform},
+    MakeAnswer = fun(P) ->
+        Answer = damage_release_nft:release_answer(
+            42, version(), P, sha(), maps:get(metadata_cid, R), maps:get(asset_cid, R)
+        ),
+        {ok, damage_release_test_support:some(Answer)}
+    end,
+    Query = fun("latest_release_value_for", ["erm-user-archlinux-x86_64"]) ->
+        MakeAnswer(Platform)
+    end,
+    ?assertEqual({ok, R}, damage_release_nft:select_release(latest, Platform, Query)),
+    Wrong = fun("latest_release_value_for", ["erm-user-archlinux-x86_64"]) ->
+        MakeAnswer(<<"archlinux-x86_64">>)
+    end,
+    ?assertEqual(
+        {error, release_platform_mismatch}, damage_release_nft:select_release(latest, Platform, Wrong)
+    ),
+    Base = metadata(),
+    Install = (maps:get(<<"installation">>, Base))#{
+        <<"platform">> := Platform,
+        <<"architecture">> := <<"x86_64">>,
+        <<"package_format">> := <<"pkg.tar.zst">>,
+        <<"asset_path">> := <<"erm-user.pkg.tar.zst">>
+    },
+    Meta = Base#{<<"platform">> := Platform, <<"installation">> := Install},
+    ?assertMatch(
+        {ok, #{platform := Platform, asset_path := <<"erm-user.pkg.tar.zst">>}},
+        damage_release_nft:installation_fields(R, Meta)
+    ),
+    ?assertEqual(
+        {error, release_package_format_mismatch},
+        damage_release_nft:installation_fields(R, Meta#{
+            <<"installation">> := Install#{<<"package_format">> := <<"deb">>}
+        })
+    ).
+
 prepared_version_remains_authoritative_at_discovery_test() ->
     {ok, Expected} = damage_release_nft:prepared_installation(metadata()),
     ?assertEqual(version(), maps:get(packaged_release, Expected)),
