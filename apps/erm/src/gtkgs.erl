@@ -1397,6 +1397,7 @@ validate_type(Type) when
     Type =:= listbox;
     Type =:= scale;
     Type =:= picture;
+    Type =:= video;
     Type =:= scrolled;
     Type =:= motion;
     Type =:= voice_meter;
@@ -1429,6 +1430,7 @@ native_type(editor) -> text_view;
 native_type(listbox) -> list_view;
 native_type(scale) -> scale;
 native_type(picture) -> picture;
+native_type(video) -> video;
 native_type(scrolled) -> scrolled_box;
 native_type(motion) -> motion;
 native_type(voice_meter) -> voice_meter;
@@ -1565,6 +1567,15 @@ native_option({show, Bool}, Acc) when is_boolean(Bool) -> maps:put(shown, Bool, 
 native_option({setfocus, Bool}, Acc) when is_boolean(Bool) -> maps:put(focus, Bool, Acc);
 native_option({editable, Bool}, Acc) when is_boolean(Bool) -> maps:put(editable, Bool, Acc);
 native_option({editable, Value}, _Acc) -> error({invalid_editable, Value});
+native_option({Key, Bool}, Acc) when
+    (Key =:= playing orelse Key =:= muted orelse Key =:= loop orelse Key =:= viewport),
+    is_boolean(Bool) -> maps:put(Key, Bool, Acc);
+native_option({Key, Value}, _Acc) when
+    Key =:= playing; Key =:= muted; Key =:= loop; Key =:= viewport ->
+    error({invalid_boolean_option, Key, Value});
+native_option({scroll_y, Value}, Acc) when is_number(Value), Value >= 0 ->
+    maps:put(scroll_y, Value, Acc);
+native_option({scroll_y, Value}, _Acc) -> error({invalid_scroll_y, Value});
 native_option({Key, Policy}, Acc) when Key =:= hscroll; Key =:= vscroll ->
     case lists:member(Policy, [automatic, never, always]) of
         true -> maps:put(Key, Policy, Acc);

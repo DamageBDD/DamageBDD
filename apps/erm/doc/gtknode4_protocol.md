@@ -411,3 +411,77 @@ parent window by CSS class, sets `gtk_window_set_transient_for`, then
 showing an application-wide orphan modal. The login window belongs to Chat;
 closing Chat destroys it without affecting other users of the shared GTK node.
 Do not use `{modal, true}` on ordinary shared application windows.
+
+
+## Local video and viewport control
+
+The `video` widget capability adds GTKGS `video`, backed by `GtkVideo` and
+`GtkMediaStream` (GTK 4.0+). Rebuild `apps/erm/c_src/gtknode4` to install the new
+native executable. GTK's platform media backend and codecs are required for
+actual playback; capability negotiation indicates the widget, not codec support.
+
+```erlang
+Video = gtkgs:create(video, Parent, [
+    {file, "/absolute/cache/clip.mp4"}, {playing, false},
+    {muted, true}, {loop, true}, {viewport, true}, {min_height, 420},
+    {data, {video, Generation, EventId}}
+]).
+gtkgs:config(Video, [{playing, true}]).
+```
+
+`file` accepts an absolute local regular-file path, or an empty path to unload.
+Remote URLs are rejected in GTKGS and the native node. Lens supplies only files
+validated by its bounded media worker. Videos start paused and muted. `playing`,
+`muted` and `loop` can be read and configured. Setting `playing=true` pauses other
+native video widgets. Unmapping immediately pauses the stream; a 100 ms check
+also guards minimized windows and content outside the viewport. Native video
+controls participate in the same exclusive playback rule.
+
+Opting into `viewport=true` emits this ordinary GTKGS event (no subscription
+call is needed):
+
+```erlang
+{gtkgs, NameOrRef, viewport, Data, [#{fraction => 0.85, mapped => true}]}.
+```
+
+`fraction` is visible widget area divided by total widget area, clipped against
+scroll windows, viewport widgets, overflow-clipping ancestors and the root
+window. `mapped=false` includes hidden/unmapped/minimized windows; an off-screen
+scroll child can be mapped with fraction zero. Occlusion by unrelated windows
+is not measured. Changes are coalesced at 100 ms; movement below 0.5 percentage
+points is suppressed, while reaching zero is always reported. Lens chooses the
+most-visible eligible card, handles explicit pause and configures playback.
+A stream or codec failure emits `video_error` once per loaded file, with arguments
+`[#{message => <<"bounded GTK error message">>}]`, and pauses playback. This allows
+the UI to explain a missing codec or invalid media instead of showing a silent
+black frame.
+`gtkgs:read(Video, viewport)` returns the same map directly.
+
+Scrolled containers support numeric `scroll_y` configuration and reads for
+`scroll_y`, `scroll_max` and `viewport_height`, in logical pixels. Values are
+clamped by the GTK adjustment. All widgets expose `allocated_height` and
+`allocated_width` reads for retaining scroll position when older cards are
+removed. These allocations become meaningful after GTK layout has run.
+
+Native implementation references:
+[GtkVideo](https://docs.gtk.org/gtk4/class.Video.html),
+[GtkMediaStream](https://docs.gtk.org/gtk4/class.MediaStream.html),
+[widget bounds](https://docs.gtk.org/gtk4/method.Widget.compute_bounds.html).
+
+
+A real native regression harness is in `test/lens_video/test_gtk_video.c`.
+It uses a deterministic `GtkMediaStream` subclass to check allocation clipping,
+exclusive playback, pause when scrolled away/hidden, local-path rejection and
+source cleanup independently of the machine's codec plugins. Build and run on
+a desktop or under Xvfb, from the repository root:
+
+```sh
+cc -O0 -g $(pkg-config --cflags gtk4) \
+  -I"$(erl -noshell -eval 'io:put_chars(code:root_dir()),halt().')/usr/include" \
+  apps/erm/test/lens_video/test_gtk_video.c \
+  apps/erm/c_src/gtknode4/gtknode4_motion.c \
+  $(pkg-config --libs gtk4 x11) \
+  -L"$(erl -noshell -eval 'io:put_chars(code:root_dir()),halt().')/usr/lib" \
+  -lei -lm -pthread -o /tmp/erm-lens-video-test
+xvfb-run -a /tmp/erm-lens-video-test
+```

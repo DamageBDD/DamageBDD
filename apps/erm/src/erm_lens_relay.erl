@@ -9,7 +9,7 @@
 -module(erm_lens_relay).
 
 -ifdef(TEST).
--export([collect/8, await_ok/4]).
+-export([collect/8, await_ok/4, discovery_filters/2]).
 -endif.
 
 -include_lib("kernel/include/logger.hrl").
@@ -28,43 +28,66 @@ fetch(Url, C) ->
     with_connection(Url, fun(Pid, Stream) ->
         Now = erlang:system_time(second),
         Since = Now - erm_lens_config:integer(window_seconds, C, 172800, 1, 604800),
-        BasePosts = #{<<"since">> => Since, <<"until">> => Now, <<"limit">> => 150},
-        Filters = [
-            BasePosts#{<<"kinds">> => [20]},
-            BasePosts#{<<"kinds">> => [1]}
-        ],
-        {PostCount, Rejected, PostsEnd} = query(Pid, Stream, <<"lens-posts">>, Filters, 450),
-        Ids = erm_lens_feed:ids(),
+        {VideoFilters, OtherFilters} = discovery_filters(C, Now),
+        %% Separate subscriptions reserve capacity for actual video events.
+        %% Six-second discovery deadlines keep both samples plus engagement
+        %% inside the sync worker's forty-second overall deadline.
+        {VideoCount, VideoBad, VideoEnd} = discovery_query(
+            Pid, Stream, <<"lens-videos">>, VideoFilters, 300),
+        {PostCount, Rejected, PostsEnd} = discovery_query(
+            Pid, Stream, <<"lens-posts">>, OtherFilters, 450),
+        #{ids := Ids, addresses := Addresses} = erm_lens_feed:targets(),
         Engagement =
             case Ids of
-                [] ->
-                    {0, 0, skipped};
+                [] -> {0, 0, skipped};
                 _ ->
                     Base = #{<<"since">> => Since, <<"until">> => Now, <<"limit">> => 500},
-                    query(
-                        Pid,
-                        Stream,
-                        <<"lens-engagement">>,
-                        [
-                            Base#{<<"kinds">> => [7, 6, 16, 1, 5], <<"#e">> => Ids},
-                            Base#{<<"kinds">> => [1111], <<"#E">> => Ids}
-                        ],
-                        1100
-                    )
+                    AddressFilters = case Addresses of
+                        [] -> [];
+                        _ -> [Base#{<<"kinds">> => [5], <<"#a">> => Addresses}]
+                    end,
+                    query(Pid, Stream, <<"lens-engagement">>, [
+                        Base#{<<"kinds">> => [7, 6, 16, 1, 5], <<"#e">> => Ids},
+                        Base#{<<"kinds">> => [1111], <<"#E">> => Ids}
+                    ] ++ AddressFilters, 1100)
             end,
         {EC, ER, EngagementEnd} = Engagement,
         {ok, #{
-            posts_received => PostCount,
+            posts_received => PostCount + VideoCount,
+            videos_received => VideoCount,
             engagement_received => EC,
-            rejected => Rejected + ER,
+            rejected => Rejected + VideoBad + ER,
             sampled_at => Now,
             coverage => bounded_sample,
             posts_end => PostsEnd,
+            videos_end => VideoEnd,
             engagement_end => EngagementEnd,
-            complete => PostsEnd =:= eose andalso
+            complete => VideoEnd =:= eose andalso PostsEnd =:= eose andalso
                 (EngagementEnd =:= eose orelse EngagementEnd =:= skipped)
         }}
     end).
+
+discovery_filters(C, Now) ->
+    Since = Now - erm_lens_config:integer(window_seconds, C, 172800, 1, 604800),
+    Base = #{<<"since">> => Since, <<"until">> => Now, <<"limit">> => 150},
+    Videos = Base#{<<"kinds">> => [22, 34236]},
+    InterestFilters = case maps:get(interests, C, []) of
+        [] -> [];
+        Interests -> [Videos#{<<"#t">> => [string:lowercase(T) || T <- Interests],
+            <<"limit">> => 75}]
+    end,
+    {InterestFilters ++ [Videos], [
+        Base#{<<"kinds">> => [21, 34235]},
+        Base#{<<"kinds">> => [20]},
+        Base#{<<"kinds">> => [1]}
+    ]}.
+
+discovery_query(Pid, Stream, Sub, Filters, Cap) ->
+    ok = require_send(send_frame(Pid, Stream, [<<"REQ">>, Sub | Filters])),
+    try collect(Pid, Stream, Sub, Filters, Cap, deadline(6000), 0, 0)
+    catch error:{relay_query_timeout, Count, Bad} -> {Count, Bad, timeout}
+    after _ = send_frame(Pid, Stream, [<<"CLOSE">>, Sub])
+    end.
 
 publish(Url, Event) ->
     case erm_lens_nostr:verify(Event) of

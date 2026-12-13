@@ -1,4 +1,4 @@
-%%% NIP-01 validation and picture-first event helpers. OTP 27+.
+%%% NIP-01 validation and NIP-71/NIP-92 media event helpers. OTP 27+.
 %%% All externally sourced events MUST pass verify/1 before model insertion.
 -module(erm_lens_nostr).
 -export([
@@ -175,32 +175,48 @@ last_tag(E, Name) ->
     end.
 
 -spec post(map()) -> {ok, map()} | skip.
-post(E = #{<<"kind">> := K}) when K =:= 20; K =:= 1 ->
-    %% Hide content-warning events by default, including tags with no reason.
+post(E = #{<<"kind">> := K}) when
+    K =:= 20; K =:= 1; K =:= 21; K =:= 22; K =:= 34235; K =:= 34236
+->
+    %% Hide content warnings; kind-1 replies remain in their thread.
     Warning = lists:any(
-        fun
-            ([<<"content-warning">> | _]) -> true;
-            (_) -> false
-        end,
+        fun([<<"content-warning">> | _]) -> true; (_) -> false end,
         maps:get(<<"tags">>, E, [])
     ),
-    %% Kind-1 replies stay in their thread, not the discovery feed.
     Reply = K =:= 1 andalso tags(E, <<"e">>) =/= [],
     Imeta = [
         M
      || [<<"imeta">> | Values] <- maps:get(<<"tags">>, E, []),
-        M <- [parse_imeta(Values)],
-        M =/= skip
+        M <- [parse_imeta(Values, E)], M =/= skip
     ],
-    Images0 =
-        case {Imeta, K} of
-            {[], 1} -> content_images(maps:get(<<"content">>, E, <<>>));
-            _ -> Imeta
-        end,
-    Images = lists:sublist(unique_images(Images0), 10),
-    case Warning orelse Reply orelse Images =:= [] of
-        true ->
-            skip;
+    %% Legacy video events used top-level url/m/duration tags. Do not turn
+    %% arbitrary links into media; only supported direct MP4/WebM sources.
+    Legacy = case lists:member(K, [21, 22, 34235, 34236]) of
+        true -> case parse_media(#{
+            <<"url">> => tag_value(E, <<"url">>, <<>>),
+            <<"m">> => tag_value(E, <<"m">>, <<>>),
+            <<"x">> => tag_value(E, <<"x">>, <<>>),
+            <<"alt">> => tag_value(E, <<"alt">>, <<>>),
+            <<"dim">> => tag_value(E, <<"dim">>, <<>>),
+            <<"image">> => tag_value(E, <<"image">>, <<>>)
+        }, E) of skip -> []; LegacyMedia -> [LegacyMedia] end;
+        false -> []
+    end,
+    Content = case K of
+        1 -> content_media(maps:get(<<"content">>, E, <<>>));
+        _ -> []
+    end,
+    %% Never bypass a declared hash/duration by rediscovering the same URL in
+    %% content when its imeta is invalid. Unrelated bare URLs still work.
+    Declared = [U || [<<"imeta">> | Vs] <- maps:get(<<"tags">>, E, []),
+        <<"url ", U/binary>> <- Vs],
+    Fallback = [M || M <- Legacy ++ Content,
+        not lists:member(maps:get(url, M), Declared)],
+    Media = unique_images(Imeta ++ Fallback),
+    Images = lists:sublist([M || M <- Media, maps:get(type, M, image) =:= image], 10),
+    Videos = lists:sublist([M || M <- Media, maps:get(type, M, image) =:= video], 4),
+    case Warning orelse Reply orelse (Images =:= [] andalso Videos =:= []) of
+        true -> skip;
         false ->
             {ok, #{
                 event => E,
@@ -208,40 +224,96 @@ post(E = #{<<"kind">> := K}) when K =:= 20; K =:= 1 ->
                 author => maps:get(<<"pubkey">>, E),
                 created_at => maps:get(<<"created_at">>, E),
                 caption => maps:get(<<"content">>, E),
-                images => Images
+                title => tag_value(E, <<"title">>, <<>>),
+                hashtags => lists:usort([string:lowercase(T) || T <- tags(E, <<"t">>)]),
+                media_type => case Videos of [] -> image; _ -> video end,
+                short_form => lists:member(K, [1, 22, 34236]),
+                images => Images,
+                videos => Videos
             }}
     end;
-post(_) ->
-    skip.
+post(_) -> skip.
 
-parse_imeta(Values) ->
+tag_value(E, Key, Default) ->
+    case last_tag(E, Key) of undefined -> Default; Value -> Value end.
+
+parse_imeta(Values, E) ->
     Fields = lists:foldl(
         fun(V, A) ->
             case binary:split(V, <<" ">>) of
                 [Key, Value] -> A#{Key => Value};
                 _ -> A
             end
-        end,
-        #{},
-        Values
+        end, #{}, Values
     ),
+    parse_media(Fields, E).
+
+parse_media(Fields, E) ->
     Url = maps:get(<<"url">>, Fields, <<>>),
-    Mime = maps:get(<<"m">>, Fields, <<>>),
+    Mime0 = normalize_mime(maps:get(<<"m">>, Fields, <<>>)),
     Hash = maps:get(<<"x">>, Fields, <<>>),
-    case
-        safe_url(Url) andalso (image_mime(Mime) orelse image_extension(Url)) andalso
-            (Hash =:= <<>> orelse is_hex(Hash, 64))
+    Type = media_type(Mime0, Url),
+    Duration = duration(maps:get(<<"duration">>, Fields,
+        tag_value(E, <<"duration">>, <<>>))),
+    case safe_url(Url) andalso Type =/= unsupported andalso
+        (Hash =:= <<>> orelse is_hex(Hash, 64)) andalso
+        (Type =/= video orelse Duration =/= invalid)
     of
         true ->
-            #{
-                url => Url,
-                mime => Mime,
-                alt => maps:get(<<"alt">>, Fields, <<>>),
-                sha256 => maps:get(<<"x">>, Fields, <<>>)
-            };
-        false ->
-            skip
+            Base = #{url => Url, mime => media_mime(Type, Mime0, Url),
+                alt => maps:get(<<"alt">>, Fields, <<>>), sha256 => Hash},
+            case Type of
+                image -> Base;
+                video -> Base#{type => video, duration => Duration,
+                    thumbnail => safe_thumbnail(maps:get(<<"image">>, Fields, <<>>)),
+                    dimensions => maps:get(<<"dim">>, Fields, <<>>)}
+            end;
+        false -> skip
     end.
+
+%% Real relay events often include codecs in the MIME value. The downloader
+%% verifies the actual container; keep only the normalized media type here.
+normalize_mime(Mime) ->
+    [Base | _] = binary:split(Mime, <<";">>),
+    string:lowercase(string:trim(Base)).
+
+media_type(Mime, Url) ->
+    case lists:member(Mime, [<<"video/mp4">>, <<"video/webm">>]) orelse
+        (Mime =:= <<>> andalso video_extension(Url)) of
+        true -> video;
+        false -> case image_mime(Mime) orelse
+            (Mime =:= <<>> andalso image_extension(Url)) of
+                true -> image;
+                false -> unsupported
+            end
+    end.
+media_mime(video, <<>>, Url) ->
+    case re:run(Url, <<"\\.webm(?:[?]|$)">>, [caseless, {capture, none}]) of
+        match -> <<"video/webm">>;
+        _ -> <<"video/mp4">>
+    end;
+media_mime(_, Mime, _) -> Mime.
+video_extension(Url) ->
+    re:run(Url, <<"\\.(mp4|webm)(?:[?]|$)">>, [caseless, {capture, none}]) =:= match.
+safe_thumbnail(Url) ->
+    case safe_url(Url) of true -> Url; false -> <<>> end.
+
+%% Duration is only a discovery hint; the media worker verifies real duration.
+%% Malformed/negative values cannot bypass the configured duration limit.
+duration(<<>>) -> undefined;
+duration(B) when is_binary(B), byte_size(B) =< 24 ->
+    case re:run(B, <<"^[0-9]+(?:\\.[0-9]+)?$">>, [{capture, none}]) of
+        match ->
+            try
+                N = case binary:match(B, <<".">>) of
+                    nomatch -> binary_to_integer(B);
+                    _ -> binary_to_float(B)
+                end,
+                case N > 0 andalso N =< 86400 of true -> N; false -> invalid end
+            catch _:_ -> invalid end;
+        nomatch -> invalid
+    end;
+duration(_) -> invalid.
 image_mime(M) ->
     lists:member(M, [
         <<"image/png">>,
@@ -271,15 +343,12 @@ safe_url(<<"https://", _/binary>> = Url) when byte_size(Url) =< 4096 ->
     end;
 safe_url(_) ->
     false.
-content_images(C) ->
+content_media(C) ->
     case re:run(C, <<"https://[^\\s<>\\\"]+">>, [global, {capture, first, binary}]) of
         {match, URLs} ->
-            [
-                #{url => U, mime => <<>>, alt => <<>>, sha256 => <<>>}
-             || [U] <- URLs, image_extension(U), safe_url(U)
-            ];
-        nomatch ->
-            []
+            [M || [U] <- URLs,
+                M <- [parse_media(#{<<"url">> => U}, #{})], M =/= skip];
+        nomatch -> []
     end.
 unique_images(Images) ->
     {_, Rev} = lists:foldl(

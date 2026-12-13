@@ -1,4 +1,4 @@
-%%% Bounded decoder jobs; only validated normalized local PNG paths reach GTK.
+%%% Bounded image/video jobs; only validated local media paths reach GTK.
 -module(erm_lens_media).
 
 -ifdef(TEST).
@@ -6,13 +6,17 @@
 -endif.
 -behaviour(gen_server).
 -include_lib("kernel/include/file.hrl").
--export([start_link/1, request/3, cancel_before/2, status/0]).
+-export([start_link/1, request/3, request/4, cancel_before/2, retain_videos/2, status/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 start_link(C) -> gen_server:start_link({local, ?MODULE}, ?MODULE, C, []).
-request(Key, Image, ReplyTo) -> gen_server:cast(?MODULE, {request, Key, Image, ReplyTo}).
+request(Key, Media, ReplyTo) -> request(Key, Media, ReplyTo, preload).
+request(Key, Media, ReplyTo, Priority) when Priority =:= active; Priority =:= preload ->
+    gen_server:cast(?MODULE, {request, Key, Media, ReplyTo, Priority}).
 cancel_before(ReplyTo, Generation) ->
     gen_server:cast(?MODULE, {cancel_before, ReplyTo, Generation}).
+retain_videos(ReplyTo, Keys) when is_list(Keys), length(Keys) =< 64 ->
+    gen_server:cast(?MODULE, {retain_videos, ReplyTo, Keys}).
 status() -> gen_server:call(?MODULE, status, 3000).
 
 init(C) ->
@@ -23,22 +27,26 @@ handle_call(status, _, S) ->
 handle_call(_, _, S) ->
     {reply, {error, unsupported_call}, S}.
 
-handle_cast({request, Key, Image, To}, S) when is_pid(To), node(To) =:= node() ->
+handle_cast({request, Key, Image, To}, S) ->
+    handle_cast({request, Key, Image, To, preload}, S);
+handle_cast({request, Key, Image, To, Priority}, S) when
+    is_pid(To), node(To) =:= node(), (Priority =:= active orelse Priority =:= preload) ->
     Q = maps:get(queue, S),
-    case valid_image(Image) of
+    case valid_media(Image) of
         false ->
-            To ! {lens_media, Key, {error, invalid_image_request}},
+            To ! {lens_media, Key, {error, invalid_media_request}},
             {noreply, S};
         true ->
             case {duplicate(Key, To, S), queue:len(Q) >= 48} of
                 {true, _} ->
-                    {noreply, S};
+                    {noreply, promote(Key, To, Priority, S)};
                 {false, true} ->
                     To ! {lens_media, Key, {error, media_queue_full}},
                     {noreply, S};
                 {false, false} ->
-                    Item = {Key, maps:with([url, sha256], Image), To},
-                    {noreply, pump(S#{queue := queue:in(Item, Q)})}
+                    Item = {Key, maps:with([url, sha256, type, mime], Image), To},
+                    Q1 = case Priority of active -> queue:in_r(Item, Q); _ -> queue:in(Item, Q) end,
+                    {noreply, pump(S#{queue := Q1})}
             end
     end;
 handle_cast({cancel_before, To, Gen}, S) when is_pid(To), is_integer(Gen) ->
@@ -49,7 +57,25 @@ handle_cast({cancel_before, To, Gen}, S) when is_pid(To), is_integer(Gen) ->
      || Item = {Key, _, Owner} <- queue:to_list(maps:get(queue, S)),
         not (Owner =:= To andalso older(Key, Gen))
     ],
-    {noreply, S#{queue := queue:from_list(Keep)}};
+    Active = maps:map(fun(_, J) ->
+        case maps:get(to, J) =:= To andalso older(maps:get(key, J), Gen) of
+            true -> J#{cancelled => true};
+            false -> J
+        end
+    end, maps:get(active, S)),
+    {noreply, S#{queue := queue:from_list(Keep), active := Active}};
+handle_cast({retain_videos, To, Keys}, S) when is_pid(To), is_list(Keys), length(Keys) =< 64 ->
+    Keep = [Item || Item = {Key, Media, Owner} <- queue:to_list(maps:get(queue, S)),
+        not (Owner =:= To andalso maps:get(type, Media, image) =:= video
+             andalso not lists:member(Key, Keys))],
+    Active = maps:map(fun(_, J) ->
+        case maps:get(to, J) =:= To andalso maps:get(type, J, image) =:= video
+             andalso not lists:member(maps:get(key, J), Keys) of
+            true -> J#{cancelled => true};
+            false -> J
+        end
+    end, maps:get(active, S)),
+    {noreply, S#{queue := queue:from_list(Keep), active := Active}};
 handle_cast(_, S) ->
     {noreply, S}.
 
@@ -75,10 +101,13 @@ complete(Pid, Result, S) ->
     case maps:take(Pid, maps:get(active, S)) of
         error ->
             {noreply, S};
-        {#{mon := Mon, key := Key, to := To, timer := Timer}, Active} ->
+        {#{mon := Mon, key := Key, to := To, timer := Timer} = Job, Active} ->
             erlang:demonitor(Mon, [flush]),
             erlang:cancel_timer(Timer),
-            To ! {lens_media, Key, Result},
+            case maps:get(cancelled, Job, false) of
+                true -> ok;
+                false -> To ! {lens_media, Key, Result}
+            end,
             {noreply, pump(S#{active := Active})}
     end.
 
@@ -105,11 +134,27 @@ duplicate(Key, To, S) ->
             queue:to_list(maps:get(queue, S))
         ).
 
-valid_image(#{url := <<"https://", _/binary>> = Url} = Image) when byte_size(Url) =< 4096 ->
-    Hash = maps:get(sha256, Image, <<>>),
-    Hash =:= <<>> orelse erm_lens_nostr:is_hex(Hash, 64);
-valid_image(_) ->
-    false.
+promote(Key, To, Priority, S) ->
+    Items = queue:to_list(maps:get(queue, S)),
+    {Matching, Rest} = lists:partition(fun({K, _, P}) -> K =:= Key andalso P =:= To end, Items),
+    Active = maps:map(fun(_, J) ->
+        case maps:get(key, J) =:= Key andalso maps:get(to, J) =:= To of
+            true -> J#{cancelled => false};
+            false -> J
+        end
+    end, maps:get(active, S)),
+    Q = case Priority of active -> queue:from_list(Matching ++ Rest); _ -> maps:get(queue, S) end,
+    S#{queue := Q, active := Active}.
+
+valid_media(#{url := <<"https://", _/binary>> = Url} = Media) when byte_size(Url) =< 4096 ->
+    Hash = maps:get(sha256, Media, <<>>),
+    (Hash =:= <<>> orelse erm_lens_nostr:is_hex(Hash, 64)) andalso
+        case maps:get(type, Media, image) of
+            image -> true;
+            video -> lists:member(maps:get(mime, Media, undefined), [<<"video/mp4">>, <<"video/webm">>]);
+            _ -> false
+        end;
+valid_media(_) -> false.
 
 pump(S = #{active := A, queue := Q}) when map_size(A) < 3 ->
     case queue:out(Q) of
@@ -127,7 +172,8 @@ pump(S = #{active := A, queue := Q}) when map_size(A) < 3 ->
                         queue := Rest,
                         active := A#{
                             Pid =>
-                                #{key => Key, to => To, mon => Mon, timer => Timer}
+                                #{key => Key, to => To, mon => Mon, timer => Timer,
+                                  type => maps:get(type, Image, image)}
                         }
                     })
             end
@@ -147,6 +193,12 @@ decode(Image, C) ->
             false -> error(media_script_not_found)
         end,
         Hosts = lists:append([["--host", text(H)] || H <- maps:get(media_hosts, C, [])]),
+        MediaArgs = case maps:get(type, Image, image) of
+            video -> ["--video", "--mime", text(maps:get(mime, Image)),
+                      "--max-video-bytes", integer_to_list(video_bytes(C)),
+                      "--max-video-seconds", integer_to_list(video_seconds(C))];
+            _ -> []
+        end,
         Args =
             [
                 text(maps:get(media_script, C)),
@@ -155,7 +207,7 @@ decode(Image, C) ->
                 text(maps:get(cache_dir, C)),
                 "--sha256",
                 text(maps:get(sha256, Image, <<>>))
-            ] ++ Hosts,
+            ] ++ Hosts ++ MediaArgs,
         Port = open_port({spawn_executable, Python}, [binary, exit_status, use_stdio, {args, Args}]),
         try
             Result = read_port(Port, <<>>, erlang:monotonic_time(millisecond) + 28000),
@@ -206,7 +258,9 @@ validate_result({ok, File}, Image, C) ->
     Hash = maps:get(sha256, Image, <<>>),
     Key = erm_lens_nostr:hex(crypto:hash(sha256, <<Url/binary, 0, Hash/binary>>)),
     Root = filename:absname(text(maps:get(cache_dir, C))),
-    Expected = filename:join(Root, binary_to_list(<<Key/binary, ".png">>)),
+    Extension = extension(Image),
+    Expected = filename:join(Root, binary_to_list(<<Key/binary, Extension/binary>>)),
+    MaxBytes = case maps:get(type, Image, image) of video -> video_bytes(C); _ -> 8388608 end,
     Reported = text(File),
     case
         filename:pathtype(Reported) =:= absolute andalso
@@ -245,11 +299,11 @@ validate_result({ok, File}, Image, C) ->
                         size = Size
                     }}
                 } when
-                    Size > 8, Size =< 8388608
+                    Size > 8, Size =< MaxBytes
                 ->
-                    case png_header(Expected) of
+                    case media_header(Expected, Image) of
                         true -> {ok, unicode:characters_to_binary(Expected)};
-                        false -> {error, invalid_cached_png}
+                        false -> {error, invalid_cached_media}
                     end;
                 _ ->
                     {error, unsafe_decoder_file}
@@ -261,11 +315,23 @@ validate_result(Error, _, _) ->
 text(B) when is_binary(B) -> unicode:characters_to_list(B);
 text(L) when is_list(L) -> L.
 
-png_header(Path) ->
+video_bytes(C) -> erm_lens_config:integer(max_video_bytes, C, 33554432, 1048576, 134217728).
+video_seconds(C) -> erm_lens_config:integer(max_video_seconds, C, 180, 1, 600).
+
+extension(#{type := video, mime := <<"video/mp4">>}) -> <<".mp4">>;
+extension(#{type := video, mime := <<"video/webm">>}) -> <<".webm">>;
+extension(_) -> <<".png">>.
+
+media_header(Path, Media) ->
     case file:open(Path, [read, binary, raw]) of
         {ok, Fd} ->
             try
-                file:read(Fd, 8) =:= {ok, <<137, 80, 78, 71, 13, 10, 26, 10>>}
+                case {extension(Media), file:read(Fd, 12)} of
+                    {<<".png">>, {ok, <<137, 80, 78, 71, 13, 10, 26, 10, _/binary>>}} -> true;
+                    {<<".mp4">>, {ok, <<_:32, "ftyp", _/binary>>}} -> true;
+                    {<<".webm">>, {ok, <<16#1a, 16#45, 16#df, 16#a3, _/binary>>}} -> true;
+                    _ -> false
+                end
             after
                 file:close(Fd)
             end;

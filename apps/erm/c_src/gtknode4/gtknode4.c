@@ -55,6 +55,17 @@ typedef struct {
   GtkEventController *pointer_scroll;
   guint pointer_button;
   gboolean pointer_events;
+  guint viewport_timer;
+  gboolean viewport_events;
+  gboolean viewport_reported;
+  gboolean viewport_mapped;
+  double viewport_fraction;
+  GtkMediaStream *video_stream;
+  gboolean video_playing;
+  gboolean video_muted;
+  gboolean video_loop;
+  gboolean video_sync;
+  gboolean video_error_reported;
   GtkEventController *chat_keys;
   GtkAdjustment *chat_adjustment;
   gboolean submit_on_enter;
@@ -123,6 +134,16 @@ typedef struct {
   gboolean shown;
   gboolean has_focus;
   gboolean focus;
+  gboolean has_playing;
+  gboolean playing;
+  gboolean has_muted;
+  gboolean muted;
+  gboolean has_loop;
+  gboolean loop;
+  gboolean has_viewport;
+  gboolean viewport;
+  gboolean has_scroll_y;
+  double scroll_y;
   gboolean has_pointer_events;
   gboolean pointer_events;
   gboolean has_expand;
@@ -184,6 +205,16 @@ static void gn4_disconnect_widget_signals(Gn4Widget *entry) {
     return;
 
   gn4_chat_disconnect(entry);
+
+  if (entry->viewport_timer) {
+    g_source_remove(entry->viewport_timer);
+    entry->viewport_timer = 0;
+  }
+  if (entry->video_stream) {
+    g_signal_handlers_disconnect_by_data(entry->video_stream, entry);
+    gtk_media_stream_pause(entry->video_stream);
+    g_clear_object(&entry->video_stream);
+  }
 
   GtkEventController *controllers[] = {
       entry->pointer_drag, entry->pointer_click, entry->pointer_scroll};
@@ -435,6 +466,10 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_BOOL_OPTION("shown", has_shown, shown)
     GN4_BOOL_OPTION("focus", has_focus, focus)
     GN4_BOOL_OPTION("pointer_events", has_pointer_events, pointer_events)
+    GN4_BOOL_OPTION("playing", has_playing, playing)
+    GN4_BOOL_OPTION("muted", has_muted, muted)
+    GN4_BOOL_OPTION("loop", has_loop, loop)
+    GN4_BOOL_OPTION("viewport", has_viewport, viewport)
     GN4_BOOL_OPTION("expand", has_expand, expand)
     GN4_BOOL_OPTION("hexpand", has_hexpand, hexpand)
     GN4_BOOL_OPTION("vexpand", has_vexpand, vexpand)
@@ -474,6 +509,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_NUMBER_OPTION("latitude", has_latitude, latitude)
     GN4_NUMBER_OPTION("longitude", has_longitude, longitude)
     GN4_NUMBER_OPTION("zoom_level", has_zoom_level, zoom_level)
+    GN4_NUMBER_OPTION("scroll_y", has_scroll_y, scroll_y)
 
 #undef GN4_NUMBER_OPTION
 
@@ -481,6 +517,8 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     if (ei_skip_term(buf, idx) < 0)
       return FALSE;
   }
+  if (opts->has_scroll_y && (!isfinite(opts->scroll_y) || opts->scroll_y < 0))
+    return FALSE;
   const char *policies[] = {opts->hscroll, opts->vscroll};
   for (guint p = 0; p < G_N_ELEMENTS(policies); p++) {
     const char *value = policies[p];
@@ -636,6 +674,150 @@ static void gn4_send_empty_event(Gn4Widget *entry, const char *name) {
   ei_x_buff event;
   gn4_event_begin(entry, &event, name, 0);
   gn4_event_send(entry, &event);
+}
+
+/* Viewport geometry is measured in root coordinates and clipped against every
+ * scroll/overflow ancestor. Mapping alone remains true for off-screen children.
+ * A 100 ms source also notices minimized windows without frame-clock callbacks. */
+static double gn4_viewport_fraction(Gn4Widget *entry, gboolean *mapped) {
+  GtkWidget *widget = entry->widget;
+  GtkRoot *root = gtk_widget_get_root(widget);
+  graphene_rect_t bounds, visible;
+  *mapped = FALSE;
+  if (!root || !gtk_widget_get_mapped(widget) || !gtk_widget_is_visible(widget))
+    return 0;
+  GtkNative *native = gtk_widget_get_native(widget);
+  GdkSurface *surface = native ? gtk_native_get_surface(native) : NULL;
+  if (!surface || !gdk_surface_get_mapped(surface) ||
+      (GDK_IS_TOPLEVEL(surface) &&
+       (gdk_toplevel_get_state(GDK_TOPLEVEL(surface)) & GDK_TOPLEVEL_STATE_MINIMIZED)))
+    return 0;
+  *mapped = TRUE;
+  if (!gtk_widget_compute_bounds(widget, GTK_WIDGET(root), &bounds) ||
+      bounds.size.width <= 0 || bounds.size.height <= 0)
+    return 0;
+  visible = bounds;
+  for (GtkWidget *parent = gtk_widget_get_parent(widget); parent;
+       parent = gtk_widget_get_parent(parent)) {
+    if (GTK_IS_SCROLLED_WINDOW(parent) || GTK_IS_VIEWPORT(parent) ||
+        GTK_IS_ROOT(parent) || gtk_widget_get_overflow(parent) == GTK_OVERFLOW_HIDDEN) {
+      graphene_rect_t clip, intersection;
+      if (!gtk_widget_compute_bounds(parent, GTK_WIDGET(root), &clip) ||
+          !graphene_rect_intersection(&visible, &clip, &intersection))
+        return 0;
+      visible = intersection;
+    }
+  }
+  return CLAMP((double)visible.size.width * visible.size.height /
+                   ((double)bounds.size.width * bounds.size.height), 0.0, 1.0);
+}
+
+static void gn4_video_set_playing(Gn4Widget *entry, gboolean playing) {
+  if (!entry->video_stream ||
+      gtk_media_stream_get_playing(entry->video_stream) == playing)
+    return;
+  entry->video_sync = TRUE;
+  gtk_media_stream_set_playing(entry->video_stream, playing);
+  entry->video_sync = FALSE;
+}
+
+static void gn4_video_exclusive(Gn4Widget *entry) {
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, entry->state->widgets);
+  while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    Gn4Widget *other = value;
+    if (other != entry && GTK_IS_VIDEO(other->widget)) {
+      other->video_playing = FALSE;
+      gn4_video_set_playing(other, FALSE);
+    }
+  }
+}
+
+static void gn4_on_video_playing(GObject *object, GParamSpec *pspec, gpointer data) {
+  Gn4Widget *entry = data;
+  (void)pspec;
+  if (entry->destroying || entry->video_sync)
+    return;
+  entry->video_playing = gtk_media_stream_get_playing(GTK_MEDIA_STREAM(object));
+  if (entry->video_playing) {
+    gboolean mapped;
+    gn4_video_exclusive(entry);
+    if (gn4_viewport_fraction(entry, &mapped) <= 0)
+      gn4_video_set_playing(entry, FALSE);
+  }
+}
+
+static void gn4_encode_viewport(ei_x_buff *buffer, double fraction, gboolean mapped) {
+  ei_x_encode_atom(buffer, "fraction");
+  ei_x_encode_double(buffer, fraction);
+  ei_x_encode_atom(buffer, "mapped");
+  ei_x_encode_atom(buffer, mapped ? "true" : "false");
+}
+
+static void gn4_video_error(Gn4Widget *entry) {
+  if (!entry->video_stream || entry->video_error_reported || entry->suppress_events)
+    return;
+  const GError *error = gtk_media_stream_get_error(entry->video_stream);
+  if (!error)
+    return;
+  entry->video_error_reported = TRUE;
+  entry->video_playing = FALSE;
+  gn4_video_set_playing(entry, FALSE);
+  char *message = g_utf8_make_valid(error->message, MIN(strlen(error->message), 512));
+  ei_x_buff event;
+  gn4_event_begin(entry, &event, "video_error", 1);
+  ei_x_encode_atom(&event, "message");
+  ei_x_encode_binary(&event, message, strlen(message));
+  gn4_event_send(entry, &event);
+  g_free(message);
+}
+
+static gboolean gn4_viewport_tick(gpointer data) {
+  Gn4Widget *entry = data;
+  if (entry->destroying)
+    return G_SOURCE_CONTINUE;
+  gboolean mapped;
+  double fraction = gn4_viewport_fraction(entry, &mapped);
+  if (GTK_IS_VIDEO(entry->widget)) {
+    gn4_video_error(entry);
+    gn4_video_set_playing(entry, entry->video_playing && mapped && fraction > 0);
+  }
+  if (entry->viewport_events && !entry->suppress_events &&
+      (!entry->viewport_reported || mapped != entry->viewport_mapped ||
+       fabs(fraction - entry->viewport_fraction) >= 0.005 ||
+       (fraction == 0) != (entry->viewport_fraction == 0))) {
+    ei_x_buff event;
+    entry->viewport_reported = TRUE;
+    entry->viewport_mapped = mapped;
+    entry->viewport_fraction = fraction;
+    gn4_event_begin(entry, &event, "viewport", 2);
+    gn4_encode_viewport(&event, fraction, mapped);
+    gn4_event_send(entry, &event);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void gn4_on_video_unmap(GtkWidget *widget, gpointer data) {
+  (void)widget;
+  gn4_video_set_playing(data, FALSE);
+}
+
+static void gn4_video_file(Gn4Widget *entry, const char *filename) {
+  entry->video_error_reported = FALSE;
+  if (entry->video_stream) {
+    g_signal_handlers_disconnect_by_data(entry->video_stream, entry);
+    gn4_video_set_playing(entry, FALSE);
+    g_clear_object(&entry->video_stream);
+  }
+  gtk_video_set_filename(GTK_VIDEO(entry->widget), filename[0] ? filename : NULL);
+  GtkMediaStream *stream = gtk_video_get_media_stream(GTK_VIDEO(entry->widget));
+  if (stream) {
+    entry->video_stream = g_object_ref(stream);
+    gtk_media_stream_set_muted(stream, entry->video_muted);
+    gtk_media_stream_set_loop(stream, entry->video_loop);
+    g_signal_connect(stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), entry);
+  }
 }
 
 static void gn4_motion_finished(GtkWidget *widget, long id, const char *status, gpointer data) {
@@ -1190,6 +1372,12 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   char *markup_text = NULL;
   GError *markup_error = NULL;
 
+  /* Defense in depth: native callers cannot turn video file options into URI
+   * loads. Only the bounded media worker's validated local cache reaches GTK. */
+  if (GTK_IS_VIDEO(widget) && opts->text && opts->text[0] &&
+      (!g_path_is_absolute(opts->text) || !g_file_test(opts->text, G_FILE_TEST_IS_REGULAR)))
+    return FALSE;
+
   /* Validate markup and chat option target types before mutating widgets.
    * pango_parse_markup does not permit HTML links, scripts or resources. */
   if ((opts->has_selectable && !GTK_IS_LABEL(target)) ||
@@ -1212,6 +1400,29 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   }
 
   entry->suppress_events = TRUE;
+
+  if (opts->has_viewport) {
+    entry->viewport_events = opts->viewport;
+    entry->viewport_reported = FALSE;
+  }
+  if ((entry->viewport_events || GTK_IS_VIDEO(widget)) && !entry->viewport_timer)
+    entry->viewport_timer = g_timeout_add(100, gn4_viewport_tick, entry);
+  if (GTK_IS_VIDEO(widget)) {
+    if (opts->has_muted) entry->video_muted = opts->muted;
+    if (opts->has_loop) entry->video_loop = opts->loop;
+    gtk_video_set_autoplay(GTK_VIDEO(widget), FALSE);
+    gtk_video_set_loop(GTK_VIDEO(widget), entry->video_loop);
+    if (opts->text) gn4_video_file(entry, opts->text);
+    if (entry->video_stream) {
+      gtk_media_stream_set_muted(entry->video_stream, entry->video_muted);
+      gtk_media_stream_set_loop(entry->video_stream, entry->video_loop);
+    }
+    if (opts->has_playing) {
+      entry->video_playing = opts->playing;
+      if (opts->playing) gn4_video_exclusive(entry);
+    }
+    gn4_viewport_tick(entry);
+  }
 
 #ifdef HAVE_LIBSHUMATE
   if (SHUMATE_IS_SIMPLE_MAP(target)) {
@@ -1347,6 +1558,9 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
         opts->hscroll ? gn4_scroll_policy(opts->hscroll) : horizontal,
         opts->vscroll ? gn4_scroll_policy(opts->vscroll) : vertical);
   }
+  if (opts->has_scroll_y && GTK_IS_SCROLLED_WINDOW(widget))
+    gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget)),
+                             opts->scroll_y);
   if (opts->classes) {
     gtk_widget_set_css_classes(widget, NULL);
     gn4_apply_css_classes(widget, opts->classes);
@@ -1573,6 +1787,10 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
     widget = gtk_picture_new();
     gtk_picture_set_can_shrink(GTK_PICTURE(widget), TRUE);
     signal_widget = widget;
+  } else if (strcmp(type, "video") == 0) {
+    widget = gtk_video_new();
+    gtk_video_set_autoplay(GTK_VIDEO(widget), FALSE);
+    signal_widget = widget;
   } else if (strcmp(type, "scale") == 0) {
     GtkOrientation scale_orientation = opts->orientation
                                            ? gn4_orientation(opts->orientation)
@@ -1613,6 +1831,7 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
   entry->state = st;
   entry->suppress_events = TRUE;
   entry->destroying = FALSE;
+  entry->video_muted = TRUE;
 
   g_hash_table_insert(st->widgets, GINT_TO_POINTER((gint)id), entry);
   if (!gn4_attach_widget(st, entry)) {
@@ -1648,6 +1867,8 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
                      G_CALLBACK(gn4_on_map_viewport_notify), entry);
   }
 #endif
+  if (GTK_IS_VIDEO(widget))
+    g_signal_connect(widget, "unmap", G_CALLBACK(gn4_on_video_unmap), entry);
   if (GTK_IS_WINDOW(widget))
     g_signal_connect(widget, "close-request", G_CALLBACK(gn4_on_window_close),
                      entry);
@@ -1790,7 +2011,43 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
                             Gn4Widget *entry, const char *key) {
   GtkWidget *widget = entry->widget;
   GtkWidget *target = entry->signal_widget ? entry->signal_widget : widget;
-  if (strcmp(key, "text") == 0) {
+  if (strcmp(key, "allocated_height") == 0) {
+    gn4_send_reply_ok_long(st, ref, gtk_widget_get_height(widget));
+  } else if (strcmp(key, "allocated_width") == 0) {
+    gn4_send_reply_ok_long(st, ref, gtk_widget_get_width(widget));
+  } else if (strcmp(key, "viewport") == 0) {
+    gboolean mapped;
+    double fraction = gn4_viewport_fraction(entry, &mapped);
+    ei_x_buff reply;
+    ei_x_new_with_version(&reply);
+    ei_x_encode_tuple_header(&reply, 4);
+    ei_x_encode_atom(&reply, "gtknode4");
+    ei_x_encode_atom(&reply, "reply");
+    ei_x_encode_ref(&reply, (erlang_ref *)ref);
+    ei_x_encode_tuple_header(&reply, 2);
+    ei_x_encode_atom(&reply, "ok");
+    ei_x_encode_map_header(&reply, 2);
+    gn4_encode_viewport(&reply, fraction, mapped);
+    ei_reg_send(&st->ec, st->dist_fd, st->peer_regname, reply.buff, reply.index);
+    ei_x_free(&reply);
+  } else if (strcmp(key, "playing") == 0 && GTK_IS_VIDEO(widget)) {
+    gn4_send_reply_ok_bool(st, ref, entry->video_stream &&
+        gtk_media_stream_get_playing(entry->video_stream));
+  } else if (strcmp(key, "muted") == 0 && GTK_IS_VIDEO(widget)) {
+    gn4_send_reply_ok_bool(st, ref, entry->video_muted);
+  } else if (strcmp(key, "loop") == 0 && GTK_IS_VIDEO(widget)) {
+    gn4_send_reply_ok_bool(st, ref, entry->video_loop);
+  } else if (GTK_IS_SCROLLED_WINDOW(widget) &&
+             (strcmp(key, "scroll_y") == 0 || strcmp(key, "scroll_max") == 0 ||
+              strcmp(key, "viewport_height") == 0)) {
+    GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(widget));
+    double value = gtk_adjustment_get_value(adjustment);
+    if (strcmp(key, "scroll_max") == 0)
+      value = MAX(0, gtk_adjustment_get_upper(adjustment) - gtk_adjustment_get_page_size(adjustment));
+    else if (strcmp(key, "viewport_height") == 0)
+      value = gtk_adjustment_get_page_size(adjustment);
+    gn4_send_reply_ok_double(st, ref, value);
+  } else if (strcmp(key, "text") == 0) {
     if (GTK_IS_EDITABLE(target))
       gn4_send_reply_ok_binary(st, ref,
                                gtk_editable_get_text(GTK_EDITABLE(target)));
@@ -2335,11 +2592,11 @@ gboolean gn4_send_hello(Gn4State *st) {
 #ifdef HAVE_LIBSHUMATE
   const char *widgets[] = {"window", "box", "button", "label",
                            "entry", "text_view", "list_view", "scale",
-                           "picture", "scrolled_box", "motion", "voice_meter", "map"};
+                           "picture", "video", "scrolled_box", "motion", "voice_meter", "map"};
 #else
   const char *widgets[] = {"window", "box", "button", "label",
                            "entry", "text_view", "list_view", "scale",
-                           "picture", "scrolled_box", "motion", "voice_meter"};
+                           "picture", "video", "scrolled_box", "motion", "voice_meter"};
 #endif
   const int widget_count = (int)(sizeof(widgets) / sizeof(widgets[0]));
   int i;
