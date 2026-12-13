@@ -28,6 +28,75 @@ catalog_to_autonomous_playback_test() ->
         ok=erm_dj:rate(Goa,2)
     end).
 
+unmatched_request_preserves_the_playing_mix_for_next_test() ->
+    with_catalog(fun(_) ->
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{current:=#{id:=First},queue:=[#{id:=Second}|_]=Queue,context:=Mix}=erm_dj_session:status(),
+        ok=erm_dj_session:request(<<"play morning from ektoplazm">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=error end),
+        #{current:=#{id:=First},last_error:={no_matching_tracks,#{request:=#{tags:=[<<"morning">>]}}}}=
+            erm_dj_session:status(),
+        ?assertEqual(1,ets:lookup_element(dj_playback_fixture,count,2)),
+        %% Finishing the old entry while the error is displayed must leave the
+        %% saved queue intact until the listener asks to advance.
+        whereis(erm_dj_session)!{dj_mpv_event,#{<<"event">>=><<"end-file">>,
+            <<"playlist_entry_id">>=>1,<<"reason">>=><<"eof">>}},
+        ?assertEqual(Queue,maps:get(queue,erm_dj_session:status())),
+        ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),
+            <<"Next to continue your mix">>)),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=Second},context:=Mix}->true; _->false end end),
+        %% Typed Next consumes the same queue as the transport.
+        [_,#{id:=Third}|_]=Queue,
+        ok=erm_dj_session:request(<<"next">>),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=Third}}->true; _->false end end)
+    end).
+
+first_failed_request_waits_for_explicit_next_before_playing_from_source_test() ->
+    with_catalog(fun(_) ->
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        ok=erm_dj_session:request(<<"play morning from ektoplazm">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=error end),
+        ?assertEqual(undefined,maps:get(current,erm_dj_session:status())),
+        ?assertEqual([],ets:lookup(dj_playback_fixture,count)),
+        ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),
+            <<"Next to browse Ektoplazm">>)),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{source:=ektoplazm_catalog},context:=#{source:=ektoplazm}=C}
+                when map_size(C)=:=1 -> true;
+            _ -> false end end)
+    end).
+
+progressive_chill_queues_tracks_matching_both_styles_test() ->
+    with_catalog(fun(_) ->
+        ?F:toggle(large_catalog,true),
+        ok=erm_dj_catalog:refresh(),
+        until(fun()->maps:get(candidates,erm_dj_catalog:status())=:=20 end),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        ok=erm_dj_session:request(<<"progressive chill from ektoplazm">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{context:=#{tags:=Tags},current:=#{id:=First},queue:=[#{id:=Next}]}=erm_dj_session:status(),
+        ?assertEqual([<<"downtempo">>,<<"progressive">>],lists:sort(Tags)),
+        ?assertEqual(lists:sort([?F:id(10),?F:id(11)]),lists:sort([First,Next])),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=Next}}->true; _->false end end),
+        %% The queue is exhausted. Next must re-rank the previous two styles
+        %% even after a different selection fails.
+        ?assertEqual([],maps:get(queue,erm_dj_session:status())),
+        ok=erm_dj_session:request(<<"play forest from ektoplazm">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=error end),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=First},context:=#{tags:=Tags}} -> true;
+            _ -> false end end)
+    end).
+
 misspelled_progressive_request_plays_from_catalog_test() ->
     with_catalog(fun(_) ->
         ?F:toggle(large_catalog,true),
@@ -67,6 +136,40 @@ progressive_morning_request_queues_only_both_styles_test() ->
             _ -> false
         end end),
         lists:foreach(fun(Id)->?assertEqual(0,?F:count({fetch,Id})) end,SingleStyle)
+    end).
+
+cold_next_uses_catalog_while_local_scan_runs_test() ->
+    with_catalog(fun(Root) ->
+        Music=filename:join(Root,"music"), ok=file:make_dir(Music),
+        ok=file:write_file(filename:join(Music,"local.flac"), <<"fixture">>),
+        Probe=filename:join(Root,"ffprobe"), Ready=filename:join(Root,"probe-started"),
+        Release=filename:join(Root,"release-probe"),
+        ok=file:write_file(Probe,["#!/bin/sh\ntouch '",Ready,"'\n",
+            "while [ ! -f '",Release,"' ]; do sleep 0.02; done\n",
+            "echo 'TAG:artist=Local only'\necho 'TAG:title=Local only'\n"]),
+        ok=file:change_mode(Probe,8#700),
+        OldPath=os:getenv("PATH"), true=os:putenv("PATH",Root++":"++OldPath),
+        application:set_env(erm,media_dirs,[Music]),
+        Owner=self(), Tag=make_ref(),
+        spawn(fun()->Owner!{Tag,erm_music_index:refresh()} end),
+        try
+            until(fun()->filelib:is_file(Ready) end),
+            spawn(fun()->Owner!{Tag,local,erm_dj_match:recommend(#{artist=><<"Local only">>},[],1)} end),
+            {ok, _}=erm_dj_session:start_link(#{observe_player=>false}),
+            ok=erm_dj_session:next(),
+            until(fun()->case erm_dj_session:status() of
+                #{phase:=playing,current:=#{source:=ektoplazm_catalog}} -> true;
+                _ -> false
+            end end),
+            ?assertEqual(scanning,maps:get(phase,playlist:scan_status())),
+            receive {Tag,local,R}->error({premature_local_result,R}) after 0->ok end
+        after
+            ok=file:write_file(Release,<<>>), true=os:putenv("PATH",OldPath)
+        end,
+        receive {Tag,{ok,_}}->ok after 3000->error(local_index_timeout) end,
+        receive {Tag,local,{ok,[#{source:=playlist}]}}->ok after 3000->error(missing_local_result) end,
+        {ok,Mixed}=erm_dj_match:recommend(#{},[],8),
+        ?assertEqual([ektoplazm_catalog,playlist],lists:usort([maps:get(source,T)||T<-Mixed]))
     end).
 
 local_index_and_remote_catalog_recommendations_test() ->

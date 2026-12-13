@@ -3,7 +3,7 @@
 -module(erm_music_index).
 -behaviour(gen_server).
 
--export([start/0, start_link/0, child_spec/0, select/1, refresh/0,
+-export([start/0, start_link/0, child_spec/0, select/1, select/2, refresh/0,
          changed/0, status/0, path/0, default_path/0, export_ecai/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
@@ -31,12 +31,16 @@ start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 %% Revision reads occur in the caller, never under the index server's lock.
 %% A steady-state query neither scans the filesystem nor copies the playlist.
-select(Context) when is_map(Context) ->
+select(Context) -> select(Context, wait).
+
+%% Mixed-library playback may already have catalog candidates. It can query
+%% the current revision while a scan runs and decide whether to await it.
+select(Context, Mode) when is_map(Context), (Mode =:= wait orelse Mode =:= available) ->
     case source_identity() of
-        {ok, Identity} -> call({select, Context, Identity}, 65000);
+        {ok, Identity} -> call({select, Context, Identity, Mode}, 65000);
         Error -> Error
     end;
-select(_) -> {error, invalid_music_request}.
+select(_, _) -> {error, invalid_music_request}.
 
 refresh() -> call(refresh, 65000).
 status() -> call(status, 5000).
@@ -107,7 +111,17 @@ handle_call(status, _From, S) ->
         postings_builds => maps:get(postings_builds, S),
         postings_reuses => maps:get(postings_reuses, S)},
     {reply, Reply, S};
-handle_call({select, C, Identity}, From, S) ->
+handle_call({select, C, Identity, available}, _From, S=#{identity:=Identity,dirty:=false}) ->
+    %% An in-progress refresh can publish more rows with the same configuration.
+    %% Keep its pending state visible even when older postings can be queried.
+    Reply = case {maps:get(build,S),query(C,S)} of
+        {Build,{ok,Rows}} when Build =/= undefined -> {local_pending,Rows};
+        {_,Result} -> Result
+    end,
+    {reply, Reply, S};
+handle_call({select, _, Identity, available}, _From, S) ->
+    {reply, {local_pending,[]}, ensure_build(S#{requested_identity => Identity},false)};
+handle_call({select, C, Identity, wait}, From, S) ->
     case ready_for(Identity, S) of
         true -> {reply, query(C, S), S};
         false -> {noreply, ensure_build(add_waiter({From, {select, C}},

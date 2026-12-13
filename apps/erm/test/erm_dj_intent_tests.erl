@@ -57,6 +57,28 @@ ektoplazm_style_combinations_test() ->
     ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"progressive house">>]}}},
         erm_dj_intent:parse(<<"play progressive house from ektoplazm">>)).
 
+ektoplazm_chill_styles_test() ->
+    Tags = [<<"downtempo">>, <<"progressive">>],
+    Selection = {ok, #{action => select, context => #{source => ektoplazm, tags => Tags}}},
+    lists:foreach(fun(Text) ->
+        ?assertEqual(Selection, erm_dj_intent:plan(Text, #{llm_enabled => false}))
+    end, [<<"progressive chill from ektoplazm">>, <<"play chillout and progressive on Ektoplasm">>]),
+    lists:foreach(fun(ModelTags) ->
+        Raw = model(<<"select">>, <<>>, ModelTags, 0, 0, 0),
+        ?assertEqual(Selection, erm_dj_intent:validate(Raw#{<<"source">> => <<"ektoplazm">>}))
+    end, [[<<"CHILL">>, <<"progressive">>, <<"downtempo">>], [<<"progressive chillout">>]]),
+    ?assertMatch({ok, #{context := #{artist := <<"Chill">>, tags := [<<"downtempo">>]}}},
+                 erm_dj_intent:parse(<<"play chill by Chill from Ektoplazm">>)),
+    ?assertMatch({ok, #{context := #{tags := [<<"chillout">>]}}},
+                 erm_dj_intent:parse(<<"play chillout">>)),
+    Raw = model(<<"select">>, <<>>, [<<"chillwave">>], 0, 0, 0),
+    ?assertMatch({ok, #{context := #{tags := [<<"chillwave">>]}}},
+                 erm_dj_intent:validate(Raw#{<<"source">> => <<"ektoplazm">>})),
+    TooMany = Raw#{<<"tags">> => [<<"techno chill">>, <<"morning goa">>, <<"ambient">>,
+                                   <<"psy dub">>, <<"idm">>, <<"classic">>, <<"glitch">>]},
+    ?assertEqual({error, invalid_dj_intent},
+                 erm_dj_intent:validate(TooMany#{<<"source">> => <<"ektoplazm">>})).
+
 ektoplazm_progressive_spelling_test() ->
     C = #{source => ektoplazm, tags => [<<"progressive">>]},
     ?assertEqual({ok, #{action => select, context => C}},

@@ -48,6 +48,7 @@ Examples:
 - `Play ambient from Ektoplazm`
 - `Play progressive from Ektoplazm` selects the **Progressive** style. The DJ also recognizes `progessive` in an Ektoplazm style request.
 - `Play progressive morning from ektoplasm` selects tracks tagged with both **Progressive** and **Morning**. The local planner recognizes adjacent Ektoplazm style names, including multiword names such as **Deep Trance**.
+- `Progressive chill from Ektoplazm` selects tracks tagged with both **Progressive** and **Downtempo**. The catalog planner also accepts `chillout` for **Downtempo**.
 - `Play ambient`
 - `Play music by Globular`
 - `Play jazz around 90 BPM`
@@ -58,8 +59,9 @@ Examples:
 Playback requires matching recordings in the available catalogue. An artist
 request does not download that artist's discography. The playlist scans in the
 background at startup and every 60 seconds, merging saved source folders with
-ERM's current configured folders. Selection waits for the current scan before
-filtering, including when a saved queue already contains tracks.
+ERM's current configured folders. While a local scan runs, the DJ can start a matching Ektoplazm recording. It waits for local results when it still needs a matching track or an alternative to the current one.
+
+**Next** takes the next track in the current mix. A request with no matches leaves the mix and its queue available. If the first request names Ektoplazm and finds no matches, pressing **Next** starts a new selection from that source. The failed request itself never starts a broader selection.
 The default local folders are Music, Videos and Downloads. An explicit Ektoplazm request skips the local folder scan and ranks eligible catalog recordings and verified manual downloads from that source. The catalog fetches selected audio from the starter or the release source as needed.
 
 Artist matching is case-insensitive and exact. A broad genre such as `house`

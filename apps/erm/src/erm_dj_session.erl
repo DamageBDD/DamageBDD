@@ -80,15 +80,22 @@ handle_call({enable,false},_,S)->
 handle_call({enable,true},_,S=#{entry:=Entry,current:=Current}) when Entry=/=undefined,is_map(Current)->
     {reply,ok,maybe_eof(set_phase(playback_phase(S),<<"Auto DJ is on.">>,S#{enabled=>true}))};
 handle_call({enable,true},_,S)->{reply,ok,choose(cancel_job(S))};
-handle_call(next,_,S)->{reply,ok,advance(cancel_job(S))};
+handle_call(next,_,S)->{reply,ok,request_next(S)};
 handle_call(toggle,_,S=#{job:=#{kind:=K}}) when K=:=plan;K=:=match;K=:=prepare;K=:=play->
     {reply,ok,control(pause,clear_queue(cancel_job(S)))};
 handle_call(toggle,_,S)->{reply,ok,control(toggle,cancel_job(S))};
 handle_call(_,_,S)->{reply,{error,bad_request},S}.
 handle_cast(_,S)->{noreply,S}.
 
-handle_info({dj_result,Ref,Result},S=#{job:=#{ref:=Ref,kind:=K}})->
-    {noreply,accept(K,Result,finish_job(S))};
+%% MPV can pause at keep-open EOF during a selection. Hold its result until
+%% the observer distinguishes that transition from a user's Pause.
+handle_info({dj_result,Ref,Result},S=#{job:=#{ref:=Ref,pause_probe:=_,mon:=Mon}=Job})->
+    erlang:demonitor(Mon,[flush]),
+    {noreply,S#{job=>Job#{held_result=>Result}}};
+handle_info({pause_probe,Token,Decision},S=#{job:=#{pause_probe:={Token,_,_}}})->
+    {noreply,finish_pause_probe(Decision,S)};
+handle_info({dj_result,Ref,Result},S=#{job:=#{ref:=Ref}})->
+    {noreply,complete_job(Result,S)};
 handle_info({voice_level,Ref,Level},S=#{phase:=listening,job:=#{ref:=Ref,kind:=voice,mic_ref:=Mic}=Job})
   when is_number(Level),Level>=0,Level=<1 ->
     push_mic_level(Mic,Level),
@@ -111,11 +118,13 @@ handle_info({match_phase,Ref,Stage},S=#{job:=#{ref:=Ref,kind:=match}})
 handle_info({player_start,Ref},S=#{job:=#{ref:=Ref,kind:=prepare}})->
     {noreply,loading_player(S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=match},stage:=catalog})->
-    {noreply,failed(catalog_indexing,cancel_job(S))};
+    {noreply,request_failed(catalog_indexing,S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=match},stage:=scanning})->
-    {noreply,failed(music_scan_timeout,cancel_job(S))};
+    {noreply,request_failed(music_scan_timeout,S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=plan},planner:=B}) when B=:=ecai; B=:=ollama ->
-    {noreply,failed({intent_timeout,B},cancel_job(S))};
+    {noreply,request_failed({intent_timeout,B},S)};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=K}}) when K=:=match; K=:=plan ->
+    {noreply,request_failed(timeout,S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref}})->
     {noreply,failed(timeout,cancel_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon}})->
@@ -138,7 +147,7 @@ terminate(_,S)->
 code_change(_,S,_)->{ok,S}.
 
 plan(T,S0)->
-    S=clear_queue(S0),
+    S=hold_queue(S0),
     O=maps:get(opts,S),Current=maps:get(current,S),
     BPM=case Current of #{bpm:=N} when is_number(N)->N;_->undefined end,
     PlanOpts=O#{context=>maps:get(context,S),current_bpm=>BPM},
@@ -148,33 +157,42 @@ plan(T,S0)->
         M:plan(T,PlanOpts#{intent_progress=>Progress})
     end,working(planning,<<"Reading your request…"/utf8>>,S#{last_request=>T,planner=>local,last_error=>undefined}),
         bounded(plan_timeout_ms,O,60000,1000,60000)).
-choose(S0)->
-    S=clear_queue(S0),
-    M=module(match_module,erm_dj_match,S),C=maps:get(context,S),Recent=maps:get(recent,S),
+choose(S)->choose(maps:get(context,S),S).
+choose(C,S0)->
+    %% Until matching succeeds, Next still owns the existing mix and queue.
+    %% On a first request its recovery scope is the requested music source.
+    S=hold_queue(S0),
+    Continue=case {maps:get(current,S),maps:get(queue,S)} of
+        {undefined,[]} -> maps:with([source],C);
+        _ -> maps:get(context,S)
+    end,
+    M=module(match_module,erm_dj_match,S),Recent=maps:get(recent,S),
+    Stage=case C of #{source:=ektoplazm}->catalog; _->scanning end,
     launch(match,fun(Ref,Parent) ->
         _=code:ensure_loaded(M),
-        case erlang:function_exported(M,recommend,4) of
+        Result=case erlang:function_exported(M,recommend,4) of
             true->M:recommend(C,Recent,8,fun(P)->Parent!{match_phase,Ref,P} end);
             false->M:recommend(C,Recent,8)
-        end
+        end,
+        {selection,C,Result}
     end,
-        match_stage(scanning,S#{enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false}),
+        match_stage(Stage,S#{context=>Continue,enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false}),
         bounded(match_timeout_ms,maps:get(opts,S),120000,1000,300000)).
-accept(plan,{ok,#{action:=select,context:=C}},S) when is_map(C)->choose(S#{context=>C});
+accept(plan,{ok,#{action:=select,context:=C}},S) when is_map(C)->choose(C,S);
 accept(plan,{ok,#{action:=volume}=A},S)->
     N=maps:get(value,A,maps:get(level,A,undefined)),
     case is_integer(N) andalso N>=0 andalso N=<100 of
         true->control({volume,N},S);false->failed(invalid_volume,S)
     end;
-accept(plan,{ok,#{action:=next}},S)->advance(S);
+accept(plan,{ok,#{action:=next}},S)->request_next(S);
 accept(plan,{ok,#{action:=A}},S) when A=:=play;A=:=pause;A=:=stop->control(A,S);
-accept(plan,{error,R},S)->failed(R,S);
-accept(plan,_,S)->failed(invalid_dj_intent,S);
+accept(plan,{error,R},S)->request_failed(R,S);
+accept(plan,_,S)->request_failed(invalid_dj_intent,S);
 accept(voice,{ok,T},S)->case text(T) of {ok,Text}->plan(Text,S);_->failed(no_speech,S) end;
 accept(voice,{error,cancelled},S)->idle_after_cancel(S);
 accept(voice,{error,R},S)->failed(R,S);
 accept(voice,_,S)->failed(voice_failed,S);
-accept(match,{ok,[T|Rest]=Rows},S) when is_map(T)->
+accept(match,{selection,C,{ok,[T|Rest]=Rows}},S) when is_map(T)->
     %% Local-only sessions keep ranking anew on every advance. A remote
     %% result builds a small explicit queue so its next download can overlap
     %% playback, while subsequent requests can still replace the entire mix.
@@ -182,10 +200,20 @@ accept(match,{ok,[T|Rest]=Rows},S) when is_map(T)->
         true->lists:sublist(Rest,bounded(queue_depth,maps:get(opts,S),3,1,8)-1);
         false->[]
     end,
-    prepare_next(T,S#{queue=>Queue});
-accept(match,{ok,[]},S)->failed(no_matching_music,S);
-accept(match,{error,R},S)->failed(R,S);
-accept(match,_,S)->failed(invalid_recommendation,S);
+    prepare_next(T,S#{context=>C,queue=>Queue});
+accept(match,{selection,_,{ok,[]}},S)->request_failed(no_matching_music,S);
+accept(match,{selection,C,{error,{no_matching_tracks,_}=R}},S=#{context:=Mix}) when C=/=Mix ->
+    Rejected=request_failed(R,S),
+    Hint=case {maps:get(current,S),Mix} of
+        {undefined,#{source:=ektoplazm}} -> <<" Press Next to browse Ektoplazm.">>;
+        {undefined,_} -> <<" Press Next to browse your library.">>;
+        _ -> <<" Press Next to continue your mix.">>
+    end,
+    Message=maps:get(message,Rejected),
+    Rejected#{message=><<Message/binary,Hint/binary>>};
+accept(match,{selection,_,{error,R}},S)->request_failed(R,S);
+accept(match,{error,R},S)->request_failed(R,S);
+accept(match,_,S)->request_failed(invalid_recommendation,S);
 accept(prepare,{ok,T},S)->
     case connect_observer(S) of
         {ok,S1}->play(T,S1);
@@ -216,8 +244,16 @@ accept(control,{ok,Action,Status},S)->maybe_eof(accept_control(Action,Status,S))
 accept(control,{error,R},S)->failed(R,S);
 accept(control,_,S)->failed(player_unavailable,S).
 
+%% The same visible track can receive several skips before its replacement
+%% is ready. Only a manual skip owns this marker; other actions can cancel it.
+request_next(S=#{job:=#{manual_skip:=true}})->S;
+request_next(S)->mark_skip(advance(cancel_job(S))).
+
+mark_skip(S=#{job:=Job}) when is_map(Job)->S#{job=>Job#{manual_skip=>true}};
+mark_skip(S)->S.
+
 advance(S=#{queue:=[Next|Rest]}) ->
-    prepare_next(Next,S#{queue=>Rest,enabled=>true,manual_pause=>false,eof_pending=>false});
+    prepare_next(Next,S#{queue=>Rest,enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false});
 advance(S) -> choose(S).
 
 prepare_next(T,S0) ->
@@ -250,8 +286,10 @@ prefetch_next(S) -> S.
 stop_prefetch(S=#{prefetch:=#{pid:=Pid}}) -> exit(Pid,kill),S#{prefetch=>undefined};
 stop_prefetch(S) -> S.
 
-clear_queue(S) ->
-    Clean=stop_prefetch(S#{queue=>[],preparing=>undefined}),
+clear_queue(S) -> hold_queue(S#{queue=>[]}).
+
+hold_queue(S) ->
+    Clean=stop_prefetch(S#{preparing=>undefined}),
     sync_protection(Clean),
     Clean.
 
@@ -367,7 +405,7 @@ event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id}=E,S)->
     S1=S#{ended=>Ended},
     case {maps:get(entry,S),maps:get(enabled,S),maps:get(job,S),maps:get(<<"reason">>,E,<<>>),maps:get(manual_pause,S)} of
         {Id,true,undefined,<<"eof">>,false}->advance(S1#{entry=>undefined,leased=>undefined});
-        {Id,false,_,<<"eof">>,_}->clear_queue(S1#{entry=>undefined,leased=>undefined});
+        {Id,false,_,<<"eof">>,_}->hold_queue(S1#{entry=>undefined,leased=>undefined});
         {Id,_,_,<<"stop">>,_}->set_phase(idle,<<"Playback stopped. Auto DJ is off.">>,
             clear_queue((cancel_job(S1))#{entry=>undefined,leased=>undefined,enabled=>false}));
         {Id,_,_,<<"error">>,_}->failed(track_playback_failed,(cancel_job(S1))#{entry=>undefined,leased=>undefined});
@@ -385,8 +423,11 @@ event(#{<<"event">>:=<<"property-change">>,<<"name">>:=<<"pause">>,<<"data">>:=B
         {undefined,_}->S1;
         {_,undefined}->set_phase(case B of true->paused;false->playing end,
             case B of true-><<"Paused.">>;false-><<"Playing your mix.">> end,S1);
-        {_,#{kind:=K}} when B=:=true,(K=:=plan orelse K=:=match orelse K=:=prepare)->
-            set_phase(paused,<<"Paused.">>,clear_queue(cancel_job(S1)));
+        {_,#{pause_probe:=_}} when B=:=false->
+            finish_pause_probe(resume,S1);
+        {Id,#{kind:=K}} when B=:=true,not map_get(paused,S),
+                             (K=:=plan orelse K=:=match orelse K=:=prepare)->
+            inspect_busy_pause(Id,S1);
         _->S1
     end;
 event(_,S)->S.
@@ -396,20 +437,49 @@ event(_,S)->S.
 %% advancing; an arbitrary idle/paused status is never an autoplay signal.
 maybe_eof(S=#{enabled:=true,manual_pause:=false,eof_pending:=true,job:=undefined,entry:=Id})
   when Id=/=undefined->
-    P=module(player_module,erm_mpv_proc,S),
-    launch(eof_probe,fun(_,_) ->
-        case P:command(get_property,[<<"playlist">>],3000) of
-            {ok,Rows} when is_list(Rows)->
-                case [maps:get(<<"id">>,E,undefined)||E<-Rows,is_map(E),maps:get(<<"current">>,E,false)=:=true] of
-                    [Id]->case P:command(get_property,[<<"eof-reached">>],3000) of
-                        {ok,true}->{ok,eof};{ok,false}->{ok,waiting};_->{error,player_unavailable}
-                    end;
-                    _->{ok,changed}
-                end;
-            _->{error,player_unavailable}
-        end
-    end,S,10000);
+    Player=module(player_module,erm_mpv_proc,S),
+    launch(eof_probe,fun(_,_) -> owned_eof(Player,Id,3000) end,S,10000);
 maybe_eof(S)->S.
+
+owned_eof(Player,Id,Timeout)->
+    case Player:command(get_property,[<<"playlist">>],Timeout) of
+        {ok,Rows} when is_list(Rows)->
+            case [maps:get(<<"id">>,E,undefined)||E<-Rows,is_map(E),maps:get(<<"current">>,E,false)=:=true] of
+                [Id]->case Player:command(get_property,[<<"eof-reached">>],Timeout) of
+                    {ok,true}->{ok,eof};{ok,false}->{ok,waiting};_->{error,player_unavailable}
+                end;
+                _->{ok,changed}
+            end;
+        _->{error,player_unavailable}
+    end.
+
+inspect_busy_pause(Id,S=#{job:=Job})->
+    Owner=self(), Token=make_ref(), Player=module(player_module,erm_mpv_proc,S),
+    %% If MPV cannot confirm EOF, honour Pause. Keep status and transport
+    %% responsive even when the player owner is busy with another IPC request.
+    Timer=erlang:send_after(1500,Owner,{pause_probe,Token,pause}),
+    Pid=spawn_link(fun()->
+        Decision=try owned_eof(Player,Id,600) of
+            {ok,eof}->resume;
+            _->pause
+        catch _:_ -> pause end,
+        Owner!{pause_probe,Token,Decision}
+    end),
+    S#{job=>Job#{pause_probe=>{Token,Pid,Timer}}}.
+
+finish_pause_probe(pause,S)->
+    set_phase(paused,<<"Paused.">>,clear_queue(cancel_job(S#{manual_pause=>true})));
+finish_pause_probe(resume,S=#{job:=Job})->
+    stop_pause_probe(Job),
+    Next=S#{job=>maps:without([pause_probe,held_result],Job)},
+    case maps:find(held_result,Job) of
+        {ok,Result}->complete_job(Result,Next);
+        error->Next
+    end.
+stop_pause_probe(#{pause_probe:={_,Pid,Timer}})->
+    erlang:cancel_timer(Timer),
+    exit(Pid,kill);
+stop_pause_probe(_)->ok.
 
 
 launch(Kind,Fun,S,Timeout)->
@@ -422,9 +492,18 @@ launch(Kind,Fun,S,Timeout)->
     Job=#{kind=>Kind,ref=>Ref,pid=>Pid,mon=>Mon,timer=>Timer},
     %% The visualizer's public capture ID is distinct from the worker reply token.
     S#{job=>case Kind of voice->Job#{mic_ref=>make_ref()};_->Job end}.
+complete_job(Result,S=#{job:=#{kind:=Kind}=Job})->
+    Next=accept(Kind,Result,finish_job(S)),
+    %% Matching and preparation may hand off to another worker. Confirmation
+    %% of playback finishes the skip even if that entry immediately emits EOF.
+    case Job of
+        #{manual_skip:=true} when Kind=:=match; Kind=:=prepare -> mark_skip(Next);
+        _ -> Next
+    end.
+
 finish_job(S=#{job:=undefined})->S;
 finish_job(S=#{job:=J})->
-    clear_mic_level(J),
+    stop_pause_probe(J),clear_mic_level(J),
     erlang:cancel_timer(maps:get(timer,J)),erlang:demonitor(maps:get(mon,J),[flush]),S#{job=>undefined}.
 clear_mic_level(#{kind:=voice,mic_ref:=Ref,mic_level:=_})->push_mic_level(Ref,0.0);
 clear_mic_level(_)->ok.
@@ -447,7 +526,8 @@ track_message(Prefix,_) -> Prefix.
 match_stage(scanning,S)->working(scanning,<<"Checking your music library…"/utf8>>,S);
 match_stage(catalog,S)->working(catalog,<<"Checking the Ektoplazm catalog…"/utf8>>,S);
 match_stage(matching,S)->working(matching,<<"Ranking matching tracks…"/utf8>>,S).
-failed(R,S)->set_phase(error,error_message(R),(clear_queue(cancel_job(S)))#{enabled=>false,last_error=>R}).
+failed(R,S)->request_failed(R,S#{queue=>[]}).
+request_failed(R,S)->set_phase(error,error_message(R),(hold_queue(cancel_job(S)))#{enabled=>false,last_error=>R}).
 error_message({empty_library,#{request:=#{source:=ektoplazm}}})->
     <<"The Ektoplazm catalog has no playable tracks yet. Check its indexing progress.">>;
 error_message({no_matching_tracks,#{request:=#{source:=ektoplazm,tags:=[_|_]=Tags}=Request}})

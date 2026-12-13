@@ -30,6 +30,8 @@ styles(6) -> [<<"progressive">>,<<"morning">>];
 styles(7) -> [<<"morning">>,<<"progressive">>,<<"psytrance">>];
 styles(8) -> [<<"progressive">>];
 styles(9) -> [<<"morning">>];
+styles(10) -> [<<"progressive">>,<<"downtempo">>];
+styles(11) -> [<<"downtempo">>,<<"progressive">>];
 styles(N) -> [lists:nth(1 + ((N-1) rem 3),[<<"ambient">>,<<"goa">>,<<"downtempo">>])].
 
 release(N) ->

@@ -186,7 +186,7 @@ selection_tags(Text, #{source := ektoplazm} = Context) ->
     Style = style_spelling(lower(Text), Context),
     Clean = trim(re:replace(Style, "^(?:tracks|songs|music)(?:\\s+|$)|\\s+(?:tracks|songs)$",
         <<>>, [unicode, global, {return, binary}])),
-    Tokens = string:lexemes(binary:replace(Clean, <<",">>, <<" , ">>, [global]), " "),
+    Tokens = style_words(Clean),
     Words = case Tokens of
         [Prefix | Rest] when Prefix =:= <<"genre">>; Prefix =:= <<"genres">> -> Rest;
         _ -> Tokens
@@ -201,6 +201,9 @@ selection_tags(Text, _) -> genres(Text).
 style_spelling(Text, #{source := ektoplazm}) ->
     re:replace(Text, "\\bprogessive\\b", <<"progressive">>, [unicode, ucp, global, {return,binary}]);
 style_spelling(Text, _) -> Text.
+
+style_words(Text) ->
+    string:lexemes(binary:replace(Text, <<",">>, <<" , ">>, [global]), " ").
 
 catalog_styles([], _) -> unknown;
 catalog_styles(_, Tags) when length(Tags) >= 8 -> unknown;
@@ -226,6 +229,7 @@ catalog_style([<<"psy">>, <<"dub">> | Rest]) -> {<<"psy dub">>, Rest};
 catalog_style([<<"drum">>, Join, <<"bass">> | Rest])
   when Join =:= <<"'n">>; Join =:= <<"and">>; Join =:= <<"&">> -> {<<"drum 'n bass">>, Rest};
 catalog_style([Word | Rest]) when Word =:= <<"psydub">>; Word =:= <<"psy-dub">> -> {<<"psy dub">>, Rest};
+catalog_style([Word | Rest]) when Word =:= <<"chill">>; Word =:= <<"chillout">> -> {<<"downtempo">>, Rest};
 catalog_style([<<"dnb">> | Rest]) -> {<<"drum 'n bass">>, Rest};
 catalog_style([Word | Rest]) ->
     Styles = [<<"ambient">>, <<"classic">>, <<"darkpsy">>, <<"downtempo">>, <<"experimental">>,
@@ -343,12 +347,14 @@ validate_action(<<"none">>, _, _, _, _, _, _) -> {error, unsupported_request};
 validate_action(<<"select">>, Source, Artist, Tags, Lo, Hi, 0) ->
     C = case Source of <<"ektoplazm">> -> #{source => ektoplazm}; <<>> -> #{} end,
     C0 = case Artist of <<>> -> C; _ -> C#{artist => trim(Artist)} end,
-    C1 = case Tags of
-        [] -> C0;
-        _ -> C0#{tags => lists:usort([genre_alias(style_spelling(lower(trim(T)), C)) || T <- Tags])}
-    end,
+    Styles = lists:usort(lists:flatmap(fun(T) -> model_styles(lower(trim(T)), C) end, Tags)),
+    C1 = case Styles of [] -> C0; _ -> C0#{tags => Styles} end,
     C2 = case {Lo, Hi} of {0, 0} -> C1; {N, N} -> C1#{tempo => N}; _ -> C1#{tempo => #{min => Lo, max => Hi}} end,
-    case map_size(C2) of 0 -> {error, unsupported_request}; _ -> {ok, #{action => select, context => C2}} end;
+    if
+        length(Styles) > 8 -> {error, invalid_dj_intent};
+        map_size(C2) =:= 0 -> {error, unsupported_request};
+        true -> {ok, #{action => select, context => C2}}
+    end;
 validate_action(<<"volume">>, <<>>, <<>>, [], 0, 0, Value) -> {ok, #{action => volume, value => Value}};
 validate_action(Action, <<>>, <<>>, [], 0, 0, 0) ->
     case Action of
@@ -359,6 +365,16 @@ validate_action(Action, <<>>, <<>>, [], 0, 0, 0) ->
         _ -> {error, invalid_dj_intent}
     end;
 validate_action(_, _, _, _, _, _, _) -> {error, invalid_dj_intent}.
+
+%% A planner may return separate tags or put a catalog style combination in
+%% one string. Unknown genre names retain their original matching semantics.
+model_styles(Text, #{source := ektoplazm} = C) ->
+    Style = style_spelling(Text, C),
+    case catalog_styles(style_words(Style), []) of
+        {ok, Styles} -> Styles;
+        unknown -> [genre_alias(Style)]
+    end;
+model_styles(Text, _) -> [genre_alias(Text)].
 
 safe_context(C) when is_map(C) -> maps:with([source, artist, tags, tempo], C);
 safe_context(_) -> #{}.

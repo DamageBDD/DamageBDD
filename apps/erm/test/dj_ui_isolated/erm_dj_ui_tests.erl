@@ -117,6 +117,43 @@ listening_session()->
         ets:delete(dj_ui_widgets),
         lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_status,dj_ui_block])
     end.
+next_during_submission_test_() -> {timeout,10,fun next_during_submission/0}.
+next_during_submission() ->
+    ets:new(dj_ui_widgets,[named_table,public,set]),
+    persistent_term:put(dj_ui_owner,self()),
+    persistent_term:put(dj_ui_block,true),
+    persistent_term:put(dj_ui_status,#{phase=>idle,message=><<"Submission finished">>}),
+    application:unset_env(erm,erm_mpv_layout),
+    Workers=[begin P=spawn(fun wait/0),true=register(N,P),P end
+             || N <- [gtkgs,gtknode4,erm_mpv_proc]],
+    {ok,Player}=erm_mpv:start_link(),
+    try
+        await(fun()->gtkgs:read(dj_request_entry,text)=:=[] end),
+        ok=gtkgs:config(dj_request_entry,[{text,<<"jazz">>}]),
+        send(Player,dj_request_button),
+        Request=expect_action(request,[<<"jazz">>]),
+        send(Player,next_button),send(Player,next_button),
+        _=erm_mpv:status(),
+        Request!release,
+        Next=expect_action(next,[]),
+        %% A newer request replaces the queued skip while the first skip is submitting.
+        send(Player,next_button),send(Player,dj_request_button),
+        _=erm_mpv:status(),
+        Next!release,
+        Latest=receive {dj_action,F,Args,P}->?assertEqual({request,[<<"jazz">>]},{F,Args}),P
+               after 1000->error(latest_request_lost) end,
+        %% Closing drops queued work even if the view reopens before the RPC returns.
+        send(Player,next_button),ok=erm_mpv:close(),
+        send(Player,next_button),ok=erm_mpv:show(),
+        Latest!release,
+        await(fun()->gtkgs:read(status_label,text)=:= <<"Submission finished">> end),
+        receive {dj_action,Extra,_,_}->error({unexpected_deferred_action,Extra})
+        after 30->ok end
+    after
+        gen_server:stop(Player),stop_workers(Workers),ets:delete(dj_ui_widgets),
+        lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_block,dj_ui_status])
+    end.
+
 playing_art_and_metadata_test_() -> {timeout,10,fun playing_art_and_metadata/0}.
 playing_art_and_metadata() ->
     ets:new(dj_ui_widgets,[named_table,public,set]),

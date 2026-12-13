@@ -305,11 +305,7 @@ handle_info({gtkgs, dj_auto_button, click, _Data, _Args}, State) ->
     {noreply, dj_action(enable, [not Enabled], State)};
 handle_info({dj_action_done, Token, Result}, State = #state{dj_action = {_, Ref, Token}}) ->
     demonitor_ref(Ref),
-    Next = State#state{dj_action = undefined},
-    case Result of
-        {error, Reason} -> {noreply, dj_action_error(Reason, Next)};
-        _ -> {noreply, poll_listening(Next)}
-    end;
+    {noreply, finish_dj_action(Result, State#state{dj_action = undefined})};
 handle_info({dj_status, Token, Status}, State = #state{dj_poll = {_, Ref, Token}}) ->
     demonitor_ref(Ref),
     Next = State#state{dj_poll = undefined},
@@ -354,7 +350,7 @@ handle_info({'DOWN', Ref, process, _, _}, State = #state{catalog_poll = {_, Ref,
     {noreply, State#state{catalog_poll = undefined}};
 handle_info({'DOWN', Ref, process, _, Reason}, State = #state{dj_action = {_, Ref, _}}) ->
     ?LOG_WARNING("DJ UI action stopped: ~p", [Reason]),
-    {noreply, dj_action_error(worker_stopped, State#state{dj_action = undefined})};
+    {noreply, finish_dj_action({error,worker_stopped}, State#state{dj_action = undefined})};
 handle_info({'DOWN', Ref, process, _, _}, State = #state{dj_poll = {_, Ref, _}}) ->
     {noreply, State#state{dj_poll = undefined}};
 handle_info({gtkgs, play_button, click, _Data, _Args}, State = #state{layout = listening}) ->
@@ -1736,8 +1732,21 @@ submit_dj_request(State) ->
         _ -> State
     end.
 
-dj_action(_Function, _Args, State = #state{dj_action = Job}) when Job =/= undefined ->
+dj_action(_, _, State) when State#state.show_requested =:= false;
+                            State#state.window =:= undefined;
+                            State#state.layout =/= listening ->
     State;
+dj_action(Function, Args, State = #state{dj_action = Job, listening_view = View})
+  when Job =/= undefined ->
+    %% Keep one skip across a slow submission. A newer explicit DJ command
+    %% supersedes it. The pending action belongs to this visible view.
+    case maps:get(pending_action, View, undefined) of
+        undefined when Function =/= next -> State;
+        {Function, Args} -> State;
+        _ ->
+            update_status("Waiting for the DJ to accept your command…"),
+            State#state{listening_view = View#{pending_action => {Function, Args}}}
+    end;
 dj_action(Function, Args, State) ->
     %% An older status reply must not replace the new request's progress.
     stop_ui_worker(State#state.dj_poll),
@@ -1754,6 +1763,17 @@ dj_action(Function, Args, State) ->
         _ -> ok
     end,
     State#state{dj_action = {Pid, Ref, Token}, dj_poll = undefined, dj_notice = undefined}.
+
+finish_dj_action(Result, State = #state{listening_view = View}) ->
+    case maps:take(pending_action, View) of
+        {{Function,Args}, Rest} ->
+            dj_action(Function, Args, State#state{listening_view = Rest});
+        error ->
+            case Result of
+                {error,Reason} -> dj_action_error(Reason, State);
+                _ -> poll_listening(State)
+            end
+    end.
 
 dj_action_error(Reason, State) ->
     Message = case Reason of
@@ -2634,8 +2654,8 @@ first_playable_track() ->
             end
     end.
 
-stop_playback(State) ->
-    case call_mpv(stop, [], State) of
+stop_playback(State = #state{listening_view = View}) ->
+    case call_mpv(stop, [], State#state{listening_view = maps:remove(pending_action, View)}) of
         {ok, _Reply, State1} ->
             _ = ui_config(playback_detail, [{text, "Stopped"}]),
             update_status("Stopped"),
@@ -2646,9 +2666,10 @@ stop_playback(State) ->
             {{error, StopReason}, State1}
     end.
 
-restart_backend(State) ->
+restart_backend(State = #state{listening_view = View}) ->
     Reply = safe_apply_quiet(erm_mpv_proc, restart, []),
     State1 = drop_mpv_connection(State#state{
+        listening_view = maps:remove(pending_action, View),
         playback_state = idle,
         loaded_track_id = undefined,
         loaded_track_path = undefined

@@ -83,6 +83,27 @@ explicit_refresh_discovers_new_files_test() -> with_library(fun(_D,Music) ->
     ?assertEqual(2,length(Tracks)), ?assert(generation() > G)
 end).
 
+available_query_retains_current_postings_during_refresh_test() -> with_library(fun(D,Music) ->
+    _=audio(Music,"original.flac"),start_all(),
+    {ok,Known}=erm_music_index:select(#{}),
+    _=audio(Music,"new.flac"),
+    Gate=filename:join(D,"continue"), Started=filename:join(D,"refresh-started"),
+    ok=file:write_file(filename:join([D,"bin","ffprobe"]),[
+        "#!/bin/sh\ntouch '",Started,"'\nwhile [ ! -f '",Gate,"' ]; do sleep 0.02; done\ncat '",D,"/tags'\n"]),
+    Parent=self(),Ref=make_ref(),spawn(fun()->Parent!{Ref,erm_music_index:refresh()} end),
+    try
+        wait_for_file(Started,100),
+        ?assertEqual({local_pending,Known},erm_music_index:select(#{},available))
+    after ok=file:write_file(Gate,<<>>) end,
+    receive {Ref,{ok,2}}->ok after 3000->error(refresh_timeout) end,
+    {ok,All}=erm_music_index:select(#{},available),
+    ?assertEqual(2,length(All))
+end).
+
+wait_for_file(_Path,0) -> error(probe_start_timeout);
+wait_for_file(Path,N) ->
+    case filelib:is_file(Path) of true->ok; false->timer:sleep(10),wait_for_file(Path,N-1) end.
+
 configured_roots_change_discovers_new_root_test() -> with_library(fun(D,Music) ->
     _ = audio(Music,"initial.flac"), start_all(),
     {ok,[_]} = erm_music_index:select(#{}),

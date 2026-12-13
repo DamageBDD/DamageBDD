@@ -4,13 +4,14 @@
 session_test_()->
     {foreach,fun setup/0,fun cleanup/1,[
         fun idle_start/0,fun requested_music/0,fun owned_eof_advances/0,
-        fun indexed_queue_prefetch_and_eof/0,fun failed_download_uses_next_slot/0,fun canceled_fetch_never_plays/0,
+        fun repeated_next_finishes_the_same_selection/0,fun indexed_queue_prefetch_and_eof/0,fun failed_download_uses_next_slot/0,fun canceled_fetch_never_plays/0,
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
         fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_cancel/0,fun microphone_levels/0,
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
-        fun keep_open_eof_advances/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
+        fun keep_open_eof_advances/0,fun skip_during_keep_open_pause/0,fun skip_from_paused/0,
+        fun external_pause_during_selection_completion/0,fun pause_probe_timeout/0,fun superseded_pause_probe/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
         fun missing_metadata_explained/0,fun unmatched_ektoplazm_filters/0,fun unavailable_probe_explained/0,fun stale_scan_progress_ignored/0,
         fun model_progress_and_failure/0,fun catalog_stage_and_fetch_title/0,fun source_and_quota_errors/0,
         fun cache_mismatch_not_reported_as_scan_failure/0,fun failed_probe_explained/0,fun unavailable_empty_library_explained/0
@@ -32,6 +33,25 @@ requested_music()->
 owned_eof_advances()->
     play(),ended(count(entry),<<"eof">>),wait(fun()->count(plays)=:=2 end),
     wait_idle(),?assertMatch(#{title:=<<"b">>},maps:get(current,erm_dj_session:status())).
+repeated_next_finishes_the_same_selection()->
+    catalog_rows(),
+    erm_dj_session_fixture:set(delay,200),
+    erm_dj_session_fixture:set({delay,<<"one">>},200),
+    ok=erm_dj_session:next(),
+    #{job:=#{kind:=match,ref:=Matching}}=sys:get_state(erm_dj_session),
+    ok=erm_dj_session:next(),
+    ?assertMatch(#{job:=#{ref:=Matching}},sys:get_state(erm_dj_session)),
+    wait(fun()->count({prepare,<<"one">>})=:=1 end),
+    #{job:=#{kind:=prepare,ref:=Preparing}}=sys:get_state(erm_dj_session),
+    ok=erm_dj_session:next(),ok=erm_dj_session:next(),
+    ?assertMatch(#{job:=#{ref:=Preparing}},sys:get_state(erm_dj_session)),
+    wait_idle(),
+    ?assertEqual(1,count(plays)),
+    ?assertMatch(#{current:=#{id:=<<"one">>},queue:=[#{id:=<<"two">>}|_]},erm_dj_session:status()),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertEqual(2,count(plays)),
+    ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()).
+
 indexed_queue_prefetch_and_eof()->
     catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
     wait(fun()->count({prepare,<<"two">>})=:=1 end),
@@ -229,6 +249,49 @@ keep_open_eof_advances()->
     play(),erm_dj_session_fixture:set(eof,true),
     event(#{<<"event">>=><<"property-change">>,<<"name">>=><<"pause">>,<<"data">>=>true}),
     eof_event(),wait(fun()->count(plays)=:=2 end),wait_idle().
+skip_during_keep_open_pause()->
+    catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
+    erm_dj_session_fixture:set({delay,<<"two">>},120),
+    ok=erm_dj_session:next(),
+    erm_dj_session_fixture:set(eof,true),
+    pause_event(true),eof_event(),wait_idle(),
+    ?assertEqual(2,count(plays)),
+    ?assertMatch(#{current:=#{id:=<<"two">>},phase:=playing},erm_dj_session:status()).
+
+skip_from_paused()->
+    play(),pause_event(true),sync(),
+    erm_dj_session_fixture:set(delay,100),ok=erm_dj_session:next(),
+    pause_event(true),wait_idle(),
+    ?assertEqual(2,count(plays)),
+    ?assertEqual(playing,maps:get(phase,erm_dj_session:status())).
+
+external_pause_during_selection_completion()->
+    play(),erm_dj_session_fixture:set(delay,50),
+    erm_dj_session_fixture:set(eof_read_delay,150),
+    ok=erm_dj_session:next(),pause_event(true),wait_idle(),
+    ?assertEqual(1,count(plays)),
+    ?assertEqual(paused,maps:get(phase,erm_dj_session:status())).
+
+pause_probe_timeout()->
+    play(),erm_dj_session_fixture:set(delay,40),
+    erm_dj_session_fixture:set(eof,true),erm_dj_session_fixture:set(eof_read_delay,5000),
+    ok=erm_dj_session:next(),pause_event(true),
+    wait(fun()->maps:get(phase,erm_dj_session:status())=:=paused end,250),
+    ?assertEqual(1,count(plays)),?assertEqual(false,maps:get(busy,erm_dj_session:status())).
+
+superseded_pause_probe()->
+    play(),erm_dj_session_fixture:set(delay,40),
+    erm_dj_session_fixture:set(eof_read_delay,1000),
+    ok=erm_dj_session:next(),pause_event(true),
+    wait(fun()->case sys:get_state(erm_dj_session) of
+        #{job:=#{held_result:=_}}->true; _->false end end),
+    #{job:=#{pause_probe:={Token,Pid,_}}}=sys:get_state(erm_dj_session),
+    pause_event(false),wait_idle(),
+    whereis(erm_dj_session)!{pause_probe,Token,pause},sync(),
+    ?assertNot(is_process_alive(Pid)),?assertEqual(2,count(plays)),
+    ?assertEqual(playing,maps:get(phase,erm_dj_session:status())).
+
+pause_event(Paused)->event(#{<<"event">>=><<"property-change">>,<<"name">>=><<"pause">>,<<"data">>=>Paused}).
 manual_pause_holds_eof()->
     play(),ok=erm_dj_session:request(<<"pause">>),wait_idle(),
     erm_dj_session_fixture:set(eof,true),eof_event(),sync(),

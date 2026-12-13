@@ -49,7 +49,9 @@ play(T)->
 ensure_started()->ets:update_counter(?MODULE,starts,1),ok.
 command(get_property,[<<"playlist">>],_)->
     T=get(track),{ok,[#{<<"id">>=>get(entry),<<"filename">>=>maps:get(path,T),<<"current">>=>true}]};
-command(get_property,[<<"eof-reached">>],_)->{ok,get(eof)};
+command(get_property,[<<"eof-reached">>],_)->
+    case get(eof_read_delay) of undefined->ok; Ms->timer:sleep(Ms) end,
+    {ok,get(eof)};
 command(status,[],_)->{ok,#{idle_active=>get(idle),pause=>get(pause)}};
 command(pause,[],_)->set(pause,true),ok;
 command(play,[],_)->set(pause,false),ok;

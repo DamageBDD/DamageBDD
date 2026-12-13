@@ -12,48 +12,59 @@ recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent
         is_integer(Limit), Limit > 0, Limit =< 100, is_function(Progress,1) ->
     guarded(fun() ->
         Progress(case Context of #{source:=ektoplazm} -> catalog; _ -> scanning end),
-        case candidates(Context) of
-            {ok, Tracks} ->
-                Progress(matching),
-                case constrain(Tracks, Context, Recent) of
-                    [] ->
-                        %% Indexed retrieval has already applied the request.
-                        %% Inspect metadata only when explaining an empty result.
-                        All = diagnostic_candidates(Tracks, Context),
-                        Kind = case All of [] -> empty_library; _ -> no_matching_tracks end,
-                        {error, {Kind, match_diagnostics(All,Context)}};
-                    Allowed ->
-                        C = rank_context(Context, Recent),
-                        %% The local index bounds scoring after its constraints
-                        %% and history filters. Mixed catalogs rank in batches.
-                        Input = case lists:any(fun(T) ->
-                            maps:get(source,T) =:= ektoplazm_catalog
-                        end,Allowed) of
-                            true -> Allowed;
-                            false -> lists:sublist(Allowed,10000)
-                        end,
-                        rank(Input, C, Limit)
-                end;
-            Error -> Error
-        end
+        recommend_from(candidates(Context, available), Context, Recent, Limit, Progress)
     end);
 recommend(_, _, _, _) -> {error, invalid_music_request}.
+
+recommend_from({State,Tracks}, Context, Recent, Limit, Progress)
+  when State =:= ok; State =:= local_pending ->
+    Progress(matching),
+    Result = rank_matches(constrain(Tracks,Context,Recent), Context, Recent, Limit),
+    case State =:= local_pending andalso needs_local(Result,Recent) of
+        true ->
+            %% A catalog-only attempt can miss a local artist, policy-approved
+            %% tracks or an alternative to the recording already playing.
+            Progress(scanning),
+            recommend_from(candidates(Context, wait),Context,Recent,Limit,Progress);
+        false when Result =:= no_match ->
+            All = diagnostic_candidates(Tracks, Context),
+            Kind = case All of [] -> empty_library; _ -> no_matching_tracks end,
+            {error, {Kind, match_diagnostics(All,Context)}};
+        false -> Result
+    end;
+recommend_from(Error, _, _, _, _) -> Error.
+
+needs_local(no_match, _) -> true;
+needs_local({ok,[]}, _) -> true;
+needs_local({ok,[#{id:=Current}]}, [Current|_]) -> true;
+needs_local(_, _) -> false.
+
+rank_matches([], _, _, _) -> no_match;
+rank_matches(Allowed, Context, Recent, Limit) ->
+    %% The local index bounds scoring after its constraints and history filters.
+    %% Mixed catalogs rank in batches.
+    Input = case lists:any(fun(T) -> maps:get(source,T) =:= ektoplazm_catalog end, Allowed) of
+        true -> Allowed;
+        false -> lists:sublist(Allowed,10000)
+    end,
+    rank(Input, rank_context(Context, Recent), Limit).
 
 %% Source lookups already return every eligible row for this source. An
 %% unrelated filesystem scan cannot explain an empty result.
 diagnostic_candidates(Tracks, #{source:=ektoplazm}) -> Tracks;
 diagnostic_candidates(Tracks, _) ->
-    case candidates(#{}) of {ok,Ts}->Ts; _->Tracks end.
+    case candidates() of {ok,Ts}->Ts; _->Tracks end.
 
-candidates() -> candidates(#{}).
+candidates() -> candidates(#{}, wait).
 
-candidates(Context) -> guarded(fun() ->
+candidates(Context, Mode) -> guarded(fun() ->
     case erm_dj:start() of
         {ok, _} when map_get(source, Context) =:= ektoplazm -> ektoplazm_candidates();
         {ok, _} ->
-            LocalResult = local_candidates(Context),
             Remote = erm_dj:catalog_tracks(),
-            case LocalResult of
+            LocalMode = case Remote of [] -> wait; _ -> Mode end,
+            case local_candidates(Context, LocalMode) of
+                {local_pending,Local} -> {local_pending,Local ++ Remote};
                 {ok,Local} -> first_candidates(Local ++ Remote);
                 _ when Remote =/= [] -> {ok,Remote};
                 Error -> Error
@@ -88,13 +99,13 @@ ektoplazm_candidates() ->
 
 %% Local search keeps its existing revision-based postings. The independent
 %% Ektoplazm catalog supplies metadata even without a running playlist.
-local_candidates(Context) ->
+local_candidates(Context, Mode) ->
     case {whereis(playlist),whereis(erm_dj_catalog)} of
         {undefined,Pid} when is_pid(Pid) -> {ok,[]};
         _ ->
             case index_start() of
-                {ok,_} -> erm_music_index:select(Context);
-                {error,music_index_not_started} -> legacy_candidates();
+                {ok,_} -> erm_music_index:select(Context, Mode);
+                {error,music_index_not_started} -> legacy_candidates(Mode);
                 Error -> Error
             end
     end.
@@ -107,7 +118,12 @@ index_start() ->
 
 %% Manually started, unsupervised media clients retain their existing API.
 %% Normal ERM media sessions own erm_music_index under erm_sup.
-legacy_candidates() ->
+legacy_candidates(available) ->
+    case erm_dj:tracks() of
+        {ok,Cached} -> {local_pending,available_tracks(Cached)};
+        Error -> Error
+    end;
+legacy_candidates(wait) ->
     case erm_dj:tracks() of
         {ok,Cached} ->
             case playlist:ensure_scanned() of
