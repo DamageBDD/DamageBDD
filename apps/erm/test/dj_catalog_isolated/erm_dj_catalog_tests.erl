@@ -46,6 +46,23 @@ duplicate_preparations_share_one_download_test() ->
         ?assertEqual(1,?F:count({fetch,Id}))
     end).
 
+http_progress_is_scoped_to_the_active_download_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1), Parent=self(),
+        ?F:toggle(hold_http,true), ?F:toggle(hold_put,true),
+        spawn(fun()->Parent!{prepared,?CATALOG:prepare(Id,90)} end),
+        Progress=#{kind=>archive,bytes=>1024,total_bytes=>4096},
+        await(fun()->maps:get(active_fetch,?CATALOG:status())=:=Progress end),
+        whereis(?CATALOG)!{audio_progress,self(),preview,{77,undefined}},
+        ?assertEqual(Progress,maps:get(active_fetch,?CATALOG:status())),
+        ?F:toggle(hold_http,false),
+        await(fun()->?F:count({put,Id})=:=1 end),
+        ?assertEqual(undefined,maps:get(active_fetch,?CATALOG:status())),
+        ?F:toggle(hold_put,false),
+        receive {prepared,{ok,_}} -> ok after 3000 -> error(no_reply) end,
+        ?assertEqual(undefined,maps:get(active_fetch,?CATALOG:status()))
+    end).
+
 rank_and_queue_protect_ready_audio_test() ->
     with_catalog(2, fun(_Opts) ->
         indexed(),
@@ -193,7 +210,7 @@ with_catalog(Slots,Test) ->
                          "-" ++ os:getpid()),
     ok = file:make_dir(Root),
     _ = ?F:start(),
-    Opts = #{data_dir => Root, quota_bytes => Slots * single_charge(), page_interval_ms => 2, retry_ms => 25,
+    Opts = #{data_dir => Root, starter_root => false, quota_bytes => Slots * single_charge(), page_interval_ms => 2, retry_ms => 25,
              audio_variant => full, provider_module => ?F, media_module => ?F, ipfs_module => ?F},
     try
         start_catalog(Opts),

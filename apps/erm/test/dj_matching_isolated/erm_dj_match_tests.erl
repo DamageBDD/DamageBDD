@@ -11,6 +11,16 @@ artist_and_genre_constraints_test() ->
     ?assert(erm_dj_match:matches(T#{tags => [<<"deep-house">>]}, #{tags => [<<"house">>]})),
     ?assertNot(erm_dj_match:matches(T#{tags => [<<"rockabilly">>]}, #{tags => [<<"rock">>]})).
 
+source_constraint_survives_repeat_rotation_test() ->
+    Track = music(<<"remote">>,<<"Artist">>,[<<"ambient">>],90),
+    Remote = Track#{source=>ektoplazm_catalog},
+    Cached = Track#{source=>ecdj,id=><<"manual">>},
+    Local = Track#{source=>playlist,id=><<"local">>,tags=>[<<"ektoplazm">>,<<"ambient">>]},
+    C = #{source=>ektoplazm,tags=>[<<"ambient">>]},
+    ?assertEqual([Remote,Cached],erm_dj_match:constrain([Local,Remote,Cached],C,[])),
+    ?assertEqual([Cached],erm_dj_match:constrain([Local,Remote,Cached],C,[<<"remote">>,<<"manual">>])),
+    ?assertEqual([],erm_dj_match:constrain([Local],C,[])).
+
 tempo_boundaries_and_unknown_test() ->
     T = music(<<"one">>, <<"Artist">>, [], 120),
     ?assert(erm_dj_match:matches(T, #{tempo => #{min => 120, max => 125}})),

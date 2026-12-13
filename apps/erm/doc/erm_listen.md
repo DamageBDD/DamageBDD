@@ -7,8 +7,7 @@ Source and licence information for cached recordings remains accessible in the
 track details tooltip. Existing playlist/admin layouts remain available through
 `erm_mpv:set_layout/1`.
 
-A request starts a continuous set drawn from your local audio library and the
-existing ECDJ cache. The DJ remembers the requested artist, genre and tempo for
+A request starts a continuous set drawn from your local audio library, the ECDJ cache and the indexed Ektoplazm catalog. The DJ remembers the requested source, artist, genre and tempo for
 subsequent selections, avoids recently played tracks, and rotates a small
 catalogue after exhausting unseen matches. Auto Off leaves the current track
 playing. Pause and Stop cancel pending decisions; opening the UI never starts
@@ -16,50 +15,17 @@ recording or replaces playback.
 
 ## Install
 
-For an installation already containing the rebased DJ redesign, apply the
-incremental autoscan fix from the repository root, then rebuild and restart ERM:
+This update applies on top of the Ektoplazm starter autoload patch. From the DamageBDD repository root:
 
 ```sh
-git apply --check ~/Downloads/erm-dj-autoscan-fix.patch
-git apply ~/Downloads/erm-dj-autoscan-fix.patch
-rebar3 compile
+git apply --check ~/Downloads/erm-dj-progress-ecai.patch &&
+git apply ~/Downloads/erm-dj-progress-ecai.patch
 ```
 
-The commands and baseline details below describe the original DJ installation.
-Do not reapply that original replacement over an already patched tree.
-
-This replacement patch is rebased onto the supplied
-`erm_mpv(20261209-121442).erl`, SHA-256
-`6aba21699d3b4c6b0c94dd96d79cffdc87f785b6b71b4cc2478f62a1706b5718`.
-It preserves that file's status diagnostics, startup error reporting and
-closed-window visibility across delayed GTK startup and layout rebuilds.
-Apply this complete replacement instead of the earlier DJ patch. A failed
-`git apply --check` did not change your working tree.
-
-All other production-file hunks still target `latest-erm.tar(20261206-035318).gz`, SHA-256
-`62a26a9db9b18eec593b65d0f2edb1cf1a84fa477fba9c42a1a362b96205fd47`.
-It is based on your saved ERM snapshot, not a live checkout of your current
-working tree. ECAI's existing `ecai_music_recommender` and `ecai_dj_package`
-modules are required. Their December 9 snapshot was used for validation;
-no replacement ECAI implementation is included or needed.
-
-From the DamageBDD repository root:
-
-```sh
-git apply --check /path/to/erm-autonomous-dj-rebased.patch
-git apply /path/to/erm-autonomous-dj-rebased.patch
-rebar3 compile
-```
-
-Use your usual ERM build/restart procedure if running the separate desktop
-release. Rebuild all ERM modules and restart the ERM application because the
-shared track record gained optional title/BPM fields. Old persisted playlist
-maps remain readable. The playlist now scans and refreshes metadata automatically
-on startup, including restored nonempty queues:
+Rebuild and install the ERM release you run. For the packaged desktop, restart `erm-user.service` in the user systemd manager and open `erm player`. To switch an existing player to the Listening layout, use the attached `erm shell`:
 
 ```erlang
 erm_mpv:set_layout(listening).
-erm_mpv:set_theme("listening").
 erm_mpv:show().
 ```
 
@@ -78,6 +44,8 @@ microphone or Whisper installation.
 
 Examples:
 
+- `Play ektoplasm tracks` or `Play Ektoplazm tracks`
+- `Play ambient from Ektoplazm`
 - `Play ambient`
 - `Play music by Globular`
 - `Play jazz around 90 BPM`
@@ -90,8 +58,7 @@ request does not download that artist's discography. The playlist scans in the
 background at startup and every 60 seconds, merging saved source folders with
 ERM's current configured folders. Selection waits for the current scan before
 filtering, including when a saved queue already contains tracks.
-The existing fallback folders are Music, Videos and Downloads; DJ candidates
-are limited to local audio files and the ECDJ cache.
+The default local folders are Music, Videos and Downloads. An explicit Ektoplazm request skips the local folder scan and ranks eligible catalog recordings and verified manual downloads from that source. The catalog fetches selected audio from the starter or the release source as needed.
 
 Artist matching is case-insensitive and exact. A broad genre such as `house`
 can match `deep house`. Multiple specified genres must all match. A single BPM
@@ -100,6 +67,20 @@ qualifies for a tempo request. Title, artist, genre and BPM/TBPM/tempo tags are
 read with bounded ffprobe execution during playlist indexing. Decimal tag
 precision is preserved during filtering. Tempo is metadata, not an inferred
 beat analysis; existing cache entries without BPM cannot satisfy a tempo filter.
+
+### Progress in the Listening player
+
+The line below the request field shows which operation is active, including model interpretation, catalog lookup, ranking, preparing a named track and waiting for MPV. The catalog line updates independently while the window is visible. It reports starter release counts, tracks indexed and pages scanned. An official release download shows bytes received, with a total when supplied by the server. The playback position bar continues to show the position in the current track.
+
+From `erm shell`, inspect the last request or a slow fetch:
+
+```erlang
+maps:with([stage, planner, preparing, queue, message, last_error], erm_dj_session:status()).
+maps:with([starter, crawl_state, pages_done, indexed_tracks, active_fetch,
+           fetch_queue, charged_bytes, quota_bytes, last_error], erm_dj_catalog:status()).
+```
+
+`planner` records the parser used for the current or last request. A simple request such as `play ektoplasm tracks` uses `local`. Free-form phrasing can report `ecai` or `ollama`. The music ranker is reported separately by `erm_dj:status().`
 
 ## Automatic scanning and diagnostics
 
@@ -178,18 +159,25 @@ cancellation. The default overall voice deadline is 45 seconds; if increasing
 recording/transcription limits, also increase `voice_timeout_ms` appropriately
 (maximum 180000).
 
-Straightforward requests use the deterministic parser. Other phrasing uses
-the existing `erm_voice_intent:request/4` Ollama transport with a closed JSON
-schema. Model inference is capped at 15 seconds and never auto-pulls a model.
-Set `llm_enabled => false` for deterministic parsing only. ECAI ranks the
-eligible tracks using its existing saved DJ policy and feedback. The model
-cannot supply a playback URL, file path or arbitrary command.
+### Connect the desktop DJ to ECAI
+
+For the standalone user service, merge these keys into the existing `dj_session` map in `~/.config/erm/user.config` under `erm`. The default URL below is the DamageBDD gateway on the same machine. Use your gateway’s HTTPS address when it runs on a different host.
+
+```erlang
+{dj_session, #{llm_enabled => true,
+               intent_backend => ecai,
+               ecai_url => <<"http://127.0.0.1:9003">>,
+               ecai_model => <<"ecai/chat:latest">>,
+               ecai_token_env => "ECAI_OLLAMA_API_KEY"}}
+```
+
+Make a DamageBDD account bearer or an ECAI Ollama API key with the `chat` scope available as `ECAI_OLLAMA_API_KEY` in the ERM service environment. You can use a private systemd `EnvironmentFile` referenced by the `erm-user.service` user drop-in. Restart the service after changing its configuration. The DJ sends free-form requests through the gateway’s `/api/chat` endpoint. The account's normal provider routing and billing settings apply.
+
+The default `intent_backend => auto` uses an explicit `ecai_url` first, then a running ECAI pool in the same VM. On a standalone desktop, setting `ECAI_OLLAMA_API_KEY` selects the loopback gateway automatically. With no ECAI configuration or local pool, the DJ uses Ollama. For standalone Ollama, set `intent_backend => ollama` and use the existing `model`, `ollama_host` and `ollama_port` settings. `llm_enabled => false` keeps deterministic commands available. Model output is validated against the DJ action schema before it can influence a selection.
 
 ## Integration and limits
 
-`erm_dj_intent` plans; `erm_dj_match` filters and calls the real ECAI ranker;
-`erm_dj_session` owns the set, bounded jobs and MPV event subscription;
-`erm_dj_voice` captures/transcribes one request. All player mutations go through
+`erm_dj_intent` interprets the request. `erm_dj_match` filters candidates and calls the configured music ranker. `erm_dj_session` owns the set, bounded jobs and MPV event subscription. `erm_dj_voice` captures and transcribes one request. All player mutations go through
 `erm_mpv_proc`. That owner rejects commands from obsolete DJ jobs, including
 requests already queued before cancellation.
 
@@ -200,11 +188,7 @@ track events, disconnects, no matches and playback errors do not create a
 retry loop. See the [MPV event reference](https://mpv.io/manual/stable/#events)
 and [JSON IPC reference](https://mpv.io/manual/stable/#json-ipc).
 
-The session selects at most 10000 catalogue candidates and retains 40 recent
-IDs. It uses metadata-based recommendations and sequential MPV playback.
-Beatmatching, crossfades, acoustic BPM estimation, provider streaming and
-automatic source downloads are outside this implementation. Existing ECDJ
-source/cache operations remain available in `erm_dj` and its catalogue window.
+The session retains 40 recent IDs. It ranks large catalogs in batches, queues recommended tracks and prepares the next selection during playback. See the quota, eviction and IPFS settings in [Ektoplazm in ERM Auto DJ](ektoplazm-ipfs.md).
 
 Useful shell calls:
 

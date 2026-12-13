@@ -1,5 +1,0 @@
--module(erm_voice_intent).
--export([request/4]).
-request(System, Raw, Schema, Opts) ->
-    put(dj_intent_call, {System, Raw, Schema, Opts}),
-    get(dj_intent_reply).

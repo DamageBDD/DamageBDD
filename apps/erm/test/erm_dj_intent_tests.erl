@@ -17,6 +17,32 @@ genre_artist_tempo_test() ->
     ?assertEqual({ok, #{action => select, context => #{tempo => 120}}},
         erm_dj_intent:parse(<<"120 bpm">>)).
 
+ektoplazm_source_test() ->
+    Source = #{source => ektoplazm},
+    lists:foreach(fun(Text) ->
+        ?assertEqual({ok, #{action => select, context => Source}},
+                     erm_dj_intent:plan(Text, #{llm_enabled => false}))
+    end, [<<"play ektoplasm tracks">>, <<"Play Ektoplazm!">>, <<"play music from Ektoplazm">>]),
+    ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"ambient">>], tempo => 90,
+                                                            artist => <<"Artist Songs">>}}},
+                 erm_dj_intent:parse(<<"play Ektoplazm ambient tracks by Artist Songs at 90 BPM">>)),
+    ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"darkpsy">>]}}},
+                 erm_dj_intent:parse(<<"play darkpsy tracks from ektoplazm.com">>)),
+    ?assertEqual({ok, #{action => select, context => #{artist => <<"Ektoplazm">>}}},
+                 erm_dj_intent:parse(<<"play music by Ektoplazm">>)),
+    ?assertEqual({ok, #{action => select, context => Source#{tempo => 100}}},
+                 erm_dj_intent:plan(<<"faster">>, #{context => Source#{tempo => 90}})),
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play ektoplazmania">>)),
+    ?assertEqual({error, unsupported_exclusion}, erm_dj_intent:parse(<<"play tracks except Ektoplazm">>)).
+
+model_source_test() ->
+    Request = (model(<<"select">>, <<>>, [], 0, 0, 0))#{<<"source">> => <<"ektoplazm">>},
+    ?assertEqual({ok, #{action => select, context => #{source => ektoplazm}}},
+                 erm_dj_intent:validate(Request)),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Request#{<<"source">> => <<"other">>})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Request#{<<"action">> => <<"next">>})),
+    ?assertEqual({error, invalid_dj_intent}, erm_dj_intent:validate(Request#{<<"url">> => <<"x">>})).
+
 unicode_artist_test() ->
     Artist = unicode:characters_to_binary("Björk"),
     ?assertEqual({ok, #{action => select, context => #{artist => Artist}}},

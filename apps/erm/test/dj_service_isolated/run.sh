@@ -10,7 +10,7 @@ done
 "${ERL:-erl}" -noshell -eval '
  App=os:getenv("ECDJ_APP_ROOT"), Tmp=os:getenv("ECDJ_TEST_DIR"),
  Files=filelib:wildcard(filename:join(Tmp,"*.erl"))++
- [filename:join([App,"src",N++".erl"])||N<-["erm_dj","erm_dj_http","erm_dj_media","erm_dj_policy","erm_dj_ranker","erm_dj_engine"]]++
+ [filename:join([App,"src",N++".erl"])||N<-["erm_dj","erm_dj_catalog","erm_dj_starter","erm_dj_http","erm_dj_media","erm_dj_policy","erm_dj_ranker","erm_dj_engine"]]++
  [filename:join(App,"test/dj_service_isolated/erm_dj_service_tests.erl")],
  R=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,{outdir,Tmp}])||F<-Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end,R) of false->io:format("~p~n",[R]),halt(1);true->ok end,

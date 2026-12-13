@@ -12,6 +12,7 @@ session_test_()->
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
         fun keep_open_eof_advances/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
         fun missing_metadata_explained/0,fun unavailable_probe_explained/0,fun stale_scan_progress_ignored/0,
+        fun model_progress_and_failure/0,fun catalog_stage_and_fetch_title/0,fun source_and_quota_errors/0,
         fun cache_mismatch_not_reported_as_scan_failure/0,fun failed_probe_explained/0,fun unavailable_empty_library_explained/0
     ]}.
 setup()->
@@ -70,8 +71,9 @@ stale_plan_ignored()->
     #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
     ok=erm_dj_session:request(<<"jazz">>),wait_idle(),
     whereis(erm_dj_session)!{dj_result,Ref,{ok,#{action=>select,context=>#{tags=>[<<"bad">>]}}}},
+    whereis(erm_dj_session)!{intent_phase,Ref,ollama},
     sync(),?assertEqual(1,count(plays)),
-    ?assertEqual(#{tags=>[<<"jazz">>]},maps:get(context,erm_dj_session:status())).
+    ?assertMatch(#{context:=#{tags:=[<<"jazz">>]},stage:=playing,planner:=local},erm_dj_session:status()).
 disabled_cancels_matching()->
     play(),erm_dj_session_fixture:set(delay,300),ok=erm_dj_session:next(),
     ok=erm_dj_session:enable(false),timer:sleep(330),
@@ -115,10 +117,44 @@ unavailable_empty_library_explained()->
 stale_scan_progress_ignored()->
     erm_dj_session_fixture:set(delay,300),ok=erm_dj_session:next(),
     #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
-    wait(fun()->maps:get(message,erm_dj_session:status())=:=<<"Checking your music library…">> end),
+    wait(fun()->maps:get(message,erm_dj_session:status())=:=<<"Checking your music library…"/utf8>> end),
     ok=erm_dj_session:enable(false),Before=erm_dj_session:status(),
     whereis(erm_dj_session)!{match_phase,Ref,matching},sync(),
     ?assertEqual(Before,erm_dj_session:status()),?assertEqual(0,count(plays)).
+model_progress_and_failure()->
+    ok=erm_dj_session:request(<<"model request">>),
+    wait(fun()->maps:get(stage,erm_dj_session:status())=:=ecai end),
+    ?assertMatch(#{phase:=thinking,planner:=ecai},erm_dj_session:status()),
+    Pid=count(model_worker),Pid!try_ollama,
+    wait(fun()->maps:get(stage,erm_dj_session:status())=:=ollama end),
+    Reason={intent_unavailable,{ollama,model_unavailable}},
+    Pid!{model_plan,{error,Reason}},wait_idle(),
+    S=erm_dj_session:status(),
+    ?assertMatch(#{stage:=error,planner:=ollama,last_error:=Reason},S),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"Ollama could not load">>)),
+    ?assertEqual(0,count(plays)).
+catalog_stage_and_fetch_title()->
+    catalog_rows(),erm_dj_session_fixture:set(delay,150),
+    erm_dj_session_fixture:set({delay,<<"one">>},150),
+    ok=erm_dj_session:request(<<"model request">>),
+    wait(fun()->is_pid(count(model_worker)) end),
+    count(model_worker)!{model_plan,{ok,#{action=>select,context=>#{source=>ektoplazm}}}},
+    wait(fun()->maps:get(stage,erm_dj_session:status())=:=catalog end),
+    wait(fun()->maps:get(stage,erm_dj_session:status())=:=fetching end),
+    S=erm_dj_session:status(),
+    ?assertMatch(#{preparing:=#{title:=<<"one">>},planner:=ecai},S),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"one">>)),
+    wait_idle(),?assertMatch(#{stage:=playing,preparing:=undefined},erm_dj_session:status()).
+source_and_quota_errors()->
+    R={empty_library,#{request=>#{source=>ektoplazm}}},
+    erm_dj_session_fixture:set(missing,{error,R}),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),<<"Ektoplazm">>)),
+    catalog_rows(),
+    lists:foreach(fun(Id)->erm_dj_session_fixture:set({fail,Id},true) end,[<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_idle(),
+    S=erm_dj_session:status(),?assertMatch(#{last_error:={catalog_fetch,quota_exhausted}},S),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"quota">>)).
 playback_error_no_loop()->
     play(),ended(count(entry),<<"error">>),sync(),
     ?assertEqual(false,maps:get(active,erm_dj_session:status())),?assertEqual(1,count(plays)).

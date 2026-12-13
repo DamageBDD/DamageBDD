@@ -11,7 +11,7 @@ recommend(Context, Recent, Limit) ->
 recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent),
         is_integer(Limit), Limit > 0, Limit =< 100, is_function(Progress,1) ->
     guarded(fun() ->
-        Progress(scanning),
+        Progress(case Context of #{source:=ektoplazm} -> catalog; _ -> scanning end),
         case candidates(Context) of
             {ok, Tracks} ->
                 Progress(matching),
@@ -19,7 +19,7 @@ recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent
                     [] ->
                         %% Indexed retrieval has already applied the request.
                         %% Inspect metadata only when explaining an empty result.
-                        All = case candidates(#{}) of {ok,Ts}->Ts; _->Tracks end,
+                        All = diagnostic_candidates(Tracks, Context),
                         Kind = case All of [] -> empty_library; _ -> no_matching_tracks end,
                         {error, {Kind, match_diagnostics(All,Context)}};
                     Allowed ->
@@ -39,10 +39,17 @@ recommend(Context, Recent, Limit, Progress) when is_map(Context), is_list(Recent
     end);
 recommend(_, _, _, _) -> {error, invalid_music_request}.
 
+%% Source lookups already return every eligible row for this source. An
+%% unrelated filesystem scan cannot explain an empty result.
+diagnostic_candidates(Tracks, #{source:=ektoplazm}) -> Tracks;
+diagnostic_candidates(Tracks, _) ->
+    case candidates(#{}) of {ok,Ts}->Ts; _->Tracks end.
+
 candidates() -> candidates(#{}).
 
 candidates(Context) -> guarded(fun() ->
     case erm_dj:start() of
+        {ok, _} when map_get(source, Context) =:= ektoplazm -> ektoplazm_candidates();
         {ok, _} ->
             LocalResult = local_candidates(Context),
             Remote = erm_dj:catalog_tracks(),
@@ -54,6 +61,30 @@ candidates(Context) -> guarded(fun() ->
         Error -> Error
     end
 end).
+
+%% The Ektoplazm catalog and previously downloaded Ektoplazm releases are
+%% independent of the user's media directories. Keep legacy cache entries
+%% behind the same file and licence checks as normal mixed-library requests.
+ektoplazm_candidates() ->
+    Cached = case erm_dj:tracks() of {ok,Rows} -> index_tracks([],Rows); _ -> [] end,
+    case whereis(erm_dj_catalog) of
+        undefined when Cached =/= [] -> {ok,Cached};
+        undefined ->
+            case erm_dj_catalog:status() of
+                #{state:=disabled} -> {error,catalog_disabled};
+                #{state:=Reason} -> {error,{catalog_index,Reason}};
+                Error -> Error
+            end;
+        _ ->
+            case erm_dj_catalog:candidates() of
+                {ok,Remote} ->
+                    %% Prefer the managed catalog if a recording shares an ID.
+                    Ids = maps:from_keys([maps:get(id,T) || T <- Remote],true),
+                    first_candidates(Remote ++ [T || T <- Cached, not is_map_key(maps:get(id,T),Ids)]);
+                _ when Cached =/= [] -> {ok,Cached};
+                Error -> Error
+            end
+    end.
 
 %% Local search keeps its existing revision-based postings. The independent
 %% Ektoplazm catalog supplies metadata even without a running playlist.
@@ -88,7 +119,7 @@ legacy_candidates() ->
     end.
 
 %% With an empty local library, a first request can arrive while the new
-%% catalog has its first HTML page in flight. Wait in the matching worker;
+%% catalog is reading the starter or its first page. Wait in the matching worker;
 %% diagnostics and matches with any existing candidates return immediately.
 first_candidates([]) ->
     case whereis(erm_dj_catalog) of
@@ -100,13 +131,17 @@ first_candidates(Tracks) -> {ok,Tracks}.
 await_first_page(Deadline) ->
     case erm_dj_catalog:status() of
         #{candidates:=N} when N > 0 -> {ok,erm_dj:catalog_tracks()};
+        #{starter:=#{state:=State}} when State=:=pending; State=:=loading ->
+            wait_for_candidates(Deadline);
         #{last_error:=#{crawl:=Reason}} -> {error,{catalog_index,Reason}};
-        #{crawl_state:=indexing} ->
-            case erlang:monotonic_time(millisecond) < Deadline of
-                true -> timer:sleep(200),await_first_page(Deadline);
-                false -> {error,catalog_indexing}
-            end;
+        #{crawl_state:=indexing} -> wait_for_candidates(Deadline);
         _ -> {ok,[]}
+    end.
+
+wait_for_candidates(Deadline) ->
+    case erlang:monotonic_time(millisecond) < Deadline of
+        true -> timer:sleep(200),await_first_page(Deadline);
+        false -> {error,catalog_indexing}
     end.
 
 available_tracks(Cached) ->
@@ -158,7 +193,7 @@ catalogue_diagnostics(Tracks) ->
 match_diagnostics(Tracks, Context) ->
     BeforeTempo = [T || T <- Tracks, matches(T,maps:remove(tempo,Context))],
     BeforeGenre = [T || T <- Tracks, matches(T,maps:remove(tags,Context))],
-    (catalogue_diagnostics(Tracks))#{request => maps:with([artist,tags,tempo],Context),
+    (catalogue_diagnostics(Tracks))#{request => maps:with([source,artist,tags,tempo],Context),
         before_tempo => length(BeforeTempo),
         before_genre => length(BeforeGenre),
         bpm_tagged_before_tempo => length([T || T <- BeforeTempo,maps:is_key(bpm,T)]),
@@ -197,6 +232,7 @@ rank(Tracks, Context, Limit) ->
 %% A scalar BPM request allows a small musical neighbourhood. Explicit ranges
 %% are inclusive and exact. Unknown BPM never satisfies a tempo constraint.
 matches(T, C) ->
+    source_matches(maps:get(source,T,undefined),maps:get(source,C,undefined)) andalso
     artist_matches(T,maps:get(artist,C,undefined)) andalso
     tags_match(maps:get(tags,T,[]),maps:get(tags,C,[])) andalso
     tempo_matches(maps:get(bpm,T,undefined),maps:get(tempo,C,undefined)).
@@ -213,6 +249,11 @@ constrain(Tracks, Context, Recent) ->
             case Others of [] -> Matching; _ -> Others end;
         _ -> Fresh
     end.
+
+source_matches(_,undefined) -> true;
+source_matches(ektoplazm_catalog,ektoplazm) -> true;
+source_matches(ecdj,ektoplazm) -> true;
+source_matches(_,_) -> false.
 
 artist_matches(_, undefined) -> true;
 artist_matches(T, Artist) -> fold(maps:get(artist,T,<<>>)) =:= fold(Artist).
@@ -232,7 +273,7 @@ tempo_matches(B, Target) when is_number(B),is_number(Target) -> abs(B-Target) =<
 tempo_matches(_, _) -> false.
 
 rank_context(C, Recent) ->
-    Base = (maps:without([artist,tempo],C))#{recent_ids => lists:sublist(Recent,100)},
+    Base = (maps:without([source,artist,tempo],C))#{recent_ids => lists:sublist(Recent,100)},
     case maps:get(tempo,C,undefined) of
         #{min:=Min,max:=Max} -> Base#{target_bpm => round((Min+Max)/2)};
         B when is_number(B) -> Base#{target_bpm => round(B)};

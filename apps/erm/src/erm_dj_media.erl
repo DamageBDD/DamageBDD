@@ -33,13 +33,14 @@ fetch_track(Track, Opts, LimitBytes) when is_integer(LimitBytes), LimitBytes > 0
         {URL, Format} = track_source(Track, Opts),
         Limits = limits(Opts),
         Max = min(LimitBytes, maps:get(audio, Limits)),
+        HTTP = maps:with([http_progress], Opts),
         case maps:get(media_kind, Track) of
             full ->
-                Archive = require(erm_dj_http:get(URL, #{max_bytes => maps:get(archive, Limits),
+                Archive = require(erm_dj_http:get(URL, HTTP#{max_bytes => maps:get(archive, Limits),
                                                          timeout => 120000})),
                 extract_selected_track(Track, Archive, Limits, Max);
             preview ->
-                Data = require(erm_dj_http:get(URL, #{max_bytes => Max, timeout => 60000})),
+                Data = require(erm_dj_http:get(URL, HTTP#{max_bytes => Max, timeout => 60000})),
                 check(valid_audio(Format, Data), invalid_audio_signature),
                 {ok, Data}
         end

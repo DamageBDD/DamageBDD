@@ -8,13 +8,20 @@ reset()->
          {missing,false},{track,undefined},{entry,undefined},{voice_delay,0}]).
 set(K,V)->ets:insert(?MODULE,{K,V}),ok.
 get(K)->case ets:lookup(?MODULE,K) of [{_,V}]->V;_->undefined end.
+plan(<<"model request">>,#{intent_progress:=Notify})->
+    set(model_worker,self()),Notify(ecai),
+    receive
+        {model_plan,Reply} -> Reply;
+        try_ollama -> Notify(ollama),receive {model_plan,Reply} -> Reply end
+    end;
 plan(<<"slow",_/binary>>,O)->timer:sleep(500),plan(<<"ambient">>,O);
 plan(<<"pause">>,_)->{ok,#{action=>pause}};
 plan(<<"stop">>,_)->{ok,#{action=>stop}};
 plan(<<"bad">>,_)->{error,unclear_request};
 plan(T,_)->{ok,#{action=>select,context=>#{tags=>[T]}}}.
 recommend(C,Recent,N,Notify)->
-    Notify(scanning),R=recommend(C,Recent,N),Notify(matching),R.
+    Stage=case C of #{source:=ektoplazm}->catalog; _->scanning end,
+    Notify(Stage),R=recommend(C,Recent,N),Notify(matching),R.
 recommend(C,Recent,_)->
     timer:sleep(get(delay)),
     case get(missing) of

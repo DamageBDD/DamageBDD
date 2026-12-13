@@ -55,7 +55,7 @@ delayed_gtk_builds_real_player_tree() ->
     ?assertMatch(#{ui := waiting, last_ui_error := gtkgs_not_started}, erm_mpv:status()),
     start_gtk(),
     #{window := Window, last_ui_error := undefined} = ready(),
-    ?assertEqual(<<"ERM Media">>, gtkgs:read(Window, title)),
+    ?assertEqual(<<"ERM · Listen"/utf8>>, gtkgs:read(Window, title)),
     ?assertEqual(true, gtkgs:read(Window, shown)),
     ?assertMatch([_ | _], gtkgs:read(Window, children)).
 
@@ -92,7 +92,7 @@ gtk_restart_recovers_without_playback_commands() ->
 
 invalid_tree_rolls_back_and_recovers() ->
     Root = filename:join(os:getenv("ERM_MPV_UI_TEST_ROOT"), "invalid-layout"),
-    Path = filename:join([Root, "layouts", "player.term"]),
+    Path = filename:join([Root, "layouts", "listening_player.term"]),
     ok = filelib:ensure_dir(Path),
     ok = file:write_file(Path,
         "[{window,mpv_window,[],[{unsupported_widget,bad_child,[]}]}].\n"),

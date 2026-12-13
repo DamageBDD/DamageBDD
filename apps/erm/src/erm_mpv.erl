@@ -77,7 +77,9 @@
     last_ui_error = undefined,
     dj_status = #{},
     dj_action = undefined,
-    dj_poll = undefined
+    dj_poll = undefined,
+    catalog_poll = undefined,
+    dj_notice = undefined
 }).
 
 %%%===================================================================
@@ -163,7 +165,7 @@ handle_call(show, _From, State = #state{window = undefined}) ->
     {reply, ok, State#state{show_requested = true}};
 handle_call(show, _From, State) ->
     Reply = ui_config(mpv_window, [{show, true}]),
-    {reply, Reply, State#state{show_requested = true}};
+    {reply, Reply, poll_listening(State#state{show_requested = true})};
 handle_call(close, _From, State) ->
     _ = ui_config(mpv_window, [{show, false}]),
     {reply, ok, State#state{show_requested = false}};
@@ -218,7 +220,7 @@ handle_info(build_ui, State = #state{window = undefined}) ->
             _ = apply_mpv_theme(ReadyState#state.theme),
             _ = apply_layout(ReadyState#state.layout),
             _ = refresh_playlist(ReadyState),
-            {noreply, ReadyState};
+            {noreply, poll_listening(ReadyState)};
         {retry, Reason} ->
             {noreply, retry_ui(Reason, State)};
         {error, Reason} ->
@@ -260,7 +262,7 @@ handle_info(refresh_playlist, State0) ->
     State1 = refresh_mpv_status(State0),
     _ = refresh_playlist(State1),
     Timer = replace_timer(State1#state.refresh_timer, ?REFRESH_MS, refresh_playlist),
-    {noreply, poll_dj(State1#state{refresh_timer = Timer})};
+    {noreply, poll_listening(State1#state{refresh_timer = Timer})};
 handle_info({mpv, status, Status}, State) when is_map(Status) ->
     {noreply, apply_playback_status(Status, State)};
 handle_info({mpv, disconnected, Reason}, State) ->
@@ -298,26 +300,46 @@ handle_info({gtkgs, dj_auto_button, click, _Data, _Args}, State) ->
     {noreply, dj_action(enable, [not Enabled], State)};
 handle_info({dj_action_done, Token, Result}, State = #state{dj_action = {_, Ref, Token}}) ->
     demonitor_ref(Ref),
+    Next = State#state{dj_action = undefined},
     case Result of
-        {error, _} -> update_status("Could not complete that request. Please try again.");
-        _ -> ok
-    end,
-    {noreply, poll_dj(State#state{dj_action = undefined})};
+        {error, Reason} -> {noreply, dj_action_error(Reason, Next)};
+        _ -> {noreply, poll_listening(Next)}
+    end;
 handle_info({dj_status, Token, Status}, State = #state{dj_poll = {_, Ref, Token}}) ->
     demonitor_ref(Ref),
     Next = State#state{dj_poll = undefined},
     case Status of
         Map when is_map(Map) ->
-            refresh_dj_labels(Map, Next),
-            {noreply, Next#state{dj_status = Map}};
-        _ ->
-            update_status("DJ is unavailable. Please try again shortly."),
-            {noreply, Next}
+            %% Keep a submission error visible across idle polls. An external
+            %% request can also start a new session before the next UI action.
+            Prev = Next#state.dj_status,
+            Changed = maps:is_key(last_request, Prev) andalso
+                      maps:get(last_request, Map, undefined) =/= maps:get(last_request, Prev),
+            Visible = case maps:get(busy, Map, false) orelse Changed of
+                true -> Next#state{dj_notice = undefined};
+                false -> Next
+            end,
+            refresh_dj_labels(Map, Visible),
+            {noreply, Visible#state{dj_status = Map}};
+        _ when Next#state.dj_notice =:= undefined ->
+            update_status("Waiting for the DJ session to respond…"),
+            {noreply, Next};
+        _ -> {noreply, Next}
     end;
+handle_info({dj_catalog_status, Token, Status}, State = #state{catalog_poll = {_, Ref, Token}}) ->
+    demonitor_ref(Ref),
+    case State of
+        #state{layout = listening, show_requested = true, window = W} when W =/= undefined ->
+            Text = catalog_progress(Status),
+            _ = ui_config(dj_catalog_status, [{text, Text}, {show, Text =/= <<>>}]);
+        _ -> ok
+    end,
+    {noreply, State#state{catalog_poll = undefined}};
+handle_info({'DOWN', Ref, process, _, _}, State = #state{catalog_poll = {_, Ref, _}}) ->
+    {noreply, State#state{catalog_poll = undefined}};
 handle_info({'DOWN', Ref, process, _, Reason}, State = #state{dj_action = {_, Ref, _}}) ->
     ?LOG_WARNING("DJ UI action stopped: ~p", [Reason]),
-    update_status("Could not complete that request. Please try again."),
-    {noreply, State#state{dj_action = undefined}};
+    {noreply, dj_action_error(worker_stopped, State#state{dj_action = undefined})};
 handle_info({'DOWN', Ref, process, _, _}, State = #state{dj_poll = {_, Ref, _}}) ->
     {noreply, State#state{dj_poll = undefined}};
 handle_info({gtkgs, play_button, click, _Data, _Args}, State = #state{layout = listening}) ->
@@ -471,6 +493,7 @@ terminate(_Reason, State) ->
     demonitor_ipc(State#state.ipc_monitor),
     stop_ui_worker(State#state.dj_action),
     stop_ui_worker(State#state.dj_poll),
+    stop_ui_worker(State#state.catalog_poll),
     case State#state.window of
         undefined -> ok;
         _ -> best_effort(fun() -> gtkgs:destroy(mpv_window) end)
@@ -685,10 +708,18 @@ builtin_listening_tree() ->
                                         [{label, "Go"}, {min_width, 48}, {min_height, 48},
                                          {tooltip, "Send music request"}, {class, "dj-button"}]}
                                 ]},
-                            {label, status_label,
-                                [{text, "Tell me what you want to hear."}, {align, center},
-                                 {wrap, true}, {width_chars, 1}, {hexpand, true},
-                                 {class, "dj-status"}]},
+                            {frame, dj_feedback,
+                                [{orient, vertical}, {spacing, 4}, {hexpand, true}],
+                                [
+                                    {label, status_label,
+                                        [{text, "Tell me what you want to hear."}, {align, fill},
+                                         {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                         {class, "dj-status"}]},
+                                    {label, dj_catalog_status,
+                                        [{text, ""}, {show, false}, {align, fill},
+                                         {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                         {class, "dj-muted"}]}
+                                ]},
                             {frame, dj_volume,
                                 [{orient, horizontal}, {spacing, 10}, {hexpand, true}],
                                 [
@@ -1629,7 +1660,7 @@ submit_dj_request(State) ->
             case Text of
                 <<>> -> State;
                 _ when byte_size(Text) =< 2000 -> dj_action(request, [Text], State);
-                _ -> update_status("Please keep your request under 2,000 bytes."), State
+                _ -> dj_action_error(request_too_long, State)
             end;
         _ -> State
     end.
@@ -1651,11 +1682,27 @@ dj_action(Function, Args, State) ->
         next -> update_status("Choosing the next song…");
         _ -> ok
     end,
-    State#state{dj_action = {Pid, Ref, Token}, dj_poll = undefined}.
+    State#state{dj_action = {Pid, Ref, Token}, dj_poll = undefined, dj_notice = undefined}.
 
-poll_dj(State = #state{layout = listening, window = Window,
-                       dj_action = undefined, dj_poll = undefined})
+dj_action_error(Reason, State) ->
+    Message = case Reason of
+        not_a_user_session -> "Open the DJ in your desktop user session.";
+        erm_not_started -> "Start the ERM user service to use the DJ.";
+        busy -> "The DJ session is busy. Send the request again when it is ready.";
+        request_too_long -> "Please keep your request under 2,000 bytes.";
+        _ -> "Could not reach the DJ session. Check the ERM user service and try again."
+    end,
+    case State#state.layout of listening -> update_status(Message); _ -> ok end,
+    State#state{dj_notice = Message}.
+
+%% Poll independently. A slow catalog read must never delay a new request,
+%% its session phase, or MPV's playback controls.
+poll_listening(State = #state{layout = listening, window = Window, show_requested = true})
   when Window =/= undefined ->
+    poll_catalog(poll_dj(State));
+poll_listening(State) -> State.
+
+poll_dj(State = #state{dj_action = undefined, dj_poll = undefined}) ->
     Parent = self(),
     Token = make_ref(),
     {Pid, Ref} = spawn_monitor(fun() ->
@@ -1664,6 +1711,15 @@ poll_dj(State = #state{layout = listening, window = Window,
     State#state{dj_poll = {Pid, Ref, Token}};
 poll_dj(State) -> State.
 
+poll_catalog(State = #state{catalog_poll = undefined}) ->
+    Parent = self(),
+    Token = make_ref(),
+    {Pid, Ref} = spawn_monitor(fun() ->
+        Parent ! {dj_catalog_status, Token, safe_apply_quiet(erm_dj_catalog, status, [])}
+    end),
+    State#state{catalog_poll = {Pid, Ref, Token}};
+poll_catalog(State) -> State.
+
 stop_ui_worker(undefined) -> ok;
 stop_ui_worker({Pid, Ref, _Token}) ->
     demonitor_ref(Ref),
@@ -1671,14 +1727,22 @@ stop_ui_worker({Pid, Ref, _Token}) ->
     ok.
 
 refresh_dj_labels(_Status, #state{layout = Layout}) when Layout =/= listening -> ok;
-refresh_dj_labels(Status, _State) ->
+refresh_dj_labels(Status, State) ->
     Phase = maps:get(phase, Status, idle),
     Enabled = maps:get(enabled, Status, false) =:= true,
     Listening = Phase =:= listening,
     Transcribing = Phase =:= transcribing,
     Working = lists:member(Phase, [thinking, planning, matching, transcribing]),
     Message = maps:get(message, Status, default_dj_message(Phase)),
-    _ = update_status(display_text(Message, default_dj_message(Phase))),
+    _ = case State#state.dj_notice of
+        undefined ->
+            Queue = case {Phase, maps:get(queue, Status, [])} of
+                {playing, [#{title := Title} | _]} -> ["\nUp next · ", display_text(Title, "Untitled")];
+                _ -> []
+            end,
+            update_status([display_text(Message, default_dj_message(Phase)), Queue]);
+        Notice -> update_status(Notice)
+    end,
     _ = ui_config(dj_auto_button, [
         {label, case Enabled of true -> "Auto · On"; false -> "Auto · Off" end},
         {class, case Enabled of true -> "dj-pill dj-auto-on"; false -> "dj-pill" end}
@@ -1696,11 +1760,83 @@ refresh_dj_labels(Status, _State) ->
     _ = ui_config(dj_orbit, [{class, OrbitClass}]),
     %% MPV remains authoritative for play/pause. DJ phase only supplements its
     %% status while capturing or selecting; a failed request can leave music on.
-    case phase_label(Phase) of
-        undefined -> ok;
-        Label -> _ = ui_config(playback_detail, [{text, Label}])
+    Fallback = case {State#state.playback_state, Phase} of
+        {playing, _} -> "Playing";
+        {paused, _} -> "Paused";
+        {_, playing} -> "Playing";
+        {_, paused} -> "Paused";
+        _ -> case maps:is_key(connect, State#state.mpv_errors) of
+                 true -> "Waiting for MPV";
+                 false -> "Ready"
+             end
     end,
-    update_listening_track(Status).
+    _ = ui_config(playback_detail, [{text, listening_detail(Status, Fallback)}]),
+    update_listening_track(Status, State).
+
+catalog_progress(#{state := disabled}) -> <<"Ektoplazm catalog disabled in DJ settings.">>;
+catalog_progress(#{state := not_started}) -> <<"Ektoplazm catalog on standby.">>;
+catalog_progress({error, catalog_disabled}) -> <<"Ektoplazm catalog is stopped.">>;
+catalog_progress(#{indexed_tracks := Tracks} = Catalog) ->
+    Pages = maps:get(pages_done, Catalog, 0),
+    Crawl = case maps:get(crawl_state, Catalog, undefined) of
+        indexing -> case maps:is_key(crawl, maps:get(last_error, Catalog, #{})) of
+            true -> "Ektoplazm retry pending";
+            false -> "Indexing Ektoplazm"
+        end;
+        paused -> "Ektoplazm indexing paused";
+        _ -> "Ektoplazm"
+    end,
+    Summary = io_lib:format("~s · ~B tracks · ~B pages scanned", [Crawl, Tracks, Pages]),
+    Starter = case maps:get(starter, Catalog, #{}) of
+        #{state := loading, releases := N, total_releases := Total} ->
+            io_lib:format("Reading IPFS starter · ~B of ~B releases", [N, Total]);
+        #{state := loading} -> "Reading IPFS starter";
+        #{state := pending} -> "Waiting for IPFS starter";
+        #{state := retrying} -> "Retrying IPFS starter · check local Kubo";
+        _ -> []
+    end,
+    Jobs = maps:get(jobs, Catalog, []),
+    Audio = audio_progress(Jobs, maps:get(active_fetch, Catalog, undefined),
+                           maps:get(fetch_queue, Catalog, 0)),
+    Backup = case maps:get(car_export, Catalog, #{}) of
+        #{state := exporting, bytes := Bytes} ->
+            io_lib:format("Saving CAR · ~.1f MiB written", [Bytes / (1 bsl 20)]);
+        _ -> []
+    end,
+    Cache = case Catalog of
+        #{charged_bytes := Used, quota_bytes := Quota} when Used > 0 ->
+            io_lib:format("Cache ~.1f / ~B MiB", [Used / (1 bsl 20), Quota div (1 bsl 20)]);
+        _ -> []
+    end,
+    unicode:characters_to_binary(lists:join("  ·  ",
+        [Part || Part <- [Summary, Starter, Audio, Backup, Cache], Part =/= []]));
+catalog_progress({error, catalog_unavailable}) -> <<"Waiting for Ektoplazm catalog status…"/utf8>>;
+catalog_progress(_) -> <<>>.
+
+download_progress(#{kind := Kind, bytes := Bytes} = Fetch)
+  when (Kind =:= archive orelse Kind =:= preview), is_integer(Bytes), Bytes >= 0 ->
+    Label = case Kind of archive -> "Album download"; preview -> "Preview download" end,
+    case maps:get(total_bytes, Fetch, undefined) of
+        Total when is_integer(Total), Total > 0 ->
+            io_lib:format("~s ~.1f / ~.1f MiB", [Label, Bytes / (1 bsl 20), Total / (1 bsl 20)]);
+        _ -> io_lib:format("~s ~.1f MiB received", [Label, Bytes / (1 bsl 20)])
+    end;
+download_progress(_) -> "Fetching audio".
+
+audio_progress(Jobs, Fetch, Waiting) ->
+    Stage = case [S || {K,S} <- [{download,download_progress(Fetch)},{verify,"Checking cached audio"},
+                                 {commit,"Saving audio to IPFS"},{clean,"Cleaning audio cache"}],
+                        lists:member(K,Jobs)] of
+        [First | _] -> First;
+        [] -> []
+    end,
+    case {Stage, Waiting} of
+        {[], 0} -> [];
+        {[], 1} -> "1 audio fetch queued";
+        {[], _} -> io_lib:format("~B audio fetches queued", [Waiting]);
+        {_, 0} -> Stage;
+        _ -> io_lib:format("~s · ~B queued", [Stage, Waiting])
+    end.
 
 default_dj_message(listening) -> "Listening… tell me what you want to hear.";
 default_dj_message(transcribing) -> "Turning your words into a request…";
@@ -1712,15 +1848,30 @@ default_dj_message(paused) -> "Take your time.";
 default_dj_message(error) -> "I couldn't find a match. Try another artist, genre or tempo.";
 default_dj_message(_) -> "Tell me what you want to hear.".
 
-phase_label(listening) -> "Listening";
-phase_label(transcribing) -> "Heard you";
-phase_label(thinking) -> "Finding your sound";
-phase_label(planning) -> "Finding your sound";
-phase_label(matching) -> "Choosing music";
-phase_label(_) -> undefined.
+listening_detail(Status, Fallback) ->
+    case maps:get(stage, Status, maps:get(phase, Status, idle)) of
+        listening -> "Listening";
+        transcribing -> "Transcribing";
+        planning -> "Reading request";
+        ecai -> "ECAI";
+        ollama -> "Ollama";
+        scanning -> "Scanning library";
+        catalog -> "Reading catalog";
+        matching -> "Ranking tracks";
+        fetching -> "Fetching audio";
+        loading_player -> "Starting playback";
+        thinking -> "Finding music";
+        _ -> Fallback
+    end.
 
-update_listening_track(Status) ->
-    Current = maps:get(current, Status, undefined),
+update_listening_track(Status, State) ->
+    %% Keep the playing title visible while preparing its successor. With no
+    %% current playback, show the selected track during the first download.
+    Current = case maps:get(current, Status, undefined) of
+        undefined when State#state.playback_state =:= idle; State#state.playback_state =:= stopped ->
+            maps:get(preparing, Status, undefined);
+        T -> T
+    end,
     case Current of
         Map when is_map(Map), map_size(Map) > 0 ->
             Title = display_text(maps:get(title, Map, undefined), "Now playing"),
@@ -1734,9 +1885,13 @@ update_listening_track(Status) ->
             LicenseId = display_text(maps:get(id, License, undefined), ""),
             Detail = join_details(join_details(Genre, Bpm), LicenseId),
             set_listening_track(Title, Artist, Detail),
+            DefaultSource = case maps:get(source, Map, undefined) of
+                ektoplazm_catalog -> "Ektoplazm";
+                _ -> "Local music"
+            end,
             Attribution = unicode:characters_to_binary([
                 Artist, " — ", Title,
-                "\nSource: ", display_text(maps:get(source_url, Map, undefined), "Local music"),
+                "\nSource: ", display_text(maps:get(source_url, Map, undefined), DefaultSource),
                 "\nLicence: ", display_text(maps:get(id, License, undefined), "Not specified"),
                 "\n", display_text(maps:get(url, License, undefined), "")]),
             _ = ui_config(dj_artist, [{tooltip, Attribution}]),
@@ -1993,7 +2148,7 @@ share_current(_State) ->
 refresh_playlist(#state{window = undefined}) ->
     ok;
 refresh_playlist(State = #state{layout = listening}) ->
-    update_listening_track(State#state.dj_status),
+    update_listening_track(State#state.dj_status, State),
     ok;
 refresh_playlist(_State) ->
     Tracks =
@@ -2328,7 +2483,7 @@ refresh_mpv_status(State) ->
     end.
 
 apply_playback_status(Status, State) when is_map(Status) ->
-    update_playback_status(Status),
+    update_playback_status(Status, State),
     Path0 = map_value(
         [path, "path", <<"path">>, filename, "filename", <<"filename">>],
         Status,
@@ -2410,7 +2565,7 @@ normalize_loaded_path(Path, _Previous) when is_list(Path) ->
 normalize_loaded_path(Path, _Previous) ->
     to_text(Path).
 
-update_playback_status(Status) ->
+update_playback_status(Status, State) ->
     Percent = map_value(["percent-pos", <<"percent-pos">>, percent_pos], Status, undefined),
     Position = map_value(["time-pos", <<"time-pos">>, time_pos], Status, undefined),
     Duration = map_value([duration, "duration", <<"duration">>], Status, undefined),
@@ -2431,7 +2586,11 @@ update_playback_status(Status) ->
             {_, false} -> "Playing";
             _ -> "Connected"
         end,
-    _ = ui_config(playback_detail, [{text, Detail}]),
+    PlaybackDetail = case State#state.layout of
+        listening -> listening_detail(State#state.dj_status, Detail);
+        _ -> Detail
+    end,
+    _ = ui_config(playback_detail, [{text, PlaybackDetail}]),
     PlayLabel = case {Idle, Paused} of
         {true, _} -> "Play";
         {_, false} -> "Pause";
@@ -2573,7 +2732,11 @@ report_mpv_error(Function, Reason, State = #state{mpv_errors = Errors}) ->
         _Previous ->
             log_mpv_error(Function, Reason)
     end,
-    update_status(io_lib:format("MPV ~p failed: ~p", [Function, Summary])),
+    case {State#state.layout, Function} of
+        {listening, connect} ->
+            _ = ui_config(playback_detail, [{text, listening_detail(State#state.dj_status, "Waiting for MPV")}]);
+        _ -> update_status(io_lib:format("MPV ~p failed: ~p", [Function, Summary]))
+    end,
     State#state{mpv_errors = maps:put(Function, Summary, Errors)}.
 
 clear_mpv_error(Function, State = #state{mpv_errors = Errors}) ->

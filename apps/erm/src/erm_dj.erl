@@ -20,16 +20,17 @@ start()->
         Error -> Error
     end.
 maybe_start_catalog() ->
-    case {whereis(erm_dj_catalog),whereis(erm_sup),application:get_env(erm,dj,#{})} of
-        {undefined,Sup,#{catalog:=#{enabled:=Enabled}}}
-          when is_pid(Sup),(Enabled=:=true orelse Enabled=:=on_demand) ->
-            case supervisor:start_child(Sup,erm_dj_catalog:child_spec()) of
-                {ok,_}->ok;
-                {error,{already_started,_}}->ok;
-                {error,already_present}->supervisor:restart_child(Sup,erm_dj_catalog);
-                {error,R}->logger:warning("Ektoplazm index unavailable: ~p",[R])
+    %% Ordinary local/unsupervised DJ use still works without the optional
+    %% catalog. In a desktop release the catalog owns its startup policy.
+    case whereis(erm_dj_catalog) =:= undefined andalso is_pid(whereis(erm_sup))
+         andalso code:ensure_loaded(erm_dj_catalog) =:= {module,erm_dj_catalog} of
+        true ->
+            case erm_dj_catalog:start() of
+                {ok,_} -> ok;
+                {error,catalog_disabled} -> ok;
+                {error,Reason} -> logger:warning("Ektoplazm index unavailable: ~p",[Reason])
             end;
-        _ -> ok
+        false -> ok
     end.
 start_core()->
     case whereis(?MODULE) of

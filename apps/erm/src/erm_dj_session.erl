@@ -52,7 +52,7 @@ init(_)->{stop,invalid_dj_session_options}.
 initial(O)->#{opts=>O,enabled=>false,phase=>idle,
     message=><<"Ask for an artist, genre or tempo.">>,context=>#{},current=>undefined,
     queue=>[],prefetch=>undefined,preparing=>undefined,leased=>undefined,
-    recent=>[],last_request=><<>>,last_error=>undefined,job=>undefined,
+    recent=>[],last_request=><<>>,last_error=>undefined,job=>undefined,planner=>undefined,stage=>idle,
     socket=>undefined,entry=>undefined,ended=>#{},paused=>false,manual_pause=>false,eof_pending=>false}.
 
 handle_call(status,_,S)->{reply,public(S),S};
@@ -69,7 +69,7 @@ handle_call(listen,_,S)->
     S1=cancel_job(S),O=maps:get(opts,S1),Mod=module(voice_module,erm_dj_voice,S1),
     {reply,ok,launch(voice,fun(Ref,Parent)->
         Mod:capture(O,fun(Phase)->Parent!{voice_phase,Ref,Phase} end)
-    end,set_phase(listening,<<"Listening… say what you would like to hear.">>,S1),voice_timeout(O))};
+    end,set_phase(listening,<<"Listening… say what you would like to hear."/utf8>>,S1#{last_error=>undefined,planner=>undefined}),voice_timeout(O))};
 handle_call(cancel_listen,_,S=#{job:=#{kind:=voice}})->
     {reply,ok,idle_after_cancel(cancel_job(S))};
 handle_call(cancel_listen,_,S)->{reply,ok,S};
@@ -89,16 +89,26 @@ handle_cast(_,S)->{noreply,S}.
 handle_info({dj_result,Ref,Result},S=#{job:=#{ref:=Ref,kind:=K}})->
     {noreply,accept(K,Result,finish_job(S))};
 handle_info({voice_phase,Ref,Phase},S=#{job:=#{ref:=Ref,kind:=voice}})->
-    Message=case Phase of transcribing-><<"Understanding your request…">>;_-><<"Listening…">> end,
+    Message=case Phase of transcribing-><<"Transcribing your request…"/utf8>>;_-><<"Listening…"/utf8>> end,
     {noreply,set_phase(case Phase of transcribing->transcribing;_->listening end,Message,S)};
-handle_info({match_phase,Ref,Phase},S=#{job:=#{ref:=Ref,kind:=match}})->
-    Message=case Phase of
-        scanning-><<"Checking your music library…">>;
-        _-><<"Choosing the next track…">>
+handle_info({intent_phase,Ref,Backend},S=#{job:=#{ref:=Ref,kind:=plan}})
+  when Backend=:=ecai; Backend=:=ollama ->
+    Message=case Backend of
+        ecai -> <<"Interpreting your request with ECAI…"/utf8>>;
+        ollama -> <<"Interpreting your request with Ollama…"/utf8>>
     end,
-    {noreply,set_phase(thinking,Message,S#{match_stage=>Phase})};
-handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=match},match_stage:=scanning})->
+    {noreply,working(Backend,Message,S#{planner=>Backend})};
+handle_info({match_phase,Ref,Stage},S=#{job:=#{ref:=Ref,kind:=match}})
+  when Stage=:=scanning; Stage=:=catalog; Stage=:=matching ->
+    {noreply,match_stage(Stage,S)};
+handle_info({player_start,Ref},S=#{job:=#{ref:=Ref,kind:=prepare}})->
+    {noreply,loading_player(S)};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=match},stage:=catalog})->
+    {noreply,failed(catalog_indexing,cancel_job(S))};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=match},stage:=scanning})->
     {noreply,failed(music_scan_timeout,cancel_job(S))};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=plan},planner:=B}) when B=:=ecai; B=:=ollama ->
+    {noreply,failed({intent_timeout,B},cancel_job(S))};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref}})->
     {noreply,failed(timeout,cancel_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon}})->
@@ -126,9 +136,11 @@ plan(T,S0)->
     BPM=case Current of #{bpm:=N} when is_number(N)->N;_->undefined end,
     PlanOpts=O#{context=>maps:get(context,S),current_bpm=>BPM},
     M=module(intent_module,erm_dj_intent,S),
-    launch(plan,fun(_,_) ->M:plan(T,PlanOpts) end,
-        set_phase(thinking,<<"Finding your sound…">>,S#{last_request=>T,last_error=>undefined}),
-        bounded(plan_timeout_ms,O,20000,1000,60000)).
+    launch(plan,fun(Ref,Parent) ->
+        Progress=fun(Backend)->Parent!{intent_phase,Ref,Backend},ok end,
+        M:plan(T,PlanOpts#{intent_progress=>Progress})
+    end,working(planning,<<"Reading your request…"/utf8>>,S#{last_request=>T,planner=>local,last_error=>undefined}),
+        bounded(plan_timeout_ms,O,60000,1000,60000)).
 choose(S0)->
     S=clear_queue(S0),
     M=module(match_module,erm_dj_match,S),C=maps:get(context,S),Recent=maps:get(recent,S),
@@ -139,8 +151,7 @@ choose(S0)->
             false->M:recommend(C,Recent,8)
         end
     end,
-        set_phase(thinking,<<"Checking your music library…">>,S#{enabled=>true,last_error=>undefined,
-            match_stage=>scanning,manual_pause=>false,eof_pending=>false}),
+        match_stage(scanning,S#{enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false}),
         bounded(match_timeout_ms,maps:get(opts,S),120000,1000,300000)).
 accept(plan,{ok,#{action:=select,context:=C}},S) when is_map(C)->choose(S#{context=>C});
 accept(plan,{ok,#{action:=volume}=A},S)->
@@ -207,16 +218,16 @@ prepare_next(T,S0) ->
     sync_protection(S),
     Player=module(player_module,erm_mpv_proc,S),
     Matcher=module(match_module,erm_dj_match,S),
-    {Message,Timeout}=case remote(T) of
-        true->{<<"Fetching the recommended track…">>,240000};
-        false->{<<"Preparing playback…">>,12000}
+    {Stage,Message,Timeout}=case remote(T) of
+        true->{fetching,track_message(<<"Preparing Ektoplazm audio">>,T),240000};
+        false->{preparing,track_message(<<"Preparing playback">>,T),12000}
     end,
-    launch(prepare,fun(_,_) ->
+    launch(prepare,fun(Ref,Parent) ->
         case prepare_track(T,Matcher) of
-            {ok,Prepared}->{Player:ensure_started(),Prepared};
+            {ok,Prepared}->Parent!{player_start,Ref},{Player:ensure_started(),Prepared};
             {error,Reason}->{fetch_error,Reason}
         end
-    end,set_phase(thinking,Message,S),Timeout).
+    end,working(Stage,Message,S),Timeout).
 
 prepare_track(#{source:=ektoplazm_catalog}=T,Matcher) -> Matcher:prepare(T);
 prepare_track(T,_) -> {ok,T}.
@@ -261,7 +272,7 @@ play(T,S)->
                 _->{error,playback_failed}
             end
         end
-    end,S#{entry=>undefined},15000).
+    end,loading_player(S#{entry=>undefined}),15000).
 resume_loaded(Player,T)->
     %% MPV retains its pause flag across loadfile, including keep-open EOF.
     %% This explicit selection owns the resume; a canceled generation cannot.
@@ -409,11 +420,36 @@ cancel_job(S=#{job:=undefined})->S;
 cancel_job(S=#{job:=#{pid:=Pid,kind:=voice}})->
     Pid!cancel,erlang:send_after(750,self(),{kill_worker,Pid}),finish_job(S);
 cancel_job(S=#{job:=#{pid:=Pid}})->exit(Pid,kill),finish_job(S).
-set_phase(P,M,S)->S#{phase=>P,message=>M}.
+set_phase(P,M,S)->S#{phase=>P,stage=>P,message=>M}.
+working(Stage,Message,S)->S#{phase=>thinking,stage=>Stage,message=>Message}.
+loading_player(S)->
+    working(loading_player,track_message(<<"Loading in MPV">>,maps:get(preparing,S)),S).
+track_message(Prefix,#{title:=Title}) when is_binary(Title),byte_size(Title)>0 ->
+    <<Prefix/binary," · "/utf8,Title/binary>>;
+track_message(Prefix,_) -> Prefix.
+match_stage(scanning,S)->working(scanning,<<"Checking your music library…"/utf8>>,S);
+match_stage(catalog,S)->working(catalog,<<"Checking the Ektoplazm catalog…"/utf8>>,S);
+match_stage(matching,S)->working(matching,<<"Ranking matching tracks…"/utf8>>,S).
 failed(R,S)->set_phase(error,error_message(R),(clear_queue(cancel_job(S)))#{enabled=>false,last_error=>R}).
+error_message({empty_library,#{request:=#{source:=ektoplazm}}})->
+    <<"The Ektoplazm catalog has no playable tracks yet. Check its indexing progress.">>;
+error_message({no_matching_tracks,#{request:=#{source:=ektoplazm}}})->
+    <<"No Ektoplazm tracks match those filters. Try a different artist, genre or tempo.">>;
 error_message({Kind,D}) when (Kind=:=empty_library orelse Kind=:=no_matching_tracks),is_map(D)->
     library_message(Kind,D);
 error_message(empty_library)-><<"No audio files were found. Check your configured music folders.">>;
+error_message(unsupported_request)-><<"Try a genre, artist, tempo, or 'play Ektoplazm tracks'.">>;
+error_message(unsupported_exclusion)-><<"Choose the artist or genre you want to hear. Exclusions are unsupported.">>;
+error_message(unclear_request)-><<"Specify a genre, artist, tempo, or music source.">>;
+error_message(invalid_dj_intent)-><<"The planner returned an unreadable DJ action. Try a genre, artist or tempo.">>;
+error_message(invalid_volume)-><<"Choose a volume from 0 to 100.">>;
+error_message(volume_out_of_range)->error_message(invalid_volume);
+error_message(invalid_tempo)-><<"Choose a tempo such as 110 BPM or 100 to 120 BPM.">>;
+error_message(tempo_out_of_range)-><<"Choose a tempo between 20 and 300 BPM.">>;
+error_message({intent_timeout,ecai})-><<"ECAI took too long to interpret the request. Check the model service.">>;
+error_message({intent_timeout,ollama})-><<"Ollama took too long to interpret the request. Check the model service.">>;
+error_message({intent_unavailable,Reason})->intent_error(Reason);
+error_message(intent_unavailable)-><<"The DJ language model is unavailable. Check the planner configuration.">>;
 error_message(no_matching_tracks)-><<"No indexed tracks match that artist, genre or tempo.">>;
 error_message(scan_cancelled)-><<"Your music library changed during scanning. Try the request again.">>;
 error_message(needs_tempo_reference)-><<"Choose a tempo first, such as 110 BPM, then ask for faster or slower.">>;
@@ -436,13 +472,43 @@ error_message(ecai_music_unavailable)-><<"The music matcher is unavailable. Chec
 error_message(no_matching_music)-><<"No matching music yet. Try another artist, genre or tempo.">>;
 error_message(no_speech)-><<"I did not hear a request. Try again or type it below.">>;
 error_message(timeout)-><<"That took too long. Please try again.">>;
+error_message(catalog_disabled)-><<"The Ektoplazm catalog is disabled. Enable it in the DJ settings.">>;
 error_message(catalog_indexing)-><<"The Ektoplazm catalog is still indexing its first playable releases.">>;
 error_message({catalog_index,_})-><<"The Ektoplazm index is unavailable. Check catalog status for the source error.">>;
+error_message({catalog_fetch,R}) when R=:=quota_exceeded; R=:=quota_exhausted ->
+    <<"The DJ audio quota cannot fit the selected recording. Check cache usage and the quota.">>;
+error_message({catalog_fetch,insufficient_free_space})->
+    <<"The playback disk has too little free space for this recording.">>;
+error_message({catalog_fetch,{ipfs_rpc,_}})->
+    <<"The DJ could not reach Kubo to prepare the recording. Check the configured IPFS API.">>;
 error_message({catalog_fetch,_})-><<"The catalog audio could not be prepared. Check DJ catalog status for the download or quota error.">>;
+error_message(player_unavailable)-><<"MPV is unavailable. Check the player service and try Play again.">>;
+error_message(playback_not_confirmed)-><<"MPV did not confirm the selected track. Check player status.">>;
 error_message(player_disconnected)-><<"Player disconnected. Press play to reconnect.">>;
 error_message(playback_changed)-><<"Playback changed outside the DJ. Auto DJ is off.">>;
 error_message({player_events,_})-><<"Could not connect to the player. Please try again.">>;
-error_message(_)-><<"Could not complete that request. Try again or type a request.">>.
+error_message(_)-><<"DJ request failed. See last_error in erm_dj_session:status().">>.
+intent_error({Backend,Reason}) when Backend=:=ecai; Backend=:=ollama ->
+    Name=case Backend of ecai-><<"ECAI">>; ollama-><<"Ollama">> end,
+    Detail=case Reason of
+        unavailable -> <<" is unavailable. Check the configured model service.">>;
+        timeout -> <<" took too long to interpret the request.">>;
+        busy -> <<" is busy. Try the request again shortly.">>;
+        model_unavailable -> <<" could not load the configured model. Check the model name and installation.">>;
+        model_required -> <<" needs a model selected in the DJ planner settings.">>;
+        insufficient_balance -> <<" reports insufficient balance for this inference request.">>;
+        pending -> <<" could not return a final result. Check the inference status before retrying.">>;
+        unauthorized -> <<" denied access. Check the service credentials.">>;
+        invalid_response -> <<" returned an unreadable answer to the DJ.">>;
+        invalid_configuration -> <<" needs a valid DJ planner configuration.">>;
+        _ -> <<" could not complete inference. Check the model service.">>
+    end,
+    <<Name/binary,Detail/binary>>;
+intent_error({ollama_http_status,404})-><<"Ollama could not find the configured model or chat endpoint. Check the DJ model name and endpoint.">>;
+intent_error({ollama_http_status,_})-><<"Ollama rejected the DJ request. Check the model service.">>;
+intent_error({ollama_request_failed,_})-><<"The DJ could not reach Ollama. Check the configured model service.">>;
+intent_error(invalid_ollama_response)-><<"Ollama returned an empty or unreadable response. Check the configured model.">>;
+intent_error(_)->error_message(intent_unavailable).
 library_message(Kind,D)->
     Scan=maps:get(scan,D,#{}),Request=maps:get(request,D,#{}),
     Local=maps:get(local_audio_tracks,D,0),
@@ -475,7 +541,12 @@ playback_phase(#{current:=T}) when is_map(T)->playing;
 playback_phase(_)->idle.
 public(S)->
     P=maps:get(phase,S),
-    #{phase=>P,state=>P,message=>maps:get(message,S),enabled=>maps:get(enabled,S),
+    Preparing=case maps:get(preparing,S) of
+        Track when is_map(Track)->maps:with([id,title,artist,source],Track);
+        _ -> undefined
+    end,
+    #{phase=>P,state=>P,stage=>maps:get(stage,S,P),planner=>maps:get(planner,S,undefined),
+      preparing=>Preparing,message=>maps:get(message,S),enabled=>maps:get(enabled,S),
       active=>maps:get(enabled,S),busy=>maps:get(job,S)=/=undefined,
       current=>maps:get(current,S),context=>maps:get(context,S),
       queue=>[maps:with([id,title,artist,tags,score,source],T) || T<-maps:get(queue,S)],

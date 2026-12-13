@@ -18,6 +18,20 @@ normal_and_tls_test() ->
         ?assert(is_list(proplists:get_value(cacerts,TLS)))
     after 1000 -> ?assert(false) end.
 
+http_byte_progress_test() ->
+    Caller=self(), Options=#{http_progress=>fun(Info)->Caller!{progress,Info} end},
+    ?assertEqual({ok,<<"abcdef">>},request(slow_progress,Options)),
+    ?assertEqual([{0,6},{4,6},{6,6},done],progress_events()),
+    ?assertEqual({ok,<<"abcdef">>},request(normal,Options)),
+    ?assertEqual([{0,undefined},{6,undefined},done],progress_events()),
+    ?assertEqual({error,size_limit_exceeded},request(declared_limit,Options)),
+    ?assertEqual([],progress_events()),
+    ?assertEqual({error,size_limit_exceeded},request(body_limit,Options)),
+    ?assertEqual([{0,undefined},done],progress_events()).
+
+progress_events() ->
+    receive {progress,Event}->[Event|progress_events()] after 0->[] end.
+
 actual_body_limit_test() ->
     ?assertEqual({error,size_limit_exceeded},request(body_limit,#{})),
     receive {chunk,4} -> ok after 1000 -> ?assert(false) end,

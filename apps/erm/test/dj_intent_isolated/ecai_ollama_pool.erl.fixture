@@ -1,0 +1,5 @@
+-module(ecai_ollama_pool).
+-export([generate_json/3]).
+generate_json(Role, Raw, Opts) ->
+    put(pool_call, {Role, Raw, Opts}),
+    get(pool_reply).

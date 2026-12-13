@@ -3,9 +3,9 @@
 %% before changing either filesystem, so an interrupted commit can be retried.
 -module(erm_dj_catalog).
 -behaviour(gen_server).
--export([child_spec/0, start_link/0, start_link/1, index/0, pause/0, refresh/0, release/1,
+-export([child_spec/0, start/0, start_link/0, start_link/1, index/0, pause/0, refresh/0, release/1,
          status/0, candidates/0, cached_ids/0, has_track/1, authorize/1, prepare/2, set_queue/1, set_queue/2,
-         scores/1, music_root/0]).
+         scores/1, music_root/0, export_starter/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -define(DB, erm_dj_catalog_db).
 -define(FLOOR, -(1 bsl 60)).
@@ -13,10 +13,54 @@
              releases = 0, indexed = 0, skipped = 0, pages_done = 0, cid = undefined,
              crawling = true, quota, cache = #{}, protected = #{}, journal = [],
              waiting = [], active = undefined, jobs = #{}, last = #{},
-             retry_at = #{}, min_free, available = undefined}).
+             retry_at = #{}, min_free, available = undefined,
+             starter = #{}, starter_audio = #{}, car_export = #{state=>idle},
+             last_fetch = undefined}).
 
 child_spec() -> #{id => ?MODULE, start => {?MODULE,start_link,[]}, restart => permanent,
                   shutdown => 10000, type => worker, modules => [?MODULE]}.
+%% The public entry point owns the worker under erm_sup. Inspecting status
+%% does not start the crawler or depend on an open desktop window.
+start() ->
+    case startup_state() of
+        #{state:=running,pid:=Pid} -> {ok,Pid};
+        #{state:=not_started} ->
+            case supervisor:start_child(erm_sup,child_spec()) of
+                {error,{already_started,Pid}} -> {ok,Pid};
+                {error,already_present} ->
+                    case supervisor:restart_child(erm_sup,?MODULE) of
+                        {error,running} -> case whereis(?MODULE) of
+                            undefined->{error,catalog_unavailable}; Pid->{ok,Pid} end;
+                        R -> R
+                    end;
+                R -> R
+            end;
+        #{state:=disabled} -> {error,catalog_disabled};
+        #{state:=Reason} -> {error,Reason}
+    end.
+
+startup_state() ->
+    DJ=application:get_env(erm,dj,#{}),
+    Catalog=maps:get(catalog,DJ,#{}),
+    Mode=maps:get(enabled,Catalog,on_demand),
+    DM=application:get_env(erm,display_manager,#{}),
+    Session=case DM of L when is_list(L)->proplists:get_value(mode,L,user);
+                       M when is_map(M)->maps:get(mode,M,user); _->user end,
+    Worker=whereis(?MODULE),
+    State=case {Session,Worker,Mode,whereis(erm_sup)} of
+        {greeter,_,_,_}->not_a_user_session;
+        {session_host,_,_,_}->not_a_user_session;
+        {_,Pid,_,_} when is_pid(Pid)->running;
+        {_,_,false,_}->disabled;
+        {_,_,_,undefined}->erm_not_started;
+        {_,_,V,_} when V=:=true; V=:=on_demand->not_started;
+        _->disabled
+    end,
+    case State of
+        running -> #{state=>State,enabled=>Mode,pid=>Worker};
+        _ -> #{state=>State,enabled=>Mode}
+    end.
+
 start_link() ->
     DJ = application:get_env(erm,dj,#{}),
     start_link(maps:merge(maps:without([catalog],DJ),maps:get(catalog,DJ,#{}))).
@@ -25,7 +69,12 @@ index() -> call(index).
 pause() -> call(pause).
 release(Id) -> call({release,Id}).
 refresh() -> call(refresh).
-status() -> call(status).
+status() ->
+    case whereis(?MODULE) of
+        undefined -> startup_state();
+        _ -> call(status)
+    end.
+export_starter(Path) -> call({export_starter,Path}).
 music_root() ->
     case call(backend) of {ok,Mod,Opts} -> Mod:music_root(Opts); E -> E end.
 candidates() ->
@@ -61,13 +110,23 @@ init(O) ->
     ok = file:change_mode(filename:join(DbDir,"catalog.dets"),8#600),
     Headroom=maps:get(min_free_bytes,O,512 bsl 20),
     true=is_integer(Headroom) andalso Headroom>=0,
-    S0 = #st{opts=Opts,min_free=Headroom,provider=P,media=maps:get(media_module,O,erm_dj_media),
+    Root=starter_root(O),
+    %% Old snapshot-only rows cannot authorize audio after an operator
+    %% changes roots or disables the starter. Live rows have an untagged CID.
+    case dets:lookup(?DB,starter_snapshot) of
+        [{starter_snapshot,1,Root,_,_}] when Root=/=false -> ok;
+        [] -> ok;
+        _ -> ok=dets:delete(?DB,starter_snapshot), ok=dets:sync(?DB)
+    end,
+    _=dets:select_delete(?DB,[{{{release,'_'},'_',{starter,'$1','_'}},
+                              [{'=/=','$1',{const,Root}}],[true]}]),
+    S0 = #st{opts=Opts,starter=initial_starter(Root),min_free=Headroom,provider=P,media=maps:get(media_module,O,erm_dj_media),
              ipfs=maps:get(ipfs_module,O,erm_dj_ipfs), quota=positive(quota_bytes,O,4 bsl 30),
              dir=filename:join([Data,"audio","ektoplazm"]),
              tracks=ets:new(catalog_tracks,[set]), dirty=ets:new(catalog_dirty,[ordered_set]),
              pages=P:catalog_seeds(), crawling=maps:get(autostart,O,true)},
     S = dets:foldl(fun restore/2,S0,?DB),
-    self() ! crawl, self() ! publish, self() ! disk_check, self() ! dispatch,
+    self() ! starter, self() ! crawl, self() ! publish, self() ! disk_check, self() ! dispatch,
     {ok,S}.
 
 default_dir() ->
@@ -75,6 +134,17 @@ default_dir() ->
                    "erm","ecdj"]).
 positive(K,M,Default) ->
     case maps:get(K,M,Default) of N when is_integer(N),N>0 -> N; _ -> error({invalid_option,K}) end.
+starter_root(O) ->
+    case maps:get(starter_root,O,default) of
+        default -> erm_dj_starter:root();
+        false -> false;
+        V when is_binary(V); is_list(V) -> unicode:characters_to_binary(V)
+    end.
+initial_starter(false) -> #{state=>disabled,root=>false};
+initial_starter(Root) -> #{state=>pending,root=>Root,releases=>0,tracks=>0,recordings=>0}.
+restore({starter_snapshot,1,Root,Stats,Refs},S=#st{starter=#{root:=Root}}) when Root=/=false ->
+    S#st{starter=Stats#{root=>Root,state=>ready,loaded_from=>dets},starter_audio=Refs};
+restore({{release,Id},R,{starter,_,Published}},S) -> restore({{release,Id},R,Published},S);
 restore({{release,Id},R,Published},S) ->
     insert_tracks(R,S),
     case Published of dirty -> ets:insert(S#st.dirty,{Id}); _ -> ok end,
@@ -104,7 +174,8 @@ descriptor(R,T,Opts) ->
     end.
 
 handle_call(status,_,S) ->
-    {reply,#{releases=>S#st.releases,indexed_tracks=>S#st.indexed,
+    {reply,#{state=>running,starter=>S#st.starter,car_export=>S#st.car_export,
+             active_fetch=>active_fetch(S),last_fetch=>S#st.last_fetch,releases=>S#st.releases,indexed_tracks=>S#st.indexed,
              candidates=>ets:info(S#st.tracks,size),pages_done=>S#st.pages_done,
              crawl_state=>crawl_state(S),pages_pending=>length(S#st.pages),skipped=>S#st.skipped,
              pending_metadata=>ets:info(S#st.dirty,size),catalog_cid=>S#st.cid,
@@ -121,10 +192,14 @@ handle_call({authorize,Id,Hash,Cid},_,S) ->
     {reply,case Allowed of true->ok; false->{error,metadata_changed} end,S};
 handle_call(cached_ids,_,S) -> {reply,{ok,maps:keys(S#st.cache)},S};
 handle_call(backend,_,S) -> {reply,{ok,S#st.ipfs,S#st.opts},S};
+handle_call({export_starter,_},_,S=#st{starter=#{root:=false}}) -> {reply,{error,starter_disabled},S};
+handle_call({export_starter,_},_,S) when is_map_key(car_export,S#st.jobs) -> {reply,{error,busy},S};
+handle_call({export_starter,Path},_,S) when is_binary(Path); is_list(Path) ->
+    {reply,ok,car_export(Path,S)};
 handle_call(pause,_,S) -> {reply,ok,S#st{crawling=false}};
 handle_call({release,Id},_,S) ->
     case dets:lookup(?DB,{release,Id}) of
-        [{{release,Id},R,Cid}] -> {reply,{ok,R#{metadata_cid=>Cid}},S};
+        [{{release,Id},R,Tag}] -> {reply,{ok,R#{metadata_cid=>published(Tag)}},S};
         [] -> {reply,{error,unknown_release},S}
     end;
 handle_call(index,_,S) -> self() ! crawl, {reply,ok,S#st{crawling=true}};
@@ -178,6 +253,27 @@ enqueue(Id,Score,From,S) ->
         false -> {reply,{error,fetch_queue_full},S}
     end.
 
+handle_info({audio_progress,Pid,_,done}, S=#st{jobs=#{download:={Pid,_}},active=A}) ->
+    {noreply,S#st{active=maps:remove(transfer,A)}};
+handle_info({audio_progress,Pid,Kind,{N,Total}}, S=#st{jobs=#{download:={Pid,_}},active=A})
+  when (Kind=:=archive orelse Kind=:=preview), is_integer(N), N>=0,
+       (Total=:=undefined orelse (is_integer(Total) andalso Total>=0)) ->
+    {noreply,S#st{active=A#{transfer=>#{kind=>Kind,bytes=>N,total_bytes=>Total}}}};
+handle_info({car_progress,Pid,Bytes},S=#st{jobs=#{car_export:={Pid,_}}}) when is_integer(Bytes),Bytes>=0 ->
+    {noreply,S#st{car_export=(S#st.car_export)#{bytes=>Bytes}}};
+handle_info(configured_car,S) -> {noreply,configured_car(S)};
+handle_info(starter,S=#st{starter=#{state:=ready}}) ->
+    {noreply,configured_car(S)};
+handle_info(starter,S=#st{starter=#{state:=Phase,root:=Root}})
+  when Phase=:=pending; Phase=:=retrying ->
+    Mod=maps:get(starter_module,S#st.opts,erm_dj_starter), Parent=self(),
+    Progress=fun(M) -> Parent!{starter_progress,self(),M}, ok end,
+    Opts=(S#st.opts)#{starter_root=>Root,starter_progress=>Progress},
+    {noreply,worker(starter,fun()->Mod:load(Root,Opts) end,
+                    S#st{starter=(initial_starter(Root))#{state=>loading}})};
+handle_info({starter_progress,Pid,M},S=#st{jobs=#{starter:={Pid,_}}}) when is_map(M) ->
+    Info=maps:with([pin,releases,total_releases,tracks,recordings],M),
+    {noreply,S#st{starter=maps:merge(S#st.starter,Info)}};
 handle_info(crawl,S=#st{crawling=true,pages=[_|_]}) when not is_map_key(crawl,S#st.jobs) ->
     Now=erlang:monotonic_time(millisecond),
     Ready=[U || U<-S#st.pages, maps:get(U,S#st.retry_at,Now)=<Now],
@@ -195,7 +291,8 @@ handle_info(publish,S) when not is_map_key(publish,S#st.jobs) ->
         {'$end_of_table',_} -> {noreply,S};
         {_,T} when T>Now -> {noreply,S};
         {Id,_} ->
-            [{{release,Id},R,dirty}]=dets:lookup(?DB,{release,Id}),
+            [{{release,Id},R,Tag}]=dets:lookup(?DB,{release,Id}),
+            dirty=published(Tag),
             IP=S#st.ipfs, O=S#st.opts,
             F=fun()->case IP:put_metadata(R,O) of
                 {ok,Cid}->case IP:catalog_root(O) of
@@ -231,6 +328,43 @@ worker(K,F,S) when not is_map_key(K,S#st.jobs) ->
     S#st{jobs=(S#st.jobs)#{K=>{Pid,Mon}}};
 worker(_,_,S) -> S.
 
+configured_car(S) ->
+    case maps:get(starter_car_path,S#st.opts,undefined) of
+        undefined -> S;
+        Path when is_map_key(car_export,S#st.jobs) ->
+            case maps:get(path,S#st.car_export) of
+                Path -> ok;
+                _ -> later(configured_car,1000)
+            end,
+            S;
+        Path -> car_export(Path,S)
+    end.
+car_export(Path,S) ->
+    #{root:=Root}=S#st.starter, Parent=self(),
+    Progress=fun(Bytes) -> Parent!{car_progress,self(),Bytes}, ok end,
+    O=(S#st.opts)#{car_progress=>Progress},
+    worker(car_export,fun()->erm_dj_car:ensure(Root,Path,O) end,
+           S#st{car_export=#{state=>exporting,root=>Root,path=>Path,bytes=>0}}).
+
+finished(starter,{ok,#{releases:=Rs,audio:=Refs}=Loaded},S) ->
+    #{root:=Root}=S#st.starter,
+    S1=lists:foldl(fun(R,A)->add_starter_release(R,Root,A) end,S,Rs),
+    Info=maps:merge(maps:with([pin],Loaded),#{root=>Root,state=>ready,loaded_from=>ipfs,releases=>length(Rs),
+                    total_releases=>length(Rs),tracks=>lists:sum([length(maps:get(tracks,R)) || R<-Rs]),
+                    recordings=>map_size(Refs)}),
+    %% The durable completion marker follows all release writes. Replaying
+    %% after interruption is harmless and never overwrites newer site data.
+    ok=dets:sync(?DB), save({starter_snapshot,1,Root,Info,Refs}),
+    self() ! publish, self() ! dispatch,
+    configured_car(clear_error(starter,S1#st{starter=Info,starter_audio=Refs}));
+finished(starter,{error,Why},S) ->
+    Delay=retry_ms(S), later(starter,Delay),
+    St=(S#st.starter)#{state=>retrying,error=>Why,retry_ms=>Delay},
+    record_error(starter,Why,S#st{starter=St});
+finished(starter,_,S) -> finished(starter,{error,invalid_snapshot},S);
+finished(car_export,{ok,Info},S) -> clear_error(car_export,S#st{car_export=Info#{state=>ready}});
+finished(car_export,{error,R},S) ->
+    record_error(car_export,R,S#st{car_export=(S#st.car_export)#{state=>error,error=>R}});
 finished(crawl,{URL,{ok,#{releases:=Rs,next:=Next,skipped:=Skipped}}},S) ->
     Tail=lists:delete(URL,S#st.pages),
     S1=lists:foldl(fun index_release/2,S,Rs),
@@ -248,9 +382,9 @@ finished(crawl,{URL,{ok,#{releases:=Rs,next:=Next,skipped:=Skipped}}},S) ->
     self() ! publish, self() ! dispatch, later(crawl,positive(page_interval_ms,S#st.opts,3000)), clear_error(crawl,S2);
 finished(publish,{ok,Id,V,Cid,Root},S) ->
     case dets:lookup(?DB,{release,Id}) of
-        [{{release,Id},R,dirty}] ->
-            case revision(R)=:=V of
-                true -> ok=dets:insert(?DB,{{release,Id},R,Cid}), ets:delete(S#st.dirty,Id);
+        [{{release,Id},R,Tag}] ->
+            case revision(R)=:=V andalso published(Tag)=:=dirty of
+                true -> ok=dets:insert(?DB,{{release,Id},R,set_published(Tag,Cid)}), ets:delete(S#st.dirty,Id);
                 false -> ok
             end;
         _ -> ok
@@ -274,7 +408,8 @@ finished(verify,ok,S=#st{active=#{id:=Id}}) ->
     case current(S) of
         true -> E1=E#{last_used=>erlang:system_time(microsecond),score=>active_score(S)},
                 save({{cache,Id},E1}),
-                reply_ready(maps:get(track,E),S#st{cache=(S#st.cache)#{Id=>E1}});
+                reply_ready(maps:get(track,E),S#st{cache=(S#st.cache)#{Id=>E1},
+                        active=(S#st.active)#{audio_source=>cache}});
         false -> finish_audio({error,metadata_changed},S)
     end;
 finished(verify,_,S=#st{active=#{id:=Id}}) ->
@@ -282,8 +417,11 @@ finished(verify,_,S=#st{active=#{id:=Id}}) ->
     %% idle cleanup removes the broken copy before the next acquisition.
     Entry=(maps:get(Id,S#st.cache))#{version=>invalid},
     save({{cache,Id},Entry}), retry_cached(S#st{cache=(S#st.cache)#{Id=>Entry}});
-finished(download,{ok,Bin,Free},S) when is_binary(Bin),byte_size(Bin)>0 ->
-    case current(S) of true->admit(Bin,Free,S#st{available=Free}); false->finish_audio({error,metadata_changed},S) end;
+finished(download,{ok,Bin,Free,Source},S) when is_binary(Bin),byte_size(Bin)>0 ->
+    case current(S) of
+        true -> admit(Bin,Free,S#st{available=Free,active=(S#st.active)#{audio_source=>Source}});
+        false -> finish_audio({error,metadata_changed},S)
+    end;
 finished(commit,{ok,T,Charge},S=#st{active=#{id:=Id,descriptor:=D}}) ->
     case current(S) of
         true ->
@@ -307,8 +445,23 @@ finished(K,_,S) when K=:=crawl; K=:=publish ->
 finished(clean,_,S) -> finished(clean,{error,invalid_backend_reply},S);
 finished(_,_,S) -> finish_audio({error,invalid_backend_reply},S).
 
+published({starter,_,Value}) -> Value;
+published(Value) -> Value.
+set_published({starter,Root,_},V) -> {starter,Root,V};
+set_published(_,V) -> V.
+
+add_starter_release(R=#{id:=Id,tracks:=Ts},Root,S) ->
+    case dets:member(?DB,{release,Id}) of
+        true -> S;
+        false ->
+            ok=dets:insert(?DB,{{release,Id},R,{starter,Root,dirty}}),
+            ets:insert(S#st.dirty,{Id}), insert_tracks(R,S),
+            S#st{releases=S#st.releases+1,indexed=S#st.indexed+length(Ts)}
+    end.
 index_release(R=#{id:=Id,tracks:=Ts},S) ->
     case dets:lookup(?DB,{release,Id}) of
+        [{{release,Id},R,{starter,_,Value}}] ->
+            ok=dets:insert(?DB,{{release,Id},R,Value}), S;
         [{{release,Id},R,_}] -> S;
         Old ->
             {OldN,Delta}=case Old of
@@ -408,6 +561,9 @@ retry_cached(S=#st{active=#{id:=Id}}) ->
         false -> download(S)
     end.
 
+active_fetch(#st{active=#{transfer:=Transfer},jobs=#{download:=_}}) -> Transfer;
+active_fetch(_) -> undefined.
+
 download(S=#st{active=#{id:=Id,descriptor:=D}}) ->
     M=S#st.media,O=S#st.opts,
     %% Avoid fetching an album if even the smallest admissible track cannot
@@ -422,14 +578,30 @@ download(S=#st{active=#{id:=Id,descriptor:=D}}) ->
     case Limit>0 of
         true ->
             Headroom=S#st.min_free, Dir=S#st.dir,
+            Ref=maps:get(Id,S#st.starter_audio,undefined),Root=maps:get(root,S#st.starter),
+            Catalog=self(),
             worker(download,fun()->
-                case M:fetch_track(D,O,Limit) of
-                    {ok,Bin} -> case free_bytes(Headroom,Dir) of
-                        {ok,Free} -> {ok,Bin,Free}; E -> E end;
+                Worker=self(),
+                Kind=case maps:get(media_kind,D) of full->archive; preview->preview end,
+                Notify=fun(Event)->Catalog!{audio_progress,Worker,Kind,Event} end,
+                case fetch_audio(Ref,D,Limit,O#{starter_root=>Root,http_progress=>Notify},M) of
+                    {ok,Bin,Source} -> case free_bytes(Headroom,Dir) of
+                        {ok,Free} -> {ok,Bin,Free,Source}; E -> E end;
                     E -> E
                 end
             end,S);
         false -> finish_audio({error,quota_exceeded},S)
+    end.
+
+fetch_audio(undefined,D,Limit,O,M) ->
+    case M:fetch_track(D,O,Limit) of {ok,Bin}->{ok,Bin,ektoplazm}; E->E end;
+fetch_audio(Ref,D,Limit,O,M) ->
+    Starter=maps:get(starter_module,O,erm_dj_starter),
+    case Starter:audio(D,Ref,Limit,O) of
+        {ok,Bin} when byte_size(Bin)=<Limit -> {ok,Bin,starter_ipfs};
+        {ok,_} -> {error,quota_exceeded};
+        {error,starter_audio_too_large} -> {error,quota_exceeded};
+        {error,_} -> fetch_audio(undefined,D,Limit,O,M)
     end.
 
 audio_limit(Budget,Max) -> audio_limit(Budget,0,Max).
@@ -510,7 +682,9 @@ forget(Ids,C) ->
     lists:foldl(fun(I,A)->ok=dets:delete(?DB,{cache,I}), maps:remove(I,A) end,C,Ids).
 active_score(S) -> maps:get(score,S#st.active).
 current(#st{active=#{id:=Id,descriptor:=D},tracks=Tracks}) -> ets:lookup(Tracks,Id)=:=[{Id,D}].
-reply_ready(T,S) -> finish_audio({ok,T},clear_error(audio,S)).
+reply_ready(T,S) ->
+    Last=(maps:with([id,title,ipfs_cid,bytes],T))#{source=>maps:get(audio_source,S#st.active)},
+    finish_audio({ok,T},clear_error(audio,S#st{last_fetch=Last})).
 finish_audio(R,S) ->
     reply_all(maps:get(from,S#st.active),R), self() ! dispatch,
     S1=S#st{active=undefined},

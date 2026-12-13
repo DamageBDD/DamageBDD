@@ -2,7 +2,8 @@
 %% Only a release's own entry and explicit licensing paragraph are trusted.
 -module(erm_dj_ektoplazm).
 -export([discover/0, discover/1, parse_discovery/1, fetch_release/1, parse_release/2,
-         catalog_seeds/0, catalog_page/1, parse_catalog_page/2, media_url/2]).
+         catalog_seeds/0, catalog_page/1, parse_catalog_page/2, media_url/2,
+         release_url/1, parse_license/1]).
 
 -define(LISTING, <<"https://ektoplazm.com/free-music">>).
 -define(MAX_HTML, 2097152).

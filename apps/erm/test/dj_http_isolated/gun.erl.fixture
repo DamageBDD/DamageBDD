@@ -31,6 +31,8 @@ loop(Owner, Report, Scenario, Stream, Chunks) ->
         close -> Report!closed, ok
     end.
 send_chunk(_,_,_,[]) -> [];
+send_chunk(O,R,S,[{delay,Ms,B}|Rest]) ->
+    timer:sleep(Ms), send_chunk(O,R,S,[B|Rest]);
 send_chunk(O,R,S,[B|Rest]) ->
     R!{chunk,byte_size(B)},
     Fin=case Rest of []->fin; _->nofin end,
@@ -41,6 +43,8 @@ response(file_server) ->
     {302,[{<<"location">>,<<"https://ziggurat.ektoplazm.com/files/Some Album - MP3.zip?md5=test&expires=123">>}],[]};
 response(wrong_file) ->
     {302,[{<<"location">>,<<"https://ziggurat.ektoplazm.com/files/other.zip">>}],[]};
+response(slow_progress) ->
+    {200,[{<<"content-length">>,<<"6">>}],[<<"ab">>,{delay,300,<<"cd">>},<<"ef">>]};
 response(normal) -> {200,[],[<<"abc">>,<<"def">>]};
 response(body_limit) -> {200,[],[<<"abcd">>,<<"efgh">>,<<"ijkl">>]};
 response(declared_limit) -> {200,[{<<"content-length">>,<<"999">>}],[<<"a">>]};

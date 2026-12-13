@@ -47,7 +47,27 @@ local_index_and_remote_catalog_recommendations_test() ->
         ?assertMatch({ok,[#{source:=ektoplazm_catalog,id:=Goa}]},
                      erm_dj_match:recommend(#{tags=>[<<"goa">>]},[],8)),
         ?assertEqual(Generation,maps:get(generation,erm_music_index:status())),
-        ?assertEqual(0,?F:count({fetch,Goa}))
+        ?assertEqual(0,?F:count({fetch,Goa})),
+        %% A source request must beat a conflicting preference for a local file.
+        ok=erm_dj:set_policy(#{seed_ids=>[LocalId]}),
+        ?assertMatch({ok,[#{id:=LocalId}]},erm_dj_match:recommend(#{},[],1)),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        ?F:toggle(hold_fetch,true),
+        ok=erm_dj_session:request(<<"play ektoplasm tracks">>),
+        try
+            until(fun()->
+                case erm_dj_session:status() of
+                    #{stage:=fetching,busy:=true,preparing:=#{title:=Title,source:=ektoplazm_catalog}}
+                        when byte_size(Title)>0 -> true;
+                    _ -> false
+                end
+            end)
+        after ?F:toggle(hold_fetch,false) end,
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{context:=#{source:=ektoplazm},current:=#{source:=ektoplazm_catalog},queue:=Queue}=
+            erm_dj_session:status(),
+        ?assertMatch([_|_],Queue),
+        ?assert(lists:all(fun(T)->maps:get(source,T)=:=ektoplazm_catalog end,Queue))
     end).
 
 with_catalog(Fun) ->
@@ -67,7 +87,7 @@ with_catalog(Fun) ->
         {ok,_}=erm_dj:start_link(Opts),
         {ok,_}=erm_music_index:start_link(),
         {ok,_}=erm_dj_catalog:start_link(Opts#{provider_module=>?F,media_module=>?F,
-            ipfs_module=>?F,page_interval_ms=>2}),
+            ipfs_module=>?F,starter_root=>false,page_interval_ms=>2}),
         until(fun()->length(erm_dj:catalog_tracks())=:=3 end),
         Fun(Root)
     after

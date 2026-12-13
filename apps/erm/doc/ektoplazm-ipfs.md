@@ -1,6 +1,6 @@
 # Ektoplazm in ERM Auto DJ
 
-Open the DJ with `erm dj`, or call `erm_dj:start().` from the user ERM shell. With the stock configuration this starts a supervised metadata crawl. The first pass samples ambient, Goa, techno, darkpsy and psy-dub, then follows the main free-music listing to its last page. Duplicate releases from different listings share a single catalog entry. A saved cursor resumes the crawl after restart.
+Open the DJ with `erm dj`, or call `erm_dj:start().` from the user ERM shell. With the stock configuration this starts the catalog under the user supervisor. It loads the known starter root through local Kubo and crawls live metadata independently. The first pass samples ambient, Goa, techno, darkpsy and psy-dub, then follows the main free-music listing to its last page. Duplicate releases from different listings share a single catalog entry. A saved cursor resumes the crawl after restart.
 
 The DJ reads local and manually cached candidates from the existing `erm_music_index` and combines them with the Ektoplazm catalog for ranking. Crawling an Ektoplazm page leaves the local index generation unchanged. IPFS publication uses the Ektoplazm catalog only. It applies the existing artist, genre, tempo, policy and feedback filters. The ECAI backend or the standalone ERM ranker scores matches. Ties rotate across styles. Asking for recommendations only reads metadata. Starting an Auto DJ mix prepares the selected track and prefetches one upcoming selection during playback.
 
@@ -44,7 +44,7 @@ erm_dj_session:status().
 
 ## Audio admission and storage
 
-Full playback uses the release's official MP3 ZIP. ERM downloads the bounded archive, validates its directory and extracts the one MP3 whose track number and normalized title match the selected catalog entry. An archive with ambiguous names, an unsupported layout or a size over the configured limit yields a fetch error. The Auto DJ can try its next queued recommendation. The whole ZIP travels over the network for each uncached full recording. Only the selected recording is written to disk. Set `audio_variant => preview` to use explicitly associated player streams. Some of those streams are excerpts.
+For full playback, ERM first checks for a matching recording in the starter. Other uncached selections use the release's official MP3 ZIP. ERM downloads the bounded archive, validates its directory and extracts the one MP3 whose track number and normalized title match the selected catalog entry. An archive with ambiguous names, an unsupported layout or a size over the configured limit yields a fetch error. The Auto DJ can try its next queued recommendation. Fetching from the official source transfers the whole ZIP for each uncached full recording. Only the selected recording is written to disk. Set `audio_variant => preview` to use explicitly associated player streams. Some of those streams are excerpts.
 
 The metadata index can include releases without a supported licence assertion. Playback requires release-specific evidence and respects `commercial`. The shared catalog includes source attribution, available licence information, styles and track descriptors. Ratings, playback history and local paths stay private.
 
@@ -70,19 +70,72 @@ ipfs cat "$MUSIC_ROOT/audio/$TRACK_ID/attribution.json"
 
 The private DETS database and restart journal live in `<data_dir>/ektoplazm-index`. Managed playback files live under `<data_dir>/audio/ektoplazm`. Use one data directory per ERM VM. The catalog verifies the stored manifest before playback and reconciles interrupted writes before admitting another recording.
 
-## Included starter snapshot
+## Automatic starter and progress
 
-The companion `ektoplazm-starter.car` contains the six seed pages’ 27 distinct releases and 205 track descriptors. It also includes Code Therapy’s **Existence** from *Scape From Reality* (CC BY-NC-ND 4.0). The demo used a Code Therapy/techno request and the standalone ERM ranking backend. The matching full MP3 was extracted from the official release ZIP and preserved byte-for-byte. [Release and licence attribution](https://ektoplazm.com/free-music/code-therapy-scape-from-reality)
+The default starter root is `QmPZ4o2JpbEeEkvX2g9KZ9Pu6eauXS9EYjpeaTcCPZzxGg`. It contains metadata for 27 releases and 205 tracks, plus Code Therapy’s **Existence** from *Scape From Reality* (CC BY-NC-ND 4.0). [Release and licence](https://ektoplazm.com/free-music/code-therapy-scape-from-reality)
 
-Import the snapshot to browse the metadata or play the sample immediately:
+After `ipfs dag import ektoplazm-starter.car` prints `Pinned root ... success`, ERM can read this snapshot offline from that Kubo daemon. The catalog also attempts to resolve the configured CID through Kubo when it is unpinned. That succeeds if the blocks are available locally or a peer serves them. Missing blocks trigger a retry while the normal Ektoplazm crawl continues. The loader reads release and attribution metadata first. It opens the bundled MP3 when the DJ selects the track, checks its source, current licence, length and SHA-256, then applies the usual cache quota and playback checks. Other selections use their official source. ERM leaves the original pin under the Kubo operator’s control.
 
-```sh
-ipfs dag import ektoplazm-starter.car
-ipfs ls QmWHHJFyPT9yQhPsgVdUAuV8WfrwCYnhgE3uxeLutuahSw
-ipfs cat bafybeiaylul25v35pfduc4f243hu4373x5glzx75rzkehxe5gwjb2qedwi | mpv -
+Run `erm shell` as the logged-in desktop user. In the Erlang console:
+
+```erlang
+erm_dj_catalog:start().
+erm_dj_catalog:status().
+erm_dj_session:status().
 ```
 
-The combined root CID is `QmPZ4o2JpbEeEkvX2g9KZ9Pu6eauXS9EYjpeaTcCPZzxGg`. A normal DAG import pins this snapshot independently of ERM's cache quota. ERM builds its private recommendation index from Ektoplazm when the catalog starts.
+`start/0` returns the supervised worker PID or the startup error. Calling it again returns the existing PID. `status/0` is read-only. Before startup it distinguishes `not_started`, `disabled`, `erm_not_started` and `not_a_user_session`. If the catalog was explicitly disabled, update the existing DJ config or enable it for the current VM:
+
+```erlang
+DJ = application:get_env(erm, dj, #{}).
+Cat = maps:get(catalog, DJ, #{}).
+application:set_env(erm, dj, DJ#{catalog => Cat#{enabled => on_demand}}).
+erm_dj_catalog:start().
+```
+
+| Field | What it measures |
+| --- | --- |
+| `starter` | Root, phase (`pending`, `loading`, `ready`, `retrying` or `disabled`), release progress, track count and number of bundled recordings. `pin` is the last observation made while loading the root. |
+| `crawl_state`, `pages_done`, `indexed_tracks` | Live source crawl phase, completed pages and total indexed tracks across sources. The crawler discovers further pages as it goes. |
+| `pending_metadata`, `jobs` | Metadata awaiting IPFS publication and active worker names. |
+| `fetch_queue`, `last_fetch` | Number of waiting audio requests and last successful acquisition. Its source is `starter_ipfs`, `ektoplazm` or `cache`. |
+| `charged_bytes`, `quota_bytes`, `available_bytes` | Managed audio usage, logical quota and last measured filesystem space. |
+| `car_export`, `last_error` | Backup state, bytes written during export, and the result. Errors are grouped by operation in `last_error`. |
+
+For a five-second status display in the same Erlang shell:
+
+```erlang
+Watch = spawn(fun Loop() ->
+    io:format("~p~n", [maps:with([state, starter, pages_done, indexed_tracks,
+        pending_metadata, fetch_queue, jobs, last_fetch, charged_bytes,
+        quota_bytes, car_export, last_error], erm_dj_catalog:status())]),
+    receive stop -> ok after 5000 -> Loop() end
+end).
+%% Stop just the display.
+Watch ! stop.
+```
+
+To verify managed playback of the bundled track after `starter.state` reaches `ready`:
+
+```erlang
+{ok, _} = erm_dj:start().
+erm_dj:play(<<"b02919514a9ba79e287582d8ded12bd8a4d36efa687bb2db82a8b1731563517f">>).
+maps:get(last_fetch, erm_dj_catalog:status()).
+```
+
+The private index remembers a completed bootstrap across restarts. Live release updates take precedence over the starter. Set `dj.catalog.starter_root` to `false` to use only the live catalog and existing live rows, or set it to a trusted immutable root with the same ERM snapshot format. A root switch drops the old starter-only rows from recommendation eligibility when the catalog restarts.
+
+### Save a CAR from the root
+
+For a one-time backup from the running catalog, pass an absolute path. The export runs in a worker:
+
+```erlang
+Path = filename:join(os:getenv("HOME"), "Downloads/ektoplazm-starter.car").
+erm_dj_catalog:export_starter(Path).
+maps:get(car_export, erm_dj_catalog:status()).
+```
+
+To automate the backup, set `starter_car_path => "/absolute/path/ektoplazm-starter.car"` inside the existing `dj.catalog` map. At startup ERM verifies an existing complete CAR or creates it from Kubo once the starter is ready. The default creates no backup file. Export uses a bounded temporary file, checks the root, block hashes and graph completeness, and publishes the final path only after verification. An occupied path with invalid or different content returns an error. `starter_car_max_bytes` defaults to 128 MiB and `starter_car_timeout_ms` to 120000. The export reserves `min_free_bytes` on the destination filesystem. Budget for the CAR separately from the managed playback cache and the operator’s pin. Status reports `created` or `existing` on success.
 
 ## Verification
 
@@ -94,4 +147,4 @@ ERL_LIBS=_build/default/lib sh apps/erm/test/dj_core/run.sh
 ERL_LIBS=_build/default/lib sh apps/erm/test/dj_listening/run.sh
 ```
 
-The catalog suite runs offline by default. Set `ERM_TEST_KUBO_API` to the HTTP API of a disposable local Kubo daemon to include a real storage round trip.
+The catalog suite runs offline by default. Set `ERM_TEST_KUBO_API` to the HTTP API of a disposable local Kubo daemon to include a real storage round trip. Set `ERM_TEST_STARTER_API` to the API of a disposable daemon holding the pinned starter CAR to verify offline bootstrap and reuse of the full recording.

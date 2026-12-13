@@ -8,7 +8,7 @@ This is an integrated foundational implementation. The recommender is an
 explainable deterministic metadata baseline owned by ERM, with optional
 ECAI backend selection. It does not claim that content hashes encode musical similarity.
 
-The current Auto DJ also supports metadata-first Ektoplazm indexing, a bounded IPFS audio cache and recommendation-driven fetches. See [Ektoplazm in ERM Auto DJ](ektoplazm-ipfs.md) for configuration and playback.
+The current Auto DJ also supports metadata-first Ektoplazm indexing, a bounded IPFS audio cache and recommendation-driven fetches. See [Ektoplazm in ERM Auto DJ](ektoplazm-ipfs.md) for configuration and playback. For player progress and the ECAI model connection, see [ERM Listen](erm_listen.md#connect-the-desktop-dj-to-ecai).
 
 ## Source baseline and installation
 

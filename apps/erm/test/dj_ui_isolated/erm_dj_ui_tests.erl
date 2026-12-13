@@ -110,6 +110,71 @@ listening_session()->
         ets:delete(dj_ui_widgets),
         lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_status,dj_ui_block])
     end.
+catalog_progress_test_() -> {timeout,10,fun catalog_progress/0}.
+catalog_progress() ->
+    ets:new(dj_ui_widgets,[named_table,public,set]),
+    persistent_term:put(dj_ui_owner,self()),
+    persistent_term:put(dj_ui_catalog,{wait,self()}),
+    application:unset_env(erm,erm_mpv_layout),
+    Workers=[begin P=spawn(fun wait/0),true=register(N,P),P end
+             || N <- [gtkgs,gtknode4,erm_mpv_proc]],
+    {ok,Player}=erm_mpv:start_link(),
+    try
+        Poll=receive {catalog_read,P} -> P after 1500 -> error(no_catalog_poll) end,
+        %% Delayed Kubo/catalog work cannot block the session or GTK controls.
+        ok=gtkgs:config(dj_request_entry,[{text,<<"play ektoplasm tracks">>}]),
+        send(Player,dj_request_button), expect_action(request,[<<"play ektoplasm tracks">>]),
+        persistent_term:put(dj_ui_status,#{phase=>thinking,stage=>fetching,busy=>true,
+            preparing=>#{title=><<"Existence">>,artist=><<"Code Therapy">>},message=><<"Fetching Existence">>}),
+        Player!refresh_playlist,
+        await(fun()->gtkgs:read(status_label,text)=:= <<"Fetching Existence">> end),
+        await(fun()->gtkgs:read(now_playing,text)=:="Existence" end),
+        ?assertEqual("Fetching audio",gtkgs:read(playback_detail,text)),
+        ?assertEqual("Code Therapy",gtkgs:read(dj_artist,text)),
+        Snapshot=#{state=>running,indexed_tracks=>205,pages_done=>4,crawl_state=>indexing,
+                   starter=>#{state=>loading,releases=>12,total_releases=>27},
+                   jobs=>[download],fetch_queue=>2,charged_bytes=>1048576,quota_bytes=>10485760},
+        persistent_term:put(dj_ui_catalog,Snapshot),
+        Poll!{catalog_reply,Snapshot},
+        await(fun()->gtkgs:read(dj_catalog_status,show)=:=true end),
+        Text=gtkgs:read(dj_catalog_status,text),
+        [?assertNotEqual(nomatch,binary:match(Text,Part)) ||
+            Part <- [<<"205 tracks">>,<<"4 pages scanned">>,<<"12 of 27 releases">>,
+                     <<"Fetching audio">>,<<"2 queued">>,<<"Cache 1.0 / 10 MiB">>]],
+        Known = Snapshot#{active_fetch=>#{kind=>archive,bytes=>5242880,total_bytes=>41943040}},
+        persistent_term:put(dj_ui_catalog,Known),
+        Player!refresh_playlist,
+        await(fun()->binary:match(gtkgs:read(dj_catalog_status,text),
+                                   <<"Album download 5.0 / 40.0 MiB">>)=/=nomatch end),
+        Chunked = Snapshot#{active_fetch=>#{kind=>preview,bytes=>1572864,total_bytes=>undefined}},
+        persistent_term:put(dj_ui_catalog,Chunked),
+        Player!refresh_playlist,
+        await(fun()->binary:match(gtkgs:read(dj_catalog_status,text),
+                                   <<"Preview download 1.5 MiB received">>)=/=nomatch end),
+        persistent_term:put(dj_ui_status,#{phase=>playing,message=><<"Playing">>,
+                                           queue=>[#{title=><<"Existence">>}]}),
+        persistent_term:put(dj_ui_catalog,#{state=>disabled}),
+        Player!refresh_playlist,
+        await(fun()->gtkgs:read(dj_catalog_status,text)=:= <<"Ektoplazm catalog disabled in DJ settings.">> end),
+        await(fun()->gtkgs:read(status_label,text)=:= <<"Playing\nUp next · Existence"/utf8>> end),
+        ?assertEqual("Playing",gtkgs:read(playback_detail,text)),
+        persistent_term:put(dj_ui_action_reply,{error,erm_not_started}),
+        send(Player,dj_request_button), expect_action(request,[<<"play ektoplasm tracks">>]),
+        Error = <<"Start the ERM user service to use the DJ.">>,
+        await(fun()->gtkgs:read(status_label,text)=:=Error end),
+        Player!refresh_playlist,
+        _=erm_mpv:status(),
+        receive after 30->ok end,
+        ?assertEqual(Error,gtkgs:read(status_label,text)),
+        persistent_term:put(dj_ui_action_reply,ok),
+        send(Player,dj_request_button), expect_action(request,[<<"play ektoplasm tracks">>]),
+        await(fun()->gtkgs:read(status_label,text)=:= <<"Playing\nUp next · Existence"/utf8>> end)
+    after
+        gen_server:stop(Player),stop_workers(Workers),ets:delete(dj_ui_widgets),
+        lists:foreach(fun persistent_term:erase/1,
+            [dj_ui_owner,dj_ui_catalog,dj_ui_status,dj_ui_action_reply])
+    end.
+
 wait()->receive
     stop->ok;
     {'$gen_call',From,status}->gen_server:reply(From,#{ready=>true}),wait()

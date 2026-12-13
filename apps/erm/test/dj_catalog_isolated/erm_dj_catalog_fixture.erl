@@ -2,7 +2,7 @@
 %% Only network operations are replaced; admission and disk writes use production code.
 -module(erm_dj_catalog_fixture).
 -export([start/0, count/1, toggle/2, id/1, audio/0, catalog_seeds/0, catalog_page/1,
-         fetch_track/3, store_track/4, remove_track/2, verify_track/1,
+         load/2, audio/4, fetch_track/3, store_track/4, remove_track/2, verify_track/1,
          put_track/2, drop_track/2, put_metadata/2, catalog_root/1, music_root/1]).
 
 start() -> ets:new(?MODULE, [named_table,public,set]).
@@ -47,8 +47,51 @@ release(N) ->
     Rights#{id => ReleaseId, title => Album, display_title => Album, tracks => [Track],
           downloads => [#{format => zip,url => Zip}]}.
 
-fetch_track(#{id := Id}, _Opts, Limit) ->
+load(Root, Opts) ->
+    bump(starter_load),
+    Progress=maps:get(starter_progress,Opts),
+    Progress(#{releases=>1,total_releases=>2,tracks=>1,recordings=>0}),
+    wait_if_enabled(hold_starter),
+    case enabled(starter_offline) of
+        true -> {error,starter_offline};
+        false ->
+            N = case Root of
+                <<"QmPZ4o2JpbEeEkvX2g9KZ9Pu6eauXS9EYjpeaTcCPZzxGg">> -> 4;
+                _ -> 5
+            end,
+            Release = release(N),
+            [Track] = maps:get(tracks,Release),
+            Id = maps:get(id,Track),
+            Identity = maps:with([id,release_id,title,artist,album,source_url,track_number,
+                                  license,license_evidence,archive_url,media_kind],Track),
+            Ref = #{root=>Root,bytes=>byte_size(audio()),sha256=>binary:encode_hex(crypto:hash(sha256,audio())),
+                    media_cid=><<"QmFixtureAudio">>,identity=>Identity},
+            %% Include an older source copy to exercise concurrent seed/live conflict resolution.
+            Overlap = release(1),
+            {ok,#{pin=>recursive,releases=>[Overlap#{title=><<"Earlier snapshot title">>},Release],
+                  audio=>#{Id=>Ref}}}
+    end.
+
+audio(#{id:=Id}, #{bytes:=Bytes}, Limit, _) ->
+    bump({starter_audio,Id}),
+    case Bytes =< Limit of
+        false -> {error,size_limit};
+        true -> case enabled(damaged_starter_audio) of
+            true->{error,starter_hash_mismatch};
+            false->{ok,audio()}
+        end
+    end.
+fetch_track(#{id := Id}, Opts, Limit) ->
     bump({fetch,Id}),
+    case enabled(hold_http) of
+        true ->
+            %% The production HTTP callback runs in a nested Gun request worker.
+            Notify=maps:get(http_progress,Opts),
+            spawn_link(fun()->Notify({1024,4096}) end),
+            wait_if_enabled(hold_http),
+            Notify(done);
+        false -> ok
+    end,
     wait_if_enabled(hold_fetch),
     case {enabled(slow_fetch),enabled(fetch_offline),byte_size(audio()) =< Limit} of
         {_,true,_} -> {error, archive_offline};

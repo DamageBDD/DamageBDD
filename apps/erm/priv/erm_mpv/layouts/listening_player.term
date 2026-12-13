@@ -92,10 +92,18 @@
                                         [{label, "Go"}, {min_width, 48}, {min_height, 48},
                                          {tooltip, "Send music request"}, {class, "dj-button"}]}
                                 ]},
-                            {label, status_label,
-                                [{text, "Tell me what you want to hear."}, {align, center},
-                                 {wrap, true}, {width_chars, 1}, {hexpand, true},
-                                 {class, "dj-status"}]},
+                            {frame, dj_feedback,
+                                [{orient, vertical}, {spacing, 4}, {hexpand, true}],
+                                [
+                                    {label, status_label,
+                                        [{text, "Tell me what you want to hear."}, {align, fill},
+                                         {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                         {class, "dj-status"}]},
+                                    {label, dj_catalog_status,
+                                        [{text, ""}, {show, false}, {align, fill},
+                                         {wrap, true}, {width_chars, 1}, {hexpand, true},
+                                         {class, "dj-muted"}]}
+                                ]},
                             {frame, dj_volume,
                                 [{orient, horizontal}, {spacing, 10}, {hexpand, true}],
                                 [

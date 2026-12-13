@@ -5,8 +5,84 @@
 -module(erm_dj_ipfs).
 -export([put_metadata/2, catalog_root/1, music_root/1, put_track/2, drop_track/2, charge/1, plan/5]).
 
+-export([snapshot_pin/2, snapshot_ls/3, snapshot_cat/3, valid_cid/1, api/1, http_profile/0]).
+
 -define(CHUNK, 65536).
 -define(MIB, 1048576).
+
+%% Read immutable snapshot objects from the local Kubo API. An unpinned root
+%% can still be available locally or through peers. These calls never pin it.
+snapshot_pin(Cid, Opts) ->
+    run(fun() ->
+        Name = cid_arg(Cid),
+        try snapshot_read("pin/ls", Name, [{"type","recursive"}], 8192, 8000, Opts) of
+            B ->
+                case jsx:decode(B, [return_maps]) of
+                    #{<<"Keys">> := #{Cid := #{<<"Type">> := <<"recursive">>}}} -> recursive;
+                    _ -> fail(invalid_pin_response)
+                end
+        catch throw:{dj_ipfs, {ipfs_rpc_status, 500, Message}} ->
+            case Message =:= <<"path '",Cid/binary,"' is not pinned">> of
+                true -> unpin;
+                false -> fail({ipfs_rpc_status, 500, Message})
+            end
+        end
+    end).
+
+snapshot_ls(Cid, MaxLinks, Opts) when is_integer(MaxLinks), MaxLinks > 0, MaxLinks =< 4096 ->
+    run(fun() ->
+        B = snapshot_read("ls", cid_arg(Cid), [{"resolve-type","true"},{"size","true"}],
+                          1024 + 1024 * MaxLinks, 8000, Opts),
+        case jsx:decode(B, [return_maps]) of
+            #{<<"Objects">> := [#{<<"Hash">> := Cid, <<"Links">> := Links}]}
+                    when is_list(Links), length(Links) =< MaxLinks ->
+                Rows = [snapshot_link(Link) || Link <- Links],
+                Names = [N || #{name := N} <- Rows],
+                case length(lists:usort(Names)) =:= length(Names) of
+                    true -> Rows;
+                    false -> fail(duplicate_snapshot_entry)
+                end;
+            _ -> fail(invalid_snapshot_listing)
+        end
+    end);
+snapshot_ls(_, _, _) -> {error, invalid_snapshot_limit}.
+
+snapshot_link(#{<<"Name">> := Name, <<"Hash">> := Hash, <<"Type">> := Type,
+                <<"Size">> := Bytes}) when is_binary(Name), byte_size(Name)>0,
+                byte_size(Name)=<255, is_integer(Bytes), Bytes>=0 ->
+    case valid_cid(Hash) andalso Name=/= <<".">> andalso Name=/= <<"..">> andalso
+         re:run(Name, <<"[\\x00-\\x1f\\x7f/\\\\]">>, [{capture, none}]) =:= nomatch of
+        true ->
+            Kind = case Type of 1 -> directory; 2 -> file; _ -> fail(invalid_snapshot_link) end,
+            #{name => Name, cid => Hash, type => Kind, bytes => Bytes};
+        false -> fail(invalid_snapshot_link)
+    end;
+snapshot_link(_) -> fail(invalid_snapshot_link).
+
+snapshot_cat(Cid, Max, Opts) when is_integer(Max), Max>0, Max=<128*?MIB ->
+    run(fun() ->
+        %% length is enforced by Kubo. Probe one extra byte to distinguish an
+        %% exact-size file from a truncated larger file, including chunked RPC.
+        B = snapshot_read("cat", cid_arg(Cid), [{"length",integer_to_list(Max+1)}],
+                          Max+1, 30000, Opts),
+        case byte_size(B)=<Max of true -> B; false -> fail(snapshot_too_large) end
+    end);
+snapshot_cat(_, _, _) -> {error, invalid_snapshot_limit}.
+
+valid_cid(Cid) when is_binary(Cid),byte_size(Cid)=<121 ->
+    re:run(Cid, <<"\\A(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{20,120})\\z">>,
+           [{capture, none}])=:=match;
+valid_cid(_) -> false.
+
+cid_arg(Cid) ->
+    case valid_cid(Cid) of true->binary_to_list(Cid); false->fail(invalid_ipfs_cid) end.
+
+snapshot_read(Command, Cid, Extra, Max, DefaultTimeout, Opts) ->
+    Now = erlang:monotonic_time(millisecond),
+    Timeout = min(DefaultTimeout, maps:get(starter_deadline_ms, Opts, Now+DefaultTimeout)-Now),
+    case Timeout>0 of false -> fail(snapshot_timeout); true -> ok end,
+    Query = [{"arg",Cid},{"timeout",integer_to_list(Timeout)++"ms"} | Extra],
+    request(Command, Query, [], "", <<>>, Opts, Timeout, Max).
 
 put_metadata(Release, Opts) ->
     run(fun() ->
@@ -212,22 +288,46 @@ stat(Path, Type, Bytes, Opts) ->
         #{<<"Type">> := Wanted, <<"Hash">> := Cid, <<"Size">> := Size}
           when is_binary(Cid), (Bytes =:= undefined orelse Bytes =:= Size) ->
             %% Paths are always built from local IDs, never these remote replies.
-            case re:run(Cid, <<"\\A(?:Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{20,120})\\z">>,
-                        [{capture, none}]) of
-                match -> Cid;
-                _ -> fail(invalid_ipfs_cid)
-            end;
+            case valid_cid(Cid) of true -> Cid; false -> fail(invalid_ipfs_cid) end;
         _ -> fail(ipfs_stat_mismatch)
     end.
 
 request(Command, Query, Headers, Type, Body, Opts) ->
+    request(Command, Query, Headers, Type, Body, Opts, 60000, ?MIB).
+
+request(Command, Query, Headers, Type, Body, Opts, Timeout, Limit) ->
     Endpoint = api(Opts),
     URL = Endpoint ++ "/api/v0/" ++ Command ++ "?" ++ uri_string:compose_query(Query),
-    _ = require(application:ensure_all_started(inets)),
-    Options = [{timeout, 60000}, {connect_timeout, 3000}, {autoredirect, false}],
-    case httpc:request(post, {URL, Headers, Type, Body}, Options, [{body_format, binary}]) of
-        {ok, {{_, 200, _}, _, B}} -> B;
+    Profile = http_profile(),
+    HttpOpts = [{autoredirect, false}, {timeout, Timeout}, {connect_timeout, min(3000, Timeout)}],
+    %% A nonempty per-request socket_opts makes httpc use a fresh connection.
+    %% A reused handler can retain a previous RPC's smaller or larger body cap.
+    BodyOpts = [{body_format, binary}, {socket_opts,[{nodelay,true}]},
+                {max_body_size, Limit}, {max_header_size, 16384}],
+    case httpc:request(post, {URL, Headers, Type, Body}, HttpOpts, BodyOpts, Profile) of
+        {ok, {{_, 200, _}, RespHeaders, B}} when byte_size(B) =< Limit ->
+            case proplists:get_value("x-stream-error", RespHeaders) of
+                undefined -> B;
+                _ when Command =:= "files/rm" ->
+                    %% Kubo 0.38 returns 200 + trailer for a missing MFS path.
+                    %% A removal is idempotent only for that specific error.
+                    case binary:match(B, <<": file does not exist">>) of
+                        nomatch -> fail(ipfs_remove_failed);
+                        _ -> throw({mfs_missing, missing_file})
+                    end;
+                _ -> fail(incomplete_ipfs_stream)
+            end;
+        {ok, {{_, 200, _}, _, _}} -> fail(ipfs_reply_too_large);
         {ok, {{_, Status, _}, _, B}} -> kubo_error(Status, B);
+        {error, R} -> fail({ipfs_rpc, R})
+    end.
+
+%% The default HTTP profile may use a corporate proxy. Kubo only uses loopback.
+http_profile() ->
+    _ = require(application:ensure_all_started(inets)),
+    case inets:start(httpc, [{profile, erm_dj_ipfs}]) of
+        {ok, _} -> erm_dj_ipfs;
+        {error, {already_started, _}} -> erm_dj_ipfs;
         {error, Reason} -> fail({ipfs_rpc, Reason})
     end.
 

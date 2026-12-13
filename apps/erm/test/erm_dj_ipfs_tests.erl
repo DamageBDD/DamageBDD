@@ -20,6 +20,19 @@ scope_validation_test() ->
     ?assertMatch({error, invalid_ipfs_api}, erm_dj_ipfs:catalog_root(Opts#{ipfs_api => "http://example.org:5001"})),
     ?assertMatch({error, invalid_ipfs_api}, erm_dj_ipfs:catalog_root(Opts#{ipfs_api => "http://127.0.0.1:5001/elsewhere"})).
 
+snapshot_input_bounds_test() ->
+    Id = <<"QmPZ4o2JpbEeEkvX2g9KZ9Pu6eauXS9EYjpeaTcCPZzxGg">>,
+    ?assert(erm_dj_ipfs:valid_cid(Id)),
+    ?assertNot(erm_dj_ipfs:valid_cid(<<Id/binary, "/catalog">>)),
+    ?assertEqual({error,invalid_ipfs_cid}, erm_dj_ipfs:snapshot_pin(<<"/ipns/example.org">>, #{})),
+    ?assertEqual({error,invalid_snapshot_limit}, erm_dj_ipfs:snapshot_ls(Id, 4097, #{})),
+    ?assertEqual({error,invalid_snapshot_limit}, erm_dj_ipfs:snapshot_cat(Id, 0, #{})),
+    ?assertEqual({error,invalid_snapshot_limit}, erm_dj_ipfs:snapshot_cat(Id, (128 bsl 20)+1, #{})),
+    ?assertEqual({error,snapshot_timeout}, erm_dj_ipfs:snapshot_ls(Id, 8,
+        #{starter_deadline_ms => erlang:monotonic_time(millisecond)-1})),
+    ?assertEqual({error,invalid_ipfs_api}, erm_dj_ipfs:snapshot_cat(Id,512,
+        #{ipfs_api => "http://example.org:5001"})).
+
 %% Set ERM_TEST_KUBO_API to the HTTP address of a disposable Kubo daemon
 %% (offline mode works). Verify the content through Kubo itself by CID.
 kubo_roundtrip_test_() ->
@@ -63,6 +76,13 @@ roundtrip(Api) ->
         ?assertEqual(Audio, cat(Api, Media)),
         {ok, Before} = erm_dj_ipfs:music_root(Opts),
         {ok, Sibling} = erm_dj_ipfs:music_root(Other),
+        {ok,RootLinks} = erm_dj_ipfs:snapshot_ls(Before, 2, Opts),
+        ?assertEqual([{<<"audio">>,directory},{<<"catalog">>,directory}],
+            lists:sort([{N,Kind} || #{name:=N,type:=Kind} <- RootLinks])),
+        ?assertEqual({error,invalid_snapshot_listing}, erm_dj_ipfs:snapshot_ls(Before, 1, Opts)),
+        ?assertMatch({ok,unpin}, erm_dj_ipfs:snapshot_pin(Media, Opts)),
+        ?assertEqual({ok,Audio}, erm_dj_ipfs:snapshot_cat(Media, byte_size(Audio), Opts)),
+        ?assertEqual({error,snapshot_too_large}, erm_dj_ipfs:snapshot_cat(Media, 32, Opts)),
         Attr = jsx:decode(cat(Api, <<Before/binary, "/audio/", Id/binary, "/attribution.json">>), [return_maps]),
         ?assertEqual(Media, maps:get(<<"media_cid">>, Attr)),
         ?assertEqual(false, maps:is_key(<<"cache_root">>, Attr)),
