@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/python3 -E -s -B /usr/lib/ecai-bitcoin-l2/ecai_btc_node.py "$@"

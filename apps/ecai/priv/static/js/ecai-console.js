@@ -210,6 +210,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let modelInternals = null;
   let llmSettings = null;
   let externalServices = null;
+  let bitcoinL2 = null;
   let agentWorkspace = null, bddRouting = null;
   const state = {
     authenticated: false, sessionMode: "anonymous", authEpoch: 0, email: "", view: "overview", jobs: [], presets: [], marketJobs: [],
@@ -719,6 +720,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       modelInternals?.reset();
       llmSettings?.reset();
       externalServices?.reset();
+      bitcoinL2?.reset();
       agentWorkspace?.reset(); bddRouting?.reset();
       if (state.authenticated) setAuthenticated(false);
       observedToken = token;
@@ -983,6 +985,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     modelInternals?.setVisible(internalsVisible);
     llmSettings?.setVisible(view === "ai-providers");
     externalServices?.setVisible(view === "external-services");
+    bitcoinL2?.setVisible(view === "bitcoin-l2");
     void agentWorkspace?.setVisible(view === "agents");
     if (view === "ai-providers") void bddRouting?.refresh();
     closeNav();
@@ -2999,6 +3002,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   function showCodeAdminNavigation() {
     $("llmSettingsNav").hidden = !(state.authenticated && (state.nodeAdmin || state.codeAdmin));
     $("externalServicesNav").hidden = !(managedSession() && state.nodeAdmin);
+    $("bitcoinL2Nav").hidden = !(managedSession() && state.nodeAdmin);
     $("codeAdminNav").hidden = !(state.authenticated && (state.nodeAdmin || state.codeAdmin));
     $("indexPoolNav").hidden = !(state.authenticated && state.nodeAdmin);
     window.EcaiIndexPool?.setSession(state.authenticated, state.nodeAdmin);
@@ -3006,6 +3010,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     modelInternals?.accessChanged();
     llmSettings?.accessChanged();
     externalServices?.accessChanged();
+    bitcoinL2?.accessChanged();
   }
   function setCodeActionsEnabled(allowed) {
     for (const id of ["codeLearn", "codeScan", "codeIntegrate", "codeProposeSubmit", "codeSettingsSave",
@@ -3725,9 +3730,11 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   async function refreshView() {
     if (state.view === "crop-circle-lab") { cropLab?.refresh(); return; }
     // Public local simulation: no session gate, device command or server mutation.
+    if (state.view === "stellar-navigation") { await stellarLab?.refresh(); return; }
     if (state.view === "sensor-fusion") { sensorFusion?.refresh(); return; }
     // Public local demonstration: no session gate or server mutation.
     if (state.view === "insect-brain") { await ensureInsectBrain(); return; }
+    if (state.view === "bitcoin-l2") { await bitcoinL2?.refresh(); return; }
     // ECAI EXTERNAL SERVICES REFRESH v1
     if (state.view === "external-services") {
       if (!(managedSession() && state.nodeAdmin)) {
@@ -3988,6 +3995,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     bddRouting = mountBddRouting(document.querySelector('#providerBddRouting [data-bdd-routing]'), {request});
     document.addEventListener('damage:bdd-routing-changed', () => { void llmSettings?.refresh(); });
     externalServices = initExternalServices({request, canManage: () => managedSession() && state.nodeAdmin});
+    bitcoinL2 = initBitcoinL2({request, canManage: () => managedSession() && state.nodeAdmin});
     llmSettings = initLlmSettings({request, canManage: () => managedSession() && (state.nodeAdmin || state.codeAdmin)});
     modelInternals = initModelInternals({request, canManage: () => managedSession() && (state.nodeAdmin || state.codeAdmin)});
     const codeTabs = [...document.querySelectorAll("[data-code-section]")];

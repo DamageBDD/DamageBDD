@@ -184,3 +184,10 @@ not publish the entire blockchain into an unbounded in-memory object store.
   Ethernet; real-Core test skipped because bitcoind is not installed. AF_PACKET
   access is denied by this container. No Erlang compiler/runtime was available.
   No actual Bitcoin node was synchronized or deployed during creation.
+
+## Managed service (v0.2)
+
+For automatic boot, package installation, persistent node-level registration,
+duplex multi-peer synchronization and the node-admin dashboard, see [NODE.md](NODE.md).
+The original standalone `serve`/`sync` commands remain for isolated experiments;
+do not run them concurrently on the same interface with the managed service.

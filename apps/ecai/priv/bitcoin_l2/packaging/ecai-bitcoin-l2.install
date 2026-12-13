@@ -1,0 +1,27 @@
+setup_node() {
+    systemd-sysusers ecai-bitcoin-l2.conf || return 1
+    systemd-tmpfiles --create ecai-bitcoin-l2.conf || return 1
+    /usr/bin/ecai-bitcoin-l2 init-config || return 1
+}
+post_install() {
+    setup_node || return 1
+    systemctl enable ecai-bitcoin-l2.service || return 1
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl start ecai-bitcoin-l2.service || return 1
+    fi
+}
+post_upgrade() {
+    setup_node || return 1
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        systemctl try-restart ecai-bitcoin-l2.service || return 1
+    fi
+}
+pre_remove() {
+    if [ -d /run/systemd/system ]; then systemctl stop ecai-bitcoin-l2.service || true; fi
+    systemctl disable ecai-bitcoin-l2.service || true
+}
+post_remove() {
+    if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
+}

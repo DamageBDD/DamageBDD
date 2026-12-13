@@ -28,6 +28,11 @@
         ]},
         {env, [
             {marketplace_enabled, false},
+            %% Bounded public stellar attitude research lab; disable on restricted nodes.
+            {stellar_demo_enabled, true},
+            {stellar_public_origin, undefined},
+            %% Packaged daemon status; never read its configuration or credentials.
+            {bitcoin_l2_status_path, "/run/ecai-bitcoin-l2/status.json"},
             %% Public catalogue is available; invoice issuance requires operator setup.
             {personality_sales_enabled, false},
             {personality_nft, #{enabled => false}},
@@ -77,6 +82,11 @@
             {index_pool_participant_enabled, false},
             %% DamageBDD node_admins is authoritative; default is disabled.
             {code_admin_enabled, false},
+            %% Starts the owner-policy controller only. No grant, push, spend or
+            %% deployment is authorized by this switch alone.
+            {autonomy_enabled, false},
+            {autonomy_recovery_enabled, false},
+            {autonomy_interval_ms, 30000},
             %% [] permits all DamageBDD node admins; nonempty is an intersection.
             {code_admin_accounts, []},
             {code_review_push_enabled, false},

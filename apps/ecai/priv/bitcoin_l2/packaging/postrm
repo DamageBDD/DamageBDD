@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    deb-systemd-helper disable ecai-bitcoin-l2.service >/dev/null || true
+fi
+if [ "$1" = purge ]; then
+    deb-systemd-helper purge ecai-bitcoin-l2.service >/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then systemctl daemon-reload || true; fi
+# Deliberately retain operator configuration, credentials and persistent identity.

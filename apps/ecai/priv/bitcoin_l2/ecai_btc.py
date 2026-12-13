@@ -229,9 +229,10 @@ class Server:
 
 
 class Client:
-    def __init__(self, codec, link, timeout=5., retries=4, window=16):
+    def __init__(self, codec, link, timeout=5., retries=4, window=16, on_status=None, on_block=None):
         require(1<=window<=32 and 0<timeout<=60 and 1<=retries<=8,'client limits')
         self.codec,self.link,self.timeout,self.retries,self.window=codec,link,timeout,retries,window
+        self.on_status,self.on_block=on_status,on_block
         self.cursor=None  # last accepted candidate, not a claim of active-chain validation
     def requests(self, op, payloads):
         require(1<=len(payloads)<=self.window,'window length')
@@ -283,11 +284,12 @@ class Client:
         remote_height,remote_tip,genesis,remote_work=STATUS_FMT.unpack(p)
         local_height,local_tip,local_genesis,local_work=core_status(rpc)
         require(genesis==local_genesis,'different Bitcoin network')
+        if self.on_status: self.on_status(remote_height, remote_tip, remote_work)
         if remote_tip==local_tip:
-            return {'state':'same_tip','height':local_height,'submitted':0}
+            return {'state':'same_tip','height':local_height,'submitted':0,'peer_height':remote_height,'tip':local_tip.hex()}
         # Work is only an optimization hint. Core verifies all candidate headers and blocks.
         if remote_work<=local_work:
-            return {'state':'peer_reports_no_more_work','height':local_height,'submitted':0}
+            return {'state':'peer_reports_no_more_work','height':local_height,'submitted':0,'peer_height':remote_height,'tip':local_tip.hex()}
         locator=pack_locator(rpc,local_height)
         if self.cursor is not None:
             height,bh=self.cursor
@@ -327,7 +329,8 @@ class Client:
                 result=rpc('submitblock',raw.hex())
                 require(result in (None,'duplicate'),f'Core rejected block: {result}')
                 submitted+=1; processed+=1; self.cursor=(height,bh)
-                print(json.dumps({'event':'block_submitted','height':height,'hash':bh.hex(),'bytes':len(raw)}),flush=True)
+                if self.on_block: self.on_block(height,bh,len(raw))
+                else: print(json.dumps({'event':'block_submitted','height':height,'hash':bh.hex(),'bytes':len(raw)}),flush=True)
         h,tip,_,_=core_status(rpc)
         return {'state':'same_tip' if tip==remote_tip else 'partial_or_other_best_chain','height':h,'submitted':submitted,'processed':processed,'peer_height':remote_height,'tip':tip.hex()}
 

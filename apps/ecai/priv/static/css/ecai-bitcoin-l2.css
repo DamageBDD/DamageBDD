@@ -1,0 +1,24 @@
+.btc-l2 { --btc-accent: #e28b27; --btc-border: color-mix(in srgb,currentColor 18%,transparent); }
+.btc-l2 .btc-l2-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap; }
+.btc-l2 h1 { margin:.2rem 0; }
+.btc-l2 .btc-l2-kicker { font-size:.72rem; letter-spacing:.13em; font-weight:700; color:var(--btc-accent); }
+.btc-l2 .btc-l2-stats,.btc-l2 .btc-l2-grid { display:grid; gap:1rem; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); margin:1rem 0; }
+.btc-l2 .btc-l2-stats article,.btc-l2 .btc-l2-card { padding:1.1rem; border:1px solid var(--btc-border); border-radius:12px; min-width:0; }
+.btc-l2 .btc-l2-stats article { display:flex; flex-direction:column; gap:.35rem; }
+.btc-l2 .btc-l2-stats span { font-size:.72rem; letter-spacing:.08em; opacity:.75; }
+.btc-l2 .btc-l2-stats strong { font-size:1.55rem; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.btc-l2 .btc-l2-card { margin-bottom:1rem; }
+.btc-l2 .btc-l2-grid .btc-l2-card { margin:0; }
+.btc-l2 .btc-l2-card h2 { margin:0 0 .75rem; font-size:1.1rem; }
+.btc-l2 .btc-l2-muted,.btc-l2 small { opacity:.75; font-size:.82rem; }
+.btc-l2 dl { display:grid; grid-template-columns:minmax(90px,1fr) minmax(0,2fr); gap:.55rem; }
+.btc-l2 dt { opacity:.78; }
+.btc-l2 dd { margin:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
+.btc-l2 progress { width:100%; accent-color:var(--btc-accent); }
+.btc-l2 progress[hidden] { display:none; }
+.btc-l2 .btc-l2-table-wrap { overflow-x:auto; }
+.btc-l2 table { width:100%; border-collapse:collapse; text-align:left; font-size:.88rem; }
+.btc-l2 td,.btc-l2 th { padding:.65rem .4rem; border-bottom:1px solid var(--btc-border); vertical-align:top; }
+.btc-l2 td:first-child { min-width:140px; max-width:200px; overflow-wrap:anywhere; }
+.btc-l2 pre { padding:.8rem; border:1px solid var(--btc-border); border-radius:8px; overflow-x:auto; font-size:.8rem; }
+.btc-l2 #btcL2Notice { padding:.75rem; border-left:3px solid var(--btc-accent); }
