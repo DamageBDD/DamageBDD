@@ -5,12 +5,26 @@
 -record(state, {nodes=#{}, leases=#{}, seq=0, health_interval_ms=30000,
     health_timeout_ms=5000, failure_threshold=2, last_probe_at=undefined,
     receipt_tab=undefined, receipt_file=undefined, probe_timer=undefined,
-    config_revision=0, receipt_counts=#{}, lease_started=#{}, probes=#{}}).
+    config_revision=0, receipt_counts=#{}, lease_started=#{}, probes=#{}, receipt_cursors=#{}}).
 -define(TAB, ecai_receipt_recovery_test_dets).
 
 id() -> binary:copy(<<"a">>, 64).
 from() -> {self(), make_ref()}.
-call(Msg, State) -> ecai_ollama_pool:handle_call(Msg, from(), State).
+token() ->
+    case get(receipt_test_token) of
+        undefined -> T = make_ref(), put(receipt_test_token, T), T;
+        T -> T
+    end.
+call(Msg, State) ->
+    Tagged = case Msg of
+        {receipt_claim, Id, Meta} -> {receipt_claim, Id, Meta#{receipt_token => token()}};
+        {receipt_sent, Id, Meta} -> {receipt_sent, Id, token(), Meta};
+        {receipt_complete, Id, Value, Meta} -> {receipt_complete, Id, token(), Value, Meta};
+        {receipt_uncertain, Id, Why} -> {receipt_uncertain, Id, token(), Why};
+        {receipt_release, Id} -> {receipt_release, Id, token()};
+        _ -> Msg
+    end,
+    ecai_ollama_pool:handle_call(Tagged, from(), State).
 approval(Attempt) ->
     {approve_inference_retry, id(), Attempt, accept_duplicate_inference_cost}.
 
@@ -123,7 +137,7 @@ successful_retry_preserves_cache_and_history_test() ->
                      call({receipt_claim, id(), #{}}, S5)),
         ?assertMatch({reply, {ok, #{status := completed, retry_history := [_]}}, S5},
                      call({inference_receipt, id()}, S5)),
-        ?assertMatch({reply, {error, receipt_history_must_be_preserved}, S5},
+        ?assertMatch({reply, {error, {invalid_receipt_transition, completed}}, S5},
                      call({receipt_release, id()}, S5))
     end).
 
@@ -171,7 +185,7 @@ concurrent_claims_have_one_winner_test() ->
         Parent = self(), Tag = make_ref(),
         try
             [spawn_link(fun() -> Parent ! {Tag, gen_server:call(Server,
-                {receipt_claim, id(), #{}}, 5000)} end) || _ <- [1, 2]],
+                {receipt_claim, id(), #{receipt_token => make_ref()}}, 5000)} end) || _ <- [1, 2]],
             Replies = [receive {Tag, R} -> R after 6000 -> error(claim_timeout) end
                        || _ <- [1, 2]],
             ?assertEqual(1, length([ok || {ok, claimed} <- Replies])),

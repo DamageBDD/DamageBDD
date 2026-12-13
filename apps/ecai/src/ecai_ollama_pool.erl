@@ -6,7 +6,9 @@
     start_link/1,
     status/0,
     inference_receipt/1,
+    inference_receipts/1,
     approve_inference_retry/3,
+    approve_orphaned_inference_retry/3,
     evaluation_configurations/0,
     refresh/0,
     reconfigure/4,
@@ -46,6 +48,7 @@
 -define(DEFAULT_CLUSTER_ATTEMPTS, 3).
 -define(RECEIPT_TABLE, ecai_inference_receipts_dets).
 -define(RECEIPT_FILE, "inference_receipts.dets").
+-define(MAX_RECEIPT_CURSORS, 128).
 -define(ROLES, [learning, synthesis, audit, patch, chat, bdd]).
 
 -record(state, {
@@ -62,7 +65,8 @@
     config_revision = 0,
     receipt_counts = #{},
     lease_started = #{},
-    probes = #{}
+    probes = #{},
+    receipt_cursors = #{}
 }).
 
 start_link() -> start_link(#{}).
@@ -92,11 +96,27 @@ status() -> gen_server:call(?SERVER, status).
 inference_receipt(RequestId) ->
     gen_server:call(?SERVER, {inference_receipt, RequestId}, 30000).
 
+%% Trusted BEAM-only discovery. The continuation is opaque and valid only for
+%% this pool/store incarnation and the original status filter. A continuation
+%% is a bounded in-memory handle, never a persisted DETS continuation/PID.
+%% Summaries never include prompts, responses or owner PIDs.
+inference_receipts(Options) when is_map(Options) ->
+    gen_server:call(?SERVER, {inference_receipts, Options}, 30000).
+
 -spec approve_inference_retry(binary(), pos_integer(), atom()) ->
     {ok, map()} | {error, term()}.
 approve_inference_retry(RequestId, ExpectedAttempt, Acknowledgement) ->
     gen_server:call(?SERVER,
         {approve_inference_retry, RequestId, ExpectedAttempt, Acknowledgement}, 30000).
+
+%% A reviewed claimed/sent receipt can be retried only with admission disabled,
+%% no active leases and no live recorded owner. This does not cancel remote work.
+-spec approve_orphaned_inference_retry(binary(), pos_integer(), atom()) ->
+    {ok, map()} | {error, term()}.
+approve_orphaned_inference_retry(RequestId, ExpectedAttempt, Acknowledgement) ->
+    gen_server:call(?SERVER,
+        {approve_orphaned_inference_retry, RequestId, ExpectedAttempt, Acknowledgement},
+        30000).
 refresh() -> gen_server:cast(?SERVER, refresh).
 capacity(Role) when is_atom(Role) -> gen_server:call(?SERVER, {capacity, Role}).
 inference_available(Role, Provider, Model, Digest) ->
@@ -233,6 +253,9 @@ handle_call({checkout, Role, Provider, Model, Exclude}, {Owner, _}, State0) ->
     end;
 handle_call({inference_receipt, RequestId}, _From, State) ->
     {reply, inspect_inference_receipt(RequestId, State), State};
+handle_call({inference_receipts, Options}, _From, State) ->
+    {Reply, NextState} = list_inference_receipts(Options, State),
+    {reply, Reply, NextState};
 handle_call({approve_inference_retry, RequestId, ExpectedAttempt, Acknowledgement},
             {Caller, _}, State) ->
     case valid_receipt_id(RequestId) of
@@ -243,16 +266,31 @@ handle_call({approve_inference_retry, RequestId, ExpectedAttempt, Acknowledgemen
             end, State);
         false -> {reply, {error, invalid_receipt_id}, State}
     end;
-handle_call({receipt_claim, RequestId, Meta}, _From, State) ->
-    receipt_reply(RequestId, fun() -> receipt_claim(RequestId, Meta, State) end, State);
-handle_call({receipt_sent, RequestId, Meta}, _From, State) ->
-    receipt_reply(RequestId, fun() -> receipt_sent(RequestId, Meta, State) end, State);
-handle_call({receipt_complete, RequestId, Value, ClientMeta}, _From, State) ->
-    receipt_reply(RequestId, fun() -> receipt_complete(RequestId, Value, ClientMeta, State) end, State);
-handle_call({receipt_uncertain, RequestId, Reason}, _From, State) ->
-    receipt_reply(RequestId, fun() -> receipt_uncertain(RequestId, Reason, State) end, State);
-handle_call({receipt_release, RequestId}, _From, State) ->
-    receipt_reply(RequestId, fun() -> receipt_release(RequestId, State) end, State);
+handle_call({approve_orphaned_inference_retry, RequestId, ExpectedAttempt, Ack},
+            {Caller, _}, State) ->
+    case valid_receipt_id(RequestId) of
+        true -> receipt_reply(RequestId, fun() ->
+            approve_orphaned_receipt(RequestId, ExpectedAttempt, Ack, Caller, State)
+        end, State);
+        false -> {reply, {error, invalid_receipt_id}, State}
+    end;
+handle_call({receipt_claim, RequestId, #{receipt_token := Token} = Meta},
+            {Caller, _}, State) when is_reference(Token) ->
+    receipt_reply(RequestId, fun() ->
+        receipt_claim(RequestId, Meta#{receipt_owner => Caller}, State)
+    end, State);
+handle_call({receipt_sent, RequestId, Token, Meta}, {Caller, _}, State) ->
+    receipt_write_reply(RequestId, Token, Caller, [claimed],
+        fun() -> receipt_sent(RequestId, Meta, State) end, State);
+handle_call({receipt_complete, RequestId, Token, Value, ClientMeta}, {Caller, _}, State) ->
+    receipt_write_reply(RequestId, Token, Caller, [sent],
+        fun() -> receipt_complete(RequestId, Value, ClientMeta, State) end, State);
+handle_call({receipt_uncertain, RequestId, Token, Reason}, {Caller, _}, State) ->
+    receipt_write_reply(RequestId, Token, Caller, [sent],
+        fun() -> receipt_uncertain(RequestId, Reason, State) end, State);
+handle_call({receipt_release, RequestId, Token}, {Caller, _}, State) ->
+    receipt_write_reply(RequestId, Token, Caller, [claimed, sent],
+        fun() -> receipt_release(RequestId, State) end, State);
 handle_call(_Request, _From, State) ->
     {reply, {error, unsupported_call}, State}.
 
@@ -304,6 +342,10 @@ terminate(_Reason, State) ->
         Tab -> dets:close(Tab)
     end,
     ok.
+%% Upgrade the pre-cursor-cache layout without changing leases or receipts.
+code_change(_OldVsn, State, _Extra) when is_tuple(State),
+        tuple_size(State) =:= 15, element(1, State) =:= state ->
+    {ok, erlang:append_element(State, #{})};
 code_change(_OldVsn, State, _Extra) -> {ok, State}.
 
 run_request(Kind, Role, Prompt, Opts0) when is_atom(Role), is_map(Opts0) ->
@@ -467,7 +509,8 @@ request_billing_sensitive(
     LeaseRef = maps:get(ref, Lease),
     NodeId = maps:get(node_id, Lease),
     RequestId = inference_request_id(Kind, Role, Prompt, Lease, Opts),
-    ReceiptMeta = receipt_meta(RequestId, Kind, Role, Prompt, Lease, Opts),
+    ReceiptMeta = (receipt_meta(RequestId, Kind, Role, Prompt, Lease, Opts))#{
+        receipt_token => LeaseRef},
     case gen_server:call(?SERVER, {receipt_claim, RequestId, ReceiptMeta}, infinity) of
         {completed, Value, CachedClientMeta} ->
             gen_server:cast(?SERVER, {release, LeaseRef}),
@@ -492,7 +535,7 @@ request_billing_sensitive(
             case
                 gen_server:call(
                     ?SERVER,
-                    {receipt_sent, RequestId, ReceiptMeta},
+                    {receipt_sent, RequestId, LeaseRef, ReceiptMeta},
                     infinity
                 )
             of
@@ -519,7 +562,7 @@ request_billing_sensitive(
                 {error, SentPersistReason} ->
                     _ = gen_server:call(
                         ?SERVER,
-                        {receipt_release, RequestId},
+                        {receipt_release, RequestId, LeaseRef},
                         infinity
                     ),
                     gen_server:cast(?SERVER, {release, LeaseRef}),
@@ -549,7 +592,7 @@ handle_billing_result(
 ) ->
     PersistResult = gen_server:call(
         ?SERVER,
-        {receipt_complete, RequestId, Value, ClientMeta},
+        {receipt_complete, RequestId, maps:get(ref, Lease), Value, ClientMeta},
         infinity
     ),
     LeaseRef = maps:get(ref, Lease),
@@ -566,7 +609,15 @@ handle_billing_result(
             ok -> Meta0;
             {error, Reason} -> Meta0#{receipt_persist_error => receipt_error_tag(Reason)}
         end,
-    {ok, Value, Meta};
+    case PersistResult of
+        {error, stale_receipt_claim} ->
+            {error, {inference_receipt_failed, RequestId, stale_receipt_claim}};
+        {error, {invalid_receipt_transition, _} = TransitionError} ->
+            {error, {inference_receipt_failed, RequestId, TransitionError}};
+        {error, not_found} ->
+            {error, {inference_receipt_failed, RequestId, not_found}};
+        _ -> {ok, Value, Meta}
+    end;
 handle_billing_result(
     {error, Reason},
     Kind,
@@ -595,32 +646,24 @@ handle_billing_result(
     ),
     case definitely_not_sent(Reason) of
         true ->
-            _ = gen_server:call(?SERVER, {receipt_release, RequestId}, infinity),
-            request_attempt(
-                Kind,
-                Role,
-                Prompt,
-                Opts,
-                Provider,
-                Model,
-                Attempts - 1,
-                Deadline,
-                lists:usort([NodeId | Exclude]),
-                [{NodeId, Reason} | Errors]
-            );
+            case gen_server:call(?SERVER, {receipt_release, RequestId, LeaseRef}, infinity) of
+                ok -> request_attempt(
+                    Kind, Role, Prompt, Opts, Provider, Model, Attempts - 1, Deadline,
+                    lists:usort([NodeId | Exclude]), [{NodeId, Reason} | Errors]);
+                {error, ReleaseError} ->
+                    {error, {inference_receipt_failed, RequestId, ReleaseError}}
+            end;
         false ->
-            _ = gen_server:call(
+            case gen_server:call(
                 ?SERVER,
-                {receipt_uncertain, RequestId, Reason},
+                {receipt_uncertain, RequestId, LeaseRef, Reason},
                 infinity
-            ),
-            {error, {
-                inference_uncertain,
-                Role,
-                NodeId,
-                RequestId,
-                receipt_error_tag(Reason)
-            }}
+            ) of
+                ok -> {error, {inference_uncertain, Role, NodeId, RequestId,
+                                receipt_error_tag(Reason)}};
+                {error, UncertainError} ->
+                    {error, {inference_receipt_failed, RequestId, UncertainError}}
+            end
     end.
 
 invoke_client(Kind, Prompt, ClientOpts) ->
@@ -1416,6 +1459,92 @@ valid_receipt_id(Id) when is_binary(Id), byte_size(Id) =:= 64 ->
                        (C >= $a andalso C =< $f) end, binary_to_list(Id));
 valid_receipt_id(_) -> false.
 
+list_inference_receipts(Options, State) ->
+    Limit = maps:get(limit, Options, 50),
+    Statuses0 = maps:get(statuses, Options, [uncertain, sent, claimed]),
+    Valid = is_integer(Limit) andalso Limit >= 1 andalso Limit =< 100 andalso
+        is_list(Statuses0) andalso Statuses0 =/= [] andalso length(Statuses0) =< 5 andalso
+        lists:all(fun(S) -> lists:member(S, [uncertain, sent, claimed, completed, retry_approved]) end,
+                  Statuses0),
+    case Valid of
+        false -> {{error, invalid_receipt_query}, State};
+        true ->
+            Statuses = lists:usort(Statuses0),
+            Cursor = maps:get(continuation, Options, start),
+            try
+                Tab = State#state.receipt_tab,
+                Owner = dets:info(Tab, owner),
+                true = is_pid(Owner),
+                Page = case Cursor of
+                    start ->
+                        StatusMatch = lists:foldl(fun(S, Acc) ->
+                            {'orelse', {'=:=', {map_get, status, '$2'}, S}, Acc}
+                        end, false, Statuses),
+                        dets:select(Tab,
+                            [{{{inference_receipt, '$1'}, '$2'},
+                              [{'is_map', '$2'}, {'is_map_key', status, '$2'}, StatusMatch],
+                              ['$1']}], Limit);
+                    {ecai_receipt_cursor, 1, Handle} when is_reference(Handle) ->
+                        %% Only a continuation produced by this process for the
+                        %% still-open table may reach DETS. Raw/legacy/foreign
+                        %% cursors never dispatch to their embedded old PIDs.
+                        #{owner := Owner, statuses := Statuses, continuation := Continuation} =
+                            maps:get(Handle, State#state.receipt_cursors),
+                        dets:select(Continuation);
+                    _ -> throw(invalid_or_expired_receipt_cursor)
+                end,
+                receipt_summary_page(Page, Cursor, Statuses, Owner, State)
+            catch _:_ -> {{error, invalid_or_expired_receipt_cursor}, State} end
+    end.
+
+receipt_summary_page('$end_of_table', Cursor, _Statuses, _Owner, State) ->
+    {{ok, #{receipts => [], continuation => done}}, forget_receipt_cursor(Cursor, State)};
+receipt_summary_page({Ids, Next}, Cursor, Statuses, Owner, State) when is_list(Ids) ->
+    Tab = State#state.receipt_tab,
+    Summaries = lists:flatmap(fun(Id) ->
+        case dets:lookup(Tab, {inference_receipt, Id}) of
+            [{_, R}] when is_map(R) ->
+                [(public_receipt(R#{request_id => Id}))#{owner_state => receipt_owner_state(R)}];
+            _ -> []
+        end
+    end, Ids),
+    {PublicCursor, NextState} = remember_receipt_cursor(Next, Statuses, Owner,
+        forget_receipt_cursor(Cursor, State)),
+    {{ok, #{receipts => Summaries, continuation => PublicCursor}}, NextState};
+receipt_summary_page({error, Why}, _Cursor, _Statuses, _Owner, State) ->
+    {{error, {receipt_discovery_failed, receipt_error_tag(Why)}}, State}.
+
+forget_receipt_cursor({ecai_receipt_cursor, 1, Handle}, State) ->
+    State#state{receipt_cursors = maps:remove(Handle, State#state.receipt_cursors)};
+forget_receipt_cursor(_, State) -> State.
+
+remember_receipt_cursor('$end_of_table', _Statuses, _Owner, State) -> {done, State};
+remember_receipt_cursor(Continuation, Statuses, Owner, State) ->
+    %% Abandoned readers cannot grow this cache indefinitely. Eviction merely
+    %% makes a discovery reader restart; it never changes a receipt or budget.
+    Cache0 = State#state.receipt_cursors,
+    Cache = case map_size(Cache0) >= ?MAX_RECEIPT_CURSORS of
+        true ->
+            {_, Oldest} = lists:min([{maps:get(created, Entry), H}
+                                    || {H, Entry} <- maps:to_list(Cache0)]),
+            maps:remove(Oldest, Cache0);
+        false -> Cache0
+    end,
+    Handle = make_ref(),
+    Entry = #{continuation => Continuation, statuses => Statuses, owner => Owner,
+              created => erlang:unique_integer([monotonic, positive])},
+    {{ecai_receipt_cursor, 1, Handle},
+     State#state{receipt_cursors = Cache#{Handle => Entry}}}.
+
+receipt_owner_state(R) ->
+    case maps:find(receipt_owner, R) of
+        error -> case maps:is_key(receipt_token, R) of false -> legacy; true -> invalid end;
+        {ok, P} when is_pid(P), node(P) =:= node() ->
+            case erlang:is_process_alive(P) of true -> alive; false -> dead end;
+        {ok, P} when is_pid(P) -> unverified;
+        _ -> invalid
+    end.
+
 approve_uncertain_receipt(_Id, _Attempt, Ack, _Caller, _State)
   when Ack =/= accept_duplicate_inference_cost ->
     {error, duplicate_inference_cost_acknowledgement_required};
@@ -1438,6 +1567,9 @@ approve_uncertain_receipt(Id, ExpectedAttempt, _Ack, Caller, State) ->
     end.
 
 persist_retry_approval(Tab, Key, Receipt, Attempt, Caller) ->
+    persist_retry_approval(Tab, Key, Receipt, Attempt, Caller, uncertain_retry).
+
+persist_retry_approval(Tab, Key, Receipt, Attempt, Caller, RecoveryKind) ->
     History = maps:get(retry_history, Receipt, []),
     case is_list(History) of
         false -> {error, invalid_receipt_history};
@@ -1447,9 +1579,13 @@ persist_retry_approval(Tab, Key, Receipt, Attempt, Caller) ->
                 retry_approved_at => now_iso8601(),
                 approved_from_node => atom_to_binary(node(Caller), utf8),
                 approved_from_pid => list_to_binary(pid_to_list(Caller)),
+                recovery_kind => RecoveryKind,
                 duplicate_inference_cost_accepted => true
             },
-            Approved = Receipt#{status => retry_approved, attempt => Attempt + 1,
+            %% Revoke the old claim before allowing another. A late response,
+            %% failure or release cannot alter an approved/newer attempt.
+            Approved = (maps:without([receipt_owner, receipt_token], Receipt))#{
+                status => retry_approved, attempt => Attempt + 1,
                 retry_history => History ++ [Approval]},
             case put_receipt(Tab, Key, Approved) of
                 ok -> {ok, public_receipt(Approved)};
@@ -1463,11 +1599,78 @@ persist_retry_approval(Tab, Key, Receipt, Attempt, Caller) ->
             end
     end.
 
+approve_orphaned_receipt(_Id, _Attempt, Ack, _Caller, _State)
+  when Ack =/= accept_duplicate_inference_cost ->
+    {error, duplicate_inference_cost_acknowledgement_required};
+approve_orphaned_receipt(_Id, Attempt, _Ack, _Caller, _State)
+  when not is_integer(Attempt); Attempt < 1 ->
+    {error, invalid_expected_attempt};
+approve_orphaned_receipt(Id, Attempt, _Ack, Caller, State) ->
+    %% Check admission and ownership in the same serialized transaction as
+    %% approval. Age is not evidence that an upstream execution never ran.
+    Enabled = lists:any(fun(N) -> maps:get(enabled, N, true) end,
+                        maps:values(State#state.nodes)),
+    case {Enabled, maps:size(State#state.leases)} of
+        {true, _} -> {error, inference_admission_enabled};
+        {false, Count} when Count > 0 -> {error, {inference_not_drained, Count}};
+        {false, 0} ->
+            Tab = State#state.receipt_tab, Key = {inference_receipt, Id},
+            case dets:lookup(Tab, Key) of
+                [{Key, #{status := Status} = Receipt}]
+                  when Status =:= claimed; Status =:= sent ->
+                    case maps:get(attempt, Receipt, 1) =:= Attempt of
+                        false -> {error, stale_receipt_attempt};
+                        true ->
+                            case orphan_owner_status(Receipt) of
+                                ok -> persist_retry_approval(Tab, Key, Receipt, Attempt,
+                                                             Caller, orphaned_retry);
+                                {error, _} = Error -> Error
+                            end
+                    end;
+                [{Key, #{status := Status}}] -> {error, {receipt_not_orphan_candidate, Status}};
+                [] -> {error, not_found};
+                {error, Why} -> {error, {receipt_lookup_failed, receipt_error_tag(Why)}};
+                _ -> {error, invalid_inference_receipt_state}
+            end
+    end.
+
+orphan_owner_status(Receipt) ->
+    case maps:find(receipt_owner, Receipt) of
+        error ->
+            %% Legacy receipts have no owner/token. Recovery is explicit and
+            %% the old untagged write protocol is no longer accepted.
+            case maps:is_key(receipt_token, Receipt) of
+                false -> ok;
+                true -> {error, invalid_receipt_owner}
+            end;
+        {ok, Pid} when is_pid(Pid), node(Pid) =:= node() ->
+            case erlang:is_process_alive(Pid) of
+                true -> {error, receipt_owner_alive};
+                false -> ok
+            end;
+        {ok, Pid} when is_pid(Pid) -> {error, receipt_owner_unverified};
+        _ -> {error, invalid_receipt_owner}
+    end.
+
+receipt_write_reply(Id, Token, Caller, Allowed, Fun, State) ->
+    case dets:lookup(State#state.receipt_tab, {inference_receipt, Id}) of
+        [{_, #{receipt_token := Token, receipt_owner := Caller, status := Status}}]
+          when is_reference(Token) ->
+            case lists:member(Status, Allowed) of
+                true -> receipt_reply(Id, Fun, State);
+                false -> {reply, {error, {invalid_receipt_transition, Status}}, State}
+            end;
+        [{_, _}] -> {reply, {error, stale_receipt_claim}, State};
+        [] -> {reply, {error, not_found}, State};
+        {error, Why} ->
+            {reply, {error, {receipt_lookup_failed, receipt_error_tag(Why)}}, State}
+    end.
+
 receipt_sent(RequestId, Meta, State) ->
     Tab = State#state.receipt_tab,
     Key = {inference_receipt, RequestId},
     Existing = receipt_value(Tab, Key, #{}),
-    Receipt = (maps:merge(Existing, Meta))#{
+    Receipt = (maps:merge(Existing, maps:without([receipt_owner, receipt_token], Meta)))#{
         status => sent,
         sent_at => now_iso8601()
     },
@@ -1556,6 +1759,7 @@ public_receipt_attempt(Receipt) ->
     Base0 = maps:with([request_id, schema, kind, role, provider, node_id, model,
         prompt_sha256, options_sha256, created_at, claimed_at, sent_at,
         uncertain_at, completed_at, status, attempt, retry_approved_at,
+        recovery_kind,
         approved_from_node, approved_from_pid, duplicate_inference_cost_accepted], Receipt),
     Base = case maps:find(error, Receipt) of
         {ok, E} when is_atom(E) -> Base0#{error => E};

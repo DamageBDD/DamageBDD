@@ -6,7 +6,7 @@
 -record(state, {nodes=#{}, leases=#{}, seq=0, health_interval_ms=30000,
     health_timeout_ms=5000, failure_threshold=2, last_probe_at=undefined,
     receipt_tab=undefined, receipt_file=undefined, probe_timer=undefined,
-    config_revision=0, receipt_counts=#{}, lease_started=#{}, probes=#{}}).
+    config_revision=0, receipt_counts=#{}, lease_started=#{}, probes=#{}, receipt_cursors=#{}}).
 fixture_node(Model) -> #{id => <<"unit">>, provider => ollama, enabled => true,
     host => "127.0.0.1", port => 11434, roles => [patch],
     default_model => Model, models => all, auth => none}.
@@ -120,27 +120,37 @@ receipt_counters_follow_transitions_and_restart_test() ->
     Opts = #{state_root => Root, nodes => [(fixture_node(<<"fixture">>))#{enabled => false}]},
     {ok, S0} = ecai_ollama_pool:init(Opts),
     receive probe_all -> ok after 0 -> ok end,
-    From = {self(), make_ref()}, Id = <<"unit-receipt">>,
+    From = {self(), make_ref()}, Id = binary:copy(<<"c">>, 64), Token = make_ref(),
     try
-        {reply, {ok, claimed}, S1} = ecai_ollama_pool:handle_call({receipt_claim, Id, #{}}, From, S0),
+        {reply, {ok, claimed}, S1} = ecai_ollama_pool:handle_call({receipt_claim, Id, #{receipt_token => Token}}, From, S0),
         ?assertEqual(#{claimed => 1}, S1#state.receipt_counts),
-        {reply, ok, S2} = ecai_ollama_pool:handle_call({receipt_sent, Id, #{}}, From, S1),
+        {reply, ok, S2} = ecai_ollama_pool:handle_call({receipt_sent, Id, Token, #{}}, From, S1),
         ?assertEqual(#{sent => 1}, S2#state.receipt_counts),
-        {reply, ok, S3} = ecai_ollama_pool:handle_call({receipt_uncertain, Id,
+        {reply, ok, S3} = ecai_ollama_pool:handle_call({receipt_uncertain, Id, Token,
             {ollama_request_failed, {await_body_failed, {error, timeout}}}}, From, S2),
         ?assertEqual(#{uncertain => 1}, S3#state.receipt_counts),
-        {reply, {blocked, _}, S4} = ecai_ollama_pool:handle_call({receipt_claim, Id, #{}}, From, S3),
+        {reply, {blocked, _}, S4} = ecai_ollama_pool:handle_call({receipt_claim, Id, #{receipt_token => Token}}, From, S3),
         ?assertEqual(S3#state.receipt_counts, S4#state.receipt_counts),
-        {reply, ok, S5} = ecai_ollama_pool:handle_call({receipt_complete, Id, <<"ok">>, #{}}, From, S4),
+        ?assertMatch({reply, {error, {invalid_receipt_transition, uncertain}}, S4},
+            ecai_ollama_pool:handle_call({receipt_complete, Id, Token, <<"late">>, #{}}, From, S4)),
+        {reply, {ok, _}, S4A} = ecai_ollama_pool:handle_call(
+            {approve_inference_retry, Id, 1, accept_duplicate_inference_cost}, From, S4),
+        Token2 = make_ref(),
+        {reply, {ok, claimed}, S4B} = ecai_ollama_pool:handle_call(
+            {receipt_claim, Id, #{receipt_token => Token2}}, From, S4A),
+        {reply, ok, S4C} = ecai_ollama_pool:handle_call({receipt_sent, Id, Token2, #{}}, From, S4B),
+        {reply, ok, S5} = ecai_ollama_pool:handle_call(
+            {receipt_complete, Id, Token2, <<"ok">>, #{}}, From, S4C),
         ?assertEqual(#{completed => 1}, S5#state.receipt_counts),
         ok = ecai_ollama_pool:terminate(normal, S5),
         {ok, S6} = ecai_ollama_pool:init(Opts),
         receive probe_all -> ok after 0 -> ok end,
         ?assertEqual(#{completed => 1}, S6#state.receipt_counts),
-        {reply, {completed, <<"ok">>, #{}}, S7} = ecai_ollama_pool:handle_call({receipt_claim, Id, #{}}, From, S6),
+        {reply, {completed, <<"ok">>, #{}}, S7} = ecai_ollama_pool:handle_call({receipt_claim, Id, #{receipt_token => Token}}, From, S6),
         ?assertEqual(S6#state.receipt_counts, S7#state.receipt_counts),
-        {reply, ok, S8} = ecai_ollama_pool:handle_call({receipt_release, Id}, From, S7),
-        ?assertEqual(#{}, S8#state.receipt_counts),
+        {reply, {error, {invalid_receipt_transition, completed}}, S8} =
+            ecai_ollama_pool:handle_call({receipt_release, Id, Token2}, From, S7),
+        ?assertEqual(#{completed => 1}, S8#state.receipt_counts),
         ok = ecai_ollama_pool:terminate(normal, S8)
     after
         dets:close(ecai_inference_receipts_dets), file:del_dir_r(Root)
