@@ -878,6 +878,11 @@ socket_status(Socket, Deadline) ->
         {artist, <<"metadata/by-key/artist">>}, {album, <<"metadata/by-key/album">>},
         {date, <<"metadata/by-key/date">>}, {genre, <<"metadata/by-key/genre">>},
         {codec, <<"current-tracks/audio/codec">>}, {bitrate, <<"current-tracks/audio/demux-bitrate">>},
+        {audio_index, <<"current-tracks/audio/ff-index">>},
+        {external_audio, <<"current-tracks/audio/external">>},
+        {audio_pts, <<"audio-pts">>}, {speed, <<"speed">>},
+        {seeking, <<"seeking">>}, {buffering, <<"paused-for-cache">>},
+        {eof, <<"eof-reached">>},
         {sample_rate, <<"audio-params/samplerate">>},
         {channels, <<"audio-params/hr-channels">>}, {path, <<"path">>}
     ],
@@ -885,6 +890,7 @@ socket_status(Socket, Deadline) ->
     Pending = maps:from_list([{I, K} || {I, {K, _}} <- Indexed]),
     Payload = [[jsx:encode(#{<<"command">> => [<<"get_property">>, Name], <<"request_id">> => I}),
                 <<"\n">>] || {I, {_, Name}} <- Indexed],
+    Sent = erlang:monotonic_time(millisecond),
     Sample = case gen_tcp:send(Socket, Payload) of
         ok -> receive_status(Socket, Pending, #{}, Deadline, ?IPC_REPLY_MAX_BYTES);
         {error, Why} -> incomplete_status(Pending, #{}, {mpv_ipc_send_failed, Why})
@@ -901,7 +907,19 @@ socket_status(Socket, Deadline) ->
             listening_media(Sample);
         _ -> #{}
     end,
-    Playback#{listening_media => Media}.
+    Playback#{listening_media => Media, visual_clock => visual_clock(Sample, Sent)}.
+
+%% audio-pts is the position of the selected audio. Anchor it at the IPC
+%% measurement, before the caller does any playlist work or GTK rendering.
+visual_clock(#{first_path := P, path := P, audio_index := Index, audio_pts := Pos,
+               speed := Speed, external_audio := false, idle_active := false,
+               seeking := false, buffering := false, pause := false, eof := false,
+               pts_received_ms := Received}, Sent)
+  when is_binary(P), P =/= <<>>, is_integer(Index), Index >= 0,
+       is_number(Pos), Pos >= 0, is_number(Speed), Speed > 0, Received - Sent < 200 ->
+    #{position_ms => round(Pos*1000), sampled_ms => Sent+(Received-Sent) div 2,
+      stream_index => Index, speed => Speed};
+visual_clock(_, _) -> undefined.
 
 receive_status(_, Pending, Sample, _, _) when map_size(Pending) =:= 0 -> Sample;
 receive_status(Socket, Pending, Sample, Deadline, Budget) ->
@@ -917,7 +935,11 @@ receive_status(Socket, Pending, Sample, Deadline, Budget) ->
                         {ok, ok} -> undefined;
                         {error, _} = Error -> Error
                     end,
-                    receive_status(Socket, Next, Sample#{Key => Value}, Deadline, Remaining);
+                    Updated = case Key of
+                        audio_pts -> Sample#{pts_received_ms => erlang:monotonic_time(millisecond)};
+                        _ -> Sample
+                    end,
+                    receive_status(Socket, Next, Updated#{Key => Value}, Deadline, Remaining);
                 _ -> receive_status(Socket, Pending, Sample, Deadline, Remaining)
             end;
         {ok, _} -> incomplete_status(Pending, Sample, mpv_ipc_reply_too_large);

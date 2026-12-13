@@ -76,7 +76,11 @@ beat analysis; existing cache entries without BPM cannot satisfy a tempo filter.
 
 The Listening layout places the cover beside the track details on wide windows and above them on smaller screens. The album, release year, codec, sample rate, channels and bitrate appear when MPV reports them. The catalog supplies style, BPM and licence details for the current Ektoplazm recording. Hover over the artist or style line for its attribution.
 
-The listening stage fills the window. On a wide display, drag the wireframe to rotate its elliptical cross-sections and follow the three amber tracers around the knot. Playback sets the knot in motion. The tracers make one circuit every 32 beats at the tagged tempo, with a 120 BPM default and a display range of 20–400 BPM. Pausing holds the current frame. GTK’s reduced-motion setting keeps it still. At phone widths the drawing fades into the edge and the controls stack beneath the cover and track details.
+The listening stage fills the window. Use the arrows beside the scene name to cycle through **Orbit**, **Aurora** and **Prism**. They brighten on hover or keyboard focus and accept a tap on touchscreens. Tab to either arrow and press Space to switch scenes. The selected scene stays active when the track changes. At phone widths, a miniature scene sits beside the cover, with the track details and controls below.
+
+Orbit expands its wireframe on a hit, Aurora lifts its coloured ribbons and Prism opens its facets. Stronger attacks produce larger accents. Drag the drawing to change the view. Pausing holds the scene, and GTK’s reduced-motion setting keeps the graphics still.
+
+For local recordings, including cached Ektoplazm tracks, FFmpeg reads short windows of the selected audio stream. The player schedules detected attacks against MPV’s audio position and playback speed. A BPM tag is optional. After a seek, pulses resume when the new window is ready. Streams, external audio tracks and installations without FFmpeg retain the scene’s ambient motion.
 
 The renderer runs in the native GTK node. For a source installation, run `make -B -C apps/erm/c_src/gtknode4` and rebuild the Erlang application. If ERM runs from an installed release, deploy the updated release with the rebuilt `priv/bin/gtknode4` and restart the user service.
 

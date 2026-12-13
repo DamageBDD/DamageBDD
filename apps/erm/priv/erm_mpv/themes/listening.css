@@ -19,6 +19,41 @@ window.dj-window, .dj-scroll, .dj-scroll > viewport {
     letter-spacing: 0.14em;
 }
 .dj-now { padding: 16px; }
+/* The mode and chevrons remain visible for touch. Hover and keyboard focus
+   bring up the full selector without moving the artwork or changing scenes. */
+.dj-scenes {
+    background: rgba(15,23,21,0.74);
+    border: 1px solid rgba(137,172,155,0.24);
+    border-radius: 24px;
+    color: #b7c8be;
+}
+.dj-scenes:hover, .dj-scenes:focus-within, .dj-now:hover .dj-scenes {
+    background: #202b26;
+    border-color: #607369;
+    color: #e3ece5;
+}
+.dj-scene-name {
+    font-family: "IBM Plex Mono", monospace;
+    font-size: 12px;
+}
+button.dj-scene-button {
+    background: transparent;
+    color: inherit;
+    border: none;
+    border-radius: 22px;
+    padding: 0;
+    box-shadow: none;
+    font-size: 22px;
+}
+button.dj-scene-button:hover, button.dj-scene-button:focus-visible {
+    background: #33423a;
+    color: #ecf7ea;
+}
+button.dj-scene-button:focus-visible {
+    outline: 2px solid #cfe3ca;
+    outline-offset: -3px;
+}
+button.dj-scene-button:active { background: #415448; }
 .dj-cover, .dj-orbit {
     background-color: #171b1a;
     border: 1px solid #404945;

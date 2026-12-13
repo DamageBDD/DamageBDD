@@ -88,6 +88,7 @@ typedef struct {
   char *text;
   char *title;
   char *tooltip;
+  char *accessible_label;
   char *placeholder;
   char *orientation;
   char *css_class;
@@ -135,6 +136,10 @@ typedef struct {
   gboolean shown;
   gboolean has_focus;
   gboolean focus;
+  gboolean has_orbit_scene;
+  double orbit_scene;
+  gboolean has_orbit_pulse;
+  double orbit_pulse;
   gboolean has_orbit_bpm;
   double orbit_bpm;
   gboolean has_orbit_field;
@@ -278,6 +283,7 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->text);
   g_free(opts->title);
   g_free(opts->tooltip);
+  g_free(opts->accessible_label);
   g_free(opts->placeholder);
   g_free(opts->orientation);
   g_free(opts->css_class);
@@ -419,6 +425,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("text", text)
     GN4_STRING_OPTION("title", title)
     GN4_STRING_OPTION("tooltip", tooltip)
+    GN4_STRING_OPTION("accessible_label", accessible_label)
     GN4_STRING_OPTION("placeholder", placeholder)
     GN4_STRING_OPTION("orientation", orientation)
     GN4_STRING_OPTION("class", css_class)
@@ -499,6 +506,8 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
       continue;                                                               \
     }
 
+    GN4_NUMBER_OPTION("orbit_scene", has_orbit_scene, orbit_scene)
+    GN4_NUMBER_OPTION("orbit_pulse", has_orbit_pulse, orbit_pulse)
     GN4_NUMBER_OPTION("orbit_bpm", has_orbit_bpm, orbit_bpm)
     GN4_NUMBER_OPTION("value", has_value, value)
     GN4_NUMBER_OPTION("scroll_value", has_scroll_value, scroll_value)
@@ -524,6 +533,12 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     if (ei_skip_term(buf, idx) < 0)
       return FALSE;
   }
+  if (opts->has_orbit_scene && (!isfinite(opts->orbit_scene) || opts->orbit_scene < 0 ||
+      opts->orbit_scene > 2 || floor(opts->orbit_scene) != opts->orbit_scene))
+    return FALSE;
+  if (opts->has_orbit_pulse && (!isfinite(opts->orbit_pulse) ||
+      opts->orbit_pulse < 0 || opts->orbit_pulse > 1))
+    return FALSE;
   if (opts->has_scroll_y && (!isfinite(opts->scroll_y) || opts->scroll_y < 0))
     return FALSE;
   const char *policies[] = {opts->hscroll, opts->vscroll};
@@ -1408,7 +1423,10 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   entry->suppress_events = TRUE;
 
-  if ((opts->has_playing || opts->has_orbit_bpm) &&
+  if (opts->accessible_label)
+    gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                   opts->accessible_label, -1);
+  if ((opts->has_playing || opts->has_orbit_scene || opts->has_orbit_pulse || opts->has_orbit_bpm) &&
       G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_orbit_get_type())) {
     Gn4Orbit *orbit = (Gn4Orbit *)widget;
     if (opts->has_orbit_bpm)
@@ -1417,6 +1435,10 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
       orbit->playing = opts->playing;
       gn4_orbit_sync(orbit);
     }
+    if (opts->has_orbit_scene)
+      gn4_orbit_set_scene(orbit, (int)opts->orbit_scene);
+    if (opts->has_orbit_pulse)
+      gn4_orbit_pulse(orbit, opts->orbit_pulse);
   }
   if (opts->has_viewport) {
     entry->viewport_events = opts->viewport;

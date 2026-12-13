@@ -82,9 +82,11 @@
     dj_notice = undefined,
     listening_media = #{},
     listening_view = #{},
+    visual_scene = 0,
     cover_path = unrendered,
     cover_worker = undefined,
-    cover_slot = 0
+    cover_slot = 0,
+    beat_sync = undefined
 }).
 
 %%%===================================================================
@@ -224,6 +226,7 @@ handle_info(build_ui, State = #state{window = undefined}) ->
             ?LOG_NOTICE("ERM media UI initialized (shown=~p)", [ReadyState#state.show_requested]),
             _ = apply_mpv_theme(ReadyState#state.theme),
             _ = apply_layout(ReadyState#state.layout),
+            render_visual_scene(ReadyState),
             _ = refresh_playlist(ReadyState),
             {noreply, poll_listening(render_listening(ReadyState))};
         {retry, Reason} ->
@@ -294,6 +297,14 @@ handle_info(
         ui_retry = Timer
     })};
 %% DJ controls run outside the UI server, including startup and capture setup.
+handle_info({gtkgs, Button, click, _, _}, State = #state{layout=listening,show_requested=true,window=W})
+  when W =/= undefined, (Button =:= dj_scene_prev orelse Button =:= dj_scene_next) ->
+    Direction = case Button of dj_scene_prev -> -1; dj_scene_next -> 1 end,
+    Count = tuple_size(visual_scenes()),
+    Scene = (State#state.visual_scene + Direction + Count) rem Count,
+    Next = State#state{visual_scene=Scene},
+    render_visual_scene(Next),
+    {noreply,Next};
 handle_info({gtkgs, dj_request_button, click, _Data, _Args}, State) ->
     {noreply, submit_dj_request(State)};
 handle_info({gtkgs, dj_request_entry, keypress, _Data, ['Return', _Text]}, State) ->
@@ -341,6 +352,21 @@ handle_info({dj_mic_level, Ref, Level},
                            dj_status = #{phase := listening, mic_ref := Ref} = DJ})
   when W =/= undefined, is_reference(Ref), is_number(Level), Level >= 0, Level =< 1 ->
     {noreply, render_mic(State#state{dj_status = DJ#{mic_level => Level}})};
+%% Beats can arrive after a seek, scene rebuild, or close. The clock identity
+%% and the current MPV anchor both have to agree before a pulse reaches GTK.
+handle_info({dj_beat, Pid, Media, At, Strength},
+            S=#state{beat_sync={Pid,Media,Pos,Rate,Stamp}, playback_state=playing,
+                     layout=listening, show_requested=true, window=W})
+    when W =/= undefined, is_integer(At), is_number(Strength), Strength > 0, Strength =< 1 ->
+    Age = erlang:monotonic_time(millisecond)-Stamp,
+    Offset = (At-Pos)/Rate-Age,
+    case Age >= 0 andalso Age =< 1800 andalso Offset >= -110 andalso Offset =< 35 of
+        true -> _ = ui_config(dj_now,[{orbit_pulse,Strength}]);
+        false -> ok
+    end,
+    {noreply,S};
+handle_info({'EXIT',Pid,_}, S=#state{beat_sync={Pid,_,_,_,_}}) ->
+    {noreply,S#state{beat_sync=undefined}};
 handle_info({dj_cover, Token, Result}, State = #state{cover_worker = {_, Ref, Token}}) ->
     demonitor_ref(Ref),
     {noreply, show_cover(Result, State#state{cover_worker = undefined})};
@@ -437,7 +463,7 @@ handle_info({gtkgs, seek_scale, change, _Data, [#{value := Value}]}, State) when
         ?SEEK_DEBOUNCE_MS,
         apply_seek
     ),
-    {noreply, State#state{seek_timer = Timer, pending_seek = Percent}};
+    {noreply, stop_visual_beats(State#state{seek_timer = Timer, pending_seek = Percent})};
 handle_info({gtkgs, volume_scale, change, _Data, [#{value := Value}]}, State) when
     is_number(Value)
 ->
@@ -506,6 +532,7 @@ terminate(_Reason, State) ->
     stop_ui_worker(State#state.dj_poll),
     stop_ui_worker(State#state.catalog_poll),
     stop_ui_worker(State#state.cover_worker),
+    _ = stop_visual_beats(State),
     case State#state.window of
         undefined -> ok;
         _ -> best_effort(fun() -> gtkgs:destroy(mpv_window) end)
@@ -653,21 +680,29 @@ builtin_listening_tree() ->
                                          {class, "dj-pill"}]}
                                 ]},
                             {frame, dj_now,
-                                [{orient, vertical}, {spacing, 14}, {orbit_field, true},
+                                [{orient, vertical}, {spacing, 14}, {orbit_field, true}, {orbit_scene, 0},
                                  {hexpand, true}, {vexpand, true}, {class, "dj-now"}],
                                 [
                                     {frame, dj_record,
                                         [{orient, vertical}, {spacing, 14}, {valign, center}, {hexpand, true}],
                                         [
-                                            {frame, dj_sleeve,
-                                                [{orient, vertical}, {align, center}, {valign, center}],
+                                            {frame, dj_sleeve_row,
+                                                [{orient, horizontal}, {homogeneous, true}, {spacing, 8},
+                                                 {hexpand, true}, {valign, center}],
                                                 [
-                                                    {picture, dj_cover,
-                                                        [{show, false}, {width, 192}, {height, 192},
-                                                         {tooltip, "Album artwork"}, {class, "dj-cover"}]},
-                                                    {label, dj_orbit,
-                                                        [{text, ""}, {width, 192}, {height, 192},
-                                                         {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                                    {frame, dj_sleeve,
+                                                        [{orient, vertical}, {align, center}, {valign, center}],
+                                                        [
+                                                            {picture, dj_cover,
+                                                                [{show, false}, {width, 136}, {height, 136},
+                                                                 {tooltip, "Album artwork"}, {class, "dj-cover"}]},
+                                                            {label, dj_orbit,
+                                                                [{text, ""}, {width, 136}, {height, 136},
+                                                                 {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                                        ]},
+                                                    {frame, dj_scene_viewport,
+                                                        [{show, true}, {min_height, 136}, {hexpand, true},
+                                                         {class, "dj-scene-viewport"}], []}
                                                 ]},
                                             {frame, dj_identity,
                                                 [{orient, vertical}, {spacing, 3}, {valign, center}, {hexpand, true}, {class, "dj-identity"}],
@@ -691,7 +726,25 @@ builtin_listening_tree() ->
                                                          {width_chars, 1}, {class, "dj-format"}]}
                                                 ]}
                                         ]},
-                                    {frame, dj_clearance, [{show, false}, {hexpand, true}], []}
+                                    {frame, dj_clearance,
+                                        [{orient, vertical}, {valign, 'end'}, {hexpand, true}],
+                                        [
+                                            {frame, dj_scene_controls,
+                                                [{orient, horizontal}, {align, center}, {class, "dj-scenes"}],
+                                                [
+                                                    {button, dj_scene_prev,
+                                                        [{label, "‹"}, {min_width, 44}, {min_height, 44},
+                                                         {accessible_label, "Previous visualization"},
+                                                         {tooltip, "Previous visualization"}, {class, "dj-scene-button"}]},
+                                                    {label, dj_scene_name,
+                                                        [{text, "Orbit"}, {width_chars, 6}, {align, center},
+                                                         {class, "dj-scene-name"}]},
+                                                    {button, dj_scene_next,
+                                                        [{label, "›"}, {min_width, 44}, {min_height, 44},
+                                                         {accessible_label, "Next visualization"},
+                                                         {tooltip, "Next visualization"}, {class, "dj-scene-button"}]}
+                                                ]}
+                                        ]}
                                 ]},
                             {frame, dj_progress,
                                 [{orient, vertical}, {class, "dj-progress"}],
@@ -1457,6 +1510,41 @@ builtin_listening_css() ->
         "    letter-spacing: 0.14em;\n"
         "}\n"
         ".dj-now { padding: 16px; }\n"
+        "/* The mode and chevrons remain visible for touch. Hover and keyboard focus\n"
+        "   bring up the full selector without moving the artwork or changing scenes. */\n"
+        ".dj-scenes {\n"
+        "    background: rgba(15,23,21,0.74);\n"
+        "    border: 1px solid rgba(137,172,155,0.24);\n"
+        "    border-radius: 24px;\n"
+        "    color: #b7c8be;\n"
+        "}\n"
+        ".dj-scenes:hover, .dj-scenes:focus-within, .dj-now:hover .dj-scenes {\n"
+        "    background: #202b26;\n"
+        "    border-color: #607369;\n"
+        "    color: #e3ece5;\n"
+        "}\n"
+        ".dj-scene-name {\n"
+        "    font-family: \"IBM Plex Mono\", monospace;\n"
+        "    font-size: 12px;\n"
+        "}\n"
+        "button.dj-scene-button {\n"
+        "    background: transparent;\n"
+        "    color: inherit;\n"
+        "    border: none;\n"
+        "    border-radius: 22px;\n"
+        "    padding: 0;\n"
+        "    box-shadow: none;\n"
+        "    font-size: 22px;\n"
+        "}\n"
+        "button.dj-scene-button:hover, button.dj-scene-button:focus-visible {\n"
+        "    background: #33423a;\n"
+        "    color: #ecf7ea;\n"
+        "}\n"
+        "button.dj-scene-button:focus-visible {\n"
+        "    outline: 2px solid #cfe3ca;\n"
+        "    outline-offset: -3px;\n"
+        "}\n"
+        "button.dj-scene-button:active { background: #415448; }\n"
         ".dj-cover, .dj-orbit {\n"
         "    background-color: #171b1a;\n"
         "    border: 1px solid #404945;\n"
@@ -1718,6 +1806,13 @@ change_layout(Layout, State = #state{layout = Old}) ->
             self() ! build_ui,
             leave_listening(State#state{layout = Layout, window = undefined})
     end.
+
+visual_scenes() -> {"Orbit","Aurora","Prism"}.
+
+render_visual_scene(#state{layout=listening,visual_scene=Scene}) ->
+    _ = ui_config(dj_now,[{orbit_scene,Scene}]),
+    ui_config(dj_scene_name,[{text,element(Scene+1,visual_scenes())}]);
+render_visual_scene(_) -> ok.
 
 submit_dj_request(State) ->
     case ui_read(dj_request_entry, text) of
@@ -2090,7 +2185,16 @@ resize_listening(S = #state{layout=listening,show_requested=true,window=W,listen
                     _ = ui_config(player_root,[{classes,Classes}]),
                     _ = ui_config(dj_now,[{orient,Hero},{homogeneous,Split}]),
                     _ = ui_config(dj_record,[{orient,Record}]),
-                    _ = ui_config(dj_clearance,[{show,Split}]),
+                    %% At phone widths the sleeve and the drawing share a row.
+                    %% The viewport is also the native drawing's clipping region.
+                    {ArtSize, RowAlign} = case Split of
+                        true -> {192,center};
+                        false -> {136,fill}
+                    end,
+                    _ = ui_config(dj_scene_viewport,[{show,not Split}]),
+                    _ = ui_config(dj_sleeve_row,[{homogeneous,not Split},{align,RowAlign},{hexpand,not Split}]),
+                    _ = ui_config(dj_cover,[{width,ArtSize},{height,ArtSize}]),
+                    _ = ui_config(dj_orbit,[{width,ArtSize},{height,ArtSize}]),
                     _ = ui_config(dj_controls,[{orient,Controls},{spacing,Spacing}]),
                     S#state{listening_view=View#{size_class=>Layout}}
             end;
@@ -2106,7 +2210,7 @@ listening_size_class(_) -> {vertical,vertical,vertical,"dj-root",10}.
 
 leave_listening(S) ->
     stop_ui_worker(S#state.cover_worker),
-    S#state{cover_worker=undefined,cover_path=unrendered,listening_view=#{}}.
+    stop_visual_beats(S#state{cover_worker=undefined,cover_path=unrendered,listening_view=#{}}).
 
 update_cover(Path, S = #state{cover_path=Path}) -> S;
 update_cover(Path, S) ->
@@ -2659,9 +2763,9 @@ stop_playback(State = #state{listening_view = View}) ->
         {ok, _Reply, State1} ->
             _ = ui_config(playback_detail, [{text, "Stopped"}]),
             update_status("Stopped"),
-            {ok, State1#state{
+            {ok, stop_visual_beats(State1#state{
                 playback_state = stopped, loaded_track_id = undefined, loaded_track_path = undefined
-            }};
+            })};
         {error, StopReason, State1} ->
             {{error, StopReason}, State1}
     end.
@@ -2725,7 +2829,40 @@ apply_playback_status(Status, State) when is_map(Status) ->
     %% its path advances, mirror that into the persistent playlist manager.
     %% This is metadata/state synchronisation only: it sends no playback
     %% command and therefore cannot interrupt the surviving MPV session.
-    render_listening(sync_playlist_position(Path0, State1)).
+    Synced = sync_visual_beats(maps:get(visual_clock,Status,undefined),State1),
+    render_listening(sync_playlist_position(Path0, Synced)).
+
+sync_visual_beats(#{position_ms:=Pos,speed:=Rate,sampled_ms:=Stamp,stream_index:=Index},
+                  S=#state{layout=listening,window=W,show_requested=true,playback_state=playing,
+                           loaded_track_path=Path,pending_seek=undefined})
+  when W =/= undefined, is_list(Path), is_integer(Index), Index >= 0, is_integer(Pos), Pos >= 0,
+       is_integer(Stamp), is_number(Rate), Rate > 0 ->
+    case filename:pathtype(Path) of
+        absolute -> anchor_visual_beats({Path,Index},Pos,Rate,Stamp,S);
+        _ -> stop_visual_beats(S)
+    end;
+sync_visual_beats(_,S) -> stop_visual_beats(S).
+
+anchor_visual_beats(_,_,_,Stamp,S=#state{beat_sync={_,_,_,_,OldStamp}}) when Stamp < OldStamp ->
+    S;
+anchor_visual_beats(Media,Pos,Rate,Stamp,S) ->
+    Pid = case S#state.beat_sync of
+        undefined ->
+            {ok,Clock}=erm_dj_beat_clock:start_link(self()),
+            Clock;
+        {Clock,_,_,_,_} -> Clock
+    end,
+    ok=erm_dj_beat_clock:sync(Pid,Media,Pos,Rate,Stamp),
+    S#state{beat_sync={Pid,Media,Pos,Rate,Stamp}}.
+
+stop_visual_beats(S=#state{beat_sync=undefined}) -> S;
+stop_visual_beats(S=#state{beat_sync={Pid,_,_,_,_}}) ->
+    erm_dj_beat_clock:stop(Pid),
+    case {S#state.window,S#state.layout} of
+        {W,listening} when W =/= undefined -> _ = ui_config(dj_now,[{orbit_pulse,0}]);
+        _ -> ok
+    end,
+    S#state{beat_sync=undefined}.
 
 sync_playlist_position(Path0, State) ->
     case has_loaded_path(Path0) of
@@ -2949,7 +3086,7 @@ mark_mpv_disconnected(Reason, State) ->
     report_mpv_error(disconnected, Reason, clear_listening_signal(DisconnectedState)).
 
 clear_listening_signal(State = #state{layout=listening}) ->
-    render_listening(State#state{playback_state=idle,listening_media=#{}});
+    render_listening(stop_visual_beats(State#state{playback_state=idle,listening_media=#{}}));
 clear_listening_signal(State) -> State.
 
 report_mpv_error(Function, Reason, State = #state{mpv_errors = Errors}) ->

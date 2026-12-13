@@ -48,6 +48,39 @@ close_during_startup_and_rebuild()->
             [dj_ui_owner,dj_ui_ready,dj_ui_capture_create,dj_ui_block,dj_ui_status])
     end.
 
+visualization_controls_test_()->{timeout,10,fun visualization_controls/0}.
+visualization_controls()->
+    ets:new(dj_ui_widgets,[named_table,public,set]),
+    persistent_term:put(dj_ui_owner,self()),
+    application:unset_env(erm,erm_mpv_layout),
+    Workers=[begin P=spawn(fun wait/0),true=register(N,P),P end
+             || N<-[gtkgs,gtknode4,erm_mpv_proc]],
+    {ok,Player}=erm_mpv:start_link(),
+    try
+        await(fun()->gtkgs:read(dj_scene_name,text)=:="Orbit" end),
+        ?assertEqual("Previous visualization",gtkgs:read(dj_scene_prev,accessible_label)),
+        ?assertEqual("Next visualization",gtkgs:read(dj_scene_next,accessible_label)),
+        lists:foreach(fun({Button,Mode,Name})->
+            ?assert(gtkgs:read(Button,min_width)>=44),
+            send(Player,Button),
+            await(fun()->gtkgs:read(dj_scene_name,text)=:=Name end),
+            ?assertEqual(Mode,gtkgs:read(dj_now,orbit_scene))
+        end,[{dj_scene_prev,2,"Prism"},{dj_scene_next,0,"Orbit"},{dj_scene_next,1,"Aurora"}]),
+        ok=erm_mpv:close(),send(Player,dj_scene_prev),ok=erm_mpv:show(),
+        ?assertEqual("Aurora",gtkgs:read(dj_scene_name,text)),
+        ok=erm_mpv:set_layout(compact),
+        await(fun()->gtkgs:read(playlist_list,items)=/= {error,not_found} end),
+        ok=erm_mpv:set_layout(listening),
+        await(fun()->gtkgs:read(dj_scene_name,text)=:="Aurora" end),
+        ?assertEqual(1,gtkgs:read(dj_now,orbit_scene)),
+        receive {mpv_command,F,_}->error({scene_changed_playback,F});
+                {dj_action,F,_,_}->error({scene_submitted_request,F})
+        after 20->ok end
+    after
+        gen_server:stop(Player),stop_workers(Workers),ets:delete(dj_ui_widgets),
+        persistent_term:erase(dj_ui_owner)
+    end.
+
 listening_session_test_()->{timeout,10,fun listening_session/0}.
 listening_session()->
     ets:new(dj_ui_widgets,[named_table,public,set]),
@@ -154,6 +187,48 @@ next_during_submission() ->
         lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_block,dj_ui_status])
     end.
 
+onsets_follow_the_active_visible_mpv_stream_test_() ->
+    {timeout,10,fun onsets_follow_the_active_visible_mpv_stream/0}.
+onsets_follow_the_active_visible_mpv_stream() ->
+    ets:new(dj_ui_widgets,[named_table,public,set]),
+    persistent_term:put(beat_test_owner,self()),
+    persistent_term:put(dj_ui_owner,self()),
+    Workers=[begin P=spawn(fun wait/0),true=register(N,P),P end
+             || N <- [gtkgs,gtknode4,erm_mpv_proc]],
+    {ok,Player}=erm_mpv:start_link(),
+    try
+        await(fun()->gtkgs:read(dj_now,orbit_field)=:=true end),
+        Now=erlang:monotonic_time(millisecond),
+        Base=#{path=><<"/music/beat.flac">>,idle_active=>false,pause=>false,time_pos=>1.0},
+        Anchor=#{position_ms=>1000,speed=>1.0,stream_index=>1,sampled_ms=>Now},
+        Status=Base#{visual_clock=>Anchor},
+        persistent_term:put(dj_ui_mpv_status,Status),Player!{mpv,status,Status},
+        {Clock,Media}=receive {anchored,Pid,Player,File,1000,1.0,Now}->{Pid,File}
+                      after 1000->error(missing_beat_clock) end,
+        ?assertEqual({"/music/beat.flac",1},Media),
+        Player!{dj_beat,Clock,Media,1000,0.8},
+        await(fun()->gtkgs:read(dj_now,orbit_pulse)=:=0.8 end),
+        Player!{dj_beat,Clock,{"/music/beat.flac",0},1000,0.2},
+        Player!{dj_beat,Clock,Media,200,0.3},
+        _=erm_mpv:status(),?assertEqual(0.8,gtkgs:read(dj_now,orbit_pulse)),
+        Paused=Base#{pause=>true},persistent_term:put(dj_ui_mpv_status,Paused),
+        Player!{mpv,status,Paused},
+        receive {clock_stopped,Clock}->ok after 1000->error(clock_running_while_paused) end,
+        Player!{dj_beat,Clock,Media,1000,1.0},_=erm_mpv:status(),
+        ?assertEqual(0,gtkgs:read(dj_now,orbit_pulse)),
+        Resumed=Status#{visual_clock=>Anchor#{sampled_ms=>erlang:monotonic_time(millisecond)}},
+        persistent_term:put(dj_ui_mpv_status,Resumed),Player!{mpv,status,Resumed},
+        New=receive {anchored,Pid2,Player,Media,_,_,_} when Pid2=/=Clock->Pid2
+            after 1000->error(clock_did_not_resume) end,
+        ok=erm_mpv:close(),
+        receive {clock_stopped,New}->ok after 1000->error(clock_running_while_hidden) end,
+        Player!{mpv,status,Resumed},_=erm_mpv:status(),
+        receive {anchored,_,_,_,_,_,_}->error(hidden_anchor) after 10->ok end
+    after
+        gen_server:stop(Player),stop_workers(Workers),ets:delete(dj_ui_widgets),
+        lists:foreach(fun persistent_term:erase/1,[beat_test_owner,dj_ui_owner,dj_ui_mpv_status])
+    end.
+
 playing_art_and_metadata_test_() -> {timeout,10,fun playing_art_and_metadata/0}.
 playing_art_and_metadata() ->
     ets:new(dj_ui_widgets,[named_table,public,set]),
@@ -200,7 +275,9 @@ playing_art_and_metadata() ->
             Player!refresh_playlist,
             await(fun()->gtkgs:read(dj_controls,orient)=:=Controls andalso
                          gtkgs:read(dj_now,orient)=:=Hero end),
-            ?assertEqual(Hero=:=horizontal,gtkgs:read(dj_clearance,show))
+            ?assertNotEqual(false,gtkgs:read(dj_clearance,show)),
+            ?assertEqual(Hero=:=vertical,gtkgs:read(dj_scene_viewport,show)),
+            ?assertEqual(Hero=:=vertical,gtkgs:read(dj_sleeve_row,homogeneous))
         end,[{1280,horizontal,horizontal},{800,horizontal,vertical},{320,vertical,vertical}]),
         Slow!{cover_reply,{ok,<<"stale.jpg">>}},
         Send(Current#{pause=>true}),

@@ -8,6 +8,7 @@
  * The mesh is a tube round a (2,3) torus knot. Sample the elliptical cross
  * sections once. Camera motion only transforms their vertices. */
 enum { GN4_RINGS = 96, GN4_SIDES = 24 };
+typedef enum { GN4_ORBIT, GN4_AURORA, GN4_PRISM, GN4_SCENE_COUNT } Gn4Scene;
 typedef struct {
   double x, y, z;
 } Gn4Vertex;
@@ -17,7 +18,9 @@ typedef struct {
 typedef struct {
   GtkBox parent;
   double time, bpm, yaw, pitch, drag_yaw, drag_pitch;
-  gint64 last_frame;
+  gint64 last_frame, beat_start;
+  double beat_strength;
+  Gn4Scene scene;
   guint tick;
   gulong settings_handler;
   gboolean playing;
@@ -73,107 +76,195 @@ static void gn4_satellite(cairo_t *cr, Gn4Projection p, double size) {
   cairo_fill(cr);
 }
 
+#include "gtknode4_orbit_scenes.h"
+
+static void gn4_draw_knot(cairo_t *cr, const Gn4Camera *cam, double time, double beat) {
+  double cx = cam->x, cy = cam->y, scale = cam->scale;
+  /* Peripheral registration marks and two inclined reference orbits. */
+  cairo_set_line_width(cr, 0.8);
+  cairo_set_source_rgba(cr, .53, .74, .65, .17);
+  for (int i = 0; i < 60; i++) {
+    double t = 2 * G_PI * i / 60.0, a = 1.64, b = (i % 5 == 0) ? 1.68 : 1.655;
+    cairo_move_to(cr, cx + scale * a * cos(t), cy + scale * .73 * a * sin(t));
+    cairo_line_to(cr, cx + scale * b * cos(t), cy + scale * .73 * b * sin(t));
+  }
+  cairo_stroke(cr);
+  for (int orbit = 0; orbit < 2; orbit++) {
+    cairo_new_path(cr);
+    for (int i = 0; i <= 160; i++) {
+      double u = 2 * G_PI * i / 160.0, r = (orbit ? 1.56 : 1.64) + beat * .11;
+      Gn4Projection q = gn4_project(
+          cam, (Gn4Vertex){r * cos(u), r * sin(u), orbit ? .37 * sin(u + .5) : 0});
+      if (i == 0)
+        cairo_move_to(cr, q.x, q.y);
+      else
+        cairo_line_to(cr, q.x, q.y);
+    }
+    cairo_set_source_rgba(cr, .52, .80, .70, orbit ? .23 : .36);
+    cairo_stroke(cr);
+  }
+  Gn4Projection mesh[GN4_RINGS][GN4_SIDES];
+  for (int i = 0; i < GN4_RINGS; i++)
+    for (int j = 0; j < GN4_SIDES; j++)
+      mesh[i][j] = gn4_project(cam, gn4_mesh[i][j]);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  for (int pass = 0; pass < 2; pass++) {
+    for (int i = 0; i < GN4_RINGS; i++) {
+      double z = mesh[i][0].depth;
+      if ((z >= 0) != (pass == 1))
+        continue;
+      double light = CLAMP((z + 1.4) / 2.8, 0., 1.);
+      cairo_set_source_rgba(cr, .26 + .48 * light + .18 * beat, .55 + .37 * light,
+                            .53 + .13 * light, .25 + .65 * light + .10 * beat);
+      cairo_set_line_width(cr, .75 + .65 * light + beat * .72);
+      cairo_move_to(cr, mesh[i][0].x, mesh[i][0].y);
+      for (int j = 1; j < GN4_SIDES; j++)
+        cairo_line_to(cr, mesh[i][j].x, mesh[i][j].y);
+      cairo_close_path(cr);
+      cairo_stroke(cr);
+    }
+  }
+  for (int j = 0; j < GN4_SIDES; j += 3) {
+    cairo_move_to(cr, mesh[0][j].x, mesh[0][j].y);
+    for (int i = 1; i < GN4_RINGS; i++)
+      cairo_line_to(cr, mesh[i][j].x, mesh[i][j].y);
+    cairo_close_path(cr);
+    cairo_set_source_rgba(cr, .61, .86, .73, .35);
+    cairo_set_line_width(cr, .65);
+    cairo_stroke(cr);
+  }
+  for (int i = 0; i < 3; i++) {
+    double t = time * (2 * G_PI / 16.) + 2 * G_PI * i / 3;
+    /* A short tapered trail makes the direction visible at a glance. */
+    Gn4Projection lead = gn4_project(cam, gn4_centerline(t));
+    for (int k = 1; k <= 16; k++) {
+      double brightness = 1. - k / 17.;
+      Gn4Projection tail = gn4_project(cam, gn4_centerline(t - k * .012));
+      cairo_set_source_rgba(cr, 1., .73, .36, .7 * brightness);
+      cairo_set_line_width(cr, .6 + 1.3 * brightness);
+      cairo_move_to(cr, lead.x, lead.y);
+      cairo_line_to(cr, tail.x, tail.y);
+      cairo_stroke(cr);
+      lead = tail;
+    }
+    gn4_satellite(cr, gn4_project(cam, gn4_centerline(t)), (i ? 2.0 : 2.9) + 2.3 * beat);
+  }
+}
+
+static double gn4_orbit_beat(const Gn4Orbit *s, gint64 now) {
+  if (s->beat_strength == 0.)
+    return 0.;
+  /* Time the release in wall-clock seconds, independent of BPM and frame rate. */
+  double seconds = (now - s->beat_start) / 1e6;
+  return seconds >= 1.4 ? 0. : s->beat_strength * exp(-seconds / .205);
+}
+
+static void gn4_orbit_pulse(Gn4Orbit *s, double energy) {
+  if (!isfinite(energy))
+    return;
+  if (energy <= 0.) {
+    if (s->beat_strength == 0.)
+      return;
+    s->beat_strength = 0.;
+  } else {
+    /* A running tick implies visible playback with animations enabled. */
+    if (!s->tick)
+      return;
+    gint64 now = g_get_monotonic_time();
+    s->beat_strength = MAX(gn4_orbit_beat(s, now), MIN(1., energy));
+    s->beat_start = now;
+  }
+  gtk_widget_queue_draw(GTK_WIDGET(s));
+}
+
+static void gn4_orbit_set_scene(Gn4Orbit *s, int mode) {
+  if (mode < 0 || mode >= GN4_SCENE_COUNT || s->scene == (Gn4Scene)mode)
+    return;
+  s->scene = (Gn4Scene)mode;
+  gtk_widget_queue_draw(GTK_WIDGET(s));
+}
+
+/* The compact layout allocates an empty, themed slot beside the cover.
+ * Follow its allocation, including padding and right-to-left layouts. */
+static GtkWidget *gn4_scene_viewport(GtkWidget *parent) {
+  for (GtkWidget *child = gtk_widget_get_first_child(parent); child;
+       child = gtk_widget_get_next_sibling(child)) {
+    if (!gtk_widget_get_visible(child))
+      continue;
+    if (gtk_widget_has_css_class(child, "dj-scene-viewport"))
+      return child;
+    GtkWidget *slot = gn4_scene_viewport(child);
+    if (slot)
+      return slot;
+  }
+  return NULL;
+}
+
 static void gn4_orbit_snapshot(GtkWidget *widget, GtkSnapshot *snapshot) {
   Gn4Orbit *scene = (Gn4Orbit *)widget;
   int w = gtk_widget_get_width(widget), h = gtk_widget_get_height(widget);
   if (w > 1 && h > 1) {
     gboolean narrow = w < 660;
     double cx = w * (narrow ? 0.86 : 0.76), cy = narrow ? MIN(h * .30, 132) : h * .48;
-    double scale = narrow ? MIN(w * .26, 100) : MIN(w * .15, h * .245);
+    double scale = narrow ? MIN(w * .26, 100) : MIN(w * .127, h * .245);
+    double left = w * (narrow ? .62 : .50);
+    graphene_rect_t bounds =
+        GRAPHENE_RECT_INIT(left, 0, w - left, narrow ? MIN(214., h) : h);
+    gboolean miniature = FALSE;
+    if (gtk_orientable_get_orientation(GTK_ORIENTABLE(widget)) ==
+        GTK_ORIENTATION_VERTICAL) {
+      GtkWidget *slot = gn4_scene_viewport(widget);
+      graphene_rect_t area;
+      if (slot && gtk_widget_compute_bounds(slot, widget, &area) && area.size.width > 1 &&
+          area.size.height > 1) {
+        bounds = area;
+        cx = area.origin.x + area.size.width * .5;
+        cy = area.origin.y + area.size.height * .49;
+        scale = MIN(area.size.width, area.size.height) * .227;
+        miniature = TRUE;
+      }
+    }
+    double beat = gn4_orbit_beat(scene, g_get_monotonic_time());
     double yaw = scene->yaw + .16 * scene->time,
            pitch = scene->pitch + .10 * sin(.21 * scene->time);
-    Gn4Camera cam = {cos(yaw), sin(yaw), cos(pitch), sin(pitch), scale, cx, cy};
-    /* Explicit bounds keep drawing away from titles and avoid invalidating
-     * the transport area. The view at phone widths is a peripheral fragment. */
-    double left = w * (narrow ? .62 : .50);
-    graphene_rect_t bounds = GRAPHENE_RECT_INIT(left, 0, w - left, h);
+    Gn4Camera cam = {cos(yaw), sin(yaw), cos(pitch), sin(pitch), scale * (1. + .075 * beat),
+                     cx,       cy};
     cairo_t *cr = gtk_snapshot_append_cairo(snapshot, &bounds);
-    cairo_rectangle(cr, left, 0, w - left, narrow ? MIN(214., h) : h);
+    cairo_rectangle(cr, bounds.origin.x, bounds.origin.y, bounds.size.width,
+                    bounds.size.height);
     cairo_clip(cr);
-    cairo_push_group(cr);
+    if (!miniature)
+      cairo_push_group(cr);
     cairo_pattern_t *halo = cairo_pattern_create_radial(cx, cy, 0, cx, cy, scale * 1.9);
-    cairo_pattern_add_color_stop_rgba(halo, 0, .19, .43, .35, .18);
+    const double glow[][3] = {{.19, .43, .35}, {.12, .38, .54}, {.32, .24, .55}};
+    const double *color = glow[scene->scene];
+    cairo_pattern_add_color_stop_rgba(halo, 0, color[0], color[1], color[2],
+                                      .18 + .09 * beat);
     cairo_pattern_add_color_stop_rgba(halo, 1, .09, .19, .16, 0);
     cairo_set_source(cr, halo);
     cairo_paint(cr);
     cairo_pattern_destroy(halo);
-    /* Peripheral registration marks and two inclined reference orbits. */
-    cairo_set_line_width(cr, 0.8);
-    cairo_set_source_rgba(cr, .53, .74, .65, .17);
-    for (int i = 0; i < 60; i++) {
-      double t = 2 * G_PI * i / 60.0, a = 1.64, b = (i % 5 == 0) ? 1.68 : 1.655;
-      cairo_move_to(cr, cx + scale * a * cos(t), cy + scale * .73 * a * sin(t));
-      cairo_line_to(cr, cx + scale * b * cos(t), cy + scale * .73 * b * sin(t));
+    switch (scene->scene) {
+    case GN4_AURORA:
+      gn4_draw_aurora(cr, &cam, scene->time, scene->yaw, scene->pitch, beat);
+      break;
+    case GN4_PRISM:
+      gn4_draw_prism(cr, &cam, scene->time, beat);
+      break;
+    default:
+      gn4_draw_knot(cr, &cam, scene->time, beat);
+      break;
     }
-    cairo_stroke(cr);
-    for (int orbit = 0; orbit < 2; orbit++) {
-      cairo_new_path(cr);
-      for (int i = 0; i <= 160; i++) {
-        double u = 2 * G_PI * i / 160.0, r = orbit ? 1.56 : 1.64;
-        Gn4Projection q = gn4_project(
-            &cam, (Gn4Vertex){r * cos(u), r * sin(u), orbit ? .37 * sin(u + .5) : 0});
-        if (i == 0)
-          cairo_move_to(cr, q.x, q.y);
-        else
-          cairo_line_to(cr, q.x, q.y);
-      }
-      cairo_set_source_rgba(cr, .52, .80, .70, orbit ? .23 : .36);
-      cairo_stroke(cr);
+    if (!miniature) {
+      cairo_pop_group_to_source(cr);
+      cairo_pattern_t *mask = cairo_pattern_create_linear(left, 0, w, 0);
+      double opacity = narrow ? .53 : 1.;
+      cairo_pattern_add_color_stop_rgba(mask, 0, 1, 1, 1, 0);
+      cairo_pattern_add_color_stop_rgba(mask, .27, 1, 1, 1, opacity * .87);
+      cairo_pattern_add_color_stop_rgba(mask, .66, 1, 1, 1, opacity);
+      cairo_mask(cr, mask);
+      cairo_pattern_destroy(mask);
     }
-    Gn4Projection mesh[GN4_RINGS][GN4_SIDES];
-    for (int i = 0; i < GN4_RINGS; i++)
-      for (int j = 0; j < GN4_SIDES; j++)
-        mesh[i][j] = gn4_project(&cam, gn4_mesh[i][j]);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    for (int pass = 0; pass < 2; pass++) {
-      for (int i = 0; i < GN4_RINGS; i++) {
-        double z = mesh[i][0].depth;
-        if ((z >= 0) != (pass == 1))
-          continue;
-        double light = CLAMP((z + 1.4) / 2.8, 0., 1.);
-        cairo_set_source_rgba(cr, .26 + .48 * light, .55 + .37 * light, .53 + .13 * light,
-                              .25 + .65 * light);
-        cairo_set_line_width(cr, .75 + .65 * light);
-        cairo_move_to(cr, mesh[i][0].x, mesh[i][0].y);
-        for (int j = 1; j < GN4_SIDES; j++)
-          cairo_line_to(cr, mesh[i][j].x, mesh[i][j].y);
-        cairo_close_path(cr);
-        cairo_stroke(cr);
-      }
-    }
-    for (int j = 0; j < GN4_SIDES; j += 3) {
-      cairo_move_to(cr, mesh[0][j].x, mesh[0][j].y);
-      for (int i = 1; i < GN4_RINGS; i++)
-        cairo_line_to(cr, mesh[i][j].x, mesh[i][j].y);
-      cairo_close_path(cr);
-      cairo_set_source_rgba(cr, .61, .86, .73, .35);
-      cairo_set_line_width(cr, .65);
-      cairo_stroke(cr);
-    }
-    for (int i = 0; i < 3; i++) {
-      double t = scene->time * (2 * G_PI / 16.) + 2 * G_PI * i / 3;
-      /* A short tapered trail makes the direction visible at a glance. */
-      Gn4Projection lead = gn4_project(&cam, gn4_centerline(t));
-      for (int k = 1; k <= 16; k++) {
-        double brightness = 1. - k / 17.;
-        Gn4Projection tail = gn4_project(&cam, gn4_centerline(t - k * .012));
-        cairo_set_source_rgba(cr, 1., .73, .36, .7 * brightness);
-        cairo_set_line_width(cr, .6 + 1.3 * brightness);
-        cairo_move_to(cr, lead.x, lead.y);
-        cairo_line_to(cr, tail.x, tail.y);
-        cairo_stroke(cr);
-        lead = tail;
-      }
-      gn4_satellite(cr, gn4_project(&cam, gn4_centerline(t)), i ? 2.0 : 2.9);
-    }
-    cairo_pop_group_to_source(cr);
-    cairo_pattern_t *mask = cairo_pattern_create_linear(left, 0, w, 0);
-    double opacity = narrow ? .53 : 1.;
-    cairo_pattern_add_color_stop_rgba(mask, 0, 1, 1, 1, 0);
-    cairo_pattern_add_color_stop_rgba(mask, .27, 1, 1, 1, opacity * .87);
-    cairo_pattern_add_color_stop_rgba(mask, .66, 1, 1, 1, opacity);
-    cairo_mask(cr, mask);
-    cairo_pattern_destroy(mask);
     cairo_destroy(cr);
   }
   GTK_WIDGET_CLASS(gn4_orbit_parent_class)->snapshot(widget, snapshot);
@@ -196,6 +287,7 @@ static void gn4_orbit_stop(Gn4Orbit *s) {
     gtk_widget_remove_tick_callback(GTK_WIDGET(s), s->tick);
   s->tick = 0;
   s->last_frame = 0;
+  gn4_orbit_pulse(s, 0.);
 }
 static void gn4_orbit_sync(Gn4Orbit *s) {
   GtkWidget *w = GTK_WIDGET(s);
@@ -229,11 +321,14 @@ static void gn4_orbit_unmap(GtkWidget *w) {
   }
   GTK_WIDGET_CLASS(gn4_orbit_parent_class)->unmap(w);
 }
+static gboolean gn4_orbit_button_at(GtkWidget *scene, double x, double y) {
+  GtkWidget *picked = gtk_widget_pick(scene, x, y, GTK_PICK_DEFAULT);
+  return picked && gtk_widget_get_ancestor(picked, GTK_TYPE_BUTTON);
+}
 static void gn4_orbit_drag_start(GtkGestureDrag *drag, double x, double y, gpointer data) {
-  (void)y;
   Gn4Orbit *s = data;
   int width = gtk_widget_get_width(GTK_WIDGET(s));
-  if (width < 660 || x < .56 * width) {
+  if (width < 660 || x < .56 * width || gn4_orbit_button_at(GTK_WIDGET(s), x, y)) {
     gtk_gesture_set_state(GTK_GESTURE(drag), GTK_EVENT_SEQUENCE_DENIED);
     return;
   }
@@ -252,11 +347,13 @@ static void gn4_orbit_drag_update(GtkGestureDrag *drag, double dx, double dy,
 }
 static gboolean gn4_orbit_tooltip(GtkWidget *w, int x, int y, gboolean keyboard,
                                   GtkTooltip *tip, gpointer data) {
-  (void)y;
   (void)data;
-  if (keyboard || gtk_widget_get_width(w) < 660 || x < .56 * gtk_widget_get_width(w))
+  if (keyboard || gtk_widget_get_width(w) < 660 || x < .56 * gtk_widget_get_width(w) ||
+      gn4_orbit_button_at(w, x, y))
     return FALSE;
-  gtk_tooltip_set_text(tip, "ECAI orbital study · Drag to rotate");
+  static const char *tips[] = {"Orbit · Drag to rotate", "Aurora · Drag to tilt",
+                               "Prism · Drag to rotate"};
+  gtk_tooltip_set_text(tip, tips[((Gn4Orbit *)w)->scene]);
   return TRUE;
 }
 static void gn4_orbit_init(Gn4Orbit *s) {

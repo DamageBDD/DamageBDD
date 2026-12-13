@@ -25,21 +25,29 @@
                                          {class, "dj-pill"}]}
                                 ]},
                             {frame, dj_now,
-                                [{orient, vertical}, {spacing, 14}, {orbit_field, true},
+                                [{orient, vertical}, {spacing, 14}, {orbit_field, true}, {orbit_scene, 0},
                                  {hexpand, true}, {vexpand, true}, {class, "dj-now"}],
                                 [
                                     {frame, dj_record,
                                         [{orient, vertical}, {spacing, 14}, {valign, center}, {hexpand, true}],
                                         [
-                                            {frame, dj_sleeve,
-                                                [{orient, vertical}, {align, center}, {valign, center}],
+                                            {frame, dj_sleeve_row,
+                                                [{orient, horizontal}, {homogeneous, true}, {spacing, 8},
+                                                 {hexpand, true}, {valign, center}],
                                                 [
-                                                    {picture, dj_cover,
-                                                        [{show, false}, {width, 192}, {height, 192},
-                                                         {tooltip, "Album artwork"}, {class, "dj-cover"}]},
-                                                    {label, dj_orbit,
-                                                        [{text, ""}, {width, 192}, {height, 192},
-                                                         {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                                    {frame, dj_sleeve,
+                                                        [{orient, vertical}, {align, center}, {valign, center}],
+                                                        [
+                                                            {picture, dj_cover,
+                                                                [{show, false}, {width, 136}, {height, 136},
+                                                                 {tooltip, "Album artwork"}, {class, "dj-cover"}]},
+                                                            {label, dj_orbit,
+                                                                [{text, ""}, {width, 136}, {height, 136},
+                                                                 {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                                        ]},
+                                                    {frame, dj_scene_viewport,
+                                                        [{show, true}, {min_height, 136}, {hexpand, true},
+                                                         {class, "dj-scene-viewport"}], []}
                                                 ]},
                                             {frame, dj_identity,
                                                 [{orient, vertical}, {spacing, 3}, {valign, center}, {hexpand, true}, {class, "dj-identity"}],
@@ -63,7 +71,25 @@
                                                          {width_chars, 1}, {class, "dj-format"}]}
                                                 ]}
                                         ]},
-                                    {frame, dj_clearance, [{show, false}, {hexpand, true}], []}
+                                    {frame, dj_clearance,
+                                        [{orient, vertical}, {valign, 'end'}, {hexpand, true}],
+                                        [
+                                            {frame, dj_scene_controls,
+                                                [{orient, horizontal}, {align, center}, {class, "dj-scenes"}],
+                                                [
+                                                    {button, dj_scene_prev,
+                                                        [{label, "‹"}, {min_width, 44}, {min_height, 44},
+                                                         {accessible_label, "Previous visualization"},
+                                                         {tooltip, "Previous visualization"}, {class, "dj-scene-button"}]},
+                                                    {label, dj_scene_name,
+                                                        [{text, "Orbit"}, {width_chars, 6}, {align, center},
+                                                         {class, "dj-scene-name"}]},
+                                                    {button, dj_scene_next,
+                                                        [{label, "›"}, {min_width, 44}, {min_height, 44},
+                                                         {accessible_label, "Next visualization"},
+                                                         {tooltip, "Next visualization"}, {class, "dj-scene-button"}]}
+                                                ]}
+                                        ]}
                                 ]},
                             {frame, dj_progress,
                                 [{orient, vertical}, {class, "dj-progress"}],

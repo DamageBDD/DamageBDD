@@ -17,6 +17,7 @@
     is_media/1,
     probe/2,
     thumbnail/2,
+    audio_window/2,
     normalize_path/1
 ]).
 
@@ -143,17 +144,21 @@ probe_kind(Path) ->
 %% caller so killing a scan cannot leave a hung ffprobe process behind. Closing
 %% an Erlang port alone only closes its pipes; it does not terminate the child.
 probe(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
-    media_tool("ffprobe", ffprobe_not_found, Args, MaxBytes).
+    media_tool("ffprobe", ffprobe_not_found, Args, MaxBytes, 2000).
 
 %% Cover extraction uses the same bounded, cancellable port owner as metadata.
 thumbnail(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
-    media_tool("ffmpeg", ffmpeg_not_found, Args, MaxBytes).
+    media_tool("ffmpeg", ffmpeg_not_found, Args, MaxBytes, 2000).
 
-media_tool(Program, Missing, Args, MaxBytes) ->
+%% A bounded audio window may require an accurate seek before decoding.
+audio_window(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
+    media_tool("ffmpeg", ffmpeg_not_found, Args, MaxBytes, 8000).
+
+media_tool(Program, Missing, Args, MaxBytes, Timeout) ->
     Caller = self(), Ref = make_ref(),
     {Worker, Monitor} = spawn_monitor(fun() ->
         CallerMonitor = monitor(process, Caller),
-        Result = run_probe(Program, Missing, Args, MaxBytes, CallerMonitor),
+        Result = run_probe(Program, Missing, Args, MaxBytes, CallerMonitor, Timeout),
         Caller ! {Ref, Result}
     end),
     receive
@@ -161,7 +166,7 @@ media_tool(Program, Missing, Args, MaxBytes) ->
         {'DOWN', Monitor, process, Worker, _Reason} -> {error, probe_start_failed}
     end.
 
-run_probe(Program, Missing, Args, MaxBytes, CallerMonitor) ->
+run_probe(Program, Missing, Args, MaxBytes, CallerMonitor, Timeout) ->
     case {os:find_executable(Program), os:find_executable("kill")} of
         {false, _} -> {error, Missing};
         {_, false} -> {error, probe_termination_unavailable};
@@ -171,7 +176,7 @@ run_probe(Program, Missing, Args, MaxBytes, CallerMonitor) ->
                            {args, Args}]) of
                 Port ->
                     try
-                        probe_output(Port, erlang:monotonic_time(millisecond) + 2000,
+                        probe_output(Port, erlang:monotonic_time(millisecond) + Timeout,
                                      <<>>, MaxBytes, CallerMonitor, Kill)
                     after
                         try port_close(Port) catch error:badarg -> ok end

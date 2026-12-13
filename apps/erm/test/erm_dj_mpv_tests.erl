@@ -66,6 +66,8 @@ legacy_and_failure_ipc() ->
 status_with_audio_metadata_test() ->
     Status = status_fixture(<<"/music/first.mp3">>),
     ?assertMatch(#{path := <<"/music/first.mp3">>, pause := false, time_pos := 42.75}, Status),
+    ?assertMatch(#{position_ms:=42780, stream_index:=1, speed:=1.5, sampled_ms:=T} when is_integer(T),
+                 maps:get(visual_clock,Status)),
     ?assertEqual(#{title => <<"Graphite">>, artist => <<"Obri">>, album => <<"Studio Mix">>,
                    year => <<"2018">>, channels => <<"stereo">>, codec => <<"mp3">>,
                    sample_rate => 44100, bitrate => 320000}, maps:get(listening_media, Status)).
@@ -73,14 +75,25 @@ status_with_audio_metadata_test() ->
 track_advance_during_status_test() ->
     Status = status_fixture(<<"/music/second.mp3">>),
     ?assertEqual(<<"/music/second.mp3">>, maps:get(path, Status)),
+    ?assertEqual(undefined,maps:get(visual_clock,Status)),
     ?assertEqual(#{}, maps:get(listening_media, Status)).
 
 incomplete_metadata_preserves_transport_test() ->
     Status = status_fixture(drop_last_reply),
     ?assertMatch(#{path := <<"/music/first.mp3">>, time_pos := 42.75}, Status),
+    ?assertEqual(undefined,maps:get(visual_clock,Status)),
     ?assertEqual(#{}, maps:get(listening_media, Status)).
 
-status_fixture(LastPath) ->
+beat_clock_requires_a_playing_selected_audio_stream_test() ->
+    lists:foreach(fun(Override) ->
+        S = status_fixture(<<"/music/first.mp3">>,Override),
+        ?assertEqual(undefined,maps:get(visual_clock,S))
+    end, [#{<<"seeking">>=>true},#{<<"paused-for-cache">>=>true},#{<<"eof-reached">>=>true},
+          #{<<"pause">>=>true},#{<<"current-tracks/audio/external">>=>true},
+          #{<<"audio-pts">>=>undefined},#{<<"current-tracks/audio/ff-index">>=>undefined}]).
+
+status_fixture(LastPath) -> status_fixture(LastPath,#{}).
+status_fixture(LastPath, Overrides) ->
     Opts = [binary, {active,false}, {packet,line}],
     {ok, Listen} = gen_tcp:listen(0, [{ip,{127,0,0,1}} | Opts]),
     {ok, Port} = inet:port(Listen),
@@ -88,7 +101,7 @@ status_fixture(LastPath) ->
         {ok, Sock} = gen_tcp:accept(Listen,2000),
         %% One connection, interspersed event and reversed replies to exercise
         %% request correlation. The final path read brackets the queried tags.
-        Replies = status_replies(Sock, LastPath, []),
+        Replies = status_replies(Sock, LastPath, Overrides, []),
         ok = gen_tcp:send(Sock, [<<"{\"event\":\"tick\"}\n">>, Replies]),
         gen_tcp:close(Sock)
     end),
@@ -101,17 +114,24 @@ status_fixture(LastPath) ->
     after gen_tcp:close(Client), gen_tcp:close(Listen), exit(Worker,kill),
           erlang:demonitor(Monitor,[flush]) end.
 
-status_replies(Socket, LastPath, Acc) ->
+status_replies(Socket, LastPath, Overrides, Acc) ->
     {ok, Line} = gen_tcp:recv(Socket, 0, 2000),
     #{<<"command">> := [<<"get_property">>, Name], <<"request_id">> := Id} =
         jsx:decode(Line,[return_maps]),
     End = Name =:= <<"path">> andalso Acc =/= [],
-    Value = case {Name, End} of
+    Default = case {Name, End} of
         {<<"path">>, false} -> <<"/music/first.mp3">>;
         {<<"path">>, true} -> LastPath;
         {<<"idle-active">>, _} -> false;
         {<<"pause">>, _} -> false;
         {<<"time-pos">>, _} -> 42.75;
+        {<<"audio-pts">>, _} -> 42.78;
+        {<<"speed">>, _} -> 1.5;
+        {<<"current-tracks/audio/ff-index">>, _} -> 1;
+        {<<"current-tracks/audio/external">>, _} -> false;
+        {<<"seeking">>, _} -> false;
+        {<<"eof-reached">>, _} -> false;
+        {<<"paused-for-cache">>, _} -> false;
         {<<"metadata/by-key/title">>, _} -> <<"Graphite">>;
         {<<"metadata/by-key/artist">>, _} -> <<"Obri">>;
         {<<"metadata/by-key/album">>, _} -> <<"Studio\nMix">>;
@@ -122,6 +142,7 @@ status_replies(Socket, LastPath, Acc) ->
         {<<"audio-params/hr-channels">>, _} -> <<"stereo">>;
         _ -> undefined
     end,
+    Value = maps:get(Name, Overrides, Default),
     Reply = case Value of
         undefined -> #{<<"error">> => <<"property unavailable">>, <<"request_id">> => Id};
         _ -> #{<<"error">> => <<"success">>, <<"request_id">> => Id, <<"data">> => Value}
@@ -130,7 +151,7 @@ status_replies(Socket, LastPath, Acc) ->
     case {End, LastPath} of
         {true, drop_last_reply} -> Acc;
         {true, _} -> Next;
-        _ -> status_replies(Socket, LastPath, Next)
+        _ -> status_replies(Socket, LastPath, Overrides, Next)
     end.
 
 with_socket(Fun,Error) ->
