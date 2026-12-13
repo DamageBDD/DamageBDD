@@ -13,13 +13,16 @@ esac
 }
 
 target=
+package_name=
 after_install=
 after_upgrade=no
+after_remove=no
 value_for=
 for argument do
     if [ -n "$value_for" ]; then
         case "$value_for" in
             target) target=$argument ;;
+            package_name) package_name=$argument ;;
             after_install) after_install=$argument ;;
         esac
         value_for=
@@ -29,18 +32,33 @@ for argument do
         --) break ;;
         -t|--output-type) value_for=target ;;
         --output-type=*) target=${argument#*=} ;;
+        -n|--name) value_for=package_name ;;
+        --name=*) package_name=${argument#*=} ;;
         --after-install) value_for=after_install ;;
         --after-install=*) after_install=${argument#*=} ;;
         --after-upgrade) after_upgrade=yes; value_for=ignore ;;
         --after-upgrade=*) after_upgrade=yes ;;
+        --after-remove) after_remove=yes; value_for=ignore ;;
+        --after-remove=*) after_remove=yes ;;
         # These are the other value-bearing options emitted by rebar3_pkg.
         # Their values must not be mistaken for lifecycle/output options.
-        -s|--input-type|-n|--name|-v|--version|-a|--architecture|-p|--package|\
+        -s|--input-type|-v|--version|-a|--architecture|-p|--package|\
         --maintainer|--license|--url|--description|--depends|\
-        --before-install|--before-remove|--after-remove)
+        --before-install|--before-remove)
             value_for=ignore ;;
     esac
 done
+
+if [ "$package_name" = erm-user ] && [ "$after_remove" = no ]; then
+    # /usr/bin aliases are created by setup after conflict checks, not payload
+    # files that a package manager might overwrite before those checks run.
+    # FPM embeds this self-contained script so final removal can clean only
+    # exact ERM links even after /opt/erm-user has already been deleted.
+    adapter=$(readlink -f -- "$0")
+    cleanup=$(readlink -f -- "$(dirname -- "$adapter")/../../desktop/erm-cli-cleanup")
+    [ -x "$cleanup" ] || { printf 'Missing ERM command cleanup hook: %s\n' "$cleanup" >&2; exit 66; }
+    set -- --after-remove "$cleanup" "$@"
+fi
 
 if [ "$target" = pacman ] && [ -n "$after_install" ] && [ "$after_upgrade" = no ]; then
     # Prepend options: FPM stops parsing options at the first payload operand.

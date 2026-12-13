@@ -1,5 +1,24 @@
 # Standalone ERM installation and startup
 
+On Arch Linux x86_64, select the desktop package from the NFT-backed installer.
+To check the latest published package before installing it, run:
+
+```sh
+curl -fsSL https://run.damagebdd.com/install | bash -s -- --package erm-user --check
+```
+
+To install it, run:
+
+```sh
+curl -fsSL https://run.damagebdd.com/install | sudo bash -s -- --package erm-user
+```
+
+The installer looks up `erm-user-archlinux-x86_64`, checks the package digest,
+then compares its native package identity and bundled OTP version with the
+release. Use `--version VERSION` to select a specific published release.
+Publish this target with `features/devops/docker_build_erm_user_arch.feature`.
+Each new build needs its own packaged release version.
+
 Use `apps/erm/packaging/userspace/build.sh release`, `tar`, or
 `pkg --target arch|deb|rpm`. Desktop staging is automatic in all three paths;
 `packaging/desktop/build.sh` delegates to the same entry. Native package builds

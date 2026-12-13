@@ -1,0 +1,32 @@
+#!/bin/sh
+# Embedded directly in native packages as their after-remove script. It must
+# not depend on the removed release and must leave replacement releases alone.
+set -eu
+install_root=/
+if [ "${1:-}" = --root ]; then
+    [ "$#" -eq 2 ] || exit 64
+    install_root=$2
+    case "$install_root" in /*) ;; *) echo '--root must be absolute' >&2; exit 64 ;; esac
+    [ -d "$install_root" ] || exit 73
+    install_root=$(readlink -f -- "$install_root")
+fi
+# Otherwise positional arguments belong to the package manager (remove,
+# purge, old/new versions, or RPM's remaining-package count).
+prefix=${install_root%/}
+for directory in "$prefix/usr" "$prefix/usr/bin" "$prefix/opt" "$prefix/opt/erm-user" "$prefix/opt/erm-user/bin"; do
+    [ ! -L "$directory" ] || {
+        printf 'Leaving ERM command aliases: symlinked directory %s\n' "$directory" >&2
+        exit 0
+    }
+done
+# Debian/RPM may run the old package's removal script during an upgrade.
+# A still-installed command means this is not the final release removal.
+if [ -e "$prefix/opt/erm-user/bin/erm" ] || [ -L "$prefix/opt/erm-user/bin/erm" ]; then
+    exit 0
+fi
+for name in erm erm-shell; do
+    alias=$prefix/usr/bin/$name
+    if [ -L "$alias" ] && [ "$(readlink -- "$alias")" = "/opt/erm-user/bin/$name" ]; then
+        rm -- "$alias"
+    fi
+done

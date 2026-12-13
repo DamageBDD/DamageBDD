@@ -37,12 +37,13 @@ class SetupTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.commands) + os.pathsep + os.environ["PATH"],
                         ERM_SETUP_TEST_LOG=str(self.log))
         self.env.pop("ERM_LOGIN_MANAGER", None)
-        for name in ["erm-user", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
+        for name in ["erm", "erm-user", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
                      "erm-login-manager"]:
             p = self.release / "bin" / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(RECORDER)
             p.chmod(0o755)
+        (self.release / "bin/erm-shell").symlink_to("erm")
         self.setup = self.release / "bin/erm-setup"
         shutil.copy2(PACKAGE / "desktop/erm-setup", self.setup)
         # Run the real read-only release validation; a wrapper stub missed
@@ -115,6 +116,88 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(all(c[0] == "systemctl" for c in self.calls()), self.calls())
         self.assertNotIn("default.target", json.dumps(self.calls()))
         self.assertNotIn("--now", json.dumps(self.calls()))
+
+    def test_installs_literal_cli_aliases_inside_offline_root(self):
+        self.install()
+        for name in ("erm", "erm-shell"):
+            alias = self.root / "usr/bin" / name
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(os.readlink(alias), f"/opt/erm-user/bin/{name}")
+        self.assertEqual(os.readlink(self.root / "opt/erm-user/bin/erm-shell"), "erm")
+
+    def test_cli_aliases_are_idempotent_on_install_and_package_upgrade(self):
+        self.install()
+        original = {name: (self.root / "usr/bin" / name).lstat().st_ino
+                    for name in ("erm", "erm-shell")}
+        self.install()
+        result = self.post_install()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(original, {name: (self.root / "usr/bin" / name).lstat().st_ino
+                                   for name in ("erm", "erm-shell")})
+
+    def test_conflicting_cli_file_is_preserved_before_any_install_changes(self):
+        alias = self.root / "usr/bin/erm-shell"
+        alias.parent.mkdir(parents=True)
+        alias.write_text("operator command")
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(alias.read_text(), "operator command")
+        self.assertFalse((self.root / "usr/bin/erm").is_symlink())
+        self.assertFalse((self.root / "opt").exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_foreign_dangling_cli_symlink_is_preserved(self):
+        alias = self.root / "usr/bin/erm"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to("/opt/another/erm")
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(os.readlink(alias), "/opt/another/erm")
+        self.assertFalse((self.root / "opt").exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_symlinked_command_directory_is_rejected(self):
+        outside = self.base / "other-commands"
+        outside.mkdir()
+        (self.root / "usr").mkdir()
+        (self.root / "usr/bin").symlink_to(outside)
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.calls(), [])
+
+    def cleanup_cli(self):
+        return self.call("--root", str(self.root), entry=PACKAGE / "desktop/erm-cli-cleanup")
+
+    def test_package_cleanup_skips_replacement_release_during_upgrade(self):
+        self.install()
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue((self.root / "usr/bin/erm").is_symlink())
+        self.assertTrue((self.root / "usr/bin/erm-shell").is_symlink())
+
+    def test_package_cleanup_removes_only_exact_links_after_final_removal(self):
+        self.install()
+        shutil.rmtree(self.root / "opt/erm-user")
+        shell = self.root / "usr/bin/erm-shell"
+        shell.unlink()
+        shell.symlink_to("/opt/operator/shell")
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.root / "usr/bin/erm").is_symlink())
+        self.assertEqual(os.readlink(shell), "/opt/operator/shell")
+        self.assertEqual(self.cleanup_cli().returncode, 0)
+
+    def test_package_cleanup_keeps_replacement_regular_command(self):
+        self.install()
+        shutil.rmtree(self.root / "opt/erm-user")
+        command = self.root / "usr/bin/erm"
+        command.unlink()
+        command.write_text("replacement")
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(command.read_text(), "replacement")
+        self.assertFalse((self.root / "usr/bin/erm-shell").is_symlink())
 
     def test_default_policy_delegates_the_reviewable_prompt(self):
         result = self.call("install", str(self.release), "--root", str(self.root))
