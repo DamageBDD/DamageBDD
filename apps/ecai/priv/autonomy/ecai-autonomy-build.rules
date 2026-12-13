@@ -1,0 +1,9 @@
+// Install as root in /etc/polkit-1/rules.d/60-ecai-autonomy-build.rules.
+// Only the node service identity may start a hash-addressed fixed build unit.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "damage" && action.lookup("verb") === "start" &&
+        /^damage-ecai-build@[0-9a-f]{64}\.service$/.test(action.lookup("unit"))) {
+        return polkit.Result.YES;
+    }
+});
