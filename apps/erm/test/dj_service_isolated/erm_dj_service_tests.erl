@@ -4,7 +4,7 @@ lifecycle_test()->
  D=tmp(), {ok,_}=erm_dj:start_link(#{data_dir=>D}),
  try
   ?assertMatch(#{releases:=0,tracks:=0,busy:=false},erm_dj:status()),
-  P=(ecai_dj_package:default())#{preferred_tags=>[<<"ambient">>],policy_license=><<"CC-BY-4.0">>},
+  P=(erm_dj_policy:default())#{preferred_tags=>[<<"ambient">>],policy_license=><<"CC-BY-4.0">>},
   ok=erm_dj:set_policy(P),{ok,B}=erm_dj:export_policy(),ok=erm_dj:import_policy(B),
   ?assertMatch({error,_},erm_dj:import_policy(<<"{}">>)),
   ?assertMatch({error,_},erm_dj:fetch(<<"https://127.0.0.1/private">>)),

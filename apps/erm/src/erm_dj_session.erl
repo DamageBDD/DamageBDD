@@ -359,10 +359,12 @@ error_message({voice_configuration,_})-><<"Check your local Whisper model and mi
 error_message(music_library_unavailable)-><<"The music library is unavailable. Start the playlist service and try again.">>;
 error_message(music_backend_timeout)-><<"The music matcher took too long. Please try again.">>;
 error_message(music_scan_timeout)-><<"Checking the music library took too long. Check scan status before trying again.">>;
-error_message(music_backend_unavailable)-><<"The ECAI music matcher is unavailable. Start ECAI and try again.">>;
+error_message({music_backend_unavailable,_})-><<"The selected music backend is unavailable. Choose the automatic or ERM backend and try again.">>;
+error_message({music_backend_failed,_})-><<"The selected music backend failed. Choose the automatic or ERM backend and try again.">>;
+error_message(music_backend_unavailable)-><<"The music matcher is unavailable. Check DJ backend status and try again.">>;
 error_message(capture_timeout)-><<"The microphone did not finish recording. Try again or type a request.">>;
 error_message(transcription_timeout)-><<"Whisper took too long. Try again or type a request.">>;
-error_message(ecai_music_unavailable)-><<"The ECAI music matcher is unavailable. Start ECAI and try again.">>;
+error_message(ecai_music_unavailable)-><<"The music matcher is unavailable. Check DJ backend status and try again.">>;
 error_message(no_matching_music)-><<"No matching music yet. Try another artist, genre or tempo.">>;
 error_message(no_speech)-><<"I did not hear a request. Try again or type it below.">>;
 error_message(timeout)-><<"That took too long. Please try again.">>;
@@ -406,7 +408,7 @@ public(S)->
       active=>maps:get(enabled,S),busy=>maps:get(job,S)=/=undefined,
       current=>maps:get(current,S),context=>maps:get(context,S),
       last_request=>maps:get(last_request,S),last_error=>maps:get(last_error,S),
-      voice_backend=>whisper,matcher=>ecai}.
+      voice_backend=>whisper,matcher=>erm_dj_engine}.
 module(Key,Default,S)->maps:get(Key,maps:get(opts,S),Default).
 voice_timeout(O)->bounded(voice_timeout_ms,O,45000,5000,180000).
 bounded(K,O,D,Lo,Hi)->case maps:get(K,O,D) of N when is_integer(N),N>=Lo,N=<Hi->N;_->D end.

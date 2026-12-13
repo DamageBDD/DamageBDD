@@ -100,7 +100,7 @@ real_ecai_ranking_uses_only_hard_matches_test() -> with_root(fun(D) ->
     Paths=[audio(D,N)||N<-["one.flac","two.flac","other.flac"]],
     start_playlist(D),{ok,3}=playlist:add_files(Paths),
     start_dj(D,#{}),
-    P=(ecai_dj_package:default())#{preferred_tags=>[<<"ambient">>]},
+    P=(erm_dj_policy:default())#{preferred_tags=>[<<"ambient">>]},
     ok=erm_dj:set_policy(P),
     {ok,Ranked}=erm_dj_match:recommend(#{artist=><<"Requested">>,tags=>[<<"house">>],
         tempo=>#{min=>119,max=>126}},[],10),

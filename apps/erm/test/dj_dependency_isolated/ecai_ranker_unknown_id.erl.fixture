@@ -1,0 +1,4 @@
+-module(ecai_music_recommender).
+-export([recommend/5]).
+recommend(_,_,_,_,_)->{ok,[#{id=><<"not-a-candidate">>,title=><<"Fabricated">>,
+    score=>999,reasons=>#{}}]}.

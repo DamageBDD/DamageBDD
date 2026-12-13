@@ -1,0 +1,4 @@
+-module(ecai_dj_package).
+-export([default/0,validate/1]).
+default()->erm_dj_policy:default().
+validate(_)->erlang:error(policy_validator_failed).

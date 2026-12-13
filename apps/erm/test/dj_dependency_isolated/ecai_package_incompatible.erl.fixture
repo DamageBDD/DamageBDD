@@ -1,0 +1,3 @@
+-module(ecai_dj_package).
+-export([validate/1]).
+validate(P)->{ok,P}.

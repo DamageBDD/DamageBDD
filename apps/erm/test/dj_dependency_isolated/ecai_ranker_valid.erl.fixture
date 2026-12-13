@@ -1,0 +1,3 @@
+-module(ecai_music_recommender).
+-export([recommend/5]).
+recommend(T,C,P,F,N)->erm_dj_ranker:recommend(T,C,P,F,N).

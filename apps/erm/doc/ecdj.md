@@ -5,8 +5,8 @@ release's licence assertion and attribution, caches its audio, ranks cached
 tracks, and plays them through the existing ERM playlist and MPV owner.
 
 This is an integrated foundational implementation. The recommender is an
-explainable deterministic metadata baseline in ECAI, with an existing ECAI term
-pipeline bridge. It does not claim that content hashes encode musical similarity.
+explainable deterministic metadata baseline owned by ERM, with optional
+ECAI backend selection. It does not claim that content hashes encode musical similarity.
 
 ## Source baseline and installation
 
@@ -94,10 +94,10 @@ Playback preparation runs in the calling process, outside the service loop.
 
 ## Recommendation behaviour
 
-The pure ECAI API is:
+The standalone ERM ranking API is:
 
 ```erlang
- ecai_music_recommender:recommend(Tracks, Context, Policy, Feedback, Limit).
+ erm_dj_ranker:recommend(Tracks, Context, Policy, Feedback, Limit).
 ```
 
 It scores contextual and preferred tags, requested mood, optional tempo,
@@ -112,20 +112,22 @@ there is no hidden clock, location inference, microphone or biometric collection
 The ERM service supplies recent playback history. Private ratings, play counts,
 recent IDs and the selected policy persist atomically across service restarts.
 
-`index_record/1` and `index_terms/1` bridge music metadata to `ecai_terms`.
+`erm_dj_engine` selects a compatible optional ECAI ranker or the ERM-owned
+baseline. Policy validation and persistence always use ERM-local modules.
+The existing v1 ECAI policy/package schemas and canonical digests are retained.
 Version 1 scans the bounded local candidate set; geometric retrieval and
 collaborative learning are future interchangeable ranking/retrieval layers.
 
 ## Share a recommender
 
 ```erlang
-Policy = (ecai_dj_package:default())#{
+Policy = (erm_dj_policy:default())#{
     name => <<"Monsoon Debugger">>,
     preferred_tags => [<<"ambient">>, <<"downtempo">>],
     policy_license => <<"CC-BY-4.0">>},
 ok = erm_dj:set_policy(Policy),
 {ok, PackageJSON} = erm_dj:export_policy(),
-{ok, PolicyDigest} = ecai_dj_package:digest(Policy).
+{ok, PolicyDigest} = erm_dj_policy:digest(Policy).
 ```
 
 Choose a policy licence that you are entitled to grant. The default is
@@ -237,3 +239,10 @@ Primary protocol references:
 - https://ninenines.eu/docs/en/gun/2.2/manual/gun.get/
 - https://mpv.io/manual/stable/#command-interface
 - https://mpv.io/manual/stable/#options-access-references
+
+## Standalone ranking dependency correction — 13 December 2026
+
+See `ecdj-standalone-ranking-fix.md` for the current fix against the uploaded
+13 December ERM snapshot, deployment commands and fresh verification results.
+The installation/source-baseline and test-count sections above describe the
+original foundation; the correction supersedes their ECAI runtime requirement.

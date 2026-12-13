@@ -48,7 +48,7 @@ recommend_tracks(Tracks,Context,Limit)->call({recommend_tracks,Tracks,Context,Li
 rate(Id,Rating)->call({rate,Id,Rating}).
 set_policy(Policy)->call({policy,Policy}).
 export_policy()->call(export_policy).
-import_policy(Bin)->case ecai_dj_package:import(Bin) of
+import_policy(Bin)->case erm_dj_policy:import(Bin) of
     {ok,P}->set_policy(P); E->E end.
 show()->erm_dj_widget:show().
 
@@ -65,15 +65,22 @@ call(M)->call(M,5000).
 call(M,T)->case whereis(?MODULE) of
     undefined->{error,dj_not_started};
     _->try gen_server:call(?MODULE,M,T) catch exit:{timeout,_}->{error,timeout};
-        exit:{noproc,_}->{error,dj_not_started} end
+        exit:{noproc,_}->{error,dj_not_started};
+        exit:_->{error,music_backend_unavailable} end
 end.
 
 init(Opts)->
     process_flag(trap_exit,true),
     %% Safe ETF decoding after a cold VM restart requires this finite atom
     %% vocabulary to be loaded; no atom creation from persisted input.
-    lists:foreach(fun(M)->code:ensure_loaded(M) end,
-        [erm_dj_ektoplazm,erm_dj_media,ecai_dj_package,ecai_music_recommender]),
+    Modules=[erm_dj_ektoplazm,erm_dj_media,erm_dj_policy,erm_dj_ranker,erm_dj_engine],
+    Missing=[M||M<-Modules,code:ensure_loaded(M)=/={module,M}],
+    case Missing of
+        []->init_store(Opts);
+        _->{stop,{missing_dj_modules,Missing}}
+    end.
+
+init_store(Opts)->
     Dir=filename:absname(maps:get(data_dir,Opts,default_dir())),
     case private_dir(Dir) of
         ok->
@@ -90,21 +97,22 @@ handle_call(status,_,S)->
     D=maps:get(data,S),
     {reply,#{releases=>map_size(maps:get(releases,D)),tracks=>map_size(maps:get(tracks,D)),
              busy=>maps:get(job,S)=/=undefined,last_error=>maps:get(last_error,S),
-             commercial=>maps:get(commercial,maps:get(opts,S),false)},S};
+             commercial=>maps:get(commercial,maps:get(opts,S),false),
+             ranking_backend=>engine_status(S)},S};
 handle_call(releases,_,S)->{reply,{ok,ordered(maps:get(releases,maps:get(data,S)))},S};
 handle_call(tracks,_,S)->{reply,{ok,ordered(maps:get(tracks,maps:get(data,S)))},S};
 handle_call({track,Id},_,S)->{reply,lookup(Id,S),S};
 handle_call({recommend,C,N},_,S) when is_map(C)->
     D=maps:get(data,S), C1=C#{recent_ids=>maps:get(recent,D)},
-    P=case maps:get(policy,D) of undefined->ecai_dj_package:default(); V->V end,
+    P=case maps:get(policy,D) of undefined->erm_dj_policy:default(); V->V end,
     Allowed=[T||T<-ordered(maps:get(tracks,D)),erm_dj_media:permitted(T,maps:get(opts,S))=:=ok],
-    R=ecai_music_recommender:recommend(Allowed,C1,P,maps:get(feedback,D),N),
-    {reply,R,S};
+    {R,Engine}=erm_dj_engine:recommend(Allowed,C1,P,maps:get(feedback,D),N,maps:get(opts,S)),
+    {reply,R,S#{ranking_backend=>Engine}};
 handle_call({recommend_tracks,Tracks,C,N},_,S) when is_list(Tracks),is_map(C)->
     D=maps:get(data,S),
-    P=case maps:get(policy,D) of undefined->ecai_dj_package:default(); V->V end,
-    R=ecai_music_recommender:recommend(Tracks,C,P,maps:get(feedback,D),N),
-    {reply,R,S};
+    P=case maps:get(policy,D) of undefined->erm_dj_policy:default(); V->V end,
+    {R,Engine}=erm_dj_engine:recommend(Tracks,C,P,maps:get(feedback,D),N,maps:get(opts,S)),
+    {reply,R,S#{ranking_backend=>Engine}};
 handle_call({rate,Id,V},_,S) when is_integer(V),V>=-2,V=<2->
     case lookup(Id,S) of
         {ok,_}->D=maps:get(data,S), F=maps:get(feedback,D),
@@ -120,13 +128,13 @@ handle_call({played,Id},_,S)->
             commit(D#{recent=>Recent,feedback=>F#{Id=>Old#{plays=>maps:get(plays,Old)+1}}},S);
         E->{reply,E,S}
     end;
-handle_call({policy,P},_,S)->case ecai_dj_package:validate(P) of
+handle_call({policy,P},_,S)->case erm_dj_policy:validate(P) of
     {ok,V}->commit((maps:get(data,S))#{policy=>V},S);
     E->{reply,E,S}
 end;
 handle_call(export_policy,_,S)->
-    P=case maps:get(policy,maps:get(data,S)) of undefined->ecai_dj_package:default(); V->V end,
-    {reply,ecai_dj_package:export(P),S};
+    P=case maps:get(policy,maps:get(data,S)) of undefined->erm_dj_policy:default(); V->V end,
+    {reply,erm_dj_policy:export(P),S};
 handle_call(discover,From,S)->job(discover,From,S);
 handle_call({fetch,U},From,S)->
     case erm_dj_http:validate_url(U) of
@@ -236,7 +244,7 @@ load(P)->case file:read_link_info(P) of
                 maps:foreach(fun(Id,#{rating:=V,plays:=PlayCount})->true=is_binary(Id),
                     true=is_integer(V) andalso V>=-2 andalso V=<2,
                     true=is_integer(PlayCount) andalso PlayCount>=0 andalso PlayCount=<1000000000 end,F),
-                case maps:get(policy,D) of undefined->ok; LoadedPolicy->{ok,_}=ecai_dj_package:validate(LoadedPolicy) end,
+                case maps:get(policy,D) of undefined->ok; LoadedPolicy->{ok,_}=erm_dj_policy:validate(LoadedPolicy) end,
                 {ok,D}
             catch _:_->{error,invalid_state} end;
             E->E
@@ -268,3 +276,8 @@ code_change(_,S,_)->{ok,S}.
 options_map(M) when is_map(M)->M;
 options_map(L) when is_list(L)->maps:from_list(L);
 options_map(_)->#{}.
+
+engine_status(S)->case maps:find(ranking_backend,S) of
+    {ok,Info}->Info;
+    error->erm_dj_engine:status(maps:get(opts,S))
+end.
