@@ -1,89 +1,122 @@
-/* Native GTK4 listening surface. Scoped so other ERM windows keep their theme. */
+/* Native GTK listening deck. Skin selectors stay inside ERM's DJ namespace. */
 window.dj-window, .dj-scroll, .dj-scroll > viewport {
-    background: #10171b;
-    color: #eff4ed;
+    background: #111516;
+    color: #eff0e9;
 }
 .dj-root {
+    background: #1b2021;
+    border: 1px solid #373f3e;
+    border-radius: 18px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.18);
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 14px;
 }
+.dj-header {
+    padding: 6px 14px;
+    border-bottom: 1px solid #343b3a;
+}
 .dj-wordmark {
+    color: #dcdfd5;
     font-size: 12px;
-    font-weight: 800;
-    letter-spacing: 0.16em;
-    color: #d4e3dc;
-}
-.dj-now { padding: 12px 4px 4px; }
-.dj-orbit {
-    color: #bbd8a0;
-    font-size: 70px;
-    font-weight: 300;
-}
-.dj-orbit-listening { color: #ffd48a; }
-.dj-orbit-working { color: #9acacb; }
-.dj-orbit-error { color: #edb0a4; }
-.dj-kicker {
-    color: #a7bab2;
-    font-size: 11px;
-    letter-spacing: 0.12em;
-    font-weight: 600;
-}
-.dj-title {
-    color: #f2f4ed;
-    font-size: 28px;
     font-weight: 700;
+    letter-spacing: 0.14em;
 }
-.dj-artist { color: #b7c6be; font-size: 16px; }
-.dj-muted, .dj-time { color: #93a69e; font-size: 12px; }
-.dj-time { font-variant-numeric: tabular-nums; }
-.dj-status { color: #adbbb4; font-size: 13px; min-height: 36px; }
+.dj-now { padding: 18px 14px 4px; }
+.dj-cover, .dj-orbit {
+    background-color: #171b1a;
+    border: 1px solid #404945;
+    border-radius: 5px;
+}
+.dj-orbit {
+    background-image: radial-gradient(circle,
+        #1c2422 0, #1c2422 3px, #b6d3ac 3px, #b6d3ac 22px,
+        #131817 22px, #252e2b 25px, #29332e 44px, #19201d 45px,
+        #303a35 46px, #252e2a 59px, #18201d 60px, #303a35 61px,
+        #242c29 79px, #121715 80px, #424f46 81px, transparent 82px),
+        linear-gradient(130deg, #38443e, #232b27);
+}
+.dj-kicker {
+    color: #bbd5ad;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+}
+.dj-title { color: #f2f1e9; font-size: 30px; font-weight: 700; }
+.dj-artist { color: #d3d9d1; font-size: 17px; }
+.dj-album { color: #b8c3bb; font-size: 14px; }
+.dj-metadata { color: #b3bfb4; font-size: 12px; }
+.dj-format, .dj-time {
+    font-family: "IBM Plex Mono", monospace;
+    color: #bfcec3;
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+.dj-progress { padding: 2px 14px 0; }
+.dj-transport { padding: 12px 8px 16px; }
+.dj-request { padding: 12px 14px 4px; border-top: 1px solid #343b3a; }
+.dj-feedback { padding: 4px 14px 8px; }
+.dj-status { color: #d1d7ce; font-size: 13px; }
+.dj-muted { color: #a8b6ac; font-size: 12px; }
+.dj-volume { padding: 0 14px 6px; }
 button.dj-button, button.dj-pill {
-    background: #202c30;
-    color: #e3ece5;
-    background-image: none;
-    border: 1px solid #344348;
-    border-radius: 16px;
-    box-shadow: none;
-    padding: 8px 12px;
+    background: #2c3433;
+    color: #e8ece4;
+    border: 1px solid #4a5550;
+    border-radius: 999px;
+    padding: 3px 12px;
     font-size: 14px;
     font-weight: 600;
+    box-shadow: none;
 }
-button.dj-pill {
-    border-radius: 24px;
-    padding: 3px 12px;
-    font-size: 12px;
+button.dj-pill { background: transparent; font-size: 12px; }
+button.dj-auto-on { background: #25392c; border-color: #507255; color: #cee4c4; }
+button.dj-primary { background: #bbd9aa; color: #19231a; border-color: #bbd9aa; }
+button.dj-button:hover, button.dj-pill:hover { background: #3b4741; }
+button.dj-primary:hover { background: #cfe6bf; }
+button.dj-button:active, button.dj-pill:active {
+    background: #4b5750;
+    box-shadow: 0 0 0 3px rgba(185,216,170,0.22);
 }
-button.dj-auto-on { color: #d7edc6; border-color: #65875e; background: #25372b; }
-button.dj-primary { background: #c5dfa9; color: #17241c; border-color: #c5dfa9; }
-button.dj-button:hover, button.dj-pill:hover { background: #314147; }
-button.dj-primary:hover { background: #d4ebbb; }
-button.dj-button:active, button.dj-pill:active { background: #42585d; }
-button.dj-primary:active { background: #afcf90; }
-button.dj-listening { color: #ffe1b1; border-color: #e1af68; background: #463928; }
+button.dj-primary:active { background: #acc99b; }
+@keyframes erm-dj-play-ring {
+    from { box-shadow: 0 0 0 2px rgba(176,212,156,0.20); }
+    50% { box-shadow: 0 0 0 5px rgba(176,212,156,0.09); }
+    to { box-shadow: 0 0 0 2px rgba(176,212,156,0.20); }
+}
+button.dj-playing {
+    box-shadow: 0 0 0 2px rgba(176,212,156,0.20);
+    animation: erm-dj-play-ring 2600ms ease-in-out infinite;
+}
+button.dj-listening, button.dj-processing {
+    background: #432f25;
+    color: #ffe1bb;
+    border-color: #c69a6a;
+    box-shadow: 0 0 0 2px rgba(236,176,107,0.22);
+}
+button.dj-listening.dj-level-mid { box-shadow: 0 0 0 4px rgba(236,176,107,0.34); }
+button.dj-listening.dj-level-high { box-shadow: 0 0 0 6px rgba(248,185,115,0.53); }
+button.dj-processing { border-style: dashed; }
 button.dj-button:disabled, button.dj-pill:disabled { opacity: 0.5; }
 button.dj-button:focus-visible, button.dj-pill:focus-visible, entry.dj-entry:focus-within {
-    outline: 2px solid #c5dfa9;
+    outline: 2px solid #dfefcd;
     outline-offset: 2px;
 }
 entry.dj-entry {
-    background: #172227;
-    color: #eff4ed;
-    border: 1px solid #344348;
-    border-radius: 14px;
+    background: #121817;
+    color: #eff0e8;
+    border: 1px solid #45504a;
+    border-radius: 8px;
     box-shadow: none;
-    padding: 8px 12px;
-    font-size: 14px;
+    padding: 5px 10px;
 }
 scale.dj-scale { padding: 4px 0; }
-scale.dj-scale trough { min-height: 3px; background: #344348; background-image: none; border: none; border-radius: 3px; }
-scale.dj-scale highlight { margin: 0; min-width: 0; min-height: 3px; background: #c5dfa9; background-image: none; border: none; border-radius: 3px; }
-scale.dj-scale slider {
-    margin: -5px 0;
-    background-image: none;
-    min-width: 14px;
-    min-height: 14px;
-    background: #d4e8bf;
-    border: none;
-    border-radius: 50%;
-    box-shadow: none;
+scale.dj-scale trough, scale.dj-scale highlight {
+    min-height: 3px; border: none; border-radius: 4px;
 }
+scale.dj-scale trough { background: #45504a; }
+scale.dj-scale highlight { margin: 0; min-width: 0; background: #b8d6a9; }
+scale.dj-scale slider {
+    min-width: 14px; min-height: 14px; margin: -6px 0;
+    background: #dce9d3; border: none; border-radius: 50%; box-shadow: none;
+}
+scale.dj-volume-scale slider { min-width: 10px; min-height: 10px; margin: -4px 0; }

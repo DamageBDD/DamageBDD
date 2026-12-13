@@ -42,7 +42,7 @@
 ]).
 
 -ifdef(TEST).
--export([direct_mpv_call/3, cached_audio_command/2, encode_mpv_named_command/2]).
+-export([direct_mpv_call/3, cached_audio_command/2, encode_mpv_named_command/2, socket_status/2]).
 -endif.
 
 -define(DEFAULT_IPC_PATH, "/tmp/mpv.sock").
@@ -855,20 +855,96 @@ mpv_reply_result(Reply) ->
     {error, {bad_mpv_reply, Reply}}.
 
 mpv_status(Path) ->
-    maps:from_list([
-        {idle_active, get_property_value(Path, <<"idle-active">>)},
-        {pause, get_property_value(Path, <<"pause">>)},
-        {path, get_property_value(Path, <<"path">>)},
-        {percent_pos, get_property_value(Path, <<"percent-pos">>)},
-        {time_pos, get_property_value(Path, <<"time-pos">>)},
-        {duration, get_property_value(Path, <<"duration">>)}
-    ]).
+    Deadline = erlang:monotonic_time(millisecond) + ?IPC_REPLY_TIMEOUT_MS,
+    Options = [binary, {active, false}, {packet, line}, {packet_size, ?IPC_REPLY_MAX_BYTES}],
+    case gen_tcp:connect({local, Path}, 0, Options, ?IPC_REPLY_TIMEOUT_MS) of
+        {ok, Socket} ->
+            try socket_status(Socket, Deadline) after gen_tcp:close(Socket) end;
+        {error, Why} ->
+            Errors = maps:from_keys(playback_fields(), {error, {mpv_ipc_connect_failed, Path, Why}}),
+            Errors#{listening_media => #{}}
+    end.
 
-get_property_value(Path, Property) ->
-    case send_mpv_command(Path, [<<"get_property">>, Property]) of
-        {ok, {ok, Value}} -> Value;
-        {ok, ok} -> undefined;
-        {error, Reason} -> {error, Reason}
+playback_fields() -> [idle_active, pause, path, percent_pos, time_pos, duration, volume].
+
+socket_status(Socket, Deadline) ->
+    %% One bounded IPC round-trip for transport, selected tags and decoder format.
+    %% Bracket the sample with the path so a playlist advance cannot attach
+    %% the previous recording's artwork or tags to the next one.
+    Properties = [
+        {first_path, <<"path">>}, {idle_active, <<"idle-active">>}, {pause, <<"pause">>},
+        {percent_pos, <<"percent-pos">>}, {time_pos, <<"time-pos">>}, {duration, <<"duration">>},
+        {volume, <<"volume">>}, {title, <<"metadata/by-key/title">>},
+        {artist, <<"metadata/by-key/artist">>}, {album, <<"metadata/by-key/album">>},
+        {date, <<"metadata/by-key/date">>}, {genre, <<"metadata/by-key/genre">>},
+        {codec, <<"current-tracks/audio/codec">>}, {bitrate, <<"current-tracks/audio/demux-bitrate">>},
+        {sample_rate, <<"audio-params/samplerate">>},
+        {channels, <<"audio-params/hr-channels">>}, {path, <<"path">>}
+    ],
+    Indexed = lists:enumerate(Properties),
+    Pending = maps:from_list([{I, K} || {I, {K, _}} <- Indexed]),
+    Payload = [[jsx:encode(#{<<"command">> => [<<"get_property">>, Name], <<"request_id">> => I}),
+                <<"\n">>] || {I, {_, Name}} <- Indexed],
+    Sample = case gen_tcp:send(Socket, Payload) of
+        ok -> receive_status(Socket, Pending, #{}, Deadline, ?IPC_REPLY_MAX_BYTES);
+        {error, Why} -> incomplete_status(Pending, #{}, {mpv_ipc_send_failed, Why})
+    end,
+    %% Keep the basic transport working even if a large optional tag or an
+    %% interrupted read prevents us from confirming the closing path.
+    Transport = maps:with(playback_fields(), Sample),
+    Playback = case Sample of
+        #{first_path := P0, path := {error, _}} when is_binary(P0) -> Transport#{path => P0};
+        _ -> Transport
+    end,
+    Media = case Sample of
+        #{first_path := P, path := P, idle_active := false} when is_binary(P), P =/= <<>> ->
+            listening_media(Sample);
+        _ -> #{}
+    end,
+    Playback#{listening_media => Media}.
+
+receive_status(_, Pending, Sample, _, _) when map_size(Pending) =:= 0 -> Sample;
+receive_status(Socket, Pending, Sample, Deadline, Budget) ->
+    Wait = Deadline - erlang:monotonic_time(millisecond),
+    case Wait > 0 andalso gen_tcp:recv(Socket, 0, max(0, Wait)) of
+        {ok, Line} when byte_size(Line) =< Budget ->
+            Remaining = Budget - byte_size(Line),
+            case decode_mpv_line(Line) of
+                {ok, #{<<"request_id">> := Id} = Reply} when is_map_key(Id, Pending) ->
+                    {Key, Next} = maps:take(Id, Pending),
+                    Value = case mpv_reply_result(Reply) of
+                        {ok, {ok, V}} -> V;
+                        {ok, ok} -> undefined;
+                        {error, _} = Error -> Error
+                    end,
+                    receive_status(Socket, Next, Sample#{Key => Value}, Deadline, Remaining);
+                _ -> receive_status(Socket, Pending, Sample, Deadline, Remaining)
+            end;
+        {ok, _} -> incomplete_status(Pending, Sample, mpv_ipc_reply_too_large);
+        {error, Why} -> incomplete_status(Pending, Sample, {mpv_ipc_recv_failed, Why});
+        false -> incomplete_status(Pending, Sample, mpv_ipc_reply_timeout)
+    end.
+
+incomplete_status(Pending, Sample, Reason) ->
+    maps:merge(Sample, maps:from_keys(maps:values(Pending), {error, Reason})).
+
+listening_media(Sample) ->
+    Tags = maps:filtermap(fun
+        (_, B) when is_binary(B), byte_size(B) > 0, byte_size(B) =< 2048 ->
+            %% Metadata is plain text, including when it contains a newline.
+            Clean = string:trim(re:replace(B, <<"[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+">>, <<" ">>,
+                                           [global, unicode, {return, binary}])),
+            case Clean of <<>> -> false; _ -> {true, Clean} end;
+        (_, _) -> false
+    end, maps:with([title, artist, album, genre, codec, channels], Sample)),
+    Rates = maps:filter(fun(_, N) -> is_integer(N) andalso N > 0 end,
+                        maps:with([sample_rate, bitrate], Sample)),
+    WithRate = maps:merge(Tags, Rates),
+    case maps:get(date, Sample) of
+        <<A,B,C,D,_/binary>> when A >= $0, A =< $9, B >= $0, B =< $9,
+                                 C >= $0, C =< $9, D >= $0, D =< $9 ->
+            WithRate#{year => <<A,B,C,D>>};
+        _ -> WithRate
     end.
 
 json_property(Property) when is_binary(Property) -> Property;

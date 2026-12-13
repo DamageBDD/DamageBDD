@@ -182,8 +182,9 @@ take_source(Raw, Context) ->
 
 %% Release metadata uses Ektoplazm's separate style labels. In this source
 %% scope adjacent labels mean "all of these", just like labels joined by "and".
-selection_tags(Text, #{source := ektoplazm}) ->
-    Clean = trim(re:replace(lower(Text), "^(?:tracks|songs|music)(?:\\s+|$)|\\s+(?:tracks|songs)$",
+selection_tags(Text, #{source := ektoplazm} = Context) ->
+    Style = style_spelling(lower(Text), Context),
+    Clean = trim(re:replace(Style, "^(?:tracks|songs|music)(?:\\s+|$)|\\s+(?:tracks|songs)$",
         <<>>, [unicode, global, {return, binary}])),
     Tokens = string:lexemes(binary:replace(Clean, <<",">>, <<" , ">>, [global]), " "),
     Words = case Tokens of
@@ -195,6 +196,11 @@ selection_tags(Text, #{source := ektoplazm}) ->
         Result -> Result
     end;
 selection_tags(Text, _) -> genres(Text).
+
+%% Apply the same correction to typed style phrases and model-supplied tags.
+style_spelling(Text, #{source := ektoplazm}) ->
+    re:replace(Text, "\\bprogessive\\b", <<"progressive">>, [unicode, ucp, global, {return,binary}]);
+style_spelling(Text, _) -> Text.
 
 catalog_styles([], _) -> unknown;
 catalog_styles(_, Tags) when length(Tags) >= 8 -> unknown;
@@ -337,7 +343,10 @@ validate_action(<<"none">>, _, _, _, _, _, _) -> {error, unsupported_request};
 validate_action(<<"select">>, Source, Artist, Tags, Lo, Hi, 0) ->
     C = case Source of <<"ektoplazm">> -> #{source => ektoplazm}; <<>> -> #{} end,
     C0 = case Artist of <<>> -> C; _ -> C#{artist => trim(Artist)} end,
-    C1 = case Tags of [] -> C0; _ -> C0#{tags => lists:usort([genre_alias(lower(trim(T))) || T <- Tags])} end,
+    C1 = case Tags of
+        [] -> C0;
+        _ -> C0#{tags => lists:usort([genre_alias(style_spelling(lower(trim(T)), C)) || T <- Tags])}
+    end,
     C2 = case {Lo, Hi} of {0, 0} -> C1; {N, N} -> C1#{tempo => N}; _ -> C1#{tempo => #{min => Lo, max => Hi}} end,
     case map_size(C2) of 0 -> {error, unsupported_request}; _ -> {ok, #{action => select, context => C2}} end;
 validate_action(<<"volume">>, <<>>, <<>>, [], 0, 0, Value) -> {ok, #{action => volume, value => Value}};

@@ -23,9 +23,21 @@ missing_model_never_opens_microphone_test() ->
 silent_input_not_transcribed_test() ->
     with_fixture(fun(O, Dir) ->
         ok = file:write_file(filename:join(Dir, "silent"), <<>>),
-        ?assertEqual({error, no_speech_audio}, erm_dj_voice:capture(O, fun(_) -> ok end)),
+        Meter = fun(Level) -> self() ! {silent_meter,Level} end,
+        ?assertEqual({error, no_speech_audio}, erm_dj_voice:capture(O#{mic_level_fun => Meter}, fun(_) -> ok end)),
+        receive {silent_meter,Level} -> ?assertEqual(0.0,Level) after 1000 -> error(no_silence_level) end,
         ?assertEqual(false, filelib:is_file(filename:join(Dir, "transcribed"))),
         ?assertEqual({ok, []}, file:list_dir(filename:join(Dir, "audio")))
+    end).
+
+meter_reads_aligned_pcm_test() ->
+    with_fixture(fun(O, Dir) ->
+        ok = file:write_file(filename:join(Dir,"odd_packet"), <<>>),
+        Meter = fun(Level) -> self() ! {mic_meter,Level} end,
+        ?assertMatch({ok,_}, erm_dj_voice:capture(O#{mic_level_fun => Meter}, fun(_) -> ok end)),
+        Expected = 1.0 + 20.0 * math:log10(200 / 32768) / 60.0,
+        receive {mic_meter,Level} -> ?assert(abs(Level-Expected) < 0.000001)
+        after 1000 -> error(no_level) end
     end).
 
 capture_cancel_removes_audio_test() ->
@@ -119,7 +131,10 @@ capture_script() ->
       "open(base+'/args','w').write(repr(sys.argv[1:]))\n"
       "if os.path.exists(base+'/wait_capture'): select.select([sys.stdin],[],[],5); sys.exit(0)\n"
       "sample=0 if os.path.exists(base+'/silent') else 200\n"
-      "sys.stdout.buffer.write(struct.pack('<h',sample)*16000)\n">>.
+      "pcm=struct.pack('<h',sample)*16000\n"
+      "if os.path.exists(base+'/odd_packet'):\n"
+      " os.write(1,pcm[:1]); select.select([],[],[],0.03); pcm=pcm[1:]\n"
+      "sys.stdout.buffer.write(pcm)\n">>.
 
 whisper_script() ->
     <<"#!/usr/bin/python3\n"

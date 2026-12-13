@@ -57,6 +57,20 @@ ektoplazm_style_combinations_test() ->
     ?assertEqual({ok, #{action => select, context => Source#{tags => [<<"progressive house">>]}}},
         erm_dj_intent:parse(<<"play progressive house from ektoplazm">>)).
 
+ektoplazm_progressive_spelling_test() ->
+    C = #{source => ektoplazm, tags => [<<"progressive">>]},
+    ?assertEqual({ok, #{action => select, context => C}},
+        erm_dj_intent:plan(<<"play progessive from ektoplasm">>, #{llm_enabled => false})),
+    ?assertEqual({ok, #{action => select, context => C#{tags => [<<"morning">>, <<"progressive">>],
+                                                       artist => <<"Progessive One">>, tempo => 130}}},
+        erm_dj_intent:parse(<<"Play PROGESSIVE, morning by Progessive One from Ektoplazm at 130 BPM">>)),
+    Raw = model(<<"select">>, <<>>, [<<"Progessive">>, <<"progressive">>], 0, 0, 0),
+    ?assertEqual({ok, #{action => select, context => C}},
+        erm_dj_intent:validate(Raw#{<<"source">> => <<"ektoplazm">>})),
+    ?assertMatch({ok, #{context := #{tags := [<<"progessive">>, <<"progressive">>]}}},
+        erm_dj_intent:validate(Raw)),
+    ?assertEqual(unknown, erm_dj_intent:parse(<<"play xprogessive from ektoplazm">>)).
+
 ektoplazm_style_boundaries_test() ->
     ?assertEqual(unknown, erm_dj_intent:parse(<<"play progressive morning from Ektoplazmania">>)),
     ?assertEqual(unknown, erm_dj_intent:parse(<<"play progressive mourning from Ektoplazm">>)),

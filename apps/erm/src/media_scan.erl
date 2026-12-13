@@ -16,6 +16,7 @@
     discover/2,
     is_media/1,
     probe/2,
+    thumbnail/2,
     normalize_path/1
 ]).
 
@@ -142,10 +143,17 @@ probe_kind(Path) ->
 %% caller so killing a scan cannot leave a hung ffprobe process behind. Closing
 %% an Erlang port alone only closes its pipes; it does not terminate the child.
 probe(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
+    media_tool("ffprobe", ffprobe_not_found, Args, MaxBytes).
+
+%% Cover extraction uses the same bounded, cancellable port owner as metadata.
+thumbnail(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
+    media_tool("ffmpeg", ffmpeg_not_found, Args, MaxBytes).
+
+media_tool(Program, Missing, Args, MaxBytes) ->
     Caller = self(), Ref = make_ref(),
     {Worker, Monitor} = spawn_monitor(fun() ->
         CallerMonitor = monitor(process, Caller),
-        Result = run_probe(Args, MaxBytes, CallerMonitor),
+        Result = run_probe(Program, Missing, Args, MaxBytes, CallerMonitor),
         Caller ! {Ref, Result}
     end),
     receive
@@ -153,12 +161,12 @@ probe(Args, MaxBytes) when is_list(Args), is_integer(MaxBytes), MaxBytes > 0 ->
         {'DOWN', Monitor, process, Worker, _Reason} -> {error, probe_start_failed}
     end.
 
-run_probe(Args, MaxBytes, CallerMonitor) ->
-    case {os:find_executable("ffprobe"), os:find_executable("kill")} of
-        {false, _} -> {error, ffprobe_not_found};
+run_probe(Program, Missing, Args, MaxBytes, CallerMonitor) ->
+    case {os:find_executable(Program), os:find_executable("kill")} of
+        {false, _} -> {error, Missing};
         {_, false} -> {error, probe_termination_unavailable};
-        {Ffprobe, Kill} ->
-            try open_port({spawn_executable, Ffprobe},
+        {Executable, Kill} ->
+            try open_port({spawn_executable, Executable},
                           [binary, exit_status, stderr_to_stdout, use_stdio,
                            {args, Args}]) of
                 Port ->
@@ -191,7 +199,7 @@ terminate_probe(Port, Kill) ->
     case erlang:port_info(Port, os_pid) of
         {os_pid, Pid} when is_integer(Pid), Pid > 0 ->
             %% Pid comes from the live owned port, never from a request or path.
-            %% ffprobe does not spawn subprocesses; kill its process directly.
+            %% These FFmpeg commands run in a single process.
             try open_port({spawn_executable, Kill},
                           [binary, exit_status, stderr_to_stdout, use_stdio,
                            {args, ["-KILL", integer_to_list(Pid)]}]) of

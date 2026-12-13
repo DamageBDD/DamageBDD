@@ -55,7 +55,11 @@ command(pause,[],_)->set(pause,true),ok;
 command(play,[],_)->set(pause,false),ok;
 command(stop,[],_)->set(idle,true),ok;
 command(set_volume,[N],_)->set(volume,N),ok.
-capture(_,Notify)->
+capture(O,Notify)->
     ets:update_counter(?MODULE,captures,1),Notify(listening),
+    case get(meter_observer) of
+        Pid when is_pid(Pid)->Pid!{voice_callbacks,Notify,maps:get(mic_level_fun,O)};
+        _->ok
+    end,
     receive cancel->{error,cancelled} after get(voice_delay)->Notify(transcribing),{ok,<<"ambient">>} end.
 ipc_path()->get(socket_path).

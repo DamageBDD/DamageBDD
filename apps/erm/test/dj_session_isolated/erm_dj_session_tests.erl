@@ -8,10 +8,10 @@ session_test_()->
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
-        fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_cancel/0,
+        fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_cancel/0,fun microphone_levels/0,
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
         fun keep_open_eof_advances/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
-        fun missing_metadata_explained/0,fun unavailable_probe_explained/0,fun stale_scan_progress_ignored/0,
+        fun missing_metadata_explained/0,fun unmatched_ektoplazm_filters/0,fun unavailable_probe_explained/0,fun stale_scan_progress_ignored/0,
         fun model_progress_and_failure/0,fun catalog_stage_and_fetch_title/0,fun source_and_quota_errors/0,
         fun cache_mismatch_not_reported_as_scan_failure/0,fun failed_probe_explained/0,fun unavailable_empty_library_explained/0
     ]}.
@@ -90,6 +90,25 @@ missing_metadata_explained()->
     ?assertEqual(R,maps:get(last_error,S)),
     ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"no BPM tags">>)),
     ?assertEqual(0,count(starts)),?assertEqual(0,count(plays)).
+unmatched_ektoplazm_filters()->
+    Message=fun(Filters)->
+        R={no_matching_tracks,#{request=>Filters#{source=>ektoplazm}}},
+        erm_dj_session_fixture:set(missing,{error,R}),
+        ok=erm_dj_session:next(),wait_idle(),
+        #{message:=Text,last_error:=R}=erm_dj_session:status(),
+        Text
+    end,
+    ?assertEqual(<<"No playable Ektoplazm tracks match progessive.">>,
+                 Message(#{tags=>[<<"progessive">>]})),
+    ?assertEqual(<<"No playable Ektoplazm tracks match morning and progressive by Code Therapy at 120 to 130 BPM.">>,
+                 Message(#{tags=>[<<"morning">>,<<"progressive">>],artist=><<"Code Therapy">>,
+                           tempo=>#{min=>120,max=>130}})),
+    ?assertEqual(<<"No playable Ektoplazm tracks match psy dub around 125 BPM.">>,
+                 Message(#{tags=>[<<"psy",16#2028/utf8,"dub">>],tempo=>125})),
+    Long=binary:copy(<<"é"/utf8>>,64),
+    Short=Message(#{tags=>[Long,Long,Long]}),
+    ?assert(string:length(Short)<160),
+    ?assertEqual(<<"…"/utf8>>,string:slice(Short,string:length(Short)-1)).
 unavailable_probe_explained()->
     D=#{audio_tracks=>2,local_audio_tracks=>2,scan=>#{ffprobe_available=>false}},
     erm_dj_session_fixture:set(missing,{error,{no_matching_tracks,D}}),
@@ -165,6 +184,34 @@ voice_cancel()->
     erm_dj_session_fixture:set(voice_delay,1000),ok=erm_dj_session:listen(),
     wait(fun()->count(captures)=:=1 end),ok=erm_dj_session:cancel_listen(),
     timer:sleep(20),?assertEqual(0,count(plays)),?assertEqual(false,maps:get(busy,erm_dj_session:status())).
+microphone_levels()->
+    true=register(erm_mpv,self()),
+    try
+        erm_dj_session_fixture:set(meter_observer,self()),
+        erm_dj_session_fixture:set(voice_delay,4000),
+        ok=erm_dj_session:listen(),
+        {Phase,Meter}=receive {voice_callbacks,P,M}->{P,M} after 1000->error(no_capture) end,
+        #{mic_ref:=Ref,mic_level:=+0.0}=erm_dj_session:status(),
+        Meter(0.7),
+        receive {dj_mic_level,Ref,0.7}->ok after 1000->error(no_level) end,
+        ?assertMatch(#{mic_level:=0.7},erm_dj_session:status()),
+        Phase(transcribing),
+        receive {dj_mic_level,Ref,+0.0}->ok after 1000->error(no_clear) end,
+        Meter(1.0),
+        ?assertMatch(#{mic_ref:=undefined,mic_level:=+0.0},erm_dj_session:status()),
+        ok=erm_dj_session:cancel_listen(),
+        ok=erm_dj_session:listen(),
+        NextMeter=receive {voice_callbacks,_,M2}->M2 after 1000->error(no_capture) end,
+        #{mic_ref:=NextRef}=erm_dj_session:status(),?assertNotEqual(Ref,NextRef),
+        Meter(1.0),
+        ?assertMatch(#{mic_level:=+0.0},erm_dj_session:status()),
+        NextMeter(0.8),
+        receive {dj_mic_level,NextRef,0.8}->ok after 1000->error(no_level) end,
+        ok=erm_dj_session:request(<<"ambient">>),
+        receive {dj_mic_level,NextRef,+0.0}->ok after 1000->error(no_clear) end,
+        ?assertMatch(#{mic_ref:=undefined,mic_level:=+0.0},erm_dj_session:status()),
+        wait_idle()
+    after unregister(erm_mpv) end.
 manual_toggle()->
     ok=erm_dj_session:toggle(),wait_idle(),?assertEqual(1,count(plays)),
     ok=erm_dj_session:toggle(),wait_idle(),?assertEqual(true,count(pause)),

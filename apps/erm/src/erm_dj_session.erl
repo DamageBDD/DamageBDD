@@ -68,7 +68,8 @@ handle_call(listen,_,S=#{job:=#{kind:=voice}})->
 handle_call(listen,_,S)->
     S1=cancel_job(S),O=maps:get(opts,S1),Mod=module(voice_module,erm_dj_voice,S1),
     {reply,ok,launch(voice,fun(Ref,Parent)->
-        Mod:capture(O,fun(Phase)->Parent!{voice_phase,Ref,Phase} end)
+        Meter=fun(Level)->Parent!{voice_level,Ref,Level} end,
+        Mod:capture(O#{mic_level_fun=>Meter},fun(Phase)->Parent!{voice_phase,Ref,Phase} end)
     end,set_phase(listening,<<"Listening… say what you would like to hear."/utf8>>,S1#{last_error=>undefined,planner=>undefined}),voice_timeout(O))};
 handle_call(cancel_listen,_,S=#{job:=#{kind:=voice}})->
     {reply,ok,idle_after_cancel(cancel_job(S))};
@@ -88,9 +89,15 @@ handle_cast(_,S)->{noreply,S}.
 
 handle_info({dj_result,Ref,Result},S=#{job:=#{ref:=Ref,kind:=K}})->
     {noreply,accept(K,Result,finish_job(S))};
-handle_info({voice_phase,Ref,Phase},S=#{job:=#{ref:=Ref,kind:=voice}})->
-    Message=case Phase of transcribing-><<"Transcribing your request…"/utf8>>;_-><<"Listening…"/utf8>> end,
-    {noreply,set_phase(case Phase of transcribing->transcribing;_->listening end,Message,S)};
+handle_info({voice_level,Ref,Level},S=#{phase:=listening,job:=#{ref:=Ref,kind:=voice,mic_ref:=Mic}=Job})
+  when is_number(Level),Level>=0,Level=<1 ->
+    push_mic_level(Mic,Level),
+    {noreply,S#{job=>Job#{mic_level=>Level}}};
+handle_info({voice_phase,Ref,listening},S=#{job:=#{ref:=Ref,kind:=voice}})->
+    {noreply,set_phase(listening,<<"Listening…"/utf8>>,S)};
+handle_info({voice_phase,Ref,transcribing},S=#{job:=#{ref:=Ref,kind:=voice}=Job})->
+    clear_mic_level(Job),
+    {noreply,set_phase(transcribing,<<"Transcribing your request…"/utf8>>,S#{job=>maps:remove(mic_level,Job)})};
 handle_info({intent_phase,Ref,Backend},S=#{job:=#{ref:=Ref,kind:=plan}})
   when Backend=:=ecai; Backend=:=ollama ->
     Message=case Backend of
@@ -412,10 +419,20 @@ launch(Kind,Fun,S,Timeout)->
         Parent!{dj_result,Ref,R}
     end,[link,monitor]),
     Timer=erlang:send_after(Timeout,self(),{job_timeout,Ref}),
-    S#{job=>#{kind=>Kind,ref=>Ref,pid=>Pid,mon=>Mon,timer=>Timer}}.
+    Job=#{kind=>Kind,ref=>Ref,pid=>Pid,mon=>Mon,timer=>Timer},
+    %% The visualizer's public capture ID is distinct from the worker reply token.
+    S#{job=>case Kind of voice->Job#{mic_ref=>make_ref()};_->Job end}.
 finish_job(S=#{job:=undefined})->S;
 finish_job(S=#{job:=J})->
+    clear_mic_level(J),
     erlang:cancel_timer(maps:get(timer,J)),erlang:demonitor(maps:get(mon,J),[flush]),S#{job=>undefined}.
+clear_mic_level(#{kind:=voice,mic_ref:=Ref,mic_level:=_})->push_mic_level(Ref,0.0);
+clear_mic_level(_)->ok.
+push_mic_level(Ref,Level)->
+    case whereis(erm_mpv) of
+        Pid when is_pid(Pid)->Pid!{dj_mic_level,Ref,Level};
+        undefined->ok
+    end.
 cancel_job(S=#{job:=undefined})->S;
 cancel_job(S=#{job:=#{pid:=Pid,kind:=voice}})->
     Pid!cancel,erlang:send_after(750,self(),{kill_worker,Pid}),finish_job(S);
@@ -433,6 +450,25 @@ match_stage(matching,S)->working(matching,<<"Ranking matching tracks…"/utf8>>,
 failed(R,S)->set_phase(error,error_message(R),(clear_queue(cancel_job(S)))#{enabled=>false,last_error=>R}).
 error_message({empty_library,#{request:=#{source:=ektoplazm}}})->
     <<"The Ektoplazm catalog has no playable tracks yet. Check its indexing progress.">>;
+error_message({no_matching_tracks,#{request:=#{source:=ektoplazm,tags:=[_|_]=Tags}=Request}})
+  when length(Tags)=<8 ->
+    Styles=lists:join(" and ",Tags),
+    Artist=case Request of #{artist:=A} when is_binary(A)->[" by ",A]; _->[] end,
+    Tempo=case maps:get(tempo,Request,undefined) of
+        #{min:=Lo,max:=Hi} when is_integer(Lo),is_integer(Hi)->
+            io_lib:format(" at ~B to ~B BPM",[Lo,Hi]);
+        Bpm when is_integer(Bpm)->io_lib:format(" around ~B BPM",[Bpm]);
+        _->[]
+    end,
+    %% Keep model-provided labels on one line in the player, even for a
+    %% request with eight long tags. last_error retains the complete filters.
+    Filters=unicode:characters_to_binary([Styles,Artist,Tempo]),
+    Line=re:replace(Filters,"[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+"," ",[global,unicode,{return,binary}]),
+    Display=case string:length(Line)>120 of
+        true->[string:slice(Line,0,119),16#2026];
+        false->[Line,"."]
+    end,
+    unicode:characters_to_binary(["No playable Ektoplazm tracks match ",Display]);
 error_message({no_matching_tracks,#{request:=#{source:=ektoplazm}}})->
     <<"No Ektoplazm tracks match those filters. Try a different artist, genre or tempo.">>;
 error_message({Kind,D}) when (Kind=:=empty_library orelse Kind=:=no_matching_tracks),is_map(D)->
@@ -542,6 +578,10 @@ playback_phase(#{current:=T}) when is_map(T)->playing;
 playback_phase(_)->idle.
 public(S)->
     P=maps:get(phase,S),
+    {MicRef,MicLevel}=case {P,maps:get(job,S)} of
+        {listening,#{kind:=voice,mic_ref:=Ref}=Voice}->{Ref,maps:get(mic_level,Voice,0.0)};
+        _->{undefined,0.0}
+    end,
     Preparing=case maps:get(preparing,S) of
         Track when is_map(Track)->maps:with([id,title,artist,source],Track);
         _ -> undefined
@@ -552,7 +592,7 @@ public(S)->
       current=>maps:get(current,S),context=>maps:get(context,S),
       queue=>[maps:with([id,title,artist,tags,score,source],T) || T<-maps:get(queue,S)],
       last_request=>maps:get(last_request,S),last_error=>maps:get(last_error,S),
-      voice_backend=>whisper,matcher=>erm_dj_engine}.
+      mic_ref=>MicRef,mic_level=>MicLevel,voice_backend=>whisper,matcher=>erm_dj_engine}.
 module(Key,Default,S)->maps:get(Key,maps:get(opts,S),Default).
 voice_timeout(O)->bounded(voice_timeout_ms,O,45000,5000,180000).
 bounded(K,O,D,Lo,Hi)->case maps:get(K,O,D) of N when is_integer(N),N>=Lo,N=<Hi->N;_->D end.

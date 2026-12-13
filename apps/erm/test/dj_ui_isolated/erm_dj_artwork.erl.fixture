@@ -1,0 +1,13 @@
+-module(erm_dj_artwork).
+-export([resolve/1, display_file/2]).
+
+resolve(Path) ->
+    case persistent_term:get(dj_ui_art_owner,undefined) of
+        undefined -> none;
+        Owner ->
+            Owner ! {cover_requested,unicode:characters_to_binary(Path),self()},
+            receive {cover_reply,Result} -> Result after 3000 -> none end
+    end.
+
+display_file(Picture, _Slot) ->
+    {ok,filename:join(<<"/fixture">>,Picture)}.

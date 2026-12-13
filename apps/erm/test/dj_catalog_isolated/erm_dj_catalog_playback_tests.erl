@@ -28,6 +28,24 @@ catalog_to_autonomous_playback_test() ->
         ok=erm_dj:rate(Goa,2)
     end).
 
+misspelled_progressive_request_plays_from_catalog_test() ->
+    with_catalog(fun(_) ->
+        ?F:toggle(large_catalog,true),
+        ok=erm_dj_catalog:refresh(),
+        until(fun()->maps:get(candidates,erm_dj_catalog:status())=:=20 end),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        Text = <<"play progessive from ektoplasm">>,
+        ok=erm_dj_session:request(Text),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{planner:=local,last_request:=Text,context:=#{source:=ektoplazm,tags:=[<<"progressive">>]},
+          current:=Current,queue:=Queue}=erm_dj_session:status(),
+        ?assertMatch([_|_],Queue),
+        lists:foreach(fun(T) ->
+            ?assertEqual(ektoplazm_catalog,maps:get(source,T)),
+            ?assert(lists:member(<<"progressive">>,maps:get(tags,T)))
+        end,[Current|Queue])
+    end).
+
 progressive_morning_request_queues_only_both_styles_test() ->
     with_catalog(fun(_) ->
         ?F:toggle(large_catalog,true),

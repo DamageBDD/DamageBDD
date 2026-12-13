@@ -80,7 +80,8 @@ listening_session()->
         ?assertEqual(false,gtkgs:read(mpv_window,show)),
         Job!release,persistent_term:put(dj_ui_block,false),
         ok=erm_mpv:show(),
-        persistent_term:put(dj_ui_status,#{phase=>listening,enabled=>true,
+        VoiceRef=make_ref(),
+        persistent_term:put(dj_ui_status,#{phase=>listening,enabled=>true,mic_ref=>VoiceRef,mic_level=>0.0,
             message=><<"Listening now">>,current=>#{title=><<"Moonlight">>,
                 artist=><<"Alice">>,genre=><<"Jazz">>,bpm=>90,
                 source_url=><<"https://example.org/release">>,
@@ -92,6 +93,11 @@ listening_session()->
         ?assertEqual("Jazz · 90 BPM · CC BY 4.0",gtkgs:read(dj_track_detail,text)),
         ?assertNotEqual(nomatch,binary:match(gtkgs:read(dj_artist,tooltip),
             <<"https://example.org/release">>)),
+        Player!{dj_mic_level,VoiceRef,1.0},
+        await(fun()->has_class(dj_mic_button,<<"dj-level-high">>) end),
+        Player!{dj_mic_level,make_ref(),0.0},
+        _=erm_mpv:status(),
+        ?assert(has_class(dj_mic_button,<<"dj-level-high">>)),
         send(Player,dj_auto_button),expect_action(enable,[false]),
         %% Switching view cannot restart, load, seek or pause MPV.
         ok=erm_mpv:set_layout(compact),
@@ -110,6 +116,81 @@ listening_session()->
         ets:delete(dj_ui_widgets),
         lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_status,dj_ui_block])
     end.
+playing_art_and_metadata_test_() -> {timeout,10,fun playing_art_and_metadata/0}.
+playing_art_and_metadata() ->
+    ets:new(dj_ui_widgets,[named_table,public,set]),
+    persistent_term:put(dj_ui_owner,self()),
+    persistent_term:put(dj_ui_art_owner,self()),
+    application:unset_env(erm,erm_mpv_layout),
+    Workers=[begin P=spawn(fun wait/0),true=register(N,P),P end
+             || N <- [gtkgs,gtknode4,erm_mpv_proc]],
+    {ok,Player}=erm_mpv:start_link(),
+    try
+        await(fun()->gtkgs:read(dj_request_entry,text)=:=[] end),
+        First = <<"/music/first.flac">>,
+        Next = <<"/music/next.flac">>,
+        Playing = #{pause=>false,idle_active=>false,path=>First},
+        Send = fun(S)->persistent_term:put(dj_ui_mpv_status,S), Player!{mpv,status,S} end,
+        Send(Playing),
+        Slow=expect_cover(First),
+        %% The transport and metadata advance even while a cover is pending.
+        Media=#{title=><<"Second Track">>,artist=><<"Second Artist">>,album=><<"Second Album">>,
+                year=><<"2018">>,codec=><<"flac">>,sample_rate=>48000,channels=><<"stereo">>},
+        Current=Playing#{path=>Next,listening_media=>Media},
+        Send(Current),
+        Reader=expect_cover(Next),
+        persistent_term:put(dj_ui_status,#{phase=>playing,message=><<"Session update">>,
+            current=>#{title=><<"Previous Track">>,album=><<"Previous Album">>,path=>First}}),
+        Player!refresh_playlist,
+        await(fun()->widget_text(status_label,text)=:= <<"Session update">> end),
+        Reader!{cover_reply,{ok,<<"second.jpg">>}},
+        await(fun()->gtkgs:read(dj_cover,show)=:=true end),
+        ?assertEqual(<<"/fixture/second.jpg">>,widget_text(dj_cover,file)),
+        ?assertEqual(<<"Second Track">>,widget_text(now_playing,text)),
+        ?assertEqual(<<"Second Artist">>,widget_text(dj_artist,text)),
+        ?assertNotEqual(nomatch,binary:match(widget_text(dj_album,text),<<"Second Album">>)),
+        Format=string:lowercase(widget_text(dj_format,text)),
+        [?assertNotEqual(nomatch,binary:match(Format,Part)) || Part<-[<<"flac">>,<<"48">>,<<"stereo">>]],
+        ?assert(has_class(play_button,<<"dj-playing">>)),
+        lists:foreach(fun({Width,Orient}) ->
+            ok=gtkgs:config(mpv_window,[{allocated_width,Width}]),
+            Player!refresh_playlist,
+            await(fun()->gtkgs:read(dj_now,orient)=:=Orient end)
+        end,[{1280,horizontal},{320,vertical}]),
+        Slow!{cover_reply,{ok,<<"stale.jpg">>}},
+        Send(Current#{pause=>true}),
+        await(fun()->gtkgs:read(play_button,label)=:="Play" end),
+        ?assertNot(has_class(play_button,<<"dj-playing">>)),
+        ?assertEqual(<<"/fixture/second.jpg">>,widget_text(dj_cover,file)),
+        receive {cover_requested,Next,_}->error(duplicate_cover_extraction) after 25->ok end,
+        Third = <<"/music/no-art.flac">>,
+        Send(Playing#{path=>Third}),
+        Missing=expect_cover(Third),
+        ?assertEqual(false,gtkgs:read(dj_cover,show)),
+        ?assertEqual(true,gtkgs:read(dj_orbit,show)),
+        ?assertEqual(<<>>,widget_text(dj_cover,file)),
+        Missing!{cover_reply,none},
+        Send(#{idle_active=>true,pause=>true}),
+        await(fun()->gtkgs:read(play_button,label)=:="Play" end),
+        ?assertEqual(nomatch,binary:match(widget_text(dj_album,text),<<"Second Album">>)),
+        ?assertEqual(false,gtkgs:read(dj_format,show))
+    after
+        gen_server:stop(Player),stop_workers(Workers),ets:delete(dj_ui_widgets),
+        lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_art_owner,dj_ui_mpv_status,dj_ui_status])
+    end.
+
+expect_cover(Path) ->
+    receive {cover_requested,Path,Pid} -> Pid after 1500 -> error({cover_not_requested,Path}) end.
+
+widget_text(Name,Key) ->
+    unicode:characters_to_binary(gtkgs:read(Name,Key)).
+
+has_class(Name,Class) ->
+    case gtkgs:read(Name,classes) of
+        undefined->false;
+        Classes->lists:member(Class,string:lexemes(unicode:characters_to_binary(Classes)," "))
+    end.
+
 catalog_progress_test_() -> {timeout,10,fun catalog_progress/0}.
 catalog_progress() ->
     ets:new(dj_ui_widgets,[named_table,public,set]),

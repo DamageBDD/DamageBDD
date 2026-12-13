@@ -10,7 +10,7 @@ capture(Input, Notify) when is_map(Input), is_function(Notify, 1) ->
         {ok, O} = configuration(Input),
         check_cancel(),
         with_directory(O, fun(Dir) ->
-            case record(O, Notify) of
+            case record(O, Notify, maps:get(mic_level_fun, Input, undefined)) of
                 {ok, PCM} ->
                     check_cancel(),
                     case has_audio(PCM) of
@@ -66,7 +66,7 @@ configuration(Input) ->
         end
     catch _:_ -> {error, invalid_voice_configuration} end.
 
-record(O, Notify) ->
+record(O, Notify, Meter) ->
     check_cancel(),
     Seconds = (maps:get(recording_ms, O) + 999) div 1000,
     Args = ["-q", "-D", maps:get(input_device, O), "-t", "raw",
@@ -75,20 +75,41 @@ record(O, Notify) ->
         [binary, exit_status, use_stdio, {args, Args}]),
     try
         Notify(listening),
-        capture_wait(Port, now_ms() + Seconds * 1000 + 3000, Seconds * 32000, <<>>)
+        Now = now_ms(),
+        capture_wait(Port, Now + Seconds * 1000 + 3000, Seconds * 32000, <<>>, Meter, Now)
     after close_port(Port) end.
 
-capture_wait(Port, Deadline, Limit, Audio) ->
+capture_wait(Port, Deadline, Limit, Audio, Meter, NextLevel) ->
     Remaining = max(0, Deadline - now_ms()),
     receive
         cancel -> {error, cancelled};
         {cancel, _} -> {error, cancelled};
         {Port, {data, B}} when byte_size(Audio) + byte_size(B) =< Limit ->
-            capture_wait(Port, Deadline, Limit, <<Audio/binary, B/binary>>);
+            Samples = <<Audio/binary, B/binary>>,
+            Next = report_level(Samples, Meter, NextLevel, now_ms()),
+            capture_wait(Port, Deadline, Limit, Samples, Meter, Next);
         {Port, {data, _}} -> {error, capture_size_limit};
         {Port, {exit_status, 0}} -> {ok, Audio};
         {Port, {exit_status, Code}} -> {error, {capture_exit, Code}}
     after Remaining -> {error, capture_timeout} end.
+
+%% Meter the most recent 100 ms of complete mono S16_LE samples. Port writes
+%% can split a sample; align the window to the beginning of the recording.
+report_level(Audio, Meter, Next, Now)
+  when is_function(Meter, 1), Now >= Next, byte_size(Audio) >= 2 ->
+    End = byte_size(Audio) - byte_size(Audio) rem 2,
+    Size = min(3200, End),
+    Window = binary:part(Audio, End - Size, Size),
+    Power = sum_squares(Window, 0) / ((Size div 2) * 32768 * 32768),
+    %% RMS from -60 dBFS to full scale, normalized for the native control.
+    Level = max(0.0, 1.0 + math:log10(max(Power, 1.0e-6)) / 6.0),
+    Meter(Level),
+    Now + 100;
+report_level(_, _, Next, _) -> Next.
+
+sum_squares(<<Sample:16/little-signed, Rest/binary>>, Sum) ->
+    sum_squares(Rest, Sum + Sample * Sample);
+sum_squares(<<>>, Sum) -> Sum.
 
 transcribe(Wav, Dir, O) ->
     check_cancel(),

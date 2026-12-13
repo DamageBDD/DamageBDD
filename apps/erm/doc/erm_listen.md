@@ -46,6 +46,7 @@ Examples:
 
 - `Play ektoplasm tracks` or `Play Ektoplazm tracks`
 - `Play ambient from Ektoplazm`
+- `Play progressive from Ektoplazm` selects the **Progressive** style. The DJ also recognizes `progessive` in an Ektoplazm style request.
 - `Play progressive morning from ektoplasm` selects tracks tagged with both **Progressive** and **Morning**. The local planner recognizes adjacent Ektoplazm style names, including multiword names such as **Deep Trance**.
 - `Play ambient`
 - `Play music by Globular`
@@ -71,17 +72,26 @@ beat analysis; existing cache entries without BPM cannot satisfy a tempo filter.
 
 ### Progress in the Listening player
 
+The Listening layout places the cover beside the track details on wide windows and above them on smaller screens. The album, release year, codec, sample rate, channels and bitrate appear when MPV reports them. The catalog supplies style, BPM and licence details for the current Ektoplazm recording. Hover over the artist or style line for its attribution.
+
+Local `ffprobe` and `ffmpeg` read embedded cover art from the active recording, including cached Ektoplazm MP3s. An image with the same filename stem as the track also works. In a directory named for the tagged album, the player can use `cover.jpg`, `folder.png` or a corresponding front image. The record sleeve appears when artwork is unavailable. Extracted covers reuse two private thumbnail files.
+
+The Play ring pulses during playback and rests on pause. Tap Talk to record a request. Its ring follows the microphone input level during capture, then changes state while Whisper transcribes. Tap Cancel to abandon the request.
+
 The line below the request field shows which operation is active, including model interpretation, catalog lookup, ranking, preparing a named track and waiting for MPV. The catalog line updates independently while the window is visible. It reports starter release counts, tracks indexed and pages scanned. An official release download shows bytes received, with a total when supplied by the server. The playback position bar continues to show the position in the current track.
 
 From `erm shell`, inspect the last request or a slow fetch:
 
 ```erlang
-maps:with([stage, planner, preparing, queue, message, last_error], erm_dj_session:status()).
+maps:with([last_request, context, stage, planner, preparing, queue, message, last_error],
+          erm_dj_session:status()).
 maps:with([starter, crawl_state, pages_done, indexed_tracks, active_fetch,
            fetch_queue, charged_bytes, quota_bytes, last_error], erm_dj_catalog:status()).
 ```
 
 `planner` records the parser used for the current or last request. A simple request such as `play ektoplasm tracks` uses `local`. Free-form phrasing can report `ecai` or `ollama`. The music ranker is reported separately by `erm_dj:status().`
+
+If the player reports no Ektoplazm matches, compare the submitted text in `last_request` with the filters in `context`.
 
 ## Automatic scanning and diagnostics
 
