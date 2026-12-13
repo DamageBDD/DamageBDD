@@ -74,6 +74,10 @@ beat analysis; existing cache entries without BPM cannot satisfy a tempo filter.
 
 The Listening layout places the cover beside the track details on wide windows and above them on smaller screens. The album, release year, codec, sample rate, channels and bitrate appear when MPV reports them. The catalog supplies style, BPM and licence details for the current Ektoplazm recording. Hover over the artist or style line for its attribution.
 
+The listening stage fills the window. On a wide display, drag the wireframe to rotate its elliptical cross-sections and follow the three amber tracers around the knot. Playback sets the knot in motion. The tracers make one circuit every 32 beats at the tagged tempo, with a 120 BPM default and a display range of 20–400 BPM. Pausing holds the current frame. GTK’s reduced-motion setting keeps it still. At phone widths the drawing fades into the edge and the controls stack beneath the cover and track details.
+
+The renderer runs in the native GTK node. For a source installation, run `make -B -C apps/erm/c_src/gtknode4` and rebuild the Erlang application. If ERM runs from an installed release, deploy the updated release with the rebuilt `priv/bin/gtknode4` and restart the user service.
+
 Local `ffprobe` and `ffmpeg` read embedded cover art from the active recording, including cached Ektoplazm MP3s. An image with the same filename stem as the track also works. In a directory named for the tagged album, the player can use `cover.jpg`, `folder.png` or a corresponding front image. The record sleeve appears when artwork is unavailable. Extracted covers reuse two private thumbnail files.
 
 The Play ring pulses during playback and rests on pause. Tap Talk to record a request. Its ring follows the microphone input level during capture, then changes state while Whisper transcribes. Tap Cancel to abandon the request.

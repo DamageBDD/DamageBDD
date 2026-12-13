@@ -1,6 +1,7 @@
 #include "gtknode4.h"
 #include "gtknode4_identity.h"
 #include "gtknode4_motion.h"
+#include "gtknode4_orbit.h"
 
 #include <errno.h>
 #include <math.h>
@@ -134,6 +135,10 @@ typedef struct {
   gboolean shown;
   gboolean has_focus;
   gboolean focus;
+  gboolean has_orbit_bpm;
+  double orbit_bpm;
+  gboolean has_orbit_field;
+  gboolean orbit_field;
   gboolean has_playing;
   gboolean playing;
   gboolean has_muted;
@@ -466,6 +471,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_BOOL_OPTION("shown", has_shown, shown)
     GN4_BOOL_OPTION("focus", has_focus, focus)
     GN4_BOOL_OPTION("pointer_events", has_pointer_events, pointer_events)
+    GN4_BOOL_OPTION("orbit_field", has_orbit_field, orbit_field)
     GN4_BOOL_OPTION("playing", has_playing, playing)
     GN4_BOOL_OPTION("muted", has_muted, muted)
     GN4_BOOL_OPTION("loop", has_loop, loop)
@@ -493,6 +499,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
       continue;                                                               \
     }
 
+    GN4_NUMBER_OPTION("orbit_bpm", has_orbit_bpm, orbit_bpm)
     GN4_NUMBER_OPTION("value", has_value, value)
     GN4_NUMBER_OPTION("scroll_value", has_scroll_value, scroll_value)
     GN4_NUMBER_OPTION("min", has_min, min)
@@ -1401,6 +1408,16 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   entry->suppress_events = TRUE;
 
+  if ((opts->has_playing || opts->has_orbit_bpm) &&
+      G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_orbit_get_type())) {
+    Gn4Orbit *orbit = (Gn4Orbit *)widget;
+    if (opts->has_orbit_bpm)
+      orbit->bpm = CLAMP(opts->orbit_bpm, 20., 400.);
+    if (opts->has_playing && orbit->playing != opts->playing) {
+      orbit->playing = opts->playing;
+      gn4_orbit_sync(orbit);
+    }
+  }
   if (opts->has_viewport) {
     entry->viewport_events = opts->viewport;
     entry->viewport_reported = FALSE;
@@ -1745,8 +1762,11 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
     widget = gtk_application_window_new(st->app);
     signal_widget = widget;
   } else if (strcmp(type, "box") == 0) {
-    widget = gtk_box_new(gn4_orientation(opts->orientation),
-                         opts->has_spacing ? opts->spacing : 0);
+    GtkOrientation orientation = gn4_orientation(opts->orientation);
+    int spacing = opts->has_spacing ? opts->spacing : 0;
+    widget = opts->orbit_field
+        ? g_object_new(gn4_orbit_get_type(), "orientation", orientation, "spacing", spacing, NULL)
+        : gtk_box_new(orientation, spacing);
     signal_widget = widget;
   } else if (strcmp(type, "motion") == 0 || strcmp(type, "voice_meter") == 0) {
     widget = gn4_motion_new(strcmp(type, "voice_meter") == 0);

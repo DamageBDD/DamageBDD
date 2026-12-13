@@ -90,6 +90,7 @@ listening_session()->
         await(fun()->gtkgs:read(dj_mic_button,label)=:="Cancel" end),
         ?assertEqual("Moonlight",gtkgs:read(now_playing,text)),
         ?assertEqual("Alice",gtkgs:read(dj_artist,text)),
+        ?assertEqual(90,gtkgs:read(dj_now,orbit_bpm)),
         ?assertEqual("Jazz · 90 BPM · CC BY 4.0",gtkgs:read(dj_track_detail,text)),
         ?assertNotEqual(nomatch,binary:match(gtkgs:read(dj_artist,tooltip),
             <<"https://example.org/release">>)),
@@ -152,15 +153,23 @@ playing_art_and_metadata() ->
         Format=string:lowercase(widget_text(dj_format,text)),
         [?assertNotEqual(nomatch,binary:match(Format,Part)) || Part<-[<<"flac">>,<<"48">>,<<"stereo">>]],
         ?assert(has_class(play_button,<<"dj-playing">>)),
-        lists:foreach(fun({Width,Orient}) ->
+        ?assertEqual(fill,gtkgs:read(player_root,align)),
+        ?assertEqual(fill,gtkgs:read(player_root,valign)),
+        ?assertEqual(true,gtkgs:read(dj_now,orbit_field)),
+        ?assertEqual(true,gtkgs:read(dj_now,playing)),
+        ?assertEqual(120,gtkgs:read(dj_now,orbit_bpm)),
+        lists:foreach(fun({Width,Hero,Controls}) ->
             ok=gtkgs:config(mpv_window,[{allocated_width,Width}]),
             Player!refresh_playlist,
-            await(fun()->gtkgs:read(dj_now,orient)=:=Orient end)
-        end,[{1280,horizontal},{320,vertical}]),
+            await(fun()->gtkgs:read(dj_controls,orient)=:=Controls andalso
+                         gtkgs:read(dj_now,orient)=:=Hero end),
+            ?assertEqual(Hero=:=horizontal,gtkgs:read(dj_clearance,show))
+        end,[{1280,horizontal,horizontal},{800,horizontal,vertical},{320,vertical,vertical}]),
         Slow!{cover_reply,{ok,<<"stale.jpg">>}},
         Send(Current#{pause=>true}),
         await(fun()->gtkgs:read(play_button,label)=:="Play" end),
         ?assertNot(has_class(play_button,<<"dj-playing">>)),
+        ?assertEqual(false,gtkgs:read(dj_now,playing)),
         ?assertEqual(<<"/fixture/second.jpg">>,widget_text(dj_cover,file)),
         receive {cover_requested,Next,_}->error(duplicate_cover_extraction) after 25->ok end,
         Third = <<"/music/no-art.flac">>,

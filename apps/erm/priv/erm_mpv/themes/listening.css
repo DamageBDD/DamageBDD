@@ -4,15 +4,12 @@ window.dj-window, .dj-scroll, .dj-scroll > viewport {
     color: #eff0e9;
 }
 .dj-root {
-    background: #1b2021;
-    border: 1px solid #373f3e;
-    border-radius: 18px;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.18);
+    background: #121917;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 14px;
 }
 .dj-header {
-    padding: 6px 14px;
+    padding: 8px 16px;
     border-bottom: 1px solid #343b3a;
 }
 .dj-wordmark {
@@ -21,7 +18,7 @@ window.dj-window, .dj-scroll, .dj-scroll > viewport {
     font-weight: 700;
     letter-spacing: 0.14em;
 }
-.dj-now { padding: 18px 14px 4px; }
+.dj-now { padding: 16px; }
 .dj-cover, .dj-orbit {
     background-color: #171b1a;
     border: 1px solid #404945;
@@ -51,13 +48,25 @@ window.dj-window, .dj-scroll, .dj-scroll > viewport {
     font-size: 11px;
     font-variant-numeric: tabular-nums;
 }
-.dj-progress { padding: 2px 14px 0; }
-.dj-transport { padding: 12px 8px 16px; }
-.dj-request { padding: 12px 14px 4px; border-top: 1px solid #343b3a; }
-.dj-feedback { padding: 4px 14px 8px; }
+/* The stage receives the spare height. Controls always have a solid surface. */
+.dj-progress { padding: 4px 16px 0; border-top: 1px solid #34443d; }
+.dj-controls { padding: 10px 16px 0; }
+.dj-feedback { padding: 8px 16px 12px; }
+.dj-progress, .dj-controls, .dj-feedback { background: #19201d; }
 .dj-status { color: #d1d7ce; font-size: 13px; }
 .dj-muted { color: #a8b6ac; font-size: 12px; }
-.dj-volume { padding: 0 14px 6px; }
+.dj-volume { padding: 0; }
+.dj-wide .dj-header { padding: 12px 36px; }
+.dj-wide .dj-now { padding: 28px 36px; }
+.dj-roomy .dj-title { font-size: 48px; letter-spacing: -0.04em; }
+.dj-wide .dj-artist { font-size: 22px; }
+.dj-wide .dj-album { font-size: 16px; }
+.dj-roomy .dj-cover, .dj-roomy .dj-orbit { min-width: 288px; min-height: 288px; }
+.dj-wide .dj-identity { padding-left: 10px; }
+.dj-wide .dj-progress { padding: 10px 36px 4px; }
+.dj-wide .dj-controls { padding: 10px 36px 4px; }
+.dj-wide .dj-volume { min-width: 165px; }
+.dj-wide .dj-feedback { padding: 6px 36px 16px; }
 button.dj-button, button.dj-pill {
     background: #2c3433;
     color: #e8ece4;

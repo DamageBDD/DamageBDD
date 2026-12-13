@@ -630,20 +630,20 @@ process_status(Name) ->
     end.
 
 builtin_listening_tree() ->
-[
+    [
     {window, mpv_window,
-        [{title, "ERM · Listen"}, {width, 600}, {height, 780},
+        [{title, "ERM · Listen"}, {width, 960}, {height, 700},
          {min_width, 320}, {min_height, 360}, {show, true},
          {wm_class, "erm_mpv"}, {wm_instance, "erm_mpv"},
          {window_role, "erm_mpv_player"}, {class, "erm_mpv dj-window"}],
         [
             {scrolled, listening_scroll,
-                [{orient, vertical}, {hscroll, never}, {vscroll, automatic},
+                [{orient, vertical}, {hscroll, automatic}, {vscroll, automatic},
                  {hexpand, true}, {vexpand, true}, {class, "dj-scroll"}],
                 [
                     {frame, player_root,
-                        [{orient, vertical}, {align, center}, {valign, center},
-                         {hexpand, true}, {vexpand, true}, {margin, 12}, {class, "dj-root"}],
+                        [{orient, vertical}, {align, fill}, {valign, fill},
+                         {hexpand, true}, {vexpand, true}, {class, "dj-root"}],
                         [
                             {frame, dj_header,
                                 [{orient, horizontal}, {spacing, 8}, {class, "dj-header"}],
@@ -657,39 +657,45 @@ builtin_listening_tree() ->
                                          {class, "dj-pill"}]}
                                 ]},
                             {frame, dj_now,
-                                [{orient, vertical}, {spacing, 14}, {class, "dj-now"}],
+                                [{orient, vertical}, {spacing, 14}, {orbit_field, true},
+                                 {hexpand, true}, {vexpand, true}, {class, "dj-now"}],
                                 [
-                                    {frame, dj_sleeve,
-                                        [{orient, vertical}, {align, center}, {valign, center}],
+                                    {frame, dj_record,
+                                        [{orient, vertical}, {spacing, 14}, {valign, center}, {hexpand, true}],
                                         [
-                                            {picture, dj_cover,
-                                                [{show, false}, {width, 192}, {height, 192},
-                                                 {tooltip, "Album artwork"}, {class, "dj-cover"}]},
-                                            {label, dj_orbit,
-                                                [{text, ""}, {width, 192}, {height, 192},
-                                                 {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                            {frame, dj_sleeve,
+                                                [{orient, vertical}, {align, center}, {valign, center}],
+                                                [
+                                                    {picture, dj_cover,
+                                                        [{show, false}, {width, 192}, {height, 192},
+                                                         {tooltip, "Album artwork"}, {class, "dj-cover"}]},
+                                                    {label, dj_orbit,
+                                                        [{text, ""}, {width, 192}, {height, 192},
+                                                         {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                                ]},
+                                            {frame, dj_identity,
+                                                [{orient, vertical}, {spacing, 3}, {valign, center}, {hexpand, true}, {class, "dj-identity"}],
+                                                [
+                                                    {label, playback_detail,
+                                                        [{text, "Ready"}, {align, fill}, {class, "dj-kicker"}]},
+                                                    {label, now_playing,
+                                                        [{text, "Choose music"}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-title"}]},
+                                                    {label, dj_artist,
+                                                        [{text, ""}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-artist"}]},
+                                                    {label, dj_album,
+                                                        [{text, ""}, {show, false}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-album"}]},
+                                                    {label, dj_track_detail,
+                                                        [{text, ""}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-metadata"}]},
+                                                    {label, dj_format,
+                                                        [{text, ""}, {show, false}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-format"}]}
+                                                ]}
                                         ]},
-                                    {frame, dj_identity,
-                                        [{orient, vertical}, {spacing, 3}, {valign, center}, {hexpand, true}],
-                                        [
-                                            {label, playback_detail,
-                                                [{text, "Ready"}, {align, fill}, {class, "dj-kicker"}]},
-                                            {label, now_playing,
-                                                [{text, "Choose music"}, {align, fill}, {wrap, true},
-                                                 {width_chars, 1}, {class, "dj-title"}]},
-                                            {label, dj_artist,
-                                                [{text, ""}, {align, fill}, {wrap, true},
-                                                 {width_chars, 1}, {class, "dj-artist"}]},
-                                            {label, dj_album,
-                                                [{text, ""}, {show, false}, {align, fill}, {wrap, true},
-                                                 {width_chars, 1}, {class, "dj-album"}]},
-                                            {label, dj_track_detail,
-                                                [{text, ""}, {align, fill}, {wrap, true},
-                                                 {width_chars, 1}, {class, "dj-metadata"}]},
-                                            {label, dj_format,
-                                                [{text, ""}, {show, false}, {align, fill}, {wrap, true},
-                                                 {width_chars, 1}, {class, "dj-format"}]}
-                                        ]}
+                                    {frame, dj_clearance, [{show, false}, {hexpand, true}], []}
                                 ]},
                             {frame, dj_progress,
                                 [{orient, vertical}, {class, "dj-progress"}],
@@ -707,30 +713,45 @@ builtin_listening_tree() ->
                                                 [{text, "0:00"}, {align, 'end'}, {class, "dj-time"}]}
                                         ]}
                                 ]},
-                            {frame, dj_transport,
-                                [{orient, horizontal}, {align, center}, {spacing, 12}, {class, "dj-transport"}],
+                            {frame, dj_controls,
+                                [{orient, vertical}, {spacing, 10}, {class, "dj-controls"}],
                                 [
-                                    {button, dj_mic_button,
-                                        [{label, "Talk"}, {min_width, 66}, {min_height, 50},
-                                         {tooltip, "Record one music request. Tap again to cancel."},
-                                         {class, "dj-button dj-mic"}]},
-                                    {button, play_button,
-                                        [{label, "Play"}, {min_width, 88}, {min_height, 50},
-                                         {tooltip, "Play or pause"}, {class, "dj-button dj-primary"}]},
-                                    {button, next_button,
-                                        [{label, "Next"}, {min_width, 66}, {min_height, 50},
-                                         {tooltip, "Choose the next matching track"}, {class, "dj-button"}]}
-                                ]},
-                            {frame, dj_request,
-                                [{orient, horizontal}, {spacing, 8}, {class, "dj-request"}],
-                                [
-                                    {entry, dj_request_entry,
-                                        [{text, ""}, {placeholder, "Ask for an artist, style or BPM"},
-                                         {width_chars, 1}, {min_height, 44}, {hexpand, true},
-                                         {tooltip, "Type a music request and press Enter"}, {class, "dj-entry"}]},
-                                    {button, dj_request_button,
-                                        [{label, "Go"}, {min_width, 48}, {min_height, 44},
-                                         {tooltip, "Send music request"}, {class, "dj-button"}]}
+                                    {frame, dj_transport,
+                                        [{orient, horizontal}, {align, center}, {spacing, 12}, {class, "dj-transport"}],
+                                        [
+                                            {button, dj_mic_button,
+                                                [{label, "Talk"}, {min_width, 66}, {min_height, 50},
+                                                 {tooltip, "Record one music request. Tap again to cancel."},
+                                                 {class, "dj-button dj-mic"}]},
+                                            {button, play_button,
+                                                [{label, "Play"}, {min_width, 88}, {min_height, 50},
+                                                 {tooltip, "Play or pause"}, {class, "dj-button dj-primary"}]},
+                                            {button, next_button,
+                                                [{label, "Next"}, {min_width, 66}, {min_height, 50},
+                                                 {tooltip, "Choose the next matching track"}, {class, "dj-button"}]}
+                                        ]},
+                                    {frame, dj_request,
+                                        [{orient, horizontal}, {spacing, 8}, {hexpand, true}, {class, "dj-request"}],
+                                        [
+                                            {entry, dj_request_entry,
+                                                [{text, ""}, {placeholder, "Ask for an artist, style or BPM"},
+                                                 {width_chars, 1}, {min_height, 44}, {hexpand, true},
+                                                 {tooltip, "Type a music request and press Enter"}, {class, "dj-entry"}]},
+                                            {button, dj_request_button,
+                                                [{label, "Go"}, {min_width, 48}, {min_height, 44},
+                                                 {tooltip, "Send music request"}, {class, "dj-button"}]}
+                                        ]},
+                                    {frame, dj_volume,
+                                        [{orient, horizontal}, {spacing, 10}, {class, "dj-volume"}],
+                                        [
+                                            {label, volume_label, [{text, "Volume"}, {class, "dj-muted"}]},
+                                            {scale, volume_scale,
+                                                [{orient, horizontal}, {min, 0}, {max, 100}, {step, 1},
+                                                 {value, 50}, {draw_value, false}, {min_height, 36}, {hexpand, true},
+                                                 {tooltip, "Playback volume"}, {class, "dj-scale dj-volume-scale"}]},
+                                            {label, volume_value,
+                                                [{text, "50%"}, {width_chars, 4}, {class, "dj-time"}]}
+                                        ]}
                                 ]},
                             {frame, dj_feedback,
                                 [{orient, vertical}, {spacing, 4}, {class, "dj-feedback"}],
@@ -741,17 +762,6 @@ builtin_listening_tree() ->
                                     {label, dj_catalog_status,
                                         [{text, ""}, {show, false}, {align, fill}, {wrap, true},
                                          {width_chars, 1}, {class, "dj-muted"}]}
-                                ]},
-                            {frame, dj_volume,
-                                [{orient, horizontal}, {spacing, 10}, {class, "dj-volume"}],
-                                [
-                                    {label, volume_label, [{text, "Volume"}, {class, "dj-muted"}]},
-                                    {scale, volume_scale,
-                                        [{orient, horizontal}, {min, 0}, {max, 100}, {step, 1},
-                                         {value, 50}, {draw_value, false}, {min_height, 36}, {hexpand, true},
-                                         {tooltip, "Playback volume"}, {class, "dj-scale dj-volume-scale"}]},
-                                    {label, volume_value,
-                                        [{text, "50%"}, {width_chars, 4}, {class, "dj-time"}]}
                                 ]}
                         ]}
                 ]}
@@ -1436,15 +1446,12 @@ builtin_listening_css() ->
         "    color: #eff0e9;\n"
         "}\n"
         ".dj-root {\n"
-        "    background: #1b2021;\n"
-        "    border: 1px solid #373f3e;\n"
-        "    border-radius: 18px;\n"
-        "    box-shadow: 0 6px 20px rgba(0,0,0,0.18);\n"
+        "    background: #121917;\n"
         "    font-family: \"Inter\", \"Noto Sans\", sans-serif;\n"
         "    font-size: 14px;\n"
         "}\n"
         ".dj-header {\n"
-        "    padding: 6px 14px;\n"
+        "    padding: 8px 16px;\n"
         "    border-bottom: 1px solid #343b3a;\n"
         "}\n"
         ".dj-wordmark {\n"
@@ -1453,7 +1460,7 @@ builtin_listening_css() ->
         "    font-weight: 700;\n"
         "    letter-spacing: 0.14em;\n"
         "}\n"
-        ".dj-now { padding: 18px 14px 4px; }\n"
+        ".dj-now { padding: 16px; }\n"
         ".dj-cover, .dj-orbit {\n"
         "    background-color: #171b1a;\n"
         "    border: 1px solid #404945;\n"
@@ -1483,13 +1490,25 @@ builtin_listening_css() ->
         "    font-size: 11px;\n"
         "    font-variant-numeric: tabular-nums;\n"
         "}\n"
-        ".dj-progress { padding: 2px 14px 0; }\n"
-        ".dj-transport { padding: 12px 8px 16px; }\n"
-        ".dj-request { padding: 12px 14px 4px; border-top: 1px solid #343b3a; }\n"
-        ".dj-feedback { padding: 4px 14px 8px; }\n"
+        "/* The stage receives the spare height. Controls always have a solid surface. */\n"
+        ".dj-progress { padding: 4px 16px 0; border-top: 1px solid #34443d; }\n"
+        ".dj-controls { padding: 10px 16px 0; }\n"
+        ".dj-feedback { padding: 8px 16px 12px; }\n"
+        ".dj-progress, .dj-controls, .dj-feedback { background: #19201d; }\n"
         ".dj-status { color: #d1d7ce; font-size: 13px; }\n"
         ".dj-muted { color: #a8b6ac; font-size: 12px; }\n"
-        ".dj-volume { padding: 0 14px 6px; }\n"
+        ".dj-volume { padding: 0; }\n"
+        ".dj-wide .dj-header { padding: 12px 36px; }\n"
+        ".dj-wide .dj-now { padding: 28px 36px; }\n"
+        ".dj-roomy .dj-title { font-size: 48px; letter-spacing: -0.04em; }\n"
+        ".dj-wide .dj-artist { font-size: 22px; }\n"
+        ".dj-wide .dj-album { font-size: 16px; }\n"
+        ".dj-roomy .dj-cover, .dj-roomy .dj-orbit { min-width: 288px; min-height: 288px; }\n"
+        ".dj-wide .dj-identity { padding-left: 10px; }\n"
+        ".dj-wide .dj-progress { padding: 10px 36px 4px; }\n"
+        ".dj-wide .dj-controls { padding: 10px 36px 4px; }\n"
+        ".dj-wide .dj-volume { min-width: 165px; }\n"
+        ".dj-wide .dj-feedback { padding: 6px 36px 16px; }\n"
         "button.dj-button, button.dj-pill {\n"
         "    background: #2c3433;\n"
         "    color: #e8ece4;\n"
@@ -1968,10 +1987,11 @@ draw_listening_track(T, Path) ->
     Artist = display_text(maps:get(artist,T,undefined), ""),
     Album = join_details(display_text(maps:get(album,T,undefined), ""),
                          display_text(maps:get(year,T,undefined), "")),
-    Bpm = case maps:get(bpm,T,undefined) of
-        N when is_number(N), N > 0 -> integer_to_list(round(N)) ++ " BPM";
-        _ -> ""
+    {Bpm, OrbitTempo} = case maps:get(bpm,T,undefined) of
+        N when is_number(N), N > 0 -> {integer_to_list(round(N)) ++ " BPM", N};
+        _ -> {"", 120}
     end,
+    _ = ui_config(dj_now,[{orbit_bpm,OrbitTempo}]),
     License = case maps:get(license,T,undefined) of L when is_map(L) -> L; _ -> #{} end,
     LicenseId = display_text(maps:get(id,License,undefined), ""),
     Genre = case maps:get(tags,T,[]) of
@@ -2033,6 +2053,7 @@ render_play(S = #state{playback_state = Playback, listening_view = View}) ->
         _ ->
             Classes = case Playing of true -> "dj-button dj-primary dj-playing"; false -> "dj-button dj-primary" end,
             _ = ui_config(play_button,[{classes,Classes}]),
+            _ = ui_config(dj_now,[{playing,Playing}]),
             S#state{listening_view=View#{playing=>Playing}}
     end.
 
@@ -2040,16 +2061,28 @@ resize_listening(S = #state{layout=listening,show_requested=true,window=W,listen
   when W =/= undefined ->
     case ui_read(mpv_window,allocated_width) of
         Width when is_integer(Width), Width > 0 ->
-            Orient = case Width >= 660 of true -> horizontal; false -> vertical end,
-            case maps:get(orient,View,undefined) of
-                Orient -> S;
+            Layout = listening_size_class(Width),
+            case maps:get(size_class,View,undefined) of
+                Layout -> S;
                 _ ->
-                    _ = ui_config(dj_now,[{orient,Orient}]),
-                    S#state{listening_view=View#{orient=>Orient}}
+                    {Hero,Record,Controls,Classes,Spacing} = Layout,
+                    Split = Hero =:= horizontal,
+                    _ = ui_config(player_root,[{classes,Classes}]),
+                    _ = ui_config(dj_now,[{orient,Hero},{homogeneous,Split}]),
+                    _ = ui_config(dj_record,[{orient,Record}]),
+                    _ = ui_config(dj_clearance,[{show,Split}]),
+                    _ = ui_config(dj_controls,[{orient,Controls},{spacing,Spacing}]),
+                    S#state{listening_view=View#{size_class=>Layout}}
             end;
         _ -> S
     end;
 resize_listening(S) -> S.
+
+%% Keep half the landscape stage clear for geometry, including with long credits.
+listening_size_class(W) when W >= 1160 -> {horizontal,horizontal,horizontal,"dj-root dj-wide dj-roomy",24};
+listening_size_class(W) when W >= 960 -> {horizontal,horizontal,horizontal,"dj-root dj-wide",18};
+listening_size_class(W) when W >= 660 -> {horizontal,vertical,vertical,"dj-root",10};
+listening_size_class(_) -> {vertical,vertical,vertical,"dj-root",10}.
 
 leave_listening(S) ->
     stop_ui_worker(S#state.cover_worker),
