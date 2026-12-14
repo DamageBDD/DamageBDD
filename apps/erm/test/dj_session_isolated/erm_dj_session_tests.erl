@@ -4,7 +4,7 @@
 session_test_()->
     {foreach,fun setup/0,fun cleanup/1,[
         fun idle_start/0,fun requested_music/0,fun owned_eof_advances/0,
-        fun repeated_next_finishes_the_same_selection/0,fun indexed_queue_prefetch_and_eof/0,fun failed_download_uses_next_slot/0,fun canceled_fetch_never_plays/0,
+        fun repeated_next_finishes_the_same_selection/0,fun failed_download_uses_next_slot/0,fun canceled_fetch_never_plays/0,
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
@@ -16,11 +16,13 @@ session_test_()->
         fun model_progress_and_failure/0,fun catalog_stage_and_fetch_title/0,fun source_and_quota_errors/0,
         fun cache_mismatch_not_reported_as_scan_failure/0,fun failed_probe_explained/0,fun unavailable_empty_library_explained/0
     ]}.
-setup()->
+setup() ->
     erm_dj_session_fixture:reset(),
-    M=erm_dj_session_fixture,
-    {ok,P}=erm_dj_session:start_link(#{intent_module=>M,match_module=>M,player_module=>M,
-        voice_module=>M,observe_player=>false}),P.
+    {ok,P} = erm_dj_session:start_link((fixture_options())#{prefetch_limit=>0}),
+    P.
+fixture_options() ->
+    M = erm_dj_session_fixture,
+    #{intent_module=>M,match_module=>M,player_module=>M,voice_module=>M,observe_player=>false}.
 cleanup(P)->gen_server:stop(P),ets:delete(erm_dj_session_fixture).
 idle_start()->
     S=erm_dj_session:status(),?assertEqual(idle,maps:get(phase,S)),
@@ -52,15 +54,261 @@ repeated_next_finishes_the_same_selection()->
     ?assertEqual(2,count(plays)),
     ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()).
 
-indexed_queue_prefetch_and_eof()->
-    catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
-    wait(fun()->count({prepare,<<"two">>})=:=1 end),
-    S=erm_dj_session:status(),?assertMatch(#{current:=#{id:=<<"one">>}},S),
-    ?assertEqual([<<"two">>,<<"three">>],[maps:get(id,T)||T<-maps:get(queue,S)]),
+%% Run these with the same start_link options used by a configured desktop.
+%% The older foreground-only tests above deliberately disable speculation.
+prefetch_test_() ->
+    [with_options(#{}, fun default_depth_and_native_advance/0),
+     with_options(#{queue_depth=>4}, fun() ->
+         ?assertMatch(#{prefetch:=#{limit:=3}},erm_dj_session:status())
+     end),
+     with_options(#{queue_depth=>4,prefetch_limit=>0}, fun disabled_prefetch/0),
+     with_options(#{prefetch_limit=>1}, fun refill_local_tail/0),
+     with_options(#{prefetch_limit=>3}, fun configured_depth_and_failure/0),
+     with_options(#{prefetch_limit=>2}, fun exhausted_prefetch_can_recover/0),
+     with_options(#{prefetch_limit=>2}, fun disable_during_lookahead/0),
+     with_options(#{prefetch_limit=>1}, fun next_while_preparing/0),
+     with_options(#{prefetch_limit=>1}, fun paused_mix_holds_staged_track/0),
+     with_options(#{prefetch_limit=>1}, fun failed_staged_open/0),
+     with_options(#{prefetch_limit=>1}, fun native_transition_during_append/0),
+     with_options(#{prefetch_limit=>1}, fun cancel_inflight_append/0),
+     with_options(#{prefetch_limit=>1}, fun external_next_uses_stage/0),
+     with_options(#{prefetch_limit=>1}, fun external_stop_discards_stage/0),
+     with_options(#{prefetch_limit=>1}, fun respect_foreign_playlist/0)].
+
+with_options(Options, Test) ->
+    {setup,fun() ->
+        erm_dj_session_fixture:reset(),
+        Saved = application:get_env(erm,dj_session),
+        ok = application:set_env(erm,dj_session,maps:merge(fixture_options(),Options)),
+        {ok,Pid} = erm_dj_session:start_link(),
+        {Pid,Saved}
+    end, fun({Pid,Saved}) ->
+        try cleanup(Pid) after
+            case Saved of
+                undefined -> application:unset_env(erm,dj_session);
+                {ok,Previous} -> application:set_env(erm,dj_session,Previous)
+            end
+        end
+    end, fun(_) -> Test end}.
+
+default_depth_and_native_advance() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>,<<"four">>,<<"five">>]),
+    hold_track(<<"two">>), hold_track(<<"three">>),
+    ok = erm_dj_session:next(),
+    SecondWorker = preparing(<<"two">>),
+    ?assertMatch(#{current:=#{id:=<<"one">>}, busy:=false, prefetch:=#{limit:=2}},
+                 erm_dj_session:status()),
     ?assertEqual(undefined,count({prepare,<<"three">>})),
+    SecondWorker ! continue_prepare,
+    ThirdWorker = preparing(<<"three">>),
+    Entry = staged(<<"two">>),
     ?assertEqual(undefined,count({prepare,<<"four">>})),
-    ended(count(entry),<<"eof">>),wait(fun()->count(plays)=:=2 end),wait_idle(),
-    ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()).
+    ThirdWorker ! continue_prepare,
+    wait_ready(2),
+    Old = count(entry),
+    ok = erm_dj_session_fixture:promote(Entry,<<"eof">>),
+    wait(fun() -> current_id() =:= <<"two">> end),
+    %% Duplicate/stale events cannot play a second track or trigger a fetch twice.
+    ended(Old,<<"eof">>), started(Entry),
+    wait_ready(2),
+    ?assertEqual(1,count(plays)),
+    wait(fun() -> count({started,<<"two">>}) =:= 1 end),
+    ?assertEqual(1,count({prepare,<<"two">>})),
+    ?assertEqual(1,count({prepare,<<"three">>})),
+    ?assertEqual(1,count({prepare,<<"four">>})),
+    ?assertEqual(undefined,count({prepare,<<"five">>})),
+    ?assertEqual(<<"two">>,current_id()).
+
+disabled_prefetch() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok = erm_dj_session:next(), wait_idle(),
+    ?assertMatch(#{prefetch:=#{limit:=0,ready:=0}},erm_dj_session:status()),
+    ?assertEqual(undefined,count({prepare,<<"two">>})),
+    ?assertEqual(1,length(count(rows))),
+    ended(count(entry),<<"eof">>),
+    wait(fun()->current_id() =:= <<"two">> end),
+    ?assertEqual(2,count(plays)),
+    ?assertEqual(1,count({prepare,<<"two">>})).
+
+refill_local_tail() ->
+    %% The initial ranked page contains just the current track. Finding its
+    %% successor must run before EOF even when the matcher returns local paths.
+    Rows = [#{id=>Id,title=>Id,source=>playlist,playlist_id=>Id,path=><<"/local/",Id/binary,".flac">>}
+            || Id <- [<<"a">>,<<"b">>,<<"c">>]],
+    erm_dj_session_fixture:set(missing,{single,Rows}),
+    ok = erm_dj_session:next(), wait_idle(),
+    _ = staged(<<"b">>), wait_ready(1),
+    ok = erm_dj_session:next(),
+    wait(fun() -> current_id() =:= <<"b">> end),
+    _ = staged(<<"c">>),
+    ?assertEqual(1,count(plays)),
+    wait(fun() -> count({started,<<"b">>}) =:= 1 end),
+    ?assertEqual(undefined,count({prepare,<<"b">>})).
+
+configured_depth_and_failure() ->
+    ranked([<<"one">>,<<"bad">>,<<"two">>,<<"three">>,<<"four">>,<<"five">>]),
+    erm_dj_session_fixture:set({fail,<<"bad">>},true),
+    ok = erm_dj_session:next(), wait_idle(), wait_ready(3),
+    ?assertMatch(#{phase:=playing,current:=#{id:=<<"one">>},
+                   prefetch:=#{limit:=3,staged:=#{id:=<<"two">>}}},erm_dj_session:status()),
+    lists:foreach(fun(Id) -> ?assertEqual(1,count({prepare,Id})) end,
+                  [<<"bad">>,<<"two">>,<<"three">>,<<"four">>]),
+    ?assertEqual(undefined,count({prepare,<<"five">>})),
+    ?assertEqual(1,count(plays)).
+
+exhausted_prefetch_can_recover() ->
+    [First,Second,Third|Untried] = Ids = [integer_to_binary(N) || N <- lists:seq(1,40)],
+    ranked(Ids),
+    Upcoming = tl(Ids),
+    lists:foreach(fun(Id) -> erm_dj_session_fixture:set({fail,Id},true) end, Upcoming),
+    ok = erm_dj_session:next(),
+    wait(fun() ->
+        #{prefetch:=#{state:=State}} = erm_dj_session:status(), State =:= unavailable
+    end),
+    ok = erm_dj_session:enable(true),
+    ?assertMatch(#{phase:=playing,current:=#{id:=First},last_error:=undefined,
+                   prefetch:=#{state:=unavailable,ready:=0,error:=quota_exhausted}},
+                 erm_dj_session:status()),
+    ?assertEqual(1,count(recommend_calls)),
+    lists:foreach(fun(Id) -> ?assertEqual(1,count({prepare,Id})) end, [First,Second,Third]),
+    lists:foreach(fun(Id) -> ?assertEqual(undefined,count({prepare,Id})) end, Untried),
+    lists:foreach(fun(Id) -> erm_dj_session_fixture:set({fail,Id},false) end, Upcoming),
+    ok = erm_dj_session:next(),
+    wait(fun() -> current_id() =:= Third end),
+    wait_ready(2),
+    ?assertEqual(2,count(plays)),
+    ?assertEqual(2,count({prepare,Third})).
+
+disable_during_lookahead() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>,<<"four">>]),
+    hold_track(<<"three">>),
+    ok = erm_dj_session:next(), wait_idle(),
+    ThirdWorker = preparing(<<"three">>),
+    Staged = staged(<<"two">>), Current = count(entry),
+    ok = erm_dj_session:enable(false),
+    ThirdWorker ! continue_prepare,
+    wait(fun() -> length(count(rows)) =:= 1 end),
+    started(Staged), ended(Current,<<"eof">>), sync(),
+    ?assertMatch(#{enabled:=false,queue:=[],prefetch:=#{ready:=0}},erm_dj_session:status()),
+    ?assertEqual(Current,count(entry)),
+    ?assertEqual(undefined,count({started,<<"two">>})),
+    ?assertEqual(undefined,count({prepare,<<"four">>})).
+
+next_while_preparing() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    hold_track(<<"two">>),
+    ok = erm_dj_session:next(),
+    Worker = preparing(<<"two">>),
+    ok = erm_dj_session:next(), ok = erm_dj_session:next(),
+    ?assertEqual(<<"one">>,current_id()),
+    ?assert(is_process_alive(Worker)),
+    Worker ! continue_prepare,
+    wait(fun() -> current_id() =:= <<"two">> end),
+    _ = staged(<<"three">>),
+    ?assertEqual(1,count({prepare,<<"two">>})).
+
+paused_mix_holds_staged_track() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok = erm_dj_session:next(), wait_idle(), wait_ready(1),
+    ok = erm_dj_session:request(<<"pause">>), wait_idle(),
+    erm_dj_session_fixture:set(eof,true),
+    eof_event(), sync(), wait_idle(),
+    ?assertMatch(#{phase:=paused,current:=#{id:=<<"one">>}},erm_dj_session:status()),
+    ?assertEqual(undefined,count({started,<<"two">>})),
+    ?assertEqual(1,count(plays)).
+
+failed_staged_open() ->
+    ranked([<<"one">>,<<"two">>]),
+    ok = erm_dj_session:next(), wait_idle(), wait_ready(1),
+    Stage = staged(<<"two">>),
+    ok = erm_dj_session_fixture:start_entry(Stage,<<"eof">>),
+    sync(),
+    ?assertEqual(undefined,count({started,<<"two">>})),
+    ended(Stage,<<"error">>), sync(), wait_idle(),
+    ?assertEqual(undefined,count({started,<<"two">>})),
+    ?assertEqual(1,count(plays)).
+
+native_transition_during_append() ->
+    {Id,Worker} = append_in_progress(),
+    ok = erm_dj_session_fixture:promote(Id,<<"eof">>),
+    sync(),
+    Worker ! continue_stage,
+    wait(fun() -> current_id() =:= <<"two">> end),
+    wait(fun() -> count({started,<<"two">>}) =:= 1 end),
+    ?assertEqual(1,count(plays)).
+
+cancel_inflight_append() ->
+    {_,Worker} = append_in_progress(),
+    ok = erm_dj_session:enable(false),
+    Worker ! continue_stage,
+    wait(fun() -> length(count(rows)) =:= 1 end),
+    ?assertEqual(<<"one">>,current_id()),
+    ?assertEqual(undefined,count({started,<<"two">>})).
+
+append_in_progress() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    erm_dj_session_fixture:set({hold_stage,<<"two">>},self()),
+    ok = erm_dj_session:next(),
+    receive
+        {appended,<<"two">>,Id,Worker} -> {Id,Worker}
+    after 1000 -> error(missing_native_append)
+    end.
+
+external_next_uses_stage() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok = erm_dj_session:next(), wait_idle(), wait_ready(1),
+    ok = erm_dj_session_fixture:promote(staged(<<"two">>),<<"stop">>),
+    wait(fun() -> current_id() =:= <<"two">> end),
+    _ = staged(<<"three">>),
+    wait(fun() -> count({started,<<"two">>}) =:= 1 end),
+    ?assertEqual(1,count(plays)).
+
+external_stop_discards_stage() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok = erm_dj_session:next(), wait_idle(), wait_ready(1),
+    ended(count(entry),<<"stop">>),
+    wait(fun() -> maps:get(enabled,erm_dj_session:status()) =:= false end),
+    wait(fun() -> length(count(rows)) =:= 1 end),
+    ?assertEqual(undefined,count({started,<<"two">>})),
+    ?assertEqual(undefined,count({prepare,<<"three">>})),
+    ?assertEqual(1,count(plays)).
+
+respect_foreign_playlist() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    hold_track(<<"two">>),
+    ok = erm_dj_session:next(), wait_idle(),
+    Worker = preparing(<<"two">>),
+    [Current] = count(rows),
+    Foreign = #{<<"id">>=>999,<<"filename">>=><<"/radio.flac">>},
+    erm_dj_session_fixture:set(rows,[Current,Foreign]),
+    Worker ! continue_prepare,
+    wait(fun() -> count({stage_attempt,<<"two">>}) =:= 1 end),
+    ?assertEqual([Current,Foreign],count(rows)),
+    ok = erm_dj_session_fixture:promote(999,<<"eof">>),
+    sync(), wait_idle(),
+    ?assertEqual(999,count(entry)),
+    ?assertEqual(1,count(plays)).
+
+ranked(Ids) ->
+    Rows = [#{id=>Id,source=>ektoplazm_catalog,tags=>[<<"ambient">>],title=>Id,
+              artist=><<"Artist">>,score=>17} || Id <- Ids],
+    erm_dj_session_fixture:set(missing,{ranked,Rows}).
+
+hold_track(Id) -> erm_dj_session_fixture:set({hold,Id},self()).
+preparing(Id) ->
+    receive {preparing,Id,P} -> P after 1000 -> error({not_preparing,Id}) end.
+staged(Id) ->
+    wait(fun() -> lists:any(fun(#{<<"id">>:=Entry}) ->
+        case count({staged,Entry}) of #{id:=Id} -> true; _ -> false end
+    end, count(rows)) end),
+    hd([E || #{<<"id">>:=E} <- count(rows), #{id:=I} <- [count({staged,E})], I =:= Id]).
+current_id() ->
+    case erm_dj_session:status() of #{current:=#{id:=Id}} -> Id; _ -> undefined end.
+wait_ready(N) ->
+    wait(fun() -> case erm_dj_session:status() of
+        #{prefetch:=#{ready:=N,staged:=#{}}} -> true; _ -> false
+    end end).
+started(Id) -> event(#{<<"event">>=><<"start-file">>,<<"playlist_entry_id">>=>Id}).
 failed_download_uses_next_slot()->
     catalog_rows(),erm_dj_session_fixture:set({fail,<<"one">>},true),
     ok=erm_dj_session:next(),wait_idle(),

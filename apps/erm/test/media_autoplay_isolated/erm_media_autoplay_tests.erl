@@ -28,6 +28,22 @@ live_mpv_does_not_wait_for_or_load_scan_test() ->
         ?assertEqual(false, filelib:is_regular(Path))
     end).
 
+bootstrap_import_keeps_local_tracks_and_excludes_staged_catalog_audio_test() ->
+    Current = <<"/music/current.flac">>,
+    Key = binary:copy(<<"A">>,64),
+    Root = filename:join(os:getenv("ERM_AUTOPLAY_TMP"),"ecdj-tracks-v1"),
+    Dir = filename:join(Root,binary_to_list(Key)),
+    Managed = filename:join(Dir,"audio.mp3"),
+    Local = <<"/music/ecdj-tracks-v1/",Key/binary,"/audio.mp3">>,
+    ok = filelib:ensure_dir(Managed),
+    Marker = #{version=>1,tracks=>[#{local_path=>Managed,cache_root=>Root,id=>Key}]},
+    ok = file:write_file(filename:join(Dir,"manifest.term"),term_to_binary(Marker)),
+    with_state([], [], [playing()], fun(Path) ->
+        put(autoplay_mpv_entries, [#{<<"filename">>=>P} || P <- [Current,Managed,Local]]),
+        ?assertMatch({reply, ok, _}, invoke(Path)),
+        ?assertEqual([status, {import,[Current,Local],Current}], get(autoplay_events))
+    end).
+
 mpv_started_during_scan_is_preserved_test() ->
     Track = #track{id = 1, path = "/music/new.flac"},
     with_state([], [Track], [idle(), playing()], fun(Path) ->
@@ -52,5 +68,5 @@ with_state(Tracks, Scanned, Statuses, Fun) ->
     after
         unregister(playlist), file:delete(Path),
         lists:foreach(fun erase/1, [autoplay_tracks, autoplay_scanned_tracks,
-                                   autoplay_statuses, autoplay_events])
+                                   autoplay_statuses, autoplay_events, autoplay_mpv_entries])
     end.

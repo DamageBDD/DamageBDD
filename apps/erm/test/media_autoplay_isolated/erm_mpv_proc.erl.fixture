@@ -8,6 +8,7 @@ command(status, [], _) ->
     record(status),
     {ok, Status};
 command(load_list, [Path], _) -> record({load, Path}), ok;
-command(get_property, [<<"playlist">>], _) -> {ok, []}.
+command(get_property, [<<"playlist">>], _) ->
+    case get(autoplay_mpv_entries) of undefined -> {ok, []}; Rows -> {ok, Rows} end.
 
 record(Event) -> put(autoplay_events, get(autoplay_events) ++ [Event]), ok.

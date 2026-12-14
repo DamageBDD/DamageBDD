@@ -15,13 +15,6 @@ recording or replaces playback.
 
 ## Install
 
-This update applies on top of the Ektoplazm starter autoload patch. From the DamageBDD repository root:
-
-```sh
-git apply --check ~/Downloads/erm-dj-progress-ecai.patch &&
-git apply ~/Downloads/erm-dj-progress-ecai.patch
-```
-
 Rebuild and install the ERM release you run. For the packaged desktop, restart `erm-user.service` in the user systemd manager and open `erm player`. To switch an existing player to the Listening layout, use the attached `erm shell`:
 
 ```erlang
@@ -93,7 +86,7 @@ The line below the request field shows which operation is active, including mode
 From `erm shell`, inspect the last request or a slow fetch:
 
 ```erlang
-maps:with([last_request, context, stage, planner, preparing, queue, message, last_error],
+maps:with([last_request, context, stage, planner, preparing, queue, prefetch, message, last_error],
           erm_dj_session:status()).
 maps:with([starter, crawl_state, pages_done, indexed_tracks, active_fetch,
            fetch_queue, charged_bytes, quota_bytes, last_error], erm_dj_catalog:status()).
@@ -158,6 +151,7 @@ paths. Do not replace unrelated application settings:
         ollama_port => 11434,
         ollama_timeout_ms => 12000,
         match_timeout_ms => 120000,
+        prefetch_limit => 2,
         voice => #{
             whisper_cli => "/opt/whisper.cpp/build/bin/whisper-cli",
             whisper_model => "/home/USER/models/ggml-base.en.bin",
@@ -168,6 +162,10 @@ paths. Do not replace unrelated application settings:
     }}
 ]}.
 ```
+
+For the standalone desktop, set `prefetch_limit` in the existing `dj_session` map in `~/.config/erm/user.config` and restart the ERM user service. The limit counts upcoming tracks and excludes the current track. The default is 2. Choose an integer from 0 to 8. A value of 0 turns off advance preparation. If only the older `queue_depth` setting is present, its value includes the current track, so `queue_depth => 3` gives a lookahead of 2.
+
+The **Up next** line shows how many tracks are ready against your configured limit. If repeated fetches fail, prefetch pauses for the current track. Inspect `prefetch` in the session status for the error or press **Next** to try the selection again. Auto DJ prepares audio in queue order while the current track plays. It hands the first ready track to MPV so playback can continue at the next boundary. A slow download, a full cache or a change of audio output format can still cause a pause.
 
 ### Set up Talk and a wake word
 
@@ -216,9 +214,9 @@ The default `intent_backend => auto` uses an explicit `ecai_url` first, then a r
 `erm_mpv_proc`. That owner rejects commands from obsolete DJ jobs, including
 requests already queued before cancellation.
 
-The session advances on the owned MPV playlist entry's EOF. It also handles
-ERM's `keep-open=yes` setting by observing `eof-reached` and verifying the
-current entry and live EOF state before selecting again. Manual Stop, unrelated
+MPV advances directly to the staged playlist entry at EOF. The session follows
+its playlist entry ID and prepares the next handoff. When there is no staged
+entry, the session can still advance on EOF, including with `keep-open=yes`. Manual Stop, unrelated
 track events, disconnects, no matches and playback errors do not create a
 retry loop. See the [MPV event reference](https://mpv.io/manual/stable/#events)
 and [JSON IPC reference](https://mpv.io/manual/stable/#json-ipc).
@@ -237,6 +235,8 @@ erm_mpv:set_layout(classic). % optional legacy view
 ```
 
 ## Verification
+
+To check the handoff on a source installation, run `ERM_DJ_TEST_PCM=1 sh apps/erm/test/dj_listening/run.sh` with `mpv` on your path. The optional test plays two adjacent audio segments to a PCM file and compares the output sample for sample. It works without a sound device.
 
 The autoscan update passes 93 isolated tests on OTP 27, including the real ECAI
 ranker, scanner startup/periodic discovery, stale nonempty queues, source changes,

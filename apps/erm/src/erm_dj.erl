@@ -3,7 +3,7 @@
 -behaviour(gen_server).
 -include_lib("kernel/include/file.hrl").
 -export([start/0,start_link/0,start_link/1,child_spec/0,stop/0,status/0,
-         discover/0,fetch/1,cache_release/1,releases/0,tracks/0,
+         discover/0,fetch/1,cache_release/1,releases/0,tracks/0,cached_track/1,
          recommend/2,recommend_tracks/3,recommend_indexed/3,catalog_tracks/0,record_play/1,
          player_changed/0,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
          show/0,music_revision/0,cache_root/0]).
@@ -63,6 +63,7 @@ fetch(URL)->call({fetch,URL},65000).
 cache_release(Id)->call({cache,Id},185000).
 releases()->call(releases).
 tracks()->call(tracks).
+cached_track(Id)->call({track,Id}).
 %% Cheap invalidation token for metadata discovery; feedback and play counts
 %% do not change the catalogue and must not trigger an index rebuild.
 music_revision()->call(music_revision).
@@ -139,7 +140,7 @@ play(#{source:=ektoplazm_catalog,id:=Id,score:=Score}) when is_integer(Score) ->
     manual_play(Id,Score);
 play(#{id:=Id}) when is_binary(Id) -> play(Id);
 play(Id)->
-    case call({track,Id}) of
+    case cached_track(Id) of
         {ok,T}->case erm_dj_media:play(T) of
             ok->case call({played,Id}) of ok->{ok,T}; E->E end;
             E->E

@@ -18,14 +18,76 @@ catalog_to_autonomous_playback_test() ->
         ?assertEqual([],playlist:all()),
         ?assertEqual(1,?F:count({fetch,Goa})),?assertEqual(1,?F:count({put,Goa})),
         NextId=maps:get(id,Next),
-        until(fun()->?F:count({put,NextId})=:=1 end),
-        whereis(erm_dj_session)!{dj_mpv_event,#{<<"event">>=><<"end-file">>,
-            <<"playlist_entry_id">>=>1,<<"reason">>=><<"eof">>}},
+        until(fun()->ets:member(dj_playback_fixture,staged) end),
+        ?assertEqual(1,?F:count({put,NextId})),
+        ok=erm_mpv_proc:finish_current(),
         until(fun()->case erm_dj_session:status() of
             #{phase:=playing,current:=#{id:=NextId}}->true;_->false end end),
         ?assertEqual(1,?F:count({fetch,NextId})),
         ?assertEqual(2,ets:lookup_element(dj_playback_fixture,count,2)),
         ok=erm_dj:rate(Goa,2)
+    end).
+
+zero_prefetch_keeps_future_tracks_metadata_only_test() ->
+    with_catalog(fun(_) ->
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>0}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{current:=#{id:=First},queue:=[#{id:=Second},#{id:=Third}],
+          prefetch:=#{limit:=0,ready:=0,staged:=undefined}}=erm_dj_session:status(),
+        ?assertEqual([First],erm_dj_catalog:cached_ids()),
+        ?assertEqual(0,?F:count({fetch,Second})),
+        ?assertEqual(0,?F:count({fetch,Third})),
+        ?assertNot(ets:member(dj_playback_fixture,staged)),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=Second}}->true; _->false end end),
+        ?assertEqual(1,?F:count({fetch,Second})),
+        ?assertEqual(0,?F:count({fetch,Third}))
+    end).
+
+foreground_selection_has_priority_over_speculative_cache_test_() ->
+    [{lists:concat(["foreground can evict future cached audio, prefetch_limit ",Limit]),
+      fun()->foreground_evicts_unprepared_track(Limit) end} || Limit<-[0,2]].
+
+foreground_evicts_unprepared_track(Limit) ->
+    with_catalog(#{quota_bytes=>erm_dj_ipfs:charge(byte_size(?F:audio()))},fun(_) ->
+        {ok,[#{id:=First},_,#{id:=Third}]}=erm_dj_match:recommend(#{source=>ektoplazm},[],3),
+        {ok,_}=erm_dj_catalog:prepare(Third,0),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>Limit}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        ?assertMatch(#{current:=#{id:=First}},erm_dj_session:status()),
+        ?assertEqual([First],erm_dj_catalog:cached_ids()),
+        ?assertEqual(1,?F:count({drop,Third}))
+    end).
+
+two_track_lookahead_refills_within_quota_test() ->
+    Quota=3*erm_dj_ipfs:charge(byte_size(?F:audio())),
+    with_catalog(#{quota_bytes=>Quota},fun(_) ->
+        ?F:toggle(large_catalog,true), ok=erm_dj_catalog:refresh(),
+        until(fun()->maps:get(candidates,erm_dj_catalog:status())=:=20 end),
+        ok=erm_dj:set_policy(#{excluded_tags=>[<<"goa">>,<<"morning">>]}),
+        {ok,Rows}=erm_dj_match:recommend(#{source=>ektoplazm},[],8),
+        [First,Second,Third,Fourth,Fifth|_]=[Id || #{id:=Id}<-Rows],
+        %% A previously cached recommendation outside the window is evictable.
+        {ok,_}=erm_dj_catalog:prepare(Fifth,0),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,
+                                           queue_depth=>6,prefetch_limit=>2}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->lists:sort(erm_dj_catalog:cached_ids())=:=lists:sort([First,Second,Third]) end),
+        ?assertEqual(0,?F:count({fetch,Fourth})),
+        ?assertEqual(0,?F:count({fetch,?F:id(2)})),
+        ?assertMatch(#{phase:=playing,current:=#{id:=First},queue:=[#{id:=Second},#{id:=Third}|_]},
+                     erm_dj_session:status()),
+        until(fun()->ets:member(dj_playback_fixture,staged) end),
+        ok=erm_dj_session:next(),
+        until(fun()->lists:sort(erm_dj_catalog:cached_ids())=:=lists:sort([Second,Third,Fourth]) end),
+        ?assertEqual(1,?F:count({fetch,Second})), ?assertEqual(1,?F:count({fetch,Third})),
+        ?assertEqual(1,?F:count({fetch,Fourth})), ?assertEqual(1,?F:count({fetch,Fifth})),
+        ?assertEqual(0,?F:count({drop,Second})), ?assertEqual(0,?F:count({drop,Third})),
+        ?assertMatch(#{phase:=playing,current:=#{id:=Second}},erm_dj_session:status()),
+        ?assertMatch(#{charged_bytes:=Quota,quota_bytes:=Quota},erm_dj_catalog:status())
     end).
 
 unmatched_request_preserves_the_playing_mix_for_next_test() ->
@@ -86,9 +148,10 @@ progressive_chill_queues_tracks_matching_both_styles_test() ->
         ok=erm_dj_session:next(),
         until(fun()->case erm_dj_session:status() of
             #{phase:=playing,current:=#{id:=Next}}->true; _->false end end),
-        %% The queue is exhausted. Next must re-rank the previous two styles
-        %% even after a different selection fails.
-        ?assertEqual([],maps:get(queue,erm_dj_session:status())),
+        %% Refilling this two-recording mix rotates to the other eligible track.
+        %% A rejected request must preserve that selection for Next.
+        until(fun()->case maps:get(queue,erm_dj_session:status()) of
+            [#{id:=First}]->true; _->false end end),
         ok=erm_dj_session:request(<<"play forest from ektoplazm">>),
         until(fun()->maps:get(phase,erm_dj_session:status())=:=error end),
         ok=erm_dj_session:next(),
@@ -214,7 +277,9 @@ local_index_and_remote_catalog_recommendations_test() ->
         ?assert(lists:all(fun(T)->maps:get(source,T)=:=ektoplazm_catalog end,Queue))
     end).
 
-with_catalog(Fun) ->
+with_catalog(Fun) -> with_catalog(#{},Fun).
+
+with_catalog(CatalogOpts,Fun) ->
     Root=filename:join(os:getenv("TMPDIR","/tmp"),
         "ecdj-playback-"++os:getpid()++"-"++integer_to_list(erlang:unique_integer([positive]))),
     ok=file:make_dir(Root),
@@ -230,8 +295,8 @@ with_catalog(Fun) ->
         {ok,_}=playlist:start_link(),
         {ok,_}=erm_dj:start_link(Opts),
         {ok,_}=erm_music_index:start_link(),
-        {ok,_}=erm_dj_catalog:start_link(Opts#{provider_module=>?F,media_module=>?F,
-            ipfs_module=>?F,starter_root=>false,page_interval_ms=>2}),
+        {ok,_}=erm_dj_catalog:start_link(maps:merge(Opts#{provider_module=>?F,media_module=>?F,
+            ipfs_module=>?F,starter_root=>false,page_interval_ms=>2},CatalogOpts)),
         until(fun()->length(erm_dj:catalog_tracks())=:=3 end),
         Fun(Root)
     after

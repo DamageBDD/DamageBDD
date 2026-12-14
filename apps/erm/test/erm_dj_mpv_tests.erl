@@ -27,7 +27,8 @@ cancelled_dj_command_does_not_start_player_test() ->
 unix_fixture_test_() ->
     Path="/tmp/ecdj-mpv-probe-"++integer_to_list(erlang:unique_integer([positive,monotonic]))++".sock",
     case gen_tcp:listen(0,[{ifaddr,{local,Path}},binary,{active,false}]) of
-        {ok,L}->gen_tcp:close(L),file:delete(Path),[fun cached_audio_ipc/0,fun legacy_and_failure_ipc/0];
+        {ok,L}->gen_tcp:close(L),file:delete(Path),[fun cached_audio_ipc/0, fun legacy_and_failure_ipc/0,
+            fun stage_playlist_ipc/0, fun playlist_ownership_ipc/0, fun playlist_advance_ipc/0];
         {error,eperm}->io:format("ECDJ IPC fixture unavailable: Unix sockets denied by host.~n",[]),[];
         {error,eacces}->io:format("ECDJ IPC fixture unavailable: Unix sockets denied by host.~n",[]),[]
     end.
@@ -154,24 +155,141 @@ status_replies(Socket, LastPath, Overrides, Acc) ->
         _ -> status_replies(Socket, LastPath, Overrides, Next)
     end.
 
-with_socket(Fun,Error) ->
+stage_playlist_ipc() ->
+    Current = #{<<"id">> => 41, <<"current">> => true},
+    File = <<"/cache/track.flac">>,
+    Next = #{<<"id">> => 43, <<"filename">> => File},
+    Query = [<<"get_property">>, <<"playlist">>],
+    Prefetch = [<<"set_property">>, <<"prefetch-playlist">>, true],
+    {ok, Base} = erm_mpv_proc:cached_audio_command(File, <<"flac">>),
+    Append = Base#{<<"flags">> => <<"append">>},
+    Stage = fun(Path) -> erm_mpv_proc:direct_mpv_call(stage_file, [41, File, <<"flac">>], Path) end,
+    ?assertEqual({{ok, {ok, 43}}, [Query, Append, Prefetch]},
+        playlist_fixture(Stage, [[Current], #{<<"playlist_entry_id">> => 43}, null])),
+    ?assertEqual({{ok, {ok, 43}}, [Query, Append, Query, Prefetch]},
+        playlist_fixture(Stage, [[Current], null, [#{<<"id">> => 41}, Next#{<<"current">> => true}], null])),
+    ?assertEqual({{error, playback_changed}, [Query]},
+        playlist_fixture(Stage, [[Current, Next]])),
+    ?assertEqual({{error, playback_changed}, [Query]},
+        playlist_fixture(Stage, [[Next#{<<"current">> => true}]])),
+    ?assertEqual({error, invalid_cached_audio},
+        erm_mpv_proc:direct_mpv_call(stage_file, [41, <<"../bad.flac">>, <<"flac">>], "/no/socket")).
+
+playlist_ownership_ipc() ->
+    Current = #{<<"id">> => 61, <<"current">> => true},
+    Foreign = #{<<"id">> => 77},
+    Query = [<<"get_property">>, <<"playlist">>],
+    File = <<"/tmp/owned.ogg">>,
+    Owned = #{<<"id">> => 63, <<"filename">> => File},
+    Discard = fun(Path) -> erm_mpv_proc:direct_mpv_call(discard_next, [63, File], Path) end,
+    ?assertEqual({{ok, ok}, [Query, [<<"playlist-remove">>, 2]]},
+        playlist_fixture(Discard, [[Current, Foreign, Owned], null])),
+    ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Current, Foreign]])),
+    ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Current, Owned#{<<"playing">> => true}]])),
+    ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Owned#{<<"current">> => true}]])),
+    ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Current, Owned#{<<"filename">> => <<"/other">>}]])).
+
+playlist_advance_ipc() ->
+    Current = #{<<"id">> => 41, <<"current">> => true},
+    Next = #{<<"id">> => 43},
+    Query = [<<"get_property">>, <<"playlist">>],
+    Advance = fun(Path) -> erm_mpv_proc:direct_mpv_call(advance_next, [41, 43], Path) end,
+    {Result, [Query, [<<"expand-properties">>, <<"set">>, Guard, <<"1">>]]} =
+        playlist_fixture(Advance, [[Current, Next], null]),
+    ?assertEqual({ok, ok}, Result),
+    ?assertNotEqual(nomatch, binary:match(Guard, <<"playlist/0/id==41">>)),
+    ?assertNotEqual(nomatch, binary:match(Guard, <<"playlist/1/id==43">>)),
+    ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Advance, [[Next#{<<"current">> => true}]])),
+    ?assertEqual({{error, playback_changed}, [Query]},
+        playlist_fixture(Advance, [[Current, #{<<"id">> => 42}, Next]])).
+
+playlist_fixture(Fun, Data) ->
+    {Result, Requests} = with_socket_replies(Fun, [#{<<"error">> => <<"success">>, <<"data">> => D} || D <- Data]),
+    {Result, [maps:get(<<"command">>, R) || R <- Requests]}.
+
+with_socket(Fun, Error) ->
+    {Result, [Request]} = with_socket_replies(Fun, [#{<<"error">> => Error}]),
+    {Result, Request}.
+
+with_socket_replies(Fun, Replies) ->
     Path=filename:join("/tmp","ecdj-mpv-test-"++integer_to_list(erlang:unique_integer([positive,monotonic]))++".sock"),
     {ok,Listen}=gen_tcp:listen(0,[{ifaddr,{local,Path}},binary,{active,false},{packet,line}]),
     Parent=self(),Ref=make_ref(),
     {Worker,Monitor}=spawn_monitor(fun()->
         {ok,Socket}=gen_tcp:accept(Listen,2000),
-        {ok,Line}=gen_tcp:recv(Socket,0,2000),
-        Request=jsx:decode(Line,[return_maps]),
-        ok=gen_tcp:send(Socket,[jsx:encode(#{<<"request_id">>=>maps:get(<<"request_id">>,Request),<<"error">>=>Error}),<<"\n">>]),
-        Parent!{Ref,Request},gen_tcp:close(Socket)
+        Requests = lists:map(fun(Reply) ->
+            {ok,Line}=gen_tcp:recv(Socket,0,2000),
+            Request=jsx:decode(Line,[return_maps]),
+            Packet=Reply#{<<"request_id">>=>maps:get(<<"request_id">>,Request)},
+            ok=gen_tcp:send(Socket,[jsx:encode(Packet),<<"\n">>]),
+            Request
+        end, Replies),
+        Parent!{Ref,Requests},gen_tcp:close(Socket)
     end),
     try
         Result=Fun(Path),
         receive
-            {Ref,Request}->{Result,Request};
+            {Ref,Requests}->{Result,Requests};
             {'DOWN',Monitor,process,Worker,Reason}->error({fixture_failed,Reason})
         after 3000->error(fixture_timeout)
         end
     after
         gen_tcp:close(Listen),file:delete(Path),exit(Worker,kill),erlang:demonitor(Monitor,[flush])
     end.
+
+%% Opt in on hosts with mpv and Unix IPC. The PCM driver needs no sound device.
+real_gapless_pcm_test_() ->
+    case os:getenv("ERM_DJ_TEST_PCM") of
+        "1" -> {timeout, 20, fun real_gapless_pcm/0};
+        _ -> []
+    end.
+
+real_gapless_pcm() ->
+    Exe = os:find_executable("mpv"),
+    ?assertNotEqual(false, Exe),
+    Dir = filename:join("/tmp","erm-dj-pcm-"++os:getpid()++"-"++integer_to_list(erlang:unique_integer([positive]))),
+    ok = file:make_dir(Dir),
+    Socket = filename:join(Dir,"mpv.sock"),
+    Out = filename:join(Dir,"joined.pcm"),
+    A = filename:join(Dir,"a.wav"), B = filename:join(Dir,"b.wav"),
+    %% Split a deterministic signal off a decoder frame boundary.
+    Signal = << <<((I*311 rem 20003)-10001):16/little-signed>> || I <- lists:seq(1,148013) >>,
+    <<First:200006/binary,Second/binary>> = Signal,
+    try
+        ok = write_pcm_wav(A,First), ok = write_pcm_wav(B,Second),
+        Flags = ["--no-config","--really-quiet","--no-video","--pause=yes","--volume=100",
+                 "--audio-format=s16","--audio-channels=mono","--gapless-audio=weak",
+                 "--prefetch-playlist=yes","--af=lavfi=[arealtime]","--ao=pcm","--ao-pcm-waveheader=no",
+                 "--ao-pcm-file="++Out,"--input-ipc-server="++Socket,A],
+        Player = open_port({spawn_executable,Exe},[exit_status,{args,Flags}]),
+        try
+            Anchor = await_pcm_entry(Socket,erlang:monotonic_time(millisecond)+5000),
+            ?assertMatch({ok,{ok,_}},erm_mpv_proc:direct_mpv_call(stage_file,[Anchor,B,<<"wav">>],Socket)),
+            ?assertEqual({ok,ok},erm_mpv_proc:direct_mpv_call(play,[],Socket)),
+            receive {Player,{exit_status,Status}} -> ?assertEqual(0,Status)
+            after 5000 -> error(mpv_did_not_finish)
+            end,
+            ?assertEqual({ok,Signal},file:read_file(Out))
+        after
+            case erlang:port_info(Player) of
+                undefined -> ok;
+                _ -> _ = erm_mpv_proc:direct_mpv_call(quit,[],Socket), catch port_close(Player)
+            end
+        end
+    after file:del_dir_r(Dir) end.
+
+await_pcm_entry(Socket,Deadline) ->
+    case erm_mpv_proc:direct_mpv_call(get_property,[<<"playlist">>],Socket) of
+        {ok,{ok,[#{<<"id">> := Id, <<"current">> := true}]}} -> Id;
+        Other ->
+            case erlang:monotonic_time(millisecond) < Deadline of
+                true -> timer:sleep(25), await_pcm_entry(Socket,Deadline);
+                false -> error({mpv_startup_failed,Other})
+            end
+    end.
+
+write_pcm_wav(Path,Data) ->
+    Size = byte_size(Data),
+    file:write_file(Path,<<"RIFF",(Size+36):32/little,"WAVEfmt ",16:32/little,1:16/little,
+                           1:16/little,48000:32/little,96000:32/little,2:16/little,16:16/little,
+                           "data",Size:32/little,Data/binary>>).

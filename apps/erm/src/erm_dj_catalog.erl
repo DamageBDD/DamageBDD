@@ -243,15 +243,40 @@ handle_cast({scores,M},S) ->
 handle_cast(_,S) -> {noreply,S}.
 
 enqueue(Id,Score,From,S=#st{active=#{id:=Id,from:=Callers}=A}) ->
-    {noreply,S#st{active=A#{from=>[From|Callers],score=>Score}}};
+    {noreply,S#st{active=A#{from=>watch_caller(From,Callers),score=>Score}}};
 enqueue(Id,Score,From,S) ->
     case lists:keytake(Id,1,S#st.waiting) of
         {value,{Id,_,Callers},Rest} ->
-            {noreply,S#st{waiting=[{Id,Score,[From|Callers]}|Rest]}};
+            {noreply,S#st{waiting=[{Id,Score,watch_caller(From,Callers)}|Rest]}};
         false when length(S#st.waiting)<16 ->
-            self() ! dispatch, {noreply,S#st{waiting=S#st.waiting++[{Id,Score,[From]}]}};
+            self() ! dispatch,
+            {noreply,S#st{waiting=S#st.waiting++[{Id,Score,watch_caller(From,#{})}]}};
         false -> {reply,{error,fetch_queue_full},S}
     end.
+
+watch_caller({Pid,_}=From,Callers) ->
+    Callers#{erlang:monitor(process,Pid)=>From}.
+
+caller_down(Mon,S=#st{active=#{from:=Callers}=A}) when is_map_key(Mon,Callers) ->
+    Remaining=maps:remove(Mon,Callers),
+    S1=S#st{active=A#{from=>Remaining}},
+    %% An abandoned download/verification only owns memory. Once a journalled
+    %% commit starts it must finish even if the DJ has moved on to another mix.
+    case {map_size(Remaining),maps:to_list(maps:with([download,verify],S#st.jobs))} of
+        {0,[{K,{Pid,WorkerMon}}]} ->
+            exit(Pid,kill), erlang:demonitor(WorkerMon,[flush]), self() ! dispatch,
+            S1#st{active=undefined,jobs=maps:remove(K,S#st.jobs)};
+        _ -> S1
+    end;
+caller_down(Mon,S) ->
+    Waiting=lists:filtermap(fun({Id,Score,Callers}) ->
+        Remaining=maps:remove(Mon,Callers),
+        case map_size(Remaining) of
+            0 -> false;
+            _ -> {true,{Id,Score,Remaining}}
+        end
+    end,S#st.waiting),
+    S#st{waiting=Waiting}.
 
 handle_info({audio_progress,Pid,_,done}, S=#st{jobs=#{download:={Pid,_}},active=A}) ->
     {noreply,S#st{active=maps:remove(transfer,A)}};
@@ -315,7 +340,7 @@ handle_info({job,K,Pid,Result},S) ->
 handle_info({'DOWN',Mon,process,Pid,Why},S) ->
     case [K || {K,{P,M}}<-maps:to_list(S#st.jobs),{P,M}=:={Pid,Mon}] of
         [K] -> {noreply,finished(K,{error,{worker_down,Why}},S#st{jobs=maps:remove(K,S#st.jobs)})};
-        [] -> {noreply,S}
+        [] -> {noreply,caller_down(Mon,S)}
     end;
 handle_info(_,S) -> {noreply,S}.
 
@@ -689,6 +714,9 @@ finish_audio(R,S) ->
     reply_all(maps:get(from,S#st.active),R), self() ! dispatch,
     S1=S#st{active=undefined},
     case R of {error,Why}->record_error(audio,Why,S1); _->S1 end.
-reply_all(Fs,R) -> lists:foreach(fun(F)->gen_server:reply(F,R) end,Fs).
+reply_all(Callers,R) ->
+    maps:foreach(fun(Mon,From) ->
+        erlang:demonitor(Mon,[flush]), gen_server:reply(From,R)
+    end,Callers).
 terminate(_,S) ->
     maps:foreach(fun(_,{P,_})->exit(P,kill) end,S#st.jobs), dets:close(?DB).

@@ -4,9 +4,11 @@
 -module(erm_dj_media).
 -include_lib("kernel/include/file.hrl").
 -export([prepare_release/3, prepare_archive/4, fetch_track/3, track_from_archive/4, store_track/4,
-         remove_track/2, play/1, play_managed/1, permitted/2, verify_track/1]).
+         remove_track/2, play/1, play_managed/1, permitted/2, verify_track/1, verify_managed/1,
+         is_managed_path/1]).
 
 -define(MIB, 1048576).
+-define(TRACK_ROOT, "ecdj-tracks-v1").
 
 prepare_release(Release, CacheDir, Opts) ->
     guarded(fun() ->
@@ -147,9 +149,29 @@ store_track(Track, Data, CacheDir, Opts) when is_binary(Data) ->
 store_track(_, _, _, _) -> {error, invalid_media_input}.
 
 track_root(CacheDir) ->
-    Root = filename:join(filename:absname(path(CacheDir)), "ecdj-tracks-v1"),
+    Root = filename:join(filename:absname(path(CacheDir)), ?TRACK_ROOT),
     check(not lists:member("..", filename:split(Root)), unsafe_cache_path),
     Root.
+
+%% MPV can outlive ERM. Recognize our per-recording filenames even when the
+%% catalog is stopped or its data directory has changed since playback began.
+is_managed_path(P) ->
+    case unicode:characters_to_list(P) of
+        S when is_list(S) ->
+            case lists:reverse(filename:split(S)) of
+                ["audio." ++ _,Key,?TRACK_ROOT|_] ->
+                    is_hex(Key) andalso catalog_marker(S,list_to_binary(Key));
+                _ -> false
+            end;
+        _ -> false
+    end.
+
+catalog_marker(Path,Id) ->
+    Target = filename:dirname(Path), Root = filename:dirname(Target),
+    case guarded(fun() -> marker(Target) end) of
+        #{tracks:=[#{local_path:=Path,id:=Id,cache_root:=Root}]} -> true;
+        _ -> false
+    end.
 
 track_key(Id) when is_binary(Id), byte_size(Id) =:= 64 ->
     Filename = binary_to_list(Id),
@@ -529,10 +551,15 @@ play(Track) ->
 %% The DJ session owns the queue for quota-managed recordings. A durable
 %% playlist row would reference a missing file after an authorized eviction.
 play_managed(Track) ->
+    case verify_managed(Track) of
+        ok -> guarded(fun() -> load_verified_audio(Track) end);
+        Error -> Error
+    end.
+
+verify_managed(Track) ->
     guarded(fun() ->
         require(verify_track(Track)),
-        require(erm_dj_catalog:authorize(Track)),
-        load_verified_audio(Track)
+        require(erm_dj_catalog:authorize(Track))
     end).
 
 load_verified_audio(Track) ->

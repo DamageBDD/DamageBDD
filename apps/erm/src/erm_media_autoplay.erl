@@ -226,7 +226,10 @@ sync_full_playlist_from_mpv(Status) ->
 import_playlist_from_mpv(Status) ->
     case mpv_command(get_property, [<<"playlist">>]) of
         {ok, Entries} when is_list(Entries) ->
-            Paths = [Path || Entry <- Entries, {ok, Path} <- [mpv_playlist_entry_path(Entry)]],
+            %% A surviving DJ queue can include a staged, evictable recording.
+            %% Only durable paths belong in the user's persisted local playlist.
+            Paths = [Path || Entry <- Entries, {ok, Path} <- [mpv_playlist_entry_path(Entry)],
+                             not erm_dj_media:is_managed_path(Path)],
             CurrentPath = status_value(path, Status),
             case Paths of
                 [] ->

@@ -2,7 +2,8 @@
 %% No model output becomes a path, URL, executable or fabricated recording.
 -module(erm_dj_match).
 -include("erm_playlist.hrl").
--export([recommend/3, recommend/4, prepare/1, play/1, candidates/0, diagnostics/0, matches/2, parse_bpm/1,
+-export([recommend/3, recommend/4, prepare/1, play/1, stage/4, started/1,
+         candidates/0, diagnostics/0, matches/2, parse_bpm/1,
          from_playlist/1, constrain/3,index_tracks/2]).
 
 recommend(Context, Recent, Limit) ->
@@ -309,7 +310,7 @@ play(#{source:=ektoplazm_catalog,id:=Id,media:=Media}=Track) -> guarded(fun() ->
         ok -> case erm_dj_media:play_managed(Media) of
             ok ->
                 _=erm_dj:record_play(Id),
-                {ok,(maps:remove(media,Track))#{ipfs_cid=>maps:get(ipfs_cid,Media)}};
+                {ok,catalog_playback_track(Track,Media)};
             Error -> Error
         end;
         Error -> Error
@@ -324,24 +325,96 @@ play(#{source:=ecdj,id:=Id}) ->
         end
     end;
 play(#{source:=playlist,playlist_id:=Id,path:=Path}=Track) -> guarded(fun() ->
+    case checked_playlist(Id,Path) of
+        ok -> case permitted_job() of
+            true -> case erm_mpv_proc:command(load_file,[Path],3000) of
+                ok -> played(Id,Track);
+                {ok,_} -> played(Id,Track);
+                Error -> Error
+            end;
+            false -> {error,track_changed}
+        end;
+        Error -> Error
+    end
+end);
+play(_) -> {error, invalid_track}.
+
+%% Append only after resolving a trusted local source. MPV checks the session
+%% reference and anchor at dispatch so an obsolete worker cannot append to a new mix.
+stage(Track,Player,AnchorId,Ref) when is_reference(Ref) -> guarded(fun() ->
+    case stage_source(Track) of
+        {ok,Resolved,Format} ->
+            Previous = put(erm_dj_job_ref,Ref),
+            try Player:command(stage_file,[AnchorId,maps:get(path,Resolved),Format],3000) of
+                {ok,EntryId} when is_integer(EntryId), EntryId >= 0 -> {ok,Resolved,EntryId};
+                {error,_}=Error -> Error;
+                _ -> {error,invalid_player_entry}
+            after
+                case Previous of undefined -> erase(erm_dj_job_ref); _ -> put(erm_dj_job_ref,Previous) end
+            end;
+        Error -> Error
+    end
+end);
+stage(_,_,_,_) -> {error,invalid_job}.
+
+stage_source(#{source:=playlist,playlist_id:=Id,path:=Path}=Track) ->
+    case checked_playlist(Id,Path) of ok -> {ok,Track,local}; Error -> Error end;
+stage_source(#{source:=ektoplazm_catalog,id:=Id,media:=#{id:=Id}=Media}=Track) ->
+    case erm_dj_media:permitted(Media,application:get_env(erm,dj,#{})) of
+        ok -> case erm_dj_media:verify_managed(Media) of
+            ok -> {ok,catalog_playback_track(Track,Media),maps:get(media_format,Media)};
+            Error -> Error
+        end;
+        Error -> Error
+    end;
+stage_source(#{source:=ecdj,id:=Id}) ->
+    case whereis(playlist) of
+        undefined -> {error,playlist_not_started};
+        _ -> case erm_dj:cached_track(Id) of
+            {ok,Media} -> case erm_dj_media:verify_track(Media) of
+                ok -> {ok,cached(Media),maps:get(media_format,Media)};
+                Error -> Error
+            end;
+            Error -> Error
+        end
+    end;
+stage_source(_) -> {error,invalid_track}.
+
+catalog_playback_track(Track,Media) ->
+    (maps:remove(media,Track))#{path=>text(maps:get(local_path,Media)),ipfs_cid=>maps:get(ipfs_cid,Media)}.
+
+%% Persist the cursor and play count only when MPV starts this exact entry.
+started(#{source:=playlist,playlist_id:=Id,path:=Path}=Track) -> guarded(fun() ->
+    case checked_playlist(Id,Path) of ok -> played(Id,Track); Error -> Error end
+end);
+started(#{source:=ektoplazm_catalog,id:=Id}=Track) ->
+    guarded(fun() -> record_started(Id,Track) end);
+started(#{source:=ecdj,id:=Id,path:=Path}=Track) -> guarded(fun() ->
+    case playlist:add_files([Path]) of
+        {ok,_} -> case playlist:sync_current_path(Path) of
+            {ok,_} -> record_started(Id,Track);
+            Error -> Error
+        end;
+        Error -> Error
+    end
+end);
+started(_) -> {error,invalid_track}.
+
+record_started(Id,Track) ->
+    case erm_dj:record_play(Id) of ok -> {ok,Track}; Error -> Error end.
+
+checked_playlist(Id,Path) ->
     %% Re-resolve against the playlist; do not trust a stale/model-supplied path.
     Rows = [T || {_,T=#track{id=I}} <- playlist:all(), I =:= Id],
     case Rows of
         [#track{path=P}] ->
-            case permitted_job() andalso text(P) =:= Path andalso local_audio(P) andalso
+            case text(P) =:= Path andalso local_audio(P) andalso
                  not in_cache(P,application:get_env(erm,dj,#{})) of
-                true ->
-                    case erm_mpv_proc:command(load_file,[Path],3000) of
-                        ok -> played(Id,Track);
-                        {ok,_} -> played(Id,Track);
-                        Error -> Error
-                    end;
-                false -> {error, track_changed}
+                true -> ok;
+                false -> {error,track_changed}
             end;
-        _ -> {error, track_not_in_library}
-    end
-end);
-play(_) -> {error, invalid_track}.
+        _ -> {error,track_not_in_library}
+    end.
 
 played(Id, Track) ->
     case playlist:set_current(Id) of

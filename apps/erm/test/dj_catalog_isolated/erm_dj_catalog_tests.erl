@@ -46,6 +46,47 @@ duplicate_preparations_share_one_download_test() ->
         ?assertEqual(1,?F:count({fetch,Id}))
     end).
 
+abandoned_lookahead_releases_fetch_slot_test() ->
+    with_catalog(2, fun(_) ->
+        indexed(),
+        First=?F:id(1), Second=?F:id(2), Wanted=?F:id(3),
+        ?F:toggle(hold_fetch,true),
+        Active=spawn(fun() -> ?CATALOG:prepare(First,20) end),
+        await(fun() -> ?F:count({fetch,First}) =:= 1 end),
+        Queued=spawn(fun() -> ?CATALOG:prepare(Second,15) end),
+        await(fun() -> maps:get(fetch_queue,?CATALOG:status()) =:= 1 end),
+        exit(Queued,kill),
+        await(fun() -> maps:get(fetch_queue,?CATALOG:status()) =:= 0 end),
+        exit(Active,kill),
+        await(fun() -> not lists:member(download,maps:get(jobs,?CATALOG:status())) end),
+        ?F:toggle(hold_fetch,false),
+        ?assertMatch({ok,#{id:=Wanted}},?CATALOG:prepare(Wanted,90)),
+        ?assertEqual(0,?F:count({put,First})),
+        ?assertEqual(0,?F:count({fetch,Second})),
+        ?assertEqual([Wanted],?CATALOG:cached_ids())
+    end).
+
+abandoned_lookahead_preserves_shared_fetch_and_commit_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1),
+        ?F:toggle(hold_fetch,true), ?F:toggle(hold_put,true),
+        Ahead=spawn(fun() -> ?CATALOG:prepare(Id,20) end),
+        await(fun() -> ?F:count({fetch,Id}) =:= 1 end),
+        Foreground=spawn(fun() -> ?CATALOG:prepare(Id,90) end),
+        await(fun() ->
+            {monitors,Monitors}=process_info(whereis(?CATALOG),monitors),
+            lists:member({process,Foreground},Monitors)
+        end),
+        exit(Ahead,kill), ?F:toggle(hold_fetch,false),
+        await(fun() -> ?F:count({put,Id}) =:= 1 end),
+        exit(Foreground,kill), ?F:toggle(hold_put,false),
+        await(fun() -> ?CATALOG:cached_ids() =:= [Id] end),
+        ?assertMatch(#{cleanup_pending:=0},?CATALOG:status()),
+        ?assertMatch({ok,#{id:=Id}},?CATALOG:prepare(Id,90)),
+        ?assertEqual(1,?F:count({fetch,Id})),
+        ?assertEqual(1,?F:count({put,Id}))
+    end).
+
 http_progress_is_scoped_to_the_active_download_test() ->
     with_catalog(1, fun(_) ->
         indexed(), Id=?F:id(1), Parent=self(),

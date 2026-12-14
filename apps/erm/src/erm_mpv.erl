@@ -1943,12 +1943,18 @@ refresh_dj_labels(Status, State) ->
         undefined ->
             Text = display_text(Message, default_dj_message(Phase)),
             case {Phase, maps:get(queue, Status, [])} of
-                {playing, [#{title := Title} = Track | _]} ->
-                    Next = ["Up next · ",join_details(display_text(Title,"Untitled"),
-                                                      display_text(maps:get(artist,Track,undefined),""))],
+                {P, [#{title := Title} = Track | _]} when P =:= playing; P =:= paused ->
+                    Next = ["Up next · ", join_details(display_text(Title, "Untitled"),
+                                                       display_text(maps:get(artist, Track, undefined), "")),
+                            prefetch_detail(maps:get(prefetch, Status, undefined))],
                     case Text of
                         "Playing your mix." -> update_status(Next);
                         _ -> update_status([Text,"\n",Next])
+                    end;
+                {P, []} when P =:= playing; P =:= paused ->
+                    case maps:get(prefetch, Status, undefined) of
+                        #{state := unavailable} -> update_status([Text, " · Prefetch unavailable"]);
+                        _ -> update_status(Text)
                     end;
                 _ -> update_status(Text)
             end;
@@ -1971,6 +1977,16 @@ refresh_dj_labels(Status, State) ->
              end
     end,
     ui_config(playback_detail, [{text, listening_detail(Status, Fallback)}]).
+
+prefetch_detail(#{limit := Limit, ready := Ready}) when is_integer(Limit), Limit > 0,
+                                                        is_integer(Ready), Ready > 0 ->
+    io_lib:format(" · ~B/~B ready", [Ready, Limit]);
+prefetch_detail(#{limit := Limit, state := preparing}) when is_integer(Limit), Limit > 0 ->
+    " · Preparing audio";
+prefetch_detail(#{state := unavailable}) ->
+    " · Prefetch unavailable";
+prefetch_detail(_) ->
+    [].
 
 catalog_progress(#{state := disabled}) -> <<"Ektoplazm catalog disabled in DJ settings.">>;
 catalog_progress(#{state := not_started}) -> <<"Ektoplazm catalog on standby.">>;

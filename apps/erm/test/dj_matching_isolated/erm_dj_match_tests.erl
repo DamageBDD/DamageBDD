@@ -1,6 +1,7 @@
 -module(erm_dj_match_tests).
 -include_lib("eunit/include/eunit.hrl").
 -include("erm_playlist.hrl").
+-export([command/3]).
 
 artist_and_genre_constraints_test() ->
     T = music(<<"one">>, <<"Massive Attack">>, [<<"trip hop">>, <<"downtempo">>], 90),
@@ -210,8 +211,55 @@ cache_symlink_alias_cannot_become_local_playback_test() -> with_root(fun(D) ->
     start_dj(D,#{}),
     ?assertEqual({ok,[]},erm_dj_match:candidates()),
     [{_,Row}]=playlist:all(),
-    ?assertEqual({error,track_changed},erm_dj_match:play(erm_dj_match:from_playlist(Row)))
+    Selection=erm_dj_match:from_playlist(Row),
+    ?assertEqual({error,track_changed},erm_dj_match:play(Selection)),
+    ?assertEqual({error,track_changed},erm_dj_match:stage(Selection,?MODULE,1,make_ref()))
 end).
+
+staging_keeps_playlist_cursor_until_matching_entry_starts_test() -> with_root(fun(D) ->
+    First=audio(D,"current.flac"),Second=audio(D,"next.flac"),
+    start_playlist(D),{ok,2}=playlist:add_files([First,Second]),
+    {ok,A}=playlist:sync_current_path(First),
+    [B]=[T || {_,T=#track{path=P}} <- playlist:all(), P=:=Second],
+    Selection=erm_dj_match:from_playlist(B),Ref=make_ref(),
+    ?assertEqual({ok,Selection,17},erm_dj_match:stage(Selection,?MODULE,12,Ref)),
+    Path=unicode:characters_to_binary(Second),
+    receive {staged,Ref,[12,Path,local]} -> ok after 0 -> error(missing_command) end,
+    ?assertEqual(undefined,get(erm_dj_job_ref)),
+    ?assertEqual({ok,A},playlist:current()),
+    ?assertEqual({ok,Selection},erm_dj_match:started(Selection)),
+    ?assertEqual({ok,B},playlist:current())
+end).
+
+legacy_cache_staging_resolves_manifest_and_defers_accounting_test() -> with_root(fun(D) ->
+    start_playlist(D),
+    DataDir=filename:join(D,"ecdj"), Id=binary:encode_hex(crypto:hash(sha256,<<"next">>)),
+    Url= <<"https://ektoplazm.com/free-music/fixture">>,
+    Desc=#{id=>Id,media_kind=>full,title=><<"Next">>,artist=><<"Artist">>,tags=>[],
+        archive_url=><<"https://ektoplazm.com/files/fixture-MP3.zip">>,source_url=>Url,
+        license=>#{url=><<"https://creativecommons.org/licenses/by/4.0/">>},
+        license_evidence=>#{page_url=>Url,html_sha256=>Id}},
+    Audio= <<255,251,144,100,1,0:2400>>,
+    {ok,Media}=erm_dj_media:store_track(Desc,Audio,filename:join(DataDir,"audio"),#{}),
+    write_catalogue(DataDir,[Media]),start_dj(D,#{}),
+    Row=#{source=>ecdj,id=>Id,path=><<"/bogus.flac">>},Ref=make_ref(),
+    {ok,Resolved,17}=erm_dj_match:stage(Row,?MODULE,11,Ref),
+    Path=unicode:characters_to_binary(maps:get(local_path,Media)),
+    receive {staged,Ref,[11,Path,<<"mp3">>]} -> ok after 0 -> error(missing_command) end,
+    ?assertEqual([],playlist:all()),
+    ?assertEqual(#{},stored_feedback(DataDir)),
+    ?assertEqual({ok,Resolved},erm_dj_match:started(Resolved)),
+    ?assertMatch({ok,#track{}},playlist:current()),
+    ?assertMatch(#{Id:=#{plays:=1}},stored_feedback(DataDir)),
+    ok=file:write_file(Path,<<255,251,144,100,2,0:2400>>),
+    ?assertEqual({error,cached_file_changed},erm_dj_match:stage(Row,?MODULE,11,Ref))
+end).
+
+command(stage_file,Args,3000) -> self() ! {staged,get(erm_dj_job_ref),Args}, {ok,17}.
+
+stored_feedback(D) ->
+    {ok,Bin}=file:read_file(filename:join(D,"catalogue.term")),
+    {ecdj_state,1,State}=binary_to_term(Bin,[safe]),maps:get(feedback,State).
 
 stale_local_selection_is_rechecked_before_playback_test() -> with_root(fun(D) ->
     Path=audio(D,"original.flac"),NewPath=audio(D,"replacement.flac"),
