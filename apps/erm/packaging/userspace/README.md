@@ -66,6 +66,11 @@ are documented in [erm_display_manager.md](../../doc/erm_display_manager.md).
 
 ## Commands on PATH
 
+For native Android/iOS music players, the optional [Subsonic API](../../doc/erm_subsonic.md)
+serves the existing ERM DJ catalogue and original audio. Configure its dedicated
+password and listener in the user config; it is disabled by default and runs
+independently of an open player window.
+
 Both native packages and the tar installer install `erm` and `erm-shell` in
 `/usr/bin`. Run these as your desktop user:
 

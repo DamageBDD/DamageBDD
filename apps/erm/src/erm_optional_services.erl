@@ -74,13 +74,16 @@ reconcile(S0, Trigger) ->
     Lens = safe_sync(lens, fun erm_sup:sync_lens/0),
     Share = safe_sync(share, fun erm_share:sync/0),
     DevReload = safe_sync(dev_reload, fun erm_dev_reload:sync/0),
-    Results = #{gtknode4 => Gtk, lens => Lens, share => Share, dev_reload => DevReload},
+    Subsonic = safe_sync(subsonic, fun erm_subsonic:sync/0),
+    Results = #{gtknode4 => Gtk, lens => Lens, share => Share,
+                dev_reload => DevReload, subsonic => Subsonic},
     Previous = maps:get(last, S0, #{}),
     log_changes(Results, Previous, Trigger),
 
     NeedsRetry =
         needs_retry(gtknode4, Gtk) orelse needs_retry(lens, Lens) orelse
-            needs_retry(share, Share) orelse needs_retry(dev_reload, DevReload),
+            needs_retry(share, Share) orelse needs_retry(dev_reload, DevReload) orelse
+            needs_retry(subsonic, Subsonic),
     Retry0 = maps:get(retry_ms, S0, ?RETRY_MIN_MS),
     {Timer, Retry1} =
         case NeedsRetry of
@@ -116,8 +119,13 @@ needs_retry(lens, Result) ->
 needs_retry(share, Result) ->
     configured(share) andalso not successful(Result);
 needs_retry(dev_reload, Result) ->
-    configured(dev_reload) andalso not successful(Result).
+    configured(dev_reload) andalso not successful(Result);
+needs_retry(subsonic, Result) ->
+    configured(subsonic) andalso not successful(Result).
 
+configured(subsonic) ->
+    C = options_map(application:get_env(erm, subsonic, #{})),
+    maps:get(enabled, C, false) =:= true;
 configured(dev_reload) ->
     C = application:get_env(erm,dev_reload,[]),
     is_list(C) andalso proplists:get_value(enabled,C,false)=:=true;

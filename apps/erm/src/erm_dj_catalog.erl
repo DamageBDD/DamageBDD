@@ -4,14 +4,15 @@
 -module(erm_dj_catalog).
 -behaviour(gen_server).
 -export([child_spec/0, start/0, start_link/0, start_link/1, index/0, pause/0, refresh/0, release/1,
-         status/0, candidates/0, cached_ids/0, has_track/1, authorize/1, prepare/2, set_queue/1, set_queue/2,
+         status/0, candidates/0, cached_ids/0, cached_track/1, has_track/1, authorize/1,
+         acquire_stream/1, release_stream/1, prepare/2, set_queue/1, set_queue/2,
          scores/1, music_root/0, export_starter/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -define(DB, erm_dj_catalog_db).
 -define(FLOOR, -(1 bsl 60)).
 -record(st, {opts, provider, ipfs, media, dir, tracks, dirty, pages = [],
              releases = 0, indexed = 0, skipped = 0, pages_done = 0, cid = undefined,
-             crawling = true, quota, cache = #{}, protected = #{}, journal = [],
+             crawling = true, quota, cache = #{}, protected = #{}, journal = [], leases = #{},
              waiting = [], active = undefined, jobs = #{}, last = #{},
              retry_at = #{}, min_free, available = undefined,
              starter = #{}, starter_audio = #{}, car_export = #{state=>idle},
@@ -80,6 +81,13 @@ music_root() ->
 candidates() ->
     case call(candidates) of {error,catalog_disabled} -> {ok,[]}; R -> R end.
 cached_ids() -> case call(cached_ids) of {ok,Ids} -> Ids; _ -> [] end.
+cached_track(Id) -> call({cached_track,Id}).
+%% Stream leases are ephemeral and caller-monitored. They neither replace
+%% the desktop queue nor persist stale reservations across an ERM restart.
+acquire_stream(#{id:=Id,sha256:=Hash,ipfs_cid:=Cid}) -> call({acquire_stream,Id,Hash,Cid});
+acquire_stream(_) -> {error,invalid_catalog_track}.
+release_stream(Lease) when is_reference(Lease) -> call({release_stream,Lease});
+release_stream(_) -> {error,invalid_stream_lease}.
 has_track(Id) -> call({has_track,Id}) =:= true.
 authorize(#{id:=Id,sha256:=Hash,ipfs_cid:=Cid}) -> call({authorize,Id,Hash,Cid});
 authorize(_) -> {error,invalid_catalog_track}.
@@ -179,7 +187,7 @@ handle_call(status,_,S) ->
              candidates=>ets:info(S#st.tracks,size),pages_done=>S#st.pages_done,
              crawl_state=>crawl_state(S),pages_pending=>length(S#st.pages),skipped=>S#st.skipped,
              pending_metadata=>ets:info(S#st.dirty,size),catalog_cid=>S#st.cid,
-             cached_tracks=>map_size(S#st.cache),charged_bytes=>total(S#st.cache),
+             cached_tracks=>map_size(S#st.cache),active_streams=>map_size(S#st.leases),charged_bytes=>total(S#st.cache),
              quota_bytes=>S#st.quota,min_free_bytes=>S#st.min_free,available_bytes=>S#st.available,cleanup_pending=>length(S#st.journal),
              fetch_queue=>length(S#st.waiting),jobs=>maps:keys(S#st.jobs),
              last_error=>S#st.last},S};
@@ -191,6 +199,35 @@ handle_call({authorize,Id,Hash,Cid},_,S) ->
     end,
     {reply,case Allowed of true->ok; false->{error,metadata_changed} end,S};
 handle_call(cached_ids,_,S) -> {reply,{ok,maps:keys(S#st.cache)},S};
+handle_call({cached_track,Id},_,S) ->
+    Reply = case {ets:lookup(S#st.tracks,Id),maps:find(Id,S#st.cache)} of
+        {[{Id,D}],{ok,#{track:=T,version:=Version}}} ->
+            case not lists:member(Id,S#st.journal) andalso revision(D)=:=Version of
+                true -> {ok,T}; false -> {error,metadata_changed}
+            end;
+        _ -> {error,not_cached}
+    end,
+    {reply,Reply,S};
+handle_call({acquire_stream,Id,Hash,Cid},{Pid,_},S) ->
+    Allowed = case {ets:lookup(S#st.tracks,Id),maps:find(Id,S#st.cache)} of
+        {[{Id,D}],{ok,#{track:=#{sha256:=Hash,ipfs_cid:=Cid},version:=Version}}} ->
+            not lists:member(Id,S#st.journal) andalso revision(D)=:=Version;
+        _ -> false
+    end,
+    case Allowed andalso map_size(S#st.leases)<128 of
+        true ->
+            Mon=erlang:monitor(process,Pid),
+            {reply,{ok,Mon},S#st{leases=(S#st.leases)#{Mon=>{Pid,Id}}}};
+        false -> {reply,{error,stream_unavailable},S}
+    end;
+handle_call({release_stream,Mon},{Pid,_},S) ->
+    case maps:find(Mon,S#st.leases) of
+        {ok,{Pid,_}} ->
+            erlang:demonitor(Mon,[flush]), self()!dispatch,
+            {reply,ok,S#st{leases=maps:remove(Mon,S#st.leases)}};
+        error -> {reply,ok,S};
+        _ -> {reply,{error,not_lease_owner},S}
+    end;
 handle_call(backend,_,S) -> {reply,{ok,S#st.ipfs,S#st.opts},S};
 handle_call({export_starter,_},_,S=#st{starter=#{root:=false}}) -> {reply,{error,starter_disabled},S};
 handle_call({export_starter,_},_,S) when is_map_key(car_export,S#st.jobs) -> {reply,{error,busy},S};
@@ -257,6 +294,9 @@ enqueue(Id,Score,From,S) ->
 watch_caller({Pid,_}=From,Callers) ->
     Callers#{erlang:monitor(process,Pid)=>From}.
 
+caller_down(Mon,S=#st{leases=Leases}) when is_map_key(Mon,Leases) ->
+    self()!dispatch,
+    S#st{leases=maps:remove(Mon,Leases)};
 caller_down(Mon,S=#st{active=#{from:=Callers}=A}) when is_map_key(Mon,Callers) ->
     Remaining=maps:remove(Mon,Callers),
     S1=S#st{active=A#{from=>Remaining}},
@@ -694,7 +734,8 @@ commit_audio(D,Bin,Charge,Victims,S) ->
 plan(C,Bytes,Score,S) ->
     erm_dj_ipfs:plan(C,locks(S),Bytes,Score,S#st.quota).
 locks(S) ->
-    maps:from_keys(lists:append(maps:values(S#st.protected)) ++ [I || {I,_,_}<-S#st.waiting],true).
+    maps:from_keys(lists:append(maps:values(S#st.protected)) ++
+                  [I || {_,I}<-maps:values(S#st.leases)] ++ [I || {I,_,_}<-S#st.waiting],true).
 journal(Ids,S) -> save({journal,Ids}), S#st{journal=Ids}.
 remove_all([],_,_,_,_) -> ok;
 remove_all([Id|More],Dir,O,M,IP) ->

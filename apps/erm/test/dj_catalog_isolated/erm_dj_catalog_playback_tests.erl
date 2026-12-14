@@ -277,6 +277,218 @@ local_index_and_remote_catalog_recommendations_test() ->
         ?assert(lists:all(fun(T)->maps:get(source,T)=:=ektoplazm_catalog end,Queue))
     end).
 
+stream_lease_protects_audio_without_replacing_desktop_queue_test() ->
+    Quota=2*erm_dj_ipfs:charge(byte_size(?F:audio())),
+    with_catalog(#{quota_bytes=>Quota},fun(_) ->
+        Desktop=?F:id(1), Phone=?F:id(2), Incoming=?F:id(3),
+        {ok,_}=erm_dj_catalog:prepare(Desktop,0),
+        ok=erm_dj_catalog:set_queue(session,[Desktop]),
+        {ok,Media}=erm_dj_catalog:prepare(Phone,0),
+        ?assertEqual({ok,Media},erm_dj_catalog:cached_track(Phone)),
+        {ok,Lease}=erm_dj_catalog:acquire_stream(Media),
+        try
+            ?assertMatch(#{active_streams:=1},erm_dj_catalog:status()),
+            %% Both slots are reserved: the higher incoming score cannot
+            %% evict either the desktop selection or the streaming recording.
+            ?assertEqual({error,quota_exceeded},erm_dj_catalog:prepare(Incoming,100)),
+            ?assertEqual(0,?F:count({fetch,Incoming})),
+            ?assertEqual(0,?F:count({drop,Desktop})),
+            ?assertEqual(0,?F:count({drop,Phone})),
+            ?assertEqual([],playlist:all()),
+            ?assertEqual([],ets:lookup(dj_playback_fixture,count))
+        after ok=erm_dj_catalog:release_stream(Lease) end,
+        ?assertMatch(#{active_streams:=0},erm_dj_catalog:status()),
+        {ok,_}=erm_dj_catalog:prepare(Incoming,100),
+        ?assertEqual(lists:sort([Desktop,Incoming]),lists:sort(erm_dj_catalog:cached_ids())),
+        ?assertEqual(0,?F:count({drop,Desktop})),
+        ?assertEqual(1,?F:count({drop,Phone})),
+        %% Releasing an already released capability is harmless.
+        ?assertEqual(ok,erm_dj_catalog:release_stream(Lease))
+    end).
+
+stream_lease_is_reclaimed_when_owner_dies_test() ->
+    Quota=erm_dj_ipfs:charge(byte_size(?F:audio())),
+    with_catalog(#{quota_bytes=>Quota},fun(_) ->
+        First=?F:id(1), Next=?F:id(2), Parent=self(),
+        {ok,Media}=erm_dj_catalog:prepare(First,0),
+        {Owner,Monitor}=spawn_monitor(fun() ->
+            {ok,Lease}=erm_dj_catalog:acquire_stream(Media),
+            Parent!{stream_lease,self(),Lease},
+            receive stop -> ok end
+        end),
+        Lease=receive {stream_lease,Owner,Value}->Value
+              after 1000->error(missing_stream_lease) end,
+        try
+            ?assertEqual({error,not_lease_owner},erm_dj_catalog:release_stream(Lease)),
+            ?assertEqual({error,quota_exceeded},erm_dj_catalog:prepare(Next,100)),
+            exit(Owner,kill),
+            receive {'DOWN',Monitor,process,Owner,killed}->ok
+            after 1000->error(stream_owner_did_not_exit) end,
+            until(fun()->maps:get(active_streams,erm_dj_catalog:status())=:=0 end),
+            {ok,_}=erm_dj_catalog:prepare(Next,100),
+            ?assertEqual([Next],erm_dj_catalog:cached_ids()),
+            ?assertEqual(1,?F:count({drop,First}))
+        after
+            exit(Owner,kill),erlang:demonitor(Monitor,[flush])
+        end
+    end).
+
+concurrent_stream_leases_have_independent_lifetimes_test() ->
+    Quota=erm_dj_ipfs:charge(byte_size(?F:audio())),
+    with_catalog(#{quota_bytes=>Quota},fun(_) ->
+        First=?F:id(1), Next=?F:id(2),
+        {ok,Media}=erm_dj_catalog:prepare(First,0),
+        {ok,LeaseA}=erm_dj_catalog:acquire_stream(Media),
+        {ok,LeaseB}=erm_dj_catalog:acquire_stream(Media),
+        ?assertNotEqual(LeaseA,LeaseB),
+        try
+            ?assertMatch(#{active_streams:=2},erm_dj_catalog:status()),
+            ok=erm_dj_catalog:release_stream(LeaseA),
+            ?assertMatch(#{active_streams:=1},erm_dj_catalog:status()),
+            ?assertEqual({error,quota_exceeded},erm_dj_catalog:prepare(Next,100)),
+            ?assertEqual(0,?F:count({drop,First})),
+            ok=erm_dj_catalog:release_stream(LeaseB),
+            {ok,_}=erm_dj_catalog:prepare(Next,100),
+            ?assertEqual([Next],erm_dj_catalog:cached_ids())
+        after
+            erm_dj_catalog:release_stream(LeaseA),
+            erm_dj_catalog:release_stream(LeaseB)
+        end
+    end).
+
+withdrawn_catalogue_audio_cannot_gain_new_stream_leases_test() ->
+    with_catalog(fun(_) ->
+        First=?F:id(1),
+        {ok,Media}=erm_dj_catalog:prepare(First,0),
+        ?assertEqual({error,stream_unavailable},
+                     erm_dj_catalog:acquire_stream(Media#{sha256=><<"wrong-hash">>})),
+        ?assertEqual({error,stream_unavailable},
+                     erm_dj_catalog:acquire_stream(Media#{ipfs_cid=><<"wrong-cid">>})),
+        {ok,Lease}=erm_dj_catalog:acquire_stream(Media),
+        try
+            ?F:toggle(withdraw_license,true),
+            until(fun()->maps:get(crawl_state,erm_dj_catalog:status())=:=complete end),
+            ok=erm_dj_catalog:refresh(),
+            until(fun()->not erm_dj_catalog:has_track(First) end),
+            ?assertMatch({error,_},erm_dj_catalog:cached_track(First)),
+            ?assertEqual({error,stream_unavailable},erm_dj_catalog:acquire_stream(Media)),
+            %% The existing reader remains protected until it releases the
+            %% file. A new request can no longer authorize this old revision.
+            ?assertEqual([First],erm_dj_catalog:cached_ids()),
+            ?assertEqual(0,?F:count({drop,First}))
+        after ok=erm_dj_catalog:release_stream(Lease) end,
+        until(fun()->erm_dj_catalog:cached_ids()=:=[] end),
+        ?assertEqual(1,?F:count({drop,First}))
+    end).
+
+subsonic_media_resolves_verified_catalogue_bytes_without_playing_test() ->
+    with_catalog(fun(_) ->
+        Id=?F:id(2),
+        {ok,Tracks}=erm_dj_catalog:candidates(),
+        [Track]=[T || #{id:=I}=T<-Tracks,I=:=Id],
+        {ok,Path,<<"audio/mpeg">>,Cleanup}=erm_subsonic_media:resolve(Track),
+        try
+            ?assertEqual({ok,?F:audio()},file:read_file(Path)),
+            ?assertMatch(#{active_streams:=1},erm_dj_catalog:status()),
+            ?assertEqual(1,?F:count({fetch,Id})),
+            ?assertEqual(1,?F:count({put,Id})),
+            ?assertEqual([],playlist:all()),
+            ?assertEqual([],ets:lookup(dj_playback_fixture,count)),
+            ?assertEqual([],ets:lookup(dj_playback_fixture,entry))
+        after ok=Cleanup() end,
+        ?assertMatch(#{active_streams:=0},erm_dj_catalog:status()),
+        %% The real adapter reuses verified cached bytes on the next request.
+        {ok,Path,<<"audio/mpeg">>,Cleanup2}=erm_subsonic_media:resolve(Track),
+        try ?assertEqual(1,?F:count({fetch,Id}))
+        after ok=Cleanup2() end
+    end).
+
+subsonic_media_owner_exit_releases_production_lease_test() ->
+    with_catalog(fun(_) ->
+        Id=?F:id(2),Parent=self(),
+        {ok,Tracks}=erm_dj_catalog:candidates(),
+        [Track]=[T || #{id:=I}=T<-Tracks,I=:=Id],
+        {Owner,Monitor}=spawn_monitor(fun() ->
+            {ok,Path,<<"audio/mpeg">>,_Cleanup}=erm_subsonic_media:resolve(Track),
+            Parent!{media_ready,self(),Path},
+            receive stop -> ok end
+        end),
+        try
+            receive {media_ready,Owner,Path}->?assertEqual({ok,?F:audio()},file:read_file(Path))
+            after 2000->error(media_resolver_timeout) end,
+            ?assertMatch(#{active_streams:=1},erm_dj_catalog:status()),
+            exit(Owner,kill),
+            receive {'DOWN',Monitor,process,Owner,killed}->ok
+            after 1000->error(media_owner_did_not_exit) end,
+            until(fun()->maps:get(active_streams,erm_dj_catalog:status())=:=0 end),
+            ?assertEqual([],ets:lookup(dj_playback_fixture,count))
+        after exit(Owner,kill),erlang:demonitor(Monitor,[flush]) end
+    end).
+
+subsonic_media_owner_exit_cancels_pending_catalogue_fetch_test() ->
+    with_catalog(fun(_) ->
+        Id=?F:id(2),
+        {ok,Tracks}=erm_dj_catalog:candidates(),
+        [Track]=[T || #{id:=I}=T<-Tracks,I=:=Id],
+        ?F:toggle(hold_fetch,true),
+        {Owner,Monitor}=spawn_monitor(fun()->erm_subsonic_media:resolve(Track) end),
+        try
+            until(fun()->?F:count({fetch,Id})=:=1 end),
+            exit(Owner,kill),
+            receive {'DOWN',Monitor,process,Owner,killed}->ok
+            after 1000->error(media_owner_did_not_exit) end,
+            until(fun()->
+                Status=erm_dj_catalog:status(),
+                maps:get(active_fetch,Status)=:=undefined andalso
+                not lists:member(download,maps:get(jobs,Status))
+            end),
+            ?assertMatch(#{active_streams:=0},erm_dj_catalog:status()),
+            ?assertEqual(0,?F:count({put,Id})),
+            ?assertEqual([],erm_dj_catalog:cached_ids())
+        after
+            ?F:toggle(hold_fetch,false),exit(Owner,kill),erlang:demonitor(Monitor,[flush])
+        end
+    end).
+
+subsonic_uncached_cover_requests_never_fetch_audio_test() ->
+    with_catalog(fun(_) ->
+        Id=?F:id(3),
+        {ok,Tracks}=erm_dj_catalog:candidates(),
+        [Track]=[T || #{id:=I}=T<-Tracks,I=:=Id],
+        ?assertEqual(none,erm_subsonic_media:cover(Track)),
+        ?assertEqual(0,?F:count({fetch,Id})),
+        ?assertEqual(0,?F:count({put,Id})),
+        ?assertEqual([],erm_dj_catalog:cached_ids()),
+        ?assertMatch(#{active_streams:=0},erm_dj_catalog:status()),
+        ?assertEqual([],ets:lookup(dj_playback_fixture,count))
+    end).
+
+subsonic_local_resolver_revalidates_identity_and_cache_aliases_test() ->
+    with_catalog(fun(Root) ->
+        Music=filename:join(Root,"owned"),
+        ok=file:make_dir(Music),
+        Path=filename:join(Music,"audio.mp3"),
+        ok=file:write_file(Path,?F:audio()),
+        {ok,1}=playlist:add_files([Path]),
+        {ok,[Track=#{source:=playlist,path:=PublicPath}]}=erm_music_index:select(#{}),
+        Before=playlist:current(),
+        ?assertEqual({ok,PublicPath,<<"audio/mpeg">>},erm_subsonic_media:resolve(Track)),
+        ?assertEqual(Before,playlist:current()),
+        ?assertEqual({error,track_changed},
+                     erm_subsonic_media:resolve(Track#{path=><<"/unindexed/file.mp3">>})),
+        ?assertEqual({error,track_changed},
+                     erm_subsonic_media:resolve(Track#{playlist_id=>not_an_indexed_id})),
+        {ok,Managed}=erm_dj_catalog:prepare(?F:id(1),0),
+        %% The lexical playlist path stays unchanged, but one ancestor now
+        %% points at a managed recording. It must not bypass its licence/CID
+        %% verification by posing as the old local file.
+        ok=file:rename(Music,Music++"-original"),
+        ok=file:make_symlink(filename:dirname(maps:get(local_path,Managed)),Music),
+        ?assertEqual({error,track_changed},erm_subsonic_media:resolve(Track)),
+        ?assertMatch(#{active_streams:=0},erm_dj_catalog:status()),
+        ?assertEqual([],ets:lookup(dj_playback_fixture,count))
+    end).
+
 with_catalog(Fun) -> with_catalog(#{},Fun).
 
 with_catalog(CatalogOpts,Fun) ->

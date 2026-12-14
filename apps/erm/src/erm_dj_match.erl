@@ -3,6 +3,7 @@
 -module(erm_dj_match).
 -include("erm_playlist.hrl").
 -export([recommend/3, recommend/4, prepare/1, play/1, stage/4, started/1,
+         validate_local/1,
          candidates/0, diagnostics/0, matches/2, parse_bpm/1,
          from_playlist/1, constrain/3,index_tracks/2]).
 
@@ -303,6 +304,12 @@ prepare(#{source:=ektoplazm_catalog,id:=Id,score:=Score}=Track) ->
         Error -> Error
     end;
 prepare(Track) -> {ok,Track}.
+
+%% Reuse the same live identity, symlink and cache-boundary checks for remote
+%% streaming, without changing playlist position or starting the local player.
+validate_local(#{source:=playlist,playlist_id:=Id,path:=Path}) ->
+    guarded(fun() -> checked_playlist(Id,text(Path)) end);
+validate_local(_) -> {error,invalid_local_track}.
 
 play(#{source:=ektoplazm_catalog,id:=Id,media:=Media}=Track) -> guarded(fun() ->
     Opts=application:get_env(erm,dj,#{}),

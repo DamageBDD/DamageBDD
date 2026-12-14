@@ -47,6 +47,9 @@
                 %% Local Whisper capture is initiated by the microphone button.
                 %% A request starts continuous ECAI selection; boot stays idle.
                 {dj_session, #{llm_enabled => true}},
+                %% Optional native Subsonic API for phone music clients.
+                %% Configure a dedicated username/password_file before enabling.
+                {subsonic, #{enabled => false, bind => {127,0,0,1}, port => 8484}},
                 {display_manager, [
                     {mode, disabled},
                     {default_session, "herbstluftwm"},
