@@ -54,7 +54,7 @@ list_keybinds` if a key still opens `/tmp/tmux-UID/default`. Updating this packa
 does not rewrite personal scripts or redirect an already-open terminal. The
 ERM session entry loads these packaged helpers at the next graphical login.
 
-## Restarting ERM and ending the session
+## Switching users, restarting ERM and ending the session
 
 | Shortcut | Action |
 | --- | --- |
@@ -62,7 +62,13 @@ ERM session entry loads these packaged helpers at the next graphical login.
 | Super+Shift+Q | Open the same session menu |
 | Super+Shift+R | Reload the window-manager configuration |
 
-The menu starts on **Cancel**. **Restart ERM** requests a restart of
+The menu starts on **Cancel**. Choose **Switch user** to lock this desktop
+and move to the other ERM login. If a user already has a parked session,
+**Switch to <username>** goes directly to their lock screen. Both users keep
+their open applications. In the terminal menu, press **S** to switch or
+the displayed account number to select a specific session.
+
+**Restart ERM** requests a restart of
 `erm-user.service` and leaves the desktop open. **Quit session** confirms
 logout: herbstluftwm exits and the ERM session host cleans up the graphical
 login, closes its remaining graphical applications and returns to the display

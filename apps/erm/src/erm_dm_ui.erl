@@ -15,7 +15,7 @@ status() -> gen_server:call(?MODULE, status).
 init([]) ->
     {ok, #{window => undefined, users => [], sessions => [], user => undefined,
            session => undefined, phase => idle, advanced => false,
-           message => <<"Choose your account to sign in.">>, tone => neutral}}.
+           message => <<"Choose your account to sign in or resume a desktop.">>, tone => neutral}}.
 
 handle_call(show, _, S = #{window := undefined}) ->
     S1 = build(S),
@@ -47,6 +47,10 @@ handle_info({gtkgs, dm_login, click, _, _}, S = #{phase := idle}) ->
         true ->
             case erm_dm:login() of
                 {ok, authenticating} -> authentication(authenticating, S#{advanced => false});
+                {ok, resumed} ->
+                    _ = gtkgs:config(dm_users, [{selected_index, -1}]),
+                    selection_status(S#{user => undefined, advanced => false});
+                {error, {switch_session, _} = Reason} -> failure(Reason, S);
                 {error, busy} -> restore_auth(erm_dm_auth:status(), S);
                 _ -> notice(S, error, <<"Sign-in is unavailable. Please try again.">>)
             end
@@ -196,7 +200,7 @@ selection_status(S = #{users := []}) ->
     notice(S, error, <<"No sign-in accounts are available. Contact your administrator.">>);
 selection_status(S = #{sessions := []}) ->
     notice(S, error, <<"No desktop sessions are configured. Contact your administrator.">>);
-selection_status(S = #{user := undefined}) -> notice(S, neutral, <<"Choose your account to sign in.">>);
+selection_status(S = #{user := undefined}) -> notice(S, neutral, <<"Choose your account to sign in or resume a desktop.">>);
 selection_status(S = #{session := undefined}) ->
     notice(S, neutral, <<"Choose a desktop session under Session & power.">>);
 selection_status(S) -> notice(S, ready, <<"Ready to sign in.">>).
@@ -211,6 +215,10 @@ authentication({idle, cancelled}, S) ->
 authentication({idle, Reason}, S) -> failure(Reason, S#{phase => idle});
 authentication(Reason, S) -> failure(Reason, S#{phase => failed}).
 
+failure({switch_session, desktop_already_open}, S) ->
+    notice(S, error, <<"This account already has an open desktop. Choose Switch user in its exit menu to make it available here.">>);
+failure({switch_session, _}, S) ->
+    notice(S, error, <<"Could not check or switch desktops. Please try again.">>);
 failure(auth_failed, S) ->
     notice(S, error, <<"Sign-in failed. Check your details and try again.">>);
 failure(_, S) -> notice(S, error, <<"Sign-in was interrupted. Please try again.">>).

@@ -11,7 +11,7 @@ APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
-HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/session-menu", "bin/term.sh",
+HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
                       "bin/focus-term.sh", "bin/focus-tag.sh", "bin/x11-env")
 
 
@@ -89,6 +89,22 @@ class LauncherTests(unittest.TestCase):
                 p = self.run_launcher(*args)
                 self.assertEqual(p.returncode, 64)
                 self.assertEqual(p.stdout, "")
+
+    def test_switch_commands_use_the_bundled_cli_without_starting_a_desktop(self):
+        for args in (("switch-targets",), ("switch-user",), ("switch-user", "c8")):
+            with self.subTest(args=args):
+                p = self.run_launcher(*args)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                invocation = p.stdout.splitlines()
+                self.assertEqual(invocation[invocation.index("-run"):],
+                                 ["-run", "erm_dm_switch", "cli", *args])
+        self.assertFalse((self.root / "owner.log").exists())
+
+    def test_switch_commands_reject_runtime_options_and_extra_arguments(self):
+        for args in (("switch-user", "-eval"), ("switch-user", "self"),
+                     ("switch-user", "c8", "c1"), ("switch-targets", "c8")):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_launcher(*args).returncode, 64)
 
     def test_public_and_symlink_runtime_rejected(self):
         runtime = self.root / "runtime/erm-dm"
@@ -192,7 +208,7 @@ class StagingTests(unittest.TestCase):
                         dirs_exist_ok=True)
         shutil.copy2(APP / "priv/bin/erm_tmux_server",
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
-        for name in ("erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py",
+        for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
                      "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
                      "erm_cli", "erm_cli_server", "erm_cli_apps"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()

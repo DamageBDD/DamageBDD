@@ -1,1 +1,2 @@
 u erm-greeter - "ERM login screen" /var/lib/erm-greeter /usr/bin/nologin
+u erm-greeter-alt - "ERM secondary login screen" /var/lib/erm-greeter-alt /usr/bin/nologin

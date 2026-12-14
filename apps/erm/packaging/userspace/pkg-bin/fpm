@@ -17,11 +17,13 @@ package_name=
 after_install=
 after_upgrade=no
 after_remove=no
+dependencies=' '
 value_for=
 for argument do
     if [ -n "$value_for" ]; then
         case "$value_for" in
             target) target=$argument ;;
+            depends) dependencies="$dependencies$argument " ;;
             package_name) package_name=$argument ;;
             after_install) after_install=$argument ;;
         esac
@@ -30,6 +32,8 @@ for argument do
     fi
     case "$argument" in
         --) break ;;
+        -d|--depends) value_for=depends ;;
+        --depends=*) dependencies="$dependencies${argument#*=} " ;;
         -t|--output-type) value_for=target ;;
         --output-type=*) target=${argument#*=} ;;
         -n|--name) value_for=package_name ;;
@@ -43,11 +47,30 @@ for argument do
         # These are the other value-bearing options emitted by rebar3_pkg.
         # Their values must not be mistaken for lifecycle/output options.
         -s|--input-type|-v|--version|-a|--architecture|-p|--package|\
-        --maintainer|--license|--url|--description|--depends|\
+        --maintainer|--license|--url|--description|\
         --before-install|--before-remove)
             value_for=ignore ;;
     esac
 done
+
+# Quick switching acknowledges the X11 keyboard/pointer grab through i3lock.
+# All native ERM packages use this package name on their respective distros.
+if [ "$package_name" = erm-user ]; then
+    case "$target" in
+        deb) xprop_package=x11-utils ;;
+        rpm) xprop_package=xprop ;;
+        pacman) xprop_package=xorg-xprop ;;
+        *) xprop_package= ;;
+    esac
+    if [ -n "$xprop_package" ]; then
+        for dependency in "$xprop_package" i3lock; do
+            case "$dependencies" in
+                *" $dependency "*) ;;
+                *) set -- --depends "$dependency" "$@" ;;
+            esac
+        done
+    fi
+fi
 
 if [ "$package_name" = erm-user ] && [ "$after_remove" = no ]; then
     # /usr/bin aliases are created by setup after conflict checks, not payload

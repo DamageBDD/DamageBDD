@@ -85,7 +85,7 @@ safe_destination() {
     done
 }
 for path in "$target" "$prefix/usr/bin" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
-    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
+    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/systemd/system" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
     "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"; do
     safe_destination "$path"
 done
@@ -110,6 +110,7 @@ check_command_link() {
 for name in erm erm-shell; do check_command_link "$name"; done
 for name in releases/start_erl.data share/erm-user/systemd/user/erm-user.service \
     share/erm-user/erm-autostart.desktop share/erm-user/erm-herbstluftwm.desktop \
+    share/erm-desktop/erm-greetd-switch.service share/erm-desktop/check-switch-vt.py share/erm-desktop/greetd-switch.toml \
     share/erm-desktop/greetd.toml share/erm-desktop/greetd-erm.conf \
     share/erm-desktop/greeter.config share/erm-desktop/session-host.config \
     share/erm-desktop/erm-session.target share/erm-desktop/erm-greeter.sysusers \
@@ -237,7 +238,7 @@ chmod -R go-w "$target"
 share=$target/share/erm-desktop
 user_share=$target/share/erm-user
 install -d -m 0755 "$prefix/usr/bin" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
-    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
+    "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/systemd/system" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
     "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"
 install_file() {
     safe_destination "$3"
@@ -260,6 +261,7 @@ install_config() {
 install_file 0755 "$share/erm_greeter" "$prefix/usr/lib/erm-greeter/bin/erm_greeter"
 install_file 0755 "$share/erm_session" "$prefix/usr/lib/erm-session/bin/erm_session"
 install_file 0644 "$user_share/systemd/user/erm-user.service" "$prefix/usr/lib/systemd/user/erm-user.service"
+install_file 0644 "$share/erm-greetd-switch.service" "$prefix/usr/lib/systemd/system/erm-greetd-switch.service"
 install_file 0644 "$share/erm-session.target" "$prefix/usr/lib/systemd/user/erm-session.target"
 install_file 0644 "$share/erm-greeter.sysusers" "$prefix/usr/lib/sysusers.d/erm-greeter.conf"
 install_file 0644 "$share/erm-greeter.tmpfiles" "$prefix/usr/lib/tmpfiles.d/erm-greeter.conf"

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -70,10 +71,11 @@ class SetupTests(unittest.TestCase):
             p.chmod(0o755)
         mappings = {
             "greetd.toml": PACKAGE / "greetd/config.toml",
+            "greetd-switch.toml": PACKAGE / "greetd/switch.toml",
             "greeter.config": PACKAGE / "sysconfig/greeter.config",
             "session-host.config": PACKAGE / "sysconfig/session-host.config",
         }
-        for name in ["greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
+        for name in ["check-switch-vt.py", "erm-greetd-switch.service", "greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
                      "erm-greeter.tmpfiles", "erm_greeter", "erm_session", "install.sh"]:
             mappings[name] = PACKAGE / "desktop" / name
         for name, source in mappings.items():
@@ -108,7 +110,8 @@ class SetupTests(unittest.TestCase):
         for name in ["opt/erm-user/bin/erm-setup", "usr/lib/systemd/user/erm-user.service",
                      "usr/lib/systemd/user/erm-session.target", "etc/xdg/autostart/erm-autostart.desktop",
                      "usr/share/xsessions/erm-herbstluftwm.desktop", "etc/erm/greeter.config",
-                     "etc/greetd/erm.toml", "usr/lib/sysusers.d/erm-greeter.conf"]:
+                     "etc/greetd/erm.toml", "usr/lib/systemd/system/erm-greetd-switch.service",
+                     "usr/lib/sysusers.d/erm-greeter.conf"]:
             self.assertTrue((self.root / name).is_file(), name)
         self.assertIn(["systemctl", "--root", str(self.root), "--global", "enable",
                        "erm-user.service"], self.calls())
@@ -116,6 +119,48 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(all(c[0] == "systemctl" for c in self.calls()), self.calls())
         self.assertNotIn("default.target", json.dumps(self.calls()))
         self.assertNotIn("--now", json.dumps(self.calls()))
+
+    def test_secondary_greeter_waits_on_separate_vt_until_selected(self):
+        self.install()
+        share = self.root / "opt/erm-user/share/erm-desktop"
+        self.assertIn("Wants=erm-greetd-switch.service", (share / "greetd-erm.conf").read_text())
+        unit = (self.root / "usr/lib/systemd/system/erm-greetd-switch.service").read_text()
+        self.assertIn("Conflicts=getty@tty8.service", unit)
+        self.assertIn("PartOf=greetd.service", unit)
+        self.assertIn("ExecCondition=/usr/bin/python3 -I /opt/erm-user/share/erm-desktop/check-switch-vt.py "
+                      "/etc/greetd/erm.toml /opt/erm-user/share/erm-desktop/greetd.toml", unit)
+        self.assertIn("ExecStart=greetd --config /opt/erm-user/share/erm-desktop/greetd-switch.toml", unit)
+        self.assertNotIn("[Install]", unit)
+        toml = (share / "greetd-switch.toml").read_text()
+        for field in ('vt = 8', 'switch = false', 'user = "erm-greeter-alt"'):
+            self.assertIn(field, toml)
+        for path in ("sysusers.d", "tmpfiles.d"):
+            self.assertIn("erm-greeter-alt", (self.root / "usr/lib" / path / "erm-greeter.conf").read_text())
+
+    def test_companion_validates_installed_primary_vt(self):
+        self.install()
+        primary = self.root / "etc/greetd/erm.toml"
+        share = self.root / "opt/erm-user/share/erm-desktop"
+        argv = [sys.executable, "-I", str(share / "check-switch-vt.py"), str(primary), str(share / "greetd.toml")]
+        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0)
+        for config, allowed in (("[terminal]\nvt=1 # reserved for ERM", sys.version_info >= (3, 11)),
+                                ("[terminal]\nvt=8", False), ("[terminal]\nvt='next'", False),
+                                ("[terminal]\nvt=true", False), ("[general]", False), ("[", False)):
+            with self.subTest(config=config):
+                primary.write_text(config)
+                self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0 if allowed else 1)
+        primary.unlink()
+        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 1)
+
+        # Exercise the installed script's conservative fallback on modern Python.
+        old_python = [sys.executable, "-I", "-c",
+                      "import runpy, sys; sys.modules['tomllib'] = None; "
+                      "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+                      *argv[2:]]
+        shutil.copyfile(share / "greetd.toml", primary)
+        self.assertEqual(subprocess.run(old_python, capture_output=True).returncode, 0)
+        primary.write_text("[terminal]\nvt=1")
+        self.assertEqual(subprocess.run(old_python, capture_output=True).returncode, 1)
 
     def test_installs_literal_cli_aliases_inside_offline_root(self):
         self.install()

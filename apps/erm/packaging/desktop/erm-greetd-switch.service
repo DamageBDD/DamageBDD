@@ -1,0 +1,16 @@
+[Unit]
+Description=ERM secondary login on tty8
+PartOf=greetd.service
+After=systemd-user-sessions.service getty@tty8.service
+Conflicts=getty@tty8.service
+
+[Service]
+# A simple executable name lets systemd find greetd in /usr/bin or /usr/sbin.
+ExecCondition=/usr/bin/python3 -I /opt/erm-user/share/erm-desktop/check-switch-vt.py /etc/greetd/erm.toml /opt/erm-user/share/erm-desktop/greetd.toml
+ExecStart=greetd --config /opt/erm-user/share/erm-desktop/greetd-switch.toml
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+TimeoutStopSec=30s
+KeyringMode=shared
+Restart=on-failure
+RestartSec=2

@@ -57,7 +57,7 @@ erm_prepare_quit_key() {
     setxkbmap "${args[@]}"
 }
 
-# Core. Both exit shortcuts choose Cancel, restart ERM, or quit the session.
+# Both exit shortcuts open the session menu.
 hc keybind "$Mod-Shift-q" spawn "$HLWM_BIN/session-menu"
 if erm_prepare_quit_key; then
     hc keybind Control-Mod1-BackSpace spawn "$HLWM_BIN/session-menu"

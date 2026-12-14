@@ -265,6 +265,10 @@ class InstalledSessionTests(unittest.TestCase):
                            "display=os.environ['DISPLAY'],authority=os.environ['XAUTHORITY'],"
                            "session=os.environ['ERM_SESSION_ID'])))\n")
         erlexec.chmod(0o755)
+        # The release preflight also checks that the bundled emulator is executable.
+        beam = erlexec.with_name("beam.smp")
+        beam.touch()
+        beam.chmod(0o755)
         localbin = self.home / ".local/bin"
         localbin.mkdir(parents=True)
         for name in ("xdpyinfo", "loginctl"):

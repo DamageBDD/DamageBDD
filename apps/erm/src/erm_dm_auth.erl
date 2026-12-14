@@ -51,16 +51,15 @@ handle_call({select_session, Id0}, _From, S = #state{phase = idle}) ->
 handle_call(login, _From, S = #state{phase = idle, user = U, session = Session}) when
     is_binary(U), is_binary(Session)
 ->
-    case start_helper(U, Session) of
-        {ok, Port} ->
-            {reply, {ok, authenticating}, S#state{
-                phase = authenticating,
-                port = Port,
-                started_at = erlang:monotonic_time(millisecond),
-                last_error = undefined
-            }};
-        Error ->
-            {reply, Error, S#state{last_error = sanitize(Error)}}
+    case erm_dm_switch:greeter_action(U) of
+        new_login -> authenticate(U, Session, S);
+        resumed ->
+            %% greetd still owns this greeter. Do not enter accepted or exit:
+            %% the other desktop's locker handles the returning user.
+            {reply, {ok, resumed}, S#state{user = undefined, last_error = undefined}};
+        {error, Reason} ->
+            Error = {switch_session, Reason},
+            {reply, {error, Error}, S#state{last_error = Error}}
     end;
 handle_call(login, _From, S = #state{phase = idle}) ->
     {reply, {error, selection_incomplete}, S};
@@ -72,6 +71,19 @@ handle_call(cancel, _From, S) ->
     {reply, ok, request_cancel(S)};
 handle_call(_, _, S) ->
     {reply, {error, unsupported_call}, S}.
+
+authenticate(User, Session, S) ->
+    case start_helper(User, Session) of
+        {ok, Port} ->
+            {reply, {ok, authenticating}, S#state{
+                phase = authenticating,
+                port = Port,
+                started_at = erlang:monotonic_time(millisecond),
+                last_error = undefined
+            }};
+        Error ->
+            {reply, Error, S#state{last_error = sanitize(Error)}}
+    end.
 
 handle_cast(_, S) -> {noreply, S}.
 

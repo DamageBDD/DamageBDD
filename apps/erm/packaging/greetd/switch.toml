@@ -1,0 +1,12 @@
+[general]
+source_profile = false
+runfile = "/run/erm-greetd-switch.run"
+
+[terminal]
+vt = 8
+# Wait for an explicit switch. Starting the companion must not take the seat.
+switch = false
+
+[default_session]
+command = "/usr/lib/erm-greeter/bin/erm_greeter foreground"
+user = "erm-greeter-alt"

@@ -16,10 +16,13 @@ lifecycle_test_() ->
         {"restarting user ERM leaves Xorg and the WM running", fun restart_user/0},
         {"GREETD session selection is resolved through the catalog", fun selected_session/0},
         {"greeter disclosure preserves the selected desktop", fun ui_selection/0},
+        {"resuming a parked user leaves a reusable greeter without starting PAM", fun ui_resume/0},
+        {"an occupied or unverifiable desktop blocks PAM and permits retry", fun ui_switch_blocked/0},
         {"native prompt and cancellation update the available greeter actions", fun ui_cancel/0},
         {"a failed sign-in can be retried from the greeter", fun ui_retry_denied/0},
         {"a helper exit without a protocol status permits another sign-in", fun ui_retry_interrupted/0},
         {"cancellation waits for native acknowledgement before allowing retry", fun auth_cancel/0},
+        {"a second VT starts a distinct greeter while the first Xorg remains alive", fun companion_display/0},
         {"Xauthority rejects a shared or symlinked runtime directory", fun invalid_runtime/0},
         {"operation timeouts use a total deadline", fun total_timeout/0},
         {"a stalled signal helper cannot recursively spawn more helpers", fun signal_timeout/0},
@@ -223,6 +226,32 @@ ui_selection() ->
         ?assertEqual(true, gtkgs:read(dm_login, enable))
     end).
 
+ui_resume() ->
+    with_greeter("parked", fun(UI) ->
+        select_and_login(UI),
+        ?assertMatch(#{phase := idle, helper_alive := false, user := undefined}, erm_dm_auth:status()),
+        ?assertEqual(-1, gtkgs:read(dm_users, selected_index)),
+        ?assertEqual(false, gtkgs:read(dm_login, enable)),
+        ?assertEqual(false, gtkgs:read(dm_cancel, map)),
+        ok = file:write_file(path("mode"), "ready"),
+        select_and_login(UI),
+        wait_ui(fun() -> gtkgs:read(dm_cancel, map) =:= true end)
+    end).
+
+ui_switch_blocked() ->
+    lists:foreach(fun({Mode, Message}) ->
+        with_greeter(Mode, fun(UI) ->
+            select_and_login(UI),
+            ?assertEqual(Message, widget_text(dm_status)),
+            ?assertEqual(true, gtkgs:read(dm_login, enable)),
+            ?assertMatch(#{phase := idle, helper_alive := false}, erm_dm_auth:status()),
+            ok = file:write_file(path("mode"), "ready"),
+            ui_event(UI, dm_login, click, []),
+            wait_ui(fun() -> gtkgs:read(dm_cancel, map) =:= true end)
+        end)
+    end, [{"already-open", <<"This account already has an open desktop. Choose Switch user in its exit menu to make it available here.">>},
+          {"seat-error", <<"Could not check or switch desktops. Please try again.">>}]).
+
 ui_cancel() ->
     with_greeter("ready", fun(UI) ->
         select_and_login(UI),
@@ -294,6 +323,26 @@ with_greeter(Mode, Fun) ->
             stop(UI), stop(Auth), stop(Catalog)
         end
     end).
+
+companion_display() ->
+    with_case("ready", fun() ->
+        os:putenv("XDG_VTNR", "1"),
+        {ok, Primary} = erm_dm_xorg:start_user_display(),
+        try
+            os:putenv("XDG_VTNR", "8"),
+            {ok, Companion} = erm_dm_xorg:start_greeter_display(),
+            try
+                ?assertNotEqual(maps:get(display, Primary), maps:get(display, Companion)),
+                ?assertNotEqual(maps:get(xauthority, Primary), maps:get(xauthority, Companion))
+            after stop_display(Companion) end,
+            ?assert(is_list(erlang:port_info(maps:get(port, Primary)))),
+            ?assert(filelib:is_file(maps:get(xauthority, Primary)))
+        after stop_display(Primary) end
+    end).
+
+stop_display(#{port := P, xauthority := XA}) ->
+    erm_dm_ops:stop_port(P),
+    erm_dm_xorg:cleanup(XA).
 
 invalid_runtime() ->
     with_case("ready", fun() ->

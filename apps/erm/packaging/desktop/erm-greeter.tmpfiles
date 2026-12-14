@@ -1,1 +1,2 @@
 d /var/lib/erm-greeter 0700 erm-greeter erm-greeter -
+d /var/lib/erm-greeter-alt 0700 erm-greeter-alt erm-greeter-alt -

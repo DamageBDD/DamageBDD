@@ -23,6 +23,14 @@ import json, os, pathlib, sys, time
 name = pathlib.Path(sys.argv[0]).name
 with open(os.environ['ERM_MENU_TEST_LOG'], 'a') as stream:
     stream.write(json.dumps([name, *sys.argv[1:]]) + '\n')
+if name == 'erm-desktop':
+    if sys.argv[1:] == ['switch-targets']:
+        print(os.environ.get('ERM_MENU_TEST_TARGETS', ''))
+        raise SystemExit(int(os.environ.get('ERM_MENU_TEST_LIST_EXIT', '0')))
+    if sys.argv[1] == 'switch-user':
+        print('Switch failed because the source session could not be locked.', file=sys.stderr)
+        raise SystemExit(int(os.environ.get('ERM_MENU_TEST_ACTION_EXIT', '0')))
+    raise SystemExit(64)
 if name == 'rofi':
     pathlib.Path(os.environ['ERM_MENU_TEST_STDIN']).write_text(sys.stdin.read())
     marker = os.environ.get('ERM_MENU_TEST_WAIT')
@@ -59,6 +67,9 @@ class SessionMenuTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.bin = self.root / "commands with spaces"
         self.bin.mkdir()
+        self.menu = self.bin / "erm-session-menu"
+        shutil.copyfile(SOURCE, self.menu)
+        self.command("erm-desktop")
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
         self.log = self.root / "commands.jsonl"
@@ -75,34 +86,38 @@ class SessionMenuTests(unittest.TestCase):
         path.chmod(0o755)
 
     def run_menu(self, *args):
-        return subprocess.run([sys.executable, str(SOURCE), *args], env=self.env,
+        return subprocess.run([sys.executable, str(self.menu), *args], env=self.env,
                               capture_output=True, text=True, timeout=10)
 
     def records(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
 
     def actions(self):
-        return [row for row in self.records() if row[0] in ("systemctl", "herbstclient")]
+        return [row for row in self.records() if row[0] in ("systemctl", "herbstclient")
+                or row[:2] == ["erm-desktop", "switch-user"]]
+
+    def dialog(self, name):
+        return next(row for row in self.records() if row[0] == name)
 
     def test_rofi_restart_requests_only_the_fixed_user_runtime(self):
-        self.command("rofi")
-        self.env["ERM_MENU_TEST_CHOICE"] = "1"
-        result = self.run_menu()
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual([["systemctl", "--user", "--no-block", "restart", "erm-user.service"]], self.actions())
-        rofi = self.records()[0]
-        self.assertIn("-no-custom", rofi)
-        self.assertEqual("0", rofi[rofi.index("-selected-row") + 1])
-        self.assertEqual("Cancel\nRestart ERM\nQuit session\n", self.stdin.read_text())
-        self.assertIn("restart requested", result.stderr)
-
-    def test_rofi_quit_requests_cleanup_through_window_manager_exit(self):
         self.command("rofi")
         self.env["ERM_MENU_TEST_CHOICE"] = "2"
         result = self.run_menu()
         self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual([["systemctl", "--user", "--no-block", "restart", "erm-user.service"]], self.actions())
+        rofi = self.dialog("rofi")
+        self.assertIn("-no-custom", rofi)
+        self.assertEqual("0", rofi[rofi.index("-selected-row") + 1])
+        self.assertEqual("Cancel\nSwitch user\nRestart ERM\nQuit session\n", self.stdin.read_text())
+        self.assertIn("restart requested", result.stderr)
+
+    def test_rofi_quit_requests_cleanup_through_window_manager_exit(self):
+        self.command("rofi")
+        self.env["ERM_MENU_TEST_CHOICE"] = "3"
+        result = self.run_menu()
+        self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual([["herbstclient", "quit"]], self.actions())
-        dialog = self.records()[0]
+        dialog = self.dialog("rofi")
         explanation = dialog[dialog.index("-mesg") + 1]
         self.assertIn("Restart ERM keeps this desktop open.", explanation)
         self.assertIn("all its graphical apps", explanation)
@@ -118,9 +133,50 @@ class SessionMenuTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual([], self.actions())
 
+    def test_rofi_switch_keeps_desktop_and_passes_selected_session_id(self):
+        self.command("rofi")
+        self.env.update(ERM_MENU_TEST_TARGETS="c17\tbob\n-option\tmallory\nc18\tname,buttons:20\nc19\tamy",
+                        ERM_MENU_TEST_CHOICE="3")
+        result = self.run_menu()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["Cancel", "Switch user", "Switch to bob", "Switch to amy",
+                          "Restart ERM", "Quit session"], self.stdin.read_text().splitlines())
+        self.assertEqual([["erm-desktop", "switch-user", "c19"]], self.actions())
+
+    def test_generic_switch_still_available_on_failed_discovery(self):
+        self.command("rofi")
+        self.env.update(ERM_MENU_TEST_TARGETS="c3\talice", ERM_MENU_TEST_LIST_EXIT="1", ERM_MENU_TEST_CHOICE="1")
+        result = self.run_menu()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("alice", self.stdin.read_text())
+        self.assertEqual([["erm-desktop", "switch-user"]], self.actions())
+
+    def test_xmessage_named_switch_failure_reports_reason_without_logout(self):
+        self.command("xmessage")
+        self.env.update(ERM_MENU_TEST_TARGETS="c12\talice", ERM_MENU_TEST_DIALOG_EXIT="40",
+                        ERM_MENU_TEST_ACTION_EXIT="1")
+        result = self.run_menu()
+        self.assertEqual(1, result.returncode)
+        self.assertEqual([["erm-desktop", "switch-user", "c12"]], self.actions())
+        self.assertIn("source session could not be locked", result.stderr)
+        dialog = self.dialog("xmessage")
+        self.assertIn("Switch to alice:40", dialog[dialog.index("-buttons") + 1])
+
+    def test_xterm_validates_switch_target_against_presented_choices(self):
+        self.command("xterm")
+        self.env["ERM_MENU_TEST_TARGETS"] = "c12\talice"
+        for word, expected in [("switch", [["erm-desktop", "switch-user"]]),
+                               ("switch:c12", [["erm-desktop", "switch-user", "c12"]]), ("switch:c99", [])]:
+            with self.subTest(word=word):
+                self.log.unlink(missing_ok=True)
+                self.env["ERM_MENU_TEST_TTY_RESULT"] = word + "\n"
+                result = self.run_menu()
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(expected, self.actions())
+
     def test_xmessage_restart_quit_cancel_and_errors(self):
         self.command("xmessage")
-        for status, expected in [("0", []), ("1", []), ("99", []),
+        for status, expected in [("0", []), ("1", []), ("99", []), ("30", [["erm-desktop", "switch-user"]]),
                                  ("10", [["systemctl", "--user", "--no-block", "restart", "erm-user.service"]]),
                                  ("20", [["herbstclient", "quit"]])]:
             with self.subTest(status=status):
@@ -129,7 +185,7 @@ class SessionMenuTests(unittest.TestCase):
                 result = self.run_menu()
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(expected, self.actions())
-                call = self.records()[0]
+                call = self.dialog("xmessage")
                 self.assertEqual("Cancel", call[call.index("-default") + 1])
                 self.assertIn("\\n<Key>Escape: exit(0)", call[call.index("-xrm") + 1])
 
@@ -140,7 +196,7 @@ class SessionMenuTests(unittest.TestCase):
         self.command("xmessage")
         result = self.run_menu()
         self.assertEqual(0, result.returncode, result.stderr)
-        call = self.records()[0]
+        call = self.dialog("xmessage")
         resource = call[call.index("-xrm") + 1]
         lib = ctypes.CDLL(library)
 
@@ -170,7 +226,7 @@ class SessionMenuTests(unittest.TestCase):
         result = self.run_menu()
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual([["systemctl", "--user", "--no-block", "restart", "erm-user.service"]], self.actions())
-        call = self.records()[0]
+        call = self.dialog("xterm")
         choice_path = Path(call[call.index("--tty-prompt") + 1])
         self.assertFalse(choice_path.parent.exists())
         self.assertEqual([], list((self.runtime / "erm-session-menu").glob("prompt-*")))
@@ -187,7 +243,7 @@ class SessionMenuTests(unittest.TestCase):
 
     def test_failed_restart_reports_failure_without_quit_fallback(self):
         self.command("rofi")
-        self.env.update(ERM_MENU_TEST_CHOICE="1", ERM_MENU_TEST_ACTION_EXIT="5")
+        self.env.update(ERM_MENU_TEST_CHOICE="2", ERM_MENU_TEST_ACTION_EXIT="5")
         result = self.run_menu()
         self.assertEqual(1, result.returncode)
         self.assertEqual([["systemctl", "--user", "--no-block", "restart", "erm-user.service"]], self.actions())
@@ -196,7 +252,7 @@ class SessionMenuTests(unittest.TestCase):
 
     def test_failed_quit_does_not_restart_or_terminate_login(self):
         self.command("rofi")
-        self.env.update(ERM_MENU_TEST_CHOICE="2", ERM_MENU_TEST_ACTION_EXIT="5")
+        self.env.update(ERM_MENU_TEST_CHOICE="3", ERM_MENU_TEST_ACTION_EXIT="5")
         result = self.run_menu()
         self.assertEqual(1, result.returncode)
         self.assertEqual([["herbstclient", "quit"]], self.actions())
@@ -204,7 +260,7 @@ class SessionMenuTests(unittest.TestCase):
     def test_failed_notification_falls_back_to_visible_error_dialog(self):
         self.command("rofi")
         self.command("xmessage")
-        self.env.update(ERM_MENU_TEST_CHOICE="1", ERM_MENU_TEST_ACTION_EXIT="5", ERM_MENU_TEST_NOTIFY_EXIT="1")
+        self.env.update(ERM_MENU_TEST_CHOICE="2", ERM_MENU_TEST_ACTION_EXIT="5", ERM_MENU_TEST_NOTIFY_EXIT="1")
         result = self.run_menu()
         self.assertEqual(1, result.returncode)
         self.assertEqual([["systemctl", "--user", "--no-block", "restart", "erm-user.service"]], self.actions())
@@ -230,7 +286,7 @@ class SessionMenuTests(unittest.TestCase):
 
     def test_unsafe_runtime_and_lock_symlink_fail_without_actions(self):
         self.command("rofi")
-        self.env["ERM_MENU_TEST_CHOICE"] = "2"
+        self.env["ERM_MENU_TEST_CHOICE"] = "3"
         self.runtime.chmod(0o777)
         result = self.run_menu()
         self.assertNotEqual(0, result.returncode)
@@ -250,8 +306,8 @@ class SessionMenuTests(unittest.TestCase):
     def test_repeated_keypresses_share_one_prompt_and_one_action(self):
         self.command("rofi")
         release = self.root / "release-prompt"
-        self.env.update(ERM_MENU_TEST_WAIT=str(release), ERM_MENU_TEST_CHOICE="1")
-        process = subprocess.Popen([sys.executable, str(SOURCE)], env=self.env,
+        self.env.update(ERM_MENU_TEST_WAIT=str(release), ERM_MENU_TEST_CHOICE="2")
+        process = subprocess.Popen([sys.executable, str(self.menu)], env=self.env,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    start_new_session=True)
         try:
@@ -275,13 +331,14 @@ class SessionMenuTests(unittest.TestCase):
 
     def test_real_terminal_child_handles_enter_escape_restart_and_quit(self):
         for key, expected in [(b"\r", "cancel\n"), (b"\x1b", "cancel\n"),
-                              (b"r", "restart\n"), (b"Q", "quit\n"), (b"x", "cancel\n")]:
+                              (b"r", "restart\n"), (b"Q", "quit\n"), (b"x", "cancel\n"),
+                              (b"s", "switch\n"), (b"1", "switch:c17\n"), (b"2", "cancel\n")]:
             with self.subTest(key=key):
                 choice = self.runtime / "tty-choice"
                 choice.write_text("")
                 choice.chmod(0o600)
                 master, slave = pty.openpty()
-                process = subprocess.Popen([sys.executable, str(SOURCE), "--tty-prompt", str(choice)],
+                process = subprocess.Popen([sys.executable, str(self.menu), "--tty-prompt", str(choice), "c17\tbob"],
                                            env=self.env, stdin=slave, stdout=slave, stderr=slave)
                 try:
                     deadline = time.monotonic() + 5

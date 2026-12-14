@@ -5,12 +5,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/vt.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -111,7 +114,30 @@ static int tty_number(unsigned *vt) {
     if (env && (!number(env, 63, &given) || !given)) return 0;
     if (actual && given && actual != given) return 0;
     *vt = actual ? actual : given;
+    if (actual) {
+        /* A desktop can close on a parked VT. Wait here before its replacement
+         * greeter starts Xorg, which would otherwise take the foreground. */
+        while (ioctl(STDIN_FILENO, VT_WAITACTIVE, (unsigned long)actual) < 0) {
+            if (errno != EINTR || stopping) return 0;
+        }
+    }
     return *vt != 0;
+}
+/* ERM publishes one graphical environment into the systemd manager per UID.
+ * Hold the private launch directory until both BEAM and Xorg are reaped. No
+ * lockfile deletion race, stale PID, or inherited lock in desktop children. */
+static int lock_desktop(void) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char path[PATH_MAX];
+    if (!private_path(runtime, S_IFDIR) ||
+        snprintf(path, sizeof(path), "%s/erm-dm", runtime) >= (int)sizeof(path) ||
+        !private_path(path, S_IFDIR)) return -1;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 static int listener(char *dir, size_t dir_size, char *path, size_t path_size) {
     const char *runtime = getenv("XDG_RUNTIME_DIR");
@@ -154,7 +180,7 @@ static pid_t start_xorg(const char *exe, const struct request *r, int *output) {
         (void)unsetenv("ERM_DM_DESKTOP_HOME");
         snprintf(display, sizeof(display), ":%u", r->display);
         snprintf(vt, sizeof(vt), "vt%u", r->vt);
-        execl(exe, exe, display, "-auth", r->authority, "-nolisten", "tcp", "-keeptty", vt,
+        execl(exe, exe, display, "-auth", r->authority, "-nolisten", "tcp", "-keeptty", "-novtswitch", vt,
               (char *)NULL);
         _exit(127);
     }
@@ -181,6 +207,8 @@ static int host(const char *xorg, char **command) {
         return fail("host executables must be absolute executable paths");
     if (!desktop_home_ok(getenv("ERM_DM_DESKTOP_HOME"))) return fail("invalid desktop home");
     if (!tty_number(&vt)) return fail("an inherited controlling terminal and valid VT are required");
+    int desktop_fd = lock_desktop();
+    if (desktop_fd < 0) return fail("cannot claim this account's ERM desktop (already running or invalid runtime)");
     umask(077);
     listener_fd = listener(dir, sizeof(dir), path, sizeof(path));
     if (listener_fd < 0) { fail("cannot create private tty socket"); goto done; }
@@ -244,6 +272,7 @@ done:
     if (listener_fd >= 0) close(listener_fd);
     if (*path) (void)unlink(path);
     if (*dir) (void)rmdir(dir);
+    close(desktop_fd);
     return status_code(beam_status);
 }
 static int xorg_client(const char *display, const char *authority, const char *vt_text) {
