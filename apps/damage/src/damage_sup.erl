@@ -52,6 +52,7 @@ damage_jabber_base_init([]) ->
 
     Core =
         [
+            damage_http_listener:child_spec(),
             damage_ntfy_sup:child_spec(),
             #{
                 id => damage_settings,

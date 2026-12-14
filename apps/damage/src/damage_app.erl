@@ -38,6 +38,7 @@ start(_StartType, _StartArgs) ->
             ok = file:set_cwd(Cwd)
     end,
     ok = damage_settings:bootstrap(),
+    damage_http_listener:reset(),
     damage_sup:start_link().
 
 get_trails() ->
@@ -125,7 +126,36 @@ get_trails() ->
     trails:single_host_compile(Trails).
 
 -spec start_phase(atom(), application:start_type(), []) -> ok | {error, term()}.
-start_phase(start_vanillae, _StartType, []) ->
+start_phase(Phase, StartType, Args) ->
+    try run_start_phase(Phase, StartType, Args) of
+        ok -> ok;
+        Error ->
+            stop_failed_start(),
+            Error
+    catch
+        Class:Reason:Stack ->
+            stop_failed_start(),
+            erlang:raise(Class, Reason, Stack)
+    end.
+
+%% OTP unlinks the top supervisor when a start phase fails. Stop the tree
+%% we started so an immediate retry can acquire the port and start its children.
+stop_failed_start() ->
+    case whereis(damage_sup) of
+        undefined -> ok;
+        Sup ->
+            case process_info(Sup, parent) of
+                {parent, Parent} when Parent =:= self() ->
+                    try gen_server:stop(Sup)
+                    catch
+                        exit:noproc -> ok
+                    end,
+                    damage_http_listener:reset();
+                _ -> ok
+            end
+    end.
+
+run_start_phase(start_vanillae, _StartType, []) ->
     ?LOG_INFO("Starting vanillae."),
 
     lists:foreach(
@@ -168,7 +198,7 @@ start_phase(start_vanillae, _StartType, []) ->
     end,
 
     ok;
-start_phase(start_trails_http, _StartType, []) ->
+run_start_phase(start_trails_http, _StartType, []) ->
     ?LOG_INFO("Starting Damage."),
     {ok, _} = application:ensure_all_started(yamerl),
     {ok, _} = application:ensure_all_started(prometheus_cowboy),
@@ -178,39 +208,19 @@ start_phase(start_trails_http, _StartType, []) ->
     {ok, _} = application:ensure_all_started(gproc),
     {ok, _} = application:ensure_all_started(ssh),
     ok = damage_nwc_balance_cache:start(),
-    {ok, _} =
-        gen_smtp_server:start(
-            damage_smtp_server,
-            [
-                {
-                    sessionoptions,
-                    [{allow_bare_newlines, fix}, {callbackoptions, [{parse, true}]}]
-                }
-            ]
-        ),
+    SmtpOptions = [
+        {sessionoptions, [{allow_bare_newlines, fix}, {callbackoptions, [{parse, true}]}]}
+    ],
+    Smtp = gen_smtp_server:child_spec(gen_smtp_server, damage_smtp_server, SmtpOptions),
+    {ok, _} = supervisor:start_child(damage_sup, Smtp),
     Dispatch = get_trails(),
-    WsPort = application:get_env(damage, port, 4888),
-    WsIp = application:get_env(damage, ip, {127, 0, 0, 1}),
-    {ok, _} =
-        cowboy:start_clear(
-            http,
-            [{ip, WsIp}, {port, WsPort}],
-            #{
-                env => #{dispatch => Dispatch},
-                metrics_callback => fun prometheus_cowboy2_instrumenter:observe/1,
-                stream_handlers =>
-                    [cowboy_telemetry_h, cowboy_metrics_h, cowboy_stream_h],
-                middlewares => [cowboy_router, throttling_middleware, cowboy_handler],
-                idle_timeout => 90_000_000,
-                request_timeout => 90_000_000
-            }
-        ),
     damage_metrics:init(),
+    ok = damage_http_listener:activate(Dispatch),
     ?LOG_INFO("Started cowboy.");
-start_phase(damage, _StartType, []) ->
+run_start_phase(damage, _StartType, []) ->
     _ = maybe_load_schedules(),
     ?LOG_INFO("Started Damage.");
-start_phase(register_node, _StartType, []) ->
+run_start_phase(register_node, _StartType, []) ->
     ?LOG_INFO("registering node."),
     case ensure_distribution() of
         {ok, NodeName, NameDomain, StartState} ->
@@ -224,9 +234,9 @@ start_phase(register_node, _StartType, []) ->
     end;
 %% Keep the existing phase name until damage.app.src is migrated as well.
 %% No Sync dependency or Sync code is used by either phase.
-start_phase(start_sync, StartType, []) ->
-    start_phase(start_code_reload, StartType, []);
-start_phase(start_code_reload, _StartType, []) ->
+run_start_phase(start_sync, StartType, []) ->
+    run_start_phase(start_code_reload, StartType, []);
+run_start_phase(start_code_reload, _StartType, []) ->
     case damage_reload:start() of
         {ok, disabled} ->
             ?LOG_INFO("Node-local code reload disabled.");
@@ -236,19 +246,17 @@ start_phase(start_code_reload, _StartType, []) ->
             ?LOG_WARNING("Code reload not started: ~p (node startup continues)", [Reason])
     end,
     ok;
-start_phase(init_chain, _StartType, []) ->
+run_start_phase(init_chain, _StartType, []) ->
     _ = maybe_bootstrap_node_contracts(),
     ok;
 %% --- Essentials setup phase (parity with setup.sh) --------------------------
-start_phase(setup_essentials, _StartType, []) ->
+run_start_phase(setup_essentials, _StartType, []) ->
     ?LOG_INFO("setup_essentials: scheduling async setup."),
     spawn(fun ensure_lightpanda_asset/0),
     ok.
 
 stop(_State) ->
-    ok = cowboy:stop_listener(http),
-    application:stop(gun),
-    ok.
+    damage_http_listener:reset().
 
 %% internal functions
 

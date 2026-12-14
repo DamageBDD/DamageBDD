@@ -1,9 +1,11 @@
 """Real Erlang/yamerl integration with a recording, non-executing tmux peer."""
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import tempfile
@@ -291,6 +293,67 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual([w["name"] for w in inner[:2]], ["zbuild", "aedit"])
         self.assertEqual(inner[0]["command"], ["printf flat-build"])
         self.assertEqual(inner[1]["command"], ["printf flat-editor"])
+
+    def test_damage_guard_applies_to_new_sessions_and_windows_only_in_damage_checkout(self):
+        marker = self.work / "apps/damage/src/damage.app.src"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        # The isolated fixture compiles modules outside an OTP application tree.
+        # Give the real helper its normal code:priv_dir(erm) location.
+        app = self.root / "lib/erm-1"
+        (app / "ebin").mkdir(parents=True)
+        (app / "priv").symlink_to(Path(__file__).resolve().parents[2] / "priv")
+        self.yaml.write_text(
+            "windows:\n  main:\n    windows:\n"
+            f"      first:\n        start_directory: {json.dumps(str(self.work))}\n"
+            "        shell_command: rebar3 shell\n"
+            f"      second:\n        start_directory: {json.dumps(str(self.work))}\n"
+            "        shell_command: rebar3 shell\n"
+            f"      other:\n        start_directory: {json.dumps(str(self.home))}\n"
+            "        shell_command: rebar3 shell\n")
+        self.erlang('true=code:add_patha(' + term(app / "ebin") + '), '
+                    '{ok,_}=tmux_py:initialize(' + term(self.options) + ')')
+        first, second, other = self.sessions("outer")["main"]["windows"][:3]
+        self.assertIn("erm_damage_shell", first["command"][0])
+        self.assertEqual(first["command"], second["command"])
+        self.assertEqual(["rebar3 shell"], other["command"])
+
+    def test_damage_pane_skips_busy_endpoint_and_concurrent_launch(self):
+        helper = Path(__file__).resolve().parents[2] / "priv/bin/erm_damage_shell"
+        rebar = self.root / "rebar3"
+        rebar.write_text('#!/bin/sh\nprintf "rebar %s\\n" "$*"\n')
+        rebar.chmod(0o755)
+        (self.work / "config").mkdir()
+        (self.work / "config/sys.config").write_text('["config/endpoint"].\n')
+        # Reserve a private EPMD port without starting a daemon, even on a
+        # developer machine already running a Damage node.
+        with socket.socket() as epmd, socket.socket() as listener:
+            epmd.bind(("127.0.0.1", 0))
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            (self.work / "config/endpoint.config").write_text(f"[{{damage,[{{port,{port}}}]}}].\n")
+            env = dict(self.env, PATH=str(self.root) + os.pathsep + self.env["PATH"],
+                       SHELL="/bin/true", ERL_EPMD_PORT=str(epmd.getsockname()[1]))
+
+            def launch():
+                result = subprocess.run(["sh", str(helper)], cwd=self.work, env=env,
+                                        text=True, capture_output=True, timeout=10, check=True)
+                return result.stdout, result.stderr
+
+            stdout, stderr = launch()
+            self.assertEqual(stdout, "")
+            self.assertIn("occupied", stderr)
+            listener.close()
+            self.assertEqual(launch()[0], "rebar shell\n")
+            directory = os.open(self.work, os.O_RDONLY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                stdout, stderr = launch()
+                self.assertEqual(stdout, "")
+                self.assertIn("checkout launch lock", stderr)
+            finally:
+                os.close(directory)
 
     def test_uploaded_tmuxpy_layout_uses_only_selected_outer_sessions(self):
         supplied = Path(__file__).resolve().parents[2] / "priv/tmux/configs/tmuxpy-supplied.example.yml"

@@ -1,0 +1,26 @@
+#!/bin/sh
+# The pane starts in the Damage checkout. Keep a terminal available when a
+# separate service, manual shell or another ERM pane already owns the target.
+set -eu
+
+terminal() {
+    printf '%s\n' "$1" >&2
+    exec 9<&-
+    exec "${SHELL:-/bin/sh}" -i
+}
+
+# Hold the lock in this parent while rebar runs. No stale pidfile, and no
+# inherited lock in services started from the rebar shell.
+exec 9<.
+flock -n 9 || terminal 'ERM skipped Damage startup: unable to acquire the checkout launch lock.'
+
+# Probe in a separate non-distributed VM. Do not start Damage, install the
+# checkout's logger configuration, or require the running node's cookie.
+if escript "$(dirname "$0")/erm_damage_probe.escript" 9<&-; then
+    rebar3 shell 9<&-
+else
+    case $? in
+        10) terminal 'ERM skipped Damage startup.' ;;
+        *) terminal 'ERM skipped Damage startup: could not check the local node or HTTP endpoint.' ;;
+    esac
+fi

@@ -288,6 +288,12 @@ windows:
         shell_command: "tail -F /var/log/damage/debug.log"
 ```
 
+When a pane runs `rebar3 shell` in a DamageBDD checkout, ERM first checks
+for a local `damage` or `damagebdd` node and tests the HTTP endpoint from
+`config/sys.config`. An active node or an occupied endpoint opens an interactive
+shell in the checkout and prints the reason. A checkout lock covers simultaneous
+pane launches while the first rebar shell is still compiling.
+
 With `sessions => ["term1"]`, this creates outer session `term1`, with windows
 `dev` and `damage`. Its `damage` window attaches to inner session `damage`, which
 contains `shell` and `logs`. `damage` is not also launched as another outer
