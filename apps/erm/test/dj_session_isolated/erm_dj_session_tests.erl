@@ -8,7 +8,7 @@ session_test_()->
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
-        fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_cancel/0,fun microphone_levels/0,
+        fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_failure_keeps_the_mix/0,fun voice_cancel/0,fun microphone_levels/0,
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
         fun keep_open_eof_advances/0,fun skip_during_keep_open_pause/0,fun skip_from_paused/0,
         fun external_pause_during_selection_completion/0,fun pause_probe_timeout/0,fun superseded_pause_probe/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
@@ -200,6 +200,16 @@ playback_error_no_loop()->
 explicit_voice()->
     ?assertEqual(0,count(captures)),ok=erm_dj_session:listen(),wait_idle(),
     ?assertEqual(1,count(captures)),?assertEqual(1,count(plays)).
+voice_failure_keeps_the_mix()->
+    catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
+    Reason={whisper_model_not_found,"/missing/model.bin"},
+    erm_dj_session_fixture:set(voice_failure,Reason),
+    ok=erm_dj_session:listen(),wait_idle(),
+    S=erm_dj_session:status(),
+    ?assertMatch(#{last_error:=Reason,enabled:=true,current:=#{id:=<<"one">>},queue:=[#{id:=<<"two">>}|_]},S),
+    ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"Voice settings">>)),
+    ended(count(entry),<<"eof">>),wait(fun()->count(plays)=:=2 end),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()).
 voice_cancel()->
     erm_dj_session_fixture:set(voice_delay,1000),ok=erm_dj_session:listen(),
     wait(fun()->count(captures)=:=1 end),ok=erm_dj_session:cancel_listen(),

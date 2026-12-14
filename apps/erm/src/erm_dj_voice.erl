@@ -9,8 +9,8 @@ capture(Input, Notify) when is_map(Input), is_function(Notify, 1) ->
     try
         {ok, O} = configuration(Input),
         check_cancel(),
-        with_directory(O, fun(Dir) ->
-            case record(O, Notify, maps:get(mic_level_fun, Input, undefined)) of
+        with_directory(O, fun(Dir, Owner) ->
+            case record(Owner, O, Notify, maps:get(mic_level_fun, Input, undefined)) of
                 {ok, PCM} ->
                     check_cancel(),
                     case has_audio(PCM) of
@@ -19,65 +19,70 @@ capture(Input, Notify) when is_map(Input), is_function(Notify, 1) ->
                             Wav = filename:join(Dir, "request.wav"),
                             ok = private_write(Wav, [wav_header(byte_size(PCM)), PCM]),
                             Notify(transcribing),
-                            transcribe(Wav, Dir, O)
+                            transcribe(Owner, Wav, Dir, O)
                     end;
                 Error -> Error
             end
         end)
     catch
         throw:cancelled -> {error, cancelled};
+        throw:{microphone, Why} -> {error, Why};
+        throw:{tool_open, Kind, Why} -> {error, {tool_open, Kind, Why}};
         error:{badmatch, {error, Reason}} -> {error, Reason};
         Class:Reason -> {error, {voice_request_failed, Class, Reason}}
     end;
 capture(_, _) -> {error, invalid_voice_options}.
 
-%% The operator's explicit DJ voice settings win over the shared local model.
-%% No downloads, remote transcription or microphone access occur here.
+%% Talk transcribes arbitrary requests with local Whisper, independently of
+%% the listener selected for hands-free commands.
+%% Checking availability never opens the microphone or enables wake listening.
 configuration(Input) ->
     try
         Trigger = as_map(application:get_env(erm, whisper_trigger, #{})),
         Native = maps:merge(as_map(maps:get(native, Trigger, #{})), native_settings()),
         Notes = as_map(application:get_env(erm, voice_notes, #{})),
-        Shared = #{arecord => maps:get(arecord, Native, executable("arecord", "/usr/bin/arecord")),
-            input_device => maps:get(device, Native, "default"),
-            whisper_cli => executable("whisper-cli", "/opt/whisper.cpp/build/bin/whisper-cli"),
-            whisper_model => maps:get(whisper_model, Native, ""),
-            language => maps:get(language, Native, "auto"),
-            recording_ms => 8000, transcription_timeout_ms => 30000,
-            temporary_directory => filename:basedir(user_cache, "erm/dj-voice")},
         Keys = [arecord, input_device, whisper_cli, whisper_model, language,
                 recording_ms, transcription_timeout_ms, temporary_directory],
         Overrides = maps:merge(maps:with(Keys, Input), as_map(maps:get(voice, Input, #{}))),
-        O0 = maps:merge(maps:merge(Shared,
-            maps:with([whisper_cli, whisper_model, language], Notes)), Overrides),
-        O1 = lists:foldl(fun(K, Acc) -> Acc#{K => text(maps:get(K, Acc))} end, O0,
-            [arecord, input_device, whisper_cli, language, temporary_directory]),
-        O = O1#{whisper_model => unicode:characters_to_list(maps:get(whisper_model, O1))},
-        Ms = maps:get(recording_ms, O), Timeout = maps:get(transcription_timeout_ms, O),
+        Defaults = #{arecord => maps:get(arecord, Native, "arecord"),
+                     input_device => maps:get(device, Native, "default"),
+                     language => maps:get(language, Trigger, maps:get(language, Native, "auto")),
+                     recording_ms => 8000, transcription_timeout_ms => 30000,
+                     temporary_directory => filename:basedir(user_cache, "erm/dj-voice")},
+        Options = maps:merge(maps:merge(Defaults, maps:with([language], Notes)), Overrides),
+        Ms = maps:get(recording_ms, Options), Timeout = maps:get(transcription_timeout_ms, Options),
         true = is_integer(Ms) andalso Ms >= 2000 andalso Ms =< 15000,
         true = is_integer(Timeout) andalso Timeout >= 1000 andalso Timeout =< 120000,
-        case {regular_executable(maps:get(arecord, O)),
-              regular_executable(maps:get(whisper_cli, O)),
-              filelib:is_regular(maps:get(whisper_model, O))} of
-            {false, _, _} -> {error, configure_arecord};
-            {_, false, _} -> {error, configure_local_whisper_cli_and_model};
-            {_, _, false} -> {error, configure_local_whisper_cli_and_model};
-            {true, true, true} -> {ok, O}
+        O = lists:foldl(fun(K, Acc) -> Acc#{K => text(maps:get(K, Acc))} end, Options,
+                        [arecord, input_device, language, temporary_directory]),
+        Settings = case erm_voice_settings:get(maps:with([whisper_cli, whisper_model], Overrides)) of
+            {ok, Effective} -> Effective;
+            {error, ConfigError} -> throw({voice_configuration, ConfigError})
+        end,
+        {ok, Cli} = erm_voice_settings:resolve_cli(Settings),
+        {ok, Model} = erm_voice_settings:resolve_model(Settings),
+        case os:find_executable(maps:get(arecord, O)) of
+            false -> {error, {recorder_not_found, maps:get(arecord, O)}};
+            Recorder -> {ok, O#{arecord => filename:absname(Recorder), whisper_cli => Cli,
+                                whisper_model => Model}}
         end
-    catch _:_ -> {error, invalid_voice_configuration} end.
+    catch
+        throw:{voice_configuration,_}=Failure -> {error, Failure};
+        error:{badmatch, {error, Why}} -> {error, Why};
+        _:_ -> {error, invalid_voice_configuration}
+    end.
 
-record(O, Notify, Meter) ->
+record(Owner, O, Notify, Meter) ->
     check_cancel(),
     Seconds = (maps:get(recording_ms, O) + 999) div 1000,
     Args = ["-q", "-D", maps:get(input_device, O), "-t", "raw",
             "-f", "S16_LE", "-r", "16000", "-c", "1", "-d", integer_to_list(Seconds)],
-    Port = open_port({spawn_executable, filename:absname(maps:get(arecord, O))},
-        [binary, exit_status, use_stdio, {args, Args}]),
+    Port = open_tool(Owner, maps:get(arecord, O), Args, [], recorder),
     try
         Notify(listening),
         Now = now_ms(),
         capture_wait(Port, Now + Seconds * 1000 + 3000, Seconds * 32000, <<>>, Meter, Now)
-    after close_port(Port) end.
+    after Owner ! {release, Port} end.
 
 capture_wait(Port, Deadline, Limit, Audio, Meter, NextLevel) ->
     Remaining = max(0, Deadline - now_ms()),
@@ -90,6 +95,8 @@ capture_wait(Port, Deadline, Limit, Audio, Meter, NextLevel) ->
             capture_wait(Port, Deadline, Limit, Samples, Meter, Next);
         {Port, {data, _}} -> {error, capture_size_limit};
         {Port, {exit_status, 0}} -> {ok, Audio};
+        {Port, {restore_error, Why}} -> {error, {wake_microphone_restore, Why}};
+        {Port, {tool_exit, Why}} -> {error, {capture_exit, Why}};
         {Port, {exit_status, Code}} -> {error, {capture_exit, Code}}
     after Remaining -> {error, capture_timeout} end.
 
@@ -111,19 +118,18 @@ sum_squares(<<Sample:16/little-signed, Rest/binary>>, Sum) ->
     sum_squares(Rest, Sum + Sample * Sample);
 sum_squares(<<>>, Sum) -> Sum.
 
-transcribe(Wav, Dir, O) ->
+transcribe(Owner, Wav, Dir, O) ->
     check_cancel(),
     Prefix = filename:join(Dir, "transcript"),
     Args = ["-m", filename:absname(maps:get(whisper_model, O)), "-f", Wav,
             "-otxt", "-of", Prefix, "-l", maps:get(language, O), "-t", "4", "-nt"],
-    Port = open_port({spawn_executable, filename:absname(maps:get(whisper_cli, O))},
-        [binary, exit_status, use_stdio, stderr_to_stdout, {args, Args}]),
+    Port = open_tool(Owner, maps:get(whisper_cli, O), Args, [stderr_to_stdout], transcriber),
     try
         case transcription_wait(Port, now_ms() + maps:get(transcription_timeout_ms, O), 0) of
             ok -> read_transcript(Prefix ++ ".txt");
             Error -> Error
         end
-    after close_port(Port) end.
+    after Owner ! {release, Port} end.
 
 transcription_wait(Port, Deadline, Bytes) ->
     Remaining = max(0, Deadline - now_ms()),
@@ -134,6 +140,7 @@ transcription_wait(Port, Deadline, Bytes) ->
             transcription_wait(Port, Deadline, Bytes + byte_size(B));
         {Port, {data, _}} -> {error, transcriber_output_limit};
         {Port, {exit_status, 0}} -> ok;
+        {Port, {tool_exit, Why}} -> {error, {transcriber_exit, Why}};
         {Port, {exit_status, Code}} -> {error, {transcriber_exit, Code}}
     after Remaining -> {error, transcription_timeout} end.
 
@@ -155,14 +162,14 @@ read_transcript(Path) ->
         _ -> {error, missing_or_oversized_transcript}
     end.
 
-%% A separate owner also removes this one private directory if the caller is
-%% killed during capture/inference. Normal cancellation closes its port first.
+%% The guardian owns both the private directory and the live OS port. It can
+%% terminate a decoder which ignores stdin EOF even if the DJ worker is killed.
 with_directory(O, Fun) ->
     Parent = self(), Ref = make_ref(),
     {Guardian, Mon} = spawn_monitor(fun() -> directory_owner(Parent, Ref, O) end),
     receive
         {Ref, {ok, Dir}} ->
-            try Fun(Dir)
+            try Fun(Dir, Guardian)
             after
                 Guardian ! {done, Ref},
                 receive {'DOWN', Mon, process, Guardian, _} -> ok after 1000 ->
@@ -173,19 +180,93 @@ with_directory(O, Fun) ->
         {'DOWN', Mon, process, Guardian, Reason} -> {error, {temporary_audio_directory, Reason}}
     end.
 
+open_tool(Owner, Exe, Args, Flags, Kind) ->
+    Ref = make_ref(),
+    Owner ! {open, Ref, Kind, Exe, Flags ++ [binary, exit_status, use_stdio, {args, Args}]},
+    receive
+        {Ref, {ok, Port}} -> Port;
+        {Ref, {microphone, Why}} -> throw({microphone, Why});
+        {Ref, {error, Why}} -> throw({tool_open, Kind, Why});
+        cancel -> throw(cancelled);
+        {cancel, _} -> throw(cancelled)
+    after 10000 -> throw({tool_open, Kind, timeout}) end.
+
 directory_owner(Parent, Ref, O) ->
+    process_flag(trap_exit, true),
     Mon = erlang:monitor(process, Parent),
     case make_directory(maps:get(temporary_directory, O)) of
         {ok, Dir} ->
             Parent ! {Ref, {ok, Dir}},
-            receive
-                {done, Ref} -> ok;
-                {'DOWN', Mon, process, Parent, _} -> ok
-            end,
-            _ = file:del_dir_r(Dir),
-            erlang:demonitor(Mon, [flush]);
-        Error -> Parent ! {Ref, Error}, erlang:demonitor(Mon, [flush])
+            try owner_loop(Parent, Mon, Ref)
+            after _ = file:del_dir_r(Dir) end;
+        Error -> Parent ! {Ref, Error}
     end.
+
+owner_loop(Parent, Mon, Ref) ->
+    receive
+        {open, Call, Kind, Exe, Flags} ->
+            case reserve(Kind) of
+                {ok, Lease} ->
+                    %% Keep cancellation and port lifetime inside the reservation.
+                    %% Resume an interrupted wake listener before telling the
+                    %% worker the recording finished or opening whisper-cli.
+                    Result = try run_tool(Parent, Mon, Ref, Call, Exe, Flags)
+                             catch Class:Why -> {open_error,{Class,Why}} end,
+                    Resumed = release(Lease),
+                    case Result of
+                        done -> ok;
+                        {open_error, OpenWhy} ->
+                            Parent ! {Call, {error,OpenWhy}}, owner_loop(Parent,Mon,Ref);
+                        {exit, Port, Event} ->
+                            case Resumed of
+                                ok -> Parent ! {Port,Event};
+                                {error,Error} -> Parent ! {Port,{restore_error,Error}}
+                            end,
+                            owner_loop(Parent,Mon,Ref);
+                        released -> owner_loop(Parent,Mon,Ref)
+                    end;
+                {error, Why} -> Parent ! {Call,{microphone,Why}}, owner_loop(Parent,Mon,Ref)
+            end;
+        {done, Ref} -> ok;
+        {'DOWN', Mon, process, Parent, _} -> ok;
+        _ -> owner_loop(Parent,Mon,Ref)
+    end.
+
+reserve(recorder) -> whisper_trigger_srv:reserve_microphone();
+reserve(transcriber) -> {ok,none}.
+release(none) -> ok;
+release(Lease) -> whisper_trigger_srv:release_microphone(Lease).
+
+run_tool(Parent, Mon, Ref, Call, Exe, Flags) ->
+    %% The worker might have died while whisper-stream released the device.
+    receive
+        {done, Ref} -> done;
+        {'DOWN', Mon, process, Parent, _} -> done
+    after 0 ->
+        Port = open_port({spawn_executable,Exe},Flags),
+        Parent ! {Call,{ok,Port}},
+        watch_tool(Parent,Mon,Ref,Port)
+    end.
+
+watch_tool(Parent, Mon, Ref, Port) ->
+    receive
+        {Port, {data, _}} = Chunk ->
+            Parent ! Chunk, watch_tool(Parent,Mon,Ref,Port);
+        {Port, {exit_status, _} = Status} -> {exit,Port,Status};
+        {'EXIT', Port, Why} -> {exit,Port,{tool_exit,Why}};
+        {release, Port} -> stop_tool(Port), released;
+        {done, Ref} -> stop_tool(Port), done;
+        {'DOWN', Mon, process, Parent, _} -> stop_tool(Port), done
+    end.
+
+stop_tool(Port) ->
+    media_scan:terminate_owned_tool(Port),
+    %% Wait until ALSA has been released before returning the microphone.
+    receive
+        {Port,{exit_status,_}} -> ok;
+        {'EXIT',Port,_} -> ok
+    after 500 -> ok end,
+    try port_close(Port) catch error:badarg -> ok end.
 
 make_directory(Base0) ->
     Base = filename:absname(Base0),
@@ -217,36 +298,32 @@ private_write(Path, Data) ->
     end.
 
 has_audio(B) when byte_size(B) >= 16000, byte_size(B) rem 2 =:= 0 ->
-    %% Reject empty/silent input before Whisper can hallucinate a music request.
-    lists:any(fun(X) -> abs(X) > 32 end, [X || <<X:16/little-signed>> <= B]);
+    %% Stop at the first audible sample instead of allocating a list for the recording.
+    audible(B);
 has_audio(_) -> false.
+
+audible(<<X:16/little-signed, _/binary>>) when abs(X) > 32 -> true;
+audible(<<_:16, Rest/binary>>) -> audible(Rest);
+audible(<<>>) -> false.
 
 wav_header(N) -> <<"RIFF", (36+N):32/little, "WAVEfmt ", 16:32/little,
     1:16/little, 1:16/little, 16000:32/little, 32000:32/little, 2:16/little,
     16:16/little, "data", N:32/little>>.
 check_cancel() -> receive cancel -> throw(cancelled); {cancel, _} -> throw(cancelled) after 0 -> ok end.
-close_port(P) -> try port_close(P) catch _:_ -> ok end.
 now_ms() -> erlang:monotonic_time(millisecond).
 as_map(M) when is_map(M) -> M;
-as_map(L) when is_list(L) -> maps:from_list(L).
+as_map(L) when is_list(L) -> proplists:to_map(L).
 text(V) ->
     T = unicode:characters_to_list(V),
     true = is_list(T) andalso length(T) > 0 andalso length(T) =< 4096,
     true = not lists:member(0, T), T.
-executable(Name, Fallback) -> case os:find_executable(Name) of false -> Fallback; Path -> Path end.
 native_settings() ->
     case whereis(erm_native_voice) of
         undefined -> #{};
         _ ->
             try erm_native_voice:status() of
                 Status when is_map(Status) ->
-                    Paths = as_map(maps:get(model_paths, Status, #{})),
                     Device = maps:with([device], as_map(maps:get(speaker_settings, Status, #{}))),
-                    maps:merge(Paths, maps:merge(Device, maps:with([arecord], Status)))
+                    maps:merge(Device, maps:with([arecord], Status))
             catch _:_ -> #{} end
-    end.
-regular_executable(Path) ->
-    case file:read_file_info(Path) of
-        {ok, #file_info{type = regular, mode = Mode}} -> Mode band 8#111 =/= 0;
-        _ -> false
     end.

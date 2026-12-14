@@ -63,5 +63,7 @@ capture(O,Notify)->
         Pid when is_pid(Pid)->Pid!{voice_callbacks,Notify,maps:get(mic_level_fun,O)};
         _->ok
     end,
-    receive cancel->{error,cancelled} after get(voice_delay)->Notify(transcribing),{ok,<<"ambient">>} end.
+    receive cancel->{error,cancelled} after get(voice_delay)->
+        case get(voice_failure) of undefined -> Notify(transcribing),{ok,<<"ambient">>}; R -> {error,R} end
+    end.
 ipc_path()->get(socket_path).

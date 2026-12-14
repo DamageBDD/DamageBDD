@@ -1,0 +1,6 @@
+-module(whisper_trigger_ui).
+-export([show_settings/0]).
+
+show_settings() ->
+    persistent_term:get(dj_ui_owner) ! opened_voice_settings,
+    ok.

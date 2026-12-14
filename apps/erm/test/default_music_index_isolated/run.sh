@@ -8,7 +8,7 @@ trap 'rm -rf "$ERM_DEFAULT_INDEX_TMP"' EXIT INT TERM
  App=os:getenv("ERM_DEFAULT_INDEX_APP"), Tmp=os:getenv("ERM_DEFAULT_INDEX_TMP"),
  Files=[filename:join([App,"src",N++".erl"]) || N <-
    ["erm_music_index","erm_music_index_data","erm_dj_match","playlist","media_scan",
-    "erm_sup","erm_voice_events","erm_tts","whisper_trigger_srv","erm_tmux",
+    "erm_sup","erm_voice_events","erm_tts","whisper_trigger_srv","erm_voice_settings","erm_tmux",
     "erm_cli_server","erm_dj_session"]] ++
    [filename:join(App,"test/default_music_index_isolated/erm_default_music_index_tests.erl")],
  Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,

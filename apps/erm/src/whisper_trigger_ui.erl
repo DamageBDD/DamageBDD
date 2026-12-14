@@ -1,9 +1,9 @@
 %%%-------------------------------------------------------------------
 %%% @doc
-%%% Responsive gtkgs control surface for whisper_trigger_srv.
+%%% ERM voice backend settings and live listener controls.
 %%%
-%%% The UI owns presentation only. whisper_trigger_srv remains the source of
-%%% truth and owns the native whisper-stream process. A narrow-window
+%%% erm_voice_settings owns the saved configuration. Each capture service
+%%% owns its own live status. A narrow-window
 %%% breakpoint converts horizontal action rows to vertical rows for touch and
 %%% phone-sized displays.
 %%%-------------------------------------------------------------------
@@ -16,6 +16,7 @@
     start_link/1,
     child_spec/1,
     show/0,
+    show_settings/0,
     stop/0,
     refresh/0,
     status/0
@@ -45,7 +46,10 @@
     input_sources = [],
     selected_source = undefined,
     last_status = #{},
-    form_initialized = false
+    form_initialized = false,
+    settings = undefined,
+    draft_backend = undefined,
+    draft_enabled = false
 }).
 
 %%%===================================================================
@@ -86,6 +90,14 @@ show() ->
         _Pid -> call_if_started(show)
     end.
 
+%% Both the DJ and the voice widget open the same owner-local GTK window.
+show_settings() ->
+    case start() of
+        {ok, _} -> gen_server:call(?SERVER, show_settings, 10000);
+        {error, {already_started, _}} -> gen_server:call(?SERVER, show_settings, 10000);
+        Error -> Error
+    end.
+
 stop() ->
     case whereis(?SERVER) of
         undefined -> ok;
@@ -118,7 +130,7 @@ init(Opts) ->
             try build_ui(GtkServer) of
                 Window ->
                     State0 = #state{window = Window, refresh_ms = RefreshMs},
-                    State1 = refresh_status(State0),
+                    State1 = refresh_status(load_settings(State0)),
                     {ok, schedule_refresh(State1)}
             catch
                 Class:Reason:Stacktrace ->
@@ -130,12 +142,16 @@ init(Opts) ->
 handle_call(refresh, _From, State0) ->
     State1 = refresh_status(State0),
     {reply, ok, State1};
+handle_call(show_settings, _From, State) ->
+    safe_config(main_window, [{show, true}]),
+    {reply, ok, switch_page(settings, State)};
 handle_call(show, _From, State) ->
     safe_config(main_window, [{show, true}, {present, true}]),
     {reply, ok, State};
 handle_call(status, _From, State) ->
     {reply,
         #{
+            window => State#state.window,
             compact => State#state.compact,
             page => State#state.page,
             pending => pending_action(State#state.pending),
@@ -158,7 +174,11 @@ handle_info(
 ) ->
     State1 = clear_pending(State0),
     set_feedback(action_feedback(Action, Result), result_kind(Result)),
-    {noreply, refresh_status(State1)};
+    Next = case {Action, Result} of
+        {voice_settings, {ok, Settings}} when is_map(Settings) -> fill_settings(Settings, State1);
+        _ -> State1
+    end,
+    {noreply, refresh_status(Next)};
 handle_info(
     {backend_action_timeout, Ref},
     State0 = #state{pending = #{ref := Ref, worker := Worker, action := Action}}
@@ -204,10 +224,33 @@ handle_info({gtkgs, input_list, select, _Data, Args}, State0) ->
     end;
 handle_info({gtkgs, apply_source_button, click, _Data, _Args}, State) ->
     {noreply, apply_selected_source(State)};
-handle_info({gtkgs, apply_triggers_button, click, _Data, _Args}, State) ->
-    {noreply, apply_trigger_phrases(State)};
-handle_info({gtkgs, trigger_entry, keypress, _Data, ['Return' | _]}, State) ->
-    {noreply, apply_trigger_phrases(State)};
+handle_info({gtkgs, backend_picker, select, _, [Index, _, true]},
+            State = #state{pending = undefined}) when is_integer(Index), Index >= 0, Index < 3 ->
+    Backend = lists:nth(Index + 1, backend_names()),
+    %% GTK can report the selection just restored after a successful save.
+    %% Only a change of selection represents a new draft.
+    case Backend =:= State#state.draft_backend of
+        true -> {noreply, State};
+        false ->
+            set_backend_fields(Backend),
+            set_feedback(["Selected ", backend_label(Backend), ". Save to apply."], info),
+            safe_config(whisper_paths, [{show, false}]),
+            safe_config(stream_options, [{show, Backend =:= whisper_cpp andalso
+                is_pid(whereis(whisper_trigger_srv))}]),
+            {noreply, State#state{draft_backend = Backend}}
+    end;
+handle_info({gtkgs, wake_toggle, click, _, _}, State = #state{pending = undefined}) ->
+    Enabled = not State#state.draft_enabled,
+    set_wake_toggle(Enabled),
+    set_feedback("Save to apply the wake-listening change.", info),
+    {noreply, State#state{draft_enabled = Enabled}};
+handle_info({gtkgs, open_voice_training, click, _, _}, State) ->
+    {noreply, run_action(open_training, fun erm_voice_widget:start/0, State)};
+handle_info({gtkgs, apply_voice_settings, click, _Data, _Args}, State) ->
+    {noreply, save_settings(State)};
+handle_info({gtkgs, Entry, keypress, _Data, ['Return' | _]}, State)
+        when Entry =:= trigger_entry; Entry =:= stream_entry; Entry =:= cli_entry; Entry =:= model_entry ->
+    {noreply, save_settings(State)};
 handle_info({gtkgs, apply_timing_button, click, _Data, _Args}, State) ->
     {noreply, apply_timing(State)};
 handle_info({gtkgs, echo_button, click, _Data, _Args}, State) ->
@@ -232,48 +275,44 @@ code_change(_OldVsn, State, _Extra) ->
 
 build_ui(GtkServer) ->
     Window = widget(window, main_window, GtkServer, [
-        {title, "Whisper Trigger"},
+        {title, "ERM Voice"},
         {width, 560},
         {height, 720},
-        {min_width, 360},
-        {min_height, 520},
+        {min_width, 0},
+        {min_height, 0},
         {show, false}
     ]),
-    _Root = widget(frame, root, Window, box_opts(vertical, 14, 16)),
+    Scroll = widget(scrolled, voice_scroll, Window, [
+        {orient, vertical}, {expand, true}, {hscroll, never}, {vscroll, automatic}
+    ]),
+    _Root = widget(frame, root, Scroll, box_opts(vertical, 12, 12)),
 
     _Header = widget(frame, header, root, box_opts(vertical, 4, 0)),
     _Title = widget(label, title_label, header, [
-        {text, "Whisper Trigger"}, {xalign, 0.0}, {css_class, title}
+        {text, "ERM Voice"}, {align, start}, {css_class, title}
     ]),
-    _Subtitle = widget(label, subtitle_label, header, [
-        {text, "Local speech control · whisper.cpp"},
-        {xalign, 0.0},
-        {wrap, true},
-        {css_class, dim_label}
-    ]),
-
     _StatusCard = widget(frame, status_card, root, card_opts()),
     _StatusHeading = widget(label, status_heading, status_card, [
-        {text, "STATUS"}, {xalign, 0.0}, {css_class, section_heading}
+        {text, "STATUS"}, {align, start}, {css_class, section_heading}
     ]),
     _StatusLabel = widget(label, status_label, status_card, [
         {text, "● Checking service…"},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {css_class, status_pending}
     ]),
     _StatusDetail = widget(label, status_detail, status_card, [
         {text, "Waiting for runtime status"},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {selectable, true}
     ]),
     _ActivityHeading = widget(label, activity_heading, status_card, [
-        {text, "Latest activity"}, {xalign, 0.0}, {css_class, dim_label}
+        {text, "Latest activity"}, {align, start}, {css_class, dim_label}
     ]),
     _Activity = widget(label, activity_label, status_card, [
         {text, "No speech activity yet"},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {selectable, true},
         {lines, 3},
@@ -281,7 +320,7 @@ build_ui(GtkServer) ->
     ]),
     _Metrics = widget(label, metrics_label, status_card, [
         {text, "Transcripts 0  ·  Triggers 0"},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {css_class, dim_label}
     ]),
@@ -318,11 +357,11 @@ build_ui(GtkServer) ->
 
     _InputCard = widget(frame, input_card, input_page, card_opts()),
     _InputHeading = widget(label, input_heading, input_card, [
-        {text, "INPUT SOURCE"}, {xalign, 0.0}, {css_class, section_heading}
+        {text, "INPUT SOURCE"}, {align, start}, {css_class, section_heading}
     ]),
     _InputHelp = widget(label, input_help, input_card, [
         {text, "Select a microphone, then apply. Changing input restarts listening safely."},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {css_class, dim_label}
     ]),
@@ -334,46 +373,34 @@ build_ui(GtkServer) ->
         {single_selection, true}
     ]),
     _SelectedInput = widget(label, selected_input_label, input_card, [
-        {text, "Selected: System default"}, {xalign, 0.0}, {wrap, true}
+        {text, "Selected: System default"}, {align, start}, {wrap, true}
     ]),
     _ApplySource = touch_button(
         apply_source_button, input_card, "Use selected input", suggested_action
     ),
 
     _ConfigCard = widget(frame, config_card, settings_page, card_opts()),
-    _ConfigHeading = widget(label, config_heading, config_card, [
-        {text, "CONFIGURATION"}, {xalign, 0.0}, {css_class, section_heading}
-    ]),
-    _TriggerLabel = widget(label, trigger_label, config_card, [
-        {text, "Trigger phrases · case-insensitive"}, {xalign, 0.0}
-    ]),
-    _TriggerEntry = widget(entry, trigger_entry, config_card, [
-        {placeholder, "computer, thread ripper zero"},
-        {hexpand, true},
-        {tooltip, "Separate phrases with commas"}
-    ]),
-    _ApplyTriggers = touch_button(
-        apply_triggers_button, config_card, "Apply trigger phrases", normal
-    ),
+    build_settings_form(),
+    _Legacy = widget(frame, stream_options, config_card, box_opts(vertical, 8, 0)),
 
-    _TimingRow = widget(frame, timing_row, config_card, box_opts(horizontal, 10, 0)),
+    _TimingRow = widget(frame, timing_row, stream_options, box_opts(horizontal, 10, 0)),
     _DedupeGroup = widget(frame, dedupe_group, timing_row, box_opts(vertical, 4, 0)),
     _DedupeLabel = widget(label, dedupe_label, dedupe_group, [
-        {text, "Repeat filter (ms)"}, {xalign, 0.0}
+        {text, "Repeat filter (ms)"}, {align, start}
     ]),
     _DedupeEntry = widget(entry, dedupe_entry, dedupe_group, [
         {text, "3000"}, {input_purpose, digits}, {hexpand, true}
     ]),
     _DebounceGroup = widget(frame, debounce_group, timing_row, box_opts(vertical, 4, 0)),
     _DebounceLabel = widget(label, debounce_label, debounce_group, [
-        {text, "Trigger cooldown (ms)"}, {xalign, 0.0}
+        {text, "Trigger cooldown (ms)"}, {align, start}
     ]),
     _DebounceEntry = widget(entry, debounce_entry, debounce_group, [
         {text, "3000"}, {input_purpose, digits}, {hexpand, true}
     ]),
-    _ApplyTiming = touch_button(apply_timing_button, config_card, "Apply timing", normal),
+    _ApplyTiming = touch_button(apply_timing_button, stream_options, "Apply timing", normal),
 
-    _ToggleRow = widget(frame, toggle_row, config_card, box_opts(horizontal, 10, 0)),
+    _ToggleRow = widget(frame, toggle_row, stream_options, box_opts(horizontal, 10, 0)),
     _Echo = touch_button(echo_button, toggle_row, "Output logs: On", normal),
     _AutoCleanup = touch_button(
         auto_cleanup_button, toggle_row, "Auto-clean stale: On", normal
@@ -381,25 +408,25 @@ build_ui(GtkServer) ->
 
     _VoiceCard = widget(frame, voice_card, dashboard_page, card_opts()),
     _VoiceHeading = widget(label, voice_heading, voice_card, [
-        {text, "VOICE COMMAND"}, {xalign, 0.0}, {css_class, section_heading}
+        {text, "VOICE COMMAND"}, {align, start}, {css_class, section_heading}
     ]),
     _VoiceCommand = widget(label, voice_command_label, voice_card, [
         {text, "Say your wake phrase, then a command."},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {selectable, true}
     ]),
     _VoiceResult = widget(label, voice_result_label, voice_card, [
-        {text, "Ready"}, {xalign, 0.0}, {wrap, true}, {selectable, true}
+        {text, "Ready"}, {align, start}, {wrap, true}, {selectable, true}
     ]),
 
     _RuntimeCard = widget(frame, runtime_card, dashboard_page, card_opts()),
     _RuntimeHeading = widget(label, runtime_heading, runtime_card, [
-        {text, "RUNTIME"}, {xalign, 0.0}, {css_class, section_heading}
+        {text, "RUNTIME"}, {align, start}, {css_class, section_heading}
     ]),
     _RuntimeDetail = widget(label, runtime_detail, runtime_card, [
         {text, "Runtime information unavailable"},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {selectable, true},
         {css_class, monospace}
@@ -407,7 +434,7 @@ build_ui(GtkServer) ->
 
     _Feedback = widget(label, feedback_label, root, [
         {text, "Ready"},
-        {xalign, 0.0},
+        {align, start},
         {wrap, true},
         {css_class, dim_label},
         {accessible_role, status}
@@ -416,6 +443,43 @@ build_ui(GtkServer) ->
     ok = expect_ok(gtkgs:config(Window, [{show, true}])),
     ok = expect_ok(gtkgs:sync()),
     Window.
+
+build_settings_form() ->
+    field_label(backend_label, config_card, "Wake-word backend"),
+    widget(listbox, backend_picker, config_card, [
+        {items, [backend_label(B) || B <- backend_names()]},
+        {selection, single}, {hexpand, true}, {height, 146}
+    ]),
+    settings_note(backend_help, config_card, ""),
+    settings_note(listener_status, config_card, ""),
+    touch_button(open_voice_training, config_card, "Open voice training", normal),
+    touch_button(wake_toggle, config_card, "Wake listening off", normal),
+    widget(frame, wake_fields, config_card, box_opts(vertical, 4, 0)),
+    field_label(trigger_label, wake_fields, "Wake phrases (comma-separated)"),
+    widget(entry, trigger_entry, wake_fields, [
+        {placeholder, "computer, hey computer"}, {hexpand, true}, {accessible_label, "Wake phrases"}
+    ]),
+    widget(frame, stream_fields, config_card, box_opts(vertical, 4, 0)),
+    path_field(stream_label, stream_entry, stream_fields, "Whisper stream executable"),
+    path_field(cli_label, cli_entry, config_card, "Whisper CLI for DJ Talk"),
+    path_field(model_label, model_entry, config_card, "Whisper model"),
+    settings_note(whisper_paths, config_card, ""),
+    touch_button(apply_voice_settings, config_card, "Save voice settings", suggested_action).
+
+field_label(Name, Parent, Text) ->
+    widget(label, Name, Parent, [{text, Text}, {align, start}, {wrap, true}]).
+
+settings_note(Name, Parent, Text) ->
+    widget(label, Name, Parent, [{text, Text}, {align, start}, {wrap, true}, {class, "dim-label"}]).
+
+path_field(Label, Entry, Parent, Title) ->
+    field_label(Label, Parent, Title),
+    widget(entry, Entry, Parent, [{placeholder, "Automatic"}, {hexpand, true}, {accessible_label, Title}]).
+
+backend_names() -> [whisper_cpp, native, phrases].
+backend_label(whisper_cpp) -> "Whisper";
+backend_label(native) -> "Whisper with speaker verification";
+backend_label(phrases) -> "Trained phrases (experimental)".
 
 widget(Type, Name, Parent, Options) ->
     case gtkgs:create(Type, Name, Parent, Options) of
@@ -428,9 +492,14 @@ touch_button(Name, Parent, Label, CssClass) ->
         {label, Label},
         {min_height, 48},
         {hexpand, true},
-        {css_class, CssClass},
+        {class, button_class(CssClass)},
         {focusable, true}
     ]).
+
+button_class(suggested_action) -> "suggested-action";
+button_class(destructive_action) -> "destructive-action";
+button_class(flat) -> "flat";
+button_class(normal) -> "text-button".
 
 box_opts(Orientation, Spacing, Margin) ->
     [
@@ -458,27 +527,60 @@ expect_ok({error, Reason}) -> error({gtk_sync_failed, Reason}).
 %%%===================================================================
 
 refresh_status(State0) ->
-    case backend_status() of
-        {ok, Status} -> update_available_status(Status, State0);
-        {error, Reason} -> update_unavailable_status(Reason, State0)
+    case State0#state.settings of
+        #{backend := Backend, enabled := Enabled} ->
+            case backend_status(Backend) of
+                {ok, Status} when Backend =:= whisper_cpp -> update_available_status(Status, State0);
+                {ok, Status} -> update_other_backend(Backend, Status, State0);
+                {error, Reason} -> update_unavailable_status(Reason, Enabled, State0)
+            end;
+        undefined -> update_unavailable_status(settings_unavailable, false, State0)
     end.
 
-backend_status() ->
-    case whereis(whisper_trigger_srv) of
-        undefined ->
-            {error, not_started};
-        _Pid ->
-            try gen_server:call(whisper_trigger_srv, status, 1000) of
-                Status when is_map(Status) -> {ok, Status#{voice => voice_status()}};
-                Other -> {error, {unexpected_status, Other}}
-            catch
-                exit:Reason -> {error, Reason}
-            end
+backend_status(Backend) ->
+    Service = case Backend of
+        whisper_cpp -> whisper_trigger_srv;
+        native -> erm_native_voice;
+        phrases -> erm_phrase_voice
+    end,
+    try gen_server:call(Service, status, 1000) of
+        Status when is_map(Status) -> {ok, Status#{voice => voice_status()}};
+        Other -> {error, {unexpected_status, Other}}
+    catch exit:{noproc, _} -> {error, not_started};
+          exit:Reason -> {error, Reason}
     end.
+
+update_other_backend(Backend, Status, State) ->
+    Ready = maps:get(ready, Status, false),
+    Text = case {Backend, Ready, Status} of
+        {_, false, #{error := Error}} when Error =/= undefined -> "Listener needs attention";
+        {_, false, _} -> "Waiting for backend";
+        {native, true, #{enrolled := false, speaker_settings := #{require_speaker := true}}} ->
+            "Speaker enrolment required";
+        {phrases, true, #{observe_only := true}} -> "Observing audio only";
+        {native, true, #{muted := true}} -> "Microphone muted";
+        {phrases, true, #{listening := true}} -> "Listening for a trained phrase";
+        {phrases, true, _} -> "Phrase listener on standby";
+        _ -> "Voice backend ready"
+    end,
+    safe_config(listener_status, [{text, [backend_label(Backend), " · ", Text]}]),
+    safe_config(status_label, [{text, Text}]),
+    safe_config(status_detail, [{text, [backend_label(Backend), error_detail(maps:get(error, Status, undefined))]}]),
+    update_voice_status(maps:get(voice, Status, #{})),
+    show_stream_controls(false, State),
+    State#state{last_status = Status}.
+
+show_stream_controls(Show, State) ->
+    safe_config(stream_options, [{show, Show andalso State#state.draft_backend =:= whisper_cpp}]),
+    lists:foreach(fun(Name) -> safe_config(Name, [{show, Show}]) end,
+        [activity_heading, activity_label, metrics_label, runtime_card, primary_actions,
+         secondary_actions, inputs_button]).
 
 update_available_status(Status, State0) ->
+    show_stream_controls(true, State0),
     Listening = maps:get(listening, Status, false),
     LastError = maps:get(last_error, Status, undefined),
+    safe_config(listener_status, [{text, ["Whisper · ", status_title(Listening, LastError)]}]),
     safe_config(status_label, [
         {text, status_title(Listening, LastError)},
         {css_class, status_class(Listening, LastError)}
@@ -495,16 +597,18 @@ update_available_status(Status, State0) ->
     State2 = initialize_form(Status, State1),
     State2#state{last_status = Status}.
 
-update_unavailable_status(Reason, State0) ->
-    safe_config(status_label, [
-        {text, "● Service unavailable"}, {css_class, status_error}
-    ]),
-    safe_config(status_detail, [{text, ["whisper_trigger_srv: ", format_term(Reason)]}]),
-    safe_config(activity_label, [{text, "Start the supervised speech service to continue."}]),
-    safe_config(metrics_label, [{text, "No live telemetry"}]),
-    safe_config(runtime_detail, [{text, "Backend unavailable"}]),
+update_unavailable_status(Reason, Enabled, State0) ->
+    {Title, Detail} = case {Enabled, Reason} of
+        {false, not_started} -> {"Wake listening off", "Use Talk for push-to-talk requests."};
+        {_, not_started} -> {"Wake listener stopped", "Check the selected backend in Settings."};
+        {_, settings_unavailable} -> {"Voice settings unavailable", "Reopen Settings to retry."};
+        _ -> {"Wake listener unavailable", format_term(Reason)}
+    end,
+    safe_config(listener_status, [{text, Title}]),
+    safe_config(status_label, [{text, Title}]),
+    safe_config(status_detail, [{text, Detail}]),
     update_voice_status(#{}),
-    update_action_sensitivity(false, unavailable),
+    show_stream_controls(false, State0),
     State0#state{last_status = #{error => Reason}}.
 
 voice_status() ->
@@ -664,9 +768,7 @@ update_source_list(Sources, State) ->
 initialize_form(_Status, State = #state{form_initialized = true}) ->
     State;
 initialize_form(Status, State) ->
-    Phrases = maps:get(trigger_phrases, Status, []),
     Config = maps:get(configuration, Status, Status),
-    safe_config(trigger_entry, [{text, join_binary(Phrases, <<", ">>)}]),
     safe_config(dedupe_entry, [
         {text,
             value_text(
@@ -696,19 +798,25 @@ run_action(Action, Fun, State0) ->
             end,
         Parent ! {backend_action_result, Ref, Action, Result}
     end),
-    Timer = erlang:send_after(?ACTION_TIMEOUT_MS, self(), {backend_action_timeout, Ref}),
+    Timer = case Action of
+        %% A settings transaction owns its bounded runtime switch and rollback.
+        voice_settings -> undefined;
+        _ -> erlang:send_after(?ACTION_TIMEOUT_MS, self(), {backend_action_timeout, Ref})
+    end,
     Pending = #{action => Action, ref => Ref, worker => Worker, timer => Timer},
     set_feedback(action_pending_text(Action), info),
     set_pending(Pending, State0).
 
 clear_pending(State = #state{pending = Pending}) ->
     cancel_pending(Pending),
+    safe_config(config_card, [{enable, true}]),
     update_action_sensitivity(
         maps:get(listening, State#state.last_status, false), undefined
     ),
     State#state{pending = undefined}.
 
 set_pending(Pending, State) ->
+    safe_config(config_card, [{enable, false}]),
     update_action_sensitivity(
         maps:get(listening, State#state.last_status, false), Pending
     ),
@@ -719,26 +827,11 @@ pending_action(#{action := Action}) -> Action.
 
 cancel_pending(undefined) ->
     ok;
+cancel_pending(#{timer := undefined}) -> ok;
 cancel_pending(#{timer := Timer}) ->
     _ = erlang:cancel_timer(Timer),
     ok.
 
-update_action_sensitivity(_Listening, unavailable) ->
-    set_enabled(
-        [
-            start_button,
-            stop_button,
-            restart_button,
-            cleanup_button,
-            apply_source_button,
-            apply_triggers_button,
-            apply_timing_button,
-            echo_button,
-            auto_cleanup_button
-        ],
-        false
-    ),
-    safe_config(refresh_button, [{enable, true}]);
 update_action_sensitivity(_Listening, Pending) when Pending =/= undefined ->
     set_enabled(
         [
@@ -747,7 +840,6 @@ update_action_sensitivity(_Listening, Pending) when Pending =/= undefined ->
             restart_button,
             cleanup_button,
             apply_source_button,
-            apply_triggers_button,
             apply_timing_button,
             echo_button,
             auto_cleanup_button
@@ -762,7 +854,6 @@ update_action_sensitivity(Listening, undefined) ->
             restart_button,
             cleanup_button,
             apply_source_button,
-            apply_triggers_button,
             apply_timing_button,
             echo_button,
             auto_cleanup_button,
@@ -781,23 +872,108 @@ apply_selected_source(State = #state{selected_source = Source}) ->
     Id = maps:get(id, Source, -1),
     run_action(input_source, fun() -> whisper_trigger_srv:select_input_source(Id) end, State).
 
-apply_trigger_phrases(State) ->
-    case read_text(trigger_entry) of
-        {ok, Text} ->
-            case parse_phrases(Text) of
-                [] ->
-                    set_feedback("Enter at least one trigger phrase.", warning),
-                    State;
-                Phrases ->
-                    run_action(
-                        trigger_phrases,
-                        fun() -> whisper_trigger_srv:set_trigger_phrases(Phrases) end,
-                        State
-                    )
+load_settings(State) ->
+    case erm_voice_settings:get() of
+        {ok, Settings} -> fill_settings(Settings, State);
+        {error, Why} ->
+            set_feedback(["Could not read voice settings: ", format_term(Why)], error),
+            safe_config(apply_voice_settings, [{enable, false}]),
+            State#state{settings = undefined}
+    end.
+
+fill_settings(Settings = #{backend := Backend, enabled := Enabled}, State) ->
+    Index = length(lists:takewhile(fun(B) -> B =/= Backend end, backend_names())),
+    safe_config(backend_picker, [{selected_index, Index}]),
+    safe_config(trigger_entry, [{text, join_binary(maps:get(trigger_phrases, Settings), <<", ">>)}]),
+    lists:foreach(fun({Key, Entry}) ->
+        Value = maps:get(Key, Settings),
+        safe_config(Entry, [{text, case Value of auto -> ""; _ -> Value end}])
+    end, path_entries()),
+    set_wake_toggle(Enabled),
+    set_backend_fields(Backend),
+    safe_config(whisper_paths, [{text, path_status(Settings)}, {show, true}]),
+    safe_config(apply_voice_settings, [{enable, true}]),
+    State#state{settings = Settings, draft_backend = Backend, draft_enabled = Enabled}.
+
+set_backend_fields(Backend) ->
+    Help = case Backend of
+        whisper_cpp -> "Whisper listens for the wake phrases below.";
+        native -> "Native Whisper can verify the speaker before accepting a command.";
+        phrases -> "Set the enrolled wake phrase and record command examples in Voice Training. DJ Talk uses Whisper for free-form requests."
+    end,
+    safe_config(backend_help, [{text, Help}]),
+    safe_config(open_voice_training, [{show, Backend =:= phrases}]),
+    safe_config(wake_fields, [{show, Backend =/= phrases}]),
+    safe_config(stream_fields, [{show, Backend =:= whisper_cpp}]).
+
+set_wake_toggle(Enabled) ->
+    Text = case Enabled of true -> "Wake listening on"; false -> "Wake listening off" end,
+    safe_config(wake_toggle, [{label, Text}, {tooltip, "Toggle automatic microphone listening"}]).
+
+path_entries() -> [{whisper_cli, cli_entry}, {whisper_stream, stream_entry}, {whisper_model, model_entry}].
+
+path_status(Settings) ->
+    Cli = erm_voice_settings:resolve_cli(Settings),
+    Model = erm_voice_settings:resolve_model(Settings),
+    Talk = case {Cli, Model} of
+        {{ok, _}, {ok, _}} -> "DJ Talk: Whisper CLI and model found.";
+        {{error, _}, {ok, _}} -> "DJ Talk: Whisper CLI missing. Set its executable above.";
+        {{ok, _}, {error, _}} -> "DJ Talk: Whisper model missing. Set a local model file above.";
+        _ -> "DJ Talk: Set a local Whisper CLI and model file."
+    end,
+    case maps:get(backend, Settings) of
+        whisper_cpp ->
+            %% Ambient and DJ may inherit different models from legacy config.
+            case erm_voice_settings:trigger_options() of
+                {ok, #{bin := Bin, model := WakeModel}} ->
+                    WakeSettings = Settings#{whisper_stream => Bin, whisper_model => WakeModel},
+                    Stream = erm_voice_settings:resolve_stream(WakeSettings),
+                    Files = case {Stream, erm_voice_settings:resolve_model(WakeSettings)} of
+                        {{ok, _}, {ok, _}} -> "whisper-stream and model found.";
+                        {{error, _}, {ok, _}} -> "whisper-stream executable missing.";
+                        {{ok, _}, {error, _}} -> "Whisper model missing.";
+                        _ -> "whisper-stream and model missing."
+                    end,
+                    [Talk, "\nWake listening: ", Files];
+                {error, _} -> [Talk, "\nWake settings unavailable."]
             end;
-        {error, Reason} ->
-            set_feedback(["Could not read trigger phrases: ", format_term(Reason)], error),
-            State
+        _ -> Talk
+    end.
+
+save_settings(State = #state{pending = Pending}) when Pending =/= undefined -> State;
+save_settings(State = #state{settings = undefined}) -> State;
+save_settings(State = #state{settings = Saved, draft_backend = Backend, draft_enabled = Enabled}) ->
+    try
+        Values = maps:from_list([{Key, read_path(Entry)} || {Key, Entry} <- path_entries()]),
+        Fields = case Backend of
+            phrases -> Values;
+            _ -> Values#{trigger_phrases => read_phrases()}
+        end,
+        Draft = Fields#{backend => Backend, enabled => Enabled},
+        Changed = maps:filter(fun(K, V) -> V =/= maps:get(K, Saved) end, Draft),
+        run_action(voice_settings, fun() -> erm_voice_settings:save(Changed) end, State)
+    catch
+        throw:empty_phrases -> set_feedback("Enter a wake phrase.", warning), State;
+        throw:{field_read_failed, Why} ->
+            set_feedback(["Could not read the voice form: ", format_term(Why)], error), State
+    end.
+
+read_path(Entry) ->
+    case string:trim(field_text(Entry)) of
+        <<>> -> auto;
+        Text -> unicode:characters_to_list(Text)
+    end.
+
+read_phrases() ->
+    case parse_phrases(field_text(trigger_entry)) of
+        [] -> throw(empty_phrases);
+        Phrases -> Phrases
+    end.
+
+field_text(Name) ->
+    case read_text(Name) of
+        {ok, Text} -> Text;
+        {error, Why} -> throw({field_read_failed, Why})
     end.
 
 apply_timing(State) ->
@@ -827,10 +1003,14 @@ switch_page(Page, State) when
     safe_config(dashboard_page, [{show, Page =:= dashboard}]),
     safe_config(input_page, [{show, Page =:= inputs}]),
     safe_config(settings_page, [{show, Page =:= settings}]),
-    safe_config(dashboard_button, [{css_class, navigation_class(Page, dashboard)}]),
-    safe_config(inputs_button, [{css_class, navigation_class(Page, inputs)}]),
-    safe_config(settings_button, [{css_class, navigation_class(Page, settings)}]),
-    State#state{page = Page}.
+    safe_config(dashboard_button, [{classes, button_class(navigation_class(Page, dashboard))}]),
+    safe_config(inputs_button, [{classes, button_class(navigation_class(Page, inputs))}]),
+    safe_config(settings_button, [{classes, button_class(navigation_class(Page, settings))}]),
+    safe_config(status_card, [{show, Page =:= dashboard}]),
+    case {Page, State#state.settings} of
+        {settings, undefined} -> load_settings(State#state{page = Page});
+        _ -> State#state{page = Page}
+    end.
 
 navigation_class(Page, Page) -> suggested_action;
 navigation_class(_Current, _Button) -> flat.
@@ -918,7 +1098,7 @@ safe_destroy(Object) ->
     end.
 
 set_feedback(Text, Kind) ->
-    safe_config(feedback_label, [{text, Text}, {css_class, feedback_class(Kind)}]).
+    safe_config(feedback_label, [{label, Text}, {css_class, feedback_class(Kind)}]).
 
 feedback_class(info) -> dim_label;
 feedback_class(ok) -> status_ok;
@@ -1007,11 +1187,21 @@ action_pending_text(stop) -> "Stopping listener…";
 action_pending_text(restart) -> "Restarting listener…";
 action_pending_text(cleanup) -> "Cleaning stale processes…";
 action_pending_text(input_source) -> "Changing input source…";
-action_pending_text(trigger_phrases) -> "Updating trigger phrases…";
+action_pending_text(open_training) -> "Opening voice training…";
+action_pending_text(voice_settings) -> "Saving voice settings…";
 action_pending_text(timing) -> "Updating timing…";
 action_pending_text(echo) -> "Changing output logging…";
 action_pending_text(auto_cleanup) -> "Changing automatic cleanup…".
 
+action_feedback(voice_settings, {ok, _}) -> "Voice settings saved.";
+action_feedback(voice_settings, {error, {whisper_stream_not_found, _}}) ->
+    "Wake listening needs whisper-stream. Set its executable or turn off wake listening to use DJ Talk.";
+action_feedback(voice_settings, {error, {whisper_model_not_found, _}}) ->
+    "Wake listening needs a readable Whisper model. Check its path or turn off wake listening.";
+action_feedback(voice_settings, {error, wake_microphone_busy}) ->
+    "Finish or cancel Talk, then save voice settings.";
+action_feedback(voice_settings, {error, invalid_wake_phrase}) ->
+    "Enter one or more wake phrases containing letters or numbers.";
 action_feedback(cleanup, {ok, []}) ->
     "No stale whisper-stream processes found.";
 action_feedback(cleanup, {ok, Pids}) when is_list(Pids) ->
@@ -1027,7 +1217,8 @@ action_name(stop) -> "Stop";
 action_name(restart) -> "Restart";
 action_name(cleanup) -> "Cleanup";
 action_name(input_source) -> "Input change";
-action_name(trigger_phrases) -> "Trigger update";
+action_name(open_training) -> "Voice training";
+action_name(voice_settings) -> "Voice settings";
 action_name(timing) -> "Timing update";
 action_name(echo) -> "Output logging update";
 action_name(auto_cleanup) -> "Cleanup policy update".

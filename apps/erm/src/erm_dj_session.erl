@@ -70,7 +70,7 @@ handle_call(listen,_,S)->
     {reply,ok,launch(voice,fun(Ref,Parent)->
         Meter=fun(Level)->Parent!{voice_level,Ref,Level} end,
         Mod:capture(O#{mic_level_fun=>Meter},fun(Phase)->Parent!{voice_phase,Ref,Phase} end)
-    end,set_phase(listening,<<"Listening… say what you would like to hear."/utf8>>,S1#{last_error=>undefined,planner=>undefined}),voice_timeout(O))};
+    end,set_phase(listening,<<"Preparing the microphone…"/utf8>>,S1#{last_error=>undefined,planner=>undefined}),voice_timeout(O))};
 handle_call(cancel_listen,_,S=#{job:=#{kind:=voice}})->
     {reply,ok,idle_after_cancel(cancel_job(S))};
 handle_call(cancel_listen,_,S)->{reply,ok,S};
@@ -125,8 +125,12 @@ handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=plan},planner:=B}) when 
     {noreply,request_failed({intent_timeout,B},S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=K}}) when K=:=match; K=:=plan ->
     {noreply,request_failed(timeout,S)};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=voice}})->
+    {noreply,voice_error(timeout,cancel_job(S))};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref}})->
     {noreply,failed(timeout,cancel_job(S))};
+handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon,kind:=voice}})->
+    {noreply,voice_error({worker_down,Reason},finish_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon}})->
     {noreply,failed({worker_down,Reason},finish_job(S))};
 handle_info({prefetched,Ref},S=#{prefetch:=#{ref:=Ref}})->
@@ -188,10 +192,10 @@ accept(plan,{ok,#{action:=next}},S)->request_next(S);
 accept(plan,{ok,#{action:=A}},S) when A=:=play;A=:=pause;A=:=stop->control(A,S);
 accept(plan,{error,R},S)->request_failed(R,S);
 accept(plan,_,S)->request_failed(invalid_dj_intent,S);
-accept(voice,{ok,T},S)->case text(T) of {ok,Text}->plan(Text,S);_->failed(no_speech,S) end;
+accept(voice,{ok,T},S)->case text(T) of {ok,Text}->plan(Text,S);_->voice_error(no_speech,S) end;
 accept(voice,{error,cancelled},S)->idle_after_cancel(S);
-accept(voice,{error,R},S)->failed(R,S);
-accept(voice,_,S)->failed(voice_failed,S);
+accept(voice,{error,R},S)->voice_error(R,S);
+accept(voice,_,S)->voice_error(voice_failed,S);
 accept(match,{selection,C,{ok,[T|Rest]=Rows}},S) when is_map(T)->
     %% Local-only sessions keep ranking anew on every advance. A remote
     %% result builds a small explicit queue so its next download can overlap
@@ -526,6 +530,8 @@ track_message(Prefix,_) -> Prefix.
 match_stage(scanning,S)->working(scanning,<<"Checking your music library…"/utf8>>,S);
 match_stage(catalog,S)->working(catalog,<<"Checking the Ektoplazm catalog…"/utf8>>,S);
 match_stage(matching,S)->working(matching,<<"Ranking matching tracks…"/utf8>>,S).
+%% A failed recording never replaced the playing mix. Keep its queue and Auto state.
+voice_error(R,S)->maybe_eof(set_phase(error,error_message(R),S#{last_error=>R})).
 failed(R,S)->request_failed(R,S#{queue=>[]}).
 request_failed(R,S)->set_phase(error,error_message(R),(hold_queue(cancel_job(S)))#{enabled=>false,last_error=>R}).
 error_message({empty_library,#{request:=#{source:=ektoplazm}}})->
@@ -570,13 +576,27 @@ error_message(intent_unavailable)-><<"The DJ language model is unavailable. Chec
 error_message(no_matching_tracks)-><<"No indexed tracks match that artist, genre or tempo.">>;
 error_message(scan_cancelled)-><<"Your music library changed during scanning. Try the request again.">>;
 error_message(needs_tempo_reference)-><<"Choose a tempo first, such as 110 BPM, then ask for faster or slower.">>;
+error_message({whisper_cli_not_found,_})->
+    <<"Talk needs whisper-cli. Open Voice settings and select the Whisper CLI executable.">>;
+error_message({whisper_model_not_found,_})->
+    <<"Talk needs a Whisper model. Open Voice settings and select your ggml model file.">>;
+error_message(wake_microphone_busy)-><<"The microphone is in use. Try Talk again when the other capture or settings change finishes.">>;
+error_message({wake_microphone,_})-><<"Could not pause the wake listener for Talk. Check Voice settings and try again.">>;
+error_message({wake_microphone_restore,_})-><<"Could not resume the wake listener after Talk. Check its status in Voice settings.">>;
+error_message({recorder_not_found,_})->
+    <<"Talk could not find arecord. Install alsa-utils or set the DJ voice recorder path.">>;
+error_message({tool_open,recorder,_})-><<"Could not start arecord. Check the recorder path and permissions.">>;
+error_message({capture_exit,_})-><<"Microphone capture failed. Check the ALSA input device and whether it is busy.">>;
+error_message({tool_open,transcriber,_})-><<"Could not start whisper-cli. Check its path and permissions in Voice settings.">>;
+error_message({transcriber_exit,_})-><<"Whisper could not transcribe this recording. Check the CLI and model in Voice settings.">>;
+error_message(missing_or_oversized_transcript)-><<"Whisper did not return a usable transcript. Check the CLI and model in Voice settings.">>;
 error_message(configure_local_whisper_cli_and_model)-><<"Voice needs a local Whisper executable and model. You can type a request meanwhile.">>;
 error_message(configure_arecord)-><<"The microphone recorder is unavailable. Configure arecord or type a request.">>;
 error_message(invalid_voice_configuration)-><<"Check your local Whisper and microphone configuration, or type a request.">>;
 error_message(no_speech_audio)-><<"No speech was captured. Try again closer to the microphone, or type a request.">>;
 error_message(empty_transcript)-><<"I did not hear a request. Try again or type it below.">>;
 error_message(whisper_unavailable)-><<"Voice needs a local Whisper executable and model. You can type a request meanwhile.">>;
-error_message({voice_configuration,_})-><<"Check your local Whisper model and microphone settings, or type a request.">>;
+error_message({voice_configuration,_})-><<"Open Voice settings to check the selected Whisper configuration.">>;
 error_message(music_library_unavailable)-><<"The music library is unavailable. Start the playlist service and try again.">>;
 error_message(music_backend_timeout)-><<"The music matcher took too long. Please try again.">>;
 error_message(music_scan_timeout)-><<"Checking the music library took too long. Check scan status before trying again.">>;
@@ -672,7 +692,7 @@ public(S)->
       current=>maps:get(current,S),context=>maps:get(context,S),
       queue=>[maps:with([id,title,artist,tags,score,source],T) || T<-maps:get(queue,S)],
       last_request=>maps:get(last_request,S),last_error=>maps:get(last_error,S),
-      mic_ref=>MicRef,mic_level=>MicLevel,voice_backend=>whisper,matcher=>erm_dj_engine}.
+      mic_ref=>MicRef,mic_level=>MicLevel,voice_backend=>whisper,talk_backend=>whisper_cli,matcher=>erm_dj_engine}.
 module(Key,Default,S)->maps:get(Key,maps:get(opts,S),Default).
 voice_timeout(O)->bounded(voice_timeout_ms,O,45000,5000,180000).
 bounded(K,O,D,Lo,Hi)->case maps:get(K,O,D) of N when is_integer(N),N>=Lo,N=<Hi->N;_->D end.

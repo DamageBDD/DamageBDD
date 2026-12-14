@@ -309,6 +309,23 @@ handle_info({gtkgs, dj_request_button, click, _Data, _Args}, State) ->
     {noreply, submit_dj_request(State)};
 handle_info({gtkgs, dj_request_entry, keypress, _Data, ['Return', _Text]}, State) ->
     {noreply, submit_dj_request(State)};
+handle_info({gtkgs, dj_voice_settings, click, _, _},
+            State = #state{layout = listening, show_requested = true, window = Window})
+  when Window =/= undefined ->
+    Player = self(),
+    spawn(fun() ->
+        case safe_apply_quiet(whisper_trigger_ui, show_settings, []) of
+            {error, Reason} -> Player ! {voice_settings_error, Window, Reason};
+            _ -> ok
+        end
+    end),
+    {noreply, State};
+handle_info({voice_settings_error, Window, Reason},
+            State = #state{layout = listening, show_requested = true, window = Window}) ->
+    ?LOG_WARNING("Could not open voice settings: ~p", [Reason]),
+    Message = "Could not open Voice settings. Check the ERM desktop log.",
+    update_status(Message),
+    {noreply, State#state{dj_notice = Message}};
 handle_info({gtkgs, dj_mic_button, click, _Data, _Args}, State) ->
     {noreply, dj_action(listen, [], State)};
 handle_info({gtkgs, dj_auto_button, click, _Data, _Args}, State) ->
@@ -674,6 +691,10 @@ builtin_listening_tree() ->
                                     {label, title_label,
                                         [{text, "ERM / LISTEN"}, {align, start},
                                          {hexpand, true}, {class, "dj-wordmark"}]},
+                                    {button, dj_voice_settings,
+                                        [{label, "Voice settings"}, {min_height, 44},
+                                         {tooltip, "Configure Whisper and wake words"},
+                                         {class, "dj-pill"}]},
                                     {button, dj_auto_button,
                                         [{label, "Auto · Off"}, {min_height, 44},
                                          {tooltip, "Let the DJ keep choosing music"},

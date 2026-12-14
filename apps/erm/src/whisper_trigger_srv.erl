@@ -48,6 +48,7 @@
     trigger_phrases/0,
     matches_trigger/1,
     set_trigger_word/1,
+    reserve_microphone/0, release_microphone/1, with_wake_change/2,
     set_trigger_phrases/1,
     list_input_sources/0,
     current_input_source/0,
@@ -93,7 +94,8 @@
     last_transcript_at_ms = undefined,
     transcript_count = 0,
     trigger_count = 0,
-    buffer = <<>>
+    buffer = <<>>,
+    mic_guest = undefined
 }).
 
 -define(DEFAULT_STEP_MS, 500).
@@ -113,7 +115,7 @@
 %%                                      {trigger_phrases, ["bob"]}]}]}].
 %% Explicit start_link/1 options replace the application settings.
 configuration() ->
-    normalize_options(application:get_env(erm, whisper_trigger, [])).
+    erm_voice_settings:trigger_options().
 
 normalize_options(Opts) when is_map(Opts) ->
     {ok, Opts};
@@ -203,6 +205,64 @@ configure(Options) ->
         Error -> Error
     end.
 
+%% The short-lived recording owner holds a local ETS lock. Its lifetime
+%% also covers a listener restart and it disappears if the owner dies.
+-define(MIC_LOCK, erm_voice_microphone_lock).
+
+reserve_microphone() ->
+    case take_mic_lock() of
+        {ok, Table} ->
+            %% Mutable resume intent survives a supervised listener restart.
+            Ref = atomics:new(1, []),
+            true = ets:insert(Table, {recording, self(), Ref}),
+            case microphone_call({reserve_microphone, Ref}) of
+                ok -> {ok, {self(), Table, Ref}};
+                {error, _} = Error ->
+                    _ = release_microphone({self(), Table, Ref}),
+                    Error
+            end;
+        Error -> Error
+    end.
+
+release_microphone({Owner, Table, Ref}) when Owner =:= self() ->
+    case active_recording() of
+        {Owner, Ref} ->
+            %% Keep the lock until resume completes, but a worker that restarts
+            %% during release should use its normal configured startup state.
+            true = ets:delete(Table, recording),
+            try microphone_call({release_microphone, Ref})
+            after ets:delete(Table) end;
+        _ -> ok
+    end.
+
+with_wake_change(Enabled, Fun) ->
+    case take_mic_lock() of
+        {ok, Table} -> try Fun() after ets:delete(Table) end;
+        {error, wake_microphone_busy} = Busy when Enabled =:= false ->
+            %% Disabling only closes children. The recording owner must never
+            %% bring a listener back after the user turned wake listening off.
+            case active_recording() of none -> Busy; _ -> Fun() end;
+        Error -> Error
+    end.
+
+take_mic_lock() ->
+    try {ok, ets:new(?MIC_LOCK, [named_table, protected, set])}
+    catch error:badarg -> {error, wake_microphone_busy} end.
+
+active_recording() ->
+    try ets:lookup(?MIC_LOCK, recording) of
+        [{recording, Owner, Ref}] -> {Owner, Ref};
+        [] -> none
+    catch error:badarg -> none end.
+
+microphone_call(Request) ->
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid ->
+            try gen_server:call(Pid, Request, 5000)
+            catch exit:Reason -> {error, {wake_microphone, Reason}} end
+    end.
+
 cleanup_existing() ->
     call_if_started(cleanup_existing).
 
@@ -270,8 +330,11 @@ init(Opts) ->
         {ok, Bin, Model} ->
             case configure_state(Opts, Bin, Model) of
                 {ok, State0} ->
-                    case maps:get(auto_start, Opts, true) of
-                        true ->
+                    Auto = maps:get(auto_start, Opts, true),
+                    case {active_recording(), Auto} of
+                        {{Owner, Ref}, _} ->
+                            {ok, remember_guest(Owner, Ref, Auto, State0)};
+                        {none, true} ->
                             case open_stream(State0) of
                                 {ok, State1} ->
                                     {ok, State1};
@@ -281,7 +344,7 @@ init(Opts) ->
                                     %% unavailable. start_listening/0 can retry it.
                                     {ok, State0#state{last_error = Reason}}
                             end;
-                        false ->
+                        {none, false} ->
                             {ok, State0}
                     end;
                 {error, Reason} ->
@@ -291,6 +354,33 @@ init(Opts) ->
             {stop, Reason}
     end.
 
+handle_call({reserve_microphone, Ref}, {Owner, _}, State) ->
+    case {active_recording(), State#state.mic_guest} of
+        {{Owner, Ref}, undefined} ->
+            Running = is_port(State#state.port),
+            _ = erm_voice:reset(),
+            Stopped = close_stream(State),
+            case State#state.os_pid of
+                Pid when is_integer(Pid) ->
+                    case process_running(Pid) of
+                        false -> {reply, ok, remember_guest(Owner, Ref, Running, Stopped)};
+                        true -> {reply, {error, {wake_microphone, stream_still_running}},
+                                 Stopped#state{os_pid = Pid, last_error = stream_still_running}}
+                    end;
+                _ -> {reply, ok, remember_guest(Owner, Ref, false, Stopped)}
+            end;
+        {{Owner, Ref}, {Owner, Ref, _, _}} -> {reply, ok, State};
+        _ -> {reply, {error, wake_microphone_busy}, State}
+    end;
+handle_call({release_microphone, Ref}, {Owner, _}, State = #state{mic_guest = {Owner, Ref, _, _}}) ->
+    {Reply, Next} = end_guest(State),
+    {reply, Reply, Next};
+handle_call({release_microphone, _}, _, State) -> {reply, ok, State};
+handle_call(Request, _, S = #state{mic_guest = {Owner, Ref, Mon, _}})
+  when Request =:= start_listening; Request =:= restart_listening; Request =:= stop_listening ->
+    Resume = Request =/= stop_listening,
+    atomics:put(Ref, 1, resume_flag(Resume)),
+    {reply, ok, S#state{mic_guest = {Owner, Ref, Mon, Resume}}};
 handle_call(start_listening, _From, State = #state{port = Port}) when is_port(Port) ->
     {reply, {ok, already_listening}, State};
 handle_call(start_listening, _From, State0) ->
@@ -304,7 +394,7 @@ handle_call(stop_listening, _From, State = #state{port = Port}) when is_port(Por
     subsystem_log(info, "whisper trigger listening stopped"),
     {reply, ok, State1};
 handle_call(stop_listening, _From, State) ->
-    {reply, {ok, already_stopped}, State};
+    {reply, {ok, already_stopped}, State#state{last_error = undefined}};
 handle_call(restart_listening, _From, State0) ->
     State1 = close_stream(State0),
     case open_stream(State1) of
@@ -387,6 +477,7 @@ handle_call(health, _From, State) ->
         #{
             ready => true,
             listening => Listening,
+            microphone_reserved => State#state.mic_guest =/= undefined,
             os_pid => State#state.os_pid,
             bin => State#state.bin,
             model => State#state.model,
@@ -403,6 +494,7 @@ handle_call(status, _From, State) ->
         backend => whisper_cpp,
         ready => true,
         listening => is_port(State#state.port),
+        microphone_reserved => State#state.mic_guest =/= undefined,
         os_pid => State#state.os_pid,
         last_error => State#state.last_error,
         bin => State#state.bin,
@@ -435,6 +527,9 @@ handle_call(_Req, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info({'DOWN', Mon, process, Owner, _}, State = #state{mic_guest = {Owner, _, Mon, _}}) ->
+    {_, Next} = end_guest(State),
+    {noreply, Next};
 handle_info({Port, {data, Data}}, State0 = #state{port = Port, buffer = Buffer0}) ->
     %% Read the lease directly so isolated voice builds need no TTS module.
     Now = erlang:monotonic_time(millisecond),
@@ -480,16 +575,19 @@ terminate(_Reason, State) ->
     ok.
 
 code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
+    case tuple_size(State) =:= record_info(size, state) - 1 of
+        true -> {ok, erlang:append_element(State, undefined)};
+        false -> {ok, State}
+    end.
 
 %%%===================================================================
 %%% Runtime configuration
 %%%===================================================================
 
 resolve_runtime(Opts) ->
-    case resolve_executable(maps:get(bin, Opts, auto)) of
+    case erm_voice_settings:resolve_stream(Opts#{whisper_stream => maps:get(bin, Opts, auto)}) of
         {ok, Bin} ->
-            case resolve_model(maps:get(model, Opts, auto)) of
+            case erm_voice_settings:resolve_model(Opts#{whisper_model => maps:get(model, Opts, auto)}) of
                 {ok, Model} -> {ok, Bin, Model};
                 Error -> Error
             end;
@@ -539,19 +637,45 @@ configure_state(Opts, Bin, Model) ->
             end
     end.
 
+remember_guest(Owner, Ref, Resume, State) ->
+    Intent = case atomics:compare_exchange(Ref, 1, 0, resume_flag(Resume)) of
+        ok -> Resume;
+        Previous -> Previous =:= 1
+    end,
+    State#state{mic_guest = {Owner, Ref, monitor(process, Owner), Intent}}.
+
+resume_flag(true) -> 1;
+resume_flag(false) -> 2.
+
+end_guest(State = #state{mic_guest = {_, _, Mon, Resume}}) ->
+    demonitor(Mon, [flush]),
+    Next = State#state{mic_guest = undefined},
+    case Resume of
+        false -> {ok, Next};
+        true ->
+            %% We already closed our own process. Do not run stale-instance
+            %% cleanup against any other user processes on this resume.
+            case open_stream(Next, false) of
+                {ok, Running} -> {ok, Running};
+                {error, Why} -> {{error, {wake_microphone, Why}}, Next#state{last_error = Why}}
+            end
+    end.
+
+open_stream(State) -> open_stream(State, true).
+
 open_stream(
     State = #state{
         opts = Opts,
         bin = Bin0,
         model = Model0,
         trigger_phrases = Phrases
-    }
+    }, Cleanup
 ) ->
     _ = erm_voice:reset(),
     Bin = arg(Bin0),
     Model = arg(Model0),
     Args = stream_args(Opts, Model),
-    _ = maybe_cleanup_existing(Bin, Model, Opts),
+    _ = Cleanup andalso maybe_cleanup_existing(Bin, Model, Opts),
     try
         open_port(
             {spawn_executable, Bin},
@@ -629,7 +753,10 @@ stream_args(Opts, Model) ->
             false -> ["--no-gpu"]
         end,
     Flash =
-        case maps:get(flash_attention, Opts, true) of
+        %% Let the installed build choose its default. Older whisper.cpp
+        %% stream binaries reject both explicit flash-attention flags.
+        case maps:get(flash_attention, Opts, auto) of
+            auto -> [];
             true -> ["--flash-attn"];
             false -> ["--no-flash-attn"]
         end,
@@ -640,104 +767,6 @@ stream_args(Opts, Model) ->
         end,
     Extra = normalize_extra_args(maps:get(extra_args, Opts, [])),
     Base ++ Gpu ++ Flash ++ Fallback ++ Extra.
-
-resolve_executable(auto) ->
-    Candidates = executable_candidates(),
-    case first_executable(Candidates) of
-        false -> {error, {whisper_stream_not_found, Candidates}};
-        Path -> {ok, Path}
-    end;
-resolve_executable(Path0) ->
-    Name = arg(Path0),
-    Path =
-        case lists:member($/, Name) of
-            true -> filename:absname(Name);
-            false -> os:find_executable(Name)
-        end,
-    case Path =/= false andalso is_executable(Path) of
-        true -> {ok, Path};
-        false -> {error, {whisper_stream_not_executable, Name}}
-    end.
-
-resolve_model(auto) ->
-    Candidates = model_candidates(),
-    case first_regular_file(Candidates) of
-        false -> {error, {whisper_model_not_found, Candidates}};
-        Path -> {ok, Path}
-    end;
-resolve_model(Path0) ->
-    Path = path(Path0),
-    case filelib:is_regular(Path) of
-        true -> {ok, Path};
-        false -> {error, {whisper_model_not_found, Path}}
-    end.
-
-executable_candidates() ->
-    lists:filter(
-        fun(Value) -> Value =/= false end,
-        [
-            os:find_executable("whisper-stream"),
-            "/usr/bin/whisper-stream",
-            "/usr/local/bin/whisper-stream",
-            "/opt/whisper.cpp/build/bin/whisper-stream",
-            "/opt/whisper.cpp/stream"
-        ]
-    ).
-
-model_candidates() ->
-    Home = home_dir(),
-    DataHome = xdg_data_home(Home),
-    Names = [
-        "ggml-large-v3-turbo.bin",
-        "ggml-large-v3.bin",
-        "ggml-medium.en.bin",
-        "ggml-medium.bin"
-    ],
-    Dirs = [
-        filename:join(DataHome, "whisper.cpp/models"),
-        filename:join(DataHome, "whisper-toggle/models"),
-        filename:join(Home, ".cache/whisper"),
-        "/usr/share/whisper.cpp/models",
-        "/usr/local/share/whisper.cpp/models",
-        "/opt/whisper.cpp/models"
-    ],
-    [filename:join(Dir, Name) || Name <- Names, Dir <- Dirs].
-
-first_executable(Paths) ->
-    first_match(fun is_executable/1, Paths).
-
-first_regular_file(Paths) ->
-    first_match(fun filelib:is_regular/1, Paths).
-
-first_match(_Predicate, []) ->
-    false;
-first_match(Predicate, [Path | Rest]) ->
-    case Predicate(Path) of
-        true -> Path;
-        false -> first_match(Predicate, Rest)
-    end.
-
-is_executable(Path) ->
-    case file:read_file_info(Path) of
-        {ok, Info} ->
-            %% owner/group/other execute bits
-            Info#file_info.type =:= regular andalso
-                (Info#file_info.mode band 8#111) =/= 0;
-        _ ->
-            false
-    end.
-
-home_dir() ->
-    case os:getenv("HOME") of
-        false -> "/tmp";
-        Value -> Value
-    end.
-
-xdg_data_home(Home) ->
-    case os:getenv("XDG_DATA_HOME") of
-        false -> filename:join(Home, ".local/share");
-        Value -> Value
-    end.
 
 default_threads() ->
     case erlang:system_info(logical_processors_available) of
@@ -851,9 +880,6 @@ normalize_extra_args(Args) when is_list(Args) ->
 normalize_extra_args(OneArg) ->
     [arg(OneArg)].
 
-path(Value) ->
-    filename:absname(arg(Value)).
-
 %%%===================================================================
 %%% Transcript handling
 %%%===================================================================
@@ -960,11 +986,12 @@ transcript_text(Record0) ->
 plain_transcript_text(<<>>) ->
     ignore;
 plain_transcript_text(Record) when byte_size(Record) =< 1024 ->
+    %% Identify log records by their actual delimiters. A wake word can be
+    %% "Whisper", "Audio", "Jack", or any other ordinary spoken word.
     DiagnosticPattern =
-        "^(\\[|###|capture device|whisper|ggml|main\\s*:|init\\s*:|"
-        "system_info\\s*:|audio|error\\s*:|warning\\s*:|info\\s*:|alsa|"
-        "jack|pipewire|pulseaudio|cuda|metal|openvino|coreml|using\\s+|"
-        "loading\\s+|loaded\\s+|found\\s+|processing\\s+|timings\\s*:|/)",
+        "^(?:\\[|###|/|capture device #[0-9]+:|ALSA lib |"
+        "(?:whisper|ggml|audio|cuda|metal|openvino|coreml)(?:[_-]\\w+)*\\s*:"
+        "|(?:main|init|system_info|error|warning|info|jack|pipewire|pulseaudio|timings)\\s*:)",
     case re:run(Record, DiagnosticPattern, [caseless, unicode]) of
         nomatch -> {ok, Record};
         _ -> ignore
@@ -1381,6 +1408,18 @@ trigger_boundaries_test_() ->
         ]
     ].
 
+plain_wake_transcript_test() ->
+    lists:foreach(fun(T) -> ?assertEqual({ok, T}, transcript_text(T)) end,
+                  [<<"Whisper play music">>, <<"Audio, next">>, <<"Jack pause">>,
+                   <<"Found a track">>, <<"Using headphones">>]),
+    lists:foreach(fun(T) -> ?assertEqual(ignore, transcript_text(T)) end,
+                  [<<"whisper_init_from_file_with_params_no_state: loading model">>,
+                   <<"ggml_cuda_init: found 1 CUDA device">>, <<"main: processing">>,
+                   <<"init: found 2 capture devices">>, <<"Capture device #0: 'Mic'">>,
+                   <<"ALSA lib pcm.c: Unknown PCM">>, <<"[Start speaking]">>]),
+    ?assertEqual({ok, <<"Whisper, play">>},
+                 transcript_text(<<"[00:01.000 --> 00:02.000] Whisper, play">>)).
+
 phrase_normalization_test() ->
     ?assertEqual(
         {match, <<"hey bob">>},
@@ -1455,6 +1494,13 @@ whisper_trace_changed(Event, Value) ->
     end.
 
 -ifdef(TEST).
+stream_uses_installed_attention_default_test() ->
+    Args = stream_args(#{}, "model.bin"),
+    ?assertNot(lists:member("--flash-attn", Args)),
+    ?assertNot(lists:member("--no-flash-attn", Args)),
+    ?assert(lists:member("--flash-attn", stream_args(#{flash_attention => true}, "model.bin"))),
+    ?assert(lists:member("--no-flash-attn", stream_args(#{flash_attention => false}, "model.bin"))).
+
 trace_redraw_dedupe_test() ->
     Key = {?MODULE, trace_last, forward_transcript},
     erase(Key),

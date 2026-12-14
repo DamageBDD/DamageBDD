@@ -169,16 +169,30 @@ paths. Do not replace unrelated application settings:
 ]}.
 ```
 
-Whisper is the default voice backend. The capture adapter inherits existing
-native Whisper/device and voice-notes model settings when available. Explicit
-`dj_session.voice` values win. It uses `arecord` and local `whisper-cli` because
-the native continuous voice stream does not expose an isolated one-shot
-transcript API. It does not enable or redirect that ambient command stream.
-Use a shared ALSA/PipeWire capture device if another service already owns the
-microphone. Recordings and transcripts are temporary and removed after use or
-cancellation. The default overall voice deadline is 45 seconds; if increasing
-recording/transcription limits, also increase `voice_timeout_ms` appropriately
-(maximum 180000).
+### Set up Talk and a wake word
+
+Open **Voice settings** in the Listening player or the **Voice** window. Opening settings lets you inspect the configuration before enabling the microphone.
+
+**Talk** records one request with `arecord` and transcribes it with local `whisper-cli`. It works with wake listening switched off. Leave the executable and model fields empty for automatic discovery, or enter the paths to your installed `whisper-cli` and Whisper GGML model. A configured `whisper-stream` installation can supply a sibling CLI and the same model. Save the settings and tap **Talk** to test the device with a short request.
+
+For hands-free commands, select the wake backend, turn **Wake listening** on and save. With Whisper, enter one or more comma-separated wake phrases. For example, set `computer` and say “Hey computer, pause.” ERM matches the addressed wake phrase case-insensitively.
+
+| Wake backend | What it does |
+| --- | --- |
+| Whisper | Runs `whisper-stream` against the configured model and matches spoken wake phrases. The stream executable is a separate setting from the DJ’s CLI. |
+| Whisper with speaker verification | Uses ERM’s native Whisper worker and its existing speaker verification and VAD settings. |
+| Trained phrases (experimental) | Recognises enrolled whole commands. Open Voice Training to set the wake phrase bound to the speaker’s templates. |
+
+The separate ECAI speaker-matching experiment identifies enrolled voices. Free-form DJ requests use Whisper with all three wake options. The DJ’s music planner is configured separately below.
+
+Saved UI preferences override the corresponding application settings. They are stored in `$XDG_CONFIG_HOME/erm/voice.config`, normally `~/.config/erm/voice.config`. Unedited options continue to use the existing ERM configuration. From the running ERM user shell, these calls show the effective settings and the health of the selected wake backend.
+
+```erlang
+erm_voice_settings:get().
+maps:get(speech, maps:get(checks, erm_voice_health:check())).
+```
+
+When the streaming Whisper listener owns the microphone, Talk pauses it for the recording and releases the microphone before transcription. If a separate application, the native Whisper worker or the trained-phrase worker has exclusive access to the device, use a shared ALSA/PipeWire device under `dj_session.voice.input_device` or turn off wake listening before retrying. The temporary recording and transcript are removed after use or cancellation. The default overall request deadline is 45 seconds. If increasing recording or transcription limits, adjust `voice_timeout_ms` to cover both (maximum 180000).
 
 ### Connect the desktop DJ to ECAI
 

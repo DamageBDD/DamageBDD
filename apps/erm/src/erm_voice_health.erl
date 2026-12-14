@@ -25,6 +25,7 @@ check_services(Timeout, Probe) ->
     Speech = service(
         case Backend of
             native -> erm_native_voice;
+            phrases -> erm_phrase_voice;
             _ -> whisper_trigger_srv
         end,
         Timeout
@@ -78,7 +79,7 @@ check_services(Timeout, Probe) ->
 
 voice_config() ->
     try
-        W = as_map(application:get_env(erm, whisper_trigger, [])),
+        {ok, W} = erm_voice_settings:trigger_options(),
         V = as_map(maps:get(voice, W, [])),
         true = is_boolean(maps:get(enabled, W, true)),
         true = is_boolean(maps:get(enabled, V, true)),
@@ -140,10 +141,17 @@ whisper_check(true, {ok, S}) ->
         has_last_error => maps:get(last_error, S, undefined) =/= undefined
     }.
 
-speech_check(native, false, _) ->
-    (result(disabled))#{backend => native};
-speech_check(native, true, {error, Reason}) ->
-    (result(error, Reason))#{backend => native};
+speech_check(Backend, false, _) ->
+    (result(disabled))#{backend => Backend};
+speech_check(Backend, true, {error, Reason}) ->
+    (result(error, Reason))#{backend => Backend};
+speech_check(phrases, true, {ok, S}) ->
+    Summary = maps:with([ready, listening, enrolled, observe_only, phase, error], S),
+    Status = case maps:get(ready, S, false) andalso maps:get(enrolled, S, false) of
+        true -> ok;
+        false -> error
+    end,
+    Summary#{backend => phrases, status => Status};
 speech_check(native, true, {ok, S}) ->
     Summary = maps:with(
         [ready, processing, muted, enrolled, binary, arecord, error, retry_in_ms], S

@@ -18,6 +18,7 @@
     probe/2,
     thumbnail/2,
     audio_window/2,
+    terminate_owned_tool/1,
     normalize_path/1
 ]).
 
@@ -198,6 +199,14 @@ probe_output(Port, Deadline, Output, MaxBytes, CallerMonitor, Kill) ->
             terminate_probe(Port, Kill), {error, cancelled}
     after Wait ->
         terminate_probe(Port, Kill), {error, timeout}
+    end.
+
+%% Used by bounded local tools whose port owner also handles cancellation.
+terminate_owned_tool(Port) when is_port(Port) ->
+    case {erlang:port_info(Port, connected), os:find_executable("kill")} of
+        {{connected, Owner}, Kill} when Owner =:= self(), is_list(Kill) ->
+            terminate_probe(Port, Kill);
+        _ -> ok
     end.
 
 terminate_probe(Port, Kill) ->

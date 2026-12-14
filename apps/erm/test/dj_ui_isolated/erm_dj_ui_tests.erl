@@ -99,6 +99,9 @@ listening_session()->
         receive {mpv_command,F,_}->error({unexpected_startup_command,F});
                 {dj_action,F,_,_}->error({unexpected_startup_action,F})
         after 30->ok end,
+        ?assertEqual("Voice settings",gtkgs:read(dj_voice_settings,label)),
+        send(Player,dj_voice_settings),
+        receive opened_voice_settings -> ok after 1000 -> error(settings_not_opened) end,
         send(Player,play_button),expect_action(toggle,[]),
         send(Player,next_button),expect_action(next,[]),
         receive legacy_next->error(legacy_next_used) after 10->ok end,

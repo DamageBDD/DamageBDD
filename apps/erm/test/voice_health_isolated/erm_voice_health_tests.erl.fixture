@@ -9,6 +9,7 @@ observability_test_() ->
         ?_test(unavailable()),
         ?_test(bounded_status()),
         ?_test(native_startup_error()),
+        ?_test(phrase_health()),
         ?_test(tcp_probe()),
         ?_test(?assertMatch(#{status := error}, erm_voice_health:check(#{timeout_ms => -1})))
     ] end}.
@@ -90,6 +91,21 @@ native_startup_error() ->
         #{checks := #{speech := Speech}} = erm_voice_health:check(),
         ?assertMatch(#{backend := native, status := error, binary := Binary,
                        error := Reason, retry_in_ms := 4000}, Speech),
+        ?assertNot(maps:is_key(last, Speech))
+    after
+        exit(Pid, kill),
+        application:unset_env(erm, whisper_trigger)
+    end.
+
+phrase_health() ->
+    State = #{ready => true, enrolled => true, observe_only => true,
+              last => <<"private phrase">>},
+    Pid = spawn(fun() -> status_server(State) end),
+    true = register(erm_phrase_voice, Pid),
+    application:set_env(erm, whisper_trigger, [{backend, phrases}]),
+    try
+        #{checks := #{speech := Speech}} = erm_voice_health:check(),
+        ?assertMatch(#{backend := phrases, status := ok, observe_only := true}, Speech),
         ?assertNot(maps:is_key(last, Speech))
     after
         exit(Pid, kill),

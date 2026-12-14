@@ -6,7 +6,7 @@ export DJ_LISTEN_APP DJ_LISTEN_TMP
 trap 'rm -rf "$DJ_LISTEN_TMP"' EXIT INT TERM
 "${ERL:-erl}" -noshell -eval '
  App=os:getenv("DJ_LISTEN_APP"), Tmp=os:getenv("DJ_LISTEN_TMP"),
- Sources=["erm_dj_intent","erm_dj_voice","erm_dj_session","erm_mpv_proc","erm_sup",
+ Sources=["erm_dj_intent","erm_dj_voice","erm_dj_session","erm_mpv_proc","erm_sup","erm_voice_settings","whisper_trigger_srv","erm_voice","erm_voice_boundary",
           "erm_dj_artwork","erm_dj_beats","erm_dj_beat_clock","media_scan"],
  Tests=[erm_dj_intent_tests,erm_dj_voice_tests,erm_dj_mpv_tests,erm_dj_artwork_tests,
         erm_dj_beats_tests,erm_dj_beat_clock_tests],
