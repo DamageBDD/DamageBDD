@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Games
+Comment=Your native game library
+Exec=erm games
+TryExec=erm
+Icon=applications-games
+Terminal=false
+Categories=Game;
+Keywords=Games;BeamNG;Insurgency;Steam;Heroic;Lutris;
+StartupWMClass=erm_games

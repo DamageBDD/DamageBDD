@@ -25,7 +25,7 @@ The preferred capability map is:
 #{
     gtk_version => {4, Minor, Micro},
     protocol_version => 1,
-    widgets => [window, box, button, label, entry, text_view, list_view,
+    widgets => [window, box, flow_box, button, label, entry, text_view, list_view,
                 scale, picture, scrolled_box, map],
     dialogs => alert_dialog,
     snapshot => true,
@@ -73,7 +73,7 @@ Native types in v1 are capability-negotiated. The current desktop backend
 advertises:
 
 ```text
-window, box, button, label, entry, text_view, list_view, scale,
+window, box, flow_box, button, label, entry, text_view, list_view, scale,
 picture, scrolled_box, map (when built with libshumate)
 ```
 
@@ -83,6 +83,22 @@ under the window and append the remaining layout below it. A `box` maps to
 generic-container API.
 Child layout keys such as `expand`, `border`, and `align` are interpreted when
 the child is attached to its parent.
+
+`flow_box` (logical `flow`) maps to `GtkFlowBox` and reflows its children as
+available width changes. It accepts `min_children` and `max_children` (integers
+from 1 to 16, with minimum no greater than maximum), `spacing` for both axes,
+and boolean `homogeneous`. Defaults are one minimum and six maximum children
+per line. GTK's implicit `GtkFlowBoxChild` wrappers are handled internally;
+logical ownership, hide/show and destroy operations refer to the original
+children. Selection is disabled on the wrapping container so focus belongs to
+the actual buttons and fields inside each tile. Older native nodes which omit
+`flow_box` from capabilities must be rebuilt before opening ERM Games.
+
+An `entry` can opt into live updates with `{change_events, true}`. Native user
+edits emit `changed` (canonical gtkgs `change`) with the current text. Updates
+made through config do not emit this event. The option is false by default;
+existing entry clients keep their original event behaviour. Masked secret
+entries emit an empty text value so their contents do not enter event history.
 
 `picture` maps to `GtkPicture`. ERM only passes normalized local image paths to
 this object; network fetching/decoding remains outside the GTK process.

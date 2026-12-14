@@ -26,6 +26,7 @@ graphical autostart hook already starts the service.
 | `erm lens` / `erm open lens` | Reveal or launch the Lens feed |
 | `erm chat` | Open ECAI conversations |
 | `erm dj` | Open ECDJ controls |
+| `erm games` / `erm open games` | Open the native game library and launch settings |
 | `erm player` | Open MPV controls |
 | `erm maps` | Open Maps; requires the native libshumate capability |
 | `erm anatomy` | Open the anatomy viewer |

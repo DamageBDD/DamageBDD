@@ -44,6 +44,11 @@ get_favourites() ->
 get_apps() ->
     [
         #{
+            module => erm_games,
+            icon => create_bitmap("Games"),
+            label => "Games"
+        },
+        #{
             module => erm_chat,
             icon => create_bitmap("ECAI Chat"),
             label => "ECAI Chat"

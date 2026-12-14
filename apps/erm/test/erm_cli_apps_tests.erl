@@ -3,7 +3,7 @@
 
 catalog_is_fixed_and_has_no_wx_or_payment_stub_test() ->
     Apps = erm_cli_apps:list(),
-    ?assertEqual(["lens", "chat", "dj", "player", "maps", "anatomy", "voice"],
+    ?assertEqual(["lens", "chat", "dj", "games", "player", "maps", "anatomy", "voice"],
                  [Name || {Name, _} <- Apps]),
     ?assert(lists:all(fun({N,D}) -> is_list(N) andalso is_list(D) andalso D =/= [] end, Apps)).
 
@@ -70,7 +70,7 @@ gtk_ready_and_registry_are_required_test() ->
     end).
 
 native_catalog_calls_existing_entrypoints_test() ->
-    Targets=[{"lens",erm_lens,show},{"chat",erm_chat,show},{"dj",erm_dj,show},
+    Targets=[{"lens",erm_lens,show},{"chat",erm_chat,show},{"dj",erm_dj,show},{"games",erm_games,show},
              {"maps",erm_maps,show},{"anatomy",erm_anatomy,show},{"voice",erm_voice_widget,start}],
     lists:foreach(fun({Name,M,F}) ->
         with_mock(#{}, fun(Call) ->

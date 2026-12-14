@@ -85,7 +85,7 @@ erm shell
 ```
 
 `erm open APP` is equivalent to `erm APP`. Available apps are Lens, Chat, DJ,
-Player, Maps, Anatomy and Voice; `erm apps` lists their command names without
+Games, Player, Maps, Anatomy and Voice; `erm apps` lists their command names without
 requiring a running service. `erm status`, `erm logs`, `erm check`, `erm stop`
 and `erm credentials` expose the existing service helpers.
 

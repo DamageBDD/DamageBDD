@@ -51,6 +51,7 @@ typedef struct {
   Gn4State *state;
   gboolean suppress_events;
   gboolean destroying;
+  gboolean change_events;
   GtkEventController *pointer_drag;
   GtkEventController *pointer_click;
   GtkEventController *pointer_scroll;
@@ -116,6 +117,8 @@ typedef struct {
   gboolean enabled;
   gboolean has_editable;
   gboolean editable;
+  gboolean has_change_events;
+  gboolean change_events;
   gboolean has_secret;
   gboolean secret;
   gboolean has_selectable;
@@ -198,6 +201,10 @@ typedef struct {
   int margin;
   gboolean has_width_chars;
   int width_chars;
+  gboolean has_min_children;
+  int min_children;
+  gboolean has_max_children;
+  int max_children;
 } Gn4Options;
 
 typedef struct {
@@ -468,6 +475,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
 
     GN4_BOOL_OPTION("enabled", has_enabled, enabled)
     GN4_BOOL_OPTION("editable", has_editable, editable)
+    GN4_BOOL_OPTION("change_events", has_change_events, change_events)
     GN4_BOOL_OPTION("secret", has_secret, secret)
     GN4_BOOL_OPTION("selectable", has_selectable, selectable)
     GN4_BOOL_OPTION("submit_on_enter", has_submit_on_enter, submit_on_enter)
@@ -521,6 +529,8 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_NUMBER_OPTION("spacing", has_spacing, spacing)
     GN4_NUMBER_OPTION("margin", has_margin, margin)
     GN4_NUMBER_OPTION("width_chars", has_width_chars, width_chars)
+    GN4_NUMBER_OPTION("min_children", has_min_children, min_children)
+    GN4_NUMBER_OPTION("max_children", has_max_children, max_children)
     GN4_NUMBER_OPTION("selected_index", has_selected_index, selected_index)
     GN4_NUMBER_OPTION("latitude", has_latitude, latitude)
     GN4_NUMBER_OPTION("longitude", has_longitude, longitude)
@@ -974,6 +984,22 @@ static void gn4_on_entry_activate(GtkEntry *widget, gpointer user_data) {
   gn4_event_send(entry, &event);
 }
 
+/* Live search is opt-in so existing entry users keep their event contract.
+ * Secret entry contents must never enter the GTK event history. */
+static void gn4_on_entry_changed(GtkEditable *editable, gpointer user_data) {
+  Gn4Widget *entry = user_data;
+  const char *text;
+  ei_x_buff event;
+  if (entry->destroying || entry->suppress_events || !entry->change_events)
+    return;
+  text = gtk_entry_get_visibility(GTK_ENTRY(editable))
+             ? gtk_editable_get_text(editable) : "";
+  gn4_event_begin(entry, &event, "changed", 1);
+  ei_x_encode_atom(&event, "text");
+  ei_x_encode_binary(&event, text, (long)strlen(text));
+  gn4_event_send(entry, &event);
+}
+
 static void gn4_on_scale_changed(GtkRange *range, gpointer user_data) {
   Gn4Widget *entry = user_data;
   ei_x_buff event;
@@ -1403,6 +1429,7 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   /* Validate markup and chat option target types before mutating widgets.
    * pango_parse_markup does not permit HTML links, scripts or resources. */
   if ((opts->has_selectable && !GTK_IS_LABEL(target)) ||
+      (opts->has_change_events && !GTK_IS_ENTRY(target)) ||
       (opts->has_submit_on_enter && !GTK_IS_TEXT_VIEW(target)) ||
       (opts->has_chat_shortcuts && !GTK_IS_WINDOW(widget)) ||
       (opts->has_modal && !GTK_IS_WINDOW(widget)) ||
@@ -1413,6 +1440,16 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
       (opts->has_scroll_value && !isfinite(opts->scroll_value)) ||
       (opts->clipboard_text && !g_utf8_validate(opts->clipboard_text, -1, NULL)))
     return FALSE;
+  if (opts->has_min_children || opts->has_max_children) {
+    if (!GTK_IS_FLOW_BOX(target))
+      return FALSE;
+    int min_children = opts->has_min_children ? opts->min_children :
+        (int)gtk_flow_box_get_min_children_per_line(GTK_FLOW_BOX(target));
+    int max_children = opts->has_max_children ? opts->max_children :
+        (int)gtk_flow_box_get_max_children_per_line(GTK_FLOW_BOX(target));
+    if (min_children < 1 || max_children < min_children || max_children > 16)
+      return FALSE;
+  }
   if (opts->markup &&
       (!GTK_IS_LABEL(target) ||
        !pango_parse_markup(opts->markup, -1, 0, &markup_attributes,
@@ -1422,6 +1459,9 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   }
 
   entry->suppress_events = TRUE;
+
+  if (opts->has_change_events)
+    entry->change_events = opts->change_events;
 
   if (opts->accessible_label)
     gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
@@ -1639,6 +1679,19 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
     gtk_box_set_spacing(GTK_BOX(target), opts->spacing);
   if (opts->has_homogeneous && GTK_IS_BOX(target))
     gtk_box_set_homogeneous(GTK_BOX(target), opts->homogeneous);
+  if (GTK_IS_FLOW_BOX(target)) {
+    GtkFlowBox *flow = GTK_FLOW_BOX(target);
+    if (opts->has_spacing) {
+      gtk_flow_box_set_row_spacing(flow, MAX(0, opts->spacing));
+      gtk_flow_box_set_column_spacing(flow, MAX(0, opts->spacing));
+    }
+    if (opts->has_homogeneous)
+      gtk_flow_box_set_homogeneous(flow, opts->homogeneous);
+    if (opts->has_min_children)
+      gtk_flow_box_set_min_children_per_line(flow, opts->min_children);
+    if (opts->has_max_children)
+      gtk_flow_box_set_max_children_per_line(flow, opts->max_children);
+  }
   if (opts->has_wrap) {
     if (GTK_IS_LABEL(target)) {
       gtk_label_set_wrap(GTK_LABEL(target), opts->wrap);
@@ -1737,6 +1790,11 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
     gtk_widget_set_sensitive(widget, opts->enabled);
   if (opts->has_shown) {
     gtk_widget_set_visible(widget, opts->shown);
+    /* FlowBox creates an intermediate child; hiding its logical child must
+     * also remove that tile from layout rather than leave an empty cell. */
+    GtkWidget *parent = gtk_widget_get_parent(widget);
+    if (parent && GTK_IS_FLOW_BOX_CHILD(parent))
+      gtk_widget_set_visible(parent, opts->shown);
     if (opts->shown && GTK_IS_WINDOW(widget)) {
       gn4_apply_window_identity(entry, opts);
       gtk_window_present(GTK_WINDOW(widget));
@@ -1768,6 +1826,14 @@ static gboolean gn4_attach_widget(Gn4State *st, Gn4Widget *entry) {
     gtk_box_append(GTK_BOX(parent->signal_widget), entry->widget);
     return TRUE;
   }
+  if (GTK_IS_FLOW_BOX(parent->signal_widget)) {
+    gtk_flow_box_insert(GTK_FLOW_BOX(parent->signal_widget), entry->widget, -1);
+    /* Focus belongs to the actual controls inside the tile. */
+    GtkWidget *wrapper = gtk_widget_get_parent(entry->widget);
+    if (wrapper && GTK_IS_FLOW_BOX_CHILD(wrapper))
+      gtk_widget_set_focusable(wrapper, FALSE);
+    return TRUE;
+  }
   return FALSE;
 }
 
@@ -1789,6 +1855,12 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
     widget = opts->orbit_field
         ? g_object_new(gn4_orbit_get_type(), "orientation", orientation, "spacing", spacing, NULL)
         : gtk_box_new(orientation, spacing);
+    signal_widget = widget;
+  } else if (strcmp(type, "flow_box") == 0) {
+    widget = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(widget), GTK_SELECTION_NONE);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(widget), 1);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(widget), 6);
     signal_widget = widget;
   } else if (strcmp(type, "motion") == 0 || strcmp(type, "voice_meter") == 0) {
     widget = gn4_motion_new(strcmp(type, "voice_meter") == 0);
@@ -1887,9 +1959,12 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
   if (GTK_IS_BUTTON(signal_widget))
     g_signal_connect(signal_widget, "clicked", G_CALLBACK(gn4_on_button_clicked),
                      entry);
-  else if (GTK_IS_ENTRY(signal_widget))
+  else if (GTK_IS_ENTRY(signal_widget)) {
     g_signal_connect(signal_widget, "activate", G_CALLBACK(gn4_on_entry_activate),
                      entry);
+    g_signal_connect(signal_widget, "changed", G_CALLBACK(gn4_on_entry_changed),
+                     entry);
+  }
   else if (GTK_IS_RANGE(signal_widget))
     g_signal_connect(signal_widget, "value-changed",
                      G_CALLBACK(gn4_on_scale_changed), entry);
@@ -1935,6 +2010,17 @@ static gboolean gn4_detach_widget(Gn4State *st, Gn4Widget *entry) {
   parent_widget = gtk_widget_get_parent(widget);
   if (!parent_widget)
     return TRUE;
+
+  /* GtkFlowBox transparently wraps arbitrary children in GtkFlowBoxChild.
+   * Remove the wrapper through FlowBox's public API; the registry continues
+   * holding the logical widget until its normal teardown below. */
+  if (GTK_IS_FLOW_BOX_CHILD(parent_widget)) {
+    GtkWidget *flow = gtk_widget_get_parent(parent_widget);
+    if (flow && GTK_IS_FLOW_BOX(flow)) {
+      gtk_flow_box_remove(GTK_FLOW_BOX(flow), parent_widget);
+      return TRUE;
+    }
+  }
 
   logical_parent = gn4_widget_lookup(st, entry->parent_id);
   if (logical_parent) {
@@ -2632,11 +2718,11 @@ done:
 gboolean gn4_send_hello(Gn4State *st) {
   ei_x_buff hello;
 #ifdef HAVE_LIBSHUMATE
-  const char *widgets[] = {"window", "box", "button", "label",
+  const char *widgets[] = {"window", "box", "flow_box", "button", "label",
                            "entry", "text_view", "list_view", "scale",
                            "picture", "video", "scrolled_box", "motion", "voice_meter", "map"};
 #else
-  const char *widgets[] = {"window", "box", "button", "label",
+  const char *widgets[] = {"window", "box", "flow_box", "button", "label",
                            "entry", "text_view", "list_view", "scale",
                            "picture", "video", "scrolled_box", "motion", "voice_meter"};
 #endif

@@ -24,6 +24,7 @@ init(Opts) ->
         widgets => [
             window,
             box,
+            flow_box,
             button,
             label,
             entry,
