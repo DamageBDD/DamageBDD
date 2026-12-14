@@ -13,6 +13,7 @@
     with_identity_account/3,
     resolve_oauth/2,
     resolve_nostr/2,
+    l402_execution_account/0,
     resolve_l402/3,
     authenticate/2,
     maybe_authenticate/2,
@@ -157,34 +158,42 @@ resolve_nostr(Token, State) ->
             {error, invalid_nostr}
     end.
 
+l402_execution_account() ->
+    case application:get_env(damage, l402_account) of
+        {ok, AeAccount0} ->
+            AeAccount = to_bin(AeAccount0),
+            case {steps_utils:is_admin(AeAccount), is_tax_admin_account(AeAccount)} of
+                {true, _} ->
+                    ?LOG_ERROR("Refusing L402 for node admin account ~p", [AeAccount]),
+                    {error, l402_account_cannot_be_node_admin};
+                {false, true} ->
+                    ?LOG_ERROR("Refusing L402 for tax admin account ~p", [AeAccount]),
+                    {error, l402_account_cannot_be_tax_admin};
+                {false, false} ->
+                    {ok, AeAccount}
+            end;
+        Other ->
+            ?LOG_INFO("L402 not enabled ~p", [Other]),
+            {error, l402_not_enabled}
+    end.
+
 resolve_l402(AuthHeader, Req, State) ->
     case damage_l402:verify_authorization(AuthHeader, Req) of
         {ok, Meta} ->
-            case application:get_env(damage, l402_account) of
-                {ok, AeAccount0} ->
-                    AeAccount = to_bin(AeAccount0),
-                    case {is_node_admin_account(AeAccount), is_tax_admin_account(AeAccount)} of
-                        {true, _} ->
-                            ?LOG_ERROR("Refusing L402 auth for node admin account ~p", [AeAccount]),
-                            {error, l402_account_cannot_be_node_admin};
-                        {false, true} ->
-                            ?LOG_ERROR("Refusing L402 auth for tax admin account ~p", [AeAccount]),
-                            {error, l402_account_cannot_be_tax_admin};
-                        {false, false} ->
-                            with_identity_account(
-                                AeAccount,
-                                State,
-                                #{
-                                    auth_type => l402,
-                                    l402 => Meta,
-                                    l402_macaroon => maps:get(macaroon, Meta, <<>>),
-                                    l402_payment_hash_hex => maps:get(payment_hash_hex, Meta, <<>>)
-                                }
-                            )
-                    end;
-                Other ->
-                    ?LOG_INFO("L402 not enabled ~p", [Other]),
-                    {error, l402_not_enabled}
+            case l402_execution_account() of
+                {ok, AeAccount} ->
+                    with_identity_account(
+                        AeAccount,
+                        State,
+                        #{
+                            auth_type => l402,
+                            l402 => Meta,
+                            l402_macaroon => maps:get(macaroon, Meta, <<>>),
+                            l402_payment_hash_hex => maps:get(payment_hash_hex, Meta, <<>>)
+                        }
+                    );
+                {error, _} = Error ->
+                    Error
             end;
         {error, _} ->
             {error, invalid_l402}

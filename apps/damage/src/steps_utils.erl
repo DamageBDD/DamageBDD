@@ -325,7 +325,7 @@ is_admin(undefined) ->
 is_admin(AeAccount) ->
     Account = role_principal(AeAccount),
     case application:get_env(damage, node_admins) of
-        {ok, NodeAdmins0} ->
+        {ok, NodeAdmins0} when is_binary(Account), byte_size(Account) > 0 ->
             NodeAdmins = normalize_role_members(NodeAdmins0),
             lists:member(Account, NodeAdmins);
         _ ->
@@ -347,6 +347,10 @@ step_module_roles(Module) when is_atom(Module) ->
     case code:ensure_loaded(Module) of
         {module, Module} ->
             try Module:module_info(attributes) of
+                [] ->
+                    %% Stripping the BEAM can erase damage_roles along with vsn.
+                    %% Without attributes we cannot establish that a module is public.
+                    unavailable;
                 Attributes ->
                     normalize_step_module_roles(
                         proplists:get_value(damage_roles, Attributes, [])
@@ -379,6 +383,8 @@ normalize_step_module_roles(Roles) when is_list(Roles) ->
 normalize_step_module_roles(Role) ->
     [Role].
 
+normalize_role_members([]) ->
+    [];
 normalize_role_members(Members) when is_list(Members) ->
     case io_lib:printable_unicode_list(Members) of
         true ->

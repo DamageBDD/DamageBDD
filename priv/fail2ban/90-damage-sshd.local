@@ -1,0 +1,10 @@
+[sshd]
+enabled = true
+backend = systemd
+filter = sshd[mode=aggressive]
+journalmatch = _SYSTEMD_UNIT=sshd.service + _COMM=sshd-session
+banaction = nftables
+maxretry = 5
+findtime = 10m
+bantime = 1h
+# Inherits port (normally ssh/22) and any configured ignoreip entries.

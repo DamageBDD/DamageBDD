@@ -1,437 +1,397 @@
 -module(steps_fail2ban).
-
 -author("Steven Joseph <steven@stevenjoseph.in>").
-
 -copyright("Steven Joseph <steven@stevenjoseph.in>").
-
 -license("Apache-2.0").
 
--include_lib("damage.hrl").
-
 -behaviour(gen_server).
-
--export([step/6]).
--export([test/0]).
--export(
-    [
-        init/1,
-        start_link/2,
-        handle_call/3,
-        handle_cast/2,
-        handle_info/2,
-        terminate/2,
-        code_change/3
-    ]
-).
--export([hook/1]).
--export([ban/2]).
--export([unban/1]).
--export([restart/1]).
-
+-damage_roles([node_admin]).
 -include_lib("kernel/include/logger.hrl").
 
-hook(Data) ->
-    ?LOG_INFO("fail2ban_nginx hook ~p", [Data]),
-    case gproc:lookup_local_name({?MODULE, "fail2ban_nginx"}) of
-        undefined -> ?LOG_ERROR("fail2ban_nginx process missing", []);
-        Pid -> ok = gen_server:call(Pid, {check_ban, Data})
-    end.
+-export([step/6, step_dry/6, matches_step/1, hook/1, ban/2, unban/1, restart/1, test/0]).
+-export([start_link/2, init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
-unban(Ip) ->
-    Result = exec:run("sudo iptables -D INPUT -s " ++ Ip, [stdout, sync]),
-    ?LOG_INFO("Banned Ip ~p ~p", [Ip, Result]),
-    {true, Result}.
+matches_step(["I set the IP exclusion list to"]) -> true;
+matches_step(["the IP has made more than", _, "requests with status", _, "in the last", _, "seconds"]) -> true;
+matches_step(["the IP has made more than", _, "requests to path", _, "in the last", _, "seconds"]) -> true;
+matches_step(["the IP has made more than", _, "failed SASL auth requests in the last", _, "seconds"]) -> true;
+matches_step(["the IP must be banned for", _, "seconds"]) -> true;
+matches_step(_) -> false.
 
-ban(Ip, BanTime) ->
-    Cmd =
-        "sudo iptables -A INPUT -s " ++
-            Ip ++
-            " -j DROP -m comment --comment \"DamageBDD Fail2ban Ban\"",
-    ?LOG_INFO("Banning Ip ~p for ~p \n~p", [Ip, BanTime, Cmd]),
-    case exec:run(Cmd, [stdout, sync]) of
-        {error, Error} ->
-            ?LOG_ERROR("Error Banning Ip ~p ~p", [Ip, Error]),
-            {true, error};
-        Result ->
-            ?LOG_INFO("Banned Ip ~p ~p", [Ip, Result]),
-            _Timer = erlang:send_after(BanTime, self(), [unban, Ip]),
-            {true, Result}
-    end.
-
-step(
-    _Config,
-    #{public_key := AeAccount, fail2ban_service := Service} = Context,
-    _,
-    _N,
-    ["I set the IP exclusion list to"],
-    Body
-) ->
-    true = steps_utils:is_admin(AeAccount),
-    Pid = get_fail2ban_proc(Service, Context),
-    Exclusions = string:split(string:strip(binary_to_list(Body), both, $\n), ","),
-    ?LOG_INFO("Set exclusions ~p", [Exclusions]),
-    ok = gen_server:call(Pid, {set_exclusions, Exclusions}),
-    Context;
-step(
-    _Config,
-    #{public_key := AeAccount, fail2ban_service := Service} = Context,
-    <<"Then">>,
-    _N,
-    ["the IP must be banned for", BanTime, "seconds"],
-    _
-) ->
-    true = steps_utils:is_admin(AeAccount),
-    DefaultJail = #{num_requests => 3, status_code => 400, since_seconds => 30},
-    Pid = get_fail2ban_proc(Service, Context),
-    JailName = list_to_atom("fail2ban_" ++ Service ++ "_jail"),
-    Jail =
-        maps:put(
-            ban_time,
-            list_to_integer(BanTime),
-            maps:get(JailName, Context, DefaultJail)
-        ),
-    ok = gen_server:call(Pid, {add_jail, Jail}),
-    Context;
-step(
-    _Config,
-    #{public_key := AeAccount} = Context,
-    _,
-    _N,
-    [
-        "the IP has made more than",
-        NumRequests,
-        "failed SASL auth requests in the last",
-        SinceSeconds,
-        "seconds"
-    ],
-    _
-) ->
-    true = steps_utils:is_admin(AeAccount),
-    Jail =
-        #{
-            num_requests => list_to_integer(NumRequests),
-            since_seconds => list_to_integer(SinceSeconds)
-        },
-    maps:put(fail2ban_postfix_jail, Jail, Context);
-step(
-    _Config,
-    #{public_key := AeAccount} = Context,
-    _,
-    _N,
-    [
-        "the IP has made more than",
-        NumRequests,
-        "requests with status",
-        Status,
-        "in the last",
-        SinceSeconds,
-        "seconds"
-    ],
-    _
-) ->
-    true = steps_utils:is_admin(AeAccount),
-    Jail =
-        #{
-            num_requests => list_to_integer(NumRequests),
-            status_code => list_to_integer(Status),
-            since_seconds => list_to_integer(SinceSeconds)
-        },
-    maps:put(fail2ban_nginx_jail, Jail, Context).
-
-start_link(Service, Context) ->
-    gen_server:start_link(?MODULE, [Service, Context], []).
-
-init([Service, Context]) ->
-    process_flag(trap_exit, true),
-    Timer = erlang:send_after(10000, self(), tic),
-    {ok, maps:merge(Context, #{heartbeat_timer => Timer, service => Service})}.
-
-handle_call({set_exclusions, Exclusions}, _From, Context) ->
-    {reply, ok, maps:put(fail2ban_exclusions, Exclusions, Context)};
-handle_call({unban, Ip}, _From, Context) ->
-    ok = unban(Ip),
-    {reply, ok, Context};
-handle_call(
-    {check_ban, Data},
-    _From,
-    #{fail2ban_exclusions := Exclusions, fail2ban_service := "postfix"} = Context
-) ->
-    case damage_otp_compat:catch_value(fun() -> parse_postfix_log(Data) end) of
-        {ok, Ip} ->
-            check_ban(Ip, 0, Exclusions, Context);
-        Fail ->
-            ?LOG_ERROR("checkban failed parsing ~p", [Fail]),
-            {reply, ok, Context}
-    end;
-handle_call(
-    {check_ban, Data},
-    _From,
-    #{fail2ban_exclusions := Exclusions, fail2ban_service := "nginx"} = Context
-) ->
-    case damage_otp_compat:catch_value(fun() -> parse_nginx_log(Data) end) of
-        {ok, #{client_ip := Ip, status_code := Status}} ->
-            check_ban(Ip, Status, Exclusions, Context);
-        Fail ->
-            ?LOG_ERROR("checkban failed parsing ~p", [Fail]),
-            {reply, ok, Context}
-    end;
-handle_call(
-    {
-        add_jail,
-        #{
-            num_requests := NumRequests,
-            status_code := Status,
-            since_seconds := SinceSeconds,
-            ban_time := BanTime
-        }
-    },
-    _From,
-    Context
-) ->
-    Id = "fail2ban",
-    Pid = steps_journald:get_journal_proc("nginx", Context),
-    ok = gen_server:call(Pid, {add_hook, Id, fun hook/1}),
-    Jails = maps:get(fail2ban_jails, Context, sets:new()),
-    {
-        reply,
-        ok,
-        maps:put(
-            fail2ban_jails,
-            sets:add_element(
-                #{
-                    num_requests => NumRequests,
-                    since_seconds => SinceSeconds,
-                    status_code => Status,
-                    ban_time => BanTime
-                },
-                Jails
-            ),
-            Context
-        )
-    };
-handle_call(Event, _From, Context) ->
-    ?LOG_DEBUG("handle_call ~p : ~p", [Event, Context]),
-    {reply, ok, Context}.
-
-handle_cast(Event, Context) ->
-    ?LOG_DEBUG("handle_cast ~p : ~p", [Event, Context]),
-    {noreply, Context}.
-
-handle_info(tic, Context) ->
-    ?LOG_DEBUG("tok", []),
-    {noreply, Context};
-handle_info(Info, Context) ->
-    ?LOG_DEBUG("handle_info ~p : ~p", [Info, Context]),
-    {noreply, Context}.
-
-terminate(Reason, _Context) ->
-    ?LOG_INFO("Server ~p terminating with reason ~p~n", [self(), Reason]),
-    ok.
-
-code_change(_OldVsn, Context, _Extra) -> {ok, Context}.
-
-check_ban(Ip, Status, Exclusions, Context) ->
-    Now = date_util:epoch(),
-    Cache = maps:get(fail2ban_cache, Context, #{}),
-    case lists:member(Ip, Exclusions) of
+step_dry(Config, Context, Keyword, N, Parts, Args) ->
+    case matches_step(Parts) of
         true ->
-            ?LOG_DEBUG("Excluded Ip ~p", [Ip]),
-            {
-                reply,
-                ok,
-                maps:put(
-                    fail2ban_cache,
-                    maps:put(Ip, #{last_seen => Now, status_code => Status}, Cache),
-                    Context
-                )
-            };
+            steps_utils:ensure_admin(Context),
+            steps_utils:step_dry(Config, Context, Keyword, N, Parts, Args);
+        false -> erlang:error(function_clause)
+    end.
+
+step(_Config, Context, _, _, ["I set the IP exclusion list to"], Body) ->
+    steps_utils:ensure_admin(Context),
+    case {maps:get(fail2ban_service, Context, undefined), exclusions(Body)} of
+        {Service, {ok, Ips}} when Service =:= "nginx"; Service =:= "postfix" ->
+            call_worker(Service, {set_exclusions, Ips}, Context);
+        {_, {error, Reason}} -> Context#{fail => Reason};
+        _ -> Context#{fail => "Monitor the nginx or postfix journal before setting exclusions"}
+    end;
+step(_, Context, _, _, ["the IP has made more than", N, "requests with status", Status,
+                        "in the last", Seconds, "seconds"], _) ->
+    steps_utils:ensure_admin(Context),
+    case integer(Status) of
+        Code when is_integer(Code), Code >= 100, Code =< 599 ->
+            set_rule(Context, "nginx", {status, Code}, N, Seconds);
+        _ -> Context#{fail => "Invalid HTTP status"}
+    end;
+step(_, Context, _, _, ["the IP has made more than", N, "requests to path", [$/ | _] = Path,
+                        "in the last", Seconds, "seconds"], _) ->
+    steps_utils:ensure_admin(Context),
+    set_rule(Context, "nginx", {path, list_to_binary(Path)}, N, Seconds);
+step(_, Context, _, _, ["the IP has made more than", N,
+                        "failed SASL auth requests in the last", Seconds, "seconds"], _) ->
+    steps_utils:ensure_admin(Context),
+    set_rule(Context, "postfix", sasl, N, Seconds);
+step(_, Context, <<"Then">>, _, ["the IP must be banned for", Time, "seconds"], _) ->
+    steps_utils:ensure_admin(Context),
+    case {maps:get(fail2ban_rule, Context, undefined), integer(Time)} of
+        {{Service, Match, N, Window}, Duration}
+          when is_integer(Duration), Duration > 0, Duration =< 4294967 ->
+            case maps:get(fail2ban_service, Context, undefined) of
+                Service -> call_worker(Service, {add_jail, Match, N, Window, Duration}, Context);
+                _ -> Context#{fail => "Monitor the journal for the configured ban rule"}
+            end;
+        _ -> Context#{fail => "Set a ban rule and a positive ban duration first"}
+    end.
+
+integer(Value) ->
+    try list_to_integer(Value)
+    catch error:badarg -> invalid
+    end.
+
+set_rule(Context, Service, Match, N0, Window0) ->
+    case {maps:get(fail2ban_service, Context, undefined), integer(N0), integer(Window0)} of
+        {Service, N, Window} when is_integer(N), N >= 0, is_integer(Window), Window > 0 ->
+            Context#{fail2ban_rule => {Service, Match, N, Window}};
+        _ -> Context#{fail => "Check the monitored service, request count and time window"}
+    end.
+
+call_worker(Service, Request, Context) ->
+    Pid = worker(Service),
+    case gen_server:call(Pid, Request, 30000) of
+        ok -> Context;
+        {error, Reason} -> Context#{fail => Reason}
+    end.
+
+exclusions(Body) ->
+    Tokens = string:tokens(unicode:characters_to_list(Body), ", \t\r\n"),
+    lists:foldl(
+        fun(Token, {ok, Acc}) ->
+                case address(Token) of
+                    {ok, Ip} -> {ok, [Ip | Acc]};
+                    error -> {error, {invalid_exclusion, Token}}
+                end;
+           (_, Error) -> Error
+        end, {ok, []}, Tokens).
+
+address(Text) when is_list(Text); is_binary(Text) ->
+    case inet:parse_strict_address(unicode:characters_to_list(Text)) of
+        {ok, {0, 0, 0, 0, 0, 65535, Hi, Lo}} ->
+            {ok, {Hi bsr 8, Hi band 255, Lo bsr 8, Lo band 255}};
+        {ok, Ip} -> {ok, Ip};
+        {error, _} -> error
+    end;
+address(_) -> error.
+
+worker(Service) ->
+    Name = "fail2ban_" ++ Service,
+    case gproc:lookup_local_name({?MODULE, Name}) of
+        undefined ->
+            Spec = #{id => Name, start => {?MODULE, start_link, [Service, #{}]},
+                     restart => permanent, shutdown => 5000, type => worker, modules => [?MODULE]},
+            case supervisor:start_child(damage_sup, Spec) of
+                {ok, Pid} -> Pid;
+                {error, {already_started, Pid}} -> Pid
+            end;
+        Pid -> Pid
+    end.
+
+start_link(Service, _Context) ->
+    gen_server:start_link(?MODULE, Service, []).
+
+init(Service) ->
+    process_flag(trap_exit, true),
+    gproc:reg({n, l, {?MODULE, "fail2ban_" ++ Service}}),
+    erlang:send_after(60000, self(), prune),
+    {ok, #{service => Service, exclusions => [], rules => #{}, hits => #{}, bans => #{}}}.
+
+%% The public legacy hook receives Nginx messages.
+hook(Data) -> dispatch("nginx", Data).
+dispatch(Service, Data) ->
+    case gproc:lookup_local_name({?MODULE, "fail2ban_" ++ Service}) of
+        undefined -> ok;
+        Pid -> gen_server:cast(Pid, {record, Data, erlang:monotonic_time(millisecond)})
+    end.
+
+handle_call({set_exclusions, Ips}, _From, State) ->
+    #{bans := Bans, hits := Hits} = State,
+    KeptHits = maps:filter(fun({_Rule, Ip}, _) -> not lists:member(Ip, Ips) end, Hits),
+    State1 = State#{exclusions => Ips, hits => KeptHits},
+    {Result, State2} = lists:foldl(
+        fun(Ip, {Previous, Acc}) ->
+            case remove_ban(Ip, Acc) of
+                {ok, Next} -> {Previous, Next};
+                {Error, Next} -> {Error, Next}
+            end
+        end, {ok, State1}, [Ip || Ip <- maps:keys(Bans), lists:member(Ip, Ips)]),
+    {reply, Result, State2};
+handle_call({add_jail, Match, N, Window, Duration}, _From, #{service := Service, rules := Rules} = State) ->
+    Journal = steps_journald:get_journal_proc(Service, #{}),
+    ok = gen_server:call(Journal, {add_hook, "fail2ban", fun(Data) -> dispatch(Service, Data) end}),
+    Rule = {N, Window, Duration},
+    Hits = maps:get(hits, State),
+    Kept = case maps:get(Match, Rules, undefined) of
+        Rule -> Hits;
+        _ -> maps:filter(fun({Key, _}, _) -> Key =/= Match end, Hits)
+    end,
+    {reply, ok, State#{rules => Rules#{Match => Rule}, hits => Kept}};
+handle_call({manual_ban, Ip, Duration}, _From, State) ->
+    {Result, Next} = install_ban(Ip, Duration, State),
+    {reply, Result, Next};
+handle_call({unban, Ip}, _From, State) ->
+    {Result, Next} = remove_ban(Ip, State),
+    {reply, Result, Next};
+handle_call({check_ban, Data}, _From, State) ->
+    {reply, ok, record(Data, erlang:monotonic_time(millisecond), State)};
+handle_call(Request, _From, State) ->
+    {reply, {error, {unknown_request, Request}}, State}.
+
+handle_cast({record, Data, ReceivedAt}, State) -> {noreply, record(Data, ReceivedAt, State)};
+handle_cast(_, State) -> {noreply, State}.
+
+record(Data, ReceivedAt, #{service := Service} = State) ->
+    case parse(Service, Data) of
+        {ok, Ip, Event} ->
+            {Duration, State1} = observe(Ip, Event, ReceivedAt, erlang:monotonic_time(millisecond), State),
+            case Duration of
+                0 -> State1;
+                _ ->
+                    {_Result, Next} = install_ban(Ip, Duration, State1),
+                    Next
+            end;
+        skip -> State
+    end.
+
+%% Anchor at the log emitter's address field, never at an arbitrary substring
+%% of a request, Referer or User-Agent. journalctl -o cat usually omits the prefix.
+parse("nginx", Data) ->
+    Rx = <<"^(?:(?:[A-Za-z0-9_.-]+\\s+)?nginx(?:\\[\\d+\\])?:\\s+)?"
+           "([0-9A-Fa-f:.]+)\\s+\\S+\\s+\\S+\\s+\\[[^\\]\\r\\n]+\\]\\s+"
+           "\"([^\"\\r\\n]*)\"\\s+([1-5][0-9]{2})(?:\\s|$)">>,
+    case re:run(Data, Rx, [{capture, all_but_first, binary}]) of
+        {match, [Remote, Request, Code]} ->
+            event(Remote, {{status, binary_to_integer(Code)}, request_path(Request)});
+        nomatch -> skip
+    end;
+parse("postfix", Data) ->
+    Rx = <<"^(?:(?:[A-Za-z0-9_.-]+\\s+)?postfix/(?:[A-Za-z0-9_-]+/)?smtpd(?:\\[\\d+\\])?:\\s+)?"
+           "warning: [^\\s\\[]+\\[([0-9A-Fa-f:.]+)\\]: SASL \\S+ authentication failed(?:[ :]|$)">>,
+    case re:run(Data, Rx, [{capture, all_but_first, binary}]) of
+        {match, [Remote]} -> event(Remote, {sasl, undefined});
+        nomatch -> skip
+    end.
+
+request_path(Request) ->
+    case binary:split(Request, <<" ">>, [global]) of
+        [_, <<"/", _/binary>> = Target, <<"HTTP/", _/binary>>] ->
+            [Path | _] = binary:split(Target, <<"?">>),
+            {path, Path};
+        _ -> undefined
+    end.
+
+event(Remote, Event) ->
+    case address(Remote) of
+        {ok, Ip} -> {ok, Ip, Event};
+        error -> skip
+    end.
+
+observe(Ip, {First, Second}, ReceivedAt, Now, #{rules := Rules, hits := Hits, bans := Bans, exclusions := Ips} = State) ->
+    case maps:is_key(Ip, Bans) orelse lists:member(Ip, Ips) of
+        true -> {0, State};
         false ->
-            case maps:get(Ip, Cache, undefined) of
-                #{last_seen := LastSeen, status_code := Status} ->
-                    Jails =
-                        sets:to_list(maps:get(fail2ban_jails, Context, sets:new())),
-                    lists:map(
-                        fun
-                            (
-                                #{
-                                    status_code := Status0,
-                                    since_seconds := Since,
-                                    ban_time := BanTime
-                                } = _Jail
-                            ) when
-                                Status =:= Status0, (Now - LastSeen) >= Since
-                            ->
-                                ban(Ip, BanTime);
-                            (#{status_code := Status0, since_seconds := Since} = _Jail) when
-                                Status =:= Status0
-                            ->
-                                ?LOG_DEBUG(
-                                    "checkban matchin failed ~p LastSeen: ~p Since: ~p status: ~p ip: ~p",
-                                    [Status0, LastSeen, Since, Status, Ip]
-                                );
-                            (Other) ->
-                                ?LOG_DEBUG(
-                                    "checkban matchin failed ~p LastSeen: ~p Since: ~p status: ~p ip: ~p",
-                                    [Other, LastSeen, (Now - LastSeen), Status, Ip]
-                                )
-                        end,
-                        Jails
-                    ),
-                    {
-                        reply,
-                        ok,
-                        maps:put(
-                            fail2ban_cache,
-                            maps:put(
-                                Ip,
-                                #{last_seen => Now, status_code => Status},
-                                Cache
-                            ),
-                            Context
-                        )
-                    };
-                undefined ->
-                    {
-                        reply,
-                        ok,
-                        maps:put(
-                            fail2ban_cache,
-                            maps:put(
-                                Ip,
-                                #{last_seen => Now, status_code => Status},
-                                Cache
-                            ),
-                            Context
-                        )
-                    };
-                Other ->
-                    ?LOG_ERROR("checkban failed ip ~p matching ~p", [Ip, Other]),
-                    {
-                        reply,
-                        ok,
-                        maps:put(
-                            fail2ban_cache,
-                            maps:put(
-                                Ip,
-                                #{last_seen => Now, status_code => Status},
-                                Cache
-                            ),
-                            Context
-                        )
-                    }
+            {Duration, NewHits} = lists:foldl(
+                fun(Key, {BanTime, Acc}) ->
+                    case maps:find(Key, Rules) of
+                        {ok, {Limit, Window, Seconds}} when ReceivedAt > Now - Window * 1000 ->
+                            CacheKey = {Key, Ip},
+                            Prior = maps:get(CacheKey, Acc, []),
+                            Times = [ReceivedAt | recent(Prior, ReceivedAt, Window)],
+                            case length(Times) > Limit of
+                                true -> {max(BanTime, Seconds), maps:remove(CacheKey, Acc)};
+                                false -> {BanTime, Acc#{CacheKey => Times}}
+                            end;
+                        _ -> {BanTime, Acc}
+                    end
+                end, {0, Hits}, [First, Second]),
+            {Duration, State#{hits => NewHits}}
+    end.
+
+recent(Times, Now, Seconds) ->
+    lists:takewhile(fun(T) -> T > Now - Seconds * 1000 end, Times).
+
+handle_info(prune, #{hits := Hits, rules := Rules} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    Kept = maps:filtermap(fun({Key, _Ip}, Times) ->
+        {_, Window, _} = maps:get(Key, Rules),
+        case recent(Times, Now, Window) of
+            [] -> false;
+            Valid -> {true, Valid}
+        end
+    end, Hits),
+    erlang:send_after(60000, self(), prune),
+    {noreply, State#{hits => Kept}};
+handle_info({timeout, Ref, {unban, Ip}}, #{bans := Bans} = State) ->
+    case maps:find(Ip, Bans) of
+        {ok, {Ref, _Args, _Deadline}} ->
+            {_Result, Next} = remove_ban(Ip, State),
+            {noreply, Next};
+        _ -> {noreply, State}
+    end;
+handle_info(_, State) -> {noreply, State}.
+
+install_ban(Ip, Duration, #{bans := Bans, service := Service} = State) ->
+    case maps:is_key(Ip, Bans) of
+        true -> {ok, State};
+        false ->
+            Args = rule_args(Service, Ip, Duration),
+            case firewall(Ip, "-I", Args) of
+                ok ->
+                    Ref = erlang:start_timer(Duration * 1000, self(), {unban, Ip}),
+                    Deadline = erlang:monotonic_time(millisecond) + Duration * 1000,
+                    {ok, State#{bans => Bans#{Ip => {Ref, Args, Deadline}}}};
+                Error ->
+                    ?LOG_ERROR("Could not ban ~s on ~s: ~p", [inet:ntoa(Ip), Service, Error]),
+                    {Error, State}
             end
     end.
-get_fail2ban_proc(Service, Context) ->
-    Id = "fail2ban_" ++ Service,
-    case gproc:lookup_local_name({?MODULE, Id}) of
-        undefined ->
-            case
-                supervisor:start_child(
-                    damage_sup,
-                    #{
-                        % mandatory
-                        id => Id,
-                        % mandatory
-                        start => {steps_fail2ban, start_link, [Service, Context]},
-                        % optional
-                        restart => permanent,
-                        % optional
-                        shutdown => 60,
-                        % optional
-                        type => worker,
-                        modules => [steps_journald]
-                    }
-                )
-            of
-                {ok, Pid} ->
-                    gproc:reg_other({n, l, {?MODULE, Id}}, Pid),
-                    Pid;
-                {error, {already_started, Pid}} ->
-                    gproc:reg_other({n, l, {?MODULE, Id}}, Pid),
-                    Pid
-            end;
-        Pid ->
-            Pid
+
+remove_ban(Ip, #{bans := Bans} = State) ->
+    case maps:take(Ip, Bans) of
+        error -> {ok, State};
+        {{Ref, Args, Deadline}, Rest} ->
+            erlang:cancel_timer(Ref),
+            case firewall(Ip, "-D", Args) of
+                ok -> {ok, State#{bans => Rest}};
+                Error ->
+                    ?LOG_ERROR("Failed to remove firewall rule for ~s: ~p", [inet:ntoa(Ip), Error]),
+                    Left = Deadline - erlang:monotonic_time(millisecond),
+                    case Left > 0 of
+                        true ->
+                            Retry = erlang:start_timer(min(30000, Left), self(), {unban, Ip}),
+                            {Error, State#{bans => Bans#{Ip => {Retry, Args, Deadline}}}};
+                        false ->
+                            %% A manually removed or expired rule must not suppress later bans.
+                            {Error, State#{bans => Rest}}
+                    end
+            end
     end.
 
-parse_nginx_log(Log) ->
-    % Convert binary to a list (string) if necessary
-    LogList = binary_to_list(Log),
-    % Regular expression to extract the components of the log
-    Regex =
-        "([\\w\\d]+)\\s+nginx:\\s+([\\d.]+)\\s+-\\s+-\\s+\\[(\\d{2})/([A-Z][a-z]{2})/(\\d{4}):(\\d{2}:\\d{2}:\\d{2})\\s+([+-]\\d{4})\\]\\s+\"(\\w+)\\s+([^\"]+)\\s+HTTP/[^\"]+\"\\s+(\\d{3})\\s+(\\d+)\\s+\"[^\"]*\"\\s+\"([^\"]+)\"",
-    % Match the log line with the regex and extract groups
-    case re:run(LogList, Regex, [{capture, all_but_first, list}]) of
-        {
-            match,
-            [
-                Server,
-                ClientIp,
-                LogDay,
-                LogMonth,
-                LogYear,
-                LogTime,
-                LogTimezone,
-                Method,
-                Request,
-                StatusCode,
-                ResponseSize,
-                UserAgent
-            ]
-        } ->
-            {
-                ok,
-                #{
-                    server => Server,
-                    client_ip => ClientIp,
-                    log_day => LogDay,
-                    log_month => LogMonth,
-                    log_year => LogYear,
-                    log_time => LogTime,
-                    log_timezone => LogTimezone,
-                    method => Method,
-                    request => Request,
-                    status_code => list_to_integer(StatusCode),
-                    response_size => ResponseSize,
-                    user_agent => UserAgent
-                }
-            };
-        nomatch ->
-            {error, "No match found"}
+rule_args(Service, Ip, Duration) ->
+    %% xt_time tests UTC in the kernel. An interrupted cleanup can leave an
+    %% inert entry, but can never turn a temporary ban into a permanent DROP.
+    Stop = erlang:system_time(second) + Duration,
+    Stamp = calendar:system_time_to_rfc3339(Stop, [{unit, second}, {offset, "Z"}]),
+    ["-s", inet:ntoa(Ip)] ++
+        ["-m", "time", "--datestop", lists:droplast(Stamp),
+         "-m", "comment", "--comment", "DamageBDD Fail2ban " ++ Service, "-j", "DROP"].
+
+firewall(Ip, Op, Args) ->
+    Name = case tuple_size(Ip) of 4 -> "iptables"; 8 -> "ip6tables" end,
+    %% Arch and Debian-family packages install these tools in different locations.
+    Bin = filename:join("/usr/bin", Name),
+    Sbin = filename:join("/usr/sbin", Name),
+    Tool = case filelib:is_regular(Sbin) andalso not filelib:is_regular(Bin) of
+        true -> Sbin;
+        false -> Bin
+    end,
+    case exec:run(["/usr/bin/sudo", "-n", "--", Tool, "-w", "2", Op, "INPUT" | Args], [sync, stderr, stdout]) of
+        {ok, _} -> ok;
+        {error, _} = Error -> Error
     end.
-parse_postfix_log(Log) ->
-    % Convert binary to a list (string) if necessary
-    LogList = binary_to_list(Log),
-    % Regular expression to extract the components of the log
-    Regex = "unknown\\[(\\d+\\.\\d+\\.\\d+\\.\\d+)\\]",
-    % Match the log line with the regex and extract groups
-    case re:run(LogList, Regex, [{capture, all_but_first, list}]) of
-        {
-            match,
-            [
-                IpAddress
-            ]
-        } ->
-            {
-                ok,
-                #{
-                    ip => IpAddress
-                }
-            };
-        nomatch ->
-            {error, "No match found"}
+
+%% Legacy direct API. A worker owns the timer even when the caller exits.
+ban(Text, Duration) when is_integer(Duration), Duration > 0, Duration =< 4294967 ->
+    case address(Text) of
+        {ok, Ip} ->
+            case gen_server:call(worker("manual"), {manual_ban, Ip, Duration}) of
+                ok -> {true, {ok, []}};
+                {error, _} -> {true, error}
+            end;
+        error -> {true, error}
+    end;
+ban(_, _) -> {true, error}.
+
+unban(Text) ->
+    case address(Text) of
+        {ok, Ip} ->
+            Results = [gen_server:call(Pid, {unban, Ip}) || Service <- ["manual", "nginx", "postfix"],
+                       Pid <- [gproc:lookup_local_name({?MODULE, "fail2ban_" ++ Service})], is_pid(Pid)],
+            case [E || E <- Results, E =/= ok] of
+                [] -> {true, {ok, []}};
+                [Error | _] -> {true, Error}
+            end;
+        error -> {true, error}
     end.
 
 restart(Service) ->
-    Id = "fail2ban_" ++ Service,
-    case gproc:lookup_local_name({?MODULE, Id}) of
+    case gproc:lookup_local_name({?MODULE, "fail2ban_" ++ Service}) of
         undefined -> ok;
-        Pid -> exit(Pid)
+        Pid -> gen_server:stop(Pid)
     end.
 
+terminate(_Reason, #{bans := Bans}) ->
+    maps:foreach(fun(Ip, {_Ref, Args, _Deadline}) -> firewall(Ip, "-D", Args) end, Bans),
+    ok.
+code_change(_From, State, _Extra) -> {ok, State}.
+
 test() ->
-    parse_nginx_log(
-        <<
-            "threadripper0 nginx: 192.168.1.1 - - [23/Oct/2024:11:29:03 +1100] \"GET /security.txt HTTP/1.1\" 404 146 \"-\" \"curl/8.9.0\""
-        >>
-    ).
+    parse("nginx", <<"threadripper0 nginx: 192.168.1.1 - - [23/Oct/2024:11:29:03 +1100] "
+                     "\"GET /security.txt HTTP/1.1\" 404 146 \"-\" \"curl/8.9.0\"">>).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+parse_nginx_message_test() ->
+    Ip = {192, 0, 2, 7},
+    Log = <<"192.0.2.7 - - [23/Oct/2024:11:29:03 +1100] \"GET /.env?x=1 HTTP/1.1\" 404 146">>,
+    Event = {ok, Ip, {{status, 404}, {path, <<"/.env">>}}},
+    ?assertEqual(Event, parse("nginx", Log)),
+    ?assertEqual(Event, parse("nginx", <<"threadripper0 nginx[123]: ", Log/binary>>)),
+    ?assertEqual(skip, parse("nginx", <<"unrelated message ", Log/binary>>)),
+    ?assertEqual(skip, parse("nginx", <<"999.9.9.9", (binary:part(Log, 9, byte_size(Log)-9))/binary>>)),
+    ?assertEqual({ok, Ip}, address("::ffff:192.0.2.7")),
+    ?assertException(error, function_clause, step_dry([], #{}, <<"When">>, 1, ["unrelated"], [])),
+    ?assertEqual({ok, [Ip, {127,0,0,1}]}, exclusions(<<" 127.0.0.1,\n 192.0.2.7\n">>)),
+    ?assertMatch({error, _}, exclusions(<<"192.0.2.7, invalid">>)).
+
+sliding_window_test() ->
+    Ip = {192,0,2,7},
+    Path = {path, <<"/.env">>},
+    Status = {status, 404},
+    Event = {Status, Path},
+    S0 = #{rules => #{Status => {5,60,90}, Path => {5,60,120}},
+           bans => #{}, exclusions => [], hits => #{}},
+    S5 = lists:foldl(fun(T, S) ->
+        {0, Next} = observe(Ip, Event, T, T, S), Next
+    end, S0, [0, 100, 200, 300, 400]),
+    ?assertMatch({120, _}, observe(Ip, Event, 500, 500, S5)),
+    ?assertMatch({0, _}, observe({192,0,2,8}, Event, 500, 500, S5)),
+    ?assertMatch({0, _}, observe(Ip, Event, 60000, 60000, S5)),
+    ?assertMatch({0, _}, observe(Ip, Event, 500, 61000, S5)),
+    ?assertMatch({0, _}, observe(Ip, Event, 500, 500, S5#{exclusions => [Ip]})),
+    ?assertMatch({0, _}, observe(Ip, {{status,200}, {path,<<"/.env.bak">>}}, 500, 500, S5)),
+    ?assertMatch({90, _}, observe(Ip, {Status, {path,<<"/x">>}}, 500, 500, S5)),
+    ?assertMatch({120, _}, observe(Ip, {{status,200}, Path}, 500, 500, S5)).
+
+stale_timer_test() ->
+    Ip = {192,0,2,7},
+    State = #{bans => #{Ip => {make_ref(), [], 0}}},
+    ?assertEqual({noreply, State}, handle_info({timeout, make_ref(), {unban, Ip}}, State)).
+-endif.

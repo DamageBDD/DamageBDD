@@ -502,7 +502,7 @@ secret_reason_bin(Reason) ->
     end.
 
 dry_run_cost_msat(FeatureBin, State, Req) ->
-    case l402_execution_account() of
+    case damage_auth:l402_execution_account() of
         {ok, L402Account} ->
             %% Price the protected execution using the same account that will
             %% execute after payment: the node's configured l402_account.
@@ -519,7 +519,7 @@ dry_run_cost_msat(FeatureBin, State, Req) ->
     end.
 
 dry_run_ipfs_cost_msat(ExecutionJson, State, Req) ->
-    case l402_execution_account() of
+    case damage_auth:l402_execution_account() of
         {ok, L402Account} ->
             Context0 = maps:merge(
                 ExecutionJson,
@@ -561,15 +561,6 @@ dry_run_cost_msat_for_context(Context0, State, Req) ->
             {error, {dry_run_not_ok, Other}};
         {Code, Err} ->
             {error, {dry_run_failed, Code, Err}}
-    end.
-
-l402_execution_account() ->
-    case application:get_env(damage, l402_account) of
-        {ok, AeAccount0} ->
-            {ok, to_bin(AeAccount0)};
-        Other ->
-            ?LOG_DEBUG("L402 not enabled config=~p", [Other]),
-            {error, l402_not_enabled}
     end.
 
 content_types_provided(Req, State) ->
