@@ -20,6 +20,7 @@
 ]).
 
 -ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
 -export([
     module_analysis_learning_eligible/2
 ]).
@@ -30,6 +31,7 @@
 -define(DEFAULT_INTERVAL, 300000).
 -define(STATUS_TABLE, ecai_codebase_learner_status).
 -define(STATUS_KEY, status).
+-define(CHECKPOINT_VERSION, 2).
 
 -record(state, {
     apps = ?APPS,
@@ -80,7 +82,7 @@ init(Opts) ->
         fresh -> ok;
         _ -> ok = checkpoint_state(State1)
     end,
-    ok = publish_status(State1),
+    ok = publish_status(State1, runtime_policy_status()),
     case Action of
         fresh -> self() ! start_cycle;
         resume -> self() ! resume_cycle;
@@ -90,7 +92,7 @@ init(Opts) ->
     {ok, State1}.
 
 handle_call(status, _From, State) ->
-    {reply, status_map(State), State};
+    {reply, status_map(State, runtime_policy_status()), State};
 handle_call(reload_runtime, _From, State0) ->
     Runtime = ecai_code_runtime_config:get(),
     Learning = maps:get(learning, Runtime),
@@ -102,8 +104,9 @@ handle_call(reload_runtime, _From, State0) ->
         opts = Opts1
     },
     State2 = reschedule_idle(State1),
-    ok = checkpoint_and_publish(State2),
-    {reply, {ok, status_map(State2)}, State2};
+    Policy = runtime_policy_status(),
+    ok = checkpoint_and_publish(State2, Policy),
+    {reply, {ok, status_map(State2, Policy)}, State2};
 handle_call(_Request, _From, State) ->
     {reply, {error, unsupported_call}, State}.
 
@@ -146,24 +149,8 @@ handle_info(start_cycle, State0 = #state{phase = idle}) ->
     StateA = cancel_cycle_timer(State0),
     case ecai_code_runtime_config:prepare_learning_repo() of
         {ok, _} ->
-            {Queue, Errors} = build_queue(StateA#state.apps, StateA#state.opts),
-            State1 = StateA#state{
-                queue = Queue,
-                inflight = #{},
-                phase = queued,
-                total = length(Queue),
-                completed = 0,
-                cycle = StateA#state.cycle + 1,
-                changed_apps = #{},
-                last_started_at = now_iso8601(),
-                last_error =
-                    case Errors of
-                        [] -> undefined;
-                        _ -> Errors
-                    end,
-                refresh_requested = false,
-                ready = false
-            },
+            {Commit, Queue, Errors} = build_queue(StateA#state.apps, StateA#state.opts),
+            State1 = begin_full_cycle(StateA, Commit, Queue, Errors),
             ok = checkpoint_and_publish(State1),
             State2 = dispatch(State1),
             ok = checkpoint_and_publish(State2),
@@ -182,11 +169,11 @@ handle_info({learn_result, TaskRef, Result}, State0) ->
         {Task, Inflight1} ->
             _ = erlang:demonitor(maps:get(mref, Task), [flush]),
             Entry = maps:get(entry, Task),
-            State1 = apply_learning_result(Entry, Result, State0#state{inflight = Inflight1}),
-            State2 = State1#state{completed = min(State1#state.completed + 1, State1#state.total)},
-            ok = checkpoint_and_publish(State2),
+            State2 = apply_learning_result(Entry, Result, State0#state{inflight = Inflight1}),
+            Policy = progress_policy(State2),
+            ok = checkpoint_and_publish(State2, Policy),
             State3 = dispatch(State2),
-            ok = checkpoint_and_publish(State3),
+            ok = checkpoint_and_publish(State3, Policy),
             {noreply, maybe_finalize(State3)}
     end;
 handle_info({'DOWN', MRef, process, _Pid, Reason}, State0) ->
@@ -195,19 +182,19 @@ handle_info({'DOWN', MRef, process, _Pid, Reason}, State0) ->
             {noreply, State0};
         {ok, TaskRef, Task, Inflight1} ->
             Entry = maps:get(entry, Task),
-            Error = {learning_worker_down, Reason},
             logger:error("ECAI code learning worker failed entry=~p reason=~p; requeueing", [
                 Entry, Reason
             ]),
+            %% A requeued task is still pending. Preserve any terminal entry failure.
             State1 = State0#state{
                 inflight = Inflight1,
-                queue = [Entry | State0#state.queue],
-                last_error = {Entry, Error}
+                queue = [Entry | State0#state.queue]
             },
             _ = TaskRef,
-            ok = checkpoint_and_publish(State1),
+            Policy = progress_policy(State1),
+            ok = checkpoint_and_publish(State1, Policy),
             State2 = dispatch(State1),
-            ok = checkpoint_and_publish(State2),
+            ok = checkpoint_and_publish(State2, Policy),
             {noreply, maybe_finalize(State2)}
     end;
 handle_info(finalize_cycle, State0 = #state{queue = [], inflight = Inflight}) when
@@ -223,13 +210,14 @@ handle_info(finalize_cycle, State0 = #state{queue = [], inflight = Inflight}) wh
                 case State2#state.refresh_requested of
                     true ->
                         self() ! start_cycle,
-                        State2#state{refresh_requested = false};
+                        State2#state{ready = false};
                     false ->
                         schedule_next_cycle(State2)
                 end,
-            ok = checkpoint_and_publish(State3),
-            _ = ecai_learning_snapshot:write(State3#state.opts),
-            {noreply, State3};
+            %% Do not advertise ready while the snapshot is still being written.
+            State4 = maybe_write_snapshot(State3),
+            ok = checkpoint_and_publish(State4),
+            {noreply, State4};
         {error, Reason} ->
             pause_learning(State0, {finalization_blocked, Reason})
     end;
@@ -260,8 +248,40 @@ terminate(_Reason, State0) ->
 
 code_change(_Old, State, _Extra) -> {ok, State}.
 
+begin_full_cycle(State, Commit, Queue, Errors) ->
+    %% Cards already persisted in a failed cycle may be unchanged on retry.
+    %% Carry their pending application synthesis forward until it succeeds.
+    Changed = case State of
+        #state{last_error = undefined, last_completed_at = Last} when Last =/= undefined -> #{};
+        _ -> State#state.changed_apps
+    end,
+    State#state{
+        opts = (State#state.opts)#{cycle_commit => Commit},
+        queue = Queue,
+        inflight = #{},
+        phase = queued,
+        total = length(Queue),
+        completed = 0,
+        cycle = State#state.cycle + 1,
+        changed_apps = Changed,
+        last_started_at = now_iso8601(),
+        last_error = case Errors of [] -> undefined; _ -> Errors end,
+        refresh_requested = false,
+        ready = false
+    }.
+
+enqueue_module_change(_App, _Module, State = #state{phase = idle, refresh_requested = true}) ->
+    {noreply, State};
+enqueue_module_change(_App, _Module, State = #state{phase = idle, ready = Ready, last_error = Error})
+    when not Ready; Error =/= undefined ->
+    %% A single module cannot establish coverage after a failed or missing cycle.
+    handle_cast(learn_now, State);
 enqueue_module_change(App, Module, State0 = #state{phase = idle}) ->
+    Previous = cycle_commit(State0),
     case ecai_source_repository:current(State0#state.opts) of
+        {ok, #{commit := Commit}} when Commit =/= Previous ->
+            %% A targeted read cannot certify the rest of a new generation.
+            handle_cast(learn_now, State0);
         {ok, #{commit := Commit}} ->
             Entry = {canonical_module, App, Commit, Module},
             StateA = cancel_cycle_timer(State0),
@@ -274,7 +294,6 @@ enqueue_module_change(App, Module, State0 = #state{phase = idle}) ->
                 cycle = StateA#state.cycle + 1,
                 changed_apps = #{},
                 last_started_at = now_iso8601(),
-                last_error = undefined,
                 refresh_requested = false,
                 ready = false
             },
@@ -346,13 +365,12 @@ maybe_finalize(State = #state{queue = [], inflight = Inflight}) when map_size(In
 maybe_finalize(State) ->
     State.
 
-apply_learning_result(_Entry, {ok, _App, _Module, unchanged}, State) ->
-    State#state{last_error = undefined};
-apply_learning_result(_Entry, {ok, App, _Module, changed}, State) ->
-    State#state{
-        changed_apps = (State#state.changed_apps)#{App => true},
-        last_error = undefined
-    };
+apply_learning_result(_Entry, {ok, App, _Module, Change}, State) ->
+    Changed = case Change of
+        unchanged -> State#state.changed_apps;
+        changed -> (State#state.changed_apps)#{App => true}
+    end,
+    State#state{changed_apps = Changed, completed = State#state.completed + 1};
 apply_learning_result(Entry, {error, Reason}, State) ->
     logger:error("ECAI code learning failed entry=~p reason=~p", [Entry, Reason]),
     State#state{last_error = {Entry, Reason}}.
@@ -397,18 +415,27 @@ init_status_table() ->
             ok
     end.
 
-publish_status(State) ->
+%% Updating the progress counters must not launch Git per entry. Only reuse
+%% this cycle's published policy for telemetry, never for admission checks.
+progress_policy(#state{cycle = Cycle}) ->
+    case status_snapshot() of
+        #{cycle := Cycle, runtime_policy := Policy} -> Policy;
+        _ -> runtime_policy_status()
+    end.
+
+publish_status(State, Policy) ->
     case ets:whereis(?STATUS_TABLE) of
         undefined ->
             ok;
         _Tid ->
-            true = ets:insert(?STATUS_TABLE, {?STATUS_KEY, status_map(State)}),
+            true = ets:insert(?STATUS_TABLE, {?STATUS_KEY, status_map(State, Policy)}),
             ok
     end.
 
-status_map(State) ->
+status_map(State, Policy) ->
     Total = State#state.total,
     Completed = State#state.completed,
+    Queued = length(State#state.queue),
     Progress =
         case Total of
             0 -> 0.0;
@@ -420,6 +447,7 @@ status_map(State) ->
     ],
     #{
         cycle => State#state.cycle,
+        source_commit => cycle_commit(State),
         phase => State#state.phase,
         current =>
             case Inflight of
@@ -430,9 +458,10 @@ status_map(State) ->
         inflight_count => length(Inflight),
         max_parallel => State#state.max_parallel,
         completed => Completed,
+        failed_count => Total - Completed - Queued - length(Inflight),
         total => Total,
         progress_percent => Progress,
-        queued => length(State#state.queue),
+        queued => Queued,
         changed_apps => maps:keys(State#state.changed_apps),
         refresh_requested => State#state.refresh_requested,
         ready => State#state.ready,
@@ -441,24 +470,31 @@ status_map(State) ->
         last_started_at => State#state.last_started_at,
         last_completed_at => State#state.last_completed_at,
         last_error => State#state.last_error,
-        runtime_policy => runtime_policy_status()
+        runtime_policy => Policy
     }.
+
+%% Keep the pin with this cycle's worker options. Reading the live Git HEAD
+%% later cannot establish which commit supplied an already completed queue.
+cycle_commit(State) ->
+    maps:get(cycle_commit, State#state.opts, undefined).
 
 build_queue(Apps, Opts) ->
     case ecai_source_repository:refresh(Opts) of
         {ok, #{commit := Commit, root := Root0}} ->
             Root = path_to_list(Root0),
-            build_canonical_queue(Apps, Commit, Root);
+            {Queue, Errors} = build_canonical_queue(Apps, Commit, Root),
+            {Commit, Queue, Errors};
         {error, Reason} ->
             case runtime_fallback_enabled(Opts) of
                 true ->
                     {Queue, Errors} = build_runtime_fallback(Apps),
                     {
+                        undefined,
                         Queue,
                         [{source_repository_fallback, Reason} | Errors]
                     };
                 false ->
-                    {[], [{source_repository_unavailable, Reason}]}
+                    {undefined, [], [{source_repository_unavailable, Reason}]}
             end
     end.
 
@@ -832,6 +868,33 @@ analysis_changed({ok, Previous}, Analysis) ->
     maps:get(source_sha256, Previous, undefined) =/=
         maps:get(source_sha256, Analysis, undefined).
 
+maybe_write_snapshot(State = #state{ready = true, last_error = undefined, opts = Opts}) ->
+    try ecai_learning_snapshot:write(Opts) of
+        Result -> snapshot_result(State, Result)
+    catch
+        Class:Reason -> snapshot_result(State, {error, {Class, Reason}})
+    end;
+maybe_write_snapshot(State) ->
+    State.
+
+snapshot_result(State, {ok, _, #{git := #{commit := Head}}}) when is_binary(Head) ->
+    case cycle_commit(State) of
+        Head -> State;
+        Other -> snapshot_result(State, {error, {snapshot_commit_mismatch, Other, Head}})
+    end;
+snapshot_result(State, {error, Reason}) ->
+    State#state{ready = false, last_error = {learning_snapshot_failed, Reason}};
+snapshot_result(State, _) ->
+    snapshot_result(State, {error, missing_snapshot_head}).
+
+finish_cycle(State = #state{last_error = Error}) when Error =/= undefined ->
+    State#state{ready = false, last_completed_at = now_iso8601()};
+finish_cycle(State = #state{completed = Completed, total = Total}) when Completed =/= Total ->
+    State#state{
+        ready = false,
+        last_error = {incomplete_cycle, Completed, Total},
+        last_completed_at = now_iso8601()
+    };
 finish_cycle(State0) ->
     AppResults = [{App, refresh_application(App, State0)} || App <- State0#state.apps],
     AppErrors = [{App, Reason} || {App, {error, Reason}} <- AppResults],
@@ -1048,13 +1111,20 @@ runtime_policy_status() ->
         {error, Reason} -> #{allowed => false, reason => Reason}
     end.
 
+finalization_admission(#state{last_error = Error}) when Error =/= undefined ->
+    %% finish_cycle/1 rejects this cycle without synthesis or a snapshot.
+    %% Keep the original error, even if Git still cannot open a port.
+    ok;
 finalization_admission(State) ->
+    Expected = cycle_commit(State),
     case {
         ecai_code_runtime_config:learning_admission(),
         ecai_source_repository:current(State#state.opts)
     } of
-        {{ok, #{head := Commit}}, {ok, #{commit := Commit}}} ->
+        {{ok, #{head := Expected}}, {ok, #{commit := Expected}}} when is_binary(Expected) ->
             ok;
+        {{ok, #{head := Head}}, {ok, #{commit := Head}}} ->
+            {error, {cycle_commit_mismatch, Expected, Head}};
         {{ok, #{head := Head}}, {ok, #{commit := Generation}}} ->
             {error, {source_generation_head_mismatch, Generation, Head}};
         {{error, Reason}, _} ->
@@ -1102,14 +1172,18 @@ cancel_cycle_timer(State = #state{timer_ref = TRef}) ->
     State#state{timer_ref = undefined, next_run_at_ms = undefined}.
 
 checkpoint_and_publish(State) ->
+    checkpoint_and_publish(State, runtime_policy_status()).
+
+checkpoint_and_publish(State, Policy) ->
     %% Fail closed: do not continue dispatching new inference work if its
     %% recovery checkpoint cannot be durably committed.
     ok = checkpoint_state(State),
-    publish_status(State).
+    publish_status(State, Policy).
 
 checkpoint_state(State) ->
     Checkpoint = #{
-        schema_version => 1,
+        schema_version => ?CHECKPOINT_VERSION,
+        source_commit => cycle_commit(State),
         phase => State#state.phase,
         apps => State#state.apps,
         queue => State#state.queue,
@@ -1134,21 +1208,23 @@ checkpoint_state(State) ->
     ecai_learning_store:put_checkpoint(codebase_learner, Checkpoint).
 
 restore_checkpoint(Base) ->
-    case ecai_learning_store:get_checkpoint(codebase_learner) of
-        {ok, #{schema_version := 1} = Cp} ->
-            restore_checkpoint_v1(Base, Cp);
-        {ok, _Unsupported} ->
-            {Base, fresh};
-        not_found ->
-            {Base, fresh}
-    end.
+    restore_checkpoint(Base, ecai_learning_store:get_checkpoint(codebase_learner)).
 
-restore_checkpoint_v1(Base, Cp) ->
+restore_checkpoint(Base, {ok, #{schema_version := 1} = Cp}) ->
+    %% v1 successes could erase earlier failures. Recheck the whole generation
+    %% once, preserving stored module cards and unsynthesized application work.
+    {Base#state{
+        cycle = maps:get(cycle, Cp, 0),
+        changed_apps = maps:get(changed_apps, Cp, #{}),
+        last_error = maps:get(last_error, Cp, undefined)
+    }, fresh};
+restore_checkpoint(Base, {ok, #{schema_version := ?CHECKPOINT_VERSION} = Cp}) ->
     Phase0 = maps:get(phase, Cp, idle),
     Queue0 = maps:get(queue, Cp, []),
     Inflight0 = maps:get(inflight_entries, Cp, []),
     Pending = unique_entries(Inflight0 ++ Queue0),
     State0 = Base#state{
+        opts = (Base#state.opts)#{cycle_commit => maps:get(source_commit, Cp, undefined)},
         apps = maps:get(apps, Cp, Base#state.apps),
         queue = Pending,
         inflight = #{},
@@ -1160,20 +1236,24 @@ restore_checkpoint_v1(Base, Cp) ->
         last_completed_at = maps:get(last_completed_at, Cp, undefined),
         last_error = maps:get(last_error, Cp, undefined),
         refresh_requested = maps:get(refresh_requested, Cp, false),
-        ready = maps:get(ready, Cp, false),
+        ready = maps:get(ready, Cp, false) andalso maps:get(last_error, Cp, undefined) =:= undefined,
         next_run_at_ms = maps:get(next_run_at_ms, Cp, undefined),
         resume_count = maps:get(resume_count, Cp, 0) + 1
     },
     case Phase0 of
         finalizing ->
             {State0#state{phase = finalizing, queue = [], inflight = #{}}, finalize};
+        idle when State0#state.refresh_requested ->
+            {State0#state{phase = idle, queue = [], ready = false}, fresh};
         idle ->
             {State0#state{phase = idle, queue = [], inflight = #{}}, idle};
         _ when Pending =:= [] ->
             {State0#state{phase = finalizing}, finalize};
         _ ->
             {State0#state{phase = queued, ready = false}, resume}
-    end.
+    end;
+restore_checkpoint(Base, _) ->
+    {Base, fresh}.
 
 restore_schedule(State, idle) ->
     schedule_at_checkpoint(State);
@@ -1217,3 +1297,58 @@ now_iso8601() ->
             erlang:system_time(second), [{unit, second}, {offset, "Z"}]
         )
     ).
+
+-ifdef(TEST).
+
+entry_failure_survives_later_success_test() ->
+    Entry = {canonical_file, damage, <<"abc">>, <<"failed.erl">>},
+    Reason = {cannot_set_source_repository_origin, #{error => {open_port, emfile}}},
+    Failed = apply_learning_result(Entry, {error, Reason}, #state{total = 3}),
+    Updated = apply_learning_result(other, {ok, damage, other, changed}, Failed),
+    Last = apply_learning_result(final, {ok, ecai, final, unchanged}, Updated),
+    Done = finish_cycle(Last),
+    ?assertMatch(#{failed_count := 1, completed := 2, ready := false,
+        last_error := {Entry, Reason}}, status_map(Done, #{})),
+    ?assert(maps:get(progress_percent, status_map(Done, #{})) < 100.0),
+    ?assertEqual(Done, maybe_write_snapshot(Done)),
+    Retry = begin_full_cycle(Done, <<"abc">>, [Entry], []),
+    ?assertMatch(#state{last_error = undefined, ready = false, changed_apps = #{damage := true}}, Retry),
+    ?assertMatch(#{failed_count := 0, queued := 1}, status_map(Retry, #{})).
+
+queue_build_failure_is_not_an_entry_failure_test() ->
+    Errors = [{source_repository_unavailable, emfile}],
+    Done = finish_cycle(begin_full_cycle(#state{}, undefined, [], Errors)),
+    ?assertMatch(#{failed_count := 0, last_error := Errors, ready := false}, status_map(Done, #{})),
+    ?assertEqual(Done, maybe_write_snapshot(Done)).
+
+snapshot_must_match_cycle_test() ->
+    S = #state{ready = true, opts = #{cycle_commit => <<"learned">>}},
+    Good = #{git => #{commit => <<"learned">>, dirty => false}},
+    ?assertEqual(S, snapshot_result(S, {ok, path, Good})),
+    ?assertMatch(#state{ready = false, last_error = {learning_snapshot_failed, emfile}},
+        snapshot_result(S, {error, emfile})),
+    ?assertMatch(#state{ready = false}, snapshot_result(S,
+        {ok, path, #{git => #{commit => <<"other">>, dirty => false}}})).
+
+legacy_checkpoint_requires_full_cycle_test() ->
+    Cp = #{schema_version => 1, ready => true, phase => idle, cycle => 5,
+        changed_apps => #{ecai => true}, last_error => undefined},
+    {Base, fresh} = restore_checkpoint(#state{}, {ok, Cp}),
+    ?assertNot(Base#state.ready),
+    ?assertMatch(#state{cycle = 6, changed_apps = #{ecai := true}, ready = false},
+        begin_full_cycle(Base, <<"new">>, [file], [])),
+    ?assertMatch({#state{ready = true}, idle},
+        restore_checkpoint(#state{}, {ok, Cp#{schema_version => 2}})).
+
+failure_survives_checkpoint_resume_test() ->
+    Cp = #{schema_version => 2, phase => learning, total => 3, completed => 0,
+        source_commit => <<"pinned">>,
+        inflight_entries => [retry], queue => [next], last_error => {file, emfile}},
+    {Resumed, resume} = restore_checkpoint(#state{}, {ok, Cp}),
+    ?assertMatch(#{source_commit := <<"pinned">>, queued := 2, failed_count := 1,
+        ready := false, last_error := {file, emfile}},
+        status_map(Resumed, #{})),
+    ?assertMatch(#state{ready = false, last_error = {incomplete_cycle, 2, 3}},
+        finish_cycle(#state{completed = 2, total = 3})).
+
+-endif.

@@ -2,6 +2,58 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
+pinned_read_does_not_reconfigure_mirror_test() ->
+    with_repo(fun(Repo, StateRoot) ->
+        Opts = #{repo_root => Repo, state_root => StateRoot},
+        {ok, #{commit := Commit, root := Root, mirror_root := Mirror}} =
+            ecai_source_repository:refresh(Opts),
+        %% Prevent any other Git writer in this disposable mirror.
+        Lock = filename:join(Mirror, <<"config.lock">>),
+        ok = file:write_file(Lock, <<>>, [exclusive]),
+        ?assertMatch({ok, #{commit := Commit, root := Root}},
+            ecai_source_repository:base_for_commit(Commit, Opts)),
+        ?assertMatch({ok, #{commit := Commit, module := sample}},
+            ecai_source_repository:module_source_at_commit(ecai, sample, Commit, Opts)),
+        %% A different commit must still go through normal setup.
+        Other = binary:copy(<<"0">>, byte_size(Commit)),
+        ?assertMatch({error, {cannot_set_source_repository_origin, _}},
+            ecai_source_repository:base_for_commit(Other, Opts)),
+        ok = file:delete(Lock)
+    end).
+
+failed_worktree_probe_preserves_files_test() ->
+    with_repo(fun(Repo, StateRoot) ->
+        Opts = #{repo_root => Repo, state_root => StateRoot},
+        {ok, #{commit := Commit, root := Root}} = ecai_source_repository:refresh(Opts),
+        Marker = filename:join(Root, <<"preserve-me">>),
+        ok = file:write_file(Marker, <<"intact">>),
+        %% Force rev-parse to fail on an existing directory.
+        ok = file:write_file(filename:join(Root, <<".git">>), <<"invalid\n">>),
+        ?assertMatch({error, {cannot_verify_canonical_base, Commit, _}},
+            ecai_source_repository:base_for_commit(Commit, Opts)),
+        ?assertEqual({ok, <<"intact">>}, file:read_file(Marker))
+    end).
+
+missing_worktree_is_rematerialized_test() ->
+    with_repo(fun(Repo, StateRoot) ->
+        Opts = #{repo_root => Repo, state_root => StateRoot},
+        {ok, #{commit := Commit, root := Root}} = ecai_source_repository:refresh(Opts),
+        ok = file:del_dir_r(Root),
+        ?assertMatch({ok, #{commit := Commit, module := sample}},
+            ecai_source_repository:module_source_at_commit(ecai, sample, Commit, Opts))
+    end).
+
+changed_worktree_head_is_rejected_test() ->
+    with_repo(fun(Repo, StateRoot) ->
+        Opts = #{repo_root => Repo, state_root => StateRoot},
+        {ok, #{commit := Commit, root := Root}} = ecai_source_repository:refresh(Opts),
+        ok = git(path_to_list(Root), ["checkout", "--orphan", "unexpected"]),
+        ?assertMatch({error, {canonical_head_changed, Commit}},
+            ecai_source_repository:base_for_commit(Commit, Opts)),
+        ?assertMatch({error, {canonical_head_changed, Commit}},
+            ecai_source_repository:current(Opts))
+    end).
+
 dirty_worktree_does_not_change_canonical_generation_test() ->
     with_repo(
         fun(Repo, StateRoot) ->
@@ -89,6 +141,10 @@ new_commit_creates_new_immutable_generation_test() ->
 
             %% The previous generation remains immutable and readable.
             ?assertEqual({ok, OldBytes}, file:read_file(File1)),
+            ?assertMatch({ok, #{source := OldBytes}},
+                ecai_source_repository:module_source_at_commit(
+                    ecai, sample, maps:get(commit, Base1), Opts
+                )),
 
             {ok, Source2} =
                 ecai_source_repository:module_source(
@@ -102,10 +158,9 @@ new_commit_creates_new_immutable_generation_test() ->
     ).
 
 with_repo(Fun) ->
-    N = integer_to_list(
-        erlang:unique_integer([positive, monotonic])
-    ),
+    N = binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(16))),
     Root = filename:join("/tmp", "ecai_source_repo_" ++ N),
+    ok = file:make_dir(Root),
     Repo = filename:join(Root, "dev"),
     StateRoot = filename:join(Root, "state"),
     Source = filename:join(
@@ -127,6 +182,7 @@ with_repo(Fun) ->
     try
         Fun(Repo, StateRoot)
     after
+        persistent_term:erase({ecai_source_repository_cache, Repo, StateRoot}),
         _ = file:del_dir_r(Root)
     end.
 

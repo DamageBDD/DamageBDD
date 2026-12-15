@@ -151,6 +151,14 @@ large_tag_annotation_uses_message_file_test() ->
         ?assert(binary:match(Object, <<"large-release-provenance">>) =/= nomatch)
     end).
 
+learning_target_must_match_finished_cycle_test() ->
+    Ready = #{phase => idle, ready => true, completed => 3, total => 3, source_commit => <<"one">>},
+    ?assertEqual(ok, ecai_release_candidate:check_learning_target(Ready, <<"one">>)),
+    ?assertMatch({error, {learning_commit_mismatch, #{learned_head := <<"one">>}}},
+        ecai_release_candidate:check_learning_target(Ready, <<"two">>)),
+    ?assertMatch({error, {learning_commit_mismatch, #{learned_head := undefined}}},
+        ecai_release_candidate:check_learning_target(maps:remove(source_commit, Ready), <<"two">>)).
+
 learning_status_readiness_test() ->
     Ready = #{
         phase => idle,
@@ -160,6 +168,12 @@ learning_status_readiness_test() ->
         refresh_requested => false
     },
     ?assert(ecai_release_candidate:learning_status_ready(Ready)),
+    ?assert(ecai_release_candidate:learning_status_ready(Ready#{last_error => undefined})),
+    ?assertNot(ecai_release_candidate:learning_status_ready(Ready#{failed_count => 1})),
+    ?assertNot(ecai_release_candidate:learning_status_ready(Ready#{completed => 1, total => 2})),
+    ?assertNot(ecai_release_candidate:learning_status_ready(Ready#{
+        last_error => {{canonical_file, damage, <<"abc">>, <<"failed.erl">>}, {open_port, emfile}}
+    })),
     ?assertNot(ecai_release_candidate:learning_status_ready(Ready#{phase => queued})),
     ?assertNot(ecai_release_candidate:learning_status_ready(Ready#{ready => false})),
     ?assertNot(ecai_release_candidate:learning_status_ready(Ready#{inflight_count => 1})),

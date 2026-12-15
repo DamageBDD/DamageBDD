@@ -125,7 +125,9 @@ repo_root(Opts) ->
     filename:absname(path_to_list(Root0)).
 
 git_info(RepoRoot) ->
-    case filelib:is_dir(filename:join(RepoRoot, ".git")) of
+    %% A linked working tree has a .git file instead of a directory.
+    Git = filename:join(RepoRoot, ".git"),
+    case filelib:is_dir(Git) orelse filelib:is_regular(Git) of
         false ->
             #{repo_root => to_binary(RepoRoot), available => false};
         true ->

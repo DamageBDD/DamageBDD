@@ -56,8 +56,12 @@ run(Repo0, Args0, Timeout) when is_integer(Timeout), Timeout > 0 ->
                         {args, ["-C", Repo | Args]}
                     ]
                 ),
-                Deadline = erlang:monotonic_time(millisecond) + Timeout,
-                collect(Port, Deadline, [], undefined, false)
+                try
+                    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+                    collect(Port, Deadline, [], undefined, false)
+                after
+                    close_git_port(Port)
+                end
             catch
                 Class:Reason:Stack ->
                     {error, {git_port_failed, Class, Reason, Stack}}
@@ -114,7 +118,6 @@ collect(Port, Deadline, Acc, Status, Eof) ->
             Remaining = Deadline - erlang:monotonic_time(millisecond),
             case Remaining =< 0 of
                 true ->
-                    ecai_otp_compat:catch_value(fun() -> port_close(Port) end),
                     {error, git_timeout};
                 false ->
                     receive
@@ -127,10 +130,23 @@ collect(Port, Deadline, Acc, Status, Eof) ->
                         {'EXIT', Port, Reason} ->
                             {error, {git_port_exit, Reason}}
                     after Remaining ->
-                        ecai_otp_compat:catch_value(fun() -> port_close(Port) end),
                         {error, git_timeout}
                     end
             end
+    end.
+
+%% With eof the port stays open after Git exits. Unlink before closing so
+%% long-lived callers trapping exits don't accumulate normal EXIT messages.
+close_git_port(Port) ->
+    try unlink(Port) catch error:badarg -> ok end,
+    try port_close(Port) catch error:badarg -> ok end,
+    drain_git_port(Port).
+
+drain_git_port(Port) ->
+    receive
+        {Port, _} -> drain_git_port(Port);
+        {'EXIT', Port, _} -> drain_git_port(Port)
+    after 0 -> ok
     end.
 
 lines(Bin) ->

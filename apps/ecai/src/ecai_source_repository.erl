@@ -66,8 +66,11 @@ current(Opts) when is_map(Opts) ->
         {ok, Ctx} ->
             Key = cache_key(Ctx),
             case persistent_term:get(Key, undefined) of
-                #{commit := _Commit, root := _Root} = Base ->
-                    {ok, Base};
+                #{commit := Commit, root := _Root} = Base ->
+                    case lookup_commit(Ctx, Commit, Opts) of
+                        {ok, _} -> {ok, Base};
+                        {error, _} = Error -> Error
+                    end;
                 undefined ->
                     refresh(Opts)
             end
@@ -119,19 +122,66 @@ base_for_commit(Commit0, Opts) when is_map(Opts) ->
                 {error, _} = Error ->
                     Error;
                 {ok, Ctx} ->
-                    Lock = {{?MODULE, maps:get(mirror_root, Ctx)}, self()},
-                    case
-                        global:trans(
-                            Lock,
-                            fun() -> ensure_commit_base(Ctx, Commit, Opts) end
-                        )
-                    of
-                        aborted ->
-                            {error, source_repository_lock_aborted};
-                        Result ->
-                            Result
-                    end
+                    lookup_commit(Ctx, Commit, Opts)
             end
+    end.
+
+%% Only refresh/1 advances the pin. A reader of that exact, full object ID
+%% should never have to update the origin or fetch just to open another file.
+lookup_commit(Ctx, Commit, Opts) ->
+    case pinned_base(Ctx, Commit) of
+        {ok, Root} ->
+            {ok, base_descriptor(Ctx, Commit, Root, Opts)};
+        {error, _} = Error ->
+            Error;
+        miss ->
+            Lock = {{?MODULE, maps:get(mirror_root, Ctx)}, self()},
+            case global:trans(Lock, fun() -> ensure_commit_base(Ctx, Commit, Opts) end) of
+                aborted -> {error, source_repository_lock_aborted};
+                Result -> Result
+            end
+    end.
+
+pinned_base(Ctx, Commit) when byte_size(Commit) =:= 40; byte_size(Commit) =:= 64 ->
+    Root = filename:join(maps:get(bases_root, Ctx), binary_to_list(Commit)),
+    RootBin = to_binary(Root),
+    Mirror = to_binary(maps:get(mirror_root, Ctx)),
+    Source = to_binary(maps:get(source_root, Ctx)),
+    case persistent_term:get(cache_key(Ctx), undefined) of
+        #{commit := Commit, root := RootBin, mirror_root := Mirror, source_root := Source} ->
+            verify_pin(Root, Mirror, Commit);
+        _ ->
+            miss
+    end;
+pinned_base(_, _) ->
+    miss.
+
+%% Git's default linked worktree layout is deterministic for a new SHA
+%% directory. Check both directions and the detached HEAD. Never follow a
+%% path read from .git. Let Git handle other layouts and missing worktrees.
+verify_pin(Root, Mirror, Commit) ->
+    Admin = filename:absname(filename:join([Mirror, <<"worktrees">>, Commit])),
+    Link = filename:absname(filename:join(to_binary(Root), <<".git">>)),
+    Checks = [
+        {Link, <<"gitdir: ", Admin/binary>>},
+        {filename:join(Admin, <<"gitdir">>), Link},
+        {filename:join(Admin, <<"HEAD">>), Commit}
+    ],
+    verify_pin_files(Checks, Root, Commit).
+
+verify_pin_files([], Root, _Commit) ->
+    {ok, Root};
+verify_pin_files([{File, Expected} | Rest], Root, Commit) ->
+    case file:read_file(File) of
+        {ok, Bytes} when Bytes =:= <<Expected/binary, "\n">>;
+                         Bytes =:= <<Expected/binary, "\r\n">>;
+                         Bytes =:= Expected ->
+            verify_pin_files(Rest, Root, Commit);
+        {ok, _} when Rest =:= [] -> {error, {canonical_head_changed, Commit}};
+        {ok, _} -> miss;
+        {error, enoent} -> miss;
+        {error, eisdir} -> miss;
+        {error, Reason} -> {error, {cannot_verify_canonical_base, Commit, Reason}}
     end.
 
 module_source(App, Module) ->
@@ -322,18 +372,19 @@ ensure_commit_base(Ctx, Commit, Opts) ->
                         {error, _} = Error ->
                             Error;
                         {ok, Root} ->
-                            {ok, #{
-                                commit => Commit,
-                                root => to_binary(Root),
-                                mirror_root =>
-                                    to_binary(maps:get(mirror_root, Ctx)),
-                                source_root =>
-                                    to_binary(maps:get(source_root, Ctx)),
-                                mode => source_mode(Opts)
-                            }}
+                            {ok, base_descriptor(Ctx, Commit, Root, Opts)}
                     end
             end
     end.
+
+base_descriptor(Ctx, Commit, Root, Opts) ->
+    #{
+        commit => Commit,
+        root => to_binary(Root),
+        mirror_root => to_binary(maps:get(mirror_root, Ctx)),
+        source_root => to_binary(maps:get(source_root, Ctx)),
+        mode => source_mode(Opts)
+    }.
 
 ensure_mirror(Ctx, Opts) ->
     Mirror = maps:get(mirror_root, Ctx),
@@ -341,7 +392,8 @@ ensure_mirror(Ctx, Opts) ->
     Timeout = command_timeout(Opts),
     case mirror_available(Mirror) of
         false ->
-            _ = remove_partial_path(Mirror),
+            %% Git refuses to clone into a populated directory. A failed
+            %% metadata check must never recursively delete a live mirror.
             Parent = filename:dirname(Mirror),
             ok = ensure_dir(Parent),
             Clone = run_git_exe(
@@ -426,34 +478,34 @@ ensure_base(Ctx, Commit, Opts) ->
     case base_matches_commit(Root, Commit, Timeout) of
         true ->
             {ok, Root};
+        {error, _} = Error ->
+            Error;
         false ->
-            _ = run_git_dir(Mirror, ["worktree", "prune"], Timeout),
-            _ = remove_partial_path(Root),
-            Add = run_git_dir(
-                Mirror,
-                [
-                    "worktree",
-                    "add",
-                    "--detach",
-                    Root,
-                    binary_to_list(Commit)
-                ],
-                Timeout
-            ),
-            case step_ok(Add) of
-                true -> {ok, Root};
-                false -> {error, {cannot_materialize_canonical_base, Commit, Root, Add}}
+            case run_git_dir(Mirror, ["worktree", "prune"], Timeout) of
+                #{ok := true} -> add_base(Mirror, Commit, Root, Timeout);
+                Failed -> {error, {cannot_prune_canonical_worktrees, Failed}}
             end
     end.
 
+add_base(Mirror, Commit, Root, Timeout) ->
+    %% Leave any unrecognised directory intact for inspection.
+    Add = run_git_dir(
+        Mirror,
+        ["worktree", "add", "--detach", Root, binary_to_list(Commit)],
+        Timeout
+    ),
+    case step_ok(Add) of
+        true -> {ok, Root};
+        false -> {error, {cannot_materialize_canonical_base, Commit, Root, Add}}
+    end.
+
 base_matches_commit(Root, Commit, Timeout) ->
-    case
-        filelib:is_file(filename:join(Root, ".git")) orelse
-            filelib:is_dir(filename:join(Root, ".git"))
-    of
-        false ->
+    case file:read_file_info(filename:join(Root, ".git")) of
+        {error, enoent} ->
             false;
-        true ->
+        {error, Reason} ->
+            {error, {cannot_verify_canonical_base, Commit, Reason}};
+        {ok, _} ->
             case
                 run_git(
                     Root,
@@ -462,9 +514,12 @@ base_matches_commit(Root, Commit, Timeout) ->
                 )
             of
                 #{ok := true, output := Output} ->
-                    trim_binary(Output) =:= Commit;
-                _ ->
-                    false
+                    case trim_binary(Output) of
+                        Commit -> true;
+                        _ -> {error, {canonical_head_changed, Commit}}
+                    end;
+                Failed ->
+                    {error, {cannot_verify_canonical_base, Commit, Failed}}
             end
     end.
 
@@ -680,17 +735,6 @@ repository_available(Root) ->
 mirror_available(Root) ->
     filelib:is_file(filename:join(Root, "HEAD")) andalso
         filelib:is_dir(filename:join(Root, "objects")).
-
-remove_partial_path(Path) ->
-    case filelib:is_dir(Path) of
-        true ->
-            file:del_dir_r(Path);
-        false ->
-            case filelib:is_file(Path) of
-                true -> file:delete(Path);
-                false -> ok
-            end
-    end.
 
 ensure_dir(Dir) ->
     filelib:ensure_dir(filename:join(Dir, ".keep")).

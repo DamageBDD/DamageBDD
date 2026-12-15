@@ -20,7 +20,7 @@
 ]).
 
 -ifdef(TEST).
--export([create_annotated_tag/5, learning_status_ready/1]).
+-export([create_annotated_tag/5, learning_status_ready/1, check_learning_target/2]).
 -endif.
 
 -define(DEFAULT_TIMEOUT_MS, 30000).
@@ -171,6 +171,9 @@ tag_attempt(Kind, Opts, Attempt) ->
     end.
 
 ensure_learning_quiescent(Opts) ->
+    ensure_learning_quiescent(Opts, undefined).
+
+ensure_learning_quiescent(Opts, Target) ->
     case
         {
             maps:get(require_learning_reference, Opts, true),
@@ -184,10 +187,7 @@ ensure_learning_quiescent(Opts) ->
         {true, true} ->
             try ecai_codebase_learner:status() of
                 Status when is_map(Status) ->
-                    case learning_status_ready(Status) of
-                        true -> ok;
-                        false -> {error, {learning_not_quiescent, Status}}
-                    end;
+                    check_learning_target(Status, Target);
                 {error, Reason} ->
                     {error, {learning_status_unavailable, Reason}};
                 Other ->
@@ -198,9 +198,21 @@ ensure_learning_quiescent(Opts) ->
             end
     end.
 
+check_learning_target(Status, Target) ->
+    Learned = maps:get(source_commit, Status, undefined),
+    case learning_status_ready(Status) of
+        false -> {error, {learning_not_quiescent, Status}};
+        true when Target =:= undefined -> ok;
+        true when Target =:= Learned -> ok;
+        true -> {error, {learning_commit_mismatch, #{requested => Target, learned_head => Learned}}}
+    end.
+
 learning_status_ready(Status) when is_map(Status) ->
     maps:get(phase, Status, undefined) =:= idle andalso
         maps:get(ready, Status, false) =:= true andalso
+        maps:get(last_error, Status, undefined) =:= undefined andalso
+        maps:get(failed_count, Status, 0) =:= 0 andalso
+        maps:get(completed, Status, 0) =:= maps:get(total, Status, 0) andalso
         maps:get(inflight_count, Status, 0) =:= 0 andalso
         maps:get(queued, Status, 0) =:= 0 andalso
         maps:get(refresh_requested, Status, false) =:= false;
@@ -214,6 +226,14 @@ normalize_release_kind(release) -> stable;
 normalize_release_kind(Other) -> {error, {invalid_release_kind, Other}}.
 
 create_tag(Kind, Proposal, Opts) ->
+    %% The snapshot builder reads the live checkout. Also bind the proposal
+    %% to the generation the learner actually finished before writing anything.
+    case ensure_learning_quiescent(Opts, maps:get(head, Proposal)) of
+        ok -> create_checked_tag(Kind, Proposal, Opts);
+        {error, _} = Error -> Error
+    end.
+
+create_checked_tag(Kind, Proposal, Opts) ->
     Repo = repo_root(Opts),
     Tag = maps:get(tag, Proposal),
     Head = maps:get(head, Proposal),
