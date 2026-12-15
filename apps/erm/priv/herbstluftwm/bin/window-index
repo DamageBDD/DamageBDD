@@ -102,7 +102,7 @@ def snapshot(previous=None):
     objects = hc("foreach", "C", "clients.", "--filter-name=0x[0-9a-fA-F]+", "echo", "C")
     ids = list(dict.fromkeys(obj.removeprefix("clients.") for obj in objects.splitlines()
                              if WID.fullmatch(obj.removeprefix("clients."))))
-    fields = ("class", "tag", "title", "urgent")
+    fields = ("class", "instance", "tag", "title", "urgent")
     paths = ["clients.focus.winid"] + [f"clients.{wid}.{field}" for wid in ids for field in fields]
     values = batch_attrs(paths)
     current = values[0]
@@ -259,15 +259,15 @@ def primary_monitor():
     return "0"
 
 
-def show_browser_tag(monitor, fallback_tag, window_id=None):
+def show_tag_on_monitor(monitor, fallback_tag, window_id=None):
     use = ["use", fallback_tag]
     verify = ["compare", "monitors.focus.tag", "=", fallback_tag]
     if window_id:
-        # Read the live tag inside the WM command. The browser can move after
+        # Read the live tag inside the WM command. The client can move after
         # the snapshot, and tag names can contain spaces or command separators.
-        tag = ["substitute", "BROWSER_TAG", f"clients.{window_id}.tag"]
-        use = [*tag, "use", "BROWSER_TAG"]
-        verify = [*tag, "compare", "monitors.focus.tag", "=", "BROWSER_TAG"]
+        tag = ["substitute", "CLIENT_TAG", f"clients.{window_id}.tag"]
+        use = [*tag, "use", "CLIENT_TAG"]
+        verify = [*tag, "compare", "monitors.focus.tag", "=", "CLIENT_TAG"]
 
     # 'use' needs swapping enabled to bring an already visible tag here.
     # Restore the previous policy even on failure, within the same IPC call.
@@ -304,7 +304,7 @@ def focus_browser(fallback_tag):
             w["id"] == state["current"], w["rank"]))
         wid = browser["id"] if browser else None
         try:
-            show_browser_tag(monitor, fallback_tag, wid)
+            show_tag_on_monitor(monitor, fallback_tag, wid)
             return 0
         except RuntimeError as error:
             if attempt or not wid or hc("try", "get_attr", f"clients.{wid}.winid").strip():
@@ -322,14 +322,85 @@ def match_browser_window(tab, browser, windows):
     return candidates[0] if len(candidates) == 1 else None
 
 
+TERMINAL_ROLE_LABELS = {"term1": "Primary · Dev (term1)", "term0": "Secondary · System (term0)"}
+
+
+def terminal_workspace(window):
+    """Identify monitor-bound workspaces by WM_CLASS, including older st/xterm clients."""
+    name = window["class"]
+    if name.casefold() in ("st", "xterm", "uxterm"):
+        name = window.get("instance")
+    return name if name in TERMINAL_ROLE_LABELS else None
+
+
+def focus_terminal_tag(role, tag, wid=None):
+    if wid is not None and not WID.fullmatch(wid):
+        raise ValueError("Invalid terminal window id")
+    result = subprocess.run([Path(__file__).with_name("display-layout"), "terminal-monitors"],
+                            capture_output=True, text=True, timeout=6)
+    monitors = result.stdout.split()
+    if result.returncode or len(monitors) != 2 or not all(m.isdecimal() for m in monitors):
+        raise RuntimeError("Could not resolve terminal monitor roles")
+    monitor = monitors[0] if role == "primary" else monitors[1]
+    try:
+        show_tag_on_monitor(monitor, tag, wid)
+    except RuntimeError as error:
+        raise RuntimeError(f"Could not show the terminal on the {role} monitor ({monitor}). "
+                           "Check monitor tag locks.") from error
+
+
+def restore_terminal_tags(primary_monitor, primary_tag, secondary_monitor, secondary_tag):
+    # A local-post rule can send a terminal to a personal tag. Use its actual
+    # location after rule replay; before the terminal exists use its shortcut.
+    windows = snapshot()["windows"]
+
+    def live_tag(workspace, default):
+        tags = [w["tag"] for w in windows if terminal_workspace(w) == workspace]
+        return default if not tags or default in tags else tags[0]
+
+    dev = live_tag("term1", primary_tag)
+    system = live_tag("term0", secondary_tag)
+    roles = [(primary_monitor, dev)]
+    if secondary_monitor != primary_monitor and system != dev:
+        roles.append((secondary_monitor, system))
+
+    attr = "my_erm_terminal_roles"
+    signature = json.dumps([primary_monitor, primary_tag, secondary_monitor, secondary_tag])
+    changed = hc("try", "get_attr", attr).rstrip("\n") != signature
+    ids = [line.partition(":")[0] for line in hc("list_monitors").splitlines()]
+    visible = {m: hc("get_attr", f"monitors.{m}.tag").rstrip("\n") for m in ids}
+    if any(m not in visible for m, _ in roles):
+        raise RuntimeError("Terminal monitor disappeared during reload")
+    # On ordinary reloads repair visible tags that have traded monitors.
+    # Leave hidden terminals available on F11/F12 while e.g. F1 shows a browser.
+    moves = [(m, tag) for m, tag in roles
+             if visible[m] != tag and (changed or tag in visible.values())]
+    if moves:
+        focused = hc("get_attr", "monitors.focus.index").strip()
+        failed = []
+        try:
+            for monitor, tag in moves:
+                try:
+                    show_tag_on_monitor(monitor, tag)
+                except RuntimeError:
+                    failed.append(f"{tag!r} on monitor {monitor}")
+        finally:
+            hc("focus_monitor", focused)
+        if failed:
+            raise RuntimeError("Could not show " + ", ".join(failed) + ". Check monitor tag locks.")
+    if changed:
+        hc("chain", ",", "try", "new_attr", "string", attr, ",", "set_attr", attr, signature)
+
+
 def entries_for(state, sessions, browser_only=False):
     windows = sorted(state.get("windows", []),
                      key=lambda w: (w["id"] == state.get("current"), w.get("rank", 0)), reverse=True)
     entries = []
     if not browser_only:
         for w in windows:
+            app = TERMINAL_ROLE_LABELS.get(terminal_workspace(w), w["class"])
             entries.append({"kind": "window", "id": w["id"],
-                            "label": f'[{clean(w["tag"], 100)}] {clean(w["class"], 150)} — {clean(w["title"], 1500)}',
+                            "label": f'[{clean(w["tag"], 100)}] {clean(app, 150)} — {clean(w["title"], 1500)}',
                             "meta": "", "urgent": w.get("urgent") == "true"})
     tabs = []
     for session in sessions:
@@ -419,6 +490,13 @@ def main():
     commands.add_parser("daemon", help="Refresh the runtime cache from HLWM hooks")
     focus = commands.add_parser("focus-browser", help="Show a browser's tag on the primary monitor")
     focus.add_argument("fallback_tag")
+    term = commands.add_parser("focus-terminal-tag", help="Show a workspace on its role's monitor")
+    term.add_argument("role", choices=("primary", "secondary"))
+    term.add_argument("tag")
+    term.add_argument("winid", nargs="?")
+    layout = commands.add_parser("restore-terminal-tags", help="Restore terminal monitor assignments on reload")
+    for arg in ("primary_monitor", "primary_tag", "secondary_monitor", "secondary_tag"):
+        layout.add_argument(arg)
     for name in ("menu", "list"):
         command = commands.add_parser(name)
         command.add_argument("--font", default="Noto Sans 14")
@@ -429,6 +507,10 @@ def main():
         return daemon()
     if args.command == "focus-browser":
         return focus_browser(args.fallback_tag)
+    if args.command == "focus-terminal-tag":
+        return focus_terminal_tag(args.role, args.tag, args.winid)
+    if args.command == "restore-terminal-tags":
+        return restore_terminal_tags(args.primary_monitor, args.primary_tag, args.secondary_monitor, args.secondary_tag)
     if args.command == "refresh":
         hc("emit_hook", "window_index_refresh")
         return 0

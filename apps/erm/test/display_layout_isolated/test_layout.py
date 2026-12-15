@@ -125,6 +125,39 @@ class DisplayLayoutTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, '')
 
+    def test_terminal_roles_follow_connectors_after_wm_renumbering(self):
+        self.state['randr'] = self.state['randr_after']
+        self.state['monitors'] = ('0: 1920x1080+5560+0\n1: 1080x1920+4480+0\n'
+                                  '2: 2560x1440+1920+0\n3: 1920x1080+0+0')
+        self.save()
+        for selected, roles in [('', '2 3'), ('DP-3', '2 1'), ('HDMI-0', '2 0'),
+                                ('DP-0', '2 3'), ('DP-404', '2 3')]:
+            with self.subTest(output=selected):
+                self.env['ERM_HLWM_SECONDARY_OUTPUT'] = selected
+                result = self.run_helper('terminal-monitors')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, roles + '\n')
+        self.assertEqual(self.commands(), [['herbstclient', 'list_monitors'], ['xrandr', '--current']] * 5)
+
+    def test_terminal_roles_without_randr_and_after_undocking(self):
+        (self.bin / 'xrandr').unlink()
+        for monitors, roles in [('0: 1920x1080+0+0\n1: 800x600+1920+0', '0 1'),
+                                ('0: 1920x1080+0+0', '0 0')]:
+            with self.subTest(monitors=monitors):
+                self.state['monitors'] = monitors
+                self.save()
+                result = self.run_helper('terminal-monitors')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, roles + '\n')
+
+    def test_terminal_roles_need_a_logical_monitor(self):
+        self.state['monitors'] = ''
+        self.save()
+        result = self.run_helper('terminal-monitors')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(self.commands(), [['herbstclient', 'list_monitors']])
+
     def test_absent_hotlotus_leaves_auto_layout_intact(self):
         self.state['devices'] = self.state['devices'].replace('hotlotus', 'other')
         self.save()

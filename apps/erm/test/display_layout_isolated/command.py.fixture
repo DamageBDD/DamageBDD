@@ -53,7 +53,7 @@ elif name == 'xinput':
         sys.exit(2)
 elif name == 'herbstclient':
     if args == ['list_monitors']:
-        print('0: 2560x1440+1920+0 with tag "1"')
-        print('1: 1920x1080+0+0 with tag "4"')
-        print('2: 1080x1920+4480+0 with tag "3"')
-        print('3: 1920x1080+5560+0 with tag "5"')
+        print(state.get('monitors', '0: 2560x1440+1920+0 with tag "1"\n'
+                        '1: 1920x1080+0+0 with tag "4"\n'
+                        '2: 1080x1920+4480+0 with tag "3"\n'
+                        '3: 1920x1080+5560+0 with tag "5"'))

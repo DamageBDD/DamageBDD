@@ -62,7 +62,7 @@ class BrowserShortcutTests(unittest.TestCase):
                 patch.object(index, 'primary_monitor', return_value='1'), \
                 patch.object(index, 'hc', side_effect=attr), \
                 patch.object(index, 'snapshot', side_effect=states) as snapshot, \
-                patch.object(index, 'show_browser_tag') as show:
+                patch.object(index, 'show_tag_on_monitor') as show:
             if after_close is not None:
                 show.side_effect = [RuntimeError('client closed'), None]
             index.focus_browser(fallback)
@@ -101,7 +101,7 @@ class BrowserShortcutTests(unittest.TestCase):
 
     def test_visible_tag_swap_uses_live_client_tag_and_restores_native_setting(self):
         with patch.object(index, 'hc') as wm:
-            index.show_browser_tag('1', 'web', '0x32')
+            index.show_tag_on_monitor('1', 'web', '0x32')
         wm.assert_called_once()
         args = wm.call_args.args
         self.assertNotIn('web', args)

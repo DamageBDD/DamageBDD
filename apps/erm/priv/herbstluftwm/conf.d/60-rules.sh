@@ -55,14 +55,6 @@ else
     hc rule title="WhatsApp Web" tag=8
 fi
 
-# ERM terminals use the workspace name as WM_CLASS. Older st/xterm launches
-# kept a generic class and set the instance instead. tmux can change the title.
-term_tags=("$F11_TAG" "$F12_TAG" "$TERM2_TAG")
-for i in "${!term_tags[@]}"; do
-    hc rule "class=term$i" "tag=${term_tags[i]}"
-    hc rule 'class~([Ss][Tt]|[Uu]?[Xx][Tt][Ee][Rr][Mm])' "instance=term$i" "tag=${term_tags[i]}"
-done
-
 # File chooser placement was previously appended after startup.
 hc rule class=filechooser floating=on floatplacement=center \
     floating_geometry=1100x700+0+0 focus=on

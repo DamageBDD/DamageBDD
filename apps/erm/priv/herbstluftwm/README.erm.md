@@ -19,13 +19,27 @@ A window moved by hand returns to its configured tag. Windows without a
 matching placement keep their tag. Native rule hooks and matching `once` rules
 can fire during this pass.
 
-Named tmux terminals follow their shortcut tags even after their titles change.
+Named terminals keep their tmux session IDs and follow their shortcut tags
+even after their titles change. The window picker shows the monitor roles.
 
-| Terminal | Desktop tag | Touch tag |
-| --- | --- | --- |
-| `term0` | `4` | `code` |
-| `term1` | `1` | `main` |
-| `term2` | `3` | `term` |
+| Shortcut | Monitor and workspace | tmux session | Desktop tag | Touch tag |
+| --- | --- | --- | --- | --- |
+| F12 | Primary · Dev | `term1` | `1` | `main` |
+| F11 | Secondary · System | `term0` | `4` | `code` |
+| XF86Launch5 on desktop, F10 on touch | Third terminal | `term2` | `3` | `term` |
+
+ERM matches the primary RandR output to the WM monitor by geometry. It
+prefers a landscape secondary output, leaving the Hotlotus display for media
+when another output is available. On the bundled Cerebrus layout this places
+dev on DP-0 and system on DP-5. To choose another secondary, set
+`ERM_HLWM_SECONDARY_OUTPUT=DP-3` (or your connector name) in `local.sh` and
+run `herbstclient reload`.
+
+The first reload with these roles shows both workspaces. Later reloads
+correct a visible workspace on the wrong monitor and leave hidden tags
+available on their shortcuts. F1 can show a browser on the primary and F12
+returns to dev. With a single monitor both shortcuts use that screen and
+keep the two workspaces on separate tags.
 
 For a managed login, the session host sets `ERM_MANAGED_SESSION=1`, an exact
 `DISPLAY` / `XAUTHORITY` pair, and `ERM_HLWM_SESSION_TOKEN`. The X11 helper then

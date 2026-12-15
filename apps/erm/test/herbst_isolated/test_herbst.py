@@ -99,11 +99,15 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\\n')
 if sys.argv[1:2] == ['list_monitors']:
     print('0: 1920x1080+0+0 with tag "1"')
-if sys.argv[1:2] == ['focus_monitor'] and os.environ.get('ERM_TEST_SINGLE_MONITOR') == '1':
-    if sys.argv[2] != '0':
+clients = json.loads(os.environ.get('ERM_TEST_CLIENTS', '{}'))
+if sys.argv[1:2] == ['foreach']:
+    for wid in clients:
+        print('clients.' + wid)
+if sys.argv[1:2] == ['get_attr'] and sys.argv[2].startswith('clients.'):
+    _, wid, field = sys.argv[2].split('.', 2)
+    if wid not in clients or field not in clients[wid]:
         sys.exit(1)
-if sys.argv[1:2] == ['list_clients']:
-    print(os.environ.get('ERM_TEST_CLIENTS', ''), end='')
+    print(clients[wid][field])
 if sys.argv[1:2] == ['getenv']:
     values = {'ERM_TMUX_OUTER_SOCKET': os.environ.get('ERM_TEST_SOCKET', ''),
               'ERM_TMUX_PATH': os.environ.get('ERM_TEST_TMUX_PATH', '')}
@@ -161,11 +165,13 @@ else:
         return subprocess.run([str(self.config / 'autostart')], env=self.env, capture_output=True,
                               text=True, timeout=15)
 
-    def invoke_binding(self, key):
+    def invoke_binding(self, key, runtime_tools=()):
         result = self.run_autostart()
         self.assertEqual(result.returncode, 0, result.stderr)
         binding = next(row for row in self.commands() if row[:2] == ['keybind', key])
         self.assertEqual(binding[2], 'spawn')
+        for name in runtime_tools:
+            (self.bin / name).symlink_to(shutil.which(name))
         # Execute the argv registered with the WM. Testing term.sh directly
         # missed that Mod-Return bypassed it and still hardcoded missing st.
         return subprocess.run(binding[3:], env=self.env, capture_output=True,
@@ -311,23 +317,32 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
     def test_registered_f11_uses_single_monitor_and_exact_tmux_session(self):
         endpoint = self.root / 'outer.sock'
         os.mknod(endpoint, stat.S_IFSOCK | 0o600)
-        self.env.update(ERM_TMUX_OUTER_SOCKET=str(endpoint), ERM_TEST_SINGLE_MONITOR='1')
+        self.env.update(ERM_TMUX_OUTER_SOCKET=str(endpoint), XDG_RUNTIME_DIR=str(self.root))
         self.record_program('tmux')
         self.record_program('xterm', execute_child=True)
-        result = self.invoke_binding('F11')
+        result = self.invoke_binding('F11', ('python3', 'flock', 'sha256sum', 'mkdir', 'chmod', 'sleep'))
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = self.commands()
-        self.assertLess(rows.index(['focus_monitor', '1']), rows.index(['focus_monitor', '0']))
-        self.assertIn(['use', '4'], rows)
+        binding, = [row for row in rows if row[:2] == ['keybind', 'F11']]
+        self.assertEqual(binding[-3:], ['secondary', '4', 'term0'])
+        select, = [row for row in rows if row[:2] == ['-n', 'and'] and 'use' in row]
+        self.assertEqual(select[select.index('focus_monitor') + 1], '0')
+        self.assertEqual(select[select.index('use') + 1], '4')
         self.assert_managed_attachment('xterm', endpoint, 'term0')
 
-    def test_registered_f12_focuses_existing_exact_title(self):
-        self.env['ERM_TEST_CLIENTS'] = '0x456\tterm10\n0x123\tterm1\n'
-        result = self.invoke_binding('F12')
+    def test_registered_f12_focuses_existing_exact_workspace(self):
+        self.env['ERM_TEST_CLIENTS'] = json.dumps({
+            '0x456': {'class': 'term10', 'title': 'term1', 'tag': '1'},
+            '0x123': {'class': 'term1', 'title': 'editor', 'tag': 'dev'},
+        })
+        result = self.invoke_binding('F12', ('python3',))
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = self.commands()
-        self.assertIn(['jumpto', '0x123'], rows)
-        self.assertNotIn(['jumpto', '0x456'], rows)
+        binding, = [row for row in rows if row[:2] == ['keybind', 'F12']]
+        self.assertEqual(binding[-3:], ['primary', '1', 'term1'])
+        select, = [row for row in rows if row[:2] == ['-n', 'and'] and 'jumpto' in row]
+        self.assertEqual(select[-2:], ['jumpto', '0x123'])
+        self.assertIn('clients.0x123.tag', select)
         self.assertFalse(any(row[:1] in (['tmux'], ['st'], ['xterm']) for row in rows))
 
     def test_readiness_after_rules_unlock_and_environment(self):

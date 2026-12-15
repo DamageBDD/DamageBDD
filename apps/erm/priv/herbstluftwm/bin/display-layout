@@ -82,6 +82,11 @@ def parse_devices(text):
     return devices
 
 
+def primary_rectangle(outputs):
+    return next((RECTANGLE_FORMAT.format(**out['geometry']) for out in outputs.values()
+                 if out['primary']), None)
+
+
 def property_values(text, name):
     match = re.search(r'^\s*' + re.escape(name) + r'\s+\(\d+\):\s*(.*)$', text, re.MULTILINE)
     if not match:
@@ -127,6 +132,49 @@ class Layout:
 
     def warn(self, message):
         self.result['warnings'].append(message)
+
+    def active_outputs(self):
+        _, outputs = parse_outputs(self.command(['xrandr', '--current']) or '')
+        return {name: out for name, out in outputs.items() if out['connected'] and out['geometry']}
+
+    def terminal_monitors(self):
+        raw = self.command(['herbstclient', 'list_monitors']) or ''
+        monitors = {}
+        for line in raw.splitlines():
+            match = re.match(r'^(\d+):\s+(\d+x\d+[+-]\d+[+-]\d+)(?:\s|$)', line.replace('+-', '-'))
+            if match:
+                index, rectangle = match.groups()
+                monitors[index] = rectangle
+        if not monitors:
+            return None
+        first = next(iter(monitors))
+        if len(monitors) == 1:
+            return first, first
+
+        outputs = self.active_outputs()
+        primary_area = primary_rectangle(outputs)
+        primary = next((i for i, area in monitors.items() if area == primary_area), first)
+        secondary = [i for i in monitors if i != primary]
+        by_area = {monitors[i]: i for i in reversed(secondary)}
+        matched = {}
+        for name, output in outputs.items():
+            area = RECTANGLE_FORMAT.format(**output['geometry'])
+            if area in by_area and area != monitors[primary]:
+                matched[name] = by_area[area]
+        requested = self.env.get('ERM_HLWM_SECONDARY_OUTPUT')
+        if requested in matched:
+            return primary, matched[requested]
+
+        # On Cerebrus this selects landscape DP-5 ahead of portrait DP-3.
+        # Use the connector name to break ties independently of WM numbering.
+        hotlotus = matched.get(self.result['hotlotus']['output'])
+        candidates = [name for name, i in matched.items() if i != hotlotus]
+        if candidates:
+            def portrait_then_name(name):
+                geometry = outputs[name]['geometry']
+                return geometry['width'] < geometry['height'], name
+            return primary, matched[min(candidates, key=portrait_then_name)]
+        return primary, next((i for i in secondary if i != hotlotus), secondary[0])
 
     def command(self, argv, changing=False, timeout=2):
         remaining = self.deadline - time.monotonic()
@@ -323,20 +371,25 @@ class Layout:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('apply', 'status', 'primary-rectangle'), nargs='?', default='status',
-                        help='apply the layout, report status, or print the active RandR primary rectangle')
+    parser.add_argument('action', choices=('apply', 'status', 'primary-rectangle', 'terminal-monitors'),
+                        nargs='?', default='status', help='apply the layout, report status, or resolve monitors')
     parser.add_argument('--rectangle', action='store_true', help='print only the active Hotlotus WxH+X+Y rectangle')
     args = parser.parse_args()
     layout = Layout()
-    if args.action == 'primary-rectangle':
+    if args.action in ('primary-rectangle', 'terminal-monitors'):
         if not layout.env.get('DISPLAY') or layout.env.get('XDG_SESSION_TYPE') == 'wayland':
             return 1
-        _, outputs = parse_outputs(layout.command(['xrandr', '--current']) or '')
-        for output in outputs.values():
-            if output['primary'] and output['connected'] and output['geometry']:
-                print(RECTANGLE_FORMAT.format(**output['geometry']))
-                return 0
-        return 1
+        if args.action == 'terminal-monitors':
+            monitors = layout.terminal_monitors()
+            if monitors is None:
+                return 1
+            print(*monitors)
+        else:
+            rectangle = primary_rectangle(layout.active_outputs())
+            if rectangle is None:
+                return 1
+            print(rectangle)
+        return 0
     try:
         result = layout.execute(apply=args.action == 'apply')
     except (ValueError, TypeError) as error:
