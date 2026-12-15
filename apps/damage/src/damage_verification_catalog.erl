@@ -2,7 +2,7 @@
 %% directory is an execution allowlist, not an upload directory. Tags never grant authority.
 -module(damage_verification_catalog).
 -include_lib("kernel/include/file.hrl").
--export([list/0, get/1, parse/2, from_ast/3, placeholders/1, input_fields/2,
+-export([list/0, list/1, get/1, get/2, parse/2, from_ast/3, placeholders/1, input_fields/2,
          validate_inputs/3, fingerprint/1, public/1, sha256/1]).
 -define(MAX_BYTES, 65536).
 -define(MAX_FILES, 200).
@@ -18,8 +18,29 @@ list() ->
         {ok, _} -> {error, catalog_limit};
         Error -> Error
     end.
-get(Id) when is_binary(Id), byte_size(Id) =:= 64 ->
+%% The catalog root and feature tags are controlled by the node operator.
+%% Restrict disclosure here, before returning source or running the static checker.
+list(Auth) ->
     case list() of
+        {ok, Entries} ->
+            case admin_access(Auth) of
+                true -> {ok, Entries};
+                false -> {ok, [E || E <- Entries,
+                    not lists:member(<<"node_admin">>, maps:get(tags, E, []))]}
+            end;
+        Error -> Error
+    end.
+
+admin_access(#{authenticated := true, public_key := Key} = Auth)
+        when is_binary(Key), byte_size(Key) > 0 ->
+    steps_utils:has_role(Auth, node_admin);
+admin_access(_) -> false.
+
+get(Id) -> lookup(Id, fun list/0).
+get(Id, Auth) -> lookup(Id, fun() -> list(Auth) end).
+
+lookup(Id, List) when is_binary(Id), byte_size(Id) =:= 64 ->
+    case List() of
         {ok, Entries} ->
             case [E || E <- Entries, maps:get(id,E) =:= Id] of
                 [#{error := _}] -> {error, invalid_feature};
@@ -28,7 +49,7 @@ get(Id) when is_binary(Id), byte_size(Id) =:= 64 ->
             end;
         Error -> Error
     end;
-get(_) -> {error, not_found}.
+lookup(_, _) -> {error, not_found}.
 
 %% Do not follow symlinks, recurse without a bound, or publish absolute paths.
 walk(_, _, Depth) when Depth > 6 -> {error, catalog_depth};
@@ -73,13 +94,34 @@ read_feature(Root,Rel) ->
     Id = sha256(unicode:characters_to_binary(Rel)),
     case file:read_file(filename:join(Root,Rel)) of
         {ok,Source} when byte_size(Source) =< ?MAX_BYTES ->
-            case parse(Id,Source) of
+            Entry = case parse(Id,Source) of
                 {ok,E} -> E;
                 {error,Reason} -> #{id=>Id,title=>unicode:characters_to_binary(filename:basename(Rel)),
                     error=>Reason,available=>false}
-            end;
+            end,
+            restrict_tagged_entry(Source, Entry);
         _ -> #{id=>Id,title=><<"Unavailable feature">>,error=>read_failed,available=>false}
     end.
+%% Keep a tagged file private even if its Gherkin is temporarily unparseable
+%% or the parser omits tag metadata. Only leading feature tags have this scope.
+restrict_tagged_entry(<<16#EF,16#BB,16#BF,Source/binary>>, Entry) ->
+    restrict_tagged_entry(Source, Entry);
+restrict_tagged_entry(Source, Entry) ->
+    case admin_tag_in_header(binary:split(Source, <<"\n">>, [global])) of
+        true -> Entry#{tags => lists:usort([<<"node_admin">> | maps:get(tags, Entry, [])])};
+        false -> Entry
+    end.
+
+admin_tag_in_header([]) -> false;
+admin_tag_in_header([Line | Rest]) ->
+    case binary:split(Line, [<<" ">>, <<"\t">>, <<"\r">>], [global,trim_all]) of
+        [] -> admin_tag_in_header(Rest);
+        [<<"#",_/binary>> | _] -> admin_tag_in_header(Rest);
+        [<<"@",_/binary>> | _] = Tags ->
+            lists:member(<<"@node_admin">>, Tags) orelse admin_tag_in_header(Rest);
+        _ -> false
+    end.
+
 parse(Id,Source) when is_binary(Source), byte_size(Source) =< ?MAX_BYTES ->
     case unicode:characters_to_binary(Source,utf8,utf8) of
         Source ->

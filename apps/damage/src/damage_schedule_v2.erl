@@ -11,6 +11,7 @@
     create/2,
     operations/1,
     operation/2,
+    archive_absent_legacy/4,
     submit_tx/2,
     list/1,
     get/2,
@@ -55,6 +56,34 @@ create(Owner, Spec) ->
 
 operations(Owner) -> operation_call({operations, to_bin(Owner)}).
 operation(Owner, Id) -> operation_call({operation, to_bin(Owner), to_bin(Id)}).
+
+%% Release-console recovery for an operator who verified the historical vault
+%% and ruled out outstanding signatures/submissions. Keep network I/O outside
+%% the coordinator, then recheck the local records and current vault inside it.
+archive_absent_legacy(Owner, ScheduleId, Expected, original_vault_and_no_outstanding_signature_or_submission)
+        when is_binary(Owner), byte_size(Owner) > 0, is_binary(ScheduleId), byte_size(ScheduleId) > 0 ->
+    case legacy_vault_scope(Expected) of
+        {ok, Vaults} ->
+            case damage_schedule_legacy_check:absent_in_vaults(Owner, ScheduleId, Vaults) of
+                ok -> operation_call({archive_absent_legacy, Owner, ScheduleId, Vaults});
+                {error, _} = Error -> Error
+            end;
+        Error -> Error
+    end;
+archive_absent_legacy(_, _, _, _) -> {error, invalid_legacy_archive_request}.
+
+legacy_vault_scope(Vault) when is_binary(Vault) -> legacy_vault_scope([Vault]);
+legacy_vault_scope([Current | Prior] = Vaults) ->
+    case valid_vault_scope(Vaults) of
+        true -> {ok, [Current | lists:delete(Current, lists:usort(Prior))]};
+        false -> {error, invalid_legacy_archive_request}
+    end;
+legacy_vault_scope(_) -> {error, invalid_legacy_archive_request}.
+
+valid_vault_scope([]) -> true;
+valid_vault_scope([<<"ct_", Suffix/binary>> | Rest]) when byte_size(Suffix) > 0 ->
+    valid_vault_scope(Rest);
+valid_vault_scope(_) -> false.
 
 operation_call(Request) ->
     try gen_server:call(?SERVER, Request, 10000) of
@@ -152,6 +181,9 @@ handle_call({operation, Owner, Id}, _From, State) ->
         not_found -> {error, not_found}
     end,
     {reply, Reply, State};
+handle_call({archive_absent_legacy, Owner, ScheduleId, [_ | _] = Vaults}, _From, State) ->
+    {Reply, NextState} = archive_legacy(Owner, ScheduleId, Vaults, State),
+    {reply, Reply, NextState};
 handle_call({operation_checkpoint, Owner, Id, Stage, Extra}, {Pid, _}, State) ->
     case maps:get(Owner, maps:get(operations, State, #{}), undefined) of
         #{id := Id, pid := Pid} ->
@@ -399,6 +431,14 @@ do_create_call(Owner, Spec0, State0) ->
 %% Preview / creation
 %% ------------------------------------------------------------------
 
+%% Resolve a relative window after create admission so retries keep the same
+%% operation identity. The draft stores the absolute dates returned by preview.
+do_preview(Owner, #{window_days := Days} = Spec) when is_integer(Days), Days >= 1, Days =< 366 ->
+    Start = erlang:system_time(second),
+    Absolute = maps:remove(window_days, Spec),
+    do_preview(Owner, Absolute#{start_at => Start, end_at => Start + Days * 86400});
+do_preview(_Owner, #{window_days := _}) ->
+    {error, invalid_window_days};
 do_preview(Owner, Spec0) ->
     Spec = normalize_input(Spec0),
     Feature = maps:get(feature, Spec, <<>>),
@@ -491,6 +531,8 @@ do_preview_validated(
 do_prepare_create(Owner, Spec0) ->
     Spec = normalize_input(Spec0),
     case do_preview(Owner, Spec) of
+        {ok, #{window := #{occurrences := 0}}} when is_map_key(window_days, Spec) ->
+            {error, no_scheduled_occurrences};
         {ok, Preview} ->
             Dry = maps:get(dry_run, Preview),
             Budget = maps:get(budget, Preview),
@@ -1008,6 +1050,8 @@ dry_run_feature(Owner, Feature, Concurrency) ->
         ]),
         Context = execution_context(Owner),
         case damage:execute_data(Config, Context, Feature) of
+            %% A rejected step may still have incurred a measured dry-run cost.
+            #{fail := Why} when Why =/= 0, Why =/= none -> {error, {dry_run_failed, Why}};
             #{cost := _} = Result -> {ok, Result};
             #{fail := Why} -> {error, {dry_run_failed, Why}};
             Other -> {error, {unexpected_dry_run_result, Other}}
@@ -1544,6 +1588,65 @@ recover_legacy_draft(#{owner := Owner, id := ScheduleId} = Draft) ->
                 updated_at => erlang:system_time(second)});
         _ -> ok
     end.
+
+archive_legacy(Owner, ScheduleId, [Vault | _] = Vaults, State) ->
+    {ok, Id, Digest} = damage_schedule_v2_operation:identity(Owner, legacy_create, #{schedule_id => ScheduleId}),
+    Related = [Op || Op <- owner_operations(Owner), maps:get(schedule_id, Op, undefined) =:= ScheduleId],
+    case {damage_schedule_v2_contract:contract_address(), lookup({operation, Owner, Id}), Related,
+          lookup({schedule, ScheduleId}), lookup({pending_action, Owner, ScheduleId})} of
+        {{ok, Vault}, {ok, #{owner := Owner, operation_id := Id, request_hash := Digest,
+                        kind := create, stage := legacy_create} = Op}, [Op], not_found, not_found} ->
+            ArchiveKey = {legacy_create_archive, Owner, ScheduleId},
+            DraftKey = {draft, Owner, ScheduleId},
+            Draft = lookup(DraftKey),
+            case prepare_archive(ArchiveKey, lookup(ArchiveKey), Op, Draft, Vaults) of
+                {done, Terminal} -> {{ok, damage_schedule_v2_operation:public(Terminal)}, State};
+                {ready, Archive} ->
+                    case maps:is_key(Owner, maps:get(operations, State)) orelse
+                         maps:is_key(Owner, maps:get(inflight, State)) of
+                        true -> {{error, schedule_operation_in_progress}, State};
+                        false ->
+                            %% Sync in order: the unresolved operation remains a
+                            %% gate until the original draft is safely archived.
+                            ok = store(ArchiveKey, Archive),
+                            ok = dets:sync(?TABLE),
+                            ok = delete(DraftKey),
+                            ok = dets:sync(?TABLE),
+                            Terminal = archived_operation(Archive),
+                            ok = durable_operation(Terminal),
+                            {{ok, damage_schedule_v2_operation:public(Terminal)}, maybe_start_next(Owner, State)}
+                    end;
+                {error, _} = Error -> {Error, State}
+            end;
+        {{ok, Vault}, _, _, _, _} -> {{error, legacy_archive_state_mismatch}, State};
+        _ -> {{error, legacy_archive_vault_mismatch}, State}
+    end.
+
+prepare_archive({legacy_create_archive, Owner, Id}, not_found,
+                #{status := reconciliation_required, error := <<"legacy_creation_outcome_unknown">>} = Op,
+                {ok, #{owner := Owner, id := Id, status := pending} = Draft}, [Vault | _] = Vaults)
+        when not is_map_key(tx_hash, Op), not is_map_key(result, Op) ->
+    {ready, #{vault => Vault, checked_vaults => Vaults, operation => Op, draft => Draft,
+              archived_at => erlang:system_time(second)}};
+prepare_archive({legacy_create_archive, Owner, Id},
+                {ok, #{vault := Vault, checked_vaults := Vaults, archived_at := At,
+                       draft := #{owner := Owner, id := Id, status := pending} = Saved,
+                       operation := #{owner := Owner, schedule_id := Id, kind := create, stage := legacy_create,
+                           status := reconciliation_required, error := <<"legacy_creation_outcome_unknown">>} = Original} = Archive},
+                Op, Draft, [Vault | _] = Vaults) when is_integer(At), not is_map_key(tx_hash, Original),
+                                                      not is_map_key(result, Original) ->
+    Terminal = archived_operation(Archive),
+    case {Op, Draft} of
+        {Original, {ok, Saved}} -> {ready, Archive};
+        {Original, not_found} -> {ready, Archive};
+        {Terminal, not_found} -> {done, Terminal};
+        _ -> {error, legacy_archive_state_mismatch}
+    end;
+prepare_archive(_, _, _, _, _) -> {error, legacy_archive_state_mismatch}.
+
+archived_operation(#{operation := Original, vault := Vault, checked_vaults := Vaults, archived_at := At}) ->
+    Original#{status => failed, error => <<"legacy_draft_archived_absent">>,
+        updated_at => At, result => #{status => archived, vault => Vault, checked_vaults => Vaults}}.
 
 %% ------------------------------------------------------------------
 %% Utility

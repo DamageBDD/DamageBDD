@@ -32,6 +32,55 @@ explicit_key_conflict_test() ->
         _ = await_status(Id, complete, 100)
     end).
 
+rejected_step_with_cost_cannot_fund_a_schedule_test() ->
+    fixture(fun() ->
+        Rejected = {step_not_found, <<"Then">>, 4},
+        ok = meck:expect(damage, execute_data, fun(_, _, _) -> #{cost => 100, fail => Rejected} end),
+        ?assertEqual({error, {dry_run_failed, Rejected}}, damage_schedule_v2:preview(?OWNER, spec())),
+        {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, spec()),
+        _ = await_status(Id, failed, 100),
+        ?assertEqual(0, meck:num_calls(damage_schedule_v2_contract, create_schedule, 2)),
+        ?assertEqual(0, meck:num_calls(damage_schedule_v2_contract, fund_schedule, 3))
+    end).
+
+empty_relative_window_cannot_lock_a_budget_test() ->
+    fixture(fun() ->
+        Spec = #{feature => <<"Feature: fixture">>, window_days => 1,
+            cron_spec => <<"0 0 31 2 *">>, lock_amount => 10000},
+        {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, Spec),
+        ?assertMatch(#{error := <<"no_scheduled_occurrences">>}, await_status(Id, failed, 100)),
+        ?assertEqual(0, meck:num_calls(damage_schedule_v2_contract, fund_schedule, 3))
+    end).
+
+relative_window_survives_create_and_retry_test() ->
+    fixture(fun() ->
+        Base = maps:without([start_at, end_at], spec()),
+        Spec = Base#{window_days => 7, cron_spec => <<"0 9 * * *">>},
+        {ok, Id, _} = damage_schedule_v2_operation:identity(?OWNER, create, Spec),
+        {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, Spec),
+        {Worker, ScheduleId} = await_backend(),
+        Worker ! {fixture_reply, {ok, #{return_type => ok}}},
+        _ = await_status(Id, complete, 100),
+        {ok, #{start_at := Start, end_at := End}} = damage_schedule_v2:get(?OWNER, ScheduleId),
+        ?assertEqual(7 * 86400, End - Start),
+        ?assertMatch({ok, #{operation_id := Id, status := complete}},
+            damage_schedule_v2:create(?OWNER, Spec)),
+        ?assertEqual(1, meck:num_calls(damage_schedule_v2_contract, create_schedule, 2))
+    end).
+
+relative_window_and_legacy_json_preview_test() ->
+    fixture(fun() ->
+        Base = maps:without([start_at, end_at], spec()),
+        ?assertEqual({error, invalid_window_days},
+            damage_schedule_v2:preview(?OWNER, Base#{window_days => 0})),
+        %% JSON window_days is an unknown key; legacy horizon_days still only
+        %% bounds the estimate for a schedule with no end.
+        {ok, #{window := Window}} = damage_schedule_v2:preview(?OWNER,
+            Base#{<<"window_days">> => 4, <<"end_at">> => 0, <<"horizon_days">> => 1}),
+        ?assertEqual(0, maps:get(end_at, Window)),
+        ?assertEqual(86400, maps:get(budget_horizon_end, Window) - maps:get(start_at, Window))
+    end).
+
 confirmation_timeout_does_not_approve_or_fund_test() ->
     fixture(fun() ->
         {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, spec()),

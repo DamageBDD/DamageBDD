@@ -7,12 +7,17 @@ export function cadenceLabel(cron) {
   return ({'*/15 * * * *':'Every 15 minutes', '0 * * * *':'Hourly', '0 9 * * *':'Daily at 09:00 UTC'})[cron] || `${cron} (UTC)`;
 }
 export function templateCards(templates) {
-  return templates.map(t => `<article class="sv2-template">
+  return templates.map(t => {
+    const cadence = esc(cadenceLabel(t.cron_spec));
+    const details = t.kind === 'local_feature' ? cadence
+      : `${cadence} · ${esc(t.requests_per_run)} probe${t.requests_per_run === 1 ? '' : 's'} / run`;
+    return `<article class="sv2-template">
     <div class="sv2-template-category">${esc(t.category)}</div>
     <h4>${esc(t.title)}</h4><p>${esc(t.description)}</p>
-    <small>${esc(cadenceLabel(t.cron_spec))} · ${esc(t.requests_per_run)} probe${t.requests_per_run === 1 ? '' : 's'} / run</small>
+    <small>${details}</small>
     <button type="button" class="sv2-secondary" data-template-id="${esc(t.id)}">Use template</button>
-  </article>`).join('');
+  </article>`;
+  }).join('');
 }
 export function templateFields(template) {
   return template.fields.map(f => {
@@ -23,6 +28,7 @@ export function templateFields(template) {
   }).join('');
 }
 export function templateParams(template, values, authorized) {
+  if (template.kind === 'local_feature') return {};
   if (authorized !== true) throw new Error('Confirm that you own this system or have permission to test it.');
   const out = {authorized: true};
   for (const field of template.fields) {

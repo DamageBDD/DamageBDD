@@ -1,7 +1,9 @@
 %% Authoritative starter catalogue. Rendering is deterministic and network-free.
 -module(damage_schedule_templates).
 -license("Apache-2.0").
--export([catalog/0, render/2]).
+-export([catalog/0, catalog/1, render/2, render/3]).
+
+-define(SSHD_DAILY, <<"sshd-fail2ban-daily">>).
 
 catalog() -> [
     template(<<"http-uptime">>, <<"HTTP uptime & latency">>, <<"Availability">>,
@@ -40,6 +42,37 @@ catalog() -> [
         <<"0 * * * *">>, true, [url(<<"https://node.example.com/admin">>)])
 ].
 
+catalog(Owner) ->
+    Public = catalog(),
+    case sshd_feature(Owner) of
+        {ok, _} -> Public ++ [sshd_template()];
+        _ -> Public
+    end.
+
+sshd_template() ->
+    #{id => ?SSHD_DAILY, kind => <<"local_feature">>,
+      title => <<"Daily SSH Fail2ban policy">>, category => <<"Security">>,
+      description => <<"Verify the local SSH jail, ban policy and journal filter against representative SSH events.">>,
+      cron_spec => <<"0 9 * * *">>, timezone => <<"UTC">>, window_days => 7,
+      security_check => true, consent_required => false, fields => []}.
+
+sshd_feature(Owner) when is_binary(Owner), byte_size(Owner) > 0 ->
+    Auth = #{public_key => Owner, authenticated => true},
+    case steps_utils:has_role(Auth, node_admin) of
+        true ->
+            Id = damage_verification_catalog:sha256(<<"sshd-fail2ban.feature">>),
+            case damage_verification_catalog:get(Id, Auth) of
+                {ok, #{available := true, tags := Tags, inputs := [], source := Source}} ->
+                    case lists:member(<<"node_admin">>, Tags) of
+                        true -> {ok, Source};
+                        false -> {error, unknown_schedule_template}
+                    end;
+                _ -> {error, unknown_schedule_template}
+            end;
+        false -> {error, unknown_schedule_template}
+    end;
+sshd_feature(_) -> {error, unknown_schedule_template}.
+
 template(Id, Title, Category, Description, Cron, Security, Fields) ->
     #{id => Id, title => Title, category => Category, description => Description,
         cron_spec => Cron, timezone => <<"UTC">>, window_days => 7,
@@ -58,6 +91,17 @@ render(Id, Params) when is_binary(Id), is_map(Params) ->
         [Template] -> render_template(Template, Params)
     end;
 render(_, _) -> {error, invalid_template_parameters}.
+
+render(?SSHD_DAILY, Params, Owner) ->
+    case sshd_feature(Owner) of
+        {ok, Source} when is_map(Params), map_size(Params) =:= 0 ->
+            Defaults = maps:with([kind, cron_spec, timezone, window_days], sshd_template()),
+            {ok, Defaults#{template_id => ?SSHD_DAILY, feature => Source,
+                note => <<"This check runs on the local DamageBDD node. Preview its budget before enabling the schedule.">>}};
+        {ok, _} -> {error, invalid_template_parameters};
+        Error -> Error
+    end;
+render(Id, Params, _Owner) -> render(Id, Params).
 
 render_template(#{id := Id, title := Title, fields := Fields} = T, Params) ->
     try

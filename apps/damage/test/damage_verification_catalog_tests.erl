@@ -68,6 +68,49 @@ invalid_feature_remains_visible_test() ->
         ?assertEqual({error, invalid_feature}, damage_verification_catalog:get(Id))
     end).
 
+feature_visibility_uses_current_authenticated_role_test() ->
+    with_fixture(fun(Root, _) ->
+        AdminKey = <<"ak_catalog_admin">>,
+        Admin = #{public_key => AdminKey, authenticated => true},
+        User = #{public_key => <<"ak_account">>, authenticated => true, node_admin => true},
+        Previous = application:get_env(damage, node_admins),
+        try
+            ok = application:set_env(damage, node_admins, [AdminKey]),
+            Public = feature(<<"Public">>),
+            Private = <<"# language: en\n@verification @node_admin\n", Public/binary>>,
+            write_file(Root, "public.feature", Public),
+            write_file(Root, "private.feature", Private),
+            Id = feature_id("private.feature"),
+            {ok, #{source := Private}} = damage_verification_catalog:get(Id, Admin),
+            {ok, Listed} = damage_verification_catalog:list(User),
+            ?assertEqual([feature_id("public.feature")], [maps:get(id,E) || E <- Listed]),
+            ?assertEqual({error, not_found}, damage_verification_catalog:get(Id, User)),
+            ?assertEqual({error, not_found},
+                damage_verification_catalog:get(Id, Admin#{authenticated => false})),
+            {ok, #{source := Public}} = damage_verification_catalog:get(feature_id("public.feature"), User),
+            ok = application:set_env(damage, node_admins, []),
+            ?assertEqual({error, not_found}, damage_verification_service:preflight(
+                #{feature_id => Id, sha256 => damage_verification_catalog:sha256(Private)}, Admin))
+        after
+            case Previous of
+                undefined -> application:unset_env(damage, node_admins);
+                {ok, Old} -> application:set_env(damage, node_admins, Old)
+            end
+        end
+    end).
+
+invalid_tagged_feature_is_hidden_test() ->
+    with_fixture(fun(Root, _) ->
+        %% Include an invalid byte so this tests discovery even without a working parser.
+        write_file(Root, "broken.feature", <<"# deployed check\r\n  @verification\n"
+            "\t@node_admin\r\nFeature: ", 255>>),
+        write_file(Root, "ordinary.feature", <<"# @node_admin\nFeature: ", 255>>),
+        Auth = #{authenticated => true},
+        {ok, Entries} = damage_verification_catalog:list(Auth),
+        ?assertEqual([feature_id("ordinary.feature")], [maps:get(id,E) || E <- Entries]),
+        ?assertEqual({error, not_found}, damage_verification_catalog:get(feature_id("broken.feature"),Auth))
+    end).
+
 symlink_entries_are_not_followed_test_() ->
     case os:type() of
         {unix, _} -> [?_test(symlink_entries_are_not_followed())];

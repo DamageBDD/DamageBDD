@@ -4,6 +4,15 @@
 
 -define(APPLY, "I activate the local SSH Fail2ban policy").
 -define(VERIFY, "the SSH Fail2ban journal filter and ban policy must be active").
+-define(FILTER(Filter), ["the SSH policy file must select filter", Filter]).
+-define(JOURNAL(Unit, Process),
+    ["the SSH jail must read the journal for unit", Unit, "or process", Process]).
+-define(THRESHOLD(Count, Window, Duration),
+    ["the SSH jail must ban after", Count, "matching failures from one IP within", Window,
+           "seconds for", Duration, "seconds"]).
+-define(ACTION(Action), ["the SSH jail must use the", Action, "ban action"]).
+-define(COUNT(Name), ["the installed SSH filter must count", Name]).
+-define(IGNORE(Name), ["the installed SSH filter must ignore", Name]).
 -define(IP, "192.0.2.44").
 
 matches_step([?APPLY]) -> true;
@@ -24,27 +33,50 @@ step_dry(Config, Context, Keyword, N, [_ | _] = Parts, Args)
 step(_Config, Context, <<"When">>, _N, [?APPLY], _) ->
     steps_utils:ensure_admin(Context),
     finish(Context, helper("apply"));
-step(_Config, Context, Keyword, _N, [_ | _] = Parts, _)
-        when Keyword =:= <<"Then">>; Keyword =:= <<"And">> ->
-    case assertion(Parts) of
-        unknown -> erlang:error(function_clause);
-        Check ->
-            steps_utils:ensure_admin(Context),
-            finish(Context, check(Check))
-    end.
+step(_, Context, <<"Then">>, _, [?VERIFY], _) ->
+    verify_assertion(Context, [?VERIFY]);
+step(_, Context, <<"And">>, _, [?VERIFY], _) ->
+    verify_assertion(Context, [?VERIFY]);
+step(_, Context, <<"Then">>, _, ?FILTER(Filter), _) ->
+    verify_assertion(Context, ?FILTER(Filter));
+step(_, Context, <<"And">>, _, ?FILTER(Filter), _) ->
+    verify_assertion(Context, ?FILTER(Filter));
+step(_, Context, <<"Then">>, _, ?JOURNAL(Unit, Process), _) ->
+    verify_assertion(Context, ?JOURNAL(Unit, Process));
+step(_, Context, <<"And">>, _, ?JOURNAL(Unit, Process), _) ->
+    verify_assertion(Context, ?JOURNAL(Unit, Process));
+step(_, Context, <<"Then">>, _, ?THRESHOLD(Count, Window, Duration), _) ->
+    verify_assertion(Context, ?THRESHOLD(Count, Window, Duration));
+step(_, Context, <<"And">>, _, ?THRESHOLD(Count, Window, Duration), _) ->
+    verify_assertion(Context, ?THRESHOLD(Count, Window, Duration));
+step(_, Context, <<"Then">>, _, ?ACTION(Action), _) ->
+    verify_assertion(Context, ?ACTION(Action));
+step(_, Context, <<"And">>, _, ?ACTION(Action), _) ->
+    verify_assertion(Context, ?ACTION(Action));
+step(_, Context, <<"Then">>, _, ?COUNT(Name), _) ->
+    verify_assertion(Context, ?COUNT(Name));
+step(_, Context, <<"And">>, _, ?COUNT(Name), _) ->
+    verify_assertion(Context, ?COUNT(Name));
+step(_, Context, <<"Then">>, _, ?IGNORE(Name), _) ->
+    verify_assertion(Context, ?IGNORE(Name));
+step(_, Context, <<"And">>, _, ?IGNORE(Name), _) ->
+    verify_assertion(Context, ?IGNORE(Name)).
+
+verify_assertion(Context, Parts) ->
+    steps_utils:ensure_admin(Context),
+    finish(Context, check(assertion(Parts))).
 
 assertion([?VERIFY]) -> verify;
-assertion(["the SSH policy file must select filter", Filter]) ->
+assertion(?FILTER(Filter)) ->
     {settings, [{"filter", Filter}]};
-assertion(["the SSH jail must read the journal for unit", Unit, "or process", Process]) ->
+assertion(?JOURNAL(Unit, Process)) ->
     {journal, Unit, Process};
-assertion(["the SSH jail must ban after", Count, "matching failures from one IP within", Window,
-           "seconds for", Duration, "seconds"]) ->
+assertion(?THRESHOLD(Count, Window, Duration)) ->
     {settings, [{"maxretry", Count}, {"findtime", Window}, {"bantime", Duration}]};
-assertion(["the SSH jail must use the", Action, "ban action"]) ->
+assertion(?ACTION(Action)) ->
     {settings, [{"action", Action}]};
-assertion(["the installed SSH filter must count", Name]) -> {sample, count, Name};
-assertion(["the installed SSH filter must ignore", Name]) -> {sample, ignore, Name};
+assertion(?COUNT(Name)) -> {sample, count, Name};
+assertion(?IGNORE(Name)) -> {sample, ignore, Name};
 assertion(_) -> unknown.
 
 finish(Context, {ok, _}) -> Context;

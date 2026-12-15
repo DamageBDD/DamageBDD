@@ -1,6 +1,6 @@
 # Dashboard starter schedules
 
-The Schedules workspace now offers nine opt-in templates. Choose **Use template**,
+The Schedules workspace offers nine endpoint templates. Choose **Use template**,
 enter a public/non-secret endpoint, confirm ownership/permission, then **Review
 schedule → Calculate budget → Enable & lock budget**. Merely loading the dashboard,
 choosing a template, or calculating its budget does not send monitoring traffic.
@@ -17,6 +17,54 @@ Starter schedules use a seven-day window; the user can change it before activati
 | IPFS content availability | Hourly | A nonempty bounded CID gateway range response |
 | Nostr relay information | Every 15 minutes | HTTP NIP-11 document with a supported_nips array |
 | Protected endpoint guard | Hourly | Anonymous requests receive HTTP 401 or 403 |
+| Daily SSH Fail2ban policy (node admins) | Daily, 09:00 UTC | Inspect the local SSH jail and replay the filter samples |
+
+For the local SSH check, sign in as a configured node admin on the node that
+runs the jail. In **Schedules → Start with a ready-made check**, choose
+**Daily SSH Fail2ban policy → Use template → Review schedule**. Select the
+execution window, calculate the budget, and choose **Enable & lock budget**.
+Confirm that the schedule is active and check its next run. Schedule V2 saves
+the reviewed feature text. To pick up later policy edits, create a schedule
+with the revised text and retire the previous schedule.
+
+The same source appears in **Verify** as **Verify the local SSH Fail2ban policy**.
+If the node sets `verification_feature_dir`, deploy `sshd-fail2ban.feature`
+at the root of that directory. The daily check expects an already active jail.
+Use `features/devops/fail2ban_sshd.feature` for the initial activation.
+
+## Schedule from curl
+
+Point `SCHED` at the node that should run the feature. Supply its managed
+account bearer token. The SSH starter requires a configured node admin.
+
+```bash
+SCHED='https://run.dev.damagebdd.com/api/schedules/v2'
+AUTH="Authorization: Bearer ${DAMAGE_TOKEN:?Set your DamageBDD token}"
+
+curl --fail-with-body -sS -i -H "$AUTH" "$SCHED" -d template_id=sshd-fail2ban-daily
+```
+
+This uses the catalogue cadence and window. For the SSH starter that is
+09:00 UTC daily for seven days. To schedule a local Gherkin file, use the
+same endpoint and let curl encode the file contents.
+
+```bash
+curl --fail-with-body -sS -i -H "$AUTH" "$SCHED" \
+  --data-urlencode 'feature@checks/health.feature' \
+  --data-urlencode 'cron_spec=0 9 * * *' -d days=30
+```
+
+Raw features also default to 09:00 UTC daily for seven days. Use `$SCHED/preview`
+with the same fields to see the run count and recommended budget before creating
+the schedule. Creation locks the recommended amount, or the exact number of
+DAMAGE base units given in `lock_amount` (100000000 units = 1 DAMAGE).
+Templates with inputs accept a `params` field containing their usual JSON object.
+
+A queued create returns HTTP 202 and a `Location` header. GET that path on the
+same origin with the same bearer token to check progress. A wallet-backed
+`signing_required` result can be continued in **Schedules → Pending operations**.
+Repeating the same form retrieves its existing creation operation. Supply a new
+`request_id` for an intentional second schedule or renewal.
 
 There is no second scheduler or new escrow contract. Templates produce ordinary
 features and use existing Schedule V2 preview, creation, wallet-signing, run,
@@ -26,8 +74,8 @@ activation before confirmation.
 
 ## Target authorization
 
-The permission checkbox records an explicit user acknowledgement; it is **not**
-the network authorization boundary. Every live check requires this account's
+The endpoint permission checkbox records an explicit user acknowledgement; it is **not**
+the network authorization boundary. Every live endpoint check requires this account's
 exact-host DNS proof through `damage_domains:lookup_domain/2`, or an exact
 operator-approved owner/origin tuple. The monitor does not use the ordinary HTTP
 step's developer-domain, `.local`, `.lan` or localhost authorization bypasses.

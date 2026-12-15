@@ -11,6 +11,15 @@ const values = {target_url:'https://node.example.com/health',expected_status:'20
 test('explicit permission is mandatory, not truthy strings', () => {
   for (const consent of [undefined,false,0,1,'true']) assert.throws(() => templateParams(template,values,consent), /permission/);
 });
+test('a local starter shows only its cadence and sends empty render parameters', () => {
+  const local = {id:'sshd-fail2ban-daily',kind:'local_feature',title:'Daily SSH Fail2ban policy',
+    description:'Verify the local SSH jail.',category:'Security',cron_spec:'0 9 * * *',fields:[]};
+  assert.match(templateCards([local]), /<small>Daily at 09:00 UTC<\/small>/);
+  assert.equal(templateFields(local), '');
+  assert.deepEqual(templateParams(local, {...values, role:'node_admin'}, true), {});
+  assert.deepEqual(templateParams(local, {}, undefined), {});
+  assert.match(templateCards([template]), /1 probe \/ run/);
+});
 test('typed parameters and no extra fields cross the request boundary', () => {
   assert.deepEqual(templateParams(template,{...values,evil:'payload'},true),{authorized:true,target_url:values.target_url,expected_status:200,max_ms:3000});
 });

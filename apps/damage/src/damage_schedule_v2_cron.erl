@@ -36,14 +36,10 @@ with_fields([{Name, Expr, Min, Max} | Rest], Acc) ->
 parse_field("*", Min, Max) ->
     {ok, lists:seq(Min, Max)};
 parse_field(Expr, Min, Max) ->
-    Parts = string:tokens(Expr, ","),
+    Parts = string:split(Expr, ",", all),
     try
-        Values0 = lists:append([parse_part(P, Min, Max) || P <- Parts]),
-        Values1 = lists:usort([normalize_dow(V, Min, Max) || V <- Values0]),
-        case lists:all(fun(V) -> V >= Min andalso V =< Max end, Values1) of
-            true -> {ok, Values1};
-            false -> {error, out_of_range}
-        end
+        Values = lists:append([parse_part(P, Min, Max) || P <- Parts]),
+        {ok, lists:usort([normalize_dow(V, Min, Max) || V <- Values])}
     catch
         throw:Reason -> {error, Reason};
         error:Reason -> {error, Reason}
@@ -65,19 +61,25 @@ parse_part(Part, Min, Max) ->
 
 parse_base("*", Min, Max) ->
     lists:seq(Min, Max);
-parse_base(Base, _Min, _Max) ->
+parse_base(Base, Min, Max) ->
     case string:split(Base, "-", all) of
         [A0, B0] ->
-            A = parse_int(A0),
-            B = parse_int(B0),
+            A = field_value(A0, Min, Max),
+            B = field_value(B0, Min, Max),
             case A =< B of
                 true -> lists:seq(A, B);
                 false -> throw(invalid_range)
             end;
         [V0] ->
-            [parse_int(V0)];
+            [field_value(V0, Min, Max)];
         _ ->
             throw(invalid_range)
+    end.
+
+field_value(S, Min, Max) ->
+    case parse_int(S) of
+        V when V >= Min, V =< Max -> V;
+        _ -> throw(out_of_range)
     end.
 
 take_step(Values, Step) ->
@@ -120,24 +122,27 @@ scan_next(Parsed, Epoch, Left) ->
     end.
 
 -spec occurrences(binary() | string(), integer(), integer()) -> {ok, [integer()]} | {error, term()}.
+occurrences(_Cron, FromEpoch, ToEpoch) when is_integer(FromEpoch), is_integer(ToEpoch), FromEpoch > ToEpoch ->
+    {error, invalid_range};
 occurrences(Cron, FromEpoch, ToEpoch) when is_integer(FromEpoch), is_integer(ToEpoch) ->
-    case FromEpoch =< ToEpoch of
-        false -> {error, invalid_range};
-        true -> occurrences0(Cron, FromEpoch - 1, ToEpoch, [], 0)
+    case parse(Cron) of
+        {ok, Parsed} ->
+            Start = (((FromEpoch - 1) div 60) + 1) * 60,
+            occurrences0(Parsed, Start, ToEpoch, [], 0);
+        Error -> Error
     end.
 
-occurrences0(_Cron, _Cursor, _To, _Acc, N) when N >= ?MAX_OCCURRENCES ->
+occurrences0(_Parsed, _Start, _To, _Acc, N) when N >= ?MAX_OCCURRENCES ->
     {error, too_many_occurrences};
-occurrences0(Cron, Cursor, To, Acc, N) ->
-    case next_after(Cron, Cursor) of
-        {ok, Next} when Next =< To ->
-            occurrences0(Cron, Next, To, [Next | Acc], N + 1);
-        {ok, _Next} ->
-            {ok, lists:reverse(Acc)};
+occurrences0(_Parsed, Start, To, Acc, _N) when Start > To ->
+    {ok, lists:reverse(Acc)};
+occurrences0(Parsed, Start, To, Acc, N) ->
+    Minutes = min(?MAX_SCAN_MINUTES, (To - Start) div 60 + 1),
+    case scan_next(Parsed, Start, Minutes) of
+        {ok, Next} ->
+            occurrences0(Parsed, Next + 60, To, [Next | Acc], N + 1);
         {error, no_occurrence_in_scan_window} ->
-            {ok, lists:reverse(Acc)};
-        Error ->
-            Error
+            {ok, lists:reverse(Acc)}
     end.
 
 -spec matches(map(), integer()) -> boolean().

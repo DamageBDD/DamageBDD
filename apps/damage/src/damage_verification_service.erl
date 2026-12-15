@@ -115,7 +115,7 @@ work(Mode,Spec,Auth,Sink,Id)->
         {error,Reason}->{#{state=>blocked,error=>Reason},#{}}
     catch _:_->{#{state=>blocked,error=>preflight_unavailable},#{}} end.
 preflight(Spec,Auth)->
-    case damage_verification_catalog:get(maps:get(feature_id,Spec)) of
+    case damage_verification_catalog:get(maps:get(feature_id,Spec), Auth) of
         {ok,#{sha256:=Hash}=E}->
             case Hash=:=maps:get(sha256,Spec) of
                 false->{error,feature_changed};

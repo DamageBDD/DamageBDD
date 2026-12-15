@@ -200,13 +200,33 @@ dets:foldl(
     [], damage_schedule_v2_store).
 ```
 
-Do not delete the draft/journal entry or click enable with a new request ID to
-bypass an unresolved write. This patch does not implement automatic on-chain
-reconciliation or a one-click operator resolution API. Resolution requires
-checking the actual contract state and reconciling the local schedule/draft and
-operation together. It does not retroactively recover a transaction hash that
-was never stored; old orphan drafts are marked `legacy_create` with unknown
-outcome rather than guessed.
+### Retire a legacy draft whose create never landed
+
+For a `legacy_create` row marked `legacy_creation_outcome_unknown`, use its creation
+time, node logs and the signer's records to establish which vaults could have
+received the call. Check that a signed or submitted create can no longer land.
+A pending-transaction query covers only the node queried. The draft's `funded`
+field is the originally requested lock amount.
+
+From the operator console, use binary IDs. Put the currently configured vault first
+in `Vaults` and include all relevant historical vaults on the same network.
+The first command can be run while investigating. The second retires one draft.
+
+```erlang
+damage_schedule_legacy_check:absent_in_vaults(Owner, ScheduleId, Vaults).
+
+damage_schedule_v2:archive_absent_legacy(Owner, ScheduleId, Vaults,
+    original_vault_and_no_outstanding_signature_or_submission).
+```
+
+The archive command repeats the dry-only reads. Each vault must return a successful
+`None`. It preserves the original draft and operation in the local DETS store
+before retiring the live draft. A successful result has operation status `failed`,
+reason `legacy_draft_archived_absent`, and result status `archived`. Retrying the
+same recovery after an interrupted local write uses the saved archive. Once the
+last hold is retired, queued work for the account can resume normal execution and
+billing. A funded record, a different journal stage, or unknown chain evidence
+requires investigation of that specific operation.
 
 ## Verification limits
 

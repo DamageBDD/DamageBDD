@@ -11,6 +11,40 @@ catalog_test() ->
         ?assertMatch({ok, _}, damage_schedule_v2_cron:parse(maps:get(cron_spec, T)))
     end, Ts).
 
+local_ssh_template_test() ->
+    Admin = <<"ak_template_test_admin">>,
+    Other = <<"ak_template_test_nonadmin">>,
+    Id = <<"sshd-fail2ban-daily">>,
+    Filename = "sshd-fail2ban.feature",
+    Root = filename:join(code:priv_dir(damage), "features/verification"),
+    {ok, Source} = file:read_file(filename:join(Root, Filename)),
+    PreviousDir = application:get_env(damage, verification_feature_dir),
+    PreviousAdmins = application:get_env(damage, node_admins),
+    try
+        ok = application:set_env(damage, verification_feature_dir, Root),
+        ok = application:set_env(damage, node_admins, [Admin]),
+        Public = damage_schedule_templates:catalog(),
+        ?assertEqual(Public, damage_schedule_templates:catalog(Other)),
+        ?assertEqual({error, unknown_schedule_template}, damage_schedule_templates:render(Id, #{})),
+        ?assertEqual({error, unknown_schedule_template}, damage_schedule_templates:render(Id, #{}, Other)),
+        [Local] = damage_schedule_templates:catalog(Admin) -- Public,
+        ?assertMatch(#{id := Id, kind := <<"local_feature">>, fields := [], consent_required := false}, Local),
+        {ok, Draft} = damage_schedule_templates:render(Id, #{}, Admin),
+        ?assertMatch(#{feature := Source, cron_spec := <<"0 9 * * *">>, timezone := <<"UTC">>,
+            window_days := 7}, Draft),
+        ?assertEqual({error, invalid_template_parameters},
+            damage_schedule_templates:render(Id, #{<<"target_url">> => <<"https://example.org">>}, Admin)),
+        ok = application:set_env(damage, verification_feature_dir, filename:join(Root, "missing")),
+        ?assertEqual(Public, damage_schedule_templates:catalog(Admin)),
+        ?assertEqual({error, unknown_schedule_template}, damage_schedule_templates:render(Id, #{}, Admin))
+    after
+        restore_env(verification_feature_dir, PreviousDir),
+        restore_env(node_admins, PreviousAdmins)
+    end.
+
+restore_env(Key, undefined) -> application:unset_env(damage, Key);
+restore_env(Key, {ok, Value}) -> application:set_env(damage, Key, Value).
+
 all_templates_render_test() ->
     lists:foreach(fun(T) ->
         Id = maps:get(id, T),
