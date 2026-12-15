@@ -34,14 +34,14 @@ dispatch(Action,Req,Auth)->
             end;
         true->get(Action,Req,Auth)
     end.
-get(catalog,Req,_)->
-    case damage_verification_catalog:list() of
+get(catalog,Req,Auth)->
+    case damage_verification_catalog:list(Auth) of
         {ok,Es}->json(200,#{features=>[damage_verification_catalog:public(E)||E<-Es],
             execution_scope=><<"Deployed features; authorization is checked again before execution.">>},Req);
         E->respond(E,Req)
     end;
 get(feature,Req,Auth)->
-    case damage_verification_catalog:get(cowboy_req:binding(id,Req)) of
+    case damage_verification_catalog:get(cowboy_req:binding(id,Req), Auth) of
         {ok,E}->
             case damage_context:public_effective_snapshot(maps:get(public_key,Auth)) of
                 {ok,Snapshot}->

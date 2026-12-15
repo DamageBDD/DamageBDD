@@ -3,9 +3,12 @@
 %% files, single disk, no ZIP64, encryption, links, or archive-directed paths.
 -module(erm_dj_media).
 -include_lib("kernel/include/file.hrl").
--export([prepare_release/3, prepare_archive/4, play/1, permitted/2, verify_track/1]).
+-export([prepare_release/3, prepare_archive/4, fetch_track/3, track_from_archive/4, store_track/4,
+         remove_track/2, play/1, play_managed/1, permitted/2, verify_track/1, verify_managed/1,
+         is_managed_path/1]).
 
 -define(MIB, 1048576).
+-define(TRACK_ROOT, "ecdj-tracks-v1").
 
 prepare_release(Release, CacheDir, Opts) ->
     guarded(fun() ->
@@ -24,6 +27,200 @@ prepare_release(Release, CacheDir, Opts) ->
 %% are installed. Licence and all extraction limits are checked here as well.
 prepare_archive(Release, Archive, CacheDir, Opts) ->
     guarded(fun() -> prepare(Release, Archive, CacheDir, Opts) end).
+
+%% Audio stays in a bounded worker until admission has succeeded. Archive
+%% downloads are bounded independently of the selected recording's disk budget.
+fetch_track(Track, Opts, LimitBytes) when is_integer(LimitBytes), LimitBytes > 0 ->
+    guarded(fun() ->
+        {URL, Format} = track_source(Track, Opts),
+        Limits = limits(Opts),
+        Max = min(LimitBytes, maps:get(audio, Limits)),
+        HTTP = maps:with([http_progress], Opts),
+        case maps:get(media_kind, Track) of
+            full ->
+                Archive = require(erm_dj_http:get(URL, HTTP#{max_bytes => maps:get(archive, Limits),
+                                                         timeout => 120000})),
+                extract_selected_track(Track, Archive, Limits, Max);
+            preview ->
+                Data = require(erm_dj_http:get(URL, HTTP#{max_bytes => Max, timeout => 60000})),
+                check(valid_audio(Format, Data), invalid_audio_signature),
+                {ok, Data}
+        end
+    end);
+fetch_track(_, _, _) -> {error, invalid_byte_limit}.
+
+track_source(Track, Opts) ->
+    ok = allowed(Track, Opts),
+    case maps:get(media_kind, Track, undefined) of
+        full ->
+            URL = require(erm_dj_ektoplazm:media_url(maps:get(archive_url, Track, <<>>), zip)),
+            {URL, <<"mp3">>};
+        preview ->
+            URL = require(erm_dj_ektoplazm:media_url(maps:get(media_url, Track, <<>>), audio)),
+            #{path := Path} = uri_string:parse(URL),
+            {URL, audio_format(Path)};
+        _ -> fail(missing_recording)
+    end.
+
+%% Offline equivalent of the full recording fetch, including licence checks.
+track_from_archive(#{media_kind := full} = Track, Archive, Opts, LimitBytes)
+  when is_binary(Archive), is_integer(LimitBytes), LimitBytes > 0 ->
+    guarded(fun() ->
+        _ = track_source(Track, Opts),
+        Limits = limits(Opts),
+        extract_selected_track(Track, Archive, Limits, min(LimitBytes, maps:get(audio,Limits)))
+    end);
+track_from_archive(_, _, _, _) -> {error, invalid_media_input}.
+
+extract_selected_track(Track, Archive, Limits, Max) ->
+    check(byte_size(Archive) =< maps:get(archive,Limits), archive_too_large),
+    Entries = directory(Archive, Limits),
+    Number = maps:get(track_number, Track, undefined),
+    Title = normalized(maps:get(title, Track, <<>>)),
+    Artist = normalized(maps:get(artist, Track, <<>>)),
+    check(is_integer(Number) andalso Number > 0 andalso Title =/= <<>>, invalid_archive_descriptor),
+    Names = [Title, string:trim(<<Artist/binary," ",Title/binary>>)],
+    Matches = [E || E <- Entries, archive_track_matches(maps:get(name,E), Number, Names)],
+    case Matches of
+        [Entry] ->
+            check(maps:get(size,Entry) =< Max, audio_too_large),
+            Data = extract_entry(Entry, Archive, Limits),
+            check(valid_audio(<<"mp3">>,Data), invalid_audio_signature),
+            %% A stored ZIP member can be a sub-binary of the entire album.
+            {ok, case binary:referenced_byte_size(Data) > byte_size(Data) of
+                     true -> binary:copy(Data);
+                     false -> Data
+                 end};
+        [] -> fail(archive_track_not_found);
+        _ -> fail(ambiguous_archive_track)
+    end.
+
+archive_track_matches(Name, Number, Names) ->
+    Leaf = filename:basename(Name),
+    case string:lowercase(filename:extension(Leaf)) of
+        <<".mp3">> ->
+            Stem = filename:rootname(Leaf),
+            case re:run(Stem, <<"^([0-9]{1,4})[ ._-]+(.+)$">>, [{capture,[1,2],binary}]) of
+                {match,[Digits,Text]} ->
+                    binary_to_integer(Digits) =:= Number andalso lists:member(normalized(Text),Names);
+                _ -> false
+            end;
+        _ -> false
+    end.
+
+normalized(Binary) when is_binary(Binary) ->
+    case unicode:characters_to_nfkc_binary(Binary) of
+        Text when is_binary(Text) ->
+            Folded = string:casefold(Text),
+            string:trim(re:replace(Folded, <<"[^\\p{L}\\p{N}]+">>, <<" ">>,
+                                   [global,unicode,{return,binary}]));
+        _ -> <<>>
+    end;
+normalized(_) -> <<>>.
+
+store_track(Track, Data, CacheDir, Opts) when is_binary(Data) ->
+    guarded(fun() ->
+        {_URL, Format} = track_source(Track, Opts),
+        check(byte_size(Data) =< maps:get(audio, limits(Opts)), audio_too_large),
+        check(valid_audio(Format, Data), invalid_audio_signature),
+        Id = track_key(maps:get(id, Track)),
+        Root = track_root(CacheDir),
+        ensure_components(filename:split(Root), ""),
+        Target = filename:join(Root, Id),
+        File = "audio." ++ binary_to_list(Format),
+        Metadata = maps:with([id, title, artist, album, tags, bpm, track_number, release_id,
+                              source_url, license, license_evidence, media_kind, media_url, archive_url], Track),
+        ManifestTrack = Metadata#{source => ektoplazm,
+            bytes => byte_size(Data), sha256 => hex(crypto:hash(sha256,Data)),
+            local_path => filename:join(Target, File), cache_root => Root, media_format => Format},
+        case file:read_link_info(Target) of
+            {error, enoent} -> write_track(Target, File, ManifestTrack, Data);
+            {ok, #file_info{type = directory}} -> ok;
+            {ok, _} -> fail(unsafe_cache_entry);
+            {error, Reason} -> fail({cache_directory, Reason})
+        end,
+        %% This also detects an older descriptor with the same identity.
+        case verify_track(ManifestTrack) of
+            {error,unregistered_cache_track} -> fail(cache_manifest_mismatch);
+            Result -> require(Result)
+        end,
+        {ok, ManifestTrack}
+    end);
+store_track(_, _, _, _) -> {error, invalid_media_input}.
+
+track_root(CacheDir) ->
+    Root = filename:join(filename:absname(path(CacheDir)), ?TRACK_ROOT),
+    check(not lists:member("..", filename:split(Root)), unsafe_cache_path),
+    Root.
+
+%% MPV can outlive ERM. Recognize our per-recording filenames even when the
+%% catalog is stopped or its data directory has changed since playback began.
+is_managed_path(P) ->
+    case unicode:characters_to_list(P) of
+        S when is_list(S) ->
+            case lists:reverse(filename:split(S)) of
+                ["audio." ++ _,Key,?TRACK_ROOT|_] ->
+                    is_hex(Key) andalso catalog_marker(S,list_to_binary(Key));
+                _ -> false
+            end;
+        _ -> false
+    end.
+
+catalog_marker(Path,Id) ->
+    Target = filename:dirname(Path), Root = filename:dirname(Target),
+    case guarded(fun() -> marker(Target) end) of
+        #{tracks:=[#{local_path:=Path,id:=Id,cache_root:=Root}]} -> true;
+        _ -> false
+    end.
+
+track_key(Id) when is_binary(Id), byte_size(Id) =:= 64 ->
+    Filename = binary_to_list(Id),
+    check(is_hex(Filename), invalid_track_id),
+    Filename;
+track_key(_) -> fail(invalid_track_id).
+
+write_track(Target, File, Track, Data) ->
+    %% The catalog serializes writers and journals this id before storing it.
+    %% A stable staging name lets restart cleanup reclaim a killed worker.
+    Stage = Target ++ ".part",
+    require(file:make_dir(Stage)),
+    try
+        require(file:change_mode(Stage, 8#700)),
+        require(file:write_file(filename:join(Stage,File),Data,[binary,exclusive,sync])),
+        Marker = term_to_binary(#{version => 1, tracks => [Track]}),
+        require(file:write_file(filename:join(Stage,"manifest.term"),Marker,[binary,exclusive,sync])),
+        require(file:rename(Stage,Target))
+    after cleanup(Stage) end.
+
+%% Only generated names below the supplied private cache may be unlinked.
+%% Keep an unfamiliar entry intact, even in an otherwise managed directory.
+remove_track(CacheDir, Id) ->
+    guarded(fun() ->
+        Root = track_root(CacheDir),
+        Target = filename:join(Root, track_key(Id)),
+        ensure_components(filename:split(Root), ""),
+        remove_track_dir(Target ++ ".part"),
+        remove_track_dir(Target)
+    end).
+
+remove_track_dir(Dir) ->
+    case file:read_link_info(Dir) of
+        {error, enoent} -> ok;
+        {ok, #file_info{type = directory}} ->
+            Names = require(file:list_dir(Dir)),
+            lists:foreach(fun(Name) ->
+                check(lists:member(Name, ["audio.mp3","audio.flac","audio.ogg","audio.wav",
+                                          "manifest.term"]), unsafe_cache_entry),
+                case file:read_link_info(filename:join(Dir,Name)) of
+                    {ok,#file_info{type = regular}} -> ok;
+                    _ -> fail(unsafe_cache_entry)
+                end
+            end, Names),
+            lists:foreach(fun(Name) -> require(file:delete(filename:join(Dir,Name))) end, Names),
+            require(file:del_dir(Dir));
+        {ok, _} -> fail(unsafe_cache_entry);
+        {error, Reason} -> fail({cache_directory,Reason})
+    end.
 
 permitted(Release, Opts) -> guarded(fun() -> allowed(Release, Opts) end).
 
@@ -316,8 +513,19 @@ verify_cached(T,Target) ->
             check(Size=:=maps:get(bytes,T), cached_file_changed);
         _ -> fail(unsafe_cached_file)
     end,
-    Data = require(file:read_file(P)),
-    check(hex(crypto:hash(sha256,Data))=:=maps:get(sha256,T), cached_file_changed), ok.
+    Fd = require(file:open(P,[read,binary,raw])),
+    Digest = try hash_audio(Fd, crypto:hash_init(sha256), maps:get(bytes,T))
+             after file:close(Fd) end,
+    check(hex(Digest) =:= maps:get(sha256,T), cached_file_changed), ok.
+
+hash_audio(Fd, Hash, Remaining) ->
+    case file:read(Fd, 65536) of
+        {ok, Chunk} when byte_size(Chunk) =< Remaining ->
+            hash_audio(Fd, crypto:hash_update(Hash,Chunk), Remaining-byte_size(Chunk));
+        eof when Remaining =:= 0 -> crypto:hash_final(Hash);
+        {error, Reason} -> fail(Reason);
+        _ -> fail(cached_file_changed)
+    end.
 ensure_existing_directory(P) ->
     %% Check all ancestors, not only the final directory; do not follow links.
     lists:foldl(fun(Part,Parent)->
@@ -334,15 +542,38 @@ play(Track) ->
             Path = maps:get(local_path,Track),
             case whereis(playlist) of undefined->fail(playlist_not_started); _->ok end,
             _ = require(playlist:add_files([Path])),
-            case erm_mpv_proc:command(load_cached_audio,[Path,maps:get(media_format,Track)]) of
-                ok -> ok;
-                {ok,_} -> ok;
-                {error,R} -> fail({playback,R});
-                Other -> fail({playback,Other})
-            end,
+            load_verified_audio(Track),
             _ = require(playlist:sync_current_path(Path)), ok
         end);
         Error -> Error
+    end.
+
+%% The DJ session owns the queue for quota-managed recordings. A durable
+%% playlist row would reference a missing file after an authorized eviction.
+play_managed(Track) ->
+    case verify_managed(Track) of
+        ok -> guarded(fun() -> load_verified_audio(Track) end);
+        Error -> Error
+    end.
+
+verify_managed(Track) ->
+    guarded(fun() ->
+        require(verify_track(Track)),
+        require(erm_dj_catalog:authorize(Track))
+    end).
+
+load_verified_audio(Track) ->
+    %% Recheck cancellation after manifest verification/playlist probing.
+    case get(erm_dj_job_ref) of
+        undefined -> ok;
+        JobRef -> check(erm_dj_session:permit(JobRef), cancelled)
+    end,
+    case erm_mpv_proc:command(load_cached_audio,
+                              [maps:get(local_path,Track),maps:get(media_format,Track)]) of
+        ok -> ok;
+        {ok,_} -> ok;
+        {error,R} -> fail({playback,R});
+        Other -> fail({playback,Other})
     end.
 
 cleanup(Dir) ->

@@ -1,0 +1,3 @@
+-module(ecai_index_job_codec).
+-export([externalize/1]).
+externalize(V) -> V.

@@ -1,0 +1,12 @@
+%% Isolate greeter dispatch from the seat and screen-lock implementation.
+-module(erm_dm_switch).
+-export([greeter_action/1]).
+
+greeter_action(<<"test-user">>) ->
+    {ok, Mode} = file:read_file(filename:join(os:getenv("ERM_DM_TEST_ROOT"), "mode")),
+    case Mode of
+        <<"parked">> -> resumed;
+        <<"already-open">> -> {error, desktop_already_open};
+        <<"seat-error">> -> {error, logind_unavailable};
+        _ -> new_login
+    end.

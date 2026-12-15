@@ -190,6 +190,11 @@ artifacts/
 Mnesia.*/
 variables-*/
 data/
+# Checked-in, attributed anatomy snapshot for the dashboard demo.
+!/apps/ecai/priv/static/data/
+/apps/ecai/priv/static/data/*
+!/apps/ecai/priv/static/data/insect-brain/
+!/apps/ecai/priv/static/data/insect-brain/**
 ecai_index/
 
 # Erlang build products

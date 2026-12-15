@@ -44,6 +44,26 @@ get_favourites() ->
 get_apps() ->
     [
         #{
+            module => erm_games,
+            icon => create_bitmap("Games"),
+            label => "Games"
+        },
+        #{
+            module => erm_chat,
+            icon => create_bitmap("ECAI Chat"),
+            label => "ECAI Chat"
+        },
+        #{
+            module => erm_ecai_operator,
+            icon => create_bitmap("ECAI Operator"),
+            label => "ECAI Operator"
+        },
+        #{
+            module => erm_node_unlock,
+            icon => create_bitmap("Unlock node"),
+            label => "Unlock DamageBDD node"
+        },
+        #{
             module => erm_dose,
             icon => create_bitmap("Dose"),
             label => "dose"
@@ -122,6 +142,7 @@ show() ->
 show(AppModule) ->
     case erm_otp_compat:catch_value(fun() -> AppModule:show() end) of
         ok -> ok;
+        {ok, Pid} when is_pid(Pid) -> ok;
         Res -> ?LOG_ERROR("Error: Unable to show app ~p ~p~n", [AppModule, Res])
     end.
 
@@ -171,7 +192,7 @@ code_change(_, _, State) -> {stop, ignore, State}.
 
 terminate(_Reason, _State = #state{frame = Frame}) ->
     wxFrame:destroy(Frame),
-    wx:destroy().
+    erm_otp_compat:destroy_wx().
 
 %%% Helper Functions %%%
 

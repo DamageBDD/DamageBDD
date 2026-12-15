@@ -1,0 +1,15 @@
+-module(erm_dj_beat_clock).
+-export([start_link/1,sync/5,stop/1]).
+
+start_link(Owner) ->
+    Observer=persistent_term:get(beat_test_owner),
+    {ok,spawn_link(fun()->loop(Owner,Observer) end)}.
+sync(Pid,Media,Pos,Rate,Stamp) -> Pid!{sync,Media,Pos,Rate,Stamp},ok.
+stop(Pid) -> Pid!stop,ok.
+
+loop(Owner,Observer) ->
+    receive
+        {sync,Media,Pos,Rate,Stamp} ->
+            Observer!{anchored,self(),Owner,Media,Pos,Rate,Stamp},loop(Owner,Observer);
+        stop -> Observer!{clock_stopped,self()}
+    end.

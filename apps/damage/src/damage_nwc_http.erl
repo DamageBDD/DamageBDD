@@ -9,7 +9,7 @@
 -export([content_types_accepted/2, content_types_provided/2]).
 -export([from_json/2, to_json/2, allowed_methods/2, is_authorized/2]).
 -export([trails/0]).
--export([resolve_user_ledger_ct/1]).
+-export([resolve_user_ledger_ct/1, l402_mint_readiness/0, with_l402_mint_ready/3]).
 -export([ledger_src_path/0]).
 -export([ledger_call_user_dry/4]).
 -export([ledger_call_user/4]).
@@ -111,8 +111,104 @@ content_types_accepted(Req, State) ->
 
 %% --- Auth: reuse Damage token style (Bearer / cookie) similar to damage_http.erl ---
 
+is_authorized(Req, #{action := mint} = State) ->
+    %% Verification spends a macaroon use. Check before verification as well as
+    %% before a new invoice, so an outage does not consume an existing proof.
+    case cowboy_req:header(?AUTH_HEADER, Req) of
+        <<"L402 ", _/binary>> ->
+            with_l402_mint_ready(Req, State, fun damage_http:is_authorized/2);
+        _ ->
+            damage_http:is_authorized(Req, State)
+    end;
 is_authorized(Req, State) ->
     damage_http:is_authorized(Req, State).
+
+with_l402_mint_ready(Req, #{nwc_mint_json := Json} = State, Continue) ->
+    case l402_mint_readiness(Json) of
+        ok -> Continue(Req, State);
+        {error, Body} -> mint_gate_reply(503, Body, Req, State)
+    end;
+with_l402_mint_ready(Req, State, Continue) ->
+    case damage_nwc_registry_safety:call(fun() -> cowboy_req:parse_header(<<"content-type">>, Req) end) of
+        {<<"application">>, <<"json">>, _} ->
+            case cowboy_req:read_body(Req) of
+                {ok, Body, Req1} ->
+                    case damage_nwc_registry_safety:call(fun() -> jsx:decode(Body, [return_maps]) end) of
+                        Json when is_map(Json) ->
+                            with_l402_mint_ready(Req1, State#{nwc_mint_json => Json}, Continue);
+                        _ -> mint_gate_reply(400, #{error => <<"INVALID_MINT_JSON">>}, Req1, State)
+                    end;
+                {more, _, Req1} -> mint_gate_reply(413, #{error => <<"MINT_BODY_TOO_LARGE">>}, Req1, State)
+            end;
+        _ -> mint_gate_reply(415, #{error => <<"UNSUPPORTED_MINT_CONTENT_TYPE">>}, Req, State)
+    end.
+
+mint_gate_reply(Status, Body, Req, State) ->
+    Headers = #{<<"content-type">> => <<"application/json">>, <<"cache-control">> => <<"no-store">>},
+    {stop, cowboy_req:reply(Status, Headers, jsx:encode(Body#{usable => false}), Req), State}.
+
+%% Free, read-only checks for the account a Lightning payer will actually use.
+%% Pre-provisioning is required for paid minting. An authenticated owner's
+%% explicitly configured bootstrap and signing-intent flows are independent.
+l402_mint_readiness() -> l402_mint_readiness(#{}).
+
+l402_mint_readiness(Json) ->
+    Mode = ledger_mode(),
+    Result = damage_nwc_registry_safety:call(fun() -> l402_mint_prerequisites(Mode, Json) end),
+    case Result of
+        ok -> ok;
+        {error, Reason} when is_atom(Reason) -> mint_readiness_error(Mode, Reason);
+        _ -> mint_readiness_error(Mode, dependency_unavailable)
+    end.
+
+mint_readiness_error(Mode, Reason) ->
+    {error, #{status => <<"mint_unavailable">>, error => <<"NWC_MINT_UNAVAILABLE">>,
+              usable => false, ledger_mode => Mode, reason => Reason}}.
+
+l402_mint_prerequisites(operator_signed, _) -> {error, registration_disabled_in_operator_mode};
+l402_mint_prerequisites(user_signed, _) -> {error, registration_requires_user_signature};
+l402_mint_prerequisites(server_signed, Json) ->
+    case damage_auth:l402_execution_account() of
+        {ok, Owner} -> l402_mint_registry_ready(Owner, Json);
+        Error -> Error
+    end.
+
+l402_mint_registry_ready(Owner, Json) ->
+    case resolve_user_ledger_ct(Owner) of
+        {ok, LedgerCt} ->
+            case secrets:node_keypair() of
+                #{public_key := Pub, private_key := Priv} when is_binary(Priv), byte_size(Priv) > 0 ->
+                    Admin = to_bin(Pub),
+                    Reply = ledger_call_user_dry(Admin, LedgerCt, "admin", []),
+                    case damage_nwc_registry_safety:check_ledger_admin(Admin, Reply) of
+                        ok -> l402_mint_listener_ready(Json);
+                        Error -> Error
+                    end;
+                _ -> {error, ledger_signer_unavailable}
+            end;
+        {error, account_registry_absent} -> {error, account_registry_absent};
+        {error, {ledger_absent, _}} -> {error, ledger_absent};
+        _ -> {error, registry_read_unavailable}
+    end.
+
+l402_mint_listener_ready(Json) ->
+    case damage_nwc_registry_safety:call(fun nwc_wallet_pubhex/0) of
+        Wallet when is_binary(Wallet), byte_size(Wallet) =:= 64 ->
+            case damage_nwc_registry_safety:call(fun damage_nwc_listener:state_summary/0) of
+                #{service_pubkey := Wallet, connected_relays := Connected} ->
+                    Issued = [Url || #{url := Url} <- sanitize_nwc_relays(mint_relays(Json))],
+                    case lists:any(fun
+                        (#{url := Url, subscribed := true, conn_pid := Pid}) when is_pid(Pid) ->
+                            is_process_alive(Pid) andalso lists:member(Url, Issued);
+                        (_) -> false
+                    end, Connected) of
+                        true -> ok;
+                        false -> {error, no_subscribed_mint_relay}
+                    end;
+                _ -> {error, wallet_listener_unavailable}
+            end;
+        _ -> {error, wallet_identity_unavailable}
+    end.
 
 to_json(Req, State) ->
     Body = maps:get(resp_body, State, #{}),
@@ -150,9 +246,13 @@ relay_query(Relays0) ->
         ],
         "&"
     ).
+from_json_mint(Req, #{nwc_mint_json := Json} = State) ->
+    mint_session(Json, Req, maps:remove(nwc_mint_json, State));
 from_json_mint(Req0, State = #{action := mint}) ->
     {ok, Raw, Req} = cowboy_req:read_body(Req0),
-    Json = jsx:decode(Raw, [return_maps]),
+    mint_session(jsx:decode(Raw, [return_maps]), Req, State).
+
+mint_session(Json, Req, State) ->
 
     Owner = to_bin(maps:get(public_key, State)),
     Relays = mint_relays(Json),
@@ -298,6 +398,11 @@ from_json_mint(Req0, State = #{action := mint}) ->
                         State
                     )
             end;
+        {error, _} when map_get(auth_type, State) =:= l402 ->
+            %% Registry state changed after preflight. A paid mint must never
+            %% enter the optional owner bootstrap path or replace an old ledger.
+            {error, Body} = mint_readiness_error(Mode, registry_changed_after_preflight),
+            mint_gate_reply(503, Body, Req, State);
         {error, Why} ->
             case
                 maybe_setup_missing_ledger(

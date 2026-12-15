@@ -5,12 +5,16 @@
 monitor="${1:-0}"
 
 hc() {
-    herbstclient "$@"
+    timeout 3s herbstclient "$@"
 }
 
 exists() {
     command -v "$1" >/dev/null 2>&1
 }
+
+# Missing panel tools must not leave a hook subscriber waiting behind a failed
+# pipeline. The idle subscriber below is launched directly and owned by us.
+for tool in herbstclient dzen2 flock timeout; do exists "$tool" || exit 0; done
 
 read_file() {
     [ -r "$1" ] && tr -d '\0' < "$1" 2>/dev/null || true
@@ -146,7 +150,7 @@ battery_text() {
 
 network_text() {
     if exists nmcli; then
-        nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null |
+        timeout 3s nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null |
             awk -F: '$1=="yes" {print "wifi " $2; exit}'
     fi
 }
@@ -191,78 +195,133 @@ format_tags() {
 # Event loop
 ###############################################################################
 
-# Kill old panel on this monitor.
-hc emit_hook quit_panel "$monitor"
+# Serialize replacements per X server and monitor. A quit hook is a shutdown
+# request, not a singleton mechanism: concurrent starts can miss that hook.
+display_key=${DISPLAY:-default}
+if [[ $display_key =~ ^(unix)?:([0-9]+)(\.[0-9]+)?$ ]]; then
+    display_key=:${BASH_REMATCH[2]}
+fi
+display_key=${display_key//[^a-zA-Z0-9_.-]/_}
+monitor_key=${monitor//[^a-zA-Z0-9_.-]/_}
+state_base=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}
+state_dir=$state_base/herbstluftwm-panels-$display_key
+umask 077
+mkdir -p -- "$state_dir" || exit 1
+[[ ! -L $state_dir && -d $state_dir && -O $state_dir ]] || exit 1
+chmod 0700 -- "$state_dir" || exit 1
+lock_file=$state_dir/panel-$monitor_key.lock
+[[ ! -L $lock_file ]] || exit 1
+exec {lock_fd}>"$lock_file" || exit 1
+hc emit_hook quit_panel "$monitor" >/dev/null 2>&1 || true
+flock -w 5 "$lock_fd" || exit 0
 
-# Send initial events.
-{
-    echo "reload"
-    while true; do
-        date +"date %H:%M  %Y-%m-%d"
-        sleep 20
-    done &
-    clock_pid=$!
+hook_pid= dzen_pid= hook_fd= dzen_fd=
+cleanup() {
+    trap - EXIT
+    trap '' HUP INT TERM PIPE
+    [[ -z $dzen_fd ]] || exec {dzen_fd}>&-
+    [[ -z $hook_fd ]] || exec {hook_fd}<&-
+    # Only our direct children are signalled. The inherited process group may
+    # contain the WM and unrelated applications, so never kill that group.
+    local pid running attempt
+    for pid in "$hook_pid" "$dzen_pid"; do
+        [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
+    done
+    for attempt in {1..20}; do
+        running=false
+        for pid in "$hook_pid" "$dzen_pid"; do
+            if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then running=true; fi
+        done
+        [[ $running == true ]] || break
+        sleep 0.05
+    done
+    for pid in "$hook_pid" "$dzen_pid"; do
+        [[ -n $pid ]] || continue
+        kill -KILL "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 0' PIPE
 
-    hc --idle
-    kill "$clock_pid" 2>/dev/null
-} 2>/dev/null | {
-    tags="$(format_tags)"
-    title=""
-    date_text="$(date +"%H:%M  %Y-%m-%d")"
-    bat_text="$(battery_text)"
-    net_text="$(network_text)"
+coproc HOOKS {
+    trap - EXIT HUP INT TERM PIPE
+    exec {lock_fd}>&-
+    exec herbstclient --idle --hook-ready-text panel_ready
+}
+hook_pid=$!
+# Duplicate the read descriptor: Bash unsets a coprocess array on child exit.
+[[ -n ${HOOKS[0]:-} ]] || exit 1
+exec {hook_fd}<&"${HOOKS[0]}" || exit 1
+hook_original=${HOOKS[0]}
+hook_input=${HOOKS[1]}
+exec {hook_original}<&-
+exec {hook_input}>&-
 
-    while read -r hook rest; do
+exec {dzen_fd}> >(
+    trap - EXIT HUP INT TERM PIPE
+    exec {lock_fd}>&-
+    exec {hook_fd}<&-
+    exec dzen2 -dock -ta l -x "$PANEL_X" -y "$PANEL_Y" -w "$PANEL_W" \
+        -h "$PANEL_HEIGHT" -fn "$PANEL_FONT" -bg "$BG" -fg "$FG"
+)
+dzen_pid=$!
+
+tags="$(format_tags)"
+title=""
+date_text="$(date +"%H:%M  %Y-%m-%d")"
+bat_text="$(battery_text)"
+net_text="$(network_text)"
+next_clock=$((SECONDS + 20))
+
+render_panel() {
+    [ -z "$title" ] && title="ERM / herbstluftwm"
+    title="$(trim_title "$TITLE_MAX" "$title")"
+    LEFT_X=8
+    TITLE_X=$((PANEL_W / 2 - 260))
+    RIGHT_X=$((PANEL_W - RIGHT_WIDTH))
+    # If you run a tray on the right, leave more room.
+    if pgrep -x stalonetray >/dev/null 2>&1 || pgrep -x trayer >/dev/null 2>&1; then
+        RIGHT_X=$((PANEL_W - RIGHT_WIDTH - 140))
+    fi
+    left="^pa($LEFT_X)^bg($BG)^fg($FG)${tags}^fg()^bg()"
+    mid="^pa($TITLE_X)^fg($TITLE_FG)${title}^fg()"
+    right_parts=""
+    [ -n "$net_text" ] && right_parts="$right_parts ^fg($MUTED)$net_text^fg()"
+    [ -n "$bat_text" ] && right_parts="$right_parts ^fg($RIGHT_FG)$bat_text^fg()"
+    right_parts="$right_parts ^fg($ACTIVE_BORDER)$PLATFORM^fg() ^fg($FG)$date_text^fg()"
+    right="^pa($RIGHT_X)$right_parts"
+    printf "%s%s%s\n" "$left" "$mid" "$right"
+}
+
+render_panel >&"$dzen_fd" || exit 0
+# The parent owns rendering and the clock. A bounded read detects a dead dzen
+# even when the desktop is idle; no clock shell or pipeline reader can orphan.
+while kill -0 "$hook_pid" 2>/dev/null && kill -0 "$dzen_pid" 2>/dev/null; do
+    changed=false
+    if IFS=$'\t' read -r -t 1 hook rest <&"$hook_fd"; then
         case "$hook" in
-            tag_changed|tag_flags|tag_added|tag_removed|tag_renamed|reload)
-                tags="$(format_tags)"
-                ;;
+            reload) break ;;
+            quit_panel) [[ -z $rest || $rest == "$monitor" ]] && break ;;
+            tag_changed|tag_flags|tag_added|tag_removed|tag_renamed)
+                tags="$(format_tags)"; changed=true ;;
             focus_changed|window_title_changed)
                 title="$(hc attr clients.focus.title 2>/dev/null)"
-                title="$(trim_title 110 "$title")"
-                ;;
-            date)
-                date_text="$rest"
-                bat_text="$(battery_text)"
-                net_text="$(network_text)"
-                ;;
-            quit_panel)
-                [ "$rest" = "$monitor" ] && exit 0
-                ;;
+                title="$(trim_title 110 "$title")"; changed=true ;;
         esac
-
-        [ -z "$title" ] && title="ERM / herbstluftwm"
-
-        title="$(trim_title "$TITLE_MAX" "$title")"
-
-        LEFT_X=8
-        TITLE_X=$((PANEL_W / 2 - 260))
-        RIGHT_X=$((PANEL_W - RIGHT_WIDTH))
-
-        # If you run a tray on the right, leave more room.
-        if pgrep -x stalonetray >/dev/null 2>&1 || pgrep -x trayer >/dev/null 2>&1; then
-            RIGHT_X=$((PANEL_W - RIGHT_WIDTH - 140))
-        fi
-
-        left="^pa($LEFT_X)^bg($BG)^fg($FG)${tags}^fg()^bg()"
-        mid="^pa($TITLE_X)^fg($TITLE_FG)${title}^fg()"
-
-        right_parts=""
-        [ -n "$net_text" ] && right_parts="$right_parts ^fg($MUTED)$net_text^fg()"
-        [ -n "$bat_text" ] && right_parts="$right_parts ^fg($RIGHT_FG)$bat_text^fg()"
-        right_parts="$right_parts ^fg($ACTIVE_BORDER)$PLATFORM^fg() ^fg($FG)$date_text^fg()"
-
-        right="^pa($RIGHT_X)$right_parts"
-
-        printf "%s%s%s\n" "$left" "$mid" "$right"
-    done
-} | dzen2 \
-    -dock \
-    -ta l \
-    -x "$PANEL_X" \
-    -y "$PANEL_Y" \
-    -w "$PANEL_W" \
-    -h "$PANEL_HEIGHT" \
-    -fn "$PANEL_FONT" \
-    -bg "$BG" \
-    -fg "$FG"
+    else
+        # read returns >128 on timeout; ordinary EOF ends the subscription.
+        [[ $? -gt 128 ]] || break
+    fi
+    if (( SECONDS >= next_clock )); then
+        date_text="$(date +"%H:%M  %Y-%m-%d")"
+        bat_text="$(battery_text)"
+        net_text="$(network_text)"
+        next_clock=$((SECONDS + 20))
+        changed=true
+    fi
+    if [[ $changed == true ]]; then render_panel >&"$dzen_fd" || break; fi
+done

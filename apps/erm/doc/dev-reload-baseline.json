@@ -1,0 +1,13 @@
+{
+  "inputs": [
+    {
+      "filename": "latest-damage.tar(2).gz",
+      "sha256": "fba582dbf1a7d9cb2d7211aae62e9ecaf03210c07f4edc42f845c49838f74b87"
+    },
+    {
+      "filename": "latest-erm.tar(20261213-063942).gz",
+      "sha256": "9c22eead6f6186ff47e298347d0a2ba6008881a4ab2ca44959cf80ea83eeabbc"
+    }
+  ],
+  "scope": "Damage shared reloader and ERM user-node integration; previous DJ patch is independent"
+}

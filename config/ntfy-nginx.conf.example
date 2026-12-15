@@ -1,0 +1,42 @@
+# Optional reverse proxy. DamageBDD itself already serves /ntfy; do NOT strip it.
+# Place the map in nginx's http {} context, once (not inside location {}).
+map $http_upgrade $ntfy_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# Inside the EXISTING HTTPS server {} block. Adjust the Damage listener port.
+location = /ntfy {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $ntfy_connection_upgrade;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 90s;
+    client_max_body_size 64k;
+}
+location ^~ /ntfy/ {
+    # No trailing '/' on proxy_pass: retain /ntfy/topic/ws, etc.
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $ntfy_connection_upgrade;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 90s;
+    client_max_body_size 64k;
+}
+# The default app limiter uses the actual TCP peer, NOT untrusted X-Forwarded-For.
+# Behind a proxy this is a shared proxy-IP bucket. Configure an appropriate limit
+# in the existing throttle, or provide a trusted-proxy-aware rate_limiter MFA.
+# A public edge also needs its own connection/abuse limits; the broker limits
+# admitted work and subscriptions, not all TCP connections to the shared server.

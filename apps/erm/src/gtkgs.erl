@@ -1390,6 +1390,7 @@ find_by_automation_id(AutomationId, Objects) ->
 validate_type(Type) when
     Type =:= window;
     Type =:= frame;
+    Type =:= flow;
     Type =:= button;
     Type =:= label;
     Type =:= entry;
@@ -1397,6 +1398,7 @@ validate_type(Type) when
     Type =:= listbox;
     Type =:= scale;
     Type =:= picture;
+    Type =:= video;
     Type =:= scrolled;
     Type =:= motion;
     Type =:= voice_meter;
@@ -1416,12 +1418,14 @@ validate_name(Owner, Name, #state{names = Names}) when is_atom(Name) ->
 
 is_container(window) -> true;
 is_container(frame) -> true;
+is_container(flow) -> true;
 is_container(scrolled) -> true;
 is_container(motion) -> true;
 is_container(_) -> false.
 
 native_type(window) -> window;
 native_type(frame) -> box;
+native_type(flow) -> flow_box;
 native_type(button) -> button;
 native_type(label) -> label;
 native_type(entry) -> entry;
@@ -1429,6 +1433,7 @@ native_type(editor) -> text_view;
 native_type(listbox) -> list_view;
 native_type(scale) -> scale;
 native_type(picture) -> picture;
+native_type(video) -> video;
 native_type(scrolled) -> scrolled_box;
 native_type(motion) -> motion;
 native_type(voice_meter) -> voice_meter;
@@ -1565,6 +1570,24 @@ native_option({show, Bool}, Acc) when is_boolean(Bool) -> maps:put(shown, Bool, 
 native_option({setfocus, Bool}, Acc) when is_boolean(Bool) -> maps:put(focus, Bool, Acc);
 native_option({editable, Bool}, Acc) when is_boolean(Bool) -> maps:put(editable, Bool, Acc);
 native_option({editable, Value}, _Acc) -> error({invalid_editable, Value});
+%% Opt-in native live-entry notifications and responsive FlowBox limits.
+native_option({change_events, Bool}, Acc) when is_boolean(Bool) ->
+    maps:put(change_events, Bool, Acc);
+native_option({change_events, Value}, _Acc) -> error({invalid_change_events, Value});
+native_option({Key, Value}, Acc) when
+    (Key =:= min_children orelse Key =:= max_children),
+    is_integer(Value), Value >= 1, Value =< 16 -> maps:put(Key, Value, Acc);
+native_option({Key, Value}, _Acc) when Key =:= min_children; Key =:= max_children ->
+    error({invalid_flow_limit, Key, Value});
+native_option({Key, Bool}, Acc) when
+    (Key =:= playing orelse Key =:= muted orelse Key =:= loop orelse Key =:= viewport),
+    is_boolean(Bool) -> maps:put(Key, Bool, Acc);
+native_option({Key, Value}, _Acc) when
+    Key =:= playing; Key =:= muted; Key =:= loop; Key =:= viewport ->
+    error({invalid_boolean_option, Key, Value});
+native_option({scroll_y, Value}, Acc) when is_number(Value), Value >= 0 ->
+    maps:put(scroll_y, Value, Acc);
+native_option({scroll_y, Value}, _Acc) -> error({invalid_scroll_y, Value});
 native_option({Key, Policy}, Acc) when Key =:= hscroll; Key =:= vscroll ->
     case lists:member(Policy, [automatic, never, always]) of
         true -> maps:put(Key, Policy, Acc);

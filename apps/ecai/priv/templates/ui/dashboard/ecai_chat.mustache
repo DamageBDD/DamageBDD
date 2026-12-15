@@ -1,126 +1,122 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>ECAI — Search & Chat</title>
-  <link rel="stylesheet" type="text/css" href='/static/css/ecai-chat.css?theme=semantic-v2' />
-  <link rel="stylesheet" type="text/css" href='/static/css/ecai.css?theme=semantic-v2' />
-  <link rel="stylesheet" type="text/css" href='/static/css/ecai-merged.css?theme=semantic-v2' />
-  <style>
-    /* unify background + blend */
-    body { background: var(--bg); color: var(--text, var(--fg)); }
-    .blank { display:flex; align-items:center; justify-content:center; flex:1; }
-    .searchbox { max-width:600px; width:100%; }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#0a101b">
+  <meta name="referrer" content="no-referrer">
+  <title>{{brand_name}} Chat</title>
+  {{#has_brand_favicon}}<link rel="icon" href="{{brand_favicon}}">{{/has_brand_favicon}}
+  {{^has_brand_favicon}}<link rel="icon" type="image/svg+xml" href="/static/img/ecai-brain.svg">{{/has_brand_favicon}}
+  <link rel="stylesheet" href="/ecai/auth-assets/css/auth.css">
+  <link rel="stylesheet" href="/static/css/ecai-auth.css?v=auth-colours-v1">
   <link rel="stylesheet" href="/api/themes/css?app=ecai">
+  <link rel="stylesheet" href="/static/css/ecai-chat.css?v=simple-1">
 </head>
 <body>
-<div class="app" id="app">
-
-  <!-- Sidebar (from chat template) -->
-  <aside class="sidebar">
-    <div class="brand">
-      <h1>ECAI</h1>
-      <p>Search · Chat · Deterministic</p>
-    </div>
-
-    <div class="section">
-      <div style="font-size:11px;color:var(--muted);margin-bottom:6px">Project</div>
-      <div class="row">
-        <select id="projectSelect" style="flex:1"></select>
-        <button id="btnNewProject">+ New</button>
+  <div id="simpleChat" {{^has_chat_history}}data-single-turn{{/has_chat_history}}>
+    <header class="topbar">
+      <div class="brand">
+        {{#has_brand_logo}}<img src="{{brand_logo}}" alt="" width="36" height="36">{{/has_brand_logo}}
+        {{^has_brand_logo}}<img src="/static/img/ecai-brain.svg" alt="" width="36" height="36">{{/has_brand_logo}}
+        <span>{{brand_name}} <span>Chat</span></span>
       </div>
-      <div class="row" style="margin-top:6px">
-        <button class="link" id="btnRenameProject">Rename</button>
-        <button class="link" id="btnDeleteProject">Delete</button>
-        <button class="link" id="btnPassphrase">Passphrase</button>
+      <nav aria-label="Chat">
+        <button id="newChat" type="button" title="New chat" aria-label="New chat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          <span>New chat</span>
+        </button>
+        <button id="historyButton" type="button" aria-label="Recent chats" title="Recent chats" aria-haspopup="dialog" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.4 10A9 9 0 1 1 5 18M12 7.5V12l3 2"/></svg>
+          <span>History</span>
+        </button>
+        <a href="/dashboard#chat" title="Open the full dashboard" aria-label="Dashboard">
+          <span>Dashboard</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
+          <svg class="grid-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
+        </a>
+        <button type="button" id="signIn" disabled>Sign in</button>
+        <button type="button" id="signOut" hidden>Sign out</button>
+      </nav>
+    </header>
+
+    <main class="stage">
+      <section id="welcome">
+        <svg id="wave" viewBox="0 0 360 146" aria-hidden="true">
+          <defs>
+            <linearGradient id="spectrum" x1="0" x2="1" y1="0.55" y2="0.4">
+              <stop stop-color="#9b8cff"/>
+              <stop offset=".34" stop-color="#719dff"/>
+              <stop offset=".62" stop-color="#59d8ff"/>
+              <stop offset="1" stop-color="#67f9bf"/>
+            </linearGradient>
+          </defs>
+          <g id="strands" stroke="url(#spectrum)" fill="none" stroke-linecap="round"></g>
+        </svg>
+        <h1>How can I help you?</h1>
+      </section>
+      <div id="thread" hidden>
+        <div id="messages" role="log" aria-label="Conversation" aria-live="polite"></div>
+        <div id="pending" role="status" hidden><span></span>ECAI is thinking…</div>
       </div>
-    </div>
-
-    <div class="section" style="border-top:none;padding-top:6px">
-      <div style="font-size:11px;color:var(--muted);margin:6px 0">Conversations</div>
-      <div id="convList" class="list"></div>
-    </div>
-
-    <div class="section">
-      <button class="primary" style="width:100%" id="btnNewChat">New chat</button>
-    </div>
-  </aside>
-
-  <!-- Main area -->
-  <main class="main">
-    <div class="topbar">
-      <div id="projectName">Project: —</div>
-      <div id="sessionInfo" style="font-size:12px;color:var(--muted)"></div>
-    </div>
-
-    <!-- Blank/Search state -->
-    <div id="blank" class="blank">
-      <div class="wrap">
-        <div class="brand">ECAI</div>
-        <div class="row">
-          <div class="searchbox">
-            <input id="q" type="text" placeholder='Ask anything … (quotes for exact phrase, "-" to exclude)' autofocus />
-            <button id="clear" class="clear-btn" title="Clear query">×</button>
-            <button id="go" class="btn btn-primary">Search</button>
+      <div id="dock">
+        <form id="composer" aria-label="Send a message" autocomplete="off">
+          <button type="button" id="removeFile" hidden title="Remove attachment"></button>
+          <textarea id="prompt" rows="1" placeholder="Ask ECAI anything…" aria-label="Message ECAI" aria-describedby="notice usage" dir="auto"></textarea>
+          <div class="toolbar">
+            <input id="file" type="file" accept="text/plain,text/markdown,.txt,.md,.csv,.json,.log,.erl,.py,.js,.feature" hidden>
+            <button type="button" id="attach" title="Attach a text file" aria-label="Attach a text file">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11-8.5 8.5a5.66 5.66 0 0 1-8-8l9-9a4 4 0 0 1 5.66 5.66l-9 9a2.33 2.33 0 0 1-3.3-3.3L14 5.72"/></svg>
+            </button>
+            <span class="model">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
+              ECAI LLM
+            </span>
+            <button type="submit" id="send" title="Send message" aria-label="Send message" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
+            </button>
           </div>
+        </form>
+        <p id="notice" role="alert"></p>
+        <div id="suggestions" role="group" aria-label="Try a prompt">
+          <button type="button" data-prompt="Explain how ECAI retrieves knowledge from an index using a simple example.">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5q5-2 9 1 4-3 9-1v14q-5-2-9 1-4-3-9-1zM12 6v14"/></svg>
+            Explain a concept
+          </button>
+          <button type="button" data-prompt="Write an Erlang function that groups a list of events by date. Include an EUnit test.">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg>
+            Write code
+          </button>
+          <button type="button" data-prompt="Summarise the following text in three bullet points and highlight any open questions.&#10;&#10;">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM14 3v6h6M8 13h8m-8 4h5"/></svg>
+            Summarise
+          </button>
+          <button type="button" data-prompt="Suggest five useful dashboard demos that show how to verify the claims in an AI answer.">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 17c0-4-4-4-4-8a7 7 0 0 1 14 0c0 4-4 4-4 8zM10 21h4"/></svg>
+            Brainstorm
+          </button>
         </div>
-        <div id="status" class="status">Type and press Enter, or click Search.</div>
-        <div id="count" class="sub"></div>
-        <div id="results" class="results"></div>
       </div>
-    </div>
+    </main>
+    <footer id="usage">
+      <span id="sessionNote">Sign in to send a message.</span>
+      {{^has_chat_history}}<span>Each question is independent.</span>{{/has_chat_history}}
+      <span id="computeNote">Node compute uses DAMAGE.</span>
+    </footer>
+    <noscript>Enable JavaScript to use ECAI Chat.</noscript>
 
-    <!-- Chat area (hidden until chat starts) -->
-    <div id="chatArea" style="display:none;flex:1;flex-direction:column">
-      <div class="messages" id="messages"></div>
-      <div class="composer">
-        <div class="row">
-          <textarea id="input" placeholder="Ask anything. Your history is encrypted at rest."></textarea>
-          <button id="btnSend" class="primary">Send</button>
-        </div>
-        <div class="status" id="statusChat"></div>
-      </div>
-    </div>
-  </main>
-</div>
-
-<!-- Scripts -->
-<script type='module' src='/static/js/sidekick.js'></script>
-<script type='module' src='/static/js/wallet.js' defer></script>
-<script type='module' src='/static/js/ecai.js' defer></script>
-<script type='module' src='/static/js/ecai-chat.js' defer></script>
-<script>
-document.addEventListener('DOMContentLoaded', () => {
-  const q = document.getElementById('q');
-  const go = document.getElementById('go');
-  const blank = document.getElementById('blank');
-  const chatArea = document.getElementById('chatArea');
-  const input = document.getElementById('input');
-  const send = document.getElementById('btnSend');
-
-  function startChatFromSearch(query) {
-    blank.style.display = 'none';
-    chatArea.style.display = 'flex';
-    input.value = query;
-    // optional: auto-send
-    send.click();
-  }
-
-  go.addEventListener('click', () => {
-    const query = q.value.trim();
-    if (query) startChatFromSearch(query);
-  });
-  q.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      const query = q.value.trim();
-      if (query) startChatFromSearch(query);
-    }
-  });
-});
-</script>
+    <dialog id="historyDialog" aria-labelledby="historyTitle">
+      <header>
+        <h2 id="historyTitle">Recent chats</h2>
+        <button type="button" id="closeHistory" aria-label="Close history" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+        </button>
+      </header>
+      <div id="historyList"></div>
+    </dialog>
+  </div>
+  <template id="authTemplate">{{{browser_auth_modal}}}</template>
+  <script src="/ecai/auth-assets/js/micromodal.min.js"></script>
+  <script type="module" src="/static/js/ecai-chat.js?v=simple-1"></script>
 </body>
 </html>
-

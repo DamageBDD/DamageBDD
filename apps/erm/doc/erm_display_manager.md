@@ -47,9 +47,11 @@ the greeter. An inherited SDDM X server remains SDDM's responsibility. Existing
 tmux servers are adopted in place; their original service ownership still
 determines their lifetime.
 
-This supports **one graphical login per Unix user**. The user's systemd manager
-environment and `erm-user.service` are shared by that account's logins. This is
-not a concurrent multiseat implementation.
+The native ERM login manager supports two different accounts on seat0. The
+primary login uses tty1. A companion greetd on tty8 waits for the first
+switch. Each account keeps its own Xorg, window manager, ERM runtime and tmux
+workspaces. The session owner allows one native graphical login per Unix user
+because that user's graphical services share a systemd manager environment.
 
 ### Restart, reload and confirmed logout
 
@@ -67,6 +69,10 @@ Super+Shift+R.
 Ctrl+Alt+Backspace and Super+Shift+Q open the same session menu. It offers:
 
 - **Cancel**, selected initially; Escape/window close also cancels.
+- **Switch user** locks the current desktop and opens the other ERM login.
+  Sign in there with the second account. If that account is already signed
+  in and locked, the menu also offers **Switch to <username>**. Returning to
+  a session requires its owner's unlock credentials.
 - **Restart ERM**, which queues `systemctl --user --no-block restart
   erm-user.service` while keeping the graphical session open.
 - **Quit session**, which confirms logout and issues `herbstclient quit`.
@@ -86,6 +92,47 @@ The shortcuts prompt before quitting. The built-in `herbstclient quit` command
 itself still exits immediately, so other launchers should call the session
 menu when confirmation is required. There is no WM-exit interception or
 automatic desktop restart after an explicit logout.
+
+### Enabling and checking fast user switching
+
+After rebuilding and installing the package, refresh the ERM login-manager
+selection. This installs the companion dependency for the next boot.
+The packaged seat layout requires the primary greetd configuration to select
+VT1 explicitly. When Python lacks the standard TOML parser, the companion
+starts only with the unmodified packaged greetd configuration.
+
+```sh
+sudo /opt/erm-user/bin/erm-setup login-manager enable --yes
+```
+
+At the next boot, sign in through ERM on tty1. Open the exit menu with
+Super+Shift+Q, choose **Switch user**, and sign in to the second account.
+To return, open the exit menu again, choose **Switch to <username>**, and
+unlock that account. If you are at the ERM greeter, selecting a signed-in
+account also brings you to its lock screen. Once both VTs are occupied, one
+account must log out to free a login for a third.
+
+The switch command uses the calling process's local logind session and checks
+the X server's VT. It waits for i3lock to acquire input and for logind to
+report the desktop locked before requesting activation. On return, ERM checks
+a local socket owned by the target account. The lock monitor answers only
+while its i3lock process is alive. This handles a stale logind lock hint after
+a locker or monitor crash. If activation fails after locking,
+unlock the current desktop and retry. This workflow applies to ERM's native
+greetd login on seat0. Launching ERM from SDDM continues to use SDDM's login
+and session management.
+
+To diagnose a missing second login, run these in a terminal started directly
+from the active graphical session:
+
+```sh
+systemctl status erm-greetd-switch.service
+journalctl -b -u erm-greetd-switch.service
+/opt/erm-user/bin/erm-desktop switch-targets
+```
+
+An empty successful target list means there is no named, locked desktop to
+resume. **Switch user** can still open the waiting greeter on tty8.
 
 ### WM exit and complete session cleanup
 
@@ -540,6 +587,12 @@ original greetd override. The running session is not terminated by the hook.
 
 ## Authentication and display boundaries
 
+Choose an account and select **Sign in**. The configured default desktop is
+already selected. Open **Session & power** to choose another desktop, restart,
+or power off. The status line shows when to answer the native verification
+prompt, when the desktop is opening, and when you can retry. The short fades
+respect the GTK animation setting.
+
 Greetd owns PAM and account policy; ERM owns the UI and session lifecycle. Only
 the native `erm_greetd_auth` helper handles password responses. Erlang sends the
 username and catalog session ID and receives fixed state tokens. Responses
@@ -560,6 +613,8 @@ Xorg disables TCP listeners. The terminal owner does not elevate privileges.
 
 ```sh
 apps/erm/test/dm_isolated/run.sh
+python3 apps/erm/test/dm_switch_isolated/test_switch.py
+python3 -m unittest discover -s apps/erm/test/session_actions_isolated
 apps/erm/test/tmux_isolated/run.sh
 python3 apps/erm/test/herbst_isolated/test_herbst.py
 python3 apps/erm/test/desktop_isolated/test_managed_display.py

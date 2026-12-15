@@ -8,6 +8,7 @@
 secrets_wallet_test_() ->
     {setup, fun setup/0, fun(_) -> ok end, [
         fun first_run_export_and_restart/0,
+        fun unlock_requires_existing_keystore/0,
         fun legacy_keystore_is_not_rotated/0,
         fun wrong_password_and_corrupt_file_are_not_replaced/0,
         fun mismatched_backup_is_rejected_on_load/0,
@@ -68,6 +69,33 @@ first_run_export_and_restart() ->
         after
             stop_fixture(Pid2)
         end
+    end).
+
+unlock_requires_existing_keystore() ->
+    with_keystore(fun(Path) ->
+        Pid = start_fixture(#{}),
+        try
+            Unlock = {unlock_existing_node, password()},
+            ?assertEqual({ok, uninitialized}, gen_server:call(Pid, node_unlock_status)),
+            true = os:putenv("DAMAGE_SECRET_KEY", "wrong"),
+            ?assertEqual({ok, uninitialized}, gen_server:call(Pid, node_unlock_status)),
+            ?assertEqual({error, missing_keypair}, gen_server:call(Pid, Unlock)),
+            ?assertEqual({error, enoent}, file:read_file(Path)),
+            ?assertEqual(ok, gen_server:call(Pid, {set_node_password, password()})),
+            ?assertEqual(ok, gen_server:call(Pid, clear_cache)),
+            {ok, Before} = file:read_file(Path),
+            ?assertEqual({ok, locked}, gen_server:call(Pid, node_unlock_status)),
+            true = os:putenv("DAMAGE_SECRET_KEY", binary_to_list(password())),
+            ?assertEqual({ok, unlocked}, gen_server:call(Pid, node_unlock_status)),
+            true = os:unsetenv("DAMAGE_SECRET_KEY"),
+            ?assertEqual({ok, locked}, gen_server:call(Pid, node_unlock_status)),
+            ?assertEqual({error, invalid_password},
+                         gen_server:call(Pid, {unlock_existing_node, <<"wrong">>})),
+            ?assertEqual(false, gen_server:call(Pid, has_node_password)),
+            ?assertEqual(ok, gen_server:call(Pid, Unlock)),
+            ?assertEqual({ok, unlocked}, gen_server:call(Pid, node_unlock_status)),
+            ?assertEqual({ok, Before}, file:read_file(Path))
+        after stop_fixture(Pid) end
     end).
 
 legacy_keystore_is_not_rotated() ->

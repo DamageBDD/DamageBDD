@@ -1,0 +1,14 @@
+-module(damage_gun).
+-export([get/5, tls_opts/1, responses/1, calls/0]).
+responses(Responses) -> put(catalog_responses, Responses), put(catalog_calls, []), ok.
+calls() -> lists:reverse(get(catalog_calls)).
+tls_opts(_Host) -> [{verify, verify_peer}].
+get(Host, Port, Path, Headers, Opts) ->
+    Call = #{host => Host, port => Port, path => Path, headers => Headers, options => Opts},
+    put(catalog_calls, [Call | erlang:get(catalog_calls)]),
+    case erlang:get(catalog_responses) of
+        [Response | Rest] ->
+            put(catalog_responses, Rest),
+            case Response of Fun when is_function(Fun, 1) -> Fun(Call); _ -> Response end;
+        [] -> error(unexpected_extra_catalog_request)
+    end.

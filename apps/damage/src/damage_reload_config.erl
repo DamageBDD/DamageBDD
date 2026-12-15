@@ -37,7 +37,8 @@ normalize(Options, ShellRoot) ->
             rescan_ms,
             build_timeout_ms,
             load_on_start,
-            exclude_modules
+            exclude_modules,
+            watcher
         ],
         [] = [K || {K, _} <- Options, not lists:member(K, Known)],
         Keys = [K || {K, _} <- Options],
@@ -63,8 +64,11 @@ config(O, ShellRoot) ->
             _ -> rebar
         end
     ),
+    Watcher = proplists:get_value(watcher, O, auto),
+    true = lists:member(Watcher, [auto, poll]),
     Base = #{
         mode => Mode,
+        watcher => Watcher,
         debounce_ms => positive(debounce_ms, O, 300),
         retry_ms => positive(retry_ms, O, 1000),
         rescan_ms => positive(rescan_ms, O, 5000),
@@ -83,7 +87,10 @@ config(O, ShellRoot) ->
     true = length(Dirs) =< 32,
     %% fs backend commands use shell quoting internally. Reject shell-sensitive
     %% watch-root names; individual file names are never interpolated in commands.
-    lists:foreach(fun watch_path/1, Dirs),
+    case Watcher of
+        auto -> lists:foreach(fun watch_path/1, Dirs);
+        poll -> ok
+    end,
     Cfg#{watch_dirs => Dirs}.
 
 rebar_config(O, ShellRoot, Base) ->
@@ -136,7 +143,11 @@ rebar_config(O, ShellRoot, Base) ->
         include_dirs => Inc,
         profile => Profile,
         build_dir => Build,
-        rebar3 => proplists:get_value(rebar3, O, "rebar3")
+        rebar3 => proplists:get_value(rebar3, O, "rebar3"),
+        %% Poll these exact build inputs without recursively scanning/watching
+        %% the repository root (which includes generated outputs and deps).
+        watch_files => [filename:join(Root, N) || N <-
+            ["rebar.config", "rebar.config.script", "rebar.lock"]]
     }.
 
 source_config(O, Base) ->

@@ -31,7 +31,6 @@
 
 static int fd = -1;
 static GtkWidget *prompt_window;
-static GtkWidget *prompt_label;
 static GtkWidget *prompt_entry;
 static GMainLoop *prompt_loop;
 static int prompt_cancelled;
@@ -165,27 +164,120 @@ static gboolean parent_input(gint source, GIOCondition condition, gpointer data)
   return G_SOURCE_CONTINUE;
 }
 
-static char *prompt(const char *message, int secret) {
-  prompt_cancelled=0;
-  prompt_window = gtk_window_new(); gtk_window_set_title(GTK_WINDOW(prompt_window),"Authentication");
-  gtk_window_set_modal(GTK_WINDOW(prompt_window),TRUE); gtk_window_set_default_size(GTK_WINDOW(prompt_window),420,180);
-  GtkWidget *box=gtk_box_new(GTK_ORIENTATION_VERTICAL,12); gtk_widget_set_margin_top(box,20); gtk_widget_set_margin_bottom(box,20); gtk_widget_set_margin_start(box,20); gtk_widget_set_margin_end(box,20);
-  prompt_label=gtk_label_new(message && *message ? message : "Authentication required"); gtk_label_set_wrap(GTK_LABEL(prompt_label),TRUE); gtk_label_set_xalign(GTK_LABEL(prompt_label),0.0f); gtk_box_append(GTK_BOX(box),prompt_label);
-  prompt_entry = secret ? gtk_password_entry_new() : gtk_entry_new(); gtk_widget_set_hexpand(prompt_entry,TRUE); gtk_box_append(GTK_BOX(box),prompt_entry);
-  GtkWidget *row=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,8); GtkWidget *cancel=gtk_button_new_with_label("Cancel"); GtkWidget *ok=gtk_button_new_with_label("Continue"); gtk_box_append(GTK_BOX(row),cancel); gtk_box_append(GTK_BOX(row),ok); gtk_box_append(GTK_BOX(box),row);
-  g_signal_connect(ok,"clicked",G_CALLBACK(submit_clicked),NULL); g_signal_connect(cancel,"clicked",G_CALLBACK(cancel_clicked),NULL);
-  g_signal_connect(prompt_entry,"activate",G_CALLBACK(entry_activate),NULL);
-  g_signal_connect(prompt_window,"close-request",G_CALLBACK(prompt_closed),NULL);
-  gtk_window_set_default_widget(GTK_WINDOW(prompt_window),ok);
-  gtk_window_set_child(GTK_WINDOW(prompt_window),box); gtk_window_present(GTK_WINDOW(prompt_window)); gtk_widget_grab_focus(prompt_entry);
+enum prompt_kind { PROMPT_SECRET, PROMPT_VISIBLE, PROMPT_INFO, PROMPT_ERROR };
+
+static void install_prompt_style(void) {
+  static const char css[] =
+    "window.erm-auth { background-color: #f1f5f1; color: #18332e; }"
+    ".erm-auth .auth-card { background-color: white; border: 1px solid #b9cfc6;"
+    " border-radius: 18px; padding: 24px; }"
+    ".erm-auth .auth-title { font-size: 23px; font-weight: 600; color: #18332e; }"
+    ".erm-auth .auth-label { color: #4d645c; }"
+    ".erm-auth .auth-input { background-color: white; color: #18332e;"
+    " border: 1px solid #819b91; border-radius: 10px; padding: 6px 10px;"
+    " min-height: 30px; }"
+    ".erm-auth .auth-input:focus-within { outline: 2px solid #146552; outline-offset: 1px; }"
+    ".erm-auth button { background-image: none; box-shadow: none; text-shadow: none;"
+    " border-radius: 10px; min-height: 32px; padding: 3px 14px; }"
+    ".erm-auth button.auth-back { background-color: white; color: #18332e; border: 1px solid #b9cfc6; }"
+    ".erm-auth button.auth-back:hover { background-color: #f1f5f1; }"
+    ".erm-auth button.auth-continue { background-color: #146552; color: white; border: 1px solid #146552; }"
+    ".erm-auth button.auth-continue:hover { background-color: #0d5141; }"
+    ".erm-auth button:focus-visible { outline: 2px solid #146552; outline-offset: 2px; }";
+  GtkCssProvider *provider = gtk_css_provider_new();
+#if GTK_CHECK_VERSION(4, 12, 0)
+  gtk_css_provider_load_from_string(provider, css);
+#else
+  gtk_css_provider_load_from_data(provider, css, -1);
+#endif
+  gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+    GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  g_object_unref(provider);
+}
+
+static gboolean prompt_key(GtkEventControllerKey *controller, guint keyval,
+                           guint keycode, GdkModifierType state, gpointer data) {
+  (void)controller; (void)keycode; (void)state; (void)data;
+  if (keyval != GDK_KEY_Escape) return FALSE;
+  cancel_clicked(NULL, NULL);
+  return TRUE;
+}
+
+static char *prompt(const char *message, enum prompt_kind kind) {
+  gboolean needs_input = kind == PROMPT_SECRET || kind == PROMPT_VISIBLE;
+  const char *title = needs_input ? "Verify your sign-in" :
+                      kind == PROMPT_ERROR ? "Sign-in needs attention" : "Sign-in information";
+  prompt_cancelled = 0;
+  prompt_window = gtk_window_new();
+  gtk_window_set_title(GTK_WINDOW(prompt_window), title);
+  gtk_window_set_modal(GTK_WINDOW(prompt_window), TRUE);
+  gtk_window_set_default_size(GTK_WINDOW(prompt_window), 360, -1);
+  gtk_window_set_decorated(GTK_WINDOW(prompt_window), FALSE);
+  gtk_widget_add_css_class(prompt_window, "erm-auth");
+
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_add_css_class(box, "auth-card");
+  gtk_widget_set_margin_top(box, 12);
+  gtk_widget_set_margin_bottom(box, 12);
+  gtk_widget_set_margin_start(box, 12);
+  gtk_widget_set_margin_end(box, 12);
+
+  GtkWidget *heading = gtk_label_new(title);
+  gtk_widget_add_css_class(heading, "auth-title");
+  gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
+  gtk_box_append(GTK_BOX(box), heading);
+
+  GtkWidget *label = gtk_label_new(message && *message ? message :
+                                   needs_input ? "Authentication response" : "Continue to sign in.");
+  gtk_widget_add_css_class(label, "auth-label");
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_box_append(GTK_BOX(box), label);
+  if (needs_input) {
+    prompt_entry = kind == PROMPT_SECRET ? gtk_password_entry_new() : gtk_entry_new();
+    gtk_widget_add_css_class(prompt_entry, "auth-input");
+    gtk_accessible_update_relation(GTK_ACCESSIBLE(prompt_entry),
+                                   GTK_ACCESSIBLE_RELATION_LABELLED_BY, label, NULL, -1);
+    gtk_box_append(GTK_BOX(box), prompt_entry);
+    g_signal_connect(prompt_entry, "activate", G_CALLBACK(entry_activate), NULL);
+  }
+
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  GtkWidget *cancel = gtk_button_new_with_label("Cancel");
+  GtkWidget *ok = gtk_button_new_with_label("Continue");
+  gtk_widget_set_halign(row, GTK_ALIGN_END);
+  gtk_widget_set_margin_top(row, 8);
+  gtk_widget_add_css_class(cancel, "auth-back");
+  gtk_widget_add_css_class(ok, "auth-continue");
+  gtk_box_append(GTK_BOX(row), cancel);
+  gtk_box_append(GTK_BOX(row), ok);
+  gtk_box_append(GTK_BOX(box), row);
+  g_signal_connect(ok, "clicked", G_CALLBACK(submit_clicked), NULL);
+  g_signal_connect(cancel, "clicked", G_CALLBACK(cancel_clicked), NULL);
+  g_signal_connect(prompt_window, "close-request", G_CALLBACK(prompt_closed), NULL);
+  GtkEventController *keys = gtk_event_controller_key_new();
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(prompt_key), NULL);
+  gtk_widget_add_controller(prompt_window, keys);
+  gtk_window_set_default_widget(GTK_WINDOW(prompt_window), ok);
+  gtk_window_set_child(GTK_WINDOW(prompt_window), box);
+  gtk_window_set_focus(GTK_WINDOW(prompt_window), needs_input ? prompt_entry : ok);
+  gtk_window_present(GTK_WINDOW(prompt_window));
   emit("state:prompt");
   guint input_watch=g_unix_fd_add(STDIN_FILENO,G_IO_IN|G_IO_HUP|G_IO_ERR,parent_input,NULL);
   prompt_loop=g_main_loop_new(NULL,FALSE); g_main_loop_run(prompt_loop); g_main_loop_unref(prompt_loop); prompt_loop=NULL;
   if(input_watch) g_source_remove(input_watch);
-  char *out=NULL;
-  if(!prompt_cancelled){ const char *t = gtk_editable_get_text(GTK_EDITABLE(prompt_entry)); size_t n=strlen(t); if(n<=MAX_RESPONSE) out=g_strdup(t); }
-  gtk_editable_set_text(GTK_EDITABLE(prompt_entry),"");
-  gtk_window_destroy(GTK_WINDOW(prompt_window)); prompt_window=NULL; prompt_entry=NULL; prompt_label=NULL;
+  char *out = NULL;
+  if (prompt_entry) {
+    if (!prompt_cancelled) {
+      const char *response = gtk_editable_get_text(GTK_EDITABLE(prompt_entry));
+      if (strlen(response) <= MAX_RESPONSE) out = g_strdup(response);
+    }
+    gtk_editable_set_text(GTK_EDITABLE(prompt_entry), "");
+  }
+  gtk_window_destroy(GTK_WINDOW(prompt_window));
+  prompt_window = NULL;
+  prompt_entry = NULL;
   return out;
 }
 
@@ -236,14 +328,15 @@ static int auth_flow(const char *username,const char *session_id) {
     char *message=field_string(j,"auth_message");
     free(j);
     if(info||error){
-      char *ignored=prompt(message ? message : (error ? "Authentication error" : "Authentication information"),0);
-      if(ignored){wipe(ignored,strlen(ignored));g_free(ignored);} free(message);
+      prompt(message, error ? PROMPT_ERROR : PROMPT_INFO);
+      free(message);
       if(prompt_cancelled)return 3;
       if(send_json("{\"type\":\"post_auth_message_response\"}")) return 1;
       continue;
     }
     if(!(secret||visible)){free(message);emit("error:protocol");return 1;}
-    char *ans=prompt(message ? message : (secret ? "Password" : "Authentication response"),secret);
+    char *ans=prompt(message ? message : (secret ? "Password" : "Authentication response"),
+                     secret ? PROMPT_SECRET : PROMPT_VISIBLE);
     free(message);
     if(!ans)return 3;
     char *e=json_escape(ans); wipe(ans,strlen(ans)); g_free(ans); if(!e)return 1;
@@ -272,6 +365,7 @@ int main(int argc,char **argv){
   struct rlimit z={0,0}; setrlimit(RLIMIT_CORE,&z); prctl(PR_SET_DUMPABLE,0,0,0,0); prctl(PR_SET_PDEATHSIG,SIGTERM,0,0,0);
   if(argc!=3 || !valid_id(argv[2])){emit("error:arguments");return 64;}
   gtk_init();
+  install_prompt_style();
   fd=connect_greetd(); if(fd<0){emit("error:greetd_socket");return 1;}
   int rc=auth_flow(argv[1],argv[2]);
   if(rc!=0 || parent_cancelled){

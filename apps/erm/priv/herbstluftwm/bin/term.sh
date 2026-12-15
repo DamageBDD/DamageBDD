@@ -24,6 +24,8 @@ fi
 
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 SELF="$HERE/${BASH_SOURCE[0]##*/}"
+role_focus=0
+case "$mode:${MON:-}" in focus:primary|focus:secondary) role_focus=1 ;; esac
 
 wm_environment() {
     herbstclient getenv "$1" 2>/dev/null
@@ -69,8 +71,12 @@ find_terminal() {
 
 reuse_terminal() {
     local wid=$1
-    # Runtime ensure requests must not steal focus. A hotkey focuses the
-    # existing window in place, preserving its tag and current tmux session.
+    # Role shortcuts show the client's live tag, including after a manual move.
+    if (( role_focus )); then
+        "$HERE/focus-tag.sh" "$MON" "$MATCH_TAG" "$wid"
+        return $?
+    fi
+    # Background runtime ensure requests leave keyboard focus alone.
     if [[ $mode != exec ]]; then
         if [[ $mode == focus ]]; then
             read_attribute "clients.$wid.tag" || return 69
@@ -130,6 +136,11 @@ if [[ $mode != plain ]]; then
         if reuse_terminal "$wid"; then
             exit 0
         fi
+        if (( role_focus )) && read_attribute "clients.$wid.winid"; then
+            # The terminal still exists; a failed role switch (e.g. a locked
+            # monitor) is not a request to jump elsewhere or launch a duplicate.
+            exit 1
+        fi
         # It may have closed between the snapshot and jumpto. Query again
         # under the launch lock before choosing another window or spawning.
         printf 'ERM: could not focus the existing terminal; checking again.\n' >&2
@@ -176,6 +187,7 @@ if [[ $mode != plain ]]; then
     fi
     if [[ $mode == focus ]]; then
         if ! "$HERE/focus-tag.sh" "$MON" "$MATCH_TAG"; then
+            if (( role_focus )); then exit 1; fi
             printf '%s\n' 'ERM: could not select the terminal monitor/tag; opening on the current tag.' >&2
         fi
     fi
@@ -221,8 +233,11 @@ for ((erm_try=0; erm_try<30; erm_try++)); do
         exec 9>&-
         break
     fi
-    if find_terminal >/dev/null; then
+    if wid=$(find_terminal); then
         exec 9>&-
+        if (( role_focus )); then
+            reuse_terminal "$wid"
+        fi
         break
     fi
     sleep 0.1

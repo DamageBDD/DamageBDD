@@ -584,6 +584,7 @@ check_installation(I, Platform) ->
 %% Retain extensibility for other explicitly named platform/architecture pairs.
 platform_package_format(<<"ubuntu-noble-amd64">>, Format) -> Format =:= <<"deb">>;
 platform_package_format(<<"archlinux-x86_64">>, Format) -> Format =:= <<"pkg.tar.zst">>;
+platform_package_format(<<"erm-user-archlinux-x86_64">>, Format) -> Format =:= <<"pkg.tar.zst">>;
 platform_package_format(_, _) -> true.
 
 %% Build-side operation BEFORE metadata upload/mint. Read the manifest from the

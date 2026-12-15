@@ -1,9 +1,13 @@
+import {initBitcoinL2} from "/static/js/ecai-bitcoin-l2.js?v=bitcoin-l2-v2";
 import {initExternalServices} from "/static/js/ecai-external-services.js?v=external-services-v1";
 // FOOD_RESCUE_PUBLIC_V1
 import {initFoodRescue} from "/static/js/ecai-food-rescue.js?v=food-rescue-v1";
 // PAYMENT_GUARD_PUBLIC_V1
 import {initPaymentGuard} from "/static/js/ecai-payment-guard.js?v=payment-guard-v1";
 // ENERGYFLEX_PUBLIC_V1
+import {initStellarLab} from "/static/js/ecai-stellar.js?v=stellar-v1";
+import {initSensorFusion} from "/static/js/ecai-sensor-fusion.js?v=fusion-nav-v1";
+import {initCropLab} from "/static/js/ecai-crop-lab.mjs?v=crop-v2";
 import {initEnergyFlex} from "/static/js/ecai-energyflex.js?v=energyflex-v1";
 import {initSupplyChain, isPublicSupplyChainRequest} from "/static/js/ecai-supply-chain.js?v=recovery-lab-public-v2";
 import {mountAgentWorkspace} from "/ecai/agent-assets/js/agent-workspace.js";
@@ -33,6 +37,9 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
 
   const $ = (id) => document.getElementById(id);
   const routes = [
+    {group: "Stellar research", method: "GET", path: "/ecai/stellar/info", description: "Laboratory defaults, catalogue and native index availability."},
+    {group: "Stellar research", method: "POST", path: "/ecai/stellar/run", description: "Run a bounded blind attitude and retrieval comparison.", body: {modes:["sorted","scan","native"], seed:1, trials:1}},
+    {group: "Stellar research", method: "POST", path: "/ecai/stellar/verify", description: "Replay an exported JSON receipt (replace the sample with the full receipt).", body: {evidence:{},sha256:""}},
     {group: "Public Supply Chain", method: "GET", path: "/ecai/supply-chain/public", description: "Temporary guest workspace. No sign-in; same-origin demo cookie."},
     {group: "Public Supply Chain", method: "GET", path: "/ecai/supply-chain/public/evidence", description: "Export only this guest workspace evidence."},
     {group: "Public Supply Chain", method: "POST", path: "/ecai/supply-chain/public/reset", description: "Load/reset synthetic guest scenario.", body: {"expected_revision": 0, "seed": 42, "keep_cases": true}},
@@ -188,11 +195,20 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let energyFlex = null;
   let paymentGuard = null;
   let foodRescue = null;
-  const VIEW_NAMES = { "external-services": "External services", "flight-routing": "Flight routing", "food-rescue": "Food Rescue & Recall", "payment-guard": "Agent Payment Guard", energyflex: "EnergyFlex", "supply-chain": "Applications / Supply chain / Recovery Lab", agents: "Agents", "ai-providers": "AI providers & roles", account: "Account settings", "node-settings": "Node settings", personalities: "AI personalities", evaluation: "LLM evaluation", math: "Mathematical paths", orbital: "Applications / Orbital verification", overview: "Overview", search: "Knowledge search", chat: "Conversation", indexing: "Index jobs", wikimedia: "Wikimedia", knowledge: "Knowledge & privacy", marketplace: "Marketplace", "market-maker": "Market Maker", video: "Video Studio", operations: "Operations", code: "Code learning & repair", api: "API explorer", network: "Funded indexing", compute: "Compute", keys: "API keys" };
+  const VIEW_NAMES = { "bitcoin-l2": "Bitcoin L2", "external-services": "External services", "flight-routing": "Flight routing", "food-rescue": "Food Rescue & Recall", "payment-guard": "Agent Payment Guard", energyflex: "EnergyFlex", "supply-chain": "Applications / Supply chain / Recovery Lab", agents: "Agents", "ai-providers": "AI providers & roles", account: "Account settings", "node-settings": "Node settings", personalities: "AI personalities", evaluation: "LLM evaluation", math: "Mathematical paths", orbital: "Applications / Orbital verification", overview: "Overview", search: "Knowledge search", chat: "Conversation", indexing: "Index jobs", wikimedia: "Wikimedia", knowledge: "Knowledge & privacy", marketplace: "Marketplace", "market-maker": "Market Maker", video: "Video Studio", operations: "Operations", code: "Code learning & repair", api: "API explorer", network: "Funded indexing", compute: "Compute", keys: "API keys" };
   let mathPaths = null;
   let mathKernel = null;
   let math3D = null;
   let orbital = null;
+  let stellarLab = null;
+  VIEW_NAMES["stellar-navigation"] = "Applications / Stellar navigation laboratory";
+  let sensorFusion = null;
+  VIEW_NAMES["sensor-fusion"] = "Applications / Sensor fusion & navigation";
+  let cropLab = null;
+  VIEW_NAMES["crop-circle-lab"] = "Applications / Crop Circle Intelligence";
+  VIEW_NAMES["insect-brain"] = "Applications / Insect brain";
+  let insectBrain = null, insectBrainLoad = null;
+  let insectBrainDisposed = false, insectBrainGeneration = 0, insectBrainImportAttempts = 0;
   let evaluation = null;
   let supplyChain = null;
   let personalities = null;
@@ -201,6 +217,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   let modelInternals = null;
   let llmSettings = null;
   let externalServices = null;
+  let bitcoinL2 = null;
   let agentWorkspace = null, bddRouting = null;
   const state = {
     authenticated: false, sessionMode: "anonymous", authEpoch: 0, email: "", view: "overview", jobs: [], presets: [], marketJobs: [],
@@ -672,6 +689,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     "GET /ecai/auth/session", "GET /ai/bdd/routing", "GET /ecai/chat", "POST /ecai/chat",
     "POST /ecai/search", "POST /ecai/knowledge/search", "POST /ecai/knowledge/source",
     "GET /ecai/knowledge/indexes",
+    "GET /ecai/stellar/info", "POST /ecai/stellar/run", "POST /ecai/stellar/verify",
     "GET /yelp/status", "GET /ecai/personalities"
   ]);
   function walletRequestAllowed(path, method = "GET") {
@@ -710,6 +728,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       modelInternals?.reset();
       llmSettings?.reset();
       externalServices?.reset();
+      bitcoinL2?.reset();
       agentWorkspace?.reset(); bddRouting?.reset();
       if (state.authenticated) setAuthenticated(false);
       observedToken = token;
@@ -801,6 +820,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       // A guest-to-guest session probe must not abort an in-flight public demo.
       if (wasAuthenticated) supplyChain?.reset();
       window.EcaiComputeSettings?.clear();
+      window.EcaiAccountCompute?.clear();
       window.EcaiOllamaKeys?.clear();
       put("codeReviewDetail", "Select a validated repair from the review queue.");
       put("codeReviewDiff", "No patch selected.");
@@ -871,7 +891,10 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       evaluation?.accessChanged(); supplyChain?.accessChanged();
       if (state.view === "evaluation" && managedSession()) await evaluation?.refresh();
       if (state.view === "supply-chain") await supplyChain?.refresh();
-      if (state.view === "compute" && managedSession()) await window.EcaiComputeSettings?.refresh();
+      if (state.view === "compute" && managedSession()) {
+        await window.EcaiAccountCompute?.refresh();
+        await window.EcaiComputeSettings?.refresh();
+      }
       if (state.view === "keys" && managedSession()) await window.EcaiOllamaKeys?.refresh();
       const result = await request("/ecai/index-jobs/status", { ignoreAuth: true });
       state.services.queue = "online";
@@ -883,6 +906,56 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       put("consoleAuthStatus", showError(error));
       return false;
     }
+  }
+  function insectBrainStatus(message, retry = false) {
+    const panel = $("insectBrain");
+    if (!panel) return;
+    const card = element("div", "surface panel-pad ib-module-loading");
+    const title = element("h1", "", "Insect brain"); title.id = "ibTitle";
+    const status = element("p", "muted", message); status.setAttribute("role", "status");
+    card.append(title, status);
+    if (retry) {
+      const button = element("button", "button button-primary", "Retry loading");
+      button.type = "button"; button.addEventListener("click", () => { void ensureInsectBrain(); });
+      card.append(button);
+    }
+    panel.replaceChildren(card);
+  }
+  async function ensureInsectBrain() {
+    if (insectBrainDisposed || state.view !== "insect-brain" || document.hidden) return null;
+    if (insectBrain) { insectBrain.setVisible(true); return insectBrain; }
+    if (insectBrainLoad) return insectBrainLoad;
+    const panel = $("insectBrain");
+    if (!panel) return null;
+    const generation = ++insectBrainGeneration;
+    const attempt = insectBrainImportAttempts++;
+    panel.setAttribute("aria-busy", "true");
+    insectBrainStatus("Loading the insect-brain workspace…");
+    insectBrainLoad = (async () => {
+      try {
+        // Only this panel loads the renderer and anatomical data. A failed
+        // module fetch gets a new URL on retry instead of a cached rejection.
+        const module = await import(`/static/js/ecai-insect-brain.js?v=insect-v1${attempt ? `&retry=${attempt}` : ""}`);
+        if (insectBrainDisposed || generation !== insectBrainGeneration || state.view !== "insect-brain" || document.hidden) return null;
+        const controller = await module.initInsectBrain({root: panel});
+        if (insectBrainDisposed || generation !== insectBrainGeneration) { controller?.dispose(); return null; }
+        insectBrain = controller;
+        insectBrain?.setVisible(state.view === "insect-brain" && !document.hidden);
+        return insectBrain;
+      } catch (_error) {
+        if (!insectBrainDisposed && generation === insectBrainGeneration) {
+          insectBrainStatus("The insect-brain workspace could not be loaded. Check your connection and retry.", true);
+        }
+        return null;
+      } finally {
+        if (generation === insectBrainGeneration) { insectBrainLoad = null; panel.removeAttribute("aria-busy"); }
+      }
+    })();
+    return insectBrainLoad;
+  }
+  function disposeInsectBrain() {
+    insectBrainDisposed = true; insectBrainGeneration++;
+    insectBrain?.dispose(); insectBrain = null; insectBrainLoad = null;
   }
   function navigate(view) {
     const codeSection = view === "code/model-internals" ? "model-internals" : "pipeline";
@@ -910,6 +983,9 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1;
     }
     energyFlex?.setVisible(view === "energyflex");
+    stellarLab?.setVisible(view === "stellar-navigation");
+    sensorFusion?.setVisible(view === "sensor-fusion");
+    cropLab?.setVisible(view === "crop-circle-lab");
     paymentGuard?.setVisible(view === "payment-guard");
     foodRescue?.setVisible(view === "food-rescue");
     put("viewBreadcrumb", internalsVisible ? "Code learning & repair / Model Internals" : VIEW_NAMES[view]);
@@ -918,6 +994,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     modelInternals?.setVisible(internalsVisible);
     llmSettings?.setVisible(view === "ai-providers");
     externalServices?.setVisible(view === "external-services");
+    bitcoinL2?.setVisible(view === "bitcoin-l2");
     void agentWorkspace?.setVisible(view === "agents");
     if (view === "ai-providers") void bddRouting?.refresh();
     closeNav();
@@ -927,6 +1004,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     mathKernel?.setVisible(view === "math");
     math3D?.setVisible(view === "math");
     orbital?.setVisible(view === "orbital");
+    if (view === "insect-brain") void ensureInsectBrain(); else insectBrain?.setVisible(false);
     evaluation?.setVisible(view === "evaluation");
     supplyChain?.setVisible(view === "supply-chain");
     personalities?.setVisible(view === "personalities");
@@ -2933,6 +3011,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   function showCodeAdminNavigation() {
     $("llmSettingsNav").hidden = !(state.authenticated && (state.nodeAdmin || state.codeAdmin));
     $("externalServicesNav").hidden = !(managedSession() && state.nodeAdmin);
+    $("bitcoinL2Nav").hidden = !(managedSession() && state.nodeAdmin);
     $("codeAdminNav").hidden = !(state.authenticated && (state.nodeAdmin || state.codeAdmin));
     $("indexPoolNav").hidden = !(state.authenticated && state.nodeAdmin);
     window.EcaiIndexPool?.setSession(state.authenticated, state.nodeAdmin);
@@ -2940,6 +3019,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     modelInternals?.accessChanged();
     llmSettings?.accessChanged();
     externalServices?.accessChanged();
+    bitcoinL2?.accessChanged();
   }
   function setCodeActionsEnabled(allowed) {
     for (const id of ["codeLearn", "codeScan", "codeIntegrate", "codeProposeSubmit", "codeSettingsSave",
@@ -3657,6 +3737,13 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
 
   async function refreshView() {
+    if (state.view === "crop-circle-lab") { cropLab?.refresh(); return; }
+    // Public local simulation: no session gate, device command or server mutation.
+    if (state.view === "stellar-navigation") { await stellarLab?.refresh(); return; }
+    if (state.view === "sensor-fusion") { sensorFusion?.refresh(); return; }
+    // Public local demonstration: no session gate or server mutation.
+    if (state.view === "insect-brain") { await ensureInsectBrain(); return; }
+    if (state.view === "bitcoin-l2") { await bitcoinL2?.refresh(); return; }
     // ECAI EXTERNAL SERVICES REFRESH v1
     if (state.view === "external-services") {
       if (!(managedSession() && state.nodeAdmin)) {
@@ -3696,7 +3783,12 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       case "evaluation": await evaluation?.refresh(); break;
       case "supply-chain": await supplyChain?.refresh(); break;
       case "personalities": await personalities?.refresh(); break;
-      case "compute": if (managedSession()) await window.EcaiComputeSettings?.refresh(); else window.EcaiComputeSettings?.clear(); break;
+      case "compute":
+        if (managedSession()) {
+          await window.EcaiAccountCompute?.refresh();
+          await window.EcaiComputeSettings?.refresh();
+        } else { window.EcaiAccountCompute?.clear(); window.EcaiComputeSettings?.clear(); }
+        break;
       case "keys": if (managedSession()) await window.EcaiOllamaKeys?.refresh(); else window.EcaiOllamaKeys?.clear(); break;
       case "code": if (state.codeSection === "model-internals") await modelInternals?.refresh(); else await refreshCode(); break;
       case "marketplace": await refreshMarket(); break;
@@ -3864,7 +3956,20 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     $("apiRequestForm").addEventListener("submit", apiExplorerRequest);
     $("apiCopyResponse").addEventListener("click", copyResponse);
     window.addEventListener("hashchange", () => navigate(location.hash.slice(1)));
+    window.addEventListener("pagehide", disposeInsectBrain);
+    window.addEventListener("pagehide", () => cropLab?.setVisible(false));
+    window.addEventListener("pageshow", () => cropLab?.setVisible(state.view === "crop-circle-lab"));
+    window.addEventListener("pagehide", () => stellarLab?.setVisible(false));
+    window.addEventListener("pageshow", () => stellarLab?.setVisible(state.view === "stellar-navigation"));
+    window.addEventListener("pagehide", () => sensorFusion?.setVisible(false));
+    window.addEventListener("pageshow", () => sensorFusion?.setVisible(state.view === "sensor-fusion"));
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) { insectBrainDisposed = false; if (state.view === "insect-brain") void ensureInsectBrain(); }
+    });
     window.addEventListener("beforeunload", () => {
+      cropLab?.dispose();
+      stellarLab?.dispose();
+      sensorFusion?.dispose();
       foodRescue?.dispose();
       paymentGuard?.dispose();
       energyFlex?.dispose();
@@ -3873,17 +3978,22 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       clearInterval(state.telemetryPoller); clearInterval(state.clockTicker);
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) { stopStream(); return; }
+      if (document.hidden) { insectBrain?.setVisible(false); stopStream(); return; }
+      if (state.view === "insect-brain") void ensureInsectBrain();
       if (state.authenticated && ["overview", "indexing", "code"].includes(state.view)) task(refreshView);
     });
   }
   function init() {
     if (!$("ecaiConsole")) return;
+    stellarLab = initStellarLab();
+    sensorFusion = initSensorFusion();
+    cropLab = initCropLab();
     foodRescue = initFoodRescue();
     paymentGuard = initPaymentGuard();
     energyFlex = initEnergyFlex();
     window.EcaiIndexPool?.init({request, toast, openLogin, currentToken});
     window.EcaiComputeSettings?.init({request, toast, openLogin, currentToken});
+    window.EcaiAccountCompute?.init({request, toast, openLogin, currentToken});
     window.EcaiOllamaKeys?.init({request, toast, openLogin, currentToken});
     personalities = initPersonalities({request, currentToken, managedSession, openLogin});
     supplyChain = initSupplyChain({request, currentToken, managedSession, openLogin});
@@ -3898,6 +4008,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     bddRouting = mountBddRouting(document.querySelector('#providerBddRouting [data-bdd-routing]'), {request});
     document.addEventListener('damage:bdd-routing-changed', () => { void llmSettings?.refresh(); });
     externalServices = initExternalServices({request, canManage: () => managedSession() && state.nodeAdmin});
+    bitcoinL2 = initBitcoinL2({request, canManage: () => managedSession() && state.nodeAdmin});
     llmSettings = initLlmSettings({request, canManage: () => managedSession() && (state.nodeAdmin || state.codeAdmin)});
     modelInternals = initModelInternals({request, canManage: () => managedSession() && (state.nodeAdmin || state.codeAdmin)});
     const codeTabs = [...document.querySelectorAll("[data-code-section]")];

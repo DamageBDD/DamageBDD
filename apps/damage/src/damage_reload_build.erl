@@ -5,7 +5,17 @@
 
 snapshot(Cfg) ->
     Paths = lists:usort(lists:append([walk(D, Cfg) || D <- maps:get(watch_dirs, Cfg)])),
-    [{P, fingerprint(P)} || P <- Paths].
+    lists:sort([{P, fingerprint(P)} || P <- Paths] ++
+        [{P, optional_fingerprint(P)} || P <- maps:get(watch_files, Cfg, [])]).
+
+optional_fingerprint(P) ->
+    case file:read_link_info(P) of
+        {ok, #file_info{type = regular}} -> fingerprint(P);
+        {error, enoent} -> missing;
+        {ok, #file_info{type = symlink}} -> error({symlink_build_input, P});
+        {ok, _} -> error({invalid_build_input, P});
+        {error, Why} -> error({build_input_stat_failed, P, Why})
+    end.
 
 walk(Dir, Cfg) ->
     %% Fail closed on unreadable/replaced roots; do not silently return an empty tree.
@@ -49,7 +59,11 @@ interesting(P0, Cfg) ->
         maps:get(watch_dirs, Cfg)
     ),
     NotGenerated = Base =/= "damage_build_info",
-    InScope andalso NotGenerated andalso (Ext =:= ".erl" orelse Ext =:= ".hrl").
+    AppResource = maps:get(mode, Cfg) =:= rebar andalso
+        lists:suffix(".app.src", filename:basename(P)),
+    lists:member(P, maps:get(watch_files, Cfg, [])) orelse
+        (InScope andalso NotGenerated andalso
+            (Ext =:= ".erl" orelse Ext =:= ".hrl" orelse AppResource)).
 
 fingerprint(P) ->
     {ok, B} = file:read_file(P),
@@ -355,15 +369,46 @@ validate_object(Cfg, {M, _, B}) ->
         rebar ->
             ok
     end,
+    case current_native(M) orelse beam_native(M, B) of
+        true -> error({restart_required, M, native_module});
+        false -> ok
+    end.
+
+beam_native(M, B) ->
     {ok, {M, Chunks}} = beam_lib:chunks(B, [attributes, imports]),
     Imports = proplists:get_value(imports, Chunks, []),
     Attrs = proplists:get_value(attributes, Chunks, []),
     %% on_load is additionally rejected by prepare_loading. Native changes need
     %% an explicit restart/upgrade, not an automatic development fallback.
-    case lists:member({erlang, load_nif, 2}, Imports) orelse lists:keymember(nifs, 1, Attrs) of
-        true -> error({restart_required, M, native_module});
-        false -> ok
+    lists:member({erlang, load_nif, 2}, Imports) orelse lists:keymember(nifs, 1, Attrs).
+
+current_native(M) ->
+    case code:is_loaded(M) of
+        false -> false;
+        _ ->
+            %% Taints tracks loaded dynamic NIFs even if an existing file was
+            %% replaced, or the current module was loaded from memory. Inspect
+            %% readable current objects too, but only when their executable
+            %% digest matches the live module: get_object_code searches disk.
+            lists:member(M, erlang:system_info(taints)) orelse
+                lists:keymember(nifs, 1, M:module_info(attributes)) orelse
+                readable_current_native(M)
     end.
+
+readable_current_native(M) ->
+    Hash = M:module_info(md5),
+    Loaded = case code:which(M) of
+        Path when is_list(Path) ->
+            case file:read_file(Path) of {ok, B} -> [B]; _ -> [] end;
+        _ -> []
+    end,
+    Search = case code:get_object_code(M) of
+        {M, Beam, _} -> [Beam];
+        error -> []
+    end,
+    lists:any(fun(Bin) ->
+        beam_lib:md5(Bin) =:= {ok, {M, Hash}} andalso beam_native(M, Bin)
+    end, Loaded ++ Search).
 
 publish_objects([]) ->
     {ok, []};

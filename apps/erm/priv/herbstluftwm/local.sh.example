@@ -12,6 +12,7 @@
 # ERM_TERM_FONT='Hack:pixelsize=15'
 # ERM_TERM_FONT_SIZE=15      # xterm fallback font size
 # ERM_HLWM_DISPLAY_PROFILE=auto  # auto | cerebrus | keep
+# ERM_HLWM_SECONDARY_OUTPUT=DP-5 # connector for the F11 / term0 system workspace
 # Auto uses the supplied four-screen layout only when all outputs/modes and a
 # Hotlotus pointer are detected. keep preserves RandR layout but maps input.
 # ERM_HOTLOTUS_OUTPUT=HDMI-0

@@ -19,12 +19,17 @@
   <link rel="stylesheet" href="/static/css/ecai-math-kernel.css?v=elliptic-kernel-v1">
   <link rel="stylesheet" href="/static/css/ecai-math-3d.css?v=geometry-lab-v1">
   <link rel="stylesheet" href="/static/css/ecai-orbital.css?v=otv001-v1">
+  <link rel="stylesheet" href="/static/css/ecai-crop.css?v=crop-v2">
+  <link rel="stylesheet" href="/static/css/ecai-insect-brain.css?v=insect-v1">
+  <link rel="stylesheet" href="/static/css/ecai-sensor-fusion.css?v=fusion-nav-v1">
+  <link rel="stylesheet" href="/static/css/ecai-stellar.css?v=stellar-v1">
   <link rel="stylesheet" href="/static/css/ecai-video.css?theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-market-maker.css?theme=semantic-v2">
   <link rel="stylesheet" href="/ecai/auth-assets/css/auth.css">
   <link rel="stylesheet" href="/static/css/ecai-auth.css?v=auth-colours-v1&theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-quick-index.css?v=quick-index-v2&index-mint=index-mint-v1&theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-index-pool.css?theme=semantic-v2">
+  <link rel="stylesheet" href="/static/css/ecai-account-compute.css?v=account-compute-v3">
   <link rel="stylesheet" href="/static/css/ecai-compute-settings.css?v=compute-only-v1&theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-keys.css?theme=semantic-v2">
   <link rel="stylesheet" href="/static/css/ecai-index-mint-settings.css?v=index-mint-settings-v1&theme=semantic-v2">
@@ -40,6 +45,7 @@
   <link rel="stylesheet" href="/static/css/ecai-food-rescue.css?v=food-rescue-v1">
   <link rel="stylesheet" href="/static/css/ecai-flight-routing.css?v=flight-v3">
   <link rel="stylesheet" href="/static/css/ecai-external-services.css?v=external-services-v1">
+  <link rel="stylesheet" href="/static/css/ecai-bitcoin-l2.css?v=bitcoin-l2-v2">
 </head>
 <body>
   <div class="console-shell" id="ecaiConsole" data-node-version="{{node_version}}">
@@ -77,6 +83,10 @@
           </div>
           <div class="sidebar-group" role="group" aria-labelledby="navApplicationsLabel">
             <div class="sidebar-label" id="navApplicationsLabel">APPLICATIONS</div>
+            <button type="button" data-view="stellar-navigation" class="nav-link"><span class="nav-icon" aria-hidden="true">✧</span>Stellar navigation <small>Lab</small></button>
+            <button type="button" data-view="sensor-fusion" class="nav-link"><span class="nav-icon" aria-hidden="true">⌖</span>Sensor fusion &amp; navigation <small>Demo</small></button>
+            <button type="button" data-view="crop-circle-lab" class="nav-link"><span class="nav-icon" aria-hidden="true">◉</span>Crop Circle Intelligence <small>Lab</small></button>
+            <button type="button" data-view="insect-brain" class="nav-link"><span class="nav-icon" aria-hidden="true">⌘</span>Insect brain <small>Demo</small></button>
             <button type="button" data-view="flight-routing" class="nav-link"><span class="nav-icon" aria-hidden="true">✈</span>Flight routing</button>
             <a href="/flow" class="nav-link" id="ecaiFlowNav"><span class="nav-icon" aria-hidden="true">↗</span>ECAI Flow <small>Sandbox</small></a>
             <button type="button" data-view="food-rescue" class="nav-link"><span class="nav-icon" aria-hidden="true">♧</span>Food Rescue &amp; Recall</button>
@@ -105,6 +115,7 @@
             <button type="button" data-view="keys" class="nav-link"><span class="nav-icon" aria-hidden="true">⌑</span>API keys</button>
             <button type="button" class="nav-link" data-view="ai-providers" id="llmSettingsNav" hidden><span class="nav-icon" aria-hidden="true">⌘</span>AI providers &amp; roles</button>
             <button type="button" class="nav-link" data-view="external-services" id="externalServicesNav" hidden><span class="nav-icon" aria-hidden="true">↗</span>External services</button>
+            <button type="button" class="nav-link" data-view="bitcoin-l2" id="bitcoinL2Nav" hidden><span class="nav-icon" aria-hidden="true">₿</span>Bitcoin L2</button>
             <button type="button" class="nav-link" data-view="node-settings"><span class="nav-icon" aria-hidden="true">▣</span>Node settings</button>
           </div>
           <button type="button" class="node-mark" data-settings-go="node-settings" aria-label="Open node settings"><span class="node-dot" id="sidebarStatusDot" aria-hidden="true"></span><span id="sidebarNodeState" role="status" aria-live="polite" aria-atomic="true">Node not checked</span><span class="node-version">{{node_version}}</span></button>
@@ -1020,6 +1031,10 @@
         {{{personalities_panel}}}
 
         {{{math_paths_panel}}}
+        <section class="view stellar-root" data-panel="stellar-navigation" id="stellarLab" aria-labelledby="stellarTitle" hidden></section>
+        <section class="view sf-root" data-panel="sensor-fusion" id="sensorFusion" aria-labelledby="sfTitle" hidden></section>
+        <section class="view cc-root" data-panel="crop-circle-lab" id="cropLab" aria-labelledby="ccTitle" hidden></section>
+        <section class="view ib-view" data-panel="insect-brain" id="insectBrain" aria-labelledby="ibTitle" hidden></section>
         <!-- OTV-001 lives inside the existing ECAI control plane. Synthetic, public, no API calls. -->
         <section class="view otv-view" data-panel="orbital" id="otvChallenge" aria-labelledby="otvTitle" hidden>
           <div class="otv-hero">
@@ -1209,7 +1224,7 @@
               <div class="settings-links">
                 <button type="button" class="settings-link" data-settings-go="keys" data-settings-managed disabled><strong>API keys</strong><small>Create, rotate and revoke account-scoped API keys.</small></button>
                 <button type="button" class="settings-link" data-settings-go="knowledge" data-settings-managed disabled><strong>Knowledge &amp; privacy</strong><small>Open your private corpus tools and access controls.</small></button>
-                <button type="button" class="settings-link" data-settings-go="compute" data-settings-managed disabled><strong>Compute</strong><small>Cloud connections, budgets and reservations for your account.</small></button>
+                <button type="button" class="settings-link" data-settings-go="compute" data-settings-managed disabled><strong>Compute</strong><small>Node compute, account connectors, DAMAGE metering and cloud reservations.</small></button>
                 <button type="button" class="settings-link" data-settings-action="mint" data-settings-managed disabled><strong>Mint preferences</strong><small>Open fee allowances and review requests within Index jobs.</small></button>
               </div>
             </section>
@@ -1299,6 +1314,29 @@
 </section>
 
       
+<!-- ECAI BITCOIN L2 v2: live read-only node status -->
+<section id="bitcoinL2" class="view btc-l2" data-panel="bitcoin-l2" data-ecai-managed aria-labelledby="btcL2Title" hidden>
+  <header class="btc-l2-heading"><div><p class="btc-l2-kicker">SETTINGS / NODE CONNECTIVITY</p><h1 id="btcL2Title">Bitcoin L2</h1><p>Signed block transport over local Ethernet. Bitcoin Core remains the consensus authority.</p></div><button type="button" id="btcL2Refresh" class="btn">Refresh status</button></header>
+  <p id="btcL2Notice" role="status" aria-live="polite">A node-administrator session is required.</p>
+  <div class="btc-l2-stats">
+    <article><span>TRANSPORT</span><strong id="btcL2State">—</strong><small id="btcL2LinkSummary">No status</small></article>
+    <article><span>BITCOIN CORE</span><strong id="btcL2Height">—</strong><small id="btcL2CoreSummary">Validated active-chain height</small></article>
+    <article><span>REGISTERED PEERS</span><strong id="btcL2Peers">—</strong><small id="btcL2PeerSummary">Signed status observations</small></article>
+    <article><span>BLOCKS SUBMITTED</span><strong id="btcL2Submitted">—</strong><small id="btcL2Bytes">Since daemon start</small></article>
+  </div>
+  <div class="btc-l2-grid">
+    <article class="btc-l2-card"><h2>Node &amp; interface</h2><dl id="btcL2Identity"></dl><button type="button" id="btcL2Copy" class="btn" disabled>Copy registration card</button><p class="btc-l2-muted">Exchange the card through a trusted channel. Registration is pinned by MAC and Ed25519 key.</p></article>
+    <article class="btc-l2-card"><h2>Bitcoin chain</h2><dl id="btcL2Chain"></dl><label for="btcL2Progress">Local height relative to highest recently reported peer height</label><progress id="btcL2Progress" max="1" value="0" hidden></progress><p id="btcL2ProgressText" class="btc-l2-muted">No current comparison.</p><p class="btc-l2-muted">Peer reports are signed, not proof of the global chain tip. A submitted block need not be on the active chain.</p></article>
+  </div>
+  <article class="btc-l2-card"><h2>Registered transport peers</h2><div class="btc-l2-table-wrap"><table><thead><tr><th scope="col">Node / MAC</th><th scope="col">Last signed status</th><th scope="col">Reported height</th><th scope="col">Sync round</th><th scope="col">Submitted</th></tr></thead><tbody id="btcL2PeerRows"></tbody></table></div><p id="btcL2Empty" class="btc-l2-muted">No status available.</p></article>
+  <article class="btc-l2-card"><h2>Operator setup</h2><p>The package creates a persistent identity and enables its systemd unit. It waits for explicit interface, network, RPC and peer configuration. The dashboard cannot change host networking or credentials.</p><pre>sudo ecai-bitcoin-l2 configure --interface enp3s0 --realm SHARED_32_HEX --network regtest
+sudo ecai-bitcoin-l2 rpc-auth
+# Install the printed RPC settings in Bitcoin Core, then restart Core.
+ecai-bitcoin-l2 identity &gt; node.json
+sudo ecai-bitcoin-l2 register-peer trusted-peer.json
+systemctl status ecai-bitcoin-l2</pre><p class="btc-l2-muted">Experimental companion EtherType 0x88B6; no public-internet requirement between directly connected peers. No automatic trust or global tip guarantee.</p></article>
+</section>
+
 <!-- ECAI EXTERNAL SERVICES v1 -->
 <section id="externalServices" class="view ees-root" data-panel="external-services" data-ecai-managed aria-labelledby="eesTitle" hidden>
   <header class="ees-heading"><div><div class="ees-eyebrow">SETTINGS / NODE CONFIGURATION</div><h1 id="eesTitle">External services<span>.</span></h1><p>Connect once. Keep credentials on the server.</p></div><span class="ees-badge">NODE ADMINISTRATOR</span></header>
@@ -1346,10 +1384,11 @@
   <script type="module" src="/static/js/ecai-quick-index.js?v=quick-index-v2&index-mint=index-mint-v1"></script>
   <script type="module" src="/static/js/ecai-index-pool.js"></script>
   <script type="module" src="/static/js/ecai-aws-setup.js?v=automatic-aws-v1-runtime-v1"></script>
+  <script type="module" src="/static/js/ecai-account-compute.js?v=account-compute-v3"></script>
   <script type="module" src="/static/js/ecai-compute-settings.js?v=compute-only-v1&aws-setup=automatic-aws-v1"></script>
   <script type="module" src="/static/js/ecai-keys.js"></script>
   <script type="module" src="/static/js/ecai-index-mint-settings.js?v=index-mint-settings-v1"></script>
-  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3"></script>
+  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2&account-compute=account-compute-v3&bitcoin-l2=bitcoin-l2-v2&stellar=stellar-v1"></script>
   <script type="module" src="/static/js/ecai-flight-routing.js?v=flight-v3"></script>
 </body>
 </html>

@@ -34,7 +34,7 @@ test('same selected-index semantics as Knowledge Search', () => {
 });
 
 test('scoped retrieval preserves configured LLM routing', () => {
-  assert.match(chatErl, /case call_model\(Host, Port, Model, RequestSystemPrompt, Prompt\) of/);
+  assert.match(chatErl, /case call_model\(Host, Port, Model, RequestSystemPrompt, Prompt, Compute\) of/);
   assert.match(chatErl, /case ecai_llm_settings:route_chat\(\) of/);
   assert.match(chatErl, /ecai_knowledge:context\(Principal, RetrievalQuery, TopK,/);
 });

@@ -194,11 +194,11 @@ with_wx(Fun) ->
         false ->
             {error, no_gui};
         true ->
-            WX = wx:new(),
+            _ = wx:new(),
             try
                 Fun()
             after
-                erm_otp_compat:catch_value(fun() -> wx:destroy(WX) end)
+                erm_otp_compat:catch_value(fun() -> erm_otp_compat:destroy_wx() end)
             end
     end.
 

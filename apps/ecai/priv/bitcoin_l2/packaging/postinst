@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    systemd-sysusers ecai-bitcoin-l2.conf
+    systemd-tmpfiles --create ecai-bitcoin-l2.conf
+    /usr/bin/ecai-bitcoin-l2 init-config
+    if [ -z "${2:-}" ]; then
+        deb-systemd-helper enable ecai-bitcoin-l2.service >/dev/null
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -z "${2:-}" ]; then
+            deb-systemd-invoke start ecai-bitcoin-l2.service
+        elif systemctl is-active --quiet ecai-bitcoin-l2.service; then
+            deb-systemd-invoke restart ecai-bitcoin-l2.service
+        fi
+    fi
+fi

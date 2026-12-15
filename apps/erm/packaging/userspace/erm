@@ -1,0 +1,131 @@
+#!/bin/sh
+# Small local entrypoint. The Erlang CLI owns the fixed app catalog and talks
+# to the existing desktop service; opening an app never starts another desktop.
+set -eu
+
+# Resolve the release through package symlinks, retaining the invoked alias.
+invoked=${0##*/}
+usage() {
+    cat <<'EOF'
+Usage: erm [command]
+       erm <app>
+       erm open <app>
+
+Commands:
+  apps                  List available ERM apps
+  open <app>            Open an app in the running desktop service
+  shell [--reconnect]   Attach to the service's Erlang console
+  start                 Start ERM in the current graphical session
+  status                Show the user service status
+  stop                  Stop the user service
+  logs                  Show recent console logs
+  check                 Check the desktop release and session
+  credentials           Configure credentials
+  help                  Show this help
+
+erm-shell [--reconnect] is an alias for erm shell.
+EOF
+}
+if [ "$invoked" = erm-shell ]; then
+    case "${1-}" in help|-h|--help) ;; *) set -- shell "$@" ;; esac
+fi
+[ "$#" -gt 0 ] || set -- help
+action=$1
+case "$action" in
+    help|-h|--help)
+        [ "$#" -eq 1 ] || { usage >&2; exit 64; }
+        usage; exit 0 ;;
+    shell)
+        case "$#:${2-}" in
+            1:|2:--reconnect) ;;
+            *) usage >&2; exit 64 ;;
+        esac ;;
+    apps|start|status|stop|logs|check|credentials)
+        [ "$#" -eq 1 ] || { usage >&2; exit 64; } ;;
+    open)
+        [ "$#" -eq 2 ] && [ -n "$2" ] || { usage >&2; exit 64; } ;;
+    *)
+        [ "$#" -eq 1 ] && [ -n "$action" ] || { usage >&2; exit 64; }
+        set -- open "$action"
+        action=open ;;
+esac
+
+# Never inherit administrator/Damage VM startup arguments into a CLI VM or
+# into the same-release helper. No expression, cookie or node name is accepted.
+unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_EPMD_ADDRESS ERL_EPMD_PORT ERL_INETRC
+# erlexec also accepts ERL_OTP<number>_FLAGS for its OTP major version.
+# Enumerate validated names only; never evaluate or print environment values.
+erm_version_flags=$(env | sed -n 's/^\(ERL_OTP[0-9][0-9]*_FLAGS\)=.*/\1/p')
+for erm_flag in $erm_version_flags; do unset "$erm_flag"; done
+
+need_service_tools() {
+    command -v timeout >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 || {
+        echo 'ERM service control requires timeout and systemctl.' >&2
+        exit 69
+    }
+}
+case "$action" in
+    status)
+        need_service_tools
+        exec timeout -k 2s 15s systemctl --user --no-pager status erm-user.service ;;
+    stop)
+        need_service_tools
+        exec timeout -k 2s 15s systemctl --user stop erm-user.service ;;
+esac
+
+script=$(readlink -f -- "$0") || {
+    echo 'Cannot resolve the ERM launcher.' >&2; exit 66;
+}
+root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+metadata="$root/releases/start_erl.data"
+[ -r "$metadata" ] || { echo 'Missing releases/start_erl.data in the ERM release.' >&2; exit 66; }
+erts= vsn= rest=
+# relx may omit the final newline. Each value must be a single safe path
+# component; in particular ".", ".." and separators cannot leave the release.
+IFS=' ' read -r erts vsn rest < "$metadata" || true
+for component in "$erts" "$vsn"; do
+    case "$component" in
+        ''|.|..|*[!A-Za-z0-9._+-]*)
+            echo 'Invalid releases/start_erl.data in the ERM release.' >&2; exit 65 ;;
+    esac
+done
+[ -z "$rest" ] || { echo 'Invalid releases/start_erl.data in the ERM release.' >&2; exit 65; }
+rel="$root/releases/$vsn"
+BINDIR="$root/erts-$erts/bin"
+[ -f "$rel/start.boot" ] && [ -x "$BINDIR/erlexec" ] || {
+    echo 'Incomplete ERM userspace release: bundled ERTS and release boot are required.' >&2
+    exit 66
+}
+case "$action" in
+    shell|logs|check|credentials)
+        [ -x "$root/bin/erm-user" ] || { echo 'The same-release erm-user helper is missing.' >&2; exit 66; }
+        exec "$root/bin/erm-user" "$@" ;;
+    start)
+        [ -x "$root/bin/erm-session" ] || { echo 'The same-release erm-session helper is missing.' >&2; exit 66; }
+        need_service_tools
+        if "$root/bin/erm-session" start; then :; else
+            result=$?
+            echo 'ERM session startup failed; run erm check for details.' >&2
+            exit "$result"
+        fi
+        if timeout -k 2s 15s systemctl --user is-active --quiet erm-user.service; then
+            echo 'ERM user service is running.'
+            exit 0
+        fi
+        echo 'ERM is not running. Start it from an authenticated graphical session; run erm check for details.' >&2
+        exit 69 ;;
+esac
+
+[ -f "$rel/desktop_clean.boot" ] || {
+    echo 'The ERM desktop_clean boot is missing; rebuild or reinstall this release.' >&2
+    exit 66
+}
+ERM_USER_DESKTOP_PATH=${PATH-}
+ROOTDIR=$root
+EMU=beam
+PROGNAME=erl
+export ERM_USER_DESKTOP_PATH ROOTDIR BINDIR EMU PROGNAME
+exec "$BINDIR/erlexec" -boot "$rel/desktop_clean" \
+    -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
+    -mode interactive -pa "$root"/lib/*/ebin -noshell -noinput \
+    -start_epmd false -run erm_cli main -extra "$@"

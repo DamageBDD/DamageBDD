@@ -12,6 +12,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,8 @@ import signal
 import stat
 import socket
 import ssl
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -33,6 +36,9 @@ MAX_BYTES = 8 * 1024 * 1024
 MAX_PIXELS = 16_000_000
 MAX_CACHE_FILES = 256
 MAX_CACHE_BYTES = 256 * 1024 * 1024
+MAX_VIDEO_BYTES = 32 * 1024 * 1024
+MAX_VIDEO_SECONDS = 180
+VIDEO_TYPES = {"video/mp4": ".mp4", "video/webm": ".webm"}
 if Image is not None:
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -93,39 +99,44 @@ class PinnedHTTPS(http.client.HTTPSConnection):
             raise
 
 
-def fetch(url: str, hosts: list[str]) -> bytes:
+def fetch(url: str, hosts: list[str], *, video_mime: str | None = None,
+          max_bytes: int | None = None) -> bytes:
+    limit = max_bytes if max_bytes is not None else MAX_BYTES
+    kind = "video" if video_mime else "image"
     host, path = checked_url(url, hosts)
     conn = PinnedHTTPS(host, public_addresses(host)[0])
     end = time.monotonic() + 20
     try:
-        conn.request("GET", path, headers={"User-Agent": "ERM-Lens/0.1",
-                     "Accept": "image/png,image/jpeg,image/webp,image/avif,image/gif",
+        conn.request("GET", path, headers={"User-Agent": "ERM-Lens/0.2",
+                     "Accept": video_mime or "image/png,image/jpeg,image/webp,image/avif,image/gif",
                      "Accept-Encoding": "identity"})
         response = conn.getresponse()
         if response.status != 200:
-            raise ValueError("image_http_status_" + str(response.status))
+            raise ValueError(kind + "_http_status_" + str(response.status))
         if response.getheader("Content-Encoding", "identity").lower() != "identity":
             raise ValueError("encoded_body_not_supported")
         length = response.getheader("Content-Length")
-        if length and (not length.isascii() or not length.isdigit() or len(length) > 10 or int(length) > MAX_BYTES):
-            raise ValueError("image_too_large")
+        if length and (not length.isascii() or not length.isdigit() or len(length) > 10 or int(length) > limit):
+            raise ValueError(kind + "_too_large")
         mime = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-        if mime not in {"image/png", "image/jpeg", "image/webp", "image/avif", "image/gif", "image/apng"}:
+        allowed_mimes = ({video_mime, "application/octet-stream"} if video_mime else
+                         {"image/png", "image/jpeg", "image/webp", "image/avif", "image/gif", "image/apng"})
+        if mime not in allowed_mimes:
             raise ValueError("unsupported_media_type")
         chunks: list[bytes] = []
         total = 0
         while True:
             if time.monotonic() > end:
                 raise TimeoutError("image_deadline")
-            chunk = response.read(min(65536, MAX_BYTES + 1 - total))
+            chunk = response.read(min(65536, limit + 1 - total))
             if not chunk:
                 break
             total += len(chunk)
-            if total > MAX_BYTES:
-                raise ValueError("image_too_large")
+            if total > limit:
+                raise ValueError(kind + "_too_large")
             chunks.append(chunk)
         if length is not None and total != int(length):
-            raise ValueError("truncated_image_body")
+            raise ValueError("truncated_" + kind + "_body")
         return b"".join(chunks)
     finally:
         conn.close()
@@ -164,9 +175,9 @@ def normalize(data: bytes, expected_hash: str = "") -> bytes:
 
 def trim_cache(root: Path, keep: Path) -> None:
     files = []
-    for p in root.glob("*.png"):
+    for p in root.iterdir():
         try:
-            if re.fullmatch(r"[0-9a-f]{64}\.png", p.name):
+            if re.fullmatch(r"[0-9a-f]{64}\.(png|mp4|webm)", p.name):
                 st = p.lstat()
                 if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
                     files.append((st.st_mtime, st.st_size, p))
@@ -255,6 +266,153 @@ def valid_cached_png(path: Path) -> bool:
         return False
 
 
+def video_limits(max_bytes: int, max_seconds: int) -> None:
+    if not 1024 * 1024 <= max_bytes <= 128 * 1024 * 1024:
+        raise ValueError("invalid_video_limit")
+    if not 1 <= max_seconds <= 600:
+        raise ValueError("invalid_video_limit")
+
+
+def video_header(data: bytes, mime: str) -> bool:
+    if mime == "video/mp4":
+        return len(data) >= 12 and data[4:8] == b"ftyp"
+    if mime == "video/webm":
+        return data.startswith(b"\x1a\x45\xdf\xa3")
+    return False
+
+
+def video_input(path: Path, mime: str) -> list[str]:
+    # Force a single media demuxer. In particular, never autodetect playlists,
+    # concat manifests or image sequences and never enable MOV data references.
+    if mime == "video/mp4":
+        return ["-protocol_whitelist", "file,pipe", "-f", "mov",
+                "-enable_drefs", "0", "-use_absolute_path", "0", "-i", str(path)]
+    if mime == "video/webm":
+        return ["-protocol_whitelist", "file,pipe", "-f", "matroska", "-i", str(path)]
+    raise ValueError("unsupported_video_type")
+
+
+def video_tool(name: str) -> str:
+    tool = shutil.which(name)
+    if not tool:
+        raise ValueError(name + "_unavailable")
+    return tool
+
+
+def inspect_video(path: Path, mime: str, max_seconds: int) -> None:
+    # Output goes to a bounded on-disk file rather than an unbounded PIPE.
+    with tempfile.TemporaryFile() as output:
+        command = [video_tool("ffprobe"), "-v", "error"] + video_input(path, mime) + [
+            "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
+            "-of", "json"]
+        result = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, timeout=4, check=False)
+        if result.returncode != 0 or output.tell() > 65536:
+            raise ValueError("invalid_video")
+        output.seek(0)
+        try:
+            info = json.loads(output.read(65537))
+            duration = float(info["format"]["duration"])
+            streams = info["streams"]
+            videos = [s for s in streams if s.get("codec_type") == "video"]
+            if (not math.isfinite(duration) or duration <= 0 or duration > max_seconds):
+                raise ValueError("video_duration_limit")
+            if not videos or len(streams) > 8:
+                raise ValueError("invalid_video")
+            video = videos[0]
+            if (video.get("codec_name") not in {"h264", "hevc", "vp8", "vp9", "av1"}
+                    or not 0 < int(video["width"]) <= 4096
+                    or not 0 < int(video["height"]) <= 4096
+                    or int(video["width"]) * int(video["height"]) > 8_847_360):
+                raise ValueError("unsupported_video_codec")
+            audio = [s for s in streams if s.get("codec_type") == "audio"]
+            if audio and audio[0].get("codec_name") not in {"aac", "mp3", "opus", "vorbis"}:
+                raise ValueError("unsupported_video_codec")
+        except (KeyError, TypeError, OverflowError, json.JSONDecodeError) as exc:
+            raise ValueError("invalid_video") from exc
+
+
+def cached_video(url: str, root: Path, sha256: str, hosts: list[str], mime: str,
+                 max_bytes: int = MAX_VIDEO_BYTES,
+                 max_seconds: int = MAX_VIDEO_SECONDS) -> Path:
+    video_limits(max_bytes, max_seconds)
+    checked_url(url, hosts)
+    if mime not in VIDEO_TYPES:
+        raise ValueError("unsupported_video_type")
+    if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise ValueError("invalid_image_hash")
+    # Fail early on missing tools, before any network work.
+    video_tool("ffprobe")
+    video_tool("ffmpeg")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink():
+        raise ValueError("unsafe_cache_directory")
+    root = root.resolve()
+    if root.stat().st_uid != os.getuid():
+        raise ValueError("cache_not_owned_by_user")
+    os.chmod(root, 0o700)
+    key = hashlib.sha256((url + "\0" + sha256).encode()).hexdigest()
+    target = root / (key + VIDEO_TYPES[mime])
+    if target.is_symlink():
+        raise ValueError("unsafe_cache_entry")
+    if target.exists():
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            raise ValueError("unsafe_cache_entry")
+        try:
+            with target.open("rb") as stream:
+                valid = 8 < st.st_size <= max_bytes and video_header(stream.read(12), mime)
+            if valid:
+                inspect_video(target, mime, max_seconds)
+                os.utime(target, None, follow_symlinks=False)
+                trim_cache(root, target)
+                return target
+        except ValueError:
+            pass
+        target.unlink(missing_ok=True)
+    data = fetch(url, hosts, video_mime=mime, max_bytes=max_bytes)
+    if len(data) > max_bytes:
+        raise ValueError("video_too_large")
+    if sha256 and hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("image_hash_mismatch")
+    if not video_header(data, mime):
+        raise ValueError("invalid_video")
+    source_path = output_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=root, prefix=".lens-source-", delete=False) as source:
+            source_path = Path(source.name)
+            source.write(data)
+        del data
+        inspect_video(source_path, mime, max_seconds)
+        with tempfile.NamedTemporaryFile(dir=root, prefix=".lens-video-",
+                                         suffix=VIDEO_TYPES[mime], delete=False) as output:
+            output_path = Path(output.name)
+        # Rebuild the container with only the first audio/video streams and no
+        # metadata or chapters. GTK sees this local file, never the source URL.
+        command = [video_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
+                   "-y"] + video_input(source_path, mime) + [
+            "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1",
+            "-map_chapters", "-1", "-c", "copy"]
+        if mime == "video/mp4":
+            command += ["-movflags", "+faststart"]
+        command += [str(output_path)]
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=8, check=False)
+        if result.returncode != 0:
+            raise ValueError("video_remux_failed")
+        if not 8 < output_path.stat().st_size <= max_bytes:
+            raise ValueError("video_too_large")
+        inspect_video(output_path, mime, max_seconds)
+        os.replace(output_path, target)
+        output_path = None
+        trim_cache(root, target)
+        return target
+    finally:
+        for temp in (source_path, output_path):
+            if temp:
+                temp.unlink(missing_ok=True)
+
+
 PUBLIC_ERRORS = frozenset({
     "invalid_url", "https_only_no_credentials", "image_host_not_allowed",
     "invalid_host", "dns_empty", "non_public_image_address",
@@ -263,6 +421,10 @@ PUBLIC_ERRORS = frozenset({
     "image_dimensions_too_large", "unsafe_cache_directory", "cache_not_owned_by_user",
     "unsafe_cache_entry", "truncated_image_body", "normalized_image_too_large",
     "image_deadline",
+    "invalid_video_limit", "unsupported_video_type", "ffprobe_unavailable",
+    "ffmpeg_unavailable", "invalid_video", "video_duration_limit",
+    "unsupported_video_codec", "video_remux_failed", "video_too_large",
+    "truncated_video_body",
 })
 
 
@@ -272,25 +434,25 @@ def public_error(exc: Exception) -> str:
     message = str(exc)
     if message in PUBLIC_ERRORS:
         return message
-    if re.fullmatch(r"image_http_status_[1-5][0-9]{2}", message):
+    if re.fullmatch(r"(?:image|video)_http_status_[1-5][0-9]{2}", message):
         return message
-    if isinstance(exc, (TimeoutError, socket.timeout)):
+    if isinstance(exc, (TimeoutError, socket.timeout, subprocess.TimeoutExpired)):
         return "image_deadline"
-    if isinstance(exc, (Image.DecompressionBombError, Image.DecompressionBombWarning)):
+    if Image is not None and isinstance(exc, (Image.DecompressionBombError, Image.DecompressionBombWarning)):
         return "image_dimensions_too_large"
     if isinstance(exc, MemoryError):
         return "decoder_memory_limit"
     return "image_decode_or_io_failed"
 
 
-def set_resource_limits() -> None:
+def set_resource_limits(max_bytes: int = MAX_BYTES, video: bool = False) -> None:
     """Additional Unix process budgets, not a decoder sandbox."""
     try:
         import resource
     except ImportError:
         return
-    for name, value in (("RLIMIT_AS", 512 * 1024 * 1024), ("RLIMIT_CPU", 20),
-                        ("RLIMIT_FSIZE", MAX_BYTES)):
+    for name, value in (("RLIMIT_AS", (1024 if video else 512) * 1024 * 1024), ("RLIMIT_CPU", 20),
+                        ("RLIMIT_FSIZE", max_bytes)):
         limit = getattr(resource, name, None)
         if limit is None:
             continue
@@ -311,11 +473,15 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--sha256", default="")
     parser.add_argument("--host", action="append", default=[])
+    parser.add_argument("--video", action="store_true")
+    parser.add_argument("--mime", default="video/mp4")
+    parser.add_argument("--max-video-bytes", type=int, default=MAX_VIDEO_BYTES)
+    parser.add_argument("--max-video-seconds", type=int, default=MAX_VIDEO_SECONDS)
     args = parser.parse_args()
-    if Image is None:
+    if Image is None and not args.video:
         print(json.dumps({"error": "pillow_unavailable"}), flush=True)
         return 1
-    set_resource_limits()
+    set_resource_limits(args.max_video_bytes if args.video else MAX_BYTES, args.video)
     # Bound DNS, TLS, reads, and decode on Linux/Unix as well as socket timeouts.
     if hasattr(signal, "SIGALRM"):
         def expired(_signum: int, _frame: object) -> None:
@@ -323,7 +489,11 @@ def main() -> int:
         signal.signal(signal.SIGALRM, expired)
         signal.alarm(25)
     try:
-        path = cached_image(args.url, args.cache, args.sha256, args.host)
+        if args.video:
+            path = cached_video(args.url, args.cache, args.sha256, args.host, args.mime,
+                                args.max_video_bytes, args.max_video_seconds)
+        else:
+            path = cached_image(args.url, args.cache, args.sha256, args.host)
         print(json.dumps({"ok": str(path)}, ensure_ascii=True), flush=True)
         return 0
     except Exception as e:

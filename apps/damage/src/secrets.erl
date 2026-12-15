@@ -7,6 +7,7 @@
 -behaviour(gen_server).
 
 -include_lib("kernel/include/logger.hrl").
+-include_lib("kernel/include/file.hrl").
 -include_lib("damage.hrl").
 -export(
     [
@@ -54,6 +55,8 @@
 -export([
     has_node_password/0,
     set_node_password/1,
+    unlock_existing_node/1,
+    node_unlock_status/0,
     has_node_keypair/0,
     ready/0,
     keystore_path/0,
@@ -314,6 +317,15 @@ set_node_password(Pw0) ->
     Pid = gproc:lookup_local_name({?MODULE, secrets}),
     gen_server:call(Pid, {set_node_password, Pw0}, ?ASKPASS_TIMEOUT).
 
+%% Unlock without creating a new identity if the keystore disappears.
+unlock_existing_node(Password) ->
+    Pid = gproc:lookup_local_name({?MODULE, secrets}),
+    gen_server:call(Pid, {unlock_existing_node, Password}, ?ASKPASS_TIMEOUT).
+
+node_unlock_status() ->
+    Pid = gproc:lookup_local_name({?MODULE, secrets}),
+    gen_server:call(Pid, node_unlock_status, ?ASKPASS_TIMEOUT).
+
 %% Readiness means the operational node signing identity is actually usable,
 %% not merely that a password happened to be cached.
 ready() ->
@@ -337,25 +349,16 @@ normalize_node_password(Pw) when is_list(Pw) ->
 normalize_node_password(_) ->
     {error, invalid_password}.
 
+handle_call(node_unlock_status, _From, State) ->
+    Status = try node_unlock_status(State) catch _:_ -> {error, unavailable} end,
+    {reply, Status, State};
 handle_call(has_node_password, _From, State) ->
     Has = maps:get(node_password, State, undefined) =/= undefined,
     {reply, Has, State};
-handle_call({set_node_password, Pw0}, _From, State0) ->
-    case normalize_node_password(Pw0) of
-        {error, _} = Error ->
-            {reply, Error, State0};
-        {ok, Pw} ->
-            %% Unlock is atomic: do not return success until the keystore has
-            %% been decrypted (or created on first install) and the usable
-            %% signing keypair is cached in this process.
-            case unlock_state(Pw, State0) of
-                {ok, State} ->
-                    notify_unlock_dependents(),
-                    {reply, ok, State};
-                {error, _} = Error ->
-                    {reply, Error, State0}
-            end
-    end;
+handle_call({set_node_password, Password}, _From, State) ->
+    apply_node_password(Password, fun keypair/2, State);
+handle_call({unlock_existing_node, Password}, _From, State) ->
+    apply_node_password(Password, fun read_keypair/2, State);
 handle_call(clear_cache, _From, _State) ->
     %% Drop stale signing keys, recovery metadata and any old plaintext cache.
     %% An environment password can still unlock again on a later request.
@@ -469,9 +472,43 @@ code_change(_OldVsn, State, _Extra) when is_map(State) ->
 code_change(_OldVsn, _State, _Extra) ->
     {ok, #{}}.
 
-unlock_state(Pw, State0) ->
+%% A cached signing identity is immediately usable. With only a password
+%% (for example at environment-based startup), validate the existing keystore
+%% inside its owning process without initializing or exporting wallet data.
+node_unlock_status(#{public_key := _, private_key := Private}) when is_binary(Private) ->
+    {ok, unlocked};
+node_unlock_status(State) ->
     Path = keystore_path(),
-    case keypair(Path, Pw) of
+    case get_node_password_cached(State) of
+        {error, node_locked} ->
+            case file:read_file_info(Path) of
+                {ok, #file_info{type = regular}} -> {ok, locked};
+                {error, enoent} -> {ok, uninitialized};
+                _ -> {error, unavailable}
+            end;
+        {Password, _} ->
+            case read_keypair(Path, Password) of
+                #{public_key := _, private_key := _} -> {ok, unlocked};
+                {error, decrypt_keypair} -> {ok, locked};
+                {error, missing_keypair} -> {ok, uninitialized};
+                _ -> {error, unavailable}
+            end
+    end.
+
+apply_node_password(Password, ReadKeypair, State0) ->
+    case normalize_node_password(Password) of
+        {ok, Pw} ->
+            case unlock_state(Pw, ReadKeypair(keystore_path(), Pw), State0) of
+                {ok, State} ->
+                    notify_unlock_dependents(),
+                    {reply, ok, State};
+                {error, _} = Error -> {reply, Error, State0}
+            end;
+        {error, _} = Error -> {reply, Error, State0}
+    end.
+
+unlock_state(Pw, KeypairResult, State0) ->
+    case KeypairResult of
         #{public_key := AeAccount, private_key := PrivateKey} when is_binary(PrivateKey) ->
             %% Never retain mnemonic/recovery material in long-lived process state.
             SigningKey = #{public_key => to_bin(AeAccount), private_key => PrivateKey},

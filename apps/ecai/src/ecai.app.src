@@ -28,6 +28,11 @@
         ]},
         {env, [
             {marketplace_enabled, false},
+            %% Bounded public stellar attitude research lab; disable on restricted nodes.
+            {stellar_demo_enabled, true},
+            {stellar_public_origin, undefined},
+            %% Packaged daemon status; never read its configuration or credentials.
+            {bitcoin_l2_status_path, "/run/ecai-bitcoin-l2/status.json"},
             %% Public catalogue is available; invoice issuance requires operator setup.
             {personality_sales_enabled, false},
             {personality_nft, #{enabled => false}},
@@ -45,9 +50,13 @@
             %% uses the canonical ECAI term pipeline in a separate private store.
             {conversation_history_enabled, true},
             {conversation_history_context_messages, 12},
-            %% Safe default: account settings enabled, but remote spending and mint
-            %% requests are both disabled until each account explicitly opts in.
+            %% Account inference defaults to node compute, paid before dispatch.
+            %% Cloud reservations and NFT minting retain their own opt-in budgets.
             {compute_settings_enabled, true},
+            {compute_damage_price_units, 100000000}, %% 1 DAMAGE, 8 decimals
+            {compute_max_output_tokens, 4096},
+            {account_compute_max_inflight, 4},
+            {account_compute_ollama_endpoints, []},
             %% AWS credential intake is opt-in; configure the HTTPS origin,
             %% workload identity and reviewed digest-pinned image before enabling.
             {aws_setup_enabled, false},
@@ -73,6 +82,11 @@
             {index_pool_participant_enabled, false},
             %% DamageBDD node_admins is authoritative; default is disabled.
             {code_admin_enabled, false},
+            %% Starts the owner-policy controller only. No grant, push, spend or
+            %% deployment is authorized by this switch alone.
+            {autonomy_enabled, false},
+            {autonomy_recovery_enabled, false},
+            {autonomy_interval_ms, 30000},
             %% [] permits all DamageBDD node admins; nonempty is an intersection.
             {code_admin_accounts, []},
             {code_review_push_enabled, false},

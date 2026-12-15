@@ -1,240 +1,450 @@
-  // ========= Optional external crypto.js =========
-  // If present, should set window.ECAICrypto = { encrypt(plainBytes, passphrase|key), decrypt(cipherBytes, passphrase|key, {iv,salt}) }
-  // We'll also attempt <script src="/crypto.js"></script> via dynamic injection below.
-/********************
- * Helpers & State  *
- ********************/
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-const nowISO = () => new Date().toISOString();
-const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+// ECAI Chat uses the same identity and inference routes as the console.
+const $ = id => document.getElementById(id);
+const app = $("simpleChat");
+const prompt = $("prompt");
+const persistent = !app.hasAttribute("data-single-turn");
+const conversations = "/ecai/conversations";
+const limit = 16 * 1024;
+let tokenManager, logout, session, ready = false, busy = false, checkingOrigin = false;
+let conversationId, attachment, operation = new AbortController();
+const managed = () => session?.mode === "custodial";
 
-const State = {
-  projects: [],
-  activeProjectId: 'default',
-  keyring: {}, // { [projectId]: { passphrase } }
-  conversations: [], // decrypted, in-memory
-  activeConvId: null,
-  sessionId: uid(),
-};
+function node(tag, text, className) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
 
-/********************
- * Local persistence *
- ********************/
-const Local = {
-  read(k, fallback){ try{ return JSON.parse(localStorage.getItem(k) || JSON.stringify(fallback)); }catch{ return fallback; } },
-  write(k,v){ localStorage.setItem(k, JSON.stringify(v)); },
-};
-
-const Vault = {
-  key: 'ecai_vault_v1',
-  all(){ return Local.read(this.key, {}); },
-  save(obj){ const all=this.all(); all[obj.id]=obj; Local.write(this.key, all); },
-  drop(id){ const all=this.all(); delete all[id]; Local.write(this.key, all); },
-  list(projectId){ return Object.values(this.all()).filter(x=>x.project_id===projectId); }
-};
-
-/********************
- * Server API (opt)  *
- ********************/
-const Server = {
-  async chat({ sessionId, message }){
-    const r = await fetch('/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({session_id:sessionId,message})});
-    if(!r.ok) throw new Error('Chat failed: '+r.status); return r.json();
-  },
-  async listHistory(projectId){ try{ const r=await fetch('/api/history?project_id='+encodeURIComponent(projectId)); if(!r.ok) throw 0; return r.json(); }catch{ return null; } },
-  async saveHistory(payload){ try{ const r=await fetch('/api/history/save',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)}); if(!r.ok) throw 0; return r.json(); }catch{ return null; } }
-};
-
-/********************
- * Crypto Adapter    *
- ********************/
-const Crypto = (function(){
-  let ready=false, api=null;
-  async function ensure(){
-    if(ready) return api;
-    if(window.ECAICrypto){ api=window.ECAICrypto; ready=true; return api; }
-    try{ // try dynamic script include
-      await new Promise((res,rej)=>{ const s=document.createElement('script'); s.src='/crypto.js'; s.async=true; s.onload=res; s.onerror=rej; document.head.appendChild(s); });
-      if(window.ECAICrypto){ api=window.ECAICrypto; ready=true; return api; }
-    }catch{}
-    // Fallback WebCrypto
-    api={
-      async kdf(pass,salt){ const base=await crypto.subtle.importKey('raw', enc.encode(pass), {name:'PBKDF2'}, false, ['deriveKey']); return crypto.subtle.deriveKey({name:'PBKDF2', hash:'SHA-256', salt, iterations:150000}, base, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']); },
-      async encrypt(plainBytes, pass){ const salt=crypto.getRandomValues(new Uint8Array(16)); const iv=crypto.getRandomValues(new Uint8Array(12)); const key=await this.kdf(pass, salt); const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, plainBytes)); return {ciphertext:ct, iv, salt}; },
-      async decrypt(cipherBytes, pass, {iv,salt}){ const key=await this.kdf(pass, salt); const pt=new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, cipherBytes)); return pt; }
-    };
-    ready=true; return api;
+// Draw the interleaved curves once. No animation loop or remote assets.
+function drawWave() {
+  const group = $("strands");
+  for (let i = 0; i < 42; i++) {
+    const angle = 2 * Math.PI * i / 42;
+    const a = Math.cos(angle), b = Math.sin(angle);
+    const y = 73 + 12 * a;
+    const path = document.createElementNS(group.namespaceURI, "path");
+    path.setAttribute("d", `M 180 ${y}
+      C ${80 + 40*b} ${-91 + 39*a} ${-101 + 32*b} ${187 + 58*a} 180 ${y}
+      C ${441 - 35*b} ${-57 + 45*a} ${265 - 31*b} ${243 + 42*a} 180 ${y}`);
+    path.setAttribute("opacity", 0.58 + a * 0.22);
+    group.append(path);
   }
-  return { ensure };
-})();
-
-/********************
- * Base64 helpers    *
- ********************/
-function b64e(bytes){ let s=''; for(let i=0;i<bytes.length;i++) s+=String.fromCharCode(bytes[i]); return btoa(s); }
-function b64d(b64){ const s=atob(b64); const out=new Uint8Array(s.length); for(let i=0;i<s.length;i++) out[i]=s.charCodeAt(i); return out; }
-
-/********************
- * Minimal Markdown  *
- ********************/
-function md(html){
-  html=html.replace(/^###\s(.+)$/gim,'<h3>$1</h3>');
-  html=html.replace(/^##\s(.+)$/gim,'<h2>$1</h2>');
-  html=html.replace(/^#\s(.+)$/gim,'<h1>$1</h1>');
-  html=html.replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>');
-  html=html.replace(/`([^`]+)`/g,'<code>$1</code>');
-  html=html.replace(/^\-\s(.+)$/gim,'<li>$1</li>');
-  html=html.replace(/(<li>.*<\/li>)/gms,'<ul>$1</ul>');
-  html=html.replace(/\n\n/g,'<br/><br/>');
-  return html;
 }
 
-/********************
- * UI rendering      *
- ********************/
-const el = id=>document.getElementById(id);
-
-function renderProjects(){
-  const sel = el('projectSelect'); sel.innerHTML='';
-  State.projects.forEach(p=>{ const o=document.createElement('option'); o.value=p.id; o.textContent=p.name; sel.appendChild(o); });
-  sel.value=State.activeProjectId;
-  const p = State.projects.find(x=>x.id===State.activeProjectId);
-  el('projectName').textContent = 'Project: ' + (p?p.name:'—');
+function controls() {
+  $("send").disabled = !ready || busy || (!prompt.value.trim() && !attachment);
+  prompt.readOnly = busy && $("pending").hidden;
+  $("attach").disabled = $("removeFile").disabled = busy;
+  $("historyButton").disabled = busy;
+  $("historyButton").hidden = !persistent || !managed() || !ready;
+  $("signIn").hidden = !!session;
+  $("signIn").disabled = !ready || checkingOrigin;
+  $("signOut").hidden = !session;
+  $("signOut").title = session?.email || session?.address || "";
+  $("sessionNote").textContent = !session ? "Sign in to send a message." :
+    !managed() ? "Use an email account for chat." :
+    persistent ? "Chats are saved to your account." : "";
 }
 
-function renderConversations(){
-  const list = el('convList'); list.innerHTML='';
-  if(State.conversations.length===0){ const d=document.createElement('div'); d.style.color='var(--muted)'; d.style.fontSize='12px'; d.style.padding='8px'; d.textContent='No chats yet.'; list.appendChild(d); }
-  State.conversations.forEach(c=>{
-    const div=document.createElement('div'); div.className='item'+(State.activeConvId===c.id?' active':'');
-    const title=document.createElement('div'); title.textContent=c.title||'Untitled';
-    const small=document.createElement('small'); small.textContent=new Date(c.updated_at||c.created_at).toLocaleString();
-    const del=document.createElement('div'); del.innerHTML='<button class="link danger">Delete</button>';
-    del.onclick=(e)=>{ e.stopPropagation(); deleteChat(c.id); };
-    div.appendChild(title); div.appendChild(small); div.appendChild(del);
-    div.onclick=()=>{ State.activeConvId=c.id; renderConversations(); renderMessages(); };
-    list.appendChild(div);
+function resize() {
+  prompt.style.height = "auto";
+  prompt.style.height = prompt.scrollHeight + "px";
+}
+
+function notice(text = "") {
+  $("notice").textContent = text;
+}
+
+function clearFile() {
+  attachment = null;
+  $("file").value = "";
+  $("removeFile").hidden = true;
+  $("removeFile").textContent = "";
+}
+
+function showThread(show) {
+  app.classList.toggle("in-chat", show);
+  $("welcome").hidden = $("suggestions").hidden = show;
+  $("thread").hidden = !show;
+  resize();
+}
+
+function reset() {
+  // Aborting a browser request does not cancel a charge on the node.
+  operation.abort();
+  operation = new AbortController();
+  busy = false;
+  conversationId = null;
+  $("historyDialog").close();
+  $("historyList").replaceChildren();
+  $("messages").replaceChildren();
+  $("pending").hidden = true;
+  prompt.value = "";
+  clearFile();
+  notice();
+  showThread(false);
+  controls();
+}
+
+async function request(path, {body, key, signal} = {}) {
+  const identity = session;
+  if (!identity || tokenManager.session() !== identity) throw new Error("Session expired");
+  // Only conversation requests use the current thread's cancellation signal.
+  const timeout = AbortSignal.timeout(key ? 315000 : 20000);
+  const headers = {Accept: "application/json", Authorization: "Bearer " + identity.access_token};
+  if (body) headers["Content-Type"] = "application/json";
+  if (key) headers["Idempotency-Key"] = key;
+  const response = await fetch(path, {
+    method: body ? "POST" : "GET", credentials: "same-origin", mode: "same-origin",
+    redirect: "error", cache: "no-store", headers, body: JSON.stringify(body),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout
   });
+  const result = await response.json().catch(() => null);
+  if (signal?.aborted || identity !== tokenManager.session()) throw new DOMException("Session changed", "AbortError");
+  if (!response.ok || !result || result.ok === false || result.status === "error") {
+    throw Object.assign(new Error("Chat request failed"), {status: response.status, result});
+  }
+  return result;
 }
 
-function renderMessages(){
-  const wrap = el('messages'); wrap.innerHTML='';
-  const conv = State.conversations.find(c=>c.id===State.activeConvId);
-  if(!conv){ const d=document.createElement('div'); d.style.color='var(--muted)'; d.textContent='Start a conversation…'; wrap.appendChild(d); return; }
-  conv.messages.forEach(m=>{
-    const b=document.createElement('div'); b.className='bubble '+(m.role==='user'?'user':'asst');
-    const box=document.createElement('div');
-    if(m.md){ box.className='md'; box.innerHTML=md(m.content); } else { box.textContent=m.content; }
-    b.appendChild(box);
-    const t=document.createElement('div'); t.className='timestamp'; t.textContent=new Date(m.ts).toLocaleString();
-    const outer=document.createElement('div'); outer.appendChild(b); outer.appendChild(t);
-    outer.style.margin = '8px 0';
-    wrap.appendChild(outer);
-    // Optional: sources preview
-    if(m.meta && m.meta.results){
-      const s=document.createElement('div'); s.className='sources';
-      s.textContent='Sources: '+ m.meta.results.map(r=> (r.record?.name||r.record?.category||'Untitled') + ' ['+r.doc_id+']').join(' • ');
-      wrap.appendChild(s);
+function report(error) {
+  if (error.status === 401) {
+    tokenManager.logout();
+    notice("Your session expired. Sign in again and check your account before resending.");
+    return;
+  }
+  const reason = error.result?.error;
+  if (reason === "insufficient_damage") return notice("Your DAMAGE balance is too low. Check your account in the dashboard.");
+  if (error.status === 402) return notice("Payment was not confirmed. Check your DAMAGE balance in the dashboard.");
+  if (error.status === 403) return notice("This account cannot use that chat. Check your access in the dashboard.");
+  if (error.status === 404) return notice("Chat unavailable. Refresh recent chats or start a new chat.");
+  if (error.status === 413) return notice("The message is too large. Use less than 16 KiB of text.");
+  if (error.status === 409) return notice("A request may still be processing. Check your account before sending again.");
+  if (error.result?.billing) return notice("Generation failed. The node reported a charge. Check your compute receipts.");
+  if (reason === "account_provider_failed") return notice("Your model provider failed. Check your connection in the dashboard.");
+  notice("No reply was confirmed. Check your account" + (persistent ? " and history" : "") + " before resending.");
+}
+
+// The server chooses compute and pricing. The displayed rate is informational.
+async function showRate(identity) {
+  try {
+    const {data} = await request("/ecai/compute/connectors");
+    if (session !== identity) return;
+    if (data.mode === "account") {
+      $("computeNote").textContent = "Using your provider account.";
+    } else if (data.mode === "node" && data.billing?.available) {
+      const {price_units: units, decimals, currency} = data.billing;
+      if (currency !== "DAMAGE" || !Number.isSafeInteger(units) || units < 0 || decimals !== 8) return;
+      const amount = String(units).padStart(9, "0");
+      const fraction = amount.slice(-8).replace(/0+$/, "");
+      const price = amount.slice(0, -8) + (fraction ? "." + fraction : "");
+      $("computeNote").textContent = `${price} DAMAGE per request, charged before generation.`;
     }
-  });
-  wrap.scrollTop = wrap.scrollHeight;
+  } catch { /* Retain the general metering notice when rates are unavailable. */ }
 }
 
-/********************
- * Actions           *
- ********************/
-function ensureDefaultProject(){
-  if(!State.projects.find(p=>p.id==='default')){
-    State.projects.push({id:'default', name:'Default Project', created_at:nowISO()});
+async function identityChanged() {
+  const next = tokenManager.session();
+  if (next === session) return;
+  if (session) reset();
+  session = next;
+  $("computeNote").textContent = "Node compute uses DAMAGE.";
+  ready = !session;
+  controls();
+  if (!session) return;
+  try {
+    const check = await request("/ecai/auth/session");
+    if (session !== next) return;
+    if (check.authenticated !== true || check.public_key !== next.address) {
+      tokenManager.logout();
+      notice("Your identity could not be confirmed. Sign in again.");
+      return;
+    }
+    ready = true;
+    controls();
+    if (managed()) void showRate(next);
+  } catch {
+    if (session === next) {
+      tokenManager.logout();
+      notice("Unable to check your session. Sign in again.");
+    }
   }
 }
 
-function setPassphrase(){
-  const pass = prompt('Set/Update project passphrase (kept locally only):');
-  if(pass==null) return; State.keyring[State.activeProjectId] = { passphrase: pass };
-  persistMeta(); alert('Passphrase saved locally.');
-}
-
-function newProject(){ const name=prompt('Project name?'); if(!name) return; const p={id:uid(), name, created_at:nowISO()}; State.projects.push(p); State.activeProjectId=p.id; persistMeta(); loadProject(); }
-function renameProject(){ const p=State.projects.find(x=>x.id===State.activeProjectId); if(!p) return; const name=prompt('New name?', p.name); if(!name) return; p.name=name; persistMeta(); renderProjects(); }
-function deleteProject(){ if(State.activeProjectId==='default'){ alert('Cannot delete default project.'); return; } if(!confirm('Delete project and local history (server copies unaffected)?')) return; const pid=State.activeProjectId; State.projects=State.projects.filter(x=>x.id!==pid); Object.keys(Vault.all()).forEach(id=>{ const item=Vault.all()[id]; if(item.project_id===pid) Vault.drop(id); }); State.activeProjectId='default'; persistMeta(); loadProject(); }
-
-function newChat(){ const c={id:uid(), project_id:State.activeProjectId, title:'New chat', messages:[], created_at:nowISO(), updated_at:nowISO()}; State.conversations=[c,...State.conversations]; State.activeConvId=c.id; renderConversations(); renderMessages(); }
-function deleteChat(id){ if(!confirm('Delete this chat from local vault (server copy unaffected)?')) return; State.conversations=State.conversations.filter(c=>c.id!==id); Vault.drop(id); if(State.activeConvId===id) State.activeConvId=State.conversations[0]?.id||null; renderConversations(); renderMessages(); }
-
-async function send(){
-  const ta=el('input'); const text=ta.value.trim(); if(!text) return; ta.value=''; setStatus('Thinking deterministically…');
-  let conv = State.conversations.find(c=>c.id===State.activeConvId);
-  if(!conv){ newChat(); conv = State.conversations.find(c=>c.id===State.activeConvId); }
-  const userMsg={role:'user', content:text, ts:nowISO()};
-  conv.messages.push(userMsg); conv.updated_at=nowISO();
-  renderMessages();
-  try{
-    const res = await Server.chat({ sessionId: State.sessionId, message: text });
-    const reply = res.reply_md || res.reply || '(no reply)';
-    const asst={role:'assistant', content:reply, md:true, ts:nowISO(), meta:{results:res.results, proofs:res.proofs}};
-    conv.messages.push(asst); conv.updated_at=nowISO();
-    if(conv.title==='New chat'){ const plain=reply.replace(/[#*`>/\-]/g,' ').trim(); conv.title=(plain.split(/\n|\.|!|\?/)[0]||'New chat').slice(0,60); }
-    renderConversations(); renderMessages();
-    await persistConversation(conv);
-    setStatus('');
-  }catch(e){ setStatus('Error: '+e.message); }
-}
-
-function setStatus(t){ el('status').textContent=t; }
-
-/********************
- * Persistence       *
- ********************/
-function persistMeta(){ Local.write('ecai_projects_v1', State.projects); Local.write('ecai_active_project', State.activeProjectId); Local.write('ecai_keyring_v1', State.keyring); }
-
-async function persistConversation(conv){
-  const api = await Crypto.ensure();
-  const pass = (State.keyring[State.activeProjectId]||{}).passphrase || '';
-  const plain = enc.encode(JSON.stringify(conv));
-  const { ciphertext, iv, salt } = await api.encrypt(plain, pass);
-  const payload = { project_id: conv.project_id, id: conv.id, ciphertext: b64e(ciphertext), iv: b64e(iv), salt: b64e(salt), meta:{ title: conv.title, updated_at: conv.updated_at } };
-  const saved = await Server.saveHistory(payload); if(!saved) Vault.save(payload);
-}
-
-async function loadProject(){
-  renderProjects();
-  el('sessionInfo').textContent='Session: '+State.sessionId.slice(0,6)+'…';
-  const api = await Crypto.ensure();
-  const pass = (State.keyring[State.activeProjectId]||{}).passphrase || '';
-  // load server list then fallback
-  const serverList = await Server.listHistory(State.activeProjectId);
-  const list = serverList ?? Vault.list(State.activeProjectId);
-  const decrypted=[];
-  for(const item of (list||[])){
-    try{
-      const pt = await api.decrypt(b64d(item.ciphertext), pass, { iv: b64d(item.iv), salt: b64d(item.salt) });
-      const conv = JSON.parse(dec.decode(pt)); decrypted.push(conv);
-    }catch(e){ console.warn('Decrypt failed', item?.id, e); }
+async function signIn() {
+  if (checkingOrigin) return;
+  if (!window.DamageAuth || !window.MicroModal) return notice("Sign-in is unavailable. Reload the page or open the dashboard.");
+  // One ECAI listener can serve multiple hosts but accepts login on one
+  // configured origin. Never forward credentials or drafts across origins.
+  const current = session;
+  checkingOrigin = true;
+  controls();
+  try {
+    const options = await window.DamageAuth.api("/accounts/auth/options", undefined, AbortSignal.timeout(10000));
+    if (current !== session) return;
+    if (options.origin !== location.origin) {
+      const url = new URL(options.origin);
+      if (url.protocol !== "https:" || url.origin !== options.origin) throw new Error();
+      notice("This node accepts sign-in on another domain. ");
+      const link = node("a", "Open chat on " + url.host);
+      link.href = url.origin + "/chat";
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      $("notice").append(link);
+      return;
+    }
+  } catch {
+    return notice("Unable to confirm this node’s sign-in address. Check the browser authentication settings.");
+  } finally {
+    checkingOrigin = false;
+    controls();
   }
-  decrypted.sort((a,b)=>(b.updated_at||'').localeCompare(a.updated_at||''));
-  State.conversations=decrypted; State.activeConvId=decrypted[0]?.id||null;
-  renderConversations(); renderMessages();
+  notice();
+  window.DamageAuth.open("login");
+  if (session && !managed()) window.DamageAuth.status("Sign in with a managed email account to use chat.");
 }
 
-/********************
- * Bootstrap         *
- ********************/
-(function init(){
-  State.projects = Local.read('ecai_projects_v1', []);
-  State.activeProjectId = Local.read('ecai_active_project', 'default');
-  State.keyring = Local.read('ecai_keyring_v1', {});
-  ensureDefaultProject(); persistMeta();
+async function startAuth() {
+  try {
+    const [auth, wallet] = await Promise.all([
+      import("/ecai/auth-assets/js/auth-ui.js?v=ecai-browser-v1"),
+      import("/ecai/auth-assets/js/wallet-switcher.js")
+    ]);
+    tokenManager = wallet.TokenManager;
+    logout = wallet.logoutActiveSession;
+    // Mount after the shared module loads so its automatic bootstrap cannot
+    // register a page reload. Keep the guest's draft in memory during sign-in.
+    document.body.append($("authTemplate").content);
+    auth.initAuthUI({reload() {
+      window.MicroModal.close("login-modal");
+      prompt.focus();
+    }});
+    document.addEventListener("auth:changed", identityChanged);
+    await tokenManager.ready;
+    await identityChanged();
+  } catch {
+    notice("Unable to load sign-in. Reload the page or open the dashboard.");
+  }
+}
 
-  el('projectSelect').addEventListener('change', (e)=>{ State.activeProjectId=e.target.value; persistMeta(); loadProject(); });
-  el('btnNewProject').addEventListener('click', newProject);
-  el('btnRenameProject').addEventListener('click', renameProject);
-  el('btnDeleteProject').addEventListener('click', deleteProject);
-  el('btnPassphrase').addEventListener('click', setPassphrase);
-  el('btnNewChat').addEventListener('click', newChat);
-  el('btnSend').addEventListener('click', send);
-  el('input').addEventListener('keydown', e=>{ if(e.key==='Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
+// A small subset of Markdown, with text nodes for all untrusted content.
+function formatReply(container, text) {
+  let code;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("```")) {
+      if (code) code = null;
+      else {
+        const pre = node("pre");
+        code = node("code");
+        pre.append(code);
+        container.append(pre);
+      }
+    } else if (code) {
+      code.append(line + "\n");
+    } else {
+      let offset = 0;
+      for (const match of line.matchAll(/\*\*([^*]+)\*\*|`([^`]+)`/g)) {
+        container.append(line.slice(offset, match.index), match[1] ? node("strong", match[1]) : node("code", match[2]));
+        offset = match.index + match[0].length;
+      }
+      container.append(line.slice(offset) + "\n");
+    }
+  }
+}
 
-  loadProject();
-})();
+function addMessage(role, content, retrieval) {
+  if (!["user", "assistant"].includes(role) || typeof content !== "string") return;
+  const turn = node("article", null, "turn " + role);
+  turn.setAttribute("aria-label", role === "user" ? "You" : "ECAI");
+  if (role === "user") {
+    turn.dir = "auto";
+    turn.textContent = content;
+  } else {
+    const head = node("div", "ECAI", "answer-head");
+    head.prepend(document.querySelector(".brand img").cloneNode());
+    const text = node("div", null, "answer-text");
+    text.dir = "auto";
+    formatReply(text, content);
+    const tools = node("div", null, "answer-tools");
+    const copy = node("button", "Copy");
+    copy.type = "button";
+    copy.addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(content); copy.textContent = "Copied"; }
+      catch { copy.textContent = "Select the text to copy"; }
+      setTimeout(() => { copy.textContent = "Copy"; }, 2000);
+    });
+    tools.append(copy);
+    if (Number.isInteger(retrieval?.count) && retrieval.count > 0) {
+      tools.append(`${retrieval.count} knowledge source${retrieval.count === 1 ? "" : "s"}`);
+    }
+    if (retrieval?.partial) tools.append("Partial retrieval");
+    turn.append(head, text, tools);
+  }
+  $("messages").append(turn);
+  return turn;
+}
+
+function validId(value) {
+  if (typeof value !== "string" || !/^[a-f0-9]{32}$/.test(value)) throw new Error("Missing conversation ID");
+  return value;
+}
+
+async function send(event) {
+  event.preventDefault();
+  if (busy || !ready) return;
+  const draft = prompt.value.trim();
+  if (!draft && !attachment) return;
+  if (!managed()) return signIn();
+
+  const message = attachment ? `${draft}\n\nFile: ${attachment.name}\n${attachment.text}`.trim() : draft;
+  if (new TextEncoder().encode(message).length > limit) return notice("Message and file must fit within 16 KiB of UTF-8 text.");
+  const {signal} = operation;
+  busy = true;
+  notice();
+  controls();
+  try {
+    const key = crypto.randomUUID();
+    if (persistent && !conversationId) {
+      const created = await request(conversations, {body: {personality_ref: "default"}, signal});
+      if (signal.aborted) return;
+      conversationId = validId(created.conversation?.id);
+    }
+    prompt.value = "";
+    clearFile();
+    showThread(true);
+    addMessage("user", message);
+    $("pending").hidden = false;
+    controls();
+    $("thread").scrollTop = $("thread").scrollHeight;
+
+    const response = persistent
+      ? await request(`${conversations}/${conversationId}/messages`, {body: {message}, key, signal})
+      : await request("/ecai/chat", {body: {message, session_id: key}, key, signal});
+    if (signal.aborted) return;
+    if (typeof response.reply !== "string" || !response.reply.trim()) throw new Error("Empty reply");
+    const turn = addMessage("assistant", response.reply, response.retrieval);
+    turn.scrollIntoView({block: "nearest"});
+  } catch (error) {
+    // The server can save the prompt and meter an attempt before returning an
+    // error. Never silently retry or resubmit the prompt on the other route.
+    if (!signal.aborted) report(error);
+  } finally {
+    if (!signal.aborted) {
+      $("pending").hidden = true;
+      busy = false;
+      controls();
+      if (matchMedia("(pointer: fine)").matches) prompt.focus();
+    }
+  }
+}
+
+async function openThread(id) {
+  if (busy) return;
+  const {signal} = operation;
+  busy = true;
+  controls();
+  $("historyDialog").close();
+  try {
+    const response = await request(`${conversations}/${validId(id)}`, {signal});
+    if (signal.aborted) return;
+    if (response.conversation?.id !== id || !Array.isArray(response.messages)) throw new Error("Invalid history");
+    reset();
+    conversationId = id;
+    for (const {role, content} of response.messages) addMessage(role, content);
+    showThread(response.messages.length > 0);
+    $("thread").scrollTop = $("thread").scrollHeight;
+  } catch (error) {
+    if (!signal.aborted) {
+      if (error.status === 401) report(error);
+      else notice("Could not open this conversation. Check your recent chats or start a new one.");
+    }
+  } finally {
+    if (!signal.aborted) { busy = false; controls(); }
+  }
+}
+
+async function history() {
+  const list = $("historyList");
+  list.textContent = "Loading chats…";
+  $("historyDialog").showModal();
+  const {signal} = operation;
+  try {
+    const {conversations: items} = await request(conversations, {signal});
+    if (signal.aborted || !$("historyDialog").open) return;
+    list.replaceChildren();
+    for (const item of items) {
+      const button = node("button", item.title || "New chat");
+      if (item.id === conversationId) button.setAttribute("aria-current", "true");
+      button.addEventListener("click", () => openThread(item.id));
+      list.append(button);
+    }
+    if (!items.length) list.textContent = "No saved chats yet.";
+  } catch (error) {
+    if (signal.aborted) return;
+    if (error.status === 401) report(error);
+    else list.textContent = "Could not load your chats. Close this window and try again.";
+  }
+}
+
+$("file").addEventListener("change", async () => {
+  const file = $("file").files[0];
+  if (!file || busy) return;
+  clearFile();
+  const {signal} = operation;
+  busy = true;
+  controls();
+  try {
+    if (file.size > limit || !file.size) return notice("Choose a non-empty text file under 16 KiB.");
+    const text = new TextDecoder("utf-8", {fatal: true}).decode(await file.arrayBuffer());
+    if (signal.aborted) return;
+    if (text.includes("\0")) throw new Error("Binary file");
+    attachment = {text, name: file.name};
+    $("removeFile").textContent = file.name;
+    $("removeFile").hidden = false;
+    notice();
+  } catch {
+    if (!signal.aborted) notice("Choose a UTF-8 text file.");
+  } finally {
+    if (!signal.aborted) { busy = false; controls(); }
+  }
+});
+$("attach").addEventListener("click", () => $("file").click());
+$("removeFile").addEventListener("click", () => { clearFile(); notice(); controls(); prompt.focus(); });
+$("signIn").addEventListener("click", signIn);
+$("signOut").addEventListener("click", async () => {
+  $("signOut").disabled = true;
+  try { await logout(); }
+  catch { notice("Sign-out could not be confirmed. Please try again."); }
+  finally { $("signOut").disabled = false; }
+});
+$("newChat").addEventListener("click", () => {
+  const pending = !$("pending").hidden;
+  reset();
+  if (pending) notice("The previous request may still finish and incur a charge.");
+  prompt.focus();
+});
+$("historyButton").addEventListener("click", history);
+$("closeHistory").addEventListener("click", () => $("historyDialog").close());
+$("suggestions").addEventListener("click", event => {
+  const button = event.target.closest("[data-prompt]");
+  if (!button || busy) return;
+  prompt.value = button.dataset.prompt;
+  prompt.focus();
+  resize();
+  controls();
+  notice();
+});
+prompt.addEventListener("input", () => { resize(); controls(); });
+prompt.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    if (!event.repeat) $("composer").requestSubmit();
+  }
+});
+$("composer").addEventListener("submit", send);
+window.addEventListener("resize", resize);
+window.addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+drawWave();
+controls();
+startAuth();

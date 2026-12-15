@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Ask before restarting the ERM runtime or ending the current HLWM session."""
+"""Choose a session action from the current herbstluftwm desktop."""
 import contextlib
 import fcntl
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import stat
@@ -15,11 +16,44 @@ import tty
 
 
 TITLE = "ERM session"
-ROWS = "Cancel\nRestart ERM\nQuit session\n"
-EXPLANATION = ("Restart ERM keeps this desktop open.\n"
+EXPLANATION = ("Switch user locks this desktop and keeps your apps running.\n"
+               "Restart ERM keeps this desktop open.\n"
                "Quit session closes this desktop and all its graphical apps,\n"
                "then returns to the login screen.")
 SELF = str(Path(__file__).resolve())
+# The staged copy is next to erm-desktop. The WM invokes another copy from
+# its theme assets, which may also be installed under a user's config dir.
+STAGED_CLI = Path(SELF).with_name("erm-desktop")
+DESKTOP_CLI = str(STAGED_CLI if STAGED_CLI.is_file() else Path("/opt/erm-user/bin/erm-desktop"))
+
+
+def parse_targets(lines):
+    targets = {}
+    for line in lines:
+        match = re.fullmatch(r"([A-Za-z0-9_][A-Za-z0-9_-]{0,63})\t([A-Za-z0-9_][A-Za-z0-9_@.-]{0,63}\$?)", line)
+        if match:
+            session, user = match.groups()
+            targets[session] = user
+    return targets
+
+
+def switch_targets():
+    try:
+        result = subprocess.run([DESKTOP_CLI, "switch-targets"], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode != 0:
+        return {}
+    return parse_targets(result.stdout.decode("ascii", errors="replace").splitlines())
+
+
+def menu_rows(targets):
+    # Each row binds a private result word, visible label and xmessage code.
+    rows = [("cancel", "Cancel", 0), ("switch", "Switch user", 30)]
+    rows.extend(("switch:" + session, "Switch to " + user, 40 + index)
+                for index, (session, user) in enumerate(targets.items()))
+    return rows + [("restart", "Restart ERM", 10), ("quit", "Quit session", 20)]
 
 
 def private_directory(path, create=False, private=True):
@@ -86,7 +120,7 @@ def read_key():
         termios.tcsetattr(fd, termios.TCSADRAIN, before)
 
 
-def terminal_prompt(result_path):
+def terminal_prompt(result_path, targets):
     """The terminal child only records a choice; the locked parent acts."""
     path = Path(result_path)
     private_directory(path.parent)
@@ -94,8 +128,22 @@ def terminal_prompt(result_path):
     try:
         private_file(fd)
         print("\nERM session\n\n" + EXPLANATION)
-        print("\n  Enter / Esc — Cancel\n  R           — Restart ERM\n  Q           — Quit session\n", flush=True)
-        choice = {"r": "restart", "q": "quit"}.get(read_key().lower(), "cancel")
+        print("\n  Enter / Esc — Cancel\n  S           — Switch user")
+        for index, user in enumerate(targets.values(), 1):
+            print(f"  {index:<11} — Switch to {user}")
+        if len(targets) > 9:
+            print("                Press Enter after the account number.")
+        print("  R           — Restart ERM\n  Q           — Quit session\n", flush=True)
+        key = read_key().lower()
+        choice = {"s": "switch", "r": "restart", "q": "quit"}.get(key, "cancel")
+        if key and key in "123456789":
+            if len(targets) > 9:
+                try:
+                    key += input()
+                except EOFError:
+                    key = ""
+            choices = {str(i): "switch:" + session for i, session in enumerate(targets, 1)}
+            choice = choices.get(key, "cancel")
         os.ftruncate(fd, 0)
         os.write(fd, (choice + "\n").encode())
     finally:
@@ -103,40 +151,43 @@ def terminal_prompt(result_path):
     return 0
 
 
-def choose(directory):
+def choose(directory, targets):
+    rows = menu_rows(targets)
     rofi = shutil.which("rofi")
     if rofi:
         completed = subprocess.run(
             [rofi, "-no-config", "-dmenu", "-no-custom", "-format", "i", "-selected-row", "0",
-             "-p", TITLE, "-mesg", EXPLANATION, "-l", "3"],
-            input=ROWS, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+             "-p", TITLE, "-mesg", EXPLANATION, "-l", str(len(rows))],
+            input="".join(label + "\n" for _, label, _ in rows),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         if completed.returncode != 0:
             return "cancel"
-        return {"1": "restart", "2": "quit"}.get(completed.stdout.strip(), "cancel")
+        return {str(i): word for i, (word, _, _) in enumerate(rows)}.get(completed.stdout.strip(), "cancel")
 
     xmessage = shutil.which("xmessage")
     if xmessage:
         completed = subprocess.run(
             [xmessage, "-center", "-title", TITLE,
-             "-buttons", "Cancel:0,Restart ERM:10,Quit session:20", "-default", "Cancel",
+             "-buttons", ",".join(f"{label}:{code}" for _, label, code in rows), "-default", "Cancel",
              "-xrm", "*translations: #override\\n<Key>Escape: exit(0)", EXPLANATION],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
-        return {10: "restart", 20: "quit"}.get(completed.returncode, "cancel")
+        return {code: word for word, _, code in rows}.get(completed.returncode, "cancel")
 
     xterm = shutil.which("xterm")
     if not xterm:
         raise RuntimeError("No session prompt is available. Install xterm, rofi or xmessage.")
     # Do not infer the child's choice from xterm's exit code. The only result
-    # channel is a fresh private file containing one of three fixed words.
+    # channel is a fresh private file whose contents must match a row in the original prompt.
     with tempfile.TemporaryDirectory(prefix="prompt-", dir=directory) as temporary:
         result = Path(temporary) / "choice"
         fd = os.open(result, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
         completed = subprocess.run(
             [xterm, "-T", TITLE, "-name", "erm-session-menu", "-geometry", "78x14",
-             "-e", sys.executable, SELF, "--tty-prompt", str(result)],
+             "-e", sys.executable, SELF, "--tty-prompt", str(result),
+             *[session + "\t" + user for session, user in targets.items()]],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         if completed.returncode != 0:
@@ -144,10 +195,10 @@ def choose(directory):
         fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             private_file(fd)
-            choice = os.read(fd, 32)
+            choice = os.read(fd, 128)
         finally:
             os.close(fd)
-        return {b"restart\n": "restart", b"quit\n": "quit"}.get(choice, "cancel")
+        return {(word + "\n").encode(): word for word, _, _ in rows}.get(choice, "cancel")
 
 
 def message(text, error=False):
@@ -186,6 +237,20 @@ def message(text, error=False):
 def perform(choice):
     if choice == "cancel":
         return 0
+    if choice == "switch" or choice.startswith("switch:"):
+        args = [DESKTOP_CLI, "switch-user"]
+        if choice.startswith("switch:"):
+            args.append(choice.split(":", 1)[1])
+        try:
+            result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            message("Could not complete the ERM display-manager switch request.", error=True)
+            return 1
+        if result.returncode != 0:
+            detail = result.stderr.decode(errors="replace").strip().splitlines()
+            message(detail[-1][:256] if detail else "Could not switch users.", error=True)
+            return 1
+        return 0
     if choice == "restart":
         args = ["systemctl", "--user", "--no-block", "restart", "erm-user.service"]
         failure = "ERM restart could not be requested. Check systemctl --user status erm-user.service."
@@ -211,8 +276,8 @@ def perform(choice):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--tty-prompt":
-        return terminal_prompt(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "--tty-prompt":
+        return terminal_prompt(sys.argv[2], parse_targets(sys.argv[3:]))
     if len(sys.argv) == 3 and sys.argv[1] == "--tty-error":
         print("\n" + sys.argv[2] + "\n\nPress any key to close.", flush=True)
         read_key()
@@ -227,7 +292,7 @@ def main():
     with menu_lock(directory) as acquired:
         if not acquired:
             return 0
-        return perform(choose(directory))
+        return perform(choose(directory, switch_targets()))
 
 
 if __name__ == "__main__":

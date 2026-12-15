@@ -323,11 +323,15 @@ from_json(Req, #{action := chat_completions} = State) ->
                             _ -> <<"ecai">>
                         end,
                     case
-                        ecai_otp_compat:catch_value(fun() ->
-                            ecai_chat:get_reply(Session, Principal, Message)
-                        end)
+                        api_chat_result(ecai_otp_compat:catch_value(fun() ->
+                            ecai_chat:get_reply(Session, Principal, Message,
+                                #{compute_owner => Principal, self_store => false,
+                                  include_retrieval_meta => true,
+                                  idempotency_key => cowboy_req:header(
+                                      <<"idempotency-key">>, Req1, undefined)})
+                        end))
                     of
-                        {ok, Reply} when is_binary(Reply) ->
+                        {ok, Reply, Billing} when is_binary(Reply) ->
                             Id =
                                 <<"chatcmpl-",
                                     (binary:encode_hex(crypto:strong_rand_bytes(8)))/binary>>,
@@ -346,10 +350,25 @@ from_json(Req, #{action := chat_completions} = State) ->
                                             finish_reason => <<"stop">>
                                         }
                                     ],
-                                    reply => Reply
+                                    reply => Reply,
+                                    ecai_billing => Billing
                                 },
                                 State
                             );
+                        {error, {compute_failed, _, Billing}} when is_map(Billing) ->
+                            reply_api_json(Req1, 502,
+                                #{error => #{message => <<"compute_failed">>},
+                                  billing => maps:with([receipt_id, price_units, decimals,
+                                                       currency, unit, replayed], Billing)}, State);
+                        {error, Why} when Why =:= insufficient_damage;
+                                Why =:= authenticated_account_required; Why =:= idempotency_conflict;
+                                Why =:= compute_reconciliation_required; Why =:= compute_request_in_progress;
+                                Why =:= account_compute_busy; Why =:= invalid_idempotency_key;
+                                Why =:= damage_payment_reverted; Why =:= damage_payment_rejected;
+                                Why =:= damage_payment_unavailable; Why =:= node_compute_unavailable;
+                                Why =:= account_provider_failed; Why =:= payment_not_submitted ->
+                            reply_api_json(Req1, api_compute_status(Why),
+                                #{error => #{message => atom_to_binary(Why, utf8)}}, State);
                         _ ->
                             reply_api_json(
                                 Req1,
@@ -381,6 +400,23 @@ from_json(Req, #{action := chat_completions} = State) ->
                 State
             )
     end.
+
+api_compute_status(authenticated_account_required) -> 401;
+api_compute_status(Why) when Why =:= insufficient_damage; Why =:= damage_payment_reverted;
+        Why =:= damage_payment_rejected -> 402;
+api_compute_status(Why) when Why =:= idempotency_conflict; Why =:= compute_reconciliation_required;
+        Why =:= compute_request_in_progress; Why =:= account_compute_busy -> 409;
+api_compute_status(invalid_idempotency_key) -> 400;
+api_compute_status(account_provider_failed) -> 502;
+api_compute_status(_) -> 503.
+
+api_chat_result({ok, Reply, #{compute := Compute}}) ->
+    Billing = maps:get(billing, Compute, #{}),
+    {ok, Reply, maps:with([receipt_id, price_units, charged_units, decimals,
+                          currency, unit, replayed, payer], Billing)};
+api_chat_result({ok, Reply, _Meta}) -> {ok, Reply, #{}};
+api_chat_result({ok, Reply}) -> {ok, Reply, #{}};
+api_chat_result(Other) -> Other.
 
 read_json_object(Req0) ->
     case cowboy_req:read_body(Req0, #{length => 65536, period => 5000}) of

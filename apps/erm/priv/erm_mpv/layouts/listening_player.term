@@ -1,0 +1,167 @@
+[
+    {window, mpv_window,
+        [{title, "ERM · Listen"}, {width, 960}, {height, 700},
+         {min_width, 320}, {min_height, 360}, {show, true},
+         {wm_class, "erm_mpv"}, {wm_instance, "erm_mpv"},
+         {window_role, "erm_mpv_player"}, {class, "erm_mpv dj-window"}],
+        [
+            {scrolled, listening_scroll,
+                [{orient, vertical}, {hscroll, automatic}, {vscroll, automatic},
+                 {hexpand, true}, {vexpand, true}, {class, "dj-scroll"}],
+                [
+                    {frame, player_root,
+                        [{orient, vertical}, {align, fill}, {valign, fill},
+                         {hexpand, true}, {vexpand, true}, {class, "dj-root"}],
+                        [
+                            {frame, dj_header,
+                                [{orient, horizontal}, {spacing, 8}, {class, "dj-header"}],
+                                [
+                                    {label, title_label,
+                                        [{text, "ERM / LISTEN"}, {align, start},
+                                         {hexpand, true}, {class, "dj-wordmark"}]},
+                                    {button, dj_voice_settings,
+                                        [{label, "Voice settings"}, {min_height, 44},
+                                         {tooltip, "Configure Whisper and wake words"},
+                                         {class, "dj-pill"}]},
+                                    {button, dj_auto_button,
+                                        [{label, "Auto · Off"}, {min_height, 44},
+                                         {tooltip, "Let the DJ keep choosing music"},
+                                         {class, "dj-pill"}]}
+                                ]},
+                            {frame, dj_now,
+                                [{orient, vertical}, {spacing, 14}, {orbit_field, true}, {orbit_scene, 0},
+                                 {hexpand, true}, {vexpand, true}, {class, "dj-now"}],
+                                [
+                                    {frame, dj_record,
+                                        [{orient, vertical}, {spacing, 14}, {valign, center}, {hexpand, true}],
+                                        [
+                                            {frame, dj_sleeve_row,
+                                                [{orient, horizontal}, {homogeneous, true}, {spacing, 8},
+                                                 {hexpand, true}, {valign, center}],
+                                                [
+                                                    {frame, dj_sleeve,
+                                                        [{orient, vertical}, {align, center}, {valign, center}],
+                                                        [
+                                                            {picture, dj_cover,
+                                                                [{show, false}, {width, 136}, {height, 136},
+                                                                 {tooltip, "Album artwork"}, {class, "dj-cover"}]},
+                                                            {label, dj_orbit,
+                                                                [{text, ""}, {width, 136}, {height, 136},
+                                                                 {tooltip, "Album artwork unavailable"}, {class, "dj-orbit"}]}
+                                                        ]},
+                                                    {frame, dj_scene_viewport,
+                                                        [{show, true}, {min_height, 136}, {hexpand, true},
+                                                         {class, "dj-scene-viewport"}], []}
+                                                ]},
+                                            {frame, dj_identity,
+                                                [{orient, vertical}, {spacing, 3}, {valign, center}, {hexpand, true}, {class, "dj-identity"}],
+                                                [
+                                                    {label, playback_detail,
+                                                        [{text, "Ready"}, {align, fill}, {class, "dj-kicker"}]},
+                                                    {label, now_playing,
+                                                        [{text, "Choose music"}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-title"}]},
+                                                    {label, dj_artist,
+                                                        [{text, ""}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-artist"}]},
+                                                    {label, dj_album,
+                                                        [{text, ""}, {show, false}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-album"}]},
+                                                    {label, dj_track_detail,
+                                                        [{text, ""}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-metadata"}]},
+                                                    {label, dj_format,
+                                                        [{text, ""}, {show, false}, {align, fill}, {wrap, true},
+                                                         {width_chars, 1}, {class, "dj-format"}]}
+                                                ]}
+                                        ]},
+                                    {frame, dj_clearance,
+                                        [{orient, vertical}, {valign, 'end'}, {hexpand, true}],
+                                        [
+                                            {frame, dj_scene_controls,
+                                                [{orient, horizontal}, {align, center}, {class, "dj-scenes"}],
+                                                [
+                                                    {button, dj_scene_prev,
+                                                        [{label, "‹"}, {min_width, 44}, {min_height, 44},
+                                                         {accessible_label, "Previous visualization"},
+                                                         {tooltip, "Previous visualization"}, {class, "dj-scene-button"}]},
+                                                    {label, dj_scene_name,
+                                                        [{text, "Orbit"}, {width_chars, 6}, {align, center},
+                                                         {class, "dj-scene-name"}]},
+                                                    {button, dj_scene_next,
+                                                        [{label, "›"}, {min_width, 44}, {min_height, 44},
+                                                         {accessible_label, "Next visualization"},
+                                                         {tooltip, "Next visualization"}, {class, "dj-scene-button"}]}
+                                                ]}
+                                        ]}
+                                ]},
+                            {frame, dj_progress,
+                                [{orient, vertical}, {class, "dj-progress"}],
+                                [
+                                    {scale, seek_scale,
+                                        [{orient, horizontal}, {min, 0}, {max, 1000}, {step, 1},
+                                         {value, 0}, {draw_value, false}, {min_height, 32}, {hexpand, true},
+                                         {tooltip, "Playback position"}, {class, "dj-scale"}]},
+                                    {frame, dj_times,
+                                        [{orient, horizontal}],
+                                        [
+                                            {label, elapsed_label,
+                                                [{text, "0:00"}, {align, start}, {hexpand, true}, {class, "dj-time"}]},
+                                            {label, duration_label,
+                                                [{text, "0:00"}, {align, 'end'}, {class, "dj-time"}]}
+                                        ]}
+                                ]},
+                            {frame, dj_controls,
+                                [{orient, vertical}, {spacing, 10}, {class, "dj-controls"}],
+                                [
+                                    {frame, dj_transport,
+                                        [{orient, horizontal}, {align, center}, {spacing, 12}, {class, "dj-transport"}],
+                                        [
+                                            {button, dj_mic_button,
+                                                [{label, "Talk"}, {min_width, 66}, {min_height, 50},
+                                                 {tooltip, "Record one music request. Tap again to cancel."},
+                                                 {class, "dj-button dj-mic"}]},
+                                            {button, play_button,
+                                                [{label, "Play"}, {min_width, 88}, {min_height, 50},
+                                                 {tooltip, "Play or pause"}, {class, "dj-button dj-primary"}]},
+                                            {button, next_button,
+                                                [{label, "Next"}, {min_width, 66}, {min_height, 50},
+                                                 {tooltip, "Choose the next matching track"}, {class, "dj-button"}]}
+                                        ]},
+                                    {frame, dj_request,
+                                        [{orient, horizontal}, {spacing, 8}, {hexpand, true}, {class, "dj-request"}],
+                                        [
+                                            {entry, dj_request_entry,
+                                                [{text, ""}, {placeholder, "Ask for an artist, style or BPM"},
+                                                 {width_chars, 1}, {min_height, 44}, {hexpand, true},
+                                                 {tooltip, "Type a music request and press Enter"}, {class, "dj-entry"}]},
+                                            {button, dj_request_button,
+                                                [{label, "Go"}, {min_width, 48}, {min_height, 44},
+                                                 {tooltip, "Send music request"}, {class, "dj-button"}]}
+                                        ]},
+                                    {frame, dj_volume,
+                                        [{orient, horizontal}, {spacing, 10}, {class, "dj-volume"}],
+                                        [
+                                            {label, volume_label, [{text, "Volume"}, {class, "dj-muted"}]},
+                                            {scale, volume_scale,
+                                                [{orient, horizontal}, {min, 0}, {max, 100}, {step, 1},
+                                                 {value, 50}, {draw_value, false}, {min_height, 36}, {hexpand, true},
+                                                 {tooltip, "Playback volume"}, {class, "dj-scale dj-volume-scale"}]},
+                                            {label, volume_value,
+                                                [{text, "50%"}, {width_chars, 4}, {class, "dj-time"}]}
+                                        ]}
+                                ]},
+                            {frame, dj_feedback,
+                                [{orient, vertical}, {spacing, 4}, {class, "dj-feedback"}],
+                                [
+                                    {label, status_label,
+                                        [{text, ""}, {align, fill}, {wrap, true}, {width_chars, 1},
+                                         {class, "dj-status"}]},
+                                    {label, dj_catalog_status,
+                                        [{text, ""}, {show, false}, {align, fill}, {wrap, true},
+                                         {width_chars, 1}, {class, "dj-muted"}]}
+                                ]}
+                        ]}
+                ]}
+        ]}
+].

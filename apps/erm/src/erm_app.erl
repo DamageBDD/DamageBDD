@@ -102,7 +102,7 @@ stop(_State) ->
     %% gtknode4_sup and the local native process, before this callback runs.
     best_effort(fun() -> cowboy:stop_listener(http_erm) end),
     best_effort(fun() -> persistent_term:erase(erm_wx_env) end),
-    best_effort(fun() -> wx:destroy() end),
+    best_effort(fun() -> erm_otp_compat:destroy_wx() end),
     ok.
 
 best_effort(Fun) when is_function(Fun, 0) ->

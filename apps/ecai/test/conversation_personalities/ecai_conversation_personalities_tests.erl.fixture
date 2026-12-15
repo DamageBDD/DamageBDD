@@ -145,6 +145,7 @@ http_send_forwards_validated_reference(_) ->
     Id = maps:get(id, create(ref_a())),
     {200, Body} = http_post(conversation_message, #{<<"message">> => <<"Hello">>}, Id),
     {Id, <<"alice">>, <<"Hello">>, Options} = ecai_chat:last(),
+    ?assertEqual(<<"alice">>, maps:get(compute_owner, Options)),
     ?assertEqual(ref_a(), maps:get(personality_ref, Options)),
     ?assertEqual(false, maps:get(self_store, Options)),
     assert_no_prompt(Options),

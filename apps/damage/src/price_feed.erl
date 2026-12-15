@@ -5,7 +5,7 @@
 -export([start_link/0, get_prices/0]).
 
 -export([sats_to_damage/1]).
--export([damage_to_sats_quote/2]).
+-export([damage_to_sats_quote/2, execution_quote/2]).
 -export([fetch_coinstore_prices/0]).
 
 %% gen_server callbacks
@@ -45,6 +45,33 @@ damage_to_sats_quote(Damage, MaxAgeMs) when
     is_integer(MaxAgeMs),
     MaxAgeMs > 0
 ->
+    fresh_quote(Damage, MaxAgeMs, fun(Sats) -> max(1, erlang:ceil(Sats)) end);
+damage_to_sats_quote(_Damage, _MaxAgeMs) ->
+    {error, invalid_quote_arguments}.
+
+%% L402 invoices historically round to the nearest sat. Allow one missed
+%% polling interval before taking the execution quote service out of readiness.
+execution_quote(Damage, MinSats) when
+    is_integer(Damage), Damage >= 0, is_integer(MinSats), MinSats >= 0
+->
+    MaxAgeMs = 2 * ?INTERVAL,
+    Round = fun(Sats) -> max(MinSats, round(Sats)) end,
+    case fresh_quote(Damage, MaxAgeMs, Round) of
+        {ok, Quote} ->
+            {ok, Quote#{
+                source => <<"coinstore">>,
+                price_side => <<"ask">>,
+                damage_rounding => <<"up_to_whole_damage">>,
+                sats_rounding => <<"nearest_sat">>,
+                minimum_sats => MinSats,
+                max_age_ms => MaxAgeMs
+            }};
+        Error -> Error
+    end;
+execution_quote(_, _) ->
+    {error, invalid_quote_arguments}.
+
+fresh_quote(Damage, MaxAgeMs, Round) ->
     try get_prices() of
         {ok, #{btc_usdt := BTCUSDT, damage_usdt := DamageUSDT, updated_ms := UpdatedMs}} when
             is_number(BTCUSDT),
@@ -61,7 +88,7 @@ damage_to_sats_quote(Damage, MaxAgeMs) when
                     Sats0 = Damage * DamageUSDT / BTCUSDT * 1.0e8,
                     {ok, #{
                         damage_amount => Damage,
-                        sats => max(1, erlang:ceil(Sats0)),
+                        sats => Round(Sats0),
                         btc_usdt => BTCUSDT,
                         damage_usdt => DamageUSDT,
                         price_updated_ms => UpdatedMs,
@@ -80,9 +107,7 @@ damage_to_sats_quote(Damage, MaxAgeMs) when
     catch
         exit:Reason -> {error, {price_feed_unavailable, Reason}};
         Class:Reason -> {error, {price_feed_failed, Class, Reason}}
-    end;
-damage_to_sats_quote(_Damage, _MaxAgeMs) ->
-    {error, invalid_quote_arguments}.
+    end.
 
 damage_to_sats(Damage0) ->
     Damage =

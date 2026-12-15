@@ -31,6 +31,7 @@ main(Args) ->
             io:format(standard_error,
                 "Grant failed. Usage: erm_bridge_grant.escript --id USER --sha256 HEX64 "
                 "--gid DAMAGE_GID [--ops ping,status,capabilities] [--grants-file PATH]~n"
+                "Add node_unlock to --ops to allow this user to unlock the existing node wallet. "
                 "Use an absolute grants path in an existing trusted directory; "
                 "existing files must be regular and not writable by group/others. "
                 "If a crashed writer left .erm-users.lock, inspect it before removing it.~n", []),
@@ -65,6 +66,7 @@ text(S) -> unicode:characters_to_binary(S).
 allowed(<<"ping">>) -> true;
 allowed(<<"status">>) -> true;
 allowed(<<"capabilities">>) -> true;
+allowed(<<"node_unlock">>) -> true;
 allowed(_) -> false.
 is_hex(B, N) -> byte_size(B) =:= N andalso lists:all(fun(C) ->
     (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f)
@@ -100,7 +102,7 @@ valid_grants(Entries) when is_list(Entries), length(Entries) =< 256 ->
             map_size(G) =:= 3 andalso is_binary(Id) andalso byte_size(Id) > 0
                 andalso byte_size(Id) =< 128 andalso is_binary(Hash)
                 andalso is_hex(Hash,64) andalso is_list(Ops)
-                andalso length(Ops) =< 3 andalso lists:all(fun allowed/1,Ops);
+                andalso length(Ops) =< 4 andalso lists:all(fun allowed/1,Ops);
         (_) -> false
     end, Entries),
     Valid andalso length(lists:usort([maps:get(id,G) || G <- Entries])) =:= length(Entries)

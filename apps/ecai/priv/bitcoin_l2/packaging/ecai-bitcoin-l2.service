@@ -1,0 +1,37 @@
+[Unit]
+Description=ECAI Bitcoin raw Ethernet sync companion
+After=network-pre.target systemd-sysusers.service systemd-tmpfiles-setup.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ecai-btc
+Group=ecai-btc
+# Only this fixed, root-owned helper may administratively raise the configured link.
+ExecStartPre=+/usr/bin/python3 -E -s -B /usr/lib/ecai-bitcoin-l2/ecai_btc_node.py prepare-link
+ExecStart=/usr/bin/python3 -E -s -B /usr/lib/ecai-bitcoin-l2/ecai_btc_node.py daemon
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+RuntimeDirectory=ecai-bitcoin-l2
+RuntimeDirectoryMode=0755
+StateDirectory=ecai-bitcoin-l2
+StateDirectoryMode=0700
+UMask=0077
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_PACKET AF_INET AF_UNIX AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+%% UI side effects are disabled while the real optional bootstrap runs.
+-module(erm_sup).
+-export([sync_gtknode4/0,sync_lens/0]).
+sync_gtknode4()->ok.
+sync_lens()->ok.

@@ -8,7 +8,7 @@
 -export([serve/2, configure/1, handle_frame/2]).
 -endif.
 -define(MAX_FRAME, 65536).
--define(OPS, [<<"ping">>, <<"status">>, <<"capabilities">>]).
+-define(OPS, [<<"ping">>, <<"status">>, <<"capabilities">>, <<"node_unlock">>]).
 
 child_spec() ->
     #{id => ?MODULE, start => {?MODULE, start_link, []}, restart => permanent,
@@ -188,6 +188,7 @@ accept_loop(Listener, C) ->
         {error, _} -> timer:sleep(50), accept_loop(Listener, C)
     end.
 serve(Socket, C) ->
+    process_flag(sensitive, true),
     case gen_tcp:recv(Socket, 0, maps:get(request_timeout_ms, C)) of
         {ok, Frame} when byte_size(Frame) =< ?MAX_FRAME ->
             Reply = try handle_frame(Frame, C) catch _:_ -> failure(<<"invalid_request">>) end,
@@ -206,17 +207,35 @@ handle_frame(Frame, C) ->
             case authenticate(Token, C) of
                 {ok, Principal} ->
                     case lists:member(Op, maps:get(operations, Principal)) of
-                        true -> success(dispatch(Op, Principal));
+                        true -> authorized_reply(Op, Request, Principal);
                         false -> failure(<<"forbidden">>)
                     end;
                 {error, Code} -> failure(Code)
             end;
         false -> failure(<<"invalid_request">>)
     end.
+%% Only the unlock operation accepts a password. The frame limit bounds
+%% all decoded fields and callers cannot add arguments to other operations.
+valid_request(#{<<"v">> := 1, <<"token">> := Token, <<"op">> := <<"node_unlock">>,
+                <<"password">> := Password} = Request) ->
+    map_size(Request) =:= 4 andalso hex64(Token) andalso is_binary(Password);
 valid_request(#{<<"v">> := 1, <<"token">> := Token, <<"op">> := Op} = Request) ->
     map_size(Request) =:= 3 andalso hex64(Token) andalso
     is_binary(Op) andalso byte_size(Op) > 0 andalso byte_size(Op) =< 64;
 valid_request(_) -> false.
+
+authorized_reply(<<"node_unlock">>, #{<<"password">> := Password}, _) ->
+    case damage_node_unlock:unlock(Password) of
+        ok -> success(#{<<"state">> => <<"unlocked">>});
+        {error, Reason} -> failure(atom_to_binary(Reason, utf8))
+    end;
+authorized_reply(<<"node_unlock">>, _, _) ->
+    case damage_node_unlock:status() of
+        {ok, State} -> success(#{<<"state">> => atom_to_binary(State, utf8)});
+        {error, unavailable} -> failure(<<"unavailable">>)
+    end;
+authorized_reply(Op, _, Principal) ->
+    success(dispatch(Op, Principal)).
 
 authenticate(Token, C) ->
     case read_grants(maps:get(grants_file, C), maps:get(uid, C)) of
@@ -267,7 +286,7 @@ parse_grants(Data) ->
 valid_grant(#{id := Id, token_sha256 := Hash, operations := Ops} = G) ->
     map_size(G) =:= 3 andalso is_binary(Id) andalso byte_size(Id) > 0 andalso
     byte_size(Id) =< 128 andalso hex64(Hash) andalso is_list(Ops) andalso
-    length(Ops) =< 3 andalso lists:all(fun(Op) -> lists:member(Op, ?OPS) end, Ops);
+    length(Ops) =< length(?OPS) andalso lists:all(fun(Op) -> lists:member(Op, ?OPS) end, Ops);
 valid_grant(_) -> false.
 unique_grants(Grants) ->
     Ids = [maps:get(id, G) || G <- Grants],

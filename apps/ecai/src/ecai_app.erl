@@ -97,7 +97,9 @@ get_trails() ->
         [
             ecai_api,
             ecai_flight_http,
+            ecai_stellar_http,
             ecai_external_services_http,
+            ecai_bitcoin_l2_http,
             damage_agent_http,
             damage_bdd_routing_http,
             damage_bdd_http,

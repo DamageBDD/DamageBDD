@@ -1,0 +1,45 @@
+%% Record the exact verified file loaded by the production DJ media boundary.
+-module(erm_mpv_proc).
+-export([ensure_started/0,command/2,command/3,finish_current/0]).
+
+ensure_started() -> ok.
+command(load_cached_audio,[Path,Format]) ->
+    ets:delete(dj_playback_fixture,staged),
+    start_entry(next_id(),Path,Format).
+command(play,[],_) -> ok;
+command(stage_file,[Current,Path,Format],_) ->
+    case {ets:lookup(dj_playback_fixture,entry),ets:lookup(dj_playback_fixture,staged)} of
+        {[{entry,Current,_,_}],[]} ->
+            Id=next_id(), ets:insert(dj_playback_fixture,{staged,Id,Path,Format}), {ok,Id};
+        _ -> {error,playback_changed}
+    end;
+command(discard_next,[Id,Path],_) ->
+    ets:match_delete(dj_playback_fixture,{staged,Id,Path,'_'}), ok;
+command(advance_next,[Current,Id],_) ->
+    case {ets:lookup(dj_playback_fixture,entry),ets:lookup(dj_playback_fixture,staged)} of
+        {[{entry,Current,_,_}],[{staged,Id,_,_}]} -> promote(<<"stop">>);
+        {[{entry,Id,_,_}],_} -> ok;
+        _ -> {error,playback_changed}
+    end;
+command(get_property,[<<"playlist">>],_) ->
+    [{entry,Id,Path,_}]=ets:lookup(dj_playback_fixture,entry),
+    Staged=[#{<<"id">>=>I,<<"filename">>=>P} || {staged,I,P,_}<-ets:lookup(dj_playback_fixture,staged)],
+    {ok,[#{<<"id">>=>Id,<<"current">>=>true,<<"filename">>=>Path}|Staged]}.
+
+finish_current() -> promote(<<"eof">>).
+
+promote(Reason) ->
+    [{entry,Old,_,_}]=ets:lookup(dj_playback_fixture,entry),
+    [{staged,Next,Path,Format}]=ets:take(dj_playback_fixture,staged),
+    start_entry(Next,Path,Format),
+    Session=whereis(erm_dj_session),
+    Session!{dj_mpv_event,#{<<"event">>=><<"end-file">>,<<"reason">>=>Reason,<<"playlist_entry_id">>=>Old}},
+    Session!{dj_mpv_event,#{<<"event">>=><<"start-file">>,<<"playlist_entry_id">>=>Next}},
+    Session!{dj_mpv_event,#{<<"event">>=><<"file-loaded">>}},
+    ok.
+
+start_entry(Id,Path,Format) ->
+    ets:update_counter(dj_playback_fixture,count,1,{count,0}),
+    ets:insert(dj_playback_fixture,{entry,Id,Path,Format}), ok.
+
+next_id() -> ets:update_counter(dj_playback_fixture,next_id,1,{next_id,0}).

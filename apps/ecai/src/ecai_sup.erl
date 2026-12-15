@@ -53,6 +53,7 @@ init([]) ->
     PoolSpecs0 =
         ecai_external_services:child_specs() ++
         ecai_flight_service:child_specs() ++
+        ecai_stellar_service:child_specs() ++
         [#{id => ecai_eval_sup, start => {ecai_eval_sup, start_link, []},
            restart => permanent, shutdown => infinity, type => supervisor}] ++
         ecai_supply_chain_srv:child_specs() ++
@@ -256,6 +257,12 @@ maybe_compute_specs() ->
     case application:get_env(ecai, compute_settings_enabled, true) of
         true ->
             [
+                #{id => ecai_account_compute, start => {ecai_account_compute, start_link, []},
+                  restart => permanent, shutdown => 30000, type => worker,
+                  modules => [ecai_account_compute]},
+                #{id => ecai_compute_meter, start => {ecai_compute_meter, start_link, []},
+                  restart => permanent, shutdown => 30000, type => worker,
+                  modules => [ecai_compute_meter]},
                 #{
                     id => ecai_compute_settings,
                     start => {ecai_compute_settings, start_link, []},

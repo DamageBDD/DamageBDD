@@ -1,0 +1,3 @@
+-module(ecai_music_recommender).
+-export([recommend/5]).
+recommend(_,_,_,_,_)->erlang:error(recommender_failed).

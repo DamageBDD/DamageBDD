@@ -2,6 +2,7 @@
 -module(erm_model_pull).
 -behaviour(gen_server).
 -export([start_link/0, start_link/1, child_spec/0, ensure/1, retry/1, status/0, cancel/0, models/0]).
+-export([installed_path/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 child_spec() ->
     #{
@@ -34,19 +35,11 @@ init(O0) ->
             Map when is_map(Map) -> Map;
             L when is_list(L) -> proplists:to_map(L)
         end,
-    Root0 =
-        case maps:find(cache_dir, O) of
-            {ok, ConfiguredRoot} -> ConfiguredRoot;
-            error -> filename:join([damage_config:state_dir(), "models", "erm"])
-        end,
-    Root = normalize_path(Root0),
+    Root = cache_root(O),
     absolute = filename:pathtype(Root),
     Timeout = maps:get(timeout_ms, O, 600000),
     true = is_integer(Timeout) andalso Timeout >= 1000 andalso Timeout =< 3600000,
-    %% Custom manifests are trusted configuration, never supplied by voice/LLM output.
-    Catalog = maps:merge(
-        erm_model_catalog:all(), normalize_manifests(maps:get(manifests, O, #{}))
-    ),
+    Catalog = catalog(O),
     maps:foreach(fun(_, M) -> validate(M) end, Catalog),
     {ok, #{
         root => Root, catalog => Catalog, timeout => Timeout, active => undefined, models => #{}
@@ -70,8 +63,7 @@ handle_call({ensure, Id, Force}, _, S = #{catalog := Cat, models := States, acti
                 {_, Other, _} when Other =/= undefined -> {reply, {error, busy}, S};
                 _ ->
                     Root = maps:get(root, S),
-                    Key = hex(crypto:hash(sha256, term_to_binary(M))),
-                    Dir = filename:join(Root, Key),
+                    Dir = model_dir(Root, M),
                     Stage = Dir ++ ".stage-" ++ hex(crypto:strong_rand_bytes(12)),
                     Owner = self(),
                     Timeout = maps:get(timeout, S),
@@ -234,6 +226,30 @@ validate(#{files := Files}) when is_list(Files), Files =/= [], length(Files) =< 
     true = length(lists:usort([maps:get(name, F) || F <- Files])) =:= length(Files),
     true = length(lists:usort([maps:get(role, F) || F <- Files])) =:= length(Files),
     ok.
+%% Read-only discovery for consumers such as the DJ. Look only in the final
+%% published directory for this manifest, including after a VM restart.
+installed_path(Id, Role) ->
+    try
+        O = config_map(application:get_env(erm, model_pull, [])),
+        Manifest = maps:get(Id, catalog(O)),
+        Dir = model_dir(cache_root(O), Manifest),
+        Path = maps:get(Role, paths(Dir, maps:get(files, Manifest))),
+        case filelib:is_regular(Path) of true -> {ok, Path}; false -> {error, not_installed} end
+    catch error:_ -> {error, not_installed} end.
+
+cache_root(O) ->
+    case maps:find(cache_dir, O) of
+        {ok, Root} -> normalize_path(Root);
+        error -> normalize_path(filename:join([damage_config:state_dir(), "models", "erm"]))
+    end.
+
+catalog(O) ->
+    %% Custom manifests come from application configuration.
+    maps:merge(erm_model_catalog:all(), normalize_manifests(maps:get(manifests, O, #{}))).
+
+model_dir(Root, Manifest) ->
+    filename:join(Root, hex(crypto:hash(sha256, term_to_binary(Manifest)))).
+
 normalize_path(Path0) ->
     Path =
         case Path0 of

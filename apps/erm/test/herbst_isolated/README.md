@@ -7,6 +7,7 @@ python3 apps/erm/test/herbst_isolated/test_herbst.py
 python3 apps/erm/test/herbst_isolated/test_terminal_launch.py
 python3 apps/erm/test/herbst_isolated/test_media_visibility.py
 python3 apps/erm/test/herbst_isolated/test_media_monitors.py
+python3 apps/erm/test/herbst_isolated/test_rule_reload_x11.py
 ```
 
 The tests execute the packaged autostart with recorded `herbstclient` and X11
@@ -35,9 +36,13 @@ it is absent; neither case creates a default server. Xterm launches advertise
 They also cover failed tag selection and an existing window disappearing before
 it can be focused, both of which must still leave a usable terminal.
 
-Media tests execute the sourced rules and monitor modules, including both
-mirrored asset trees. They check the visible default, actual output-rectangle
+Media tests execute the packaged rules and monitor modules. They check the
+visible default, actual output-rectangle
 matching with reordered logical monitor indices, placement of an existing
 window on a changed role, identical reloads without refocusing, opt-out, touch
 tag names, a rejected placement rule and local-option export to child helpers.
 These command fixtures validate the integration contract, not live WM drawing.
+
+The optional X11 reload test starts herbstluftwm and xterm under xvfb-run on a
+private display. It checks two consecutive reloads, personal rule precedence,
+existing and newly opened windows, and the visible tag.

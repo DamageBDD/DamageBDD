@@ -25,8 +25,9 @@ main([Release0, Source0]) ->
         Ebin = filename:dirname(Erm),
         Priv = filename:join(filename:dirname(Ebin), "priv"),
         lists:foreach(fun(M) -> required(filename:join(Ebin, M ++ ".beam")) end,
-            ["erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py",
-             "erm_mpv", "erm_mpv_proc", "erm_mpv_service"]),
+            ["erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
+             "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
+             "erm_cli", "erm_cli_server", "erm_cli_apps"]),
         required_executable(filename:join(Priv, "erm_greetd_auth")),
         required_executable(filename:join(Priv, "erm_tty_owner")),
         required_executable(filename:join([Priv, "bin", "gtknode4"])),
@@ -35,7 +36,8 @@ main([Release0, Source0]) ->
         required_executable(filename:join(Herbst, "autostart")),
         lists:foreach(fun(Name) ->
             required_executable(filename:join([Herbst, "bin", Name])) end,
-            ["display-layout", "session-menu", "term.sh", "focus-term.sh", "focus-tag.sh", "x11-env"]),
+            ["display-layout", "erm-switch-lock", "session-menu", "term.sh", "focus-term.sh", "focus-tag.sh",
+             "window-index", "x11-env"]),
         required(filename:join([Herbst, "lib", "common.sh"])),
         lists:foreach(fun(Name) ->
             required(filename:join([Herbst, "conf.d", Name ++ ".sh"])) end,
@@ -60,7 +62,8 @@ main([Release0, Source0]) ->
             ["erm-setup", "erm-login-manager"]),
         lists:foreach(fun(Name) -> copy(filename:join(UserPackage, Name),
             filename:join([Release,"bin",Name]), 8#755) end,
-            ["erm-user", "erm-session", "erm-session-ready"]),
+            ["erm", "erm-user", "erm-session", "erm-session-ready"]),
+        relative_link("erm", filename:join([Release,"bin","erm-shell"])),
         copy(filename:join(UserPackage,"install.sh"), filename:join(UserShare,"install.sh"), 8#755),
         copy(filename:join(UserPackage,"erm-user.service"),
             filename:join([UserShare,"systemd","user","erm-user.service"]), 8#644),
@@ -78,14 +81,17 @@ main([Release0, Source0]) ->
         lists:foreach(fun(Name) -> copy(filename:join([Package,"sysconfig",Name]),
             filename:join(Share,Name), 8#644) end, ["greeter.config","session-host.config"]),
         copy(filename:join([Package,"greetd","config.toml"]), filename:join(Share,"greetd.toml"), 8#644),
+        copy(filename:join([Package,"greetd","switch.toml"]), filename:join(Share,"greetd-switch.toml"), 8#644),
         lists:foreach(fun(Name) -> copy(filename:join(Desktop,Name), filename:join(Share,Name),8#644) end,
-            ["erm-greeter.sysusers", "erm-greeter.tmpfiles", "greetd-erm.conf", "erm-session.target", "user.config.example"]),
+            ["check-switch-vt.py", "erm-greeter.sysusers", "erm-greeter.tmpfiles", "greetd-erm.conf", "erm-greetd-switch.service", "erm-session.target", "user.config.example"]),
         copy(filename:join([Source,"apps","erm","doc","erm_display_manager.md"]),
              filename:join(Share,"README.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","tmux-workspaces.md"]),
              filename:join(Share,"tmux-workspaces.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","erm_shell_mpv.md"]),
              filename:join(UserShare,"shell-and-media.md"), 8#644),
+        copy(filename:join([Source,"apps","erm","doc","erm_cli.md"]),
+             filename:join(UserShare,"cli.md"), 8#644),
         copy(filename:join(UserPackage,"README.md"), filename:join(UserShare,"README.md"), 8#644),
         write_public_directories(Release),
         normalize_release_modes(Release),
@@ -134,6 +140,17 @@ required_executable(Path) ->
     end.
 copy(From,To,Mode) ->
     ok = filelib:ensure_dir(To), {ok,_} = file:copy(From,To), ok = file:change_mode(To,Mode).
+
+relative_link(Target, Path) ->
+    case file:read_link_info(Path) of
+        {error,enoent} -> ok = file:make_symlink(Target,Path);
+        {ok,#file_info{type=symlink}} ->
+            case file:read_link(Path) of
+                {ok,Target} -> ok;
+                _ -> error({conflicting_command_alias,Path})
+            end;
+        _ -> error({conflicting_command_alias,Path})
+    end.
 
 %% Pacman preserves existing directory permissions during upgrades. Record
 %% the directories of the validated package payload, so post-install can

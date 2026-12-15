@@ -6,9 +6,8 @@ This change adds **Verify** to the existing DamageBDD dashboard, at
 `/dashboard#verification-tab`. It is an implementation patch, not a claim that
 any deployed AWS signer, credential boundary or Lightning node has passed.
 
-The feature file and context are the only per-check inputs. There are no YAML
-sidecars, per-feature JSON descriptors, frontend check registries or custom pages
-for the three supplied checks. Existing administration pages remain available.
+The workspace discovers deployed Gherkin files and uses the account context
+to populate their inputs.
 
 The operator flow is:
 
@@ -30,11 +29,12 @@ The operator flow is:
 | `nostr-bunker.feature` | Fresh AWS-bunker health/custody checks, then a serialized live relay/signature/denial/audit verification via the existing handoff controller. | No rotation, new client provisioning, restart, Bitcoin custody or complete effective-IAM proof. Existing approved diagnostic identity and relay policy must be configured. |
 | `credential-containment.feature` | Calls the actual browser-session lookup/revoke callbacks against isolated synthetic session state. Verifies a positive control, rejection after revocation, a surviving unrelated session, wallet privilege-policy denials and rejection of a forged admin flag. | Does not publish a secret, scan Git history, revoke a real provider credential or prove GitHub/CI isolation. Release transfer is checked at the wallet-policy function boundary, not by a live HTTP request. |
 | `lightning-payment-policy.feature` | Uses the configured CLN adapter's read-only `getinfo`, then exercises the same amount-policy evaluator called by the live NWC wallet, using synthetic amounts, balance and block height. | No invoice creation, wallet payment, settlement proof, concurrency/debit proof or inspection of all production NWC policies. |
+| `sshd-fail2ban.feature` | Checks the active SSH jail policy and classifies seven representative log entries using the installed filter. | Requires an active jail and the DamageBDD SSH policy helper on the executing node. |
 
-All supplied step implementations require the existing `node_admin` role. Tags
-are descriptive only: writing `@readonly`, `@security` or `@admin` does not confer
-privilege or change what a step does. Normal authenticated managed accounts may
-browse the catalog, but unavailable/unauthorised steps block their execution.
+A feature-level `@node_admin` tag restricts the Verify card, source and
+preview to configured node admins. The runner checks each step module's
+declared role at execution time. Node admins can schedule the same SSH feature
+from **Schedules → Start with a ready-made check → Daily SSH Fail2ban policy**.
 Wallet-only login cannot use this managed execution API.
 
 For the Lightning feature, enter `100000` for `verification_single_msat` and

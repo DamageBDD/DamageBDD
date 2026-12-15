@@ -1,5 +1,24 @@
 # Standalone ERM installation and startup
 
+On Arch Linux x86_64, select the desktop package from the NFT-backed installer.
+To check the latest published package before installing it, run:
+
+```sh
+curl -fsSL https://run.damagebdd.com/install | bash -s -- --package erm-user --check
+```
+
+To install it, run:
+
+```sh
+curl -fsSL https://run.damagebdd.com/install | sudo bash -s -- --package erm-user
+```
+
+The installer looks up `erm-user-archlinux-x86_64`, checks the package digest,
+then compares its native package identity and bundled OTP version with the
+release. Use `--version VERSION` to select a specific published release.
+Publish this target with `features/devops/docker_build_erm_user_arch.feature`.
+Each new build needs its own packaged release version.
+
 Use `apps/erm/packaging/userspace/build.sh release`, `tar`, or
 `pkg --target arch|deb|rpm`. Desktop staging is automatic in all three paths;
 `packaging/desktop/build.sh` delegates to the same entry. Native package builds
@@ -44,6 +63,48 @@ Restore the saved previous manager before removing an active ERM login package.
 
 The complete setup, build-profile rationale, rollback and offline-image workflow
 are documented in [erm_display_manager.md](../../doc/erm_display_manager.md).
+
+## Commands on PATH
+
+For native Android/iOS music players, the optional [Subsonic API](../../doc/erm_subsonic.md)
+serves the existing ERM DJ catalogue and original audio. Configure its dedicated
+password and listener in the user config; it is disabled by default and runs
+independently of an open player window.
+
+Both native packages and the tar installer install `erm` and `erm-shell` in
+`/usr/bin`. Run these as your desktop user:
+
+```sh
+erm start
+erm apps
+erm lens
+erm chat
+erm dj
+erm player
+erm shell
+```
+
+`erm open APP` is equivalent to `erm APP`. Available apps are Lens, Chat, DJ,
+Games, Player, Maps, Anatomy, Voice and Node Unlock; `erm apps` lists their command names without
+requiring a running service. `erm status`, `erm logs`, `erm check`, `erm stop`
+and `erm credentials` expose the existing service helpers.
+
+`erm-shell` is an alias for `erm shell`; both accept `--reconnect`. Only one
+terminal can attach to the service console. Ctrl-D detaches without stopping
+the VM. App commands open windows in the existing user runtime and leave it
+running after the command exits. They respect disabled GTK/media settings.
+
+After upgrading a running older package, restart `erm-user.service` once to
+load the new CLI endpoint. Package setup leaves a running desktop alone. The
+endpoint is a private socket under `$XDG_RUNTIME_DIR/erm-user`, or the same
+`ERM_USER_RUNTIME_DIR` override used by the service. It supports fixed app
+names only and does not enable network RPC or evaluate Erlang expressions.
+
+Setup refuses to replace an unrelated `/usr/bin/erm` or `/usr/bin/erm-shell`.
+Native package removal cleans up only the exact aliases installed by ERM;
+upgrades preserve them. The release also works through `bin/erm` before system
+installation. See [erm_cli.md](../../doc/erm_cli.md) for validation details;
+the installed copy is `/opt/erm-user/share/erm-user/cli.md`.
 
 ## Build toolchain and inherited runtime environment
 
@@ -117,8 +178,9 @@ On Arch, `erlang-core` provides both `compiler.app` and `compile.beam`. A health
 system probe followed by a Rebar error reporting `/opt/erm-user` identifies
 runtime selection as the problem. Verify that the build launch message and
 the same-VM compiler check both report the selected development installation
-before investigating a later build error. The system compiler need not be
-added to the installed ERM runtime.
+before investigating a later build error. The generated application resource
+also declares the OTP compiler as a runtime dependency for source reload, so
+the release must bundle that application.
 
 ## Existing user-runtime configuration and bridge
 
@@ -128,6 +190,13 @@ build context; `erm.app.src.script` removes the system dependency only from that
 standalone build's generated application resource. Ordinary builds preserve the
 existing application contract. A post-release verifier inspects the actual boot
 graph and rejects transitive system-service startup.
+
+The verifier explicitly permits OTP `compiler` for ERM's local source reload.
+An older verifier can reject an otherwise assembled release with
+`error:{badmatch,[compiler]}`; update the verifier and rerun the release hook.
+Unexpected services, including `damage` and `ecai`, remain rejected and are
+reported as `{unexpected_started_applications, Apps}`. The user application and
+the `bin/erm-user` launcher must still be present.
 
 The ERM session host publishes credentials after desktop readiness and starts
 its own session target and the user service. Existing desktop environments use
@@ -221,6 +290,30 @@ Explicit user overrides remain authoritative. The cookie is never shared with
 Damage, and shell attachment works without it. Legacy modules which directly call Damage or
 ECAI APIs are not made remote automatically; expose each required capability
 through the bridge before enabling such a component.
+
+### Unlock the local DamageBDD node
+
+After upgrading both DamageBDD and the ERM desktop, run `erm node-unlock` as
+the desktop user. You can also open the widget with `erm_node_unlock:show().`
+in the ERM console. The widget checks the wallet state before enabling the
+password field. Enter the existing node password and press **Unlock** or Enter.
+An uninitialized wallet needs the first-run password setup in DamageBDD.
+
+Standalone ERM uses the bridge configured above. The node administrator must
+explicitly grant `node_unlock` to the desktop principal. For a user who already
+has the three default operations, set `desktop_principal` to its grant ID and
+`token_digest` to the digest printed by `erm credentials`. Run this from the
+installed Damage release directory.
+
+```sh
+sudo ./bin/erm-bridge-grant --id "$desktop_principal" \
+    --sha256 "$token_digest" --gid "$(id -g damage)" \
+    --ops ping,status,capabilities,node_unlock
+```
+
+The command replaces that principal's operation list. For a custom grant,
+retain the user's existing operations and add `node_unlock`. Grant changes take
+effect on the next request. Choose **Check status** to retry in the open widget.
 
 The user service retains normal control-group termination. New managed tmux
 servers and the user runtime's new MPV backend run in separate transient user

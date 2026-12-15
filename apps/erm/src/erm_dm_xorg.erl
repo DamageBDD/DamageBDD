@@ -85,7 +85,7 @@ launcher_args(broker, Display, XA) ->
     %% session. This client is only its control/log channel; closing it reaps X.
     ["--xorg", Display, XA, vt_number()];
 launcher_args(direct, Display, XA) ->
-    [Display, "-auth", XA, "-nolisten", "tcp", "-keeptty", "vt" ++ vt_number()].
+    [Display, "-auth", XA, "-nolisten", "tcp", "-keeptty", "-novtswitch", "vt" ++ vt_number()].
 
 private_authority(Prefix) ->
     case runtime_dir() of
@@ -137,7 +137,15 @@ vt_number() ->
             catch error:badarg -> error(invalid_vt) end
     end.
 
-display_number() -> erm_dm_config:get(display_number, 0).
+display_number() ->
+    %% The tty broker derives XDG_VTNR from the controlling terminal. Keep the
+    %% administrator's primary display for both roles, and reserve a different
+    %% display for the companion even on upgrades with the old role configs.
+    Primary = erm_dm_config:get(display_number, 0),
+    case {os:getenv("XDG_VTNR"), Primary} of
+        {"8", N} when is_integer(N), N >= 0, N =< 65535 -> (N + 8) rem 65536;
+        _ -> Primary
+    end.
 socket_path(N) -> filename:join("/tmp/.X11-unix", "X" ++ integer_to_list(N)).
 
 wait_display(N, Port, Display, XA, Probe, Deadline) ->

@@ -38,10 +38,10 @@ class ArchHookTests(unittest.TestCase):
         self.install.chmod(0o755)
         self.adapter = SOURCE / "apps/erm/packaging/userspace/pkg-bin/fpm"
 
-    def package_script(self, *extra, destination="/opt/erm-hook-fixture"):
+    def package_script(self, *extra, destination="/opt/erm-hook-fixture", package_name="erm-hook-fixture"):
         archive = self.root / "erm-hook-fixture.pkg.tar.gz"
         result = subprocess.run([
-            str(self.adapter), "-s", "dir", "-t", "pacman", "-n", "erm-hook-fixture",
+            str(self.adapter), "-s", "dir", "-t", "pacman", "-n", package_name,
             "-v", "1.0.1", "-a", "x86_64", "-p", str(archive), "--force",
             "--pacman-compression", "gz", "--after-install", str(self.install),
             *extra, str(self.payload) + "/=" + destination,
@@ -79,6 +79,25 @@ class ArchHookTests(unittest.TestCase):
         self.execute_hook(script, "post_install", "1.0.1")
         self.execute_hook(script, "post_upgrade", "1.0.1", "1.0.0")
         self.assertEqual(["install:1.0.1", "upgrade:1.0.1 1.0.0"], self.log.read_text().splitlines())
+
+    def test_real_package_embeds_independent_cli_cleanup(self):
+        script = self.package_script(package_name="erm-user", destination="/opt/erm-user")
+        offline = self.root / "offline"
+        commands = offline / "usr/bin"
+        commands.mkdir(parents=True)
+        for name in ("erm", "erm-shell"):
+            (commands / name).symlink_to(f"/opt/erm-user/bin/{name}")
+        replacement = offline / "opt/erm-user/bin/erm"
+        replacement.parent.mkdir(parents=True)
+        replacement.write_text("replacement release")
+        # Feed the hook its supported offline-root argument rather than ever
+        # invoking package removal against the machine running this test.
+        self.execute_hook(script, "post_remove", "--root", str(offline))
+        self.assertTrue((commands / "erm").is_symlink())
+        replacement.unlink()
+        self.execute_hook(script, "post_remove", "--root", str(offline))
+        self.assertFalse((commands / "erm").is_symlink())
+        self.assertFalse((commands / "erm-shell").is_symlink())
 
     def test_private_source_hook_modes_recover_through_real_provider_runner(self):
         plugin = os.environ.get("ERM_TEST_PKG_SOURCE")

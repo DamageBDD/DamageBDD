@@ -212,6 +212,7 @@ issue_challenge(Req0, Scope, AmountMsat, BodyBin, MacB64, Uses, Bolt11, PaymentH
             BodyBin,
             Req0
         ),
+    damage_metrics:l402_challenged(),
     {Req1, Meta}.
 
 %% Accept the facade's current map result and an explicitly wrapped success.
@@ -326,7 +327,7 @@ mark_paid(MacB64, _PH, PaidMsat) ->
                     case PaidMsat1 > 0 of
                         true ->
                             Sats = PaidMsat1 div 1000,
-                            Damage = price_feed:sats_to_damage(Sats),
+                            Damage = paid_damage_equivalent(Sats),
                             Meta =
                                 Meta0#{
                                     paid => true,
@@ -336,6 +337,7 @@ mark_paid(MacB64, _PH, PaidMsat) ->
                                         maps:get(damage_available, Meta0, 0) + Damage
                                 },
                             ets:insert(?TAB, {MacB64, Meta}),
+                            damage_metrics:l402_paid(PaidMsat1),
                             ?LOG_INFO(
                                 "L402 paid macaroon=~p sats=~p damage=~p",
                                 [MacB64, Sats, Damage]
@@ -352,22 +354,28 @@ mark_paid(MacB64, _PH, PaidMsat) ->
             ok
     end.
 
+%% The CLN settlement is authoritative even if the optional unit conversion
+%% cannot be calculated. Keep previously recorded units and credit no new ones.
+paid_damage_equivalent(Sats) ->
+    case price_feed:sats_to_damage(Sats) of
+        Damage when is_integer(Damage), Damage >= 0 -> Damage;
+        _ ->
+            ?LOG_WARNING("L402 settlement recorded without a DAMAGE equivalent"),
+            0
+    end.
+
 normalize_ev(Ev) when is_map(Ev) ->
     %% expect CLN event like #{payment_hash:=..., amount_msat:=...} or binary keys
     PH0 = maps:get(payment_hash, Ev, maps:get(<<"payment_hash">>, Ev, undefined)),
-    Msat0 = maps:get(
-        amount_msat,
-        Ev,
-        maps:get(
-            <<"amount_msat">>,
-            Ev,
-            maps:get(
-                received_msat,
-                Ev,
-                maps:get(amount_received_msat, Ev, maps:get(<<"amount_received_msat">>, Ev, 0))
-            )
-        )
-    ),
+    %% CLN can report both the invoiced amount and the actual amount received.
+    Msat0 = case invoice_field(amount_received_msat, Ev) of
+        undefined ->
+            case invoice_field(received_msat, Ev) of
+                undefined -> invoice_field(amount_msat, Ev);
+                Received -> Received
+            end;
+        Received -> Received
+    end,
     #{
         payment_hash_hex => normalize_hex(PH0),
         amount_msat => to_int(Msat0)
@@ -415,6 +423,7 @@ verify_token(MacB64, PreimageHex, _Req) ->
                                     case maps:get(paid, Meta0, false) of
                                         true ->
                                             Meta = dec_uses(MacB64, Meta0),
+                                            damage_metrics:l402_redeemed(),
                                             {ok, Meta};
                                         false ->
                                             {error, unpaid}

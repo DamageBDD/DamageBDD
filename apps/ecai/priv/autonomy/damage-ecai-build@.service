@@ -1,0 +1,33 @@
+[Unit]
+Description=ECAI isolated release build %i
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=damage-build
+Group=damage-autonomy-build
+UMask=0027
+# Install these trusted BEAM files separately from releases being built.
+ExecStart=/usr/bin/flock --exclusive --timeout 1700 /run/damage-autonomy/build.lock /usr/bin/erl +S 4:4 -noshell -pa /opt/damage-maintenance/ebin -s ecai_autonomy_builder main %i
+TimeoutStartSec=1800
+RuntimeMaxSec=1800
+KillMode=control-group
+TimeoutStopSec=15
+SendSIGKILL=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/damage-autonomy/builds/%i /run/damage-autonomy/build.lock
+ReadOnlyPaths=/etc/damage-autonomy/build.config /opt/damage-maintenance
+MemoryMax=8G
+TasksMax=256

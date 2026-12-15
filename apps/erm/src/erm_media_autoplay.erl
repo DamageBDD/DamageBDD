@@ -7,7 +7,8 @@
 %%%
 %%% When MPV is genuinely idle, the persisted playlist progression is resumed
 %%% from the saved current item. A new default playlist is built only when no
-%%% persisted queue exists.
+%%% persisted queue exists. Discovery is shared with the background scanner;
+%%% autoplay waits outside the playlist owner so playback reads stay responsive.
 %%%-------------------------------------------------------------------
 -module(erm_media_autoplay).
 -behaviour(gen_server).
@@ -109,17 +110,20 @@ resume_or_build_playlist(S = #st{playlist_file = PlaylistFile, retry_ms = RetryM
     case resumable_tracks() of
         {ok, []} ->
             Mode = default_playlist_mode(),
-            case playlist:load_default(Mode) of
+            %% Join the startup scan rather than replacing its in-flight work
+            %% with a synchronous load_default/1. The scanner applies the
+            %% configured initial mode when it first fills an empty queue.
+            case safe_playlist_call(ensure_scanned, []) of
                 {ok, 0} ->
                     ?LOG_WARNING(
-                        "ERM media autoplay found no media files in default dirs ~p",
+                        "ERM media autoplay found no media files after scanning dirs ~p",
                         [playlist:default_media_dirs()]
                     ),
                     {{error, no_media}, S};
                 {ok, Count} ->
                     start_progression(Count, Mode, PlaylistFile, S);
                 {error, Reason} ->
-                    schedule_retry({playlist_load_failed, Reason}, RetryMs, S)
+                    schedule_retry({playlist_scan_failed, Reason}, RetryMs, S)
             end;
         {ok, Tracks} ->
             %% progression/0 starts at the saved current track and retains
@@ -222,7 +226,10 @@ sync_full_playlist_from_mpv(Status) ->
 import_playlist_from_mpv(Status) ->
     case mpv_command(get_property, [<<"playlist">>]) of
         {ok, Entries} when is_list(Entries) ->
-            Paths = [Path || Entry <- Entries, {ok, Path} <- [mpv_playlist_entry_path(Entry)]],
+            %% A surviving DJ queue can include a staged, evictable recording.
+            %% Only durable paths belong in the user's persisted local playlist.
+            Paths = [Path || Entry <- Entries, {ok, Path} <- [mpv_playlist_entry_path(Entry)],
+                             not erm_dj_media:is_managed_path(Path)],
             CurrentPath = status_value(path, Status),
             case Paths of
                 [] ->

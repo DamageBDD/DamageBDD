@@ -1,0 +1,6 @@
+-module(playlist).
+-export([all/0,current/0,sync_current_path/1,peek_next/0]).
+all()->[].
+current()->{error,empty}.
+sync_current_path(_)->{error,empty}.
+peek_next()->persistent_term:get(dj_ui_owner)!legacy_next,{error,empty}.

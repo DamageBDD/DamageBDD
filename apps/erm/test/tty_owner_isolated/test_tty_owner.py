@@ -2,6 +2,7 @@
 """Compile-only/negative tests plus an opt-in-capability PTY integration smoke."""
 import errno
 import json
+import fcntl
 import os
 from pathlib import Path
 import pty
@@ -80,7 +81,7 @@ assert record["tty"] == expected_tty, record
 assert record["pgrp"] == record["foreground"], record
 assert record["home"] == expected_home == record["cwd"], record
 assert record["home_marker"] is None, record
-assert record["argv"] == [":42", "-auth", authority, "-nolisten", "tcp", "-keeptty", "vt7"], record
+assert record["argv"] == [":42", "-auth", authority, "-nolisten", "tcp", "-keeptty", "-novtswitch", "vt7"], record
 assert b"fake-xorg-stderr" in out
 assert finish(client(":42", vt_arg="8"))[0] == 125
 link = base / "authority-link"
@@ -158,10 +159,17 @@ class TtyOwnerTests(unittest.TestCase):
             raise
 
     def run_pty_smoke(self, mode):
-        if mode != "fork_only":
+        if mode not in ("fork_only", "duplicate"):
             self.check_sockets()
         with tempfile.TemporaryDirectory(prefix="erm-tty-smoke-") as temp:
             base = Path(temp)
+            lock_dir = base / "erm-dm"
+            lock_dir.mkdir(mode=0o700)
+            # Model another running desktop for the same UID.
+            if mode == "duplicate":
+                fd = os.open(lock_dir, os.O_RDONLY)
+                self.addCleanup(os.close, fd)
+                fcntl.flock(fd, fcntl.LOCK_EX)
             fake = base / "fake-Xorg"
             fake.write_text(FAKE_XORG.replace("PYTHON", sys.executable, 1))
             fake.chmod(0o700)
@@ -208,6 +216,11 @@ class TtyOwnerTests(unittest.TestCase):
                 os.close(master)
             output = b"".join(chunks).decode(errors="replace")
             self.assertTrue(os.WIFEXITED(status), output)
+            if mode == "duplicate":
+                self.assertEqual(os.WEXITSTATUS(status), 125, output)
+                self.assertIn("cannot claim this account", output)
+                self.assertFalse((base / "observed.json").exists())
+                return
             self.assertEqual(os.WEXITSTATUS(status), 23 if mode == "exit_cleanup" else 37, output)
             self.assertFalse(list(base.glob("erm-tty-*")), "broker socket directory leaked")
             if mode == "exit_cleanup":
@@ -220,7 +233,7 @@ class TtyOwnerTests(unittest.TestCase):
                 self.assertEqual(record["ctty_sid"], pid)
                 self.assertEqual(record["pgrp"], record["foreground"])
                 self.assertEqual(record["argv"], [":42", "-auth", str(auth), "-nolisten",
-                                                   "tcp", "-keeptty", "vt7"])
+                                                   "tcp", "-keeptty", "-novtswitch", "vt7"])
                 self.assertEqual(record["home"], str(desktop_home))
                 self.assertEqual(record["cwd"], str(desktop_home))
                 self.assertIsNone(record["home_marker"])
@@ -228,6 +241,9 @@ class TtyOwnerTests(unittest.TestCase):
                 self.assertIn("tty-owner fork passed", output)
             else:
                 self.assertIn("tty-owner smoke passed", output)
+
+    def test_second_session_for_same_uid_is_refused_before_xorg(self):
+        self.run_pty_smoke("duplicate")
 
     def test_real_xorg_fork_preserves_controlling_tty_and_desktop_home(self):
         self.run_pty_smoke("fork_only")

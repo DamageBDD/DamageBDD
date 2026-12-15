@@ -12,16 +12,20 @@ from playwright.async_api import async_playwright
 
 APP = Path(__file__).resolve().parents[2]
 CATALOG = json.loads((APP / 'test/fixtures/schedule-templates/catalog.json').read_text())
+LOCAL = dict(id='sshd-fail2ban-daily', kind='local_feature', title='Daily SSH Fail2ban policy',
+    category='Security', description='Verify the local SSH jail.', cron_spec='0 9 * * *', fields=[])
+LOCAL_SOURCE = (APP / 'priv/features/verification/sshd-fail2ban.feature').read_text()
 HTML = '''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Schedule starter checks — fixture preview</title><style>body{margin:0;padding:24px;background:#0c111b;color:#eef3fa;font-family:system-ui,sans-serif}*{box-sizing:border-box}.fixture-banner{font-size:12px;color:#a7b6c9;margin-bottom:12px}#schedules-tab{max-width:1440px;margin:auto}button,input,textarea,select{font:inherit} [hidden]{display:none!important}</style></head>
 <body class="damage-dashboard"><div class="fixture-banner">INTERACTIVE FIXTURE · API responses are simulated. No target requests or wallet transactions.</div>
 <section id="schedules-tab"><div class="schedules-v2-root" data-schedules-v2-root></div></section>
-<script>window.TokenManager={getToken:()=>"fixture-token"};</script>
+<script>window.fixtureToken="fixture-token";window.TokenManager={getToken:()=>window.fixtureToken};</script>
 <script type="module">import {updateSchedulesTable} from '/static/js/schedules-v2.js'; window.refreshSchedules=updateSchedulesTable; await updateSchedulesTable(); window.ready=true;</script></body></html>'''
 
 async def run(args):
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     state = dict(calls=[], schedules=[], delay=0, render_delay=0, catalog_error=False, create_error=False)
+    admin_catalog_started, release_admin_catalog = asyncio.Event(), asyncio.Event()
     errors=[]
     async with async_playwright() as p:
         browser = await p.chromium.launch(executable_path=args.chromium, headless=True, args=['--no-sandbox'])
@@ -33,12 +37,21 @@ async def run(args):
             def reply(body, code=200): return dict(body=body,code=code)
             data=request['data']
             state['calls'].append(dict(path=path,method=request['method'],data=data))
-            assert request['headers'].get('authorization')=='Bearer fixture-token'
+            bearer = request['headers'].get('authorization')
+            assert bearer in ('Bearer fixture-token', 'Bearer admin-token')
+            admin = bearer == 'Bearer admin-token'
             if path=='/api/schedules/v2/templates':
+                if admin and state.get('hold_catalog'):
+                    admin_catalog_started.set()
+                    await release_admin_catalog.wait()
                 if state['catalog_error']: return reply(dict(status='notok',error='catalogue unavailable'),503)
-                else: return reply(dict(status='ok',data=CATALOG))
+                else: return reply(dict(status='ok',data=CATALOG + ([LOCAL] if admin else [])))
             elif path=='/api/schedules/v2/templates/render':
                 await asyncio.sleep(state['render_delay'])
+                if data['template_id'] == LOCAL['id']:
+                    assert admin and data['params'] == {}
+                    return reply(dict(status='ok', kind=LOCAL['kind'], feature=LOCAL_SOURCE,
+                        cron_spec=LOCAL['cron_spec'], window_days=7, note='Check the local DamageBDD node.'))
                 t=next(t for t in CATALOG if t['id']==data['template_id'])
                 params=data['params']; assert params['authorized'] is True
                 options={k:v for k,v in params.items() if k not in ['authorized','target_url']}
@@ -61,7 +74,8 @@ async def run(args):
                 await asyncio.sleep(.2)
                 if state['create_error']:
                     return reply(dict(status='notok',error='schedule_execution_in_progress'),409)
-                s=dict(id='fixture-schedule',status='active',feature_title=data['feature'].splitlines()[0],feature_hash='bafy_fixture',
+                title = next(line.strip() for line in data['feature'].splitlines() if line.strip().startswith('Feature:'))
+                s=dict(id='fixture-schedule',status='active',feature_title=title,feature_hash='bafy_fixture',
                     cron_spec=data['cron_spec'],timezone=data['timezone'],start_at=data['start_at'],end_at=data['end_at'],
                     funded=data['lock_amount'],remaining=data['lock_amount'],max_cost_per_run=345000000)
                 state['schedules']=[s]; return reply(dict(status='ok',schedule_id=s['id']))
@@ -166,9 +180,56 @@ const wallet={signTransactionSmart:async()=>{throw new Error('No real wallet tra
         await page.keyboard.press('Escape')
         assert await page.locator('#sv2-modal').is_hidden()
         assert await page.evaluate('document.activeElement.dataset.templateId')=='node-exposure'
+        async def switch_account(token):
+            await page.evaluate("""token => {
+              window.fixtureToken = token;
+              document.dispatchEvent(new Event('auth:changed'));
+            }""", token)
+        local_card = page.locator('[data-template-id="sshd-fail2ban-daily"]')
+        await switch_account('admin-token')
+        await page.evaluate('window.refreshSchedules()')
+        await local_card.wait_for()
+        card_details = await local_card.locator('..').locator('small').inner_text()
+        assert card_details == 'Daily at 09:00 UTC'
+        await local_card.click()
+        form = page.locator('#sv2-template-form')
+        assert await form.locator('input').count() == 0
+        assert not re.search(r'permission|domain|URL|probe|endpoint', await form.inner_text(), re.I)
+        await form.get_by_role('button', name='Review schedule').click()
+        assert await page.locator('#sv2-feature').input_value() == LOCAL_SOURCE
+        assert await page.locator('#sv2-frequency').input_value() == 'daily-utc'
+        assert await page.locator('[data-window="7"]').evaluate("b => b.classList.contains('active')")
+        assert await page.locator('#sv2-create').is_disabled()
+        await page.locator('#sv2-preview').click()
+        await page.wait_for_function('!document.getElementById("sv2-create").disabled')
+        assert [c for c in state['calls'] if c['path'].endswith('/preview')][-1]['data']['cron_spec'] == '0 9 * * *'
+        await page.locator('#sv2-create').click()
+        await page.locator('.sv2-feature-title', has_text='Verify the local SSH Fail2ban policy').wait_for()
+        created = [c for c in state['calls'] if c['path']=='/api/schedules/v2' and c['method']=='POST'][-1]['data']
+        assert created['feature'] == LOCAL_SOURCE and created['end_at'] - created['start_at'] == 7 * 86400
+        # A sign-out while rendering clears the selection; the late draft cannot reopen it.
+        state['render_delay'] = .2
+        await local_card.click()
+        await form.get_by_role('button', name='Review schedule').click()
+        await page.wait_for_function('document.getElementById("sv2-template-form").dataset.busy === "true"')
+        await switch_account('')
+        await page.wait_for_timeout(300)
+        assert await page.locator('#sv2-modal').is_hidden()
+        assert await local_card.count() == 0
+        # A late admin response cannot overwrite the catalogue fetched for the next account.
+        await switch_account('admin-token')
+        state['hold_catalog'] = True
+        await page.evaluate("() => { window.pendingAdminRefresh = window.refreshSchedules(); }")
+        await asyncio.wait_for(admin_catalog_started.wait(), 3)
+        await switch_account('fixture-token')
+        await page.evaluate('window.refreshSchedules()')
+        release_admin_catalog.set()
+        await page.evaluate('window.pendingAdminRefresh')
+        assert await local_card.count() == 0
+        assert await page.locator('[data-template-id]').count() == len(CATALOG)
         assert not errors, errors
-        (out/'browser-results.json').write_text(json.dumps(dict(result='PASS',checks=14,errors=errors,calls=state['calls']),indent=2))
-        print('PASS: 14 browser checks; API fixtures only; no live target requests or wallet transactions.')
+        (out/'browser-results.json').write_text(json.dumps(dict(result='PASS',checks=17,errors=errors,calls=state['calls']),indent=2))
+        print('PASS: Schedule starter browser checks completed with simulated APIs.')
         await browser.close()
 
 if __name__=='__main__':

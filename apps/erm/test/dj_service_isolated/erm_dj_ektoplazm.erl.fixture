@@ -1,5 +1,6 @@
 -module(erm_dj_ektoplazm).
--export([discover/0,fetch_release/1]).
+-export([discover/0,fetch_release/1,catalog_seeds/0]).
+catalog_seeds()->[].
 discover()->timer:sleep(150),{ok,[<<"https://ektoplazm.com/free-music/fixture">>]}.
 fetch_release(<<"https://ektoplazm.com/free-music/crash">>)->erlang:exit(self(),kill);
 fetch_release(URL)->{ok,#{id=><<"release">>,title=><<"Fixture album">>,artist=><<"Fixture artist">>,source=>ektoplazm,

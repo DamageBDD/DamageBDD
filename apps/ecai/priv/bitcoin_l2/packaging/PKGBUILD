@@ -1,0 +1,22 @@
+pkgname=ecai-bitcoin-l2
+pkgver=0.2.0
+pkgrel=1
+pkgdesc='Boot-managed signed Bitcoin block transport over raw Ethernet'
+arch=('any')
+license=('Apache-2.0')
+depends=('python' 'python-cryptography' 'iproute2' 'systemd')
+optdepends=('bitcoin-daemon: local Bitcoin Core RPC server')
+install=ecai-bitcoin-l2.install
+source=('ecai_btc.py' 'ecai_btc_node.py' 'ecai-bitcoin-l2.service' 'ecai-bitcoin-l2' 'sysusers.conf' 'tmpfiles.conf' 'config.default.json' 'NODE.md')
+# build_package.py inserts content hashes for the exact staged source files.
+sha256sums=(@HASHES@)
+package() {
+    install -Dm644 "$srcdir/ecai_btc.py" "$pkgdir/usr/lib/ecai-bitcoin-l2/ecai_btc.py"
+    install -Dm644 "$srcdir/ecai_btc_node.py" "$pkgdir/usr/lib/ecai-bitcoin-l2/ecai_btc_node.py"
+    install -Dm755 "$srcdir/ecai-bitcoin-l2" "$pkgdir/usr/bin/ecai-bitcoin-l2"
+    install -Dm644 "$srcdir/ecai-bitcoin-l2.service" "$pkgdir/usr/lib/systemd/system/ecai-bitcoin-l2.service"
+    install -Dm644 "$srcdir/sysusers.conf" "$pkgdir/usr/lib/sysusers.d/ecai-bitcoin-l2.conf"
+    install -Dm644 "$srcdir/tmpfiles.conf" "$pkgdir/usr/lib/tmpfiles.d/ecai-bitcoin-l2.conf"
+    install -Dm644 "$srcdir/config.default.json" "$pkgdir/usr/share/ecai-bitcoin-l2/config.default.json"
+    install -Dm644 "$srcdir/NODE.md" "$pkgdir/usr/share/doc/ecai-bitcoin-l2/NODE.md"
+}

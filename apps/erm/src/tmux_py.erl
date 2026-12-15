@@ -267,7 +267,7 @@ ensure_locked(C, Plan, Opts) ->
               bootstrap_window => maps:get(name, First),
               bootstrap_directory => maps:get(directory, First),
               environment => Env},
-    Boot1 = case maps:get(command, First, undefined) of
+    Boot1 = case pane_command(First) of
         undefined -> Boot;
         Cmd -> Boot#{bootstrap_command => Cmd}
     end,
@@ -309,7 +309,7 @@ reconcile_window(Ctl, Session, W, Existing, Plan) ->
             Args = ["new-window", "-d", "-P", "-F", "#{window_id}",
                     "-t", "=" ++ Session ++ ":", "-n", Name,
                     "-c", maps:get(directory, W)],
-            Args1 = append_command(Args, maps:get(command, W, undefined)),
+            Args1 = append_command(Args, pane_command(W)),
             Result = checked(Ctl, Args1),
             Id = case maps:get(stdout, Result, []) of
                 [I | _] -> line_binary(I);
@@ -1170,6 +1170,21 @@ configured_command(undefined) -> undefined;
 configured_command(false) -> undefined;
 configured_command([]) -> undefined;
 configured_command(C) -> text(C).
+
+%% Guard the dev shell in legacy tmux YAML. Check liveness in the new pane
+%% so an existing session can still be attached without probing the node.
+pane_command(#{command := Cmd, directory := Dir}) when is_list(Cmd) ->
+    case string:lexemes(Cmd, " \t") =:= ["rebar3", "shell"] andalso
+         filelib:is_regular(filename:join([Dir, "apps", "damage", "src", "damage.app.src"])) of
+        true ->
+            case code:priv_dir(erm) of
+                {error, Why} -> fail({damage_shell_launcher_unavailable, Why});
+                Priv -> "exec sh " ++ shell_quote(filename:join([Priv, "bin", "erm_damage_shell"]))
+            end;
+        false -> Cmd
+    end;
+pane_command(W) -> maps:get(command, W, undefined).
+
 append_command(Args, undefined) -> Args;
 append_command(Args, C) -> Args ++ [C].
 directory(D) -> absolute_path(D).

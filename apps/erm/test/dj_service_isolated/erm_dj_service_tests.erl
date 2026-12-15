@@ -4,7 +4,7 @@ lifecycle_test()->
  D=tmp(), {ok,_}=erm_dj:start_link(#{data_dir=>D}),
  try
   ?assertMatch(#{releases:=0,tracks:=0,busy:=false},erm_dj:status()),
-  P=(ecai_dj_package:default())#{preferred_tags=>[<<"ambient">>],policy_license=><<"CC-BY-4.0">>},
+  P=(erm_dj_policy:default())#{preferred_tags=>[<<"ambient">>],policy_license=><<"CC-BY-4.0">>},
   ok=erm_dj:set_policy(P),{ok,B}=erm_dj:export_policy(),ok=erm_dj:import_policy(B),
   ?assertMatch({error,_},erm_dj:import_policy(<<"{}">>)),
   ?assertMatch({error,_},erm_dj:fetch(<<"https://127.0.0.1/private">>)),
@@ -64,15 +64,40 @@ wait_busy(N)->case erm_dj:status() of #{busy:=true}->ok;_->timer:sleep(5),wait_b
 supervised_start_stop_and_session_gate_test()->
  D=tmp(),{ok,Sup}=erm_sup:start_link(),
  try
-  application:set_env(erm,dj,#{data_dir=>D}),
+  application:set_env(erm,dj,#{data_dir=>D,catalog=>#{enabled=>false}}),
   application:set_env(erm,display_manager,[{mode,greeter}]),
   ?assertEqual({error,not_a_user_session},erm_dj:start()),
   application:set_env(erm,display_manager,#{mode=>disabled}),
   {ok,Pid}=erm_dj:start(),?assert(is_process_alive(Pid)),
+  ?assertMatch(#{state:=disabled},erm_dj_catalog:status()),
+  ?assertEqual({error,catalog_disabled},erm_dj_catalog:start()),
   ok=erm_dj:stop(),?assertEqual(undefined,whereis(erm_dj)),
   ?assertEqual([],supervisor:which_children(erm_sup)),
   {ok,_}=erm_dj:start(),ok=erm_dj:stop()
  after
-  unlink(Sup),exit(Sup,shutdown),application:unset_env(erm,dj),
+  gen_server:stop(Sup),application:unset_env(erm,dj),
   application:unset_env(erm,display_manager),file:del_dir_r(D)
+ end.
+
+legacy_config_starts_supervised_catalog_on_dj_demand_test() ->
+ D=tmp(),{ok,Sup}=erm_sup:start_link(),
+ try
+  %% The installed user configuration predates the nested catalog setting.
+  application:set_env(erm,dj,#{data_dir=>D,starter_root=>false,min_free_bytes=>0,autostart=>false}),
+  application:set_env(erm,display_manager,[{mode,session_host}]),
+  ?assertEqual({error,not_a_user_session},erm_dj_catalog:start()),
+  ?assertEqual(undefined,whereis(erm_dj_catalog)),
+  application:set_env(erm,display_manager,#{mode=>disabled}),
+  ?assertMatch(#{state:=not_started},erm_dj_catalog:status()),
+  ?assertEqual(undefined,whereis(erm_dj_catalog)),
+  {ok,_}=erm_dj:start(),
+  Catalog=whereis(erm_dj_catalog),?assert(is_pid(Catalog)),
+  ?assertMatch({erm_dj_catalog,Catalog,worker,_},
+               lists:keyfind(erm_dj_catalog,1,supervisor:which_children(Sup))),
+  ?assertMatch(#{state:=running,starter:=#{state:=disabled}},erm_dj_catalog:status()),
+  ?assertEqual({ok,Catalog},erm_dj_catalog:start()),
+  {ok,_}=erm_dj:start(),?assertEqual(Catalog,whereis(erm_dj_catalog))
+ after
+  gen_server:stop(Sup),application:unset_env(erm,dj),application:unset_env(erm,display_manager),
+  file:del_dir_r(D)
  end.

@@ -473,6 +473,7 @@ execute_file_prepared(Config, Context, Filename) ->
                 },
             RunRecord = maps:merge(RunRecord0, release_record_fields(ReleaseInfo)),
             maybe_observe_analytics_run(RunRecord),
+            _ = damage_ntfy_events:run(Config, FinalContext),
             damage_webhooks:trigger_webhooks(RunRecord),
             %?LOG_DEBUG("RunRecord ~p", [RunRecord]),
             RunRecord;
@@ -1226,29 +1227,23 @@ outline_charlist([H | T]) when is_integer(H) ->
 outline_charlist(_) ->
     false.
 
-% step execution: should execution output be passed in state and then
-% handled OR should the handling happen withing the execution function
 execute_step_function(
     Config,
-    #{public_key := _AeAccount} = Context,
-    {StepKeyWord, LineNo, Body, Args} = _Step,
+    #{public_key := Principal} = Context,
+    {StepKeyWord, LineNo, Body, Args},
     StepModule
 ) ->
-    StepModule0 = normalize_step_module(StepModule),
-    case proplists:get_value(dry_run, Config) of
-        true ->
-            apply(
-                StepModule0,
-                step_dry,
-                [Config, Context, StepKeyWord, LineNo, Body, Args]
-            );
-        _ ->
-            %?LOG_DEBUG("execute_step_function ~p ~p", [StepModule0, Body]),
-            apply(
-                StepModule0,
-                step,
-                [Config, Context, StepKeyWord, LineNo, Body, Args]
-            )
+    Module = normalize_step_module(StepModule),
+    Function =
+        case proplists:get_value(dry_run, Config) of
+            true -> step_dry;
+            _ -> step
+        end,
+    case Module:Function(Config, Context, StepKeyWord, LineNo, Body, Args) of
+        %% A step can return arbitrary context variables, but the next step's
+        %% authorization and accounting still belong to this run's principal.
+        Result when is_map(Result) -> Result#{public_key => Principal};
+        Other -> Other
     end.
 
 normalize_step_module(M) when is_atom(M) ->
@@ -1259,15 +1254,13 @@ normalize_step_module(M) when is_list(M) ->
     list_to_atom(M).
 execute_step_module(
     Config,
-    #{public_key := AeAccount} = ContextIn,
+    #{public_key := _} = ContextIn,
     {StepKeyWord, LineNo, Body, Args} = Step,
     StepModule
 ) ->
     try execute_step_function(Config, ContextIn, Step, StepModule) of
         Context when is_map(Context) ->
-            Context0 = maps:put(step_found, true, Context),
-            damage_metrics:update(success, AeAccount),
-            Context0;
+            maps:put(step_found, true, Context);
         {throw, Reason, Stack} ->
             ?LOG_ERROR(
                 "Step execution failed module=~p line=~p reason=~s stack=~s step=~s",
@@ -1279,7 +1272,6 @@ execute_step_module(
                     safe_log_term(ContextIn, Step)
                 ]
             ),
-            damage_metrics:update(fail, AeAccount),
             formatter:format(
                 Config,
                 step,
@@ -1291,7 +1283,6 @@ execute_step_module(
                 maps:put(failing_step, Step, maps:put(fail, Reason, ContextIn))
             );
         {error, Reason, Stacktrace} ->
-            damage_metrics:update(fail, AeAccount),
             ?LOG_ERROR("Step execution failed module=~p line=~p stack=~s", [
                 StepModule, LineNo, safe_log_term(ContextIn, Stacktrace)
             ]),
@@ -1309,7 +1300,6 @@ execute_step_module(
             Reason = damage_utils:strf(<<"invalid context from ~p ~p ~p">>, [
                 StepModule, Step, Error
             ]),
-            damage_metrics:update(fail, AeAccount),
             ?LOG_ERROR("Step execution failed unhandled module=~p line=~p error=~s stack=~s", [
                 StepModule,
                 LineNo,
@@ -1330,7 +1320,6 @@ execute_step_module(
             Reason = damage_utils:strf(<<"Unauthorized to execute step ~p ~p.">>, [
                 StepModule, Step
             ]),
-            damage_metrics:update(fail, AeAccount),
             formatter:format(
                 Config,
                 step,
@@ -1345,7 +1334,6 @@ execute_step_module(
             Reason = damage_utils:strf(<<"invalid context from ~p ~p ~p">>, [
                 StepModule, Step, Other
             ]),
-            damage_metrics:update(fail, AeAccount),
             ?LOG_ERROR("Step execution failed unhandled module=~p line=~p result=~s", [
                 StepModule, LineNo, safe_log_term(ContextIn, Other)
             ]),
@@ -1378,7 +1366,6 @@ execute_step_module(
                             safe_log_term(ContextIn, Step)
                         ]
                     ),
-                    damage_metrics:update(fail, AeAccount),
                     formatter:format(
                         Config,
                         step,
@@ -1408,7 +1395,6 @@ execute_step_module(
                             safe_log_term(ContextIn, Step)
                         ]
                     ),
-                    damage_metrics:update(fail, AeAccount),
                     formatter:format(
                         Config,
                         step,
@@ -1432,7 +1418,6 @@ execute_step_module(
                     safe_log_term(ContextIn, Step)
                 ]
             ),
-            damage_metrics:update(fail, AeAccount),
             formatter:format(
                 Config,
                 step,
@@ -1585,6 +1570,11 @@ execute_step(Config, Step, #{fail := _} = Context) ->
             Context
     end;
 execute_step(Config, Step, Context) ->
+    damage_metrics:observe_step(Config, maps:get(public_key, Context, undefined), fun() ->
+        run_step(Config, Step, Context)
+    end).
+
+run_step(Config, Step, Context) ->
     {LineNo, StepKeyWord, Body, StepArgs} = normalize_step(Step),
     case damage_context:render_body_args(Body, Context) of
         {error, {Body1, Args1}, Reason} ->
@@ -1594,7 +1584,6 @@ execute_step(Config, Step, Context) ->
                 step,
                 {StepKeyWord, LineNo, Body1, Args2, Context, {fail, Reason}}
             ),
-            damage_metrics:update(fail, maps:get(public_key, Context)),
             maps:put(failing_step, tuple_to_list(Step), Context);
         {ok, {Body1, Args1}} ->
             Args2 = merge_step_args(Args1, StepArgs),
@@ -1610,47 +1599,54 @@ execute_step(Config, Step, Context) ->
             end
     end.
 
-step_modules_for_context(Context) ->
-    [
-        Module
-     || Module <- damage_utils:loaded_steps(),
-        steps_utils:step_module_allowed(Module, Context)
-    ].
+allowed_step_modules(Modules, Context) ->
+    [M || M <- Modules, steps_utils:step_module_allowed(M, Context)].
 
-%% New modules may opt in to exact signature dispatch. Consult this only
-%% after role filtering, and never execute a step to discover whether it matches.
-%% Legacy broad step_dry/6 handlers otherwise claim unrelated monitor steps and
-%% silently underquote multi-request probes. Preserve legacy order when none of
-%% the allowed modules explicitly owns this signature.
-explicit_step_modules(Parts, Modules) ->
-    Explicit = [M || M <- Modules,
+%% Resolve ownership using pure signature predicates. Even an inaccessible
+%% owner reserves its signatures against legacy catch-all dry-run handlers.
+%% Only allowed modules can receive step/6 or step_dry/6.
+step_modules_for_step(Parts, Modules, Context) ->
+    Owners = [M || M <- Modules,
         erlang:function_exported(M, matches_step, 1),
         M:matches_step(Parts) =:= true],
-    case Explicit of
-        [] -> Modules;
-        _ -> Explicit
-    end.
+    Candidates =
+        case Owners of
+            [] -> Modules;
+            _ -> Owners
+        end,
+    allowed_step_modules(Candidates, Context).
 
 -ifdef(TEST).
 monitor_explicit_dry_dispatch_test() ->
     {module, steps_monitor} = code:ensure_loaded(steps_monitor),
     Legacy = steps_arch_aur_ebpf,
     Modules = [Legacy, steps_monitor, steps_utils],
+    Context = #{public_key => <<"ak_test">>},
     Parts = ["I run the", "node-exposure", "monitor with options"],
-    ?assertEqual([steps_monitor], explicit_step_modules(Parts, Modules)),
-    ?assertEqual(Modules, explicit_step_modules(["unrelated legacy step"], Modules)),
-    %% A role-filtered module must never be reintroduced.
-    ?assertEqual([Legacy], explicit_step_modules(Parts, [Legacy])),
-    [Selected] = explicit_step_modules(Parts, Modules),
+    ?assertEqual(Modules, step_modules_for_step(["unrelated legacy step"], Modules, Context)),
+    [Selected] = step_modules_for_step(Parts, Modules, Context),
+    ?assertEqual(steps_monitor, Selected),
     Base = steps_utils:step_dry([], #{}, <<"When">>, 1, Parts, <<"{}">>),
-    Quoted = execute_step_function([{dry_run, true}], #{public_key => <<"ak_test">>},
+    Quoted = execute_step_function([{dry_run, true}], Context,
         {<<"When">>, 1, Parts, <<"{}">>}, Selected),
     ?assertEqual(4 * maps:get(step_spend, Base), maps:get(step_spend, Quoted)),
     ?assertNot(maps:is_key(monitor_result, Quoted)).
+
+restricted_owner_reserves_step_test() ->
+    {module, steps_fail2ban} = code:ensure_loaded(steps_fail2ban),
+    Modules = [steps_utils, steps_fail2ban],
+    Context = #{public_key => undefined},
+    ?assertEqual([], step_modules_for_step(["I set the IP exclusion list to"], Modules, Context)),
+    ?assertEqual([steps_utils], step_modules_for_step(["unrelated legacy step"], Modules, Context)).
+
+returned_step_context_preserves_principal_test() ->
+    Context = #{public_key => <<"run_principal">>},
+    Step = {<<"Given">>, 1, ["I set the variable", public_key, "to", <<"step_value">>], []},
+    ?assertEqual(Context, execute_step_function([], Context, Step, steps_utils)).
 -endif.
 
 execute_step_resolved(Config, Context, Step, LineNo, StepKeyWord, Body1, Args2) ->
-    StepModules = explicit_step_modules(Body1, step_modules_for_context(Context)),
+    StepModules = step_modules_for_step(Body1, damage_utils:loaded_steps(), Context),
     case
         lists:foldl(
             fun
@@ -1701,7 +1697,6 @@ execute_step_resolved(Config, Context, Step, LineNo, StepKeyWord, Body1, Args2) 
                         step,
                         {StepKeyWord, LineNo, Body1, Args2, Context, notfound}
                     ),
-                    damage_metrics:update(notfound, maps:get(public_key, Context)),
                     maps:put(
                         fail,
                         {step_not_found, StepKeyWord, LineNo},
@@ -1722,7 +1717,6 @@ execute_step_resolved(Config, Context, Step, LineNo, StepKeyWord, Body1, Args2) 
                 step,
                 {StepKeyWord, LineNo, Body1, Args2, Context, invalid_context}
             ),
-            damage_metrics:update(notfound, maps:get(public_key, Context)),
             maps:put(failing_step, Step, Context)
     end.
 
@@ -1949,7 +1943,7 @@ get_module_md5(M) ->
     end.
 
 ensure_no_catchall_steps(Config, Context) ->
-    Modules = step_modules_for_context(Context),
+    Modules = allowed_step_modules(damage_utils:loaded_steps(), Context),
     CacheKey = ?STEP_CATCHALL_CACHE_KEY,
     Cache0 =
         case persistent_term:get(CacheKey, undefined) of

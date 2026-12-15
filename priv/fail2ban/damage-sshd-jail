@@ -1,0 +1,152 @@
+#!/bin/sh
+# Installed by the operator as root. Feature text cannot supply client arguments.
+set -eu
+PATH=/usr/bin
+LC_ALL=C
+export PATH LC_ALL
+cd /
+
+die() {
+    echo "$*" >&2
+    exit 1
+}
+
+expect_setting() {
+    actual=$(fail2ban-client get sshd "$1") || die "could not read sshd $1"
+    [ "$actual" = "$2" ] || die "sshd $1: expected $2, got $actual"
+}
+
+verify() (
+    status=$(fail2ban-client status sshd) || exit 1
+    expect_setting maxretry 5
+    expect_setting findtime 600
+    expect_setting bantime 3600
+
+    journal=$(printf '%s\n' "$status" | sed -n 's/^.*Journal matches:[[:space:]]*//p')
+    printf '%s\n' "$journal" |
+        grep -Eq '(^|[[:space:]][+][[:space:]])[[:space:]]*(_SYSTEMD_UNIT=sshd[.]service|_COMM=sshd-session)[[:space:]]*($|[+])' ||
+        die "sshd jail status has no journal alternative covering sshd-session: $journal"
+
+    filters=$(fail2ban-client get sshd failregex) || exit 1
+    case "$filters" in
+        *"Unable to negotiate"*) ;;
+        *) die "sshd filter lacks the key exchange failure rule" ;;
+    esac
+    case "$filters" in
+        *"Timeout before authentication for"*) ;;
+        *) die "sshd filter lacks the preauthentication timeout rule" ;;
+    esac
+    fail2ban-client get sshd action nftables actionban >/dev/null ||
+        die 'sshd nftables ban action is missing'
+    nft list tables >/dev/null
+)
+
+read_integer() {
+    value=$(fail2ban-client get sshd "$1") || die "could not read sshd $1"
+    case ${value#-} in
+        ''|*[!0-9]*) die "sshd $1 is not an integer: $value" ;;
+    esac
+    printf '%s\n' "$value"
+}
+
+inspect() (
+    # Read this policy's explicit filter, independently of daemon state.
+    filter=$(python3 -I -B -S - <<'PY'
+import configparser
+import sys
+
+path = "/etc/fail2ban/jail.d/90-damage-sshd.local"
+config = configparser.RawConfigParser(default_section="", inline_comment_prefixes=(";", "#"))
+try:
+    with open(path, encoding="utf-8") as policy:
+        config.read_file(policy)
+    value = config.get("sshd", "filter").strip()
+except (OSError, UnicodeError, configparser.Error) as error:
+    sys.exit(f"could not read [sshd] filter in {path}: {error}")
+if not value or any(character in value for character in "\t\r\n"):
+    sys.exit(f"expected a single-line [sshd] filter in {path}")
+print(value)
+PY
+    ) || exit 1
+    status=$(fail2ban-client status sshd) || die 'could not read sshd status'
+    journal=$(printf '%s\n' "$status" | awk '
+        /Journal matches:/ {
+            sub(/^.*Journal matches:[[:space:]]*/, "")
+            sub(/[[:space:]]+$/, "")
+            if (!length($0) || /[[:cntrl:]]/) exit 1
+            print
+            count++
+        }
+        END { if (count != 1) exit 1 }
+    ') || die 'expected a single Journal matches value in sshd status'
+    maxretry=$(read_integer maxretry) || exit 1
+    findtime=$(read_integer findtime) || exit 1
+    bantime=$(read_integer bantime) || exit 1
+    actionban=$(fail2ban-client get sshd action nftables actionban) ||
+        die 'could not read sshd nftables ban action'
+    case "$actionban" in
+        *[![:space:]]*) ;;
+        *) die 'sshd nftables ban action is empty' ;;
+    esac
+    printf '%s\t%s\n' filter "$filter" journal "$journal" maxretry "$maxretry" \
+        findtime "$findtime" bantime "$bantime" action nftables
+)
+
+reload_sshd() {
+    # Read and apply the configured sshd jail even if it is new to this daemon.
+    if reply=$(fail2ban-client reload --if-exists sshd 2>&1); then
+        printf '%s\n' "$reply"
+        return 0
+    else
+        reload_rc=$?
+        printf '%s\n' "$reply" >&2
+    fi
+    case "$reply" in
+        *"'NoneType' object has no attribute 'flush_matches'"*|\
+        *"'NoneType' object has no attribute 'add_match'"*|\
+        *"'NoneType' object has no attribute 'add_disjunction'"*)
+            echo 'sshd journal reader unavailable during reload; recreating the sshd jail once' >&2
+            fail2ban-client reload --restart --if-exists sshd
+            ;;
+        *) return "$reload_rc" ;;
+    esac
+}
+
+[ "$#" -eq 1 ] || die 'expected apply, verify or inspect'
+case "$1" in
+    apply)
+        [ -r /etc/fail2ban/jail.d/90-damage-sshd.local ] || die 'install 90-damage-sshd.local first'
+        fail2ban-client -t
+        running=false
+        if systemctl is-active --quiet fail2ban.service; then
+            running=true
+        fi
+        systemctl enable --now fail2ban.service
+        # A Type=simple unit can be active before the control socket is ready.
+        tries=0
+        until fail2ban-client ping >/dev/null 2>&1; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 10 ] || die 'Fail2ban control socket did not become ready'
+            sleep 1
+        done
+        if [ "$running" = true ]; then
+            reload_sshd
+            verify
+        else
+            # Startup already applies the configuration. Let the jail finish
+            # loading before checking it; a socket pong can arrive earlier.
+            tries=0
+            until verify >/dev/null 2>&1; do
+                tries=$((tries + 1))
+                if [ "$tries" -ge 10 ]; then
+                    verify  # expose the specific failed check
+                    break
+                fi
+                sleep 1
+            done
+        fi
+        ;;
+    verify) verify ;;
+    inspect) inspect ;;
+    *) die 'expected apply, verify or inspect' ;;
+esac

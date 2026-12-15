@@ -8,12 +8,14 @@
     content_types_accepted/2,
     is_authorized/2,
     to_json/2,
-    from_json/2
+    from_json/2,
+    from_form/2
 ]).
 
 -include_lib("kernel/include/logger.hrl").
 
 -define(TRAILS_TAG, ["Schedules"]).
+-define(MAX_FORM_BYTES, 262144).
 
 trails() ->
     [
@@ -144,6 +146,11 @@ allowed_methods(Req, State) ->
 content_types_provided(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, to_json}], Req, State}.
 
+content_types_accepted(Req, #{action := Action} = State) when
+    Action =:= schedules; Action =:= preview
+->
+    {[{{<<"application">>, <<"json">>, '*'}, from_json},
+      {{<<"application">>, <<"x-www-form-urlencoded">>, '*'}, from_form}], Req, State};
 content_types_accepted(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, from_json}], Req, State}.
 
@@ -152,9 +159,9 @@ to_json(Req, #{action := operations, public_key := Owner} = State) ->
 to_json(Req, #{action := operation, public_key := Owner} = State) ->
     Id = cowboy_req:binding(operation_id, Req),
     reply_result(damage_schedule_v2:operation(Owner, Id), Req, State);
-to_json(Req0, #{action := templates} = State) ->
+to_json(Req0, #{action := templates, public_key := Owner} = State) ->
     Req = cowboy_req:set_resp_header(<<"cache-control">>, <<"private, no-store">>, Req0),
-    {jsx:encode(#{status => <<"ok">>, data => damage_schedule_templates:catalog()}), Req, State};
+    {jsx:encode(#{status => <<"ok">>, data => damage_schedule_templates:catalog(Owner)}), Req, State};
 to_json(Req, #{action := status, public_key := Owner} = State) ->
     Custodial = is_custodial_request(State, Owner),
     Body =
@@ -196,7 +203,7 @@ to_json(Req, #{action := analytics, public_key := Owner} = State) ->
 to_json(Req, State) ->
     {jsx:encode(#{status => <<"notok">>, error => <<"unsupported_get">>}), Req, State}.
 
-from_json(Req0, #{action := render_template} = State) ->
+from_json(Req0, #{action := render_template, public_key := Owner} = State) ->
     %% Binary keys only; never intern untrusted parameter names as atoms.
     %% This route builds a draft and cannot schedule, contact a host or spend.
     case cowboy_req:read_body(Req0, #{length => 8192, period => 5000}) of
@@ -204,7 +211,7 @@ from_json(Req0, #{action := render_template} = State) ->
             Parsed = try jsx:decode(Raw, [return_maps]) catch _:_ -> invalid end,
             case Parsed of
                 #{<<"template_id">> := Id, <<"params">> := Params} ->
-                    case damage_schedule_templates:render(Id, Params) of
+                    case damage_schedule_templates:render(Id, Params, Owner) of
                         {ok, Draft} -> reply_json(200, Draft#{status => <<"ok">>}, Req, State);
                         {error, Why} -> reply_json(400,
                             #{status => <<"notok">>, error => Why}, Req, State)
@@ -231,14 +238,11 @@ from_json(Req, #{action := setup, public_key := Owner} = State) ->
                 Error
         end,
     reply_result(Reply, Req, State);
-from_json(Req0, #{action := preview, public_key := Owner} = State) ->
+from_json(Req0, #{action := Action, public_key := Owner} = State) when
+    Action =:= schedules; Action =:= preview
+->
     with_json_body(Req0, State, fun(Json, Req) ->
-        reply_result(damage_schedule_v2:preview(Owner, Json), Req, State)
-    end);
-from_json(Req0, #{action := schedules, public_key := Owner} = State) ->
-    with_json_body(Req0, State, fun(Json, Req) ->
-        %% Setup and chain waits belong to the journalled worker.
-        reply_result(damage_schedule_v2:create(Owner, Json), Req, State)
+        schedule_request(Action, Owner, Json, Req, State)
     end);
 from_json(Req0, #{action := submit_tx, public_key := Owner} = State) ->
     with_json_body(Req0, State, fun(Json, Req) ->
@@ -259,9 +263,52 @@ from_json(Req, #{action := run_now, public_key := Owner} = State) ->
 from_json(Req, State) ->
     reply_json(400, #{status => <<"notok">>, error => <<"unsupported_action">>}, Req, State).
 
+from_form(Req0, #{action := Action, public_key := Owner} = State) when
+    Action =:= schedules; Action =:= preview
+->
+    %% Cowboy REST has already authenticated the owner. An HTML form can be
+    %% sent across origins, so require the credential in the request header.
+    case cowboy_req:header(<<"authorization">>, Req0, <<>>) of
+        <<"Bearer ", Token/binary>> when byte_size(Token) > 0 ->
+            case read_form(Req0, [], 0) of
+                {ok, Body, Req} ->
+                    invoke_handler(fun(Raw, R) ->
+                        case decode_form(Raw, Owner) of
+                            {ok, Spec} -> schedule_request(Action, Owner, Spec, R, State);
+                            {error, Why} ->
+                                reply_json(400, #{status => <<"notok">>, error => Why}, R, State)
+                        end
+                    end, Body, Req, State);
+                {too_large, Req} ->
+                    reply_json(413, #{status => <<"notok">>, error => body_too_large}, Req, State)
+            end;
+        _ -> reply_json(403, #{status => <<"notok">>, error => bearer_token_required}, Req0, State)
+    end.
+
+read_form(Req0, Acc, Size) ->
+    {Flag, Chunk, Req} = cowboy_req:read_body(Req0, #{length => 65536, period => 5000}),
+    Bytes = Size + byte_size(Chunk),
+    case {Bytes > ?MAX_FORM_BYTES, Flag} of
+        {true, _} -> {too_large, Req};
+        {false, ok} -> {ok, iolist_to_binary(lists:reverse([Chunk | Acc])), Req};
+        {false, more} -> read_form(Req, [Chunk | Acc], Bytes)
+    end.
+
+decode_form(Body, Owner) ->
+    try cow_qs:parse_qs(Body) of
+        Fields -> damage_schedule_form:spec(Fields, Owner)
+    catch
+        error:_ -> {error, invalid_form_encoding}
+    end.
+
+schedule_request(preview, Owner, Spec, Req, State) ->
+    reply_result(damage_schedule_v2:preview(Owner, Spec), Req, State);
+schedule_request(schedules, Owner, Spec, Req, State) ->
+    reply_result(damage_schedule_v2:create(Owner, Spec), Req, State).
+
 with_json_body(Req0, State, Fun) ->
     case cowboy_req:read_body(Req0) of
-        {ok, <<>>, Req} -> invoke_json_handler(Fun, #{}, Req, State);
+        {ok, <<>>, Req} -> invoke_handler(Fun, #{}, Req, State);
         {ok, Raw, Req} ->
             %% Never intern untrusted keys; normalize_input/1 handles known keys.
             Decoded = try jsx:decode(Raw, [return_maps]) of
@@ -270,7 +317,7 @@ with_json_body(Req0, State, Fun) ->
             catch _:_ -> {error, invalid_json}
             end,
             case Decoded of
-                {ok, JsonMap} -> invoke_json_handler(Fun, JsonMap, Req, State);
+                {ok, JsonMap} -> invoke_handler(Fun, JsonMap, Req, State);
                 {error, _} -> reply_json(400,
                     #{status => <<"notok">>, error => <<"invalid_json">>}, Req, State)
             end;
@@ -278,8 +325,8 @@ with_json_body(Req0, State, Fun) ->
             reply_json(413, #{status => <<"notok">>, error => <<"body_too_large">>}, Req, State)
     end.
 
-invoke_json_handler(Fun, Json, Req, State) ->
-    try Fun(Json, Req) of
+invoke_handler(Fun, Body, Req, State) ->
+    try Fun(Body, Req) of
         Reply -> Reply
     catch
         exit:{timeout, _} ->
@@ -295,10 +342,10 @@ json_result({ok, Value}, Req, State) ->
 json_result({error, Reason}, Req, State) ->
     {jsx:encode(#{status => <<"notok">>, error => term_bin(Reason)}), Req, State}.
 
-reply_result({ok, #{operation_id := _, status := running} = Op}, Req, State) ->
-    reply_json(202, Op, Req, State);
-reply_result({ok, #{operation_id := _} = Op}, Req, State) ->
-    reply_json(200, Op, Req, State);
+reply_result({ok, #{operation_id := Id, status := Status} = Op}, Req, State) ->
+    Code = case Status of running -> 202; _ -> 200 end,
+    Location = <<"/api/schedules/v2/operations/", Id/binary>>,
+    reply_json(Code, Op, Req, State, #{<<"location">> => Location});
 reply_result({error, Reason}, Req, State) when
     Reason =:= schedule_operation_in_progress;
     Reason =:= pending_schedule_requires_reconciliation;
@@ -343,9 +390,12 @@ normalize_ok(V) ->
     #{status => <<"ok">>, data => jsonable(V)}.
 
 reply_json(Status, Body, Req0, State) ->
+    reply_json(Status, Body, Req0, State, #{}).
+
+reply_json(Status, Body, Req0, State, Headers) ->
     Req = cowboy_req:reply(
         Status,
-        #{
+        Headers#{
             <<"content-type">> => <<"application/json; charset=utf-8">>,
             <<"cache-control">> => <<"no-store">>
         },

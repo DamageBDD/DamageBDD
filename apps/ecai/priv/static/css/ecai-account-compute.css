@@ -1,0 +1,44 @@
+.account-compute { min-width: 0; }
+.account-compute .account-compute-summary, .account-compute .account-compute-section-heading { display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap; }
+.account-compute .account-compute-section-heading { margin: 1.75rem 0 .9rem; }
+.account-compute h3 { margin: 0; }
+.account-compute fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.account-compute .account-compute-default { display: flex; align-items: end; gap: .75rem; max-width: 52rem; }
+.account-compute .account-compute-default label { flex: 1; }
+.account-compute .account-compute-price { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; padding: .8rem 1rem; background: var(--compute-subtle); border: 1px solid var(--compute-line); border-radius: .65rem; }
+.account-compute .account-compute-price strong { color: var(--compute-ink); }
+.account-compute .account-compute-price small { color: var(--compute-muted); }
+.account-compute .account-compute-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.account-compute .account-compute-wide { grid-column: 1 / -1; }
+.account-compute label { display: grid; gap: .4rem; font-weight: 600; }
+.account-compute input, .account-compute select { width: 100%; min-width: 0; color: var(--compute-ink); background: var(--compute-surface); border: 1px solid var(--compute-line); border-radius: .4rem; padding: .65rem; }
+.account-compute label.account-compute-check { display: flex; align-items: center; gap: .55rem; }
+.account-compute input[type=checkbox] { width: auto; }
+.account-compute .account-compute-empty { padding: 1.2rem; background: var(--compute-subtle); border: 1px dashed var(--compute-line); border-radius: .65rem; }
+.account-compute .account-compute-empty p { color: var(--compute-muted); margin: .4rem 0 0; }
+.account-compute .account-compute-providers { display: grid; gap: .75rem; }
+.account-compute .account-compute-provider { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; padding: 1rem; border: 1px solid var(--compute-line); border-radius: .65rem; }
+.account-compute .account-compute-provider-info { min-width: 0; flex: 1 1 18rem; overflow-wrap: anywhere; }
+.account-compute .account-compute-provider-actions, .account-compute .account-compute-editor-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.account-compute .account-compute-badges { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }
+.account-compute .account-compute-badge { display: inline-block; border-radius: 1rem; padding: .15rem .55rem; font-size: .75rem; border: 1px solid var(--compute-line); color: var(--compute-muted); }
+.account-compute .account-compute-badge.is-saved { color: var(--compute-good); }
+.account-compute .account-compute-key-status { color: var(--compute-ink); }
+.account-compute .account-compute-test-result { margin: .5rem 0 0; }
+.account-compute .account-compute-editor { padding: 1.25rem; background: var(--compute-subtle); border: 1px solid var(--compute-line); border-radius: .65rem; margin-top: 1rem; }
+.account-compute .account-compute-editor h3 { margin-bottom: 1rem; }
+.account-compute .account-compute-remove { margin-left: auto; }
+.account-compute details { margin: 1rem 0; }
+.account-compute details > .account-compute-grid { margin-top: 1rem; }
+.account-compute [hidden] { display: none !important; }
+@media (max-width: 650px) { .account-compute .account-compute-grid { grid-template-columns: 1fr; } .account-compute .account-compute-default { align-items: stretch; flex-direction: column; } .account-compute .account-compute-remove { margin-left: 0; } }
+
+.account-compute .account-compute-test-result[data-state="warning"], .account-compute .account-compute-test-result[data-state="error"] { color: var(--compute-warning); }
+
+.account-compute :is(input, select, button):focus-visible { outline: 2px solid var(--compute-focus); outline-offset: 2px; }
+
+.account-compute .account-compute-catalog { margin: 1.1rem 0; }
+.account-compute .account-compute-model-picker { display: flex; gap: .75rem; align-items: end; }
+.account-compute .account-compute-model-picker label { flex: 1; min-width: 0; }
+.account-compute .account-compute-catalog-warning { color: var(--compute-warning); }
+@media (max-width: 650px) { .account-compute .account-compute-model-picker { align-items: stretch; flex-direction: column; } }

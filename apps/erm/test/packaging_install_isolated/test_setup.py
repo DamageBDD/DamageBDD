@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -37,12 +38,13 @@ class SetupTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.commands) + os.pathsep + os.environ["PATH"],
                         ERM_SETUP_TEST_LOG=str(self.log))
         self.env.pop("ERM_LOGIN_MANAGER", None)
-        for name in ["erm-user", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
+        for name in ["erm", "erm-user", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
                      "erm-login-manager"]:
             p = self.release / "bin" / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(RECORDER)
             p.chmod(0o755)
+        (self.release / "bin/erm-shell").symlink_to("erm")
         self.setup = self.release / "bin/erm-setup"
         shutil.copy2(PACKAGE / "desktop/erm-setup", self.setup)
         # Run the real read-only release validation; a wrapper stub missed
@@ -69,10 +71,11 @@ class SetupTests(unittest.TestCase):
             p.chmod(0o755)
         mappings = {
             "greetd.toml": PACKAGE / "greetd/config.toml",
+            "greetd-switch.toml": PACKAGE / "greetd/switch.toml",
             "greeter.config": PACKAGE / "sysconfig/greeter.config",
             "session-host.config": PACKAGE / "sysconfig/session-host.config",
         }
-        for name in ["greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
+        for name in ["check-switch-vt.py", "erm-greetd-switch.service", "greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
                      "erm-greeter.tmpfiles", "erm_greeter", "erm_session", "install.sh"]:
             mappings[name] = PACKAGE / "desktop" / name
         for name, source in mappings.items():
@@ -107,7 +110,8 @@ class SetupTests(unittest.TestCase):
         for name in ["opt/erm-user/bin/erm-setup", "usr/lib/systemd/user/erm-user.service",
                      "usr/lib/systemd/user/erm-session.target", "etc/xdg/autostart/erm-autostart.desktop",
                      "usr/share/xsessions/erm-herbstluftwm.desktop", "etc/erm/greeter.config",
-                     "etc/greetd/erm.toml", "usr/lib/sysusers.d/erm-greeter.conf"]:
+                     "etc/greetd/erm.toml", "usr/lib/systemd/system/erm-greetd-switch.service",
+                     "usr/lib/sysusers.d/erm-greeter.conf"]:
             self.assertTrue((self.root / name).is_file(), name)
         self.assertIn(["systemctl", "--root", str(self.root), "--global", "enable",
                        "erm-user.service"], self.calls())
@@ -115,6 +119,130 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(all(c[0] == "systemctl" for c in self.calls()), self.calls())
         self.assertNotIn("default.target", json.dumps(self.calls()))
         self.assertNotIn("--now", json.dumps(self.calls()))
+
+    def test_secondary_greeter_waits_on_separate_vt_until_selected(self):
+        self.install()
+        share = self.root / "opt/erm-user/share/erm-desktop"
+        self.assertIn("Wants=erm-greetd-switch.service", (share / "greetd-erm.conf").read_text())
+        unit = (self.root / "usr/lib/systemd/system/erm-greetd-switch.service").read_text()
+        self.assertIn("Conflicts=getty@tty8.service", unit)
+        self.assertIn("PartOf=greetd.service", unit)
+        self.assertIn("ExecCondition=/usr/bin/python3 -I /opt/erm-user/share/erm-desktop/check-switch-vt.py "
+                      "/etc/greetd/erm.toml /opt/erm-user/share/erm-desktop/greetd.toml", unit)
+        self.assertIn("ExecStart=greetd --config /opt/erm-user/share/erm-desktop/greetd-switch.toml", unit)
+        self.assertNotIn("[Install]", unit)
+        toml = (share / "greetd-switch.toml").read_text()
+        for field in ('vt = 8', 'switch = false', 'user = "erm-greeter-alt"'):
+            self.assertIn(field, toml)
+        for path in ("sysusers.d", "tmpfiles.d"):
+            self.assertIn("erm-greeter-alt", (self.root / "usr/lib" / path / "erm-greeter.conf").read_text())
+
+    def test_companion_validates_installed_primary_vt(self):
+        self.install()
+        primary = self.root / "etc/greetd/erm.toml"
+        share = self.root / "opt/erm-user/share/erm-desktop"
+        argv = [sys.executable, "-I", str(share / "check-switch-vt.py"), str(primary), str(share / "greetd.toml")]
+        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0)
+        for config, allowed in (("[terminal]\nvt=1 # reserved for ERM", sys.version_info >= (3, 11)),
+                                ("[terminal]\nvt=8", False), ("[terminal]\nvt='next'", False),
+                                ("[terminal]\nvt=true", False), ("[general]", False), ("[", False)):
+            with self.subTest(config=config):
+                primary.write_text(config)
+                self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 0 if allowed else 1)
+        primary.unlink()
+        self.assertEqual(subprocess.run(argv, capture_output=True).returncode, 1)
+
+        # Exercise the installed script's conservative fallback on modern Python.
+        old_python = [sys.executable, "-I", "-c",
+                      "import runpy, sys; sys.modules['tomllib'] = None; "
+                      "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+                      *argv[2:]]
+        shutil.copyfile(share / "greetd.toml", primary)
+        self.assertEqual(subprocess.run(old_python, capture_output=True).returncode, 0)
+        primary.write_text("[terminal]\nvt=1")
+        self.assertEqual(subprocess.run(old_python, capture_output=True).returncode, 1)
+
+    def test_installs_literal_cli_aliases_inside_offline_root(self):
+        self.install()
+        for name in ("erm", "erm-shell"):
+            alias = self.root / "usr/bin" / name
+            self.assertTrue(alias.is_symlink())
+            self.assertEqual(os.readlink(alias), f"/opt/erm-user/bin/{name}")
+        self.assertEqual(os.readlink(self.root / "opt/erm-user/bin/erm-shell"), "erm")
+
+    def test_cli_aliases_are_idempotent_on_install_and_package_upgrade(self):
+        self.install()
+        original = {name: (self.root / "usr/bin" / name).lstat().st_ino
+                    for name in ("erm", "erm-shell")}
+        self.install()
+        result = self.post_install()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(original, {name: (self.root / "usr/bin" / name).lstat().st_ino
+                                   for name in ("erm", "erm-shell")})
+
+    def test_conflicting_cli_file_is_preserved_before_any_install_changes(self):
+        alias = self.root / "usr/bin/erm-shell"
+        alias.parent.mkdir(parents=True)
+        alias.write_text("operator command")
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(alias.read_text(), "operator command")
+        self.assertFalse((self.root / "usr/bin/erm").is_symlink())
+        self.assertFalse((self.root / "opt").exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_foreign_dangling_cli_symlink_is_preserved(self):
+        alias = self.root / "usr/bin/erm"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to("/opt/another/erm")
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(os.readlink(alias), "/opt/another/erm")
+        self.assertFalse((self.root / "opt").exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_symlinked_command_directory_is_rejected(self):
+        outside = self.base / "other-commands"
+        outside.mkdir()
+        (self.root / "usr").mkdir()
+        (self.root / "usr/bin").symlink_to(outside)
+        result = self.call("install", str(self.release), "--root", str(self.root))
+        self.assertEqual(result.returncode, 73, result.stdout)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self.calls(), [])
+
+    def cleanup_cli(self):
+        return self.call("--root", str(self.root), entry=PACKAGE / "desktop/erm-cli-cleanup")
+
+    def test_package_cleanup_skips_replacement_release_during_upgrade(self):
+        self.install()
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue((self.root / "usr/bin/erm").is_symlink())
+        self.assertTrue((self.root / "usr/bin/erm-shell").is_symlink())
+
+    def test_package_cleanup_removes_only_exact_links_after_final_removal(self):
+        self.install()
+        shutil.rmtree(self.root / "opt/erm-user")
+        shell = self.root / "usr/bin/erm-shell"
+        shell.unlink()
+        shell.symlink_to("/opt/operator/shell")
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.root / "usr/bin/erm").is_symlink())
+        self.assertEqual(os.readlink(shell), "/opt/operator/shell")
+        self.assertEqual(self.cleanup_cli().returncode, 0)
+
+    def test_package_cleanup_keeps_replacement_regular_command(self):
+        self.install()
+        shutil.rmtree(self.root / "opt/erm-user")
+        command = self.root / "usr/bin/erm"
+        command.unlink()
+        command.write_text("replacement")
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(command.read_text(), "replacement")
+        self.assertFalse((self.root / "usr/bin/erm-shell").is_symlink())
 
     def test_default_policy_delegates_the_reviewable_prompt(self):
         result = self.call("install", str(self.release), "--root", str(self.root))

@@ -1,0 +1,3 @@
+# Use the Unix account running DamageBDD's OS commands.
+#damage ALL=(root) NOPASSWD: /usr/local/sbin/damage-sshd-jail apply, /usr/local/sbin/damage-sshd-jail verify
+steven ALL=(root) NOPASSWD: /usr/local/sbin/damage-sshd-jail apply, /usr/local/sbin/damage-sshd-jail verify, /usr/local/sbin/damage-sshd-jail inspect

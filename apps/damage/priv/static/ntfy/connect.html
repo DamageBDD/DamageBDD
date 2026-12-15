@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Connect notifications · DamageBDD</title><link rel="stylesheet" href="/static/css/settings.css"><link rel="stylesheet" href="/static/css/ntfy.css"><script src="/static/js/ntfy-connect.js" type="module"></script></head>
+<body><main class="settings-layout ntfy-mobile"><p class="settings-eyebrow">DAMAGEBDD / MOBILE CONNECTION</p><h1>Connect your notifications.</h1><p id="notice" role="status" hidden></p>
+<section id="mobile-setup" class="ntfy-card" hidden><p>This link configures the address, not access. It contains no password and does not subscribe or authorize your device automatically.</p>
+<ol><li>Open the ntfy mobile app. Add a user for the custom server below: username <code>ntfy</code>, password the device token issued by your node administrator.</li><li>Add a subscription using this server and topic. Keep <code>/ntfy</code> in the server address.</li><li>Enable notifications and instant delivery as applicable, then send a test from the DamageBDD dashboard.</li></ol>
+<label>Custom server<input id="mobile-server" readonly></label><button id="copy-server" type="button" class="settings-secondary">Copy server</button>
+<label>Topic<input id="mobile-topic" readonly></label><button id="copy-topic" type="button" class="settings-secondary">Copy topic</button>
+<p class="ntfy-note">Android’s ntfy:// deep-link handler only accepts one topic path segment. Use these copied values rather than dropping the /ntfy server prefix. Device tokens must be entered separately in the app.</p>
+<small>No account settings, device tokens or notification contents are exposed by this page.</small></section></main></body></html>

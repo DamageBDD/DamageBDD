@@ -27,6 +27,7 @@ class BuildTests(unittest.TestCase):
             shutil.copy2(SOURCE / "apps/erm/packaging/userspace" / name, self.userspace / name)
         shutil.copytree(SOURCE / "apps/erm/packaging/userspace/pkg-bin", self.userspace / "pkg-bin")
         shutil.copy2(SOURCE / "apps/erm/packaging/desktop/build.sh", self.desktop / "build.sh")
+        shutil.copy2(SOURCE / "apps/erm/packaging/desktop/erm-cli-cleanup", self.desktop / "erm-cli-cleanup")
         (self.root / "rebar.config").write_text("{project_app_dirs, [\"apps/*\"]}.\n")
         (self.root / "apps/erm_user").mkdir()
         (self.root / "config").mkdir()
@@ -176,7 +177,38 @@ sys.exit(status)
         self.assertEqual(0, result.returncode, result.stderr)
         rebar, fpm = self.records()
         self.assertEqual("rebar3", rebar["command"])
-        self.assertEqual(["--after-upgrade", "post install script.sh", *args], fpm["argv"])
+        self.assertEqual(["--after-upgrade", "post install script.sh",
+                          "--after-remove", str(self.desktop / "erm-cli-cleanup"),
+                          "--depends", "i3lock", "--depends", "xorg-xprop", *args], fpm["argv"])
+
+    def test_erm_package_cleanup_hook_is_added_for_all_native_targets(self):
+        env = self.env.copy()
+        env["ERM_PKG_REAL_FPM"] = str(self.bin / "fpm")
+        for target, xprop in (("deb", "x11-utils"), ("rpm", "xprop"), ("pacman", "xorg-xprop")):
+            with self.subTest(target=target):
+                args = ["-t", target, "--name=erm-user", "payload"]
+                result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(["--after-remove", str(self.desktop / "erm-cli-cleanup"),
+                                  "--depends", "i3lock", "--depends", xprop, *args],
+                                 self.records()[-1]["argv"])
+
+    def test_existing_locker_and_display_dependencies_are_preserved_once(self):
+        env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
+        args = ["-t", "deb", "-n", "erm-user", "--depends", "i3lock", "--depends=x11-utils",
+                "--after-remove", "cleanup", "payload"]
+        result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(args, self.records()[-1]["argv"])
+
+    def test_explicit_package_cleanup_hook_is_preserved(self):
+        env = self.env.copy()
+        env["ERM_PKG_REAL_FPM"] = str(self.bin / "fpm")
+        for hook in (["--after-remove", "operator cleanup"], ["--after-remove=operator cleanup"]):
+            args = ["-t", "deb", "-n", "erm-user", *hook, "payload"]
+            result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(["--depends", "i3lock", "--depends", "x11-utils", *args], self.records()[-1]["argv"])
 
     def test_adapter_preserves_non_arch_commands_and_exit_status(self):
         env = self.env.copy()

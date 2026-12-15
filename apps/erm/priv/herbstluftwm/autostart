@@ -64,6 +64,14 @@ done
 if [[ $HLWM_USER_CONFIG != "$HLWM_CONFIG" && -r $HLWM_USER_CONFIG/local-post.sh ]]; then
     source "$HLWM_USER_CONFIG/local-post.sh"
 fi
+if restore_window_rules; then
+    if exists python3; then
+        "$HLWM_BIN/window-index" restore-terminal-tags "$terminal_primary" "$F12_TAG" \
+            "$terminal_secondary" "$F11_TAG" || printf '%s\n' 'HLWM: could not restore terminal monitor placement.' >&2
+    fi
+else
+    printf '%s\n' 'HLWM: could not restore all window rules for existing clients.' >&2
+fi
 # External services must never leave repainting locked while they start.
 unlock_wm
 trap - EXIT HUP INT TERM

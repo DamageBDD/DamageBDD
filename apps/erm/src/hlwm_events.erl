@@ -13,8 +13,10 @@
 -define(NOTIFY_ID, "42").
 -define(NOTIFY_TIMEOUT, "1000").
 -define(PORT_RETRY_MS, 5000).
+-define(MAX_EVENT_BYTES, 16384).
+-define(PROCESS_STOP_MS, 2000).
 
--export([start_link/1, get_or_start/1]).
+-export([start_link/1, get_or_start/1, subscribe/1, unsubscribe/1, status/0]).
 -export([init/1, handle_call/3, handle_info/2, handle_cast/2, terminate/2, code_change/3]).
 -export([
     ensure_tmux_terminal/1,
@@ -26,7 +28,12 @@
 -export([test/0]).
 
 -record(state, {
-    port = undefined,
+    process_pid = undefined,
+    os_pid = undefined,
+    process_monitor = undefined,
+    line_buffer = <<>>,
+    dropping_line = false,
+    subscribers = #{},
     restart_timer = undefined,
     hooks = #{},
     events = [],
@@ -93,15 +100,29 @@ init([Ctx]) ->
 
 get_or_start(Context) ->
     case lookup_monitor() of
-        undefined ->
-            case gen_server:start({local, ?MODULE}, ?MODULE, [Context], []) of
-                {ok, Pid} -> Pid;
-                {error, {already_started, Pid}} -> Pid;
-                Error -> Error
-            end;
-        Pid ->
-            Pid
+        undefined -> start_owner(Context);
+        Pid -> Pid
     end.
+
+start_owner(Context) ->
+    case whereis(erm_sup) of
+        undefined ->
+            %% Standalone/dev-shell use has no application supervisor yet.
+            normalize_owner_start(gen_server:start({local, ?MODULE}, ?MODULE, [Context], []));
+        Sup ->
+            %% Queue behind supervisor initialization/restart. Never fill that
+            %% gap with an unrelated standalone process that blocks its child.
+            Spec = #{id => ?MODULE, start => {?MODULE, start_link, [Context]},
+                     restart => permanent, shutdown => 5000,
+                     type => worker, modules => [?MODULE]},
+            try normalize_owner_start(supervisor:start_child(Sup, Spec))
+            catch exit:Reason -> {error, {supervisor_unavailable, Reason}} end
+    end.
+
+normalize_owner_start({ok, Pid}) -> Pid;
+normalize_owner_start({ok, Pid, _}) -> Pid;
+normalize_owner_start({error, {already_started, Pid}}) -> Pid;
+normalize_owner_start(Error) -> Error.
 
 ensure_tmux_terminal(Name) ->
     case get_or_start(#{start_windows => [to_list(Name)]}) of
@@ -123,15 +144,40 @@ terminal_exists(Pid, Name0) ->
     Name = to_list(Name0),
     gen_server:call(Pid, {terminal_exists, Name}).
 
+%% A registered process cannot be adopted by linking it: gen_server retains
+%% its original parent and would ignore shutdown from the new supervisor.
 start_link(Context) ->
-    case lookup_monitor() of
-        Existing when is_pid(Existing) -> link(Existing), {ok, Existing};
-        undefined ->
-            case gen_server:start_link({local, ?MODULE}, ?MODULE, [Context], []) of
-                {error, {already_started, Pid}} -> link(Pid), {ok, Pid};
-                Result -> Result
-            end
+    gen_server:start_link({local, ?MODULE}, ?MODULE, [Context], []).
+
+subscribe(Monitor) when is_pid(Monitor) ->
+    gen_server:call(Monitor, {subscribe, self()}).
+
+unsubscribe(Monitor) when is_pid(Monitor) ->
+    gen_server:call(Monitor, {unsubscribe, self()}).
+
+status() ->
+    case whereis(?MODULE) of
+        undefined -> {error, not_running};
+        Pid -> gen_server:call(Pid, status)
     end.
+
+handle_call(status, _From, S) ->
+    {reply, #{owner_pid => self(), process_pid => S#state.process_pid, os_pid => S#state.os_pid,
+              pending_windows => length(S#state.pending_windows),
+              pending_launches => map_size(S#state.launching),
+              subscribers => map_size(S#state.subscribers),
+              buffered_bytes => byte_size(S#state.line_buffer),
+              dropping_line => S#state.dropping_line,
+              restart_pending => S#state.restart_timer =/= undefined}, S};
+handle_call({subscribe, Pid}, {Pid, _}, S = #state{subscribers = Subs}) ->
+    case maps:is_key(Pid, Subs) of
+        true -> {reply, ok, S};
+        false ->
+            Ref = erlang:monitor(process, Pid),
+            {reply, ok, S#state{subscribers = Subs#{Pid => Ref}}}
+    end;
+handle_call({unsubscribe, Pid}, {Pid, _}, S) ->
+    {reply, ok, remove_subscriber(Pid, S)};
 
 handle_call({ensure_tmux_terminal, Name}, _From, S) ->
     {Reply, S1} = ensure_terminal(Name, S),
@@ -156,25 +202,38 @@ handle_call(_Any, _From, S) ->
     {reply, ok, S}.
 
 handle_cast(_Msg, S) -> {noreply, S}.
-handle_info({Port, {data, {eol, Line}}}, S0 = #state{port = Port}) ->
-    case parse_event(Line) of
-        {ok, Evt} ->
-            S1 = update_client_cache(Evt, S0),
-            S2 = maybe_start_pending_windows(S1),
-            S3 = push_event(Evt, S2),
-            broadcast(Evt, S3),
-            {noreply, S3};
-        _ ->
-            {noreply, S0}
+handle_info({stdout, OsPid, Data}, S = #state{os_pid = OsPid})
+  when is_integer(OsPid), is_binary(Data) ->
+    {Lines, Buffer, Dropping} = frame_chunk(Data, S#state.line_buffer,
+                                          S#state.dropping_line),
+    S1 = S#state{line_buffer = Buffer, dropping_line = Dropping},
+    {noreply, lists:foldl(fun accept_line/2, S1, Lines)};
+handle_info({stdout, OsPid, eof}, S = #state{os_pid = OsPid})
+  when is_integer(OsPid) ->
+    stop_monitor_process(S),
+    {noreply, monitor_down(stdout_eof, S)};
+handle_info({stderr, OsPid, Data}, S = #state{os_pid = OsPid})
+  when is_integer(OsPid), is_binary(Data) ->
+    %% Error output is diagnostic text, never a window-manager event.
+    ?LOG_WARNING("herbstclient idle stderr: ~ts", [binary:part(Data, 0,
+        min(byte_size(Data), 512))]),
+    {noreply, S};
+handle_info({'EXIT', Pid, Reason}, S = #state{process_pid = Pid}) when is_pid(Pid) ->
+    {noreply, monitor_down({process_exit, Reason}, S)};
+handle_info({'DOWN', Ref, process, Pid, Reason},
+            S = #state{process_pid = Pid, process_monitor = Ref}) when is_pid(Pid) ->
+    {noreply, monitor_down({process_down, Reason}, S)};
+handle_info({'DOWN', Ref, process, Pid, _}, S = #state{subscribers = Subs}) ->
+    case maps:get(Pid, Subs, undefined) of
+        Ref -> {noreply, S#state{subscribers = maps:remove(Pid, Subs)}};
+        _ -> {noreply, S}
     end;
-handle_info({Port, {exit_status, Status}}, State = #state{port = Port}) ->
-    {noreply, monitor_down({exit_status, Status}, State)};
-handle_info({'EXIT', Port, Reason}, State = #state{port = Port}) ->
-    {noreply, monitor_down({port_exit, Reason}, State)};
-handle_info(restart_monitor, State = #state{port = undefined}) ->
-    {noreply, start_monitor(State#state{restart_timer = undefined})};
-handle_info(restart_monitor, State) ->
-    {noreply, State#state{restart_timer = undefined}};
+handle_info({timeout, Ref, restart_monitor},
+            S = #state{process_pid = undefined, restart_timer = Ref}) ->
+    {noreply, start_monitor(S#state{restart_timer = undefined})};
+handle_info({timeout, _Ref, restart_monitor}, S) ->
+    {noreply, S};
+
 handle_info(start_pending_windows, State) ->
     {noreply, maybe_start_pending_windows(State#state{pending_timer = undefined})};
 handle_info({Port, {exit_status, _}}, State) when is_port(Port) ->
@@ -184,10 +243,10 @@ handle_info({'EXIT', Port, _}, State) when is_port(Port) ->
 handle_info(_Info, S) ->
     {noreply, S}.
 
-terminate(Reason, #state{port = Port, restart_timer = Timer, pending_timer = PendingTimer}) ->
-    cancel_timer(Timer),
-    cancel_timer(PendingTimer),
-    safe_port_close(Port),
+terminate(Reason, S) ->
+    cancel_timer(S#state.restart_timer),
+    cancel_timer(S#state.pending_timer),
+    stop_monitor_process(S),
     ?LOG_INFO("hlwm_events terminating ~p", [Reason]),
     ok.
 code_change(_V, S, _E) -> {ok, S}.
@@ -198,41 +257,130 @@ start_monitor(State) ->
         false ->
             schedule_monitor_restart(herbstclient_not_found, State);
         Executable ->
-            try
-                open_port(
-                    {spawn_executable, Executable},
-                    [
-                        {args, ["--idle"]},
-                        {line, 1024},
-                        exit_status,
-                        use_stdio,
-                        stderr_to_stdout
-                    ]
-                )
-            of
-                Port ->
-                    ?LOG_INFO("hlwm event monitor started with ~ts", [Executable]),
-                    State#state{port = Port, restart_timer = undefined}
+            %% Closing a raw port only closes pipes. An idle X client need not
+            %% read stdin and can survive its VM. erlexec owns, signals and reaps
+            %% the child; run_link also covers owner death without terminate/2.
+            try start_exec_monitor(Executable) of
+                {ok, Pid, OsPid} ->
+                    Ref = erlang:monitor(process, Pid),
+                    ?LOG_INFO("hlwm event monitor started os_pid=~p with ~ts",
+                              [OsPid, Executable]),
+                    State#state{process_pid = Pid, os_pid = OsPid,
+                                process_monitor = Ref, line_buffer = <<>>,
+                                dropping_line = false, restart_timer = undefined};
+                Error -> schedule_monitor_restart({exec_start_failed, Error}, State)
             catch
-                Class:Reason:Stacktrace ->
-                    schedule_monitor_restart(
-                        {open_port_failed, Class, Reason, Stacktrace},
-                        State
-                    )
+                Class:Reason ->
+                    schedule_monitor_restart({exec_start_failed, Class, Reason}, State)
             end
     end.
 
-monitor_down(Reason, State = #state{port = Port}) ->
-    safe_port_close(Port),
-    schedule_monitor_restart(Reason, State#state{port = undefined}).
+start_exec_monitor(Executable) ->
+    %% Standalone callers do not necessarily start erm.app's dependencies.
+    case os:getenv("SHELL") of
+        false -> os:putenv("SHELL", "/bin/sh");
+        "" -> os:putenv("SHELL", "/bin/sh");
+        _ -> ok
+    end,
+    case application:ensure_all_started(erlexec) of
+        {ok, _} -> exec:run_link([Executable, "--idle"],
+                                [stdout, stderr, {kill_timeout, 1}]);
+        {error, Reason} -> {error, {erlexec_unavailable, Reason}}
+    end.
+
+monitor_down(Reason, S) ->
+    demonitor_process(S#state.process_monitor),
+    S1 = lists:foldl(fun accept_line/2, S,
+                    finish_frame(S#state.line_buffer, S#state.dropping_line)),
+    schedule_monitor_restart(Reason, S1#state{process_pid = undefined,
+        os_pid = undefined, process_monitor = undefined,
+        line_buffer = <<>>, dropping_line = false}).
 
 schedule_monitor_restart(Reason, State) ->
     cancel_timer(State#state.restart_timer),
-    ?LOG_WARNING("hlwm event monitor unavailable: ~p; retrying in ~B ms", [
-        Reason, ?PORT_RETRY_MS
-    ]),
-    Timer = erlang:send_after(?PORT_RETRY_MS, self(), restart_monitor),
-    State#state{port = undefined, restart_timer = Timer}.
+    Delay = restart_delay(),
+    ?LOG_WARNING("hlwm event monitor unavailable: ~p; retrying in ~B ms", [Reason, Delay]),
+    Timer = erlang:start_timer(Delay, self(), restart_monitor),
+    State#state{restart_timer = Timer}.
+
+-ifdef(TEST).
+restart_delay() -> application:get_env(erm, hlwm_restart_ms, ?PORT_RETRY_MS).
+-else.
+restart_delay() -> ?PORT_RETRY_MS.
+-endif.
+
+stop_monitor_process(#state{process_pid = Pid, process_monitor = Ref}) when is_pid(Pid) ->
+    %% Use the managed Erlang identity, not a potentially recycled OS PID.
+    %% stop/1 exists in older erlexec versions, unlike stop_and_wait/2.
+    %% Older exec:stop/1 has a fixed 30-second call timeout. Bound our whole
+    %% shutdown even if the exec manager is stalled; owner linkage still
+    %% requests cleanup when this server exits.
+    {Stopper, StopRef} = spawn_monitor(fun() ->
+        try exec:stop(Pid) catch _:_ -> ok end
+    end),
+    receive
+        {'DOWN', Ref, process, Pid, _} -> ok
+    after ?PROCESS_STOP_MS ->
+        ?LOG_WARNING("Timed out waiting for herbstclient owner ~p to stop", [Pid])
+    end,
+    exit(Stopper, kill),
+    erlang:demonitor(StopRef, [flush]),
+    demonitor_process(Ref),
+    ok;
+stop_monitor_process(_) -> ok.
+
+demonitor_process(Ref) when is_reference(Ref) -> erlang:demonitor(Ref, [flush]), ok;
+demonitor_process(_) -> ok.
+
+remove_subscriber(Pid, S = #state{subscribers = Subs}) ->
+    case maps:take(Pid, Subs) of
+        {Ref, Rest} ->
+            erlang:demonitor(Ref, [flush]),
+            S#state{subscribers = Rest};
+        error -> S
+    end.
+
+accept_line(Line, S0) ->
+    case parse_event(binary_to_list(Line)) of
+        {ok, Evt} ->
+            S1 = update_client_cache(Evt, S0),
+            S2 = maybe_start_pending_windows(S1),
+            S3 = push_event(Evt, S2),
+            broadcast(Evt, S3),
+            S3;
+        _ -> S0
+    end.
+
+%% Keep only a bounded incomplete line. Discard an overlong record through
+%% its newline so a suffix cannot masquerade as a new event.
+frame_chunk(Data, Buffer, Dropping) ->
+    frame_chunk(Data, Buffer, Dropping, []).
+
+frame_chunk(Data, Buffer, Dropping, Acc) ->
+    case binary:match(Data, <<"\n">>) of
+        nomatch when Dropping -> {lists:reverse(Acc), <<>>, true};
+        nomatch when byte_size(Buffer) + byte_size(Data) > ?MAX_EVENT_BYTES ->
+            {lists:reverse(Acc), <<>>, true};
+        nomatch -> {lists:reverse(Acc), <<Buffer/binary, Data/binary>>, false};
+        {Pos, 1} ->
+            <<Part:Pos/binary, _Newline, Rest/binary>> = Data,
+            Next = case Dropping orelse byte_size(Buffer) + Pos > ?MAX_EVENT_BYTES of
+                true -> Acc;
+                false -> [trim_cr(<<Buffer/binary, Part/binary>>) | Acc]
+            end,
+            frame_chunk(Rest, <<>>, false, Next)
+    end.
+
+finish_frame(<<>>, _) -> [];
+finish_frame(_, true) -> [];
+finish_frame(Buffer, false) -> [trim_cr(Buffer)].
+
+trim_cr(<<>>) -> <<>>;
+trim_cr(Line) ->
+    case binary:last(Line) of
+        $\r -> binary:part(Line, 0, byte_size(Line) - 1);
+        _ -> Line
+    end.
 
 maybe_register_monitor() ->
     try gproc:reg({n, l, {hlwm_events, monitor}}) of
@@ -246,27 +394,9 @@ maybe_register_monitor() ->
     end.
 
 lookup_monitor() ->
-    case whereis(?MODULE) of
-        Pid when is_pid(Pid) -> Pid;
-        undefined -> lookup_gproc_monitor()
-    end.
-
-lookup_gproc_monitor() ->
-    try gproc:where({n, l, {hlwm_events, monitor}}) of
-        Pid when is_pid(Pid) -> Pid;
-        _ -> undefined
-    catch
-        _:_ -> undefined
-    end.
-
-safe_port_close(Port) when is_port(Port) ->
-    try erlang:port_close(Port) of
-        _ -> ok
-    catch
-        error:badarg -> ok
-    end;
-safe_port_close(_Port) ->
-    ok.
+    %% The registered name is the single local authority. A gproc entry from
+    %% another/older process is not permission to adopt that process.
+    whereis(?MODULE).
 
 cancel_timer(undefined) ->
     ok;
@@ -282,7 +412,8 @@ push_event(E, S = #state{events = Evts, max_events = Max}) ->
         end,
     S#state{events = Evts1}.
 
-broadcast(Evt, #state{hooks = Hooks}) ->
+broadcast(Evt, #state{hooks = Hooks, subscribers = Subs}) ->
+    maps:foreach(fun(Pid, _Ref) -> Pid ! {hlwm_event, self(), Evt} end, Subs),
     maps:foreach(fun(_K, Fun) -> safe_hook(Fun, Evt) end, Hooks),
     ok.
 
@@ -305,12 +436,12 @@ parse_event(Line) ->
     Tokens = string:tokens(Line, " \t"),
     case Tokens of
         ["focus_changed", WinIdStr, _Idx] ->
-            {ok, #{type => "focus_changed", win_id => WinIdStr}};
+            {ok, #{type => "focus_changed", win_id => WinIdStr, raw => Line}};
         ["window_title_changed", WinIdStr | Rest] ->
             Title = string:trim(string:join(Rest, " "), both, "\""),
-            {ok, #{type => "window_title_changed", win_id => WinIdStr, title => Title}};
+            {ok, #{type => "window_title_changed", win_id => WinIdStr, title => Title, raw => Line}};
         ["tag_changed", Index, Name] ->
-            {ok, #{type => "tag_changed", index => Index, name => Name}};
+            {ok, #{type => "tag_changed", index => Index, name => Name, raw => Line}};
         [Other | _] ->
             {ok, #{type => Other, raw => Line}};
         _ ->
@@ -529,3 +660,42 @@ to_list(L) when is_list(L) -> L.
 
 test() ->
     notify_dunst("test erm notification").
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+chunked_lines_test() ->
+    {[], Buffer, false} = frame_chunk(<<"custom\tpart">>, <<>>, false),
+    {[<<"custom\tpartial">>, <<"next">>], <<"tail">>, false} =
+        frame_chunk(<<"ial\r\nnext\ntail">>, Buffer, false),
+    ?assertEqual([<<"tail">>], finish_frame(<<"tail">>, false)).
+
+oversized_line_drops_through_newline_test() ->
+    {[], <<>>, true} = frame_chunk(binary:copy(<<"x">>, ?MAX_EVENT_BYTES + 1), <<>>, false),
+    {[], <<>>, true} = frame_chunk(<<"fake_event">>, <<>>, true),
+    ?assertEqual({[<<"real_event">>], <<>>, false},
+                 frame_chunk(<<"suffix\nreal_event\n">>, <<>>, true)),
+    ?assertEqual([], finish_frame(<<>>, true)).
+
+oversized_complete_record_does_not_hide_next_test() ->
+    Long = binary:copy(<<"x">>, ?MAX_EVENT_BYTES + 1),
+    ?assertEqual({[<<"ok">>], <<>>, false},
+                 frame_chunk(<<Long/binary, "\nok\n">>, <<>>, false)).
+
+boundary_line_and_empty_eof_test() ->
+    Full = binary:copy(<<"x">>, ?MAX_EVENT_BYTES),
+    ?assertEqual({[Full], <<>>, false}, frame_chunk(<<"\n">>, Full, false)),
+    ?assertEqual([], finish_frame(<<>>, false)).
+
+stale_restart_and_exit_do_not_replace_process_test() ->
+    S = #state{process_pid = self(), os_pid = 123, restart_timer = make_ref()},
+    ?assertEqual({noreply, S}, handle_info({timeout, make_ref(), restart_monitor}, S)),
+    ?assertEqual({noreply, S}, handle_info({'DOWN', make_ref(), process, self(), normal}, S)),
+    ?assertEqual({noreply, S}, handle_info({stdout, 456, <<"old\n">>}, S)).
+
+raw_event_preserved_for_legacy_subscribers_test() ->
+    Line = "window_title_changed\t0x123\tTitle with spaces",
+    {ok, Event} = parse_event(Line),
+    ?assertEqual(Line, maps:get(raw, Event)),
+    ?assertEqual("Title with spaces", maps:get(title, Event)).
+-endif.

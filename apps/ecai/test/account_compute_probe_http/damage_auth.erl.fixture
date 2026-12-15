@@ -1,0 +1,7 @@
+-module(damage_auth).
+-export([resolve_oauth/2, authenticate/2, authenticated_account/1]).
+resolve_oauth(<<"account-a-bearer">>, _) -> {ok, #{auth_mode => custodial, owner => <<"account-a">>}};
+resolve_oauth(<<"wallet-only-bearer">>, _) -> {ok, #{auth_mode => wallet, owner => <<"account-a">>}};
+resolve_oauth(_, _) -> {error, unauthenticated}.
+authenticate(_, _) -> erlang:error(cookie_auth_must_not_authorize_probe).
+authenticated_account(#{owner := O}) -> {ok, O}.

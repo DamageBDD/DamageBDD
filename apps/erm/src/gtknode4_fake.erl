@@ -24,6 +24,7 @@ init(Opts) ->
         widgets => [
             window,
             box,
+            flow_box,
             button,
             label,
             entry,
@@ -31,6 +32,7 @@ init(Opts) ->
             list_view,
             scale,
             picture,
+            video,
             scrolled_box,
             map
         ],
@@ -68,7 +70,7 @@ handle_command({config, NativeId, Patch0}, State0) ->
             Props0 = maps:get(props, Object0),
             Props = apply_patch(Patch, Props0),
             Object = Object0#{props := Props},
-            Objects = maps:put(NativeId, Object, State0#state.objects),
+            Objects = video_policy(NativeId, Object, State0#state.objects, Patch),
             {reply, ok, State0#state{objects = Objects}}
     end;
 handle_command({read, NativeId, Key}, State) ->
@@ -192,6 +194,11 @@ default_props(Type, Props0) ->
             ensure_prop(text, <<>>, Props1);
         list_view ->
             ensure_prop(selected_index, -1, ensure_prop(items, [], Props1));
+        video ->
+            maps:merge(#{playing => false, muted => true, loop => false,
+                         viewport_state => #{fraction => 0.0, mapped => false}}, Props1);
+        scrolled_box ->
+            maps:merge(#{scroll_y => 0.0, scroll_max => 0.0, viewport_height => 0.0}, Props1);
         map ->
             ensure_prop(
                 show_zoom_buttons,
@@ -268,12 +275,21 @@ read_prop(enabled, _Object, Props) ->
     {ok, maps:get(enabled, Props, true)};
 read_prop(shown, _Object, Props) ->
     {ok, maps:get(shown, Props, maps:get(show, Props, false))};
+read_prop(viewport, _Object, Props) ->
+    {ok, maps:get(viewport_state, Props, #{fraction => 0.0, mapped => false})};
+read_prop(allocated_height, _Object, Props) ->
+    {ok, maps:get(allocated_height, Props, maps:get(min_height, Props, 0))};
+read_prop(allocated_width, _Object, Props) ->
+    {ok, maps:get(allocated_width, Props, maps:get(min_width, Props, 0))};
 read_prop(Key, _Object, Props) ->
     case maps:find(Key, Props) of
         {ok, Value} -> {ok, Value};
         error -> {error, {unknown_native_property, Key}}
     end.
 
+apply_injected_state(viewport, Payload, Object0) ->
+    Props = maps:get(props, Object0),
+    Object0#{props := Props#{viewport_state => Payload}};
 apply_injected_state(click, #{index := _Index} = Payload, Object0) ->
     apply_injected_state(select, Payload, Object0);
 apply_injected_state(keypress, Payload, Object0) ->
@@ -325,3 +341,26 @@ options_map(List) when is_list(List) -> maps:from_list(List).
 normalize_payload(Map) when is_map(Map) -> Map;
 normalize_payload(undefined) -> #{};
 normalize_payload(Value) -> #{value => Value}.
+
+%% Geometry is deliberately supplied by tests; the fake backend never fabricates
+%% a viewport from a window's shown flag. Native visibility is tested under GTK.
+video_policy(Id, Object, Objects0, Patch) ->
+    Objects = maps:put(Id, Object, Objects0),
+    case Object of
+        #{type := video, props := #{playing := true}} ->
+            maps:map(fun(OtherId, Other) ->
+                case OtherId =/= Id andalso maps:get(type, Other) =:= video of
+                    true -> Other#{props := (maps:get(props, Other))#{playing => false}};
+                    false -> Other
+                end
+            end, Objects);
+        _ when is_map_key(shown, Patch), map_get(shown, Patch) =:= false ->
+            Descendants = descendants_including(Id, Objects),
+            maps:map(fun(OtherId, Other) ->
+                case lists:member(OtherId, Descendants) andalso maps:get(type, Other) =:= video of
+                    true -> Other#{props := (maps:get(props, Other))#{playing => false}};
+                    false -> Other
+                end
+            end, Objects);
+        _ -> Objects
+    end.

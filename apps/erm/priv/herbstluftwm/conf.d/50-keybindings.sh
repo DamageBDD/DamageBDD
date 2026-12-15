@@ -12,9 +12,9 @@ else
 fi
 
 # Original-style monitor/tag hotkeys, made safe for single-monitor devices.
-hc keybind F1  spawn "$HLWM_BIN/focus-tag.sh" 0 "$F1_TAG"
-hc keybind F11 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" 1 "$F11_TAG" term0
-hc keybind F12 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" 0 "$F12_TAG" term1
+hc keybind F1  spawn "$HLWM_BIN/window-index" focus-browser "$F1_TAG"
+hc keybind F11 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" secondary "$F11_TAG" term0
+hc keybind F12 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" primary "$F12_TAG" term1
 
 # Keep old hardware launch behaviour on desktop.
 # On touch devices, XF86Launch5 can remain your jgmenu key if preferred.
@@ -57,7 +57,7 @@ erm_prepare_quit_key() {
     setxkbmap "${args[@]}"
 }
 
-# Core. Both exit shortcuts choose Cancel, restart ERM, or quit the session.
+# Both exit shortcuts open the session menu.
 hc keybind "$Mod-Shift-q" spawn "$HLWM_BIN/session-menu"
 if erm_prepare_quit_key; then
     hc keybind Control-Mod1-BackSpace spawn "$HLWM_BIN/session-menu"

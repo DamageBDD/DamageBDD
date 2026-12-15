@@ -135,7 +135,7 @@ check() ->
         ["Xorg", "xauth", "xdpyinfo", "herbstluftwm", "herbstclient", "tmux",
          "systemctl", "systemd-run", "loginctl", "flock", "timeout", "python3", "mpv"]],
     Modules = [{M, module_available(M)} || M <-
-        [erm_dm_sup, erm_dm_session_host, erm_tmux, tmux_py, tmux_control, yamerl_constr]],
+        [erm_dm_sup, erm_dm_session_host, erm_dm_switch, erm_tmux, tmux_py, tmux_control, yamerl_constr]],
     Priv = priv_dir(),
     Assets = [{auth_helper, regular(filename:join(Priv, "erm_greetd_auth"))},
               {tty_owner, regular(filename:join(Priv, "erm_tty_owner"))},

@@ -44,6 +44,8 @@ init(O) when is_map(O) ->
         Detail=ref(gtkgs:create(label,Root,[{label,"Start your voice session to connect"},
                     {wrap,true},{class,"erm_voice_detail"},{height,42}])),
         _=ref(gtkgs:create(label,Root,[{label,"MIC  /  teal        VOICE  /  violet"},{class,"erm_voice_legend"}])),
+        _=ref(gtkgs:create(button,erm_voice_settings_button,Root,
+            [{label,"Voice settings"},{tooltip,"Choose a backend and configure wake listening"}])),
         {ok,Training}=erm_voice_training:start(self()),
         ok=gtkgs:config(Window,{show,true}),
         ok=gtkgs_motion:set(Stage,#{opacity=>0,scale=>0.94,y=>10}),
@@ -87,6 +89,14 @@ handle_info(refresh,S) ->
     {noreply,render((resync(S))#{timer=>erlang:send_after(1000,self(),refresh)})};
 handle_info({erm_voice_training,P,V},S=#{training:=P})->
     {noreply,render_training(V,S)};
+handle_info({gtkgs,erm_voice_settings_button,click,_,_},S)->
+    Owner=self(),
+    spawn(fun()->Owner!{voice_settings_open,whisper_trigger_ui:show_settings()} end),
+    {noreply,S};
+handle_info({voice_settings_open,{error,Reason}},S)->
+    logger:warning("Could not open voice settings: ~tp",[Reason]),
+    _=gtkgs:config(erm_voice_settings_button,{label,"Retry voice settings"}),
+    {noreply,S};
 handle_info({gtkgs,_,click,{training,Action},[]},S)->
     {noreply,training_action(Action,S)};
 handle_info({gtkgs,erm_wake_entry,keypress,_,['Return',_]},S)->

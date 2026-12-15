@@ -1,13 +1,14 @@
 %%% Verified, bounded event store. Remote terms must never crash the feed.
 -module(erm_lens_feed).
 -behaviour(gen_server).
--export([start_link/1, ingest/1, snapshot/1, ids/0, mute/1, follow/1, status/0]).
+-export([start_link/1, ingest/1, snapshot/1, ids/0, targets/0, mute/1, follow/1, status/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 start_link(C) -> gen_server:start_link({local, ?MODULE}, ?MODULE, C, []).
 ingest(E) -> gen_server:call(?MODULE, {ingest, E}, 10000).
 snapshot(Mode) -> gen_server:call(?MODULE, {snapshot, Mode}, 10000).
 ids() -> gen_server:call(?MODULE, ids).
+targets() -> gen_server:call(?MODULE, targets).
 mute(P) -> gen_server:call(?MODULE, {mute, P}).
 follow(P) -> gen_server:call(?MODULE, {follow, P}).
 status() -> gen_server:call(?MODULE, status).
@@ -32,7 +33,7 @@ handle_call({ingest, E}, _, S) ->
         Error ->
             {reply, Error, S#{rejected := maps:get(rejected, S) + 1, last_rejection := Error}}
     end;
-handle_call({snapshot, Mode}, _, S) when Mode =:= popular; Mode =:= newest; Mode =:= following ->
+handle_call({snapshot, Mode}, _, S) when Mode =:= shorts; Mode =:= popular; Mode =:= newest; Mode =:= following ->
     S1 = prune(S),
     {reply, erm_lens_model:rank(maps:get(model, S1), Mode, erlang:system_time(second)), S1};
 handle_call({snapshot, _}, _, S) ->
@@ -40,6 +41,9 @@ handle_call({snapshot, _}, _, S) ->
 handle_call(ids, _, S) ->
     S1 = prune(S),
     {reply, lists:sublist(erm_lens_model:ids(maps:get(model, S1)), 200), S1};
+handle_call(targets, _, S) ->
+    S1 = prune(S),
+    {reply, erm_lens_model:targets(maps:get(model, S1), erlang:system_time(second)), S1};
 handle_call({mute, P}, _, S) ->
     preference(mute, muted, P, S);
 handle_call({follow, P}, _, S) ->

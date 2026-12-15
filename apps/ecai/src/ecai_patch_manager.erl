@@ -21,7 +21,9 @@
     analysis_matches_report_source/2,
     repair_order_key/1,
     source_priority/1,
-    severity_priority/1
+    severity_priority/1,
+    automatic_repair_admission/3,
+    automatic_repair_proposal/5
 ]).
 -endif.
 
@@ -1347,7 +1349,15 @@ dispatchable(Repair, _Fp, _Version, NowMs, Opts) ->
 start_repair(App, Module, Finding, Fp, Version, Repair, Opts, Q, E) ->
     case worker_alive(Fp, Version) of
         true -> {Q, E};
-        false -> reserve_repair(App, Module, Finding, Fp, Version, Repair, Opts, Q, E)
+        false ->
+            case automatic_repair_admission(Repair, Opts, autonomy_adapters()) of
+                {ok, AuthorizedOpts} ->
+                    reserve_repair(App, Module, Finding, Fp, Version, Repair, AuthorizedOpts, Q, E);
+                {error, Why} ->
+                    %% Leave the durable repair queued. A later tick can retry
+                    %% after policy startup, owner authorization or journal repair.
+                    {Q, [{automatic_repair_deferred, Fp, Version, Why} | E]}
+            end
     end.
 
 reserve_repair(App, Module, Finding, Fp, Version, Repair, Opts, Q, E) ->
@@ -1374,14 +1384,125 @@ reserve_repair(App, Module, Finding, Fp, Version, Repair, Opts, Q, E) ->
             ),
             Result =
                 try
-                    ecai_patch_sup:propose(App, Module, Finding, WorkerOpts)
+                    automatic_repair_proposal(App, Module, Finding, WorkerOpts, autonomy_adapters())
                 catch
                     Class:Reason -> {error, {worker_start_exception, Class, Reason}}
                 end,
-            finish_start(Result, App, Module, Fp, Version, Reserved, Opts, Q, E);
+            case Result of
+                {deferred, Why} ->
+                    %% No worker was started. Undo only this exact provisional
+                    %% running transition, without spending a worker retry.
+                    case ecai_learning_store:compare_and_put_repair(Fp, Version, Reserved, Repair) of
+                        {ok, _} -> {Q, [{automatic_repair_deferred, Fp, Version, Why} | E]};
+                        {error, conflict} -> {Q, E};
+                        RestoreError -> {Q, [{automatic_repair_park_failed, Fp, Version, RestoreError} | E]}
+                    end;
+                _ -> finish_start(Result, App, Module, Fp, Version, Reserved, Opts, Q, E)
+            end;
         Other ->
             {Q, [{repair_reservation_failed, Fp, Version, Other} | E]}
     end.
+
+%% This gate belongs only to manager-driven automatic dispatch. Explicit
+%% ecai_patch_sup:propose calls keep their existing manual behavior.
+automatic_repair_admission(Repair, Opts, A) ->
+    try
+        case (maps:get(enabled, A))() of
+            false -> {ok, maps:remove(autonomy_dispatch, Opts)};
+            true -> authorize_automatic_repair(Repair, Opts, A);
+            _ -> {error, invalid_autonomy_enabled}
+        end
+    catch _:_ -> {error, autonomy_authority_unavailable} end.
+
+authorize_automatic_repair(Repair, Opts, A) ->
+    case (maps:get(active, A))() of
+        {ok, Grant} ->
+            Id = maps:get(id, Grant), Revision = maps:get(revision, Grant),
+            Root = maps:get(repo_root, maps:get(scope, Grant)),
+            true = is_binary(Root) andalso filename:pathtype(Root) =:= absolute,
+            ok = matching_automatic_roots(Root, Opts),
+            Fingerprint = maps:get(fingerprint, Repair),
+            Version = maps:get(finding_version, Repair),
+            Retry = maps:get(retry_count, Repair, 0),
+            true = is_integer(Retry) andalso Retry >= 0,
+            Path = automatic_source_path(maps:get(source_path, Repair), Root),
+            ActionId = autonomy_digest([Id, Revision, Fingerprint, Version, Retry]),
+            Workflow = <<"repair:", (autonomy_digest([Fingerprint, Version, Retry]))/binary>>,
+            Context = #{action_id => ActionId, workflow_id => Workflow,
+                incident_id => Fingerprint, node => atom_to_binary(node(), utf8),
+                repo_root => Root, paths => [Path], finding_version => Version, retry_count => Retry},
+            case (maps:get(reserve, A))(Id, Revision, repair, Context) of
+                {ok, _Permit} ->
+                    Attempt = positive_int(maps:get(attempt, Repair, 1), 1),
+                    %% One paid generation per dispatch reservation, including
+                    %% disabling the worker's normally permitted format bonus.
+                    Auth = #{grant_id => Id, revision => Revision, context => Context},
+                    {ok, Opts#{autonomy_dispatch => Auth, repo_root => Root,
+                        context => (maps:get(context, Opts, #{}))#{repo_root => Root},
+                        verifier => (maps:get(verifier, Opts, #{}))#{repo_root => Root},
+                        max_attempts => Attempt, format_extra_attempts => 0}};
+                {error, Why} -> {error, autonomy_error_tag(Why)};
+                _ -> {error, invalid_autonomy_policy_response}
+            end;
+        {error, Why} -> {error, autonomy_error_tag(Why)};
+        _ -> {error, invalid_autonomy_policy_response}
+    end.
+
+matching_automatic_roots(Root, Opts) ->
+    Maps = [Opts, maps:get(context, Opts, #{}), maps:get(verifier, Opts, #{})],
+    true = lists:all(fun(M) ->
+        case maps:find(repo_root, M) of
+            error -> true;
+            {ok, Value} -> unicode:characters_to_binary(filename:absname(Value)) =:= Root
+        end
+    end, Maps),
+    ok.
+
+automatic_source_path(Path0, Root) ->
+    Path = unicode:characters_to_binary(Path0),
+    case filename:pathtype(Path) of
+        relative -> Path;
+        absolute ->
+            RootParts = filename:split(Root), Parts = filename:split(Path),
+            true = length(Parts) > length(RootParts) andalso lists:prefix(RootParts, Parts),
+            filename:join(lists:nthtail(length(RootParts), Parts))
+    end.
+
+automatic_repair_proposal(App, Module, Finding, Opts, A) ->
+    case maps:get(autonomy_dispatch, Opts, undefined) of
+        undefined -> (maps:get(propose, A))(App, Module, Finding, Opts);
+        #{grant_id := Id, revision := Rev, context := Ctx} ->
+            %% Catch authority failures separately: a denied or unaudited
+            %% dispatch parks the repair without presenting it as worker failure.
+            Admission = try
+                {ok, _} = (maps:get(check, A))(Id, Rev, repair, Ctx),
+                {ok, _} = (maps:get(journal, A))(maps:get(workflow_id, Ctx),
+                    #{event => automatic_repair_generation_intent,
+                      action_id => maps:get(action_id, Ctx), grant_id => Id,
+                      grant_revision => Rev, incident_id => maps:get(incident_id, Ctx),
+                      finding_version => maps:get(finding_version, Ctx),
+                      retry_count => maps:get(retry_count, Ctx), paths => maps:get(paths, Ctx)}),
+                {ok, _} = (maps:get(check, A))(Id, Rev, repair, Ctx),
+                ok
+            catch _:_ -> {error, autonomy_admission_unavailable} end,
+            case Admission of
+                ok -> (maps:get(propose, A))(App, Module, Finding, maps:remove(autonomy_dispatch, Opts));
+                {error, Why} -> {deferred, Why}
+            end
+    end.
+
+autonomy_digest(Term) ->
+    binary:encode_hex(crypto:hash(sha256, term_to_binary(Term, [deterministic]))).
+autonomy_error_tag(Why) when is_atom(Why) -> Why;
+autonomy_error_tag({Why, _}) when is_atom(Why) -> Why;
+autonomy_error_tag(_) -> autonomy_policy_denied.
+autonomy_adapters() ->
+    #{enabled => fun() -> application:get_env(ecai, autonomy_enabled, false) end,
+      active => fun ecai_autonomy_policy:active/0,
+      reserve => fun ecai_autonomy_policy:reserve/4,
+      check => fun ecai_autonomy_policy:check/4,
+      journal => fun ecai_workflow_journal:append/2,
+      propose => fun ecai_patch_sup:propose/4}.
 
 finish_start({ok, Status, Terminal}, _App, _Module, Fp, Version, _Running, _Opts, Q, E) when
     (Status =:= blocked orelse Status =:= superseded), is_map(Terminal)

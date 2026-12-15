@@ -1,0 +1,9 @@
+-module(erm_dj_catalog).
+-export([status/0]).
+status() ->
+    case persistent_term:get(dj_ui_catalog, #{state => not_started}) of
+        {wait, Owner} ->
+            Owner ! {catalog_read, self()},
+            receive {catalog_reply, Reply} -> Reply end;
+        Snapshot -> Snapshot
+    end.

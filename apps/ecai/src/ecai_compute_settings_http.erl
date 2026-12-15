@@ -1,11 +1,17 @@
 %% Session-bound account settings and bearer-bound spend/mint mutations.
-%% Never accepts API keys or wallet private keys.
+%% Account connector keys are write-only; discovery accepts a transient draft key.
+%% Saved-connection tests accept only an ID and revision. Cloud settings accept no keys.
 -module(ecai_compute_settings_http).
 -export([trails/0, init/2]).
 
 trails() ->
     [
         trail("/ecai/compute/settings", settings, get),
+        trails:trail("/ecai/compute/connectors", ?MODULE, #{action => connectors},
+            #{get => #{tags => ["ECAI Compute"], produces => ["application/json"]},
+              post => #{tags => ["ECAI Compute"], produces => ["application/json"]}}),
+        trail("/ecai/compute/connectors/models", connector_models, post),
+        trail("/ecai/compute/connectors/:id/test", connector_test, post),
         trail("/ecai/compute/eligible-sources", sources, get),
         trail("/ecai/compute/policy", policy, post),
         trail("/ecai/compute/budget", compute_budget, post),
@@ -27,7 +33,14 @@ trail(Path, Action, Method) ->
         #{Method => #{tags => ["ECAI Compute and NFTs"], produces => ["application/json"]}}
     ).
 
+init(Req, #{action := connectors} = State) ->
+    case cowboy_req:method(Req) of
+        <<"GET">> -> init(Req, State#{action => connectors_get, method => get});
+        <<"POST">> -> init(Req, State#{action => connectors_put, method => post});
+        _ -> respond(Req, State, 405, #{ok => false, error => method_not_allowed})
+    end;
 init(Req0, #{action := Action, method := Method} = State) ->
+    process_flag(sensitive, true),
     try
         Expected =
             case Method of
@@ -98,6 +111,28 @@ read_body(Req0, post) ->
             {error, 415, json_required, Req0}
     end.
 
+handle(connectors_get, Owner, _B, Req, State) ->
+    result(ecai_compute:snapshot(Owner), Req, State);
+handle(connectors_put, Owner, Body, Req, State) ->
+    case ecai_account_compute:update(Owner, Body) of
+        {ok, _} -> result(ecai_compute:snapshot(Owner), Req, State);
+        Error -> result(Error, Req, State)
+    end;
+handle(connector_models, Owner, Body, Req, State) ->
+    case Body of
+        #{<<"revision">> := Revision, <<"connector">> := C} when map_size(Body) =:= 2,
+                is_integer(Revision), Revision >= 0, is_map(C) ->
+            probe_result(ecai_account_compute:models(Owner, Body), Req, State);
+        _ -> respond(Req, State, 400, #{ok => false, error => invalid_model_discovery})
+    end;
+handle(connector_test, Owner, Body, Req, State) ->
+    case Body of
+        #{<<"revision">> := Revision} when map_size(Body) =:= 1,
+                                          is_integer(Revision), Revision >= 0 ->
+            probe_result(ecai_account_compute:probe(Owner,
+                cowboy_req:binding(id, Req), Revision), Req, State);
+        _ -> respond(Req, State, 400, #{ok => false, error => invalid_probe})
+    end;
 handle(settings, Owner, _B, Req, State) ->
     result(ecai_compute_settings:snapshot(Owner), Req, State);
 handle(sources, Owner, _B, Req, State) ->
@@ -342,6 +377,35 @@ await_probe(Port, Deadline) ->
         ecai_otp_compat:catch_value(fun() -> erlang:port_close(Port) end),
         {error, cloud_identity_check_timeout}
     end.
+
+probe_result({ok, Value}, Req, State) -> result({ok, Value}, Req, State);
+probe_result({error, Why}, Req, State) ->
+    Code = case Why of
+        stale_revision -> 409;
+        connector_not_found -> 404;
+        invalid_probe -> 400;
+        invalid_model_discovery -> 400;
+        unexpected_fields -> 400;
+        unexpected_connector_fields -> 400;
+        invalid_connector -> 400;
+        invalid_connector_id -> 400;
+        invalid_connector_port -> 400;
+        invalid_connector_transport -> 400;
+        invalid_api_key -> 400;
+        unsupported_compute_provider -> 400;
+        account_endpoint_not_allowed -> 400;
+        credential_required -> 400;
+        credential_destination_changed -> 409;
+        invalid_text -> 400;
+        account_compute_busy -> 429;
+        connection_test_rate_limited -> 429;
+        account_credential_unavailable -> 503;
+        account_compute_unavailable -> 503;
+        _ -> 502
+    end,
+    respond(Req, State, Code, #{ok => false, error => Why});
+probe_result(_, Req, State) ->
+    respond(Req, State, 503, #{ok => false, error => connection_test_failed}).
 
 result({ok, Value}, Req, State) -> respond(Req, State, 200, #{ok => true, data => Value});
 result({error, Why}, Req, State) -> respond(Req, State, 409, #{ok => false, error => Why});

@@ -18,14 +18,26 @@ import unittest
 APP = Path(__file__).resolve().parents[1]
 MODULE = re.compile(r"^\s*-module\s*\(\s*([a-z][a-zA-Z0-9_]*)\s*\)\s*\.", re.M)
 HARNESSES = {
+    "provider_model_catalog": {
+        "damage_gun", "ecai_provider_model_catalog_tests",
+    },
+    "account_compute_probe_http": {
+        "cowboy_req", "damage_auth", "ecai_account_compute", "ecai_index_job_codec",
+        "trails", "ecai_account_compute_probe_http_tests",
+    },
     "personalities/chat": {
         "ecai", "ecai_ollama_rag", "ecai_personalities", "poolboy",
-        "damage_gun", "ecai_chat_personality_tests",
+        "damage_gun", "ecai_chat_personality_tests", "ecai_compute",
+        "ecai_knowledge", "ecai_llm_settings",
+    },
+    "account_compute_http": {
+        "cowboy_req", "damage_auth", "damage_http", "ecai_compute", "ecai_chat",
+        "ecai_knowledge", "ecai_account_compute_http_tests",
     },
     "personalities/cln": {"damage_cln", "ecai_personality_cln_tests"},
     "conversation_personalities": {
         "cowboy_req", "damage_auth", "ecai_chat", "ecai_personalities",
-        "trails", "ecai_conversation_personalities_tests",
+        "trails", "ecai_conversation_personalities_tests", "ecai_knowledge",
     },
 }
 DEPENDENCY_DOUBLES = {"cowboy_req", "damage_auth", "damage_cln", "damage_gun", "poolboy", "trails"}

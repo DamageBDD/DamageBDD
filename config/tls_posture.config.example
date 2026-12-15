@@ -1,0 +1,18 @@
+%% Merge this entry into the existing damage application environment.
+%% Operator configuration is always a proplist, never a map.
+%% Native collector: no Python, OpenSSL executable, worker_path or custom NIF.
+{tls_posture, [
+    {enabled, false},
+    {backend, native},
+    {allowed_origins, [<<"https://your-authorized-host.example">>]},
+    {authorization_ref, <<"approved-scope-or-policy-reference">>},
+    {lock_dir, "/var/lib/damage/tls-posture-locks"},
+    {cooldown_seconds, 600},
+    {handshake_timeout_seconds, 8},
+    {expiry_warning_days, 14},
+    {probe_hybrid, true},
+    {check_legacy, false},
+    {require_ocsp_staple, false}
+    %% Optional operator-only CA bundle, replacing the system CA trust set:
+    %% ,{ca_file, "/etc/damage/tls-assessment-ca.pem"}
+]}.

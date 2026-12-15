@@ -5,6 +5,7 @@
 set -Eeuo pipefail
 export LC_ALL=C
 
+PACKAGE_NAME="${DAMAGEBDD_PACKAGE:-damage}"
 RELEASE_VERSION="${DAMAGEBDD_VERSION:-latest}"
 RELEASE_API="${DAMAGEBDD_RELEASE_API:-https://run.dev.damagebdd.com/api/releases}"
 IPFS_GATEWAY="${DAMAGEBDD_IPFS_GATEWAY:-https://run.dev.damagebdd.com/ipfs/}"
@@ -14,7 +15,7 @@ TOR_POLICY="${DAMAGEBDD_TOR_SOURCE:-auto}"
 ASSUME_YES=0; CHECK_ONLY=0; PRINT_PLATFORM=0; START_SERVICE=0
 WORKDIR=""; LOG_DIR=""; LOG_FILE=""; LOCK_HELD=0; ROLLING_UPGRADED=0
 APT_REFRESH_ATTEMPTED=0; APT_REFRESH_INCOMPLETE=0
-PACKAGE_KIND=""; PACKAGE_MANAGER=""; PACKAGE_ARCH=""; PACKAGE_VERSION=""
+PACKAGE_KIND=""; PACKAGE_MANAGER=""; PACKAGE_ARCH=""; PACKAGE_VERSION=""; NFT_RELEASE=""
 RELEASE_PLATFORM=""; BASE_SUITE=""; OS_ID=""; ANDROID_API=""
 TOR_KEY_FPR=A3C4F0F979CAA22CDBA8F512EE8CBC9E886DDD89
 TOR_REPO=https://deb.torproject.org/torproject.org
@@ -32,9 +33,12 @@ usage() {
 DamageBDD NFT-backed production installer — Linux and native Termux
 
 Linux:  curl -fsSL https://run.damagebdd.com/install | sudo bash -s -- --yes
+ERM desktop (Arch x86_64):
+        curl -fsSL https://run.damagebdd.com/install | sudo bash -s -- --package erm-user --yes
 Termux: curl -fsSL https://run.damagebdd.com/install | bash -s -- --yes
 
 Options:
+  --package NAME           damage (default) or erm-user (Arch Linux x86_64)
   --yes                    Approve package/dependency changes without a prompt
   --check                  Download and validate only; no package/service changes
   --print-platform         Print the release target; no network or changes
@@ -43,12 +47,12 @@ Options:
   --package-url HTTPS_URL  Bypass NFT discovery; requires --sha256
   --sha256 HEX             Mandatory digest for an explicit package URL
   --tor auto|system|official|skip
-                           auto: prefer Tor Project on Debian/Ubuntu bases;
+                           Damage node only. auto: prefer Tor Project on Debian/Ubuntu bases;
                            system: only configured repositories;
                            official: require Tor Project APT setup when missing;
                            skip: do not explicitly install Tor (package Depends
                            can still require it). Existing Tor is preserved.
-  --start                  Explicitly enable/start the package-provided service
+  --start                  Enable/start the Damage system service (damage only)
   -h, --help
 
 Backends: APT (Debian/Ubuntu/Mint/Pop and derivatives); pacman (Arch family);
@@ -59,14 +63,14 @@ Immutable/OSTree systems, native Windows/macOS and source builds are not handled
 Termux requires non-root execution and a Termux-specific DEB, never a Debian DEB.
 
 Environment (set on bash/sudo, NOT just on curl):
-  DAMAGEBDD_VERSION, DAMAGEBDD_RELEASE_PLATFORM
+  DAMAGEBDD_PACKAGE, DAMAGEBDD_VERSION, DAMAGEBDD_RELEASE_PLATFORM
   DAMAGEBDD_RELEASE_API       HTTPS base ending /api/releases
   DAMAGEBDD_IPFS_GATEWAY      HTTPS gateway base ending /ipfs
   DAMAGEBDD_RELEASE_NETWORK   Default: ae_mainnet
   DAMAGEBDD_RELEASE_CONTRACT  Optional expected NFT contract
   DAMAGEBDD_PACKAGE_URL, DAMAGEBDD_PACKAGE_SHA256
   DAMAGEBDD_TOR_SOURCE, DAMAGEBDD_HEALTH_URL (empty disables health probe)
-Legacy URL/digest pairs are also accepted: DAMAGEBDD_{DEB,ARCH,RPM,APK,TERMUX}_{URL,SHA256}.
+Damage node legacy URL/digest pairs are also accepted: DAMAGEBDD_{DEB,ARCH,RPM,APK,TERMUX}_{URL,SHA256}.
 --check requires the download and package-inspection tools to already be installed.
 On Debian-family hosts, a failed index refresh is reported but installation may
 continue using available indexes. Required package installs and verification must
@@ -101,9 +105,10 @@ parse_options() {
             --check) CHECK_ONLY=1; shift ;;
             --print-platform) PRINT_PLATFORM=1; shift ;;
             --start) START_SERVICE=1; shift ;;
-            --version|--platform|--package-url|--sha256|--tor)
+            --package|--version|--platform|--package-url|--sha256|--tor)
                 [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 requires a value."
                 case "$1" in
+                    --package) PACKAGE_NAME="$2" ;;
                     --version) RELEASE_VERSION="$2" ;;
                     --platform) DAMAGEBDD_RELEASE_PLATFORM="$2" ;;
                     --package-url) DAMAGEBDD_PACKAGE_URL="$2" ;;
@@ -114,6 +119,13 @@ parse_options() {
             *) die "Unknown option: $1" ;;
         esac
     done
+    case "$PACKAGE_NAME" in
+        damage) ;;
+        erm-user)
+            [ "$START_SERVICE" -eq 0 ] || die "Start ERM from your graphical login with 'erm start'."
+            ;;
+        *) die "Unknown package: $PACKAGE_NAME. Choose damage or erm-user." ;;
+    esac
     valid_version "$RELEASE_VERSION" || die "Invalid requested release name."
     case "$TOR_POLICY" in auto|system|official|skip) ;; *) die "Invalid Tor source policy." ;; esac
     [ "$CHECK_ONLY:$START_SERVICE" != 1:1 ] || die "--check and --start cannot be combined."
@@ -196,6 +208,15 @@ classify_platform() {
             fi ;;
     esac
     RELEASE_PLATFORM="${DAMAGEBDD_RELEASE_PLATFORM:-${RELEASE_PLATFORM//./_}}"
+    if [ "$PACKAGE_NAME" = erm-user ]; then
+        case "$PACKAGE_KIND/$PACKAGE_ARCH/$RELEASE_PLATFORM" in
+            arch/x86_64/archlinux-x86_64|arch/x86_64/erm-user-archlinux-x86_64)
+                RELEASE_PLATFORM=erm-user-archlinux-x86_64 ;;
+            *) die "The ERM desktop installer supports Arch Linux x86_64." ;;
+        esac
+    elif [[ "$RELEASE_PLATFORM" = erm-user-* ]]; then
+        die "Select the ERM desktop release with --package erm-user."
+    fi
     valid_platform "$RELEASE_PLATFORM" || die "Cannot determine target; use --platform with a tested build target."
     [[ "$arch" =~ ^[a-z0-9_]+$ && "$RELEASE_PLATFORM" = *"-$arch" ]] ||
         die "Release target must end with native package architecture: -$arch"
@@ -261,13 +282,13 @@ need_privileges() {
     fi
 }
 confirm_install() {
-    log "target=$RELEASE_PLATFORM manager=$PACKAGE_MANAGER arch=$PACKAGE_ARCH version=$RELEASE_VERSION"
+    log "package=$PACKAGE_NAME target=$RELEASE_PLATFORM manager=$PACKAGE_MANAGER arch=$PACKAGE_ARCH version=$RELEASE_VERSION"
     if [[ "$PACKAGE_KIND" = arch || "$PACKAGE_KIND" = termux ]]; then
         warn "This backend performs a full package upgrade before installation."
     fi
     [ "$ASSUME_YES" -eq 1 ] && return
     local answer
-    if ! { printf 'Install DamageBDD and required runtime packages? [y/N] ' >/dev/tty
+    if ! { printf 'Install %s and required runtime packages? [y/N] ' "$PACKAGE_NAME" >/dev/tty
            IFS= read -r answer </dev/tty; } 2>/dev/null; then
         die "No interactive terminal. Pass --yes to approve installation."
     fi
@@ -443,6 +464,9 @@ parse_install_manifest() {
     [[ -z "${fields[6]}" || "${fields[6]}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || die "Invalid Git SHA."
     valid_cid "${fields[7]}" && valid_cid "${fields[8]}" || die "Invalid release CID syntax."
     valid_asset_path "${fields[9]}" || die "Unsafe package path in release manifest."
+    if [ "$PACKAGE_NAME" = erm-user ] && [ "${fields[9]}" != erm-user.pkg.tar.zst ]; then
+        die "ERM release manifest references an unexpected package path."
+    fi
     [[ "${fields[10]}" =~ ^[0-9a-f]{64}$ ]] || die "Release has no valid package SHA-256."
     if [ "$RELEASE_VERSION" != latest ]; then
         [ "${fields[4]}" = "$RELEASE_VERSION" ] || die "Server returned the wrong release version."
@@ -452,6 +476,7 @@ parse_install_manifest() {
     fi
     [ -z "${DAMAGEBDD_RELEASE_INDEX:-}" ] ||
         die "DAMAGEBDD_RELEASE_INDEX is obsolete; pin the NFT with DAMAGEBDD_RELEASE_CONTRACT."
+    NFT_RELEASE="${fields[4]}"
     ARTIFACT_SHA256="${fields[10]}"
     ARTIFACT_URL="${IPFS_GATEWAY%/}/${fields[8]}"
     [ -z "${fields[9]}" ] || ARTIFACT_URL="$ARTIFACT_URL/${fields[9]}"
@@ -467,7 +492,10 @@ resolve_package() {
         termux) legacy_url="${DAMAGEBDD_TERMUX_URL:-}"; legacy_sha="${DAMAGEBDD_TERMUX_SHA256:-}"
             [ -z "${DAMAGEBDD_DEB_URL:-}${DAMAGEBDD_DEB_SHA256:-}" ] ||
                 die "Use a TERMUX or generic package override, not DAMAGEBDD_DEB_URL in Termux." ;;
-        arch) legacy_url="${DAMAGEBDD_ARCH_URL:-}"; legacy_sha="${DAMAGEBDD_ARCH_SHA256:-}" ;;
+        arch)
+            if [ "$PACKAGE_NAME" = damage ]; then
+                legacy_url="${DAMAGEBDD_ARCH_URL:-}"; legacy_sha="${DAMAGEBDD_ARCH_SHA256:-}"
+            fi ;;
         rpm) legacy_url="${DAMAGEBDD_RPM_URL:-}"; legacy_sha="${DAMAGEBDD_RPM_SHA256:-}" ;;
         apk) legacy_url="${DAMAGEBDD_APK_URL:-}"; legacy_sha="${DAMAGEBDD_APK_SHA256:-}" ;;
     esac
@@ -649,14 +677,44 @@ validate_termux_package() {
     awk -v p="${PREFIX#/}/var/service/damage/run" '{sub(/^\.\//, ""); if ($0==p) f=1} END{exit !f}' \
         "$WORKDIR/payload.list" || die "Termux package must provide its runit service."
 }
+# Return the original spelling so the same archive can use makepkg or FPM paths.
+arch_member() {
+    awk -v path="$1" '{ raw=$0; sub(/^\.\//, ""); if ($0==path) {print raw; count++} }
+        END {exit count != 1}' "$WORKDIR/payload.list"
+}
+validate_erm_arch_payload() {
+    local package="$1" boot versions release erts path
+    boot="$(arch_member opt/erm-user/releases/start_erl.data)" || die "Missing or duplicate ERM start_erl.data."
+    versions="$(bsdtar -xOf "$package" "$boot")"
+    [[ "$versions" =~ ^([0-9][0-9A-Za-z.+_-]*)[[:space:]]+([0-9A-Za-z][A-Za-z0-9._+-]{0,159})[[:space:]]*$ ]] ||
+        die "Invalid ERM OTP release metadata."
+    erts="${BASH_REMATCH[1]}"; release="${BASH_REMATCH[2]}"
+    [ "$release" != latest ] || die "Invalid packaged OTP release version."
+    [[ -z "$NFT_RELEASE" || "$release" = "$NFT_RELEASE" ]] || die "Packaged OTP release does not match NFT release."
+    [[ "${PACKAGE_VERSION%-*}" = "${release//-/_}" && "$PACKAGE_VERSION" =~ -[0-9]+([.][0-9]+)*$ ]] ||
+        die "ERM native package version does not match its OTP release."
+    for path in "erts-$erts/bin/beam.smp" bin/erm-user bin/erm-desktop bin/erm-setup \
+            share/erm-user/systemd/user/erm-user.service share/erm-desktop/erm_greeter; do
+        arch_member "opt/erm-user/$path" >/dev/null || die "Missing or duplicate ERM desktop file: $path"
+    done
+    awk '{sub(/^\.\//, "")} /^opt\/erm-user\/lib\/erm-[^/]+\/priv\/erm_greetd_auth$/ {count++}
+        END {exit count != 1}' "$WORKDIR/payload.list" || die "Missing or duplicate ERM authentication helper."
+}
 validate_arch_package() {
-    local info name arch
-    info="$(bsdtar -xOf "$1" .PKGINFO)"
+    local info pkginfo name arch
+    bsdtar -tf "$1" > "$WORKDIR/payload.list"
+    pkginfo="$(arch_member .PKGINFO)" || die "Missing or duplicate Arch package metadata."
+    info="$(bsdtar -xOf "$1" "$pkginfo")"
     name="$(printf '%s\n' "$info" | awk -F ' = ' '$1=="pkgname" {print $2}')"
     arch="$(printf '%s\n' "$info" | awk -F ' = ' '$1=="arch" {print $2}')"
     PACKAGE_VERSION="$(printf '%s\n' "$info" | awk -F ' = ' '$1=="pkgver" {print $2}')"
-    [ "$name" = damage ] && [ "$arch" = "$PACKAGE_ARCH" ] || die "Arch package name/architecture mismatch."
-    bsdtar -tf "$1" | has_bundled_erts || die "Arch release is missing bundled ERTS."
+    [ "$name" = "$PACKAGE_NAME" ] && [ "$arch" = "$PACKAGE_ARCH" ] ||
+        die "Expected Arch package $PACKAGE_NAME for $PACKAGE_ARCH."
+    if [ "$PACKAGE_NAME" = erm-user ]; then
+        validate_erm_arch_payload "$1"
+    else
+        has_bundled_erts < "$WORKDIR/payload.list" || die "Arch release is missing bundled ERTS."
+    fi
 }
 validate_rpm_package() {
     local name arch
@@ -707,7 +765,7 @@ install_native_package() {
     case "$PACKAGE_KIND" in
         deb) installed="$(dpkg-query -W -f='${Version}' damage)" ;;
         termux) installed="$("$PREFIX/bin/dpkg-query" -W -f='${Version}' damage)" ;;
-        arch) installed="$(pacman -Q damage)"; installed="${installed#damage }" ;;
+        arch) installed="$(pacman -Q "$PACKAGE_NAME")"; installed="${installed#"$PACKAGE_NAME" }" ;;
         rpm) installed="$(rpm -q --queryformat '%{EPOCHNUM}:%{VERSION}-%{RELEASE}' damage)" ;;
         apk) installed="$(apk info -v damage)"; installed="${installed#damage-}" ;;
     esac
@@ -721,7 +779,7 @@ install_release() {
     case "$PACKAGE_KIND" in
         deb|termux) suffix=deb ;; arch) suffix=pkg.tar.zst ;; rpm) suffix=rpm ;; apk) suffix=apk ;;
     esac
-    package="$WORKDIR/damage.$suffix"
+    package="$WORKDIR/$PACKAGE_NAME.$suffix"
     download "$ARTIFACT_URL" "$package"
     verify_sha256 "$package" "$ARTIFACT_SHA256"
     ensure_inspection_tools
@@ -732,7 +790,7 @@ install_release() {
     fi
     rolling_upgrade
     if [ "$PACKAGE_KIND" = termux ]; then install_tools termux-services; fi
-    ensure_tor
+    if [ "$PACKAGE_NAME" = damage ]; then ensure_tor; fi
     install_native_package "$package"
 }
 wait_termux_supervisor() {
@@ -764,6 +822,12 @@ start_package_service() {
     fi
 }
 post_install() {
+    if [ "$PACKAGE_NAME" = erm-user ]; then
+        log "ERM desktop $PACKAGE_VERSION installed. Run 'erm status' from your graphical login."
+        log "To select ERM at the next boot: sudo /opt/erm-user/bin/erm-setup login-manager enable"
+        log "Install log: $LOG_FILE"
+        return
+    fi
     log "Damage package $PACKAGE_VERSION installed for $RELEASE_PLATFORM."
     log "Configuration, credentials, native dependencies and onion provisioning remain package-managed."
     start_package_service
@@ -795,7 +859,7 @@ main() {
     if [ "$PRINT_PLATFORM" -eq 1 ]; then printf '%s\n' "$RELEASE_PLATFORM"; return; fi
     # Only a local loopback health URL is meaningful; don't send an arbitrary
     # redirect or inherit proxy settings for localhost checks.
-    [[ -z "$HEALTH_URL" || "$HEALTH_URL" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/[^[:space:]]*$ ]] ||
+    [[ "$PACKAGE_NAME" = erm-user || -z "$HEALTH_URL" || "$HEALTH_URL" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/[^[:space:]]*$ ]] ||
         die "DAMAGEBDD_HEALTH_URL must be an HTTP loopback URL (or empty)."
     if [ "$CHECK_ONLY" -eq 0 ]; then need_privileges; confirm_install; fi
     mkworkdir

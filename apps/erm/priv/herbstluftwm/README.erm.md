@@ -12,6 +12,35 @@ The first is read before environment/theme selection; the second is read after
 the WM configuration, before unlocking. The package does not overwrite an
 existing configuration or automatically source an unrelated user `autostart`.
 
+Run `herbstclient reload` or press Super+Shift+R to restore the configured
+rules for open windows. Put personal `hc rule` commands in `local-post.sh`.
+ERM loads these last, then applies the final rules to clients on every tag.
+A window moved by hand returns to its configured tag. Windows without a
+matching placement keep their tag. Native rule hooks and matching `once` rules
+can fire during this pass.
+
+Named terminals keep their tmux session IDs and follow their shortcut tags
+even after their titles change. The window picker shows the monitor roles.
+
+| Shortcut | Monitor and workspace | tmux session | Desktop tag | Touch tag |
+| --- | --- | --- | --- | --- |
+| F12 | Primary · Dev | `term1` | `1` | `main` |
+| F11 | Secondary · System | `term0` | `4` | `code` |
+| XF86Launch5 on desktop, F10 on touch | Third terminal | `term2` | `3` | `term` |
+
+ERM matches the primary RandR output to the WM monitor by geometry. It
+prefers a landscape secondary output, leaving the Hotlotus display for media
+when another output is available. On the bundled Cerebrus layout this places
+dev on DP-0 and system on DP-5. To choose another secondary, set
+`ERM_HLWM_SECONDARY_OUTPUT=DP-3` (or your connector name) in `local.sh` and
+run `herbstclient reload`.
+
+The first reload with these roles shows both workspaces. Later reloads
+correct a visible workspace on the wrong monitor and leave hidden tags
+available on their shortcuts. F1 can show a browser on the primary and F12
+returns to dev. With a single monitor both shortcuts use that screen and
+keep the two workspaces on separate tags.
+
 For a managed login, the session host sets `ERM_MANAGED_SESSION=1`, an exact
 `DISPLAY` / `XAUTHORITY` pair, and `ERM_HLWM_SESSION_TOKEN`. The X11 helper then
 validates only that pair. Failure never causes discovery of another login.
@@ -25,6 +54,14 @@ Autostart never starts a second ERM process or invokes the legacy Python tmux
 workspace launcher. Reloading the WM reapplies configuration and publishes the
 same token without recreating workspaces. The X11, clipboard and window menu
 helpers retain their existing Python 3 implementation.
+
+F1 shows a browser's current tag on the RandR primary monitor and focuses
+the browser window. With several browsers open, it prefers one on the
+primary monitor's visible tag, then one on the browser shortcut's default
+tag, then the most recently focused browser. If there is no browser, F1
+opens tag `2` on desktop or `web` on touch. If the primary output cannot be
+matched to a WM monitor, F1 uses monitor `0`. A tag already visible on
+another monitor swaps onto the primary when both monitors permit it.
 
 The ERM tmux worker publishes `ERM_TMUX_PATH`, `ERM_TMUX_OUTER_SOCKET` and the
 corresponding inner/config endpoint variables to the WM after reconciliation.
@@ -54,7 +91,7 @@ list_keybinds` if a key still opens `/tmp/tmux-UID/default`. Updating this packa
 does not rewrite personal scripts or redirect an already-open terminal. The
 ERM session entry loads these packaged helpers at the next graphical login.
 
-## Restarting ERM and ending the session
+## Switching users, restarting ERM and ending the session
 
 | Shortcut | Action |
 | --- | --- |
@@ -62,7 +99,13 @@ ERM session entry loads these packaged helpers at the next graphical login.
 | Super+Shift+Q | Open the same session menu |
 | Super+Shift+R | Reload the window-manager configuration |
 
-The menu starts on **Cancel**. **Restart ERM** requests a restart of
+The menu starts on **Cancel**. Choose **Switch user** to lock this desktop
+and move to the other ERM login. If a user already has a parked session,
+**Switch to <username>** goes directly to their lock screen. Both users keep
+their open applications. In the terminal menu, press **S** to switch or
+the displayed account number to select a specific session.
+
+**Restart ERM** requests a restart of
 `erm-user.service` and leaves the desktop open. **Quit session** confirms
 logout: herbstluftwm exits and the ERM session host cleans up the graphical
 login, closes its remaining graphical applications and returns to the display
@@ -236,11 +279,11 @@ monitor's actual index; HDMI-0 is not assumed to be monitor 3. The named
 `media` in touch mode, on that monitor. The rule uses `focus=on` and
 `switchtag=on` so the media window becomes visible.
 
-When the rectangle, monitor index or media tag changes, an `apply_tmp_rule`
-also recovers an already-open media window. An identical reload does not
-refocus that existing window. When no Hotlotus rectangle matches, new media
-windows use the current visible tag. Set `ERM_MEDIA_ON_HOTLOTUS=0` to retain
-that behavior even when Hotlotus is present.
+When the rectangle, monitor index or media tag changes, the reload can show
+the configured media tag on that output. Later reloads return a misplaced
+media window to its tag without switching the visible tag. When no Hotlotus
+rectangle matches, new media windows use the current visible tag. Set
+`ERM_MEDIA_ON_HOTLOTUS=0` to retain that behavior when Hotlotus is present.
 
 Readiness and user attributes use the documented herbstluftwm commands:
 <https://herbstluftwm.org/herbstluftwm.html>.

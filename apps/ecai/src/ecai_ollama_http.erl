@@ -103,7 +103,8 @@ content_types_accepted(Req, State) ->
     {[{{<<"application">>, <<"json">>, '*'}, from_json}], Req, State}.
 
 to_json(Req, #{action := tags} = State) ->
-    {jsx:encode(tags_response()), Req, State};
+    Models = ecai_compute:models(authenticated_principal(State)),
+    {jsx:encode(#{<<"models">> => [tag_model(M) || M <- Models]}), Req, State};
 to_json(Req, #{action := ps} = State) ->
     Body = #{<<"models">> => ecai_ollama_model_registry:process_models()},
     {jsx:encode(Body), Req, State};
@@ -129,9 +130,10 @@ from_json(Req0, #{action := Action} = State) when
 handle_post(show, Body, Req, State) ->
     case requested_model(Body) of
         {ok, Model} ->
-            case ecai_ollama_model_registry:show(Model) of
-                {ok, Show} -> reply_json(200, Show, Req, State);
-                {error, model_not_found} -> reply_model_not_found(Model, Req, State)
+            case ecai_compute:resolve_model(authenticated_principal(State), Model) of
+                {ok, Spec} -> reply_json(200, model_description(Spec), Req, State);
+                {error, model_not_found} -> reply_model_not_found(Model, Req, State);
+                {error, Why} -> reply_pool_error(Why, Req, State)
             end;
         {error, _} ->
             reply_error(400, <<"model is required">>, Req, State)
@@ -141,9 +143,10 @@ handle_post(Kind, Body, Req, State) when Kind =:= chat; Kind =:= generate ->
         {error, Message} ->
             reply_error(400, Message, Req, State);
         {ok, PublicModel} ->
-            case ecai_ollama_model_registry:resolve(PublicModel) of
+            case resolve_inference_model(authenticated_principal(State), PublicModel) of
                 {error, model_not_found} ->
                     reply_model_not_found(PublicModel, Req, State);
+                {error, Why} -> reply_pool_error(Why, Req, State);
                 {ok, ModelSpec} ->
                     Principal = authenticated_principal(State),
                     case prepare_request(Kind, Body, ModelSpec, Principal) of
@@ -184,16 +187,21 @@ run_inference(
 ) ->
     Opts = #{
         provider => maps:get(provider, ModelSpec),
-        model => maps:get(backend_model, ModelSpec)
+        model => maps:get(backend_model, ModelSpec),
+        idempotency_key => cowboy_req:header(<<"idempotency-key">>, Req, undefined)
     },
-    Result =
-        case Kind of
-            chat -> ecai_ollama_pool:native_chat(chat, BackendRequest, Opts);
-            generate -> ecai_ollama_pool:native_generate(chat, BackendRequest, Opts)
-        end,
+    ComputeKind = case Kind of chat -> native_chat; generate -> native_generate end,
+    Result = ecai_compute:execute(authenticated_principal(State), ComputeKind,
+                                 chat, BackendRequest, Opts),
     case Result of
         {ok, Response0, PoolMeta} when is_map(Response0) ->
-            Response = response_with_public_model(Response0, PublicModel),
+            PublicResponse = response_with_public_model(Response0, PublicModel),
+            Response = case maps:find(billing, PoolMeta) of
+                {ok, Billing} -> PublicResponse#{<<"ecai_billing">> =>
+                    maps:with([receipt_id, price_units, charged_units, decimals,
+                               currency, unit, replayed, payer], Billing)};
+                error -> PublicResponse
+            end,
             Headers = response_headers(ModelSpec, WrapperMeta, PoolMeta),
             reply_inference(Response, stream_requested(OriginalBody), Headers, Req, State);
         {error, Reason} ->
@@ -426,7 +434,7 @@ tag_model(Model) ->
     #{
         <<"name">> => Name,
         <<"model">> => Name,
-        <<"modified_at">> => maps:get(modified_at, Model),
+        <<"modified_at">> => maps:get(modified_at, Model, <<>>),
         <<"size">> => maps:get(size, Model, 0),
         <<"digest">> => maps:get(digest, Model, <<>>),
         <<"details">> => maps:get(details, Model, #{}),
@@ -436,6 +444,33 @@ tag_model(Model) ->
 reply_model_not_found(Model, Req, State) ->
     reply_error(404, <<"model '", Model/binary, "' not found">>, Req, State).
 
+reply_pool_error({compute_failed, _, Billing}, Req, State) when is_map(Billing) ->
+    reply_json(502, #{<<"error">> => <<"node inference failed after DAMAGE admission">>,
+        <<"billing">> => maps:with([receipt_id, price_units, decimals, currency,
+                                    unit, replayed], Billing)}, Req, State);
+reply_pool_error(Why, Req, State) when Why =:= compute_reconciliation_required;
+        Why =:= compute_request_in_progress; Why =:= account_compute_busy ->
+    reply_error(409, atom_to_binary(Why, utf8), Req, State);
+reply_pool_error(Why, Req, State) when Why =:= node_compute_unavailable;
+        Why =:= damage_payment_unavailable; Why =:= payment_not_submitted ->
+    reply_error(503, atom_to_binary(Why, utf8), Req, State);
+reply_pool_error(Why, Req, State) when Why =:= damage_payment_reverted;
+        Why =:= damage_payment_rejected ->
+    reply_error(402, atom_to_binary(Why, utf8), Req, State);
+reply_pool_error(account_provider_failed, Req, State) ->
+    reply_error(502, <<"account provider failed; node compute was not used">>, Req, State);
+reply_pool_error(invalid_idempotency_key, Req, State) ->
+    reply_error(400, <<"invalid idempotency key">>, Req, State);
+reply_pool_error(authenticated_account_required, Req, State) ->
+    reply_error(401, <<"authenticated account required for compute">>, Req, State);
+reply_pool_error(insufficient_damage, Req, State) ->
+    reply_error(402, <<"insufficient DAMAGE balance">>, Req, State);
+reply_pool_error(idempotency_conflict, Req, State) ->
+    reply_error(409, <<"idempotency key already used for another request">>, Req, State);
+reply_pool_error(billing_unavailable, Req, State) ->
+    reply_error(503, <<"DAMAGE metering unavailable">>, Req, State);
+reply_pool_error(compute_unavailable, Req, State) ->
+    reply_error(503, <<"compute unavailable">>, Req, State);
 reply_pool_error({inference_queue_timeout, _, _, _}, Req, State) ->
     reply_error(503, <<"managed inference capacity is busy">>, Req, State);
 reply_pool_error({no_eligible_inference_node, _, _, _}, Req, State) ->
@@ -481,23 +516,29 @@ decode_json_object(Raw) ->
         _:_ -> {error, invalid_json}
     end.
 
+%% Billing never uses synthetic "anonymous" or "authenticated" principals.
 authenticated_principal(State) ->
     case maps:get(ollama_api_owner, State, undefined) of
         Principal when is_binary(Principal), byte_size(Principal) > 0 -> Principal;
         _ ->
-            case application:get_env(ecai, ollama_api_auth_required, true) of
-                false ->
-                    <<"anonymous">>;
-                _ ->
-                    try damage_auth:authenticated_account(State) of
-                        {ok, Account} when is_binary(Account) -> Account;
-                        Account when is_binary(Account) -> Account;
-                        _ -> <<"authenticated">>
-                    catch
-                        _:_ -> <<"authenticated">>
-                    end
-            end
+            try damage_auth:authenticated_account(State) of
+                {ok, Account} when is_binary(Account), byte_size(Account) > 0 -> Account;
+                _ -> undefined
+            catch _:_ -> undefined end
     end.
+
+resolve_inference_model(undefined, _) -> {error, authenticated_account_required};
+resolve_inference_model(Owner, Model) -> ecai_compute:resolve_model(Owner, Model).
+
+model_description(Model) ->
+    #{<<"modified_at">> => maps:get(modified_at, Model, <<>>),
+      <<"details">> => maps:get(details, Model, #{}),
+      <<"capabilities">> => maps:get(capabilities, Model, [<<"completion">>]),
+      <<"model_info">> => #{
+        <<"ecai.public_name">> => maps:get(name, Model),
+        <<"ecai.backend_model">> => maps:get(backend_model, Model),
+        <<"ecai.provider">> => to_binary(maps:get(provider, Model)),
+        <<"ecai.profile">> => to_binary(maps:get(profile, Model, passthrough))}}.
 
 put_json(Key, Value, Map) ->
     AtomKey = binary_key_atom(Key),

@@ -44,10 +44,18 @@ defaults() ->
         end,
     #{
         enabled => true,
-        show_on_start => false,
+        show_on_start => true,
+        feed_mode => shorts,
+        autoplay => true,
+        muted_video => true,
+        preload_ahead => 2,
+        max_video_seconds => 180,
+        max_video_bytes => 33554432,
+        interests => [],
         relays => [
-            <<"wss://bucket.coracle.social">>,
-            <<"wss://relay.nsec.app">>
+            <<"wss://relay.divine.video">>,
+            <<"wss://relay.primal.net">>,
+            <<"wss://nos.lol">>
         ],
         window_seconds => 172800,
         refresh_ms => 60000,
@@ -299,7 +307,7 @@ ensure_erm_application() ->
 
 local_cnode_requires_distribution() ->
     C = options_map(application:get_env(erm, gtknode4, #{})),
-    maps:get(enabled, C, false) =:= true andalso maps:get(mode, C, local_cnode) =:= local_cnode.
+    maps:get(enabled, C, true) =:= true andalso maps:get(mode, C, local_cnode) =:= local_cnode.
 
 reclaim_standalone(Pid) ->
     %% A trapping supervisor ignores an unlinked shutdown signal; do not report

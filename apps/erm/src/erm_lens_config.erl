@@ -23,6 +23,9 @@ normalize(C0) ->
                 {max_events, 1, 20000},
                 {max_store_bytes, 262144, 268435456},
                 {page_size, 1, 12},
+                {preload_ahead, 0, 4},
+                {max_video_seconds, 1, 600},
+                {max_video_bytes, 1048576, 134217728},
                 {relay_backoff_ms, 1000, 3600000},
                 {relay_backoff_max_ms, 1000, 3600000}
             ]
@@ -31,12 +34,16 @@ normalize(C0) ->
             fun(K) ->
                 require(is_boolean(maps:get(K, C)), K)
             end,
-            [enabled, show_on_start, load_images, allow_mainnet]
+            [enabled, show_on_start, load_images, allow_mainnet, autoplay, muted_video]
         ),
         require(
             maps:get(relay_backoff_max_ms, C) >= maps:get(relay_backoff_ms, C),
             relay_backoff_max_ms
         ),
+        require(lists:member(maps:get(feed_mode, C), [shorts, popular, newest, following]), feed_mode),
+        Interests = maps:get(interests, C),
+        require(is_list(Interests) andalso length(Interests) =< 32 andalso
+            lists:all(fun interest/1, Interests), interests),
         Relays = maps:get(relays, C),
         require(is_list(Relays) andalso length(Relays) =< 32, relays),
         require(lists:all(fun relay/1, Relays), relays),
@@ -104,3 +111,10 @@ path_string(L) when is_list(L), length(L) > 0, length(L) =< 4096 ->
     lists:all(fun(X) -> is_integer(X) andalso X > 0 andalso X =< 16#10ffff end, L);
 path_string(_) ->
     false.
+
+%% Hashtags, without a leading #. Binaries avoid locale/encoding ambiguity.
+interest(B) when is_binary(B), byte_size(B) > 0, byte_size(B) =< 64 ->
+    is_list(unicode:characters_to_list(B)) andalso
+        not lists:any(fun(C) -> C =< 32 orelse C =:= 127 orelse C =:= $# end,
+            binary_to_list(B));
+interest(_) -> false.

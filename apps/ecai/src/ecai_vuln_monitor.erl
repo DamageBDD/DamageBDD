@@ -40,6 +40,10 @@
     code_change/3
 ]).
 
+-ifdef(TEST).
+-export([audit_options/2]).
+-endif.
+
 -define(DEFAULT_OLLAMA_HOST, "localhost").
 -define(DEFAULT_OLLAMA_PORT, 11434).
 -define(DEFAULT_INTERVAL_MS, 60000).
@@ -627,7 +631,18 @@ ollama_audit(Prompt, State) ->
             undefined -> Opts0;
             Model -> Opts0#{model => to_binary(Model)}
         end,
-    ecai_ollama_pool:generate_json(audit, Prompt, ecai_llm_settings:code_options(Opts)).
+    ecai_ollama_pool:generate_json(
+        audit, Prompt, audit_options(Opts, ecai_llm_settings:nodes())
+    ).
+
+%% Managed connections own both routing and transport limits. In particular,
+%% a timeout cached when this monitor started must not override a later
+%% connection update. Preserve the legacy per-monitor options when settings
+%% have not taken ownership of routing. Use one settings snapshot for both.
+audit_options(Opts, {ok, _Nodes}) ->
+    maps:without([provider, model, timeout, connect_timeout], Opts);
+audit_options(Opts, inherited) ->
+    Opts.
 
 %%====================================================================
 %% Reconciliation and persistence

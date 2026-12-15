@@ -8,8 +8,8 @@ credentials and herbstluftwm readiness checks pass. To start it manually from an
 already authenticated graphical session:
 
 ```sh
-/opt/erm-user/bin/erm-session start
-systemctl --user status erm-user.service
+erm start
+erm status
 ```
 
 The package adds a dedicated `erm` window to outer tmux session `term0`. Press
@@ -22,7 +22,8 @@ absent, the first configured outer session is used; a user-owned window named
 The manual attachment command is:
 
 ```sh
-/opt/erm-user/bin/erm-user shell
+erm shell
+# Or: erm-shell --reconnect
 ```
 
 The tmux pane uses `erm-user shell --reconnect`, which waits for the service and

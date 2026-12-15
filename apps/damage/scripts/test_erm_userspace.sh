@@ -13,7 +13,7 @@ fi
 build=$(mktemp -d)
 trap 'rm -rf -- "$build"' EXIT HUP INT TERM
 mkdir "$build/prod" "$build/test"
-erlc -Werror -o "$build/prod" apps/damage/src/damage_erm_bridge.erl \
+erlc -Werror -o "$build/prod" apps/damage/src/damage_erm_bridge.erl apps/damage/src/damage_node_unlock.erl \
     apps/damage/src/damage_sup.erl apps/erm/src/erm_sup.erl apps/erm/src/erm_app.erl \
     apps/erm_user/src/*.erl
 erl -pa "$build/prod" -noshell -eval '
@@ -21,7 +21,7 @@ erl -pa "$build/prod" -noshell -eval '
     false=erlang:function_exported(damage_erm_bridge,serve,2),
     {module,erm_user_bridge}=code:ensure_loaded(erm_user_bridge),
     false=erlang:function_exported(erm_user_bridge,exchange,3),halt().'
-erlc -Werror -DTEST -o "$build/test" apps/damage/src/damage_erm_bridge.erl \
+erlc -Werror -DTEST -o "$build/test" apps/damage/src/damage_erm_bridge.erl apps/damage/src/damage_node_unlock.erl \
     apps/damage/test/damage_erm_bridge_tests.erl \
     apps/erm/src/erm_sup.erl apps/erm/src/erm_app.erl \
     apps/erm_user/src/*.erl apps/erm_user/test/*.erl

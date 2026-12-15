@@ -22,6 +22,7 @@
     start_link/1,
     sync_gtknode4/0,
     start_gtknode4/0,
+    start_gtknode4_on_demand/0,
     stop_gtknode4/0,
     gtknode4_status/0,
     sync_lens/0,
@@ -30,12 +31,18 @@
     stop_lens/0,
     lens_status/0,
     sync_optional/0,
+    apply_voice_settings/2,
     optional_status/0,
     start_gtknode4_child/1
 ]).
 -export([init/1]).
 
+-ifdef(TEST).
+-export([gtknode4_run_decision/1]).
+-endif.
+
 -define(SERVER, ?MODULE).
+-define(GTK_DEMAND, {?MODULE, gtknode4_on_demand}).
 
 start_link() ->
     supervisor:start_link({local, ?SERVER}, ?MODULE, []).
@@ -55,9 +62,9 @@ init([userspace]) ->
                    type => worker, modules => [hlwm_events]}];
         false -> []
     end,
-    Children = [erm_voice_events:child_spec()] ++ media_specs() ++
+    Children = [erm_voice_events:child_spec()] ++ dj_specs() ++ media_specs() ++
         erm_tts:child_specs() ++ whisper_child_specs() ++ Hlwm ++ [erm_tmux:child_spec()] ++
-        [optional_services_child_spec()],
+        [erm_cli_server:child_spec(), optional_services_child_spec()],
     {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Children}};
 init([]) ->
     SupFlags = #{
@@ -163,8 +170,8 @@ sync_gtknode4() ->
     Config = options_map(application:get_env(erm, gtknode4, #{})),
     case gtknode4_run_decision(Config) of
         run -> start_gtknode4(maps:remove(enabled, Config));
-        disabled -> stop_gtknode4();
-        headless -> stop_gtknode4()
+        disabled -> sync_disabled_gtknode4();
+        headless -> sync_disabled_gtknode4()
     end.
 
 start_gtknode4() ->
@@ -173,6 +180,80 @@ start_gtknode4() ->
         run -> start_gtknode4(maps:remove(enabled, Config));
         disabled -> {error, disabled};
         headless -> {error, display_unavailable}
+    end.
+
+%% Opening a native window is an explicit request, independent of the boot
+%% opt-in flag. Keep the configured transport/options and do not rewrite env.
+%% The lease is bound to this live supervisor and child only; it cannot cause
+%% a fresh boot to start GTK or resurrect an explicitly stopped session.
+start_gtknode4_on_demand() ->
+    Config = options_map(application:get_env(erm, gtknode4, #{})),
+    case gtknode4_status() of
+        {running, Pid} ->
+            persistent_term:put(?GTK_DEMAND, {running, whereis(?SERVER), Pid}),
+            {ok, Pid};
+        supervisor_not_running ->
+            {error, erm_sup_not_running};
+        _ ->
+            case gtknode4_on_demand_allowed(Config) of
+                ok -> request_gtknode4(maps:remove(enabled, Config));
+                Error -> Error
+            end
+    end.
+
+gtknode4_on_demand_allowed(Config) ->
+    case maps:get(mode, Config, local_cnode) of
+        %% An existing external C node owns its own graphical session; the
+        %% deterministic fake transport has no graphical display at all.
+        external_cnode -> ok;
+        fake -> ok;
+        local_cnode ->
+            case maps:get(allow_headless, Config, false) orelse graphical_session_available() of
+                true -> ok;
+                false -> {error, display_unavailable}
+            end;
+        _ -> {error, invalid_gtknode4_mode}
+    end.
+
+request_gtknode4(Config) ->
+    Supervisor = whereis(?SERVER),
+    Request = {starting, Supervisor, self(), make_ref()},
+    %% Reconciliation can run while supervisor:start_child is in progress.
+    %% Hold that intent only while its caller and this supervisor are alive.
+    persistent_term:put(?GTK_DEMAND, Request),
+    try start_gtknode4(Config) of
+        {ok, Pid} = Result ->
+            case persistent_term:get(?GTK_DEMAND, undefined) of
+                Request -> persistent_term:put(?GTK_DEMAND, {running, Supervisor, Pid});
+                _ -> ok
+            end,
+            Result;
+        Error -> clear_gtknode4_request(Request), Error
+    catch Class:Reason:Stacktrace ->
+        clear_gtknode4_request(Request),
+        erlang:raise(Class, Reason, Stacktrace)
+    end.
+
+clear_gtknode4_request(Request) ->
+    case persistent_term:get(?GTK_DEMAND, undefined) of
+        Request -> persistent_term:erase(?GTK_DEMAND);
+        _ -> ok
+    end.
+
+sync_disabled_gtknode4() ->
+    Supervisor = whereis(?SERVER),
+    case persistent_term:get(?GTK_DEMAND, undefined) of
+        {running, Supervisor, Pid} when is_pid(Supervisor), is_pid(Pid) ->
+            case gtknode4_status() of
+                {running, Pid} -> {ok, Pid};
+                _ -> stop_gtknode4()
+            end;
+        {starting, Supervisor, Caller, _} when is_pid(Supervisor), is_pid(Caller) ->
+            case is_process_alive(Caller) of
+                true -> ok;
+                false -> stop_gtknode4()
+            end;
+        _ -> stop_gtknode4()
     end.
 
 start_gtknode4(SessionConfig) ->
@@ -192,6 +273,7 @@ start_gtknode4(SessionConfig) ->
     end.
 
 stop_gtknode4() ->
+    persistent_term:erase(?GTK_DEMAND),
     case gtknode4_status() of
         supervisor_not_running ->
             ok;
@@ -199,7 +281,13 @@ stop_gtknode4() ->
             ok;
         _ ->
             case supervisor:terminate_child(?SERVER, gtknode4_sup) of
-                ok -> supervisor:delete_child(?SERVER, gtknode4_sup);
+                ok ->
+                    %% OTP removes temporary child specifications when they
+                    %% terminate. That already achieves the requested stop.
+                    case supervisor:delete_child(?SERVER, gtknode4_sup) of
+                        {error, not_found} -> ok;
+                        Result -> Result
+                    end;
                 {error, not_found} -> ok;
                 Error -> Error
             end
@@ -403,7 +491,7 @@ fallback_lens_child_spec(LensConfig) ->
     end.
 
 gtknode4_run_decision(Config) ->
-    case maps:get(enabled, Config, false) of
+    case maps:get(enabled, Config, true) of
         false ->
             disabled;
         true ->
@@ -489,10 +577,10 @@ wait_unregistered(Name, Attempts) ->
 %%%===================================================================
 
 dj_specs() ->
-    case application:get_env(erm, dj, #{}) of
-        #{enabled := true} -> [erm_dj:child_spec()];
-        _ -> []
-    end.
+    Opts = application:get_env(erm, dj, #{}),
+    DJ = case Opts of #{enabled := true} -> [erm_dj:child_spec()]; _ -> [] end,
+    Cat = case Opts of #{catalog := #{enabled := true}} -> [erm_dj_catalog:child_spec()]; _ -> [] end,
+    DJ ++ Cat.
 
 media_specs() ->
     case media_enabled() of
@@ -513,6 +601,7 @@ media_child_specs() ->
             type => worker,
             modules => [playlist]
         },
+        erm_music_index:child_spec(),
         #{
             id => erm_mpv_proc,
             start => {erm_mpv_proc, start_link, []},
@@ -521,6 +610,7 @@ media_child_specs() ->
             type => worker,
             modules => [erm_mpv_proc]
         },
+        erm_dj_session:child_spec(),
         #{
             id => erm_mpv,
             start => {erm_mpv, start_link, []},
@@ -626,62 +716,171 @@ whisper_child_specs() ->
             []
     end.
 
-whisper_child_specs(false, _Opts) ->
-    whisper_log(debug, "Whisper trigger disabled by configuration.", []),
-    [];
-whisper_child_specs(true, #{backend := native} = Opts) ->
-    Native =
-        case maps:get(native, Opts, []) of
-            M when is_map(M) -> M;
-            L when is_list(L) -> proplists:to_map(L)
-        end,
-    NativeOpts = Native#{trigger_phrases => maps:get(trigger_phrases, Opts, ["bob"])},
-    native_model_pull_specs() ++ voice_child_specs(Opts) ++
-        [
-            #{
-                id => erm_native_voice,
-                start => {erm_native_voice, start_link, [NativeOpts]},
-                restart => permanent,
-                shutdown => 5000,
-                type => worker,
-                modules => [erm_native_voice]
-            }
-        ];
-whisper_child_specs(true, #{backend := phrases} = Opts) ->
-    %% Exclusive capture backend: do not start Whisper/native capture alongside it.
-    native_model_pull_specs() ++ voice_child_specs(Opts) ++
-        [
-            #{
-                id => erm_phrase_voice,
-                start => {erm_phrase_voice, start_link, [Opts]},
-                restart => permanent,
-                shutdown => 5000,
-                type => worker,
-                modules => [erm_phrase_voice]
-            }
-        ];
-whisper_child_specs(true, Opts) ->
-    case whisper_trigger_srv:availability(Opts) of
-        {ok, Runtime} ->
-            whisper_log(info, "Whisper trigger available: ~p", [Runtime]),
-            voice_child_specs(Opts) ++
-                [
-                    #{
-                        id => whisper_trigger_srv,
-                        start => {whisper_trigger_srv, start_link, [Opts]},
-                        restart => permanent,
-                        shutdown => 5000,
-                        type => worker,
-                        modules => [whisper_trigger_srv]
-                    }
-                ];
+whisper_child_specs(Enabled, Opts) ->
+    case requested_voice_specs(Enabled, Opts) of
+        {ok, Specs} -> Specs;
         {error, Reason} ->
-            whisper_log(info, "Whisper trigger unavailable; not starting: ~p", [Reason]),
+            whisper_log(info, "Wake listener unavailable: ~p", [Reason]),
             []
+    end.
+
+requested_voice_specs(false, _) -> {ok, []};
+requested_voice_specs(true, Opts) ->
+    try capture_spec(maps:get(backend, Opts, whisper_cpp), Opts) of
+        {ok, Dependencies, Capture} ->
+            {ok, Dependencies ++ voice_child_specs(Opts) ++ [Capture]};
+        {error, _} = Error -> Error
+    catch
+        error:Reason -> {error, {invalid_voice_configuration, Reason}}
     end;
-whisper_child_specs(Invalid, _Opts) ->
-    whisper_log(warning, "Ignoring invalid whisper_trigger enabled value: ~p", [Invalid]),
-    [].
+requested_voice_specs(_, _) -> {error, invalid_voice_enabled}.
+
+capture_spec(native, Opts) ->
+    Native = case maps:get(native, Opts, #{}) of
+        Map when is_map(Map) -> Map;
+        List when is_list(List) -> proplists:to_map(List)
+    end,
+    Options = Native#{trigger_phrases => maps:get(trigger_phrases, Opts, ["bob"])},
+    {ok, native_model_pull_specs(), voice_worker(erm_native_voice, Options)};
+capture_spec(phrases, Opts) ->
+    {ok, native_model_pull_specs(), voice_worker(erm_phrase_voice, Opts)};
+capture_spec(whisper_cpp, Opts) ->
+    case whisper_trigger_srv:availability(Opts) of
+        {ok, _} -> {ok, [], voice_worker(whisper_trigger_srv, Opts)};
+        {error, _} = Error -> Error
+    end;
+capture_spec(Other, _) -> {error, {unknown_wake_backend, Other}}.
+
+voice_worker(Module, Options) ->
+    #{id => Module, start => {Module, start_link, [Options]},
+      restart => permanent, shutdown => 5000, type => worker, modules => [Module]}.
+
+%% Called by the serialized voice settings writer with fully resolved old/new
+%% configurations. Supervisor child specs also change so a crashed worker is
+%% restarted with the selected backend and phrases.
+apply_voice_settings(OldOpts, NewOpts) when is_map(OldOpts), is_map(NewOpts) ->
+    try
+        whisper_trigger_srv:with_wake_change(maps:get(enabled, NewOpts, true), fun() ->
+            Children = supervisor:which_children(?SERVER),
+            %% Pre-login and session-host supervisors deliberately have no audio.
+            case lists:keymember(erm_voice_events, 1, Children) of
+                false -> {error, no_desktop_voice_session};
+                true -> apply_voice_settings(OldOpts, NewOpts, Children)
+            end
+        end)
+    catch
+        exit:Reason -> {error, {voice_supervisor_unavailable, Reason}}
+    end.
+
+apply_voice_settings(OldOpts, NewOpts, Children) ->
+    Captures = [whisper_trigger_srv, erm_native_voice, erm_phrase_voice],
+    Modules = [erm_model_pull, erm_voice | Captures],
+    %% Never start a second microphone beside a manually started listener.
+    ChildPids = maps:from_list([{Id, Pid} || {Id, Pid, _, _} <- Children]),
+    External = [M || M <- Captures, is_pid(whereis(M)), maps:get(M, ChildPids, undefined) =/= whereis(M)],
+    case External of
+        [Other | _] -> {error, {wake_worker_outside_supervisor, Other}};
+        [] ->
+            Active = voice_specs_snapshot(Modules),
+            case requested_voice_specs(maps:get(enabled, NewOpts, true), maps:remove(enabled, NewOpts)) of
+                {ok, Requested} ->
+                    %% A model download can also be in use by TTS.
+                    Keep = [S || S = #{id := erm_model_pull} <- Active,
+                                 find_spec(erm_model_pull, Requested) =:= undefined],
+                    Wanted = Keep ++ Requested,
+                    case Active =/= [] andalso same_starts(Active, Wanted) of
+                        true -> retry_failed_stream(Wanted);
+                        false ->
+                            %% Editing settings or rolling back a failed switch must
+                            %% preserve a listener that the user explicitly stopped.
+                            Paused = whisper_paused(),
+                            Rollback = preserve_pause(Active, Paused),
+                            Preserve = Paused andalso maps:get(auto_start, OldOpts, true)
+                                =:= maps:get(auto_start, NewOpts, true),
+                            Desired = preserve_pause(Wanted, Preserve),
+                            case replace_voice_specs(Active, Desired) of
+                                ok -> ok;
+                                {error, Reason} ->
+                                    case replace_voice_specs(voice_specs_snapshot(Modules), Rollback) of
+                                        ok -> {error, Reason};
+                                        {error, Restore} -> {error, {Reason, {restore_failed, Restore}}}
+                                    end
+                            end
+                    end;
+                {error, _} = Error -> Error
+            end
+    end.
+
+voice_specs_snapshot(Modules) ->
+    [S || M <- Modules, {ok, S} <- [supervisor:get_childspec(?SERVER, M)]].
+
+find_spec(Id, Specs) ->
+    case [S || S = #{id := I} <- Specs, I =:= Id] of [S] -> S; [] -> undefined end.
+
+same_start(#{id := Id, start := Start}, Specs) ->
+    case find_spec(Id, Specs) of #{start := Start} -> true; _ -> false end.
+
+same_starts(Left, Right) ->
+    length(Left) =:= length(Right) andalso lists:all(fun(S) -> same_start(S, Right) end, Left).
+
+whisper_paused() ->
+    case whereis(whisper_trigger_srv) of
+        undefined -> false;
+        Pid ->
+            case gen_server:call(Pid, health, 1000) of
+                #{listening := false, last_error := undefined} -> true;
+                _ -> false
+            end
+    end.
+
+preserve_pause(Specs, false) -> Specs;
+preserve_pause(Specs, true) ->
+    [case S of
+        #{start := {whisper_trigger_srv, start_link, [Opts]}} ->
+            S#{start => {whisper_trigger_srv, start_link, [Opts#{auto_start => false}]}};
+        _ -> S
+     end || S <- Specs].
+
+retry_failed_stream(Specs) ->
+    case {find_spec(whisper_trigger_srv, Specs), whereis(whisper_trigger_srv)} of
+        {#{start := {_, _, [Opts]}}, Pid} when is_pid(Pid) ->
+            case {maps:get(auto_start, Opts, true), gen_server:call(Pid, health, 1000)} of
+                {true, #{listening := false, last_error := Reason}} when Reason =/= undefined ->
+                    whisper_trigger_srv:start_listening();
+                _ -> ok
+            end;
+        _ -> ok
+    end.
+
+replace_voice_specs(Current, Wanted) ->
+    %% Both lists are in startup order. Shut down old capture before starting
+    %% a replacement. Keep an unchanged router and model service alive.
+    try
+        lists:foreach(fun(#{id := Id}) ->
+            ok = supervisor:terminate_child(?SERVER, Id),
+            ok = supervisor:delete_child(?SERVER, Id)
+        end, [S || S <- lists:reverse(Current), not same_start(S, Wanted)]),
+        lists:foreach(fun start_voice_spec/1, [S || S <- Wanted, not same_start(S, Current)]),
+        ok
+    catch
+        throw:Reason -> {error, Reason};
+        Class:Reason -> {error, {voice_reconfigure, Class, Reason}}
+    end.
+
+start_voice_spec(#{id := Id} = Spec) ->
+    case supervisor:start_child(?SERVER, Spec) of
+        {ok, Pid} when Id =:= whisper_trigger_srv, is_pid(Pid) ->
+            %% An optional service can start while a missing input device or
+            %% an executable error leaves the stream closed.
+            case gen_server:call(Pid, health, 1000) of
+                #{listening := false, last_error := Why} when Why =/= undefined ->
+                    throw({voice_child_start, Id, Why});
+                _ -> ok
+            end;
+        {ok, Pid} when is_pid(Pid) -> ok;
+        {error, Why} -> throw({voice_child_start, Id, Why})
+    end.
+
 %% Voice and Whisper have no wx dependency. Start the router first so the
 %% first stream record can never race its registered process.
 native_model_pull_specs() ->

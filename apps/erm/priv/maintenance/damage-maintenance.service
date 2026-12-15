@@ -1,0 +1,35 @@
+[Unit]
+Description=Damage local release activation and rollback
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=root
+# Install these trusted modules separately from candidate Damage releases:
+# erm_maintenance_agent, ecai_release_package, jsx and its support modules.
+ExecStart=/usr/bin/erl -noshell -noinput -config /etc/damage-maintenance/sys -pa /opt/damage-maintenance/ebin -s erm_maintenance_agent start
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/damage-maintenance /var/spool/damage-maintenance /opt/damage
+InaccessiblePaths=-/var/lib/damage/secrets
+MemoryMax=768M
+TasksMax=128
+# No WatchdogSec: this service does not emit sd_notify watchdog heartbeats.
+
+[Install]
+WantedBy=multi-user.target

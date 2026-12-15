@@ -1,0 +1,4 @@
+-module(damage_auth).
+-export([authenticated_account/1]).
+authenticated_account(#{verified_owner := Owner}) -> {ok, Owner};
+authenticated_account(_) -> {error, unauthenticated}.

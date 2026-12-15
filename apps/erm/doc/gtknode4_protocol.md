@@ -25,7 +25,7 @@ The preferred capability map is:
 #{
     gtk_version => {4, Minor, Micro},
     protocol_version => 1,
-    widgets => [window, box, button, label, entry, text_view, list_view,
+    widgets => [window, box, flow_box, button, label, entry, text_view, list_view,
                 scale, picture, scrolled_box, map],
     dialogs => alert_dialog,
     snapshot => true,
@@ -73,15 +73,32 @@ Native types in v1 are capability-negotiated. The current desktop backend
 advertises:
 
 ```text
-window, box, button, label, entry, text_view, list_view, scale,
+window, box, flow_box, button, label, entry, text_view, list_view, scale,
 picture, scrolled_box, map (when built with libshumate)
 ```
 
-A `window` native object owns an implicit root `GtkBox`; children whose parent
-is the window ID are appended to that box. A `box` maps to `GtkBox`. This keeps
-the GS hierarchy stable while avoiding GTK4's removed generic-container API.
+A `window` accepts one immediate native child. Create a root logical `frame`
+under the window and append the remaining layout below it. A `box` maps to
+`GtkBox`. This keeps the GS hierarchy stable while avoiding GTK4's removed
+generic-container API.
 Child layout keys such as `expand`, `border`, and `align` are interpreted when
 the child is attached to its parent.
+
+`flow_box` (logical `flow`) maps to `GtkFlowBox` and reflows its children as
+available width changes. It accepts `min_children` and `max_children` (integers
+from 1 to 16, with minimum no greater than maximum), `spacing` for both axes,
+and boolean `homogeneous`. Defaults are one minimum and six maximum children
+per line. GTK's implicit `GtkFlowBoxChild` wrappers are handled internally;
+logical ownership, hide/show and destroy operations refer to the original
+children. Selection is disabled on the wrapping container so focus belongs to
+the actual buttons and fields inside each tile. Older native nodes which omit
+`flow_box` from capabilities must be rebuilt before opening ERM Games.
+
+An `entry` can opt into live updates with `{change_events, true}`. Native user
+edits emit `changed` (canonical gtkgs `change`) with the current text. Updates
+made through config do not emit this event. The option is false by default;
+existing entry clients keep their original event behaviour. Masked secret
+entries emit an empty text value so their contents do not enter event history.
 
 `picture` maps to `GtkPicture`. ERM only passes normalized local image paths to
 this object; network fetching/decoding remains outside the GTK process.
@@ -103,6 +120,58 @@ boolean also applies to editors (`true` uses word/character wrapping, `false`
 uses no wrapping). Native reads support editor `text` and `editable`, and
 scrolled `hscroll`/`vscroll` return the policy atoms above. These options require
 rebuilding the native executable as well as loading the Erlang changes.
+
+### Chat UI capability
+
+Native builds supporting ERM Chat advertise `chat_ui => 1` in the hello
+capability map. These options are opt-in; existing ERM applications retain
+their current behavior. Rebuild `c_src/gtknode4` and restart the GTK session
+before starting a client which requires this capability.
+
+| Logical widget | Option | Behavior |
+| --- | --- | --- |
+| `editor` | `{submit_on_enter, true}` | Bare Return or keypad Enter submits the current UTF-8 text. Shift+Enter and other modified Return keys retain normal editing behavior. |
+| `window` | `{chat_shortcuts, true}` | Ctrl+N emits `new_chat`; Ctrl+L emits `focus_composer`; Escape emits `escape`. |
+| `label` | `{selectable, true}` | Enables native selection and copying. |
+| `label` | `{markup, PangoText}` | Validates Pango markup before applying it. Plain `label`/`text` updates clear the previous markup attributes. |
+| `entry` | `{secret, true}` | Masks the text and sets the native input purpose to password. Activation events omit its text. |
+| Any widget | `{clipboard_text, Text}` | Writes UTF-8 text to the widget display's clipboard. |
+| `scrolled` or `listbox` | `{scroll_end, true}` | Moves to the end after the next layout/frame cycle. This is a one-shot action. |
+| `scrolled` or `listbox` | `{scroll_value, Number}` | Restores a vertical scroll position after layout, clamped to the current range. Overrides `scroll_end` in the same update. |
+| `scrolled` or `listbox` | `{follow_bottom, true}` | Follows appended content while the view is within 24 pixels of the bottom. Scrolling up releases the follow behavior; returning to the bottom resumes it. |
+
+The canonical editor event is:
+
+```erlang
+{gtkgs, ComposerNameOrRef, keypress, Data, ['Return', Text]}.
+```
+
+Window shortcut events use the same shape, with `new_chat`, `focus_composer`
+or `escape` as the key and `<<>>` as text. Held keys do not repeatedly submit.
+While a text view has active input-method preedit text, Return and window
+shortcuts are left to GTK so confirming/cancelling a composition does not send
+a message. The owner decides what Escape means; ERM Chat stops waiting for a
+synchronous request and does not claim server-side cancellation.
+
+`markup` is formatted text only. It is parsed using `pango_parse_markup`,
+without HTML links or external resources. Escape model/user text and generate
+only supported Pango tags in the Erlang renderer. Invalid markup or a chat
+option applied to the wrong widget type rejects configuration with
+`{error, config_failed}`. For creation the error is `{error, create_failed}`.
+
+Reads support `selectable`, `secret`, `submit_on_enter`, `chat_shortcuts` and
+`follow_bottom` on the respective widget types. Scrolled objects also expose
+`scroll_value` (number) and `scroll_at_end` (boolean, within 24 pixels). Read
+these before replacing transcript widgets, then restore `scroll_value` when
+the reader was above the bottom; use `scroll_end` when they were at the end.
+`text` on a markup label
+returns its displayed plain text. Do not prefill secret fields through GTKGS
+options or diagnostics: the owning UI reads `text` explicitly on submission,
+clears the entry immediately, and keeps credentials out of saved settings.
+
+The scroll callbacks and keyboard controllers are disconnected before native
+widget state is released, including when a window is closed with pending
+scroll work.
 
 When gtknode4 is built with libshumate, `map` maps to `ShumateSimpleMap` and
 the hello capability map includes `libshumate => true`. Its canonical map
@@ -348,3 +417,87 @@ Offsets are cumulative to allow coalescing. Scroll uses GTK's discrete mode for
 consistent wheel/touchpad zoom increments. Consumers must not reinterpret a
 cancelled drag or a drag over the threshold as a click. These events are scoped
 to the opted-in picture, not global input capture.
+
+### Native transient authentication windows
+
+Chat uses a separate `window` with `{modal, true}` and
+`{transient_for_class, "erm-chat"}`. The GTK backend resolves the already-created
+parent window by CSS class, sets `gtk_window_set_transient_for`, then
+`gtk_window_set_modal`. If no such parent exists, creation fails instead of
+showing an application-wide orphan modal. The login window belongs to Chat;
+closing Chat destroys it without affecting other users of the shared GTK node.
+Do not use `{modal, true}` on ordinary shared application windows.
+
+
+## Local video and viewport control
+
+The `video` widget capability adds GTKGS `video`, backed by `GtkVideo` and
+`GtkMediaStream` (GTK 4.0+). Rebuild `apps/erm/c_src/gtknode4` to install the new
+native executable. GTK's platform media backend and codecs are required for
+actual playback; capability negotiation indicates the widget, not codec support.
+
+```erlang
+Video = gtkgs:create(video, Parent, [
+    {file, "/absolute/cache/clip.mp4"}, {playing, false},
+    {muted, true}, {loop, true}, {viewport, true}, {min_height, 420},
+    {data, {video, Generation, EventId}}
+]).
+gtkgs:config(Video, [{playing, true}]).
+```
+
+`file` accepts an absolute local regular-file path, or an empty path to unload.
+Remote URLs are rejected in GTKGS and the native node. Lens supplies only files
+validated by its bounded media worker. Videos start paused and muted. `playing`,
+`muted` and `loop` can be read and configured. Setting `playing=true` pauses other
+native video widgets. Unmapping immediately pauses the stream; a 100 ms check
+also guards minimized windows and content outside the viewport. Native video
+controls participate in the same exclusive playback rule.
+
+Opting into `viewport=true` emits this ordinary GTKGS event (no subscription
+call is needed):
+
+```erlang
+{gtkgs, NameOrRef, viewport, Data, [#{fraction => 0.85, mapped => true}]}.
+```
+
+`fraction` is visible widget area divided by total widget area, clipped against
+scroll windows, viewport widgets, overflow-clipping ancestors and the root
+window. `mapped=false` includes hidden/unmapped/minimized windows; an off-screen
+scroll child can be mapped with fraction zero. Occlusion by unrelated windows
+is not measured. Changes are coalesced at 100 ms; movement below 0.5 percentage
+points is suppressed, while reaching zero is always reported. Lens chooses the
+most-visible eligible card, handles explicit pause and configures playback.
+A stream or codec failure emits `video_error` once per loaded file, with arguments
+`[#{message => <<"bounded GTK error message">>}]`, and pauses playback. This allows
+the UI to explain a missing codec or invalid media instead of showing a silent
+black frame.
+`gtkgs:read(Video, viewport)` returns the same map directly.
+
+Scrolled containers support numeric `scroll_y` configuration and reads for
+`scroll_y`, `scroll_max` and `viewport_height`, in logical pixels. Values are
+clamped by the GTK adjustment. All widgets expose `allocated_height` and
+`allocated_width` reads for retaining scroll position when older cards are
+removed. These allocations become meaningful after GTK layout has run.
+
+Native implementation references:
+[GtkVideo](https://docs.gtk.org/gtk4/class.Video.html),
+[GtkMediaStream](https://docs.gtk.org/gtk4/class.MediaStream.html),
+[widget bounds](https://docs.gtk.org/gtk4/method.Widget.compute_bounds.html).
+
+
+A real native regression harness is in `test/lens_video/test_gtk_video.c`.
+It uses a deterministic `GtkMediaStream` subclass to check allocation clipping,
+exclusive playback, pause when scrolled away/hidden, local-path rejection and
+source cleanup independently of the machine's codec plugins. Build and run on
+a desktop or under Xvfb, from the repository root:
+
+```sh
+cc -O0 -g $(pkg-config --cflags gtk4) \
+  -I"$(erl -noshell -eval 'io:put_chars(code:root_dir()),halt().')/usr/include" \
+  apps/erm/test/lens_video/test_gtk_video.c \
+  apps/erm/c_src/gtknode4/gtknode4_motion.c \
+  $(pkg-config --libs gtk4 x11) \
+  -L"$(erl -noshell -eval 'io:put_chars(code:root_dir()),halt().')/usr/lib" \
+  -lei -lm -pthread -o /tmp/erm-lens-video-test
+xvfb-run -a /tmp/erm-lens-video-test
+```

@@ -1,0 +1,8 @@
+-module(cowboy_req).
+-export([method/1, header/3, read_body/2, binding/2, reply/4]).
+method(R) -> maps:get(method, R).
+header(K, R, D) -> maps:get(K, maps:get(headers, R, #{}), D).
+read_body(R, _) -> {ok, maps:get(body, R, <<>>), R}.
+binding(K, R) -> maps:get(K, maps:get(bindings, R, #{}), undefined).
+reply(Code, Headers, Body, R) -> R#{response_code => Code, response_headers => Headers,
+                                   response_body => jsx:decode(Body, [return_maps])}.

@@ -6,12 +6,9 @@
 %%    (requires password + confirmation; validated by damage_accounts:validate_password/1)
 %%  - If a node keypair exists -> show unlock_node.mustache (single password)
 %%
-%% POST (form/json) attempts secrets:set_node_password(Password).
+%% POST (form/json) unlocks the existing identity or initializes it on the set route.
 %%  - on success -> 200 + {status => "ok"}
 %%  - on failure -> 400 + {status=>"failed", message => Reason}
-%%
-%% Note: secrets:set_node_password/1 sets the node password into the secrets gen_server
-%%       (it will return {error, already_set} if the gen_server already has the password).
 %%
 %%--------------------------------------------------------------------
 -module(damage_http_unlock).
@@ -131,26 +128,16 @@ to_json(Req, State) ->
     Has = secrets:has_node_password(),
     {jsx:encode(#{status => <<"ok">>, has_node_password => Has}), Req, State}.
 unlock_node(Password) ->
-    case secrets:has_node_keypair() of
-        false ->
+    case damage_node_unlock:unlock(Password) of
+        ok -> #{status => <<"ok">>, message => <<"node unlocked">>};
+        {error, uninitialized} ->
             #{status => <<"failed">>, message => <<"node keypair not initialized">>};
-        true ->
-            case secrets:set_node_password(Password) of
-                ok ->
-                    case secrets:node_keypair() of
-                        #{public_key := _PubKey, private_key := _NodePrivateKey} ->
-                            ok = resume_damage_after_unlock(),
-                            #{status => <<"ok">>, message => <<"node unlocked">>};
-                        {error, _} ->
-                            #{status => <<"failed">>, message => <<"decrypt node wallet failed">>}
-                    end;
-                {error, password_required} ->
-                    #{status => <<"failed">>, message => <<"password required">>};
-                {error, invalid_password} ->
-                    #{status => <<"failed">>, message => <<"invalid node password">>};
-                {error, _} ->
-                    #{status => <<"failed">>, message => <<"invalid node password">>}
-            end
+        {error, password_required} ->
+            #{status => <<"failed">>, message => <<"password required">>};
+        {error, invalid_password} ->
+            #{status => <<"failed">>, message => <<"invalid node password">>};
+        {error, unavailable} ->
+            #{status => <<"failed">>, message => <<"decrypt node wallet failed">>}
     end.
 %% Validate and set node password (set_password flow)
 set_password(PasswordBin, ConfirmBin) ->
@@ -171,13 +158,11 @@ set_password(PasswordBin, ConfirmBin) ->
                             %% Validate strength via accounts module
                             case damage_accounts:validate_password(PasswordBin) of
                                 true ->
-                                    %% Reuse unlock_node/1 to:
-                                    %%  - cache password in secrets
-                                    %%  - create/decrypt node keypair
+                                    %% First-run setup may create the identity.
                                     ok = secrets:set_node_password(PasswordBin),
                                     case secrets:node_keypair() of
                                         #{public_key := _PubKey, private_key := _NodePrivateKey} ->
-                                            ok = resume_damage_after_unlock(),
+                                            ok = damage_node_unlock:resume_after_unlock(),
                                             #{
                                                 status => <<"ok">>,
                                                 message => <<"node password set">>
@@ -253,20 +238,6 @@ from_json(Req0, #{action := unlock} = State) ->
     catch
         _Class:_Reason:_Stack ->
             json_decode_error(Req, State)
-    end.
-
-resume_damage_after_unlock() ->
-    %% Unlock must succeed even if a deferred subsystem has its own transient
-    %% failure. damage_app performs the resumed work asynchronously.
-    try damage_app:resume_after_unlock() of
-        _ -> ok
-    catch
-        Class:Reason:Stacktrace ->
-            ?LOG_WARNING(
-                "Could not resume deferred Damage startup after unlock class=~p reason=~p stack=~p",
-                [Class, Reason, Stacktrace]
-            ),
-            ok
     end.
 
 json_decode_error(Req, State) ->

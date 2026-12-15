@@ -1,5 +1,29 @@
 # Bash helpers shared by sourced configuration.
 hc() { herbstclient "$@"; }
+
+# Use the final native rule list so a later matching rule can override an
+# earlier tag before the WM moves the client. Keep launch-time tag switches
+# out of the replay, except for media when its dedicated output has changed.
+restore_window_rules() {
+    local label="erm-reload-quiet-$$"
+    local -a quiet=(switchtag=off)
+    if [[ -n $changed_media_role ]]; then
+        quiet=(not class=erm_mpv switchtag=off)
+    fi
+
+    # One WM command keeps the temporary rule invisible to new clients.
+    # 'chain' removes it even on replay failure; the temporary boolean carries
+    # that failure past cleanup. Native --all suppresses client focus changes.
+    hc mktemp bool RESTORED and , rule "label=$label" "${quiet[@]}" \
+        , chain . and : apply_rules --all : set_attr RESTORED true . unrule "$label" \
+        , compare RESTORED = true || return 1
+
+    if [[ -n $changed_media_role ]]; then
+        hc chain , try new_attr string my_erm_media_role \
+            , set_attr my_erm_media_role "$changed_media_role"
+    fi
+}
+
 exists() { command -v "$1" >/dev/null 2>&1; }
 read_file() { [[ -r $1 ]] && tr -d '\0' < "$1" 2>/dev/null || true; }
 run_once() {
@@ -22,7 +46,7 @@ sync_wm_environment() {
         QT_AUTO_SCREEN_SCALE_FACTOR QT_ENABLE_HIGHDPI_SCALING \
         XCURSOR_SIZE XCURSOR_THEME XFT_DPI ERM_TERM_FONT ERM_TERM_FONT_SIZE HLWM_CONFIG HLWM_BIN HLWM_RUNTIME_DIR \
         HLWM_X11_ENV_FILE HLWM_X11_DISPLAY ERM_HLWM_X11_RESTART_PORTALS ERM_HLWM_TMUX_CLIPBOARD \
-        ERM_HLWM_DISPLAY_PROFILE ERM_HOTLOTUS_ENABLED ERM_HOTLOTUS_OUTPUT \
+        ERM_HLWM_DISPLAY_PROFILE ERM_HLWM_SECONDARY_OUTPUT ERM_HOTLOTUS_ENABLED ERM_HOTLOTUS_OUTPUT \
         ERM_HOTLOTUS_MASTER ERM_HOTLOTUS_ACCEL_SPEED ERM_MEDIA_ON_HOTLOTUS \
         ERM_MANAGED_SESSION ERM_HLWM_SESSION_TOKEN; do
         if [[ -v $name ]]; then

@@ -1,0 +1,3 @@
+-module(ecai_music_recommender).
+-export([version/0]).
+version()->old_interface.

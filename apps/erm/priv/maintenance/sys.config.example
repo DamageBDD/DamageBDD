@@ -1,0 +1,35 @@
+%% Copy to /etc/damage-maintenance/sys.config, owned by root and not writable
+%% by Damage or the build user. OTP/architecture/NIF values must match artifacts.
+%% Leave disabled until the signed initial package and owner grant are configured.
+[{erm, [{maintenance, #{
+    enabled => false,
+    state_root => "/var/lib/damage-maintenance",
+    release_root => "/opt/damage/releases",
+    cache_root => "/var/lib/damage-maintenance/packages",
+    incoming_root => "/var/spool/damage-maintenance/incoming",
+    inbox => "/var/spool/damage-maintenance/inbox",
+    outbox => "/var/spool/damage-maintenance/outbox",
+    selector => "/opt/damage/current",
+    key_file => "/etc/damage-maintenance/request.key",
+    authorization_file => "/etc/damage-maintenance/authorization.term",
+    systemctl => "/usr/bin/systemctl",
+    service => <<"damage.service">>,
+    trusted_keys => #{}, %% #{<<"owner-release-key">> => <<32 raw Ed25519 public bytes>>}
+    runtime => #{os => <<"linux">>, arch => <<"x86_64-pc-linux-gnu">>, otp => <<"28">>,
+                 nif_abi => <<"2.17">>, data_schema => 1, config_schema => 1},
+    allow_initial_install => false,
+    poll_ms => 2000,
+    service_timeout_ms => 30000,
+    health_timeout_ms => 120000,
+    monitor_window_ms => 300000,
+    monitor_failure_threshold => 3,
+    max_package_bytes => 4294967296,
+    max_unpacked_bytes => 8589934592,
+    max_files => 200000,
+    health_checks => [
+        #{kind => version, url => <<"http://127.0.0.1:8080/version">>,
+          commit_key => <<"commit_hash">>, status => 200}
+        %% Add existing local endpoints that check stores and required features:
+        %% #{kind => status, url => <<"http://127.0.0.1:8080/your-health-check">>, status => 200}
+    ]
+}}]}].

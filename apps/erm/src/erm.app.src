@@ -17,6 +17,7 @@
                 inets,
                 ssl,
                 crypto,
+                compiler,
                 gun,
                 jsx,
                 cowboy,
@@ -30,12 +31,25 @@
         {
             env,
             [
-                %% Keep the native session opt-in until the C-node implements
-                %% the complete protocol in doc/gtknode4_protocol.md. Enable it
-                %% in sys.config with the local/fake/visual examples supplied
-                %% by this integration bundle.
-                %% ECDJ starts idle; source fetches happen only on explicit calls.
-                {dj, #{enabled => false, commercial => false}},
+                %% Start the native desktop session automatically when a display
+                %% is available. erm_sup still skips GTK in headless sessions;
+                %% an explicit gtknode4.enabled=false remains an opt-out.
+                %% On-demand catalog indexing starts when the user opens the DJ.
+                %% ECAI Operator opens from the native launcher. In a separate
+                %% trusted ERM VM, set autonomy_damage_node to the existing
+                %% Damage node atom and autonomy_owner_token_file to a private
+                %% LOCAL owner capability file. Without it the panel is read-only.
+                %% Do not expose owner configuration through erm_http app routes.
+                {dj, #{enabled => false, commercial => false,
+                       catalog => #{enabled => on_demand, quota_bytes => 4294967296}}},
+                %% Trusted local source compilation is explicit and user-session only.
+                {dev_reload, [{enabled, false}]},
+                %% Local Whisper capture is initiated by the microphone button.
+                %% A request starts continuous ECAI selection; boot stays idle.
+                {dj_session, #{llm_enabled => true}},
+                %% Optional native Subsonic API for phone music clients.
+                %% Configure a dedicated username/password_file before enabling.
+                {subsonic, #{enabled => false, bind => {127,0,0,1}, port => 8484}},
                 {display_manager, [
                     {mode, disabled},
                     {default_session, "herbstluftwm"},
@@ -53,7 +67,7 @@
                     ]}
                 ]},
                 {gtknode4, [
-                    {enabled, false},
+                    {enabled, true},
                     {mode, local_cnode},
                     {port, [
                         {cnode_regname, gtknode4},

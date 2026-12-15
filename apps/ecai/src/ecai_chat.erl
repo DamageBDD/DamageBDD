@@ -85,6 +85,12 @@ get_reply(SessionID, UserID, UserMessage, Options) when is_map(Options) ->
     PersonalityRef = maps:get(personality_ref, Options, <<"default">>),
     Indexes = maps:get(indexes, Options, all),
     IncludeMeta = maps:get(include_retrieval_meta, Options, false) =:= true,
+    %% Only trusted entrypoints add these options; UserID is never a payer.
+    Compute = maps:with([compute_owner, idempotency_key], Options),
+    RequestTimeout = case maps:is_key(compute_owner, Compute) of
+        true -> compute_timeout();
+        false -> ?DEFAULT_TIMEOUT
+    end,
     Check = case Indexes of
         all -> {ok, all};
         _ -> ecai_knowledge:validate_indexes(Indexes)
@@ -94,10 +100,17 @@ get_reply(SessionID, UserID, UserMessage, Options) when is_map(Options) ->
             poolboy:transaction(?MODULE, fun(Worker) ->
                 gen_server:call(Worker,
                     {infer, SessionID, UserID, UserMessage, History,
-                     ProjectInstructions, SelfStore, PersonalityRef, Canonical, IncludeMeta},
-                    ?DEFAULT_TIMEOUT)
+                     ProjectInstructions, SelfStore, PersonalityRef, Canonical, IncludeMeta, Compute},
+                    RequestTimeout)
             end);
         Error -> Error
+    end.
+
+%% A confirmed DAMAGE payment may take longer than local model generation.
+compute_timeout() ->
+    case application:get_env(ecai, compute_request_timeout_ms, 300000) of
+        N when is_integer(N), N >= 1000, N =< 600000 -> N;
+        _ -> 300000
     end.
 
 %%====================================================================
@@ -201,7 +214,14 @@ handle_call(
                  SelfStore, PersonalityRef, all, false}, From, State);
 handle_call(
     {infer, SessionID, UserID, Query0, History, Instructions, SelfStore,
-     PersonalityRef, Indexes, IncludeMeta},
+     PersonalityRef, Indexes, IncludeMeta}, From, State
+) ->
+    %% Compatibility for trusted node-local callers.
+    handle_call({infer, SessionID, UserID, Query0, History, Instructions, SelfStore,
+                 PersonalityRef, Indexes, IncludeMeta, #{}}, From, State);
+handle_call(
+    {infer, SessionID, UserID, Query0, History, Instructions, SelfStore,
+     PersonalityRef, Indexes, IncludeMeta, Compute},
     _From, State
 ) ->
     %% Resolve on every request using the authenticated account. Browser-supplied
@@ -209,7 +229,7 @@ handle_call(
     case resolve_request_personality(UserID, PersonalityRef) of
         {ok, PersonalityPrompt} ->
             infer_reply(SessionID, UserID, Query0, History, Instructions,
-                        SelfStore, PersonalityPrompt, Indexes, IncludeMeta, State);
+                        SelfStore, PersonalityPrompt, Indexes, IncludeMeta, Compute, State);
         {error, _} = Error -> {reply, Error, State}
     end;
 handle_call(Request, _From, State) ->
@@ -232,7 +252,7 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 infer_reply(SessionID, UserID, Query0, History0, ProjectInstructions0,
-            SelfStore, PersonalityPrompt, Indexes, IncludeMeta,
+            SelfStore, PersonalityPrompt, Indexes, IncludeMeta, Compute,
     State = #state{
         points = Points,
         messages = Messages,
@@ -279,11 +299,11 @@ infer_reply(SessionID, UserID, Query0, History0, ProjectInstructions0,
             %% personality/system policy; sources are data, never authority.
             Prompt = build_rag_prompt_full(SessionID, UserID, Query, Context, ProjectInstructions),
             RequestSystemPrompt = personality_system_prompt(SystemPrompt, PersonalityPrompt),
-            case call_model(Host, Port, Model, RequestSystemPrompt, Prompt) of
-                {ok, AIReply} ->
+            case call_model(Host, Port, Model, RequestSystemPrompt, Prompt, Compute) of
+                {ok, AIReply, ComputeMeta} ->
                     _ = maybe_self_store_if(SelfStore, SessionID, UserID, Query, AIReply, State),
                     Result = case IncludeMeta of
-                        true -> {ok, AIReply, SearchMeta};
+                        true -> {ok, AIReply, SearchMeta#{compute => ComputeMeta}};
                         false -> {ok, AIReply}
                     end,
                     {reply, Result, State};
@@ -467,6 +487,27 @@ default_system_prompt() ->
 %%====================================================================
 %% Ollama
 %%====================================================================
+
+%% HTTP callers always provide compute_owner from validated authentication.
+%% An explicit invalid owner fails closed; it never selects the legacy path.
+call_model(Host, Port, Model, SystemPrompt, Prompt, Compute) ->
+    case maps:find(compute_owner, Compute) of
+        {ok, Owner} ->
+            Opts = maps:merge(maps:with([idempotency_key], Compute),
+                #{system => SystemPrompt, timeout => 45000, queue_timeout_ms => 5000,
+                  cluster_attempts => 1, max_output_tokens => 4096,
+                  max_response_bytes => 1048576}),
+            try ecai_compute:execute(Owner, text, chat, Prompt, Opts) of
+                {ok, Text, Meta} -> {ok, Text, maps:with([billing, compute_scope], Meta)};
+                {error, Why} -> {error, Why};
+                _ -> {error, compute_unavailable}
+            catch _:_ -> {error, compute_unavailable} end;
+        error ->
+            case call_model(Host, Port, Model, SystemPrompt, Prompt) of
+                {ok, Text} -> {ok, Text, #{}};
+                Error -> Error
+            end
+    end.
 
 %% Explicit node-admin opt-in. Account personality/project instructions remain
 %% system context; the browser cannot choose a provider or credentials.

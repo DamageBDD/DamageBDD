@@ -11,6 +11,17 @@ lookup_label_formats_test_() ->
         #{return_type => "ok", return_value => {contract, <<1:256>>}}
     ]].
 
+decoded_dry_run_view_wins_over_original_rpc_bytes_test() ->
+    Wire = #{<<"return_type">> => <<"ok">>, <<"return_value">> => <<"cb_wire">>,
+             "return_type" => "ok"},
+    ?assertEqual({ok, ct(2)}, ?S:decode_node_lookup(Wire#{"return_value" => {address, <<2:256>>}})),
+    ?assertEqual({ok, ct(2)}, ?S:decode_contracts(
+        Wire#{"return_value" => #{<<"nwc_ledger">> => {contract, <<2:256>>}}}, <<"nwc_ledger">>)),
+    ?assertEqual(ok, ?S:check_ledger_admin(ak(1), Wire#{"return_value" => {address, <<1:256>>}})),
+    ?assertEqual({error, ledger_admin_mismatch},
+        ?S:check_ledger_admin(ak(1), Wire#{"return_value" => ak(2)})),
+    ?assertEqual({error, ledger_admin_unavailable}, ?S:check_ledger_admin(ak(1), {error, timeout})).
+
 exact_absence_test() ->
     ?assertEqual({error, absent}, ?S:decode_lookup(
         #{"return_type" => "revert", "return_value" => missing_message()}, missing_message())).

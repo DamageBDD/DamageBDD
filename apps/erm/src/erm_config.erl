@@ -98,7 +98,7 @@ init(Config) ->
 
 terminate(_Reason, #state{parent = Frame}) ->
     erm_otp_compat:catch_value(fun() -> wxFrame:destroy(Frame) end),
-    wx:destroy().
+    erm_otp_compat:destroy_wx().
 
 code_change(_Vsn, _OldState, State) -> {stop, ignore, State}.
 

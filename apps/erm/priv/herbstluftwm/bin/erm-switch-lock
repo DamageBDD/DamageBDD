@@ -1,0 +1,252 @@
+#!/usr/bin/python3 -I
+"""Acquire an i3lock grab in this logind session and report it to the switcher."""
+import fcntl
+import os
+import re
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+LOCKER = "/usr/bin/i3lock"
+BUSCTL = "/usr/bin/busctl"
+READY_TIMEOUT = 12
+
+
+def locked_hint(locked):
+    subprocess.run(
+        [BUSCTL, "--system", "--allow-interactive-authorization=no", "--timeout=2s",
+         "call", "org.freedesktop.login1", "/org/freedesktop/login1/session/self",
+         "org.freedesktop.login1.Session", "SetLockedHint", "b", str(locked).lower()],
+        check=True, timeout=3, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def lock_address(uid, session):
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,63}", session):
+        raise ValueError("Invalid logind session id.")
+    return f"\0erm.dm.lock.{uid}.{session}"
+
+
+def check_peer(uid, session):
+    # A private desktop may be owned by a different UID. Verify the kernel's
+    # peer credentials before accepting the one-byte readiness response.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(.5)
+        peer.connect(lock_address(uid, session))
+        return authenticated_reply(peer, uid)
+
+
+def authenticated_reply(peer, uid):
+    credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+    _, owner, _ = struct.unpack("iII", credentials)
+    return owner == uid and peer.recv(1) == b"L"
+
+
+def lock_listener(session):
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(lock_address(os.getuid(), session))
+        listener.listen(16)
+        listener.setblocking(False)
+        return listener
+    except OSError:
+        listener.close()
+        raise
+
+
+def serve(locker, listener, pidfd):
+    # Only the monitor owns the abstract name. A dead monitor disappears even
+    # if SIGKILL or a bus outage leaves logind's advisory LockedHint set.
+    sockets = [listener, pidfd] if pidfd is not None else [listener]
+    while locker.poll() is None:
+        events = select.select(sockets, [], [], None if pidfd is not None else 1)[0]
+        if pidfd in events or locker.poll() is not None:
+            break
+        if listener not in events:
+            continue
+        try:
+            peer, _ = listener.accept()
+            with peer:
+                peer.setblocking(False)
+                if locker.poll() is None:
+                    peer.send(b"L")
+        except (BrokenPipeError, BlockingIOError, ConnectionAbortedError, ConnectionResetError):
+            pass
+    locker.wait()
+
+
+def monitor(result_pipe, session):
+    # Keep an older monitor's unlock cleanup from clearing the next lock.
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime):
+        raise RuntimeError("The screen locker needs the current user's runtime directory.")
+    parent = os.open(runtime, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError("The screen locker needs a private runtime directory.")
+        guard = os.open("erm-switch-lock.guard", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR,
+                        0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(guard)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError("Invalid screen locker guard file.")
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("A screen lock is already in progress.") from None
+        acquire(result_pipe, session)
+    finally:
+        os.close(guard)
+
+
+def confirm_live_locker(locker):
+    # XSS readiness is EOF, so an unsuccessful exit can also wake us before
+    # waitpid/pidfd sees the child as a zombie. A positive job-control stop
+    # proves the child is live after the ready fd closed. During the stop its
+    # X connection and grabs remain held. Never reap it behind Popen's back.
+    deadline = time.monotonic() + 1
+    try:
+        locker.send_signal(signal.SIGSTOP)
+        while time.monotonic() < deadline:
+            try:
+                state = os.waitid(os.P_PID, locker.pid,
+                                  os.WSTOPPED | os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                break
+            if state is not None:
+                if state.si_code == os.CLD_STOPPED and state.si_status == signal.SIGSTOP:
+                    return
+                break
+            time.sleep(.005)
+        raise RuntimeError("The screen locker exited or could not confirm readiness.")
+    finally:
+        locker.send_signal(signal.SIGCONT)
+
+
+def acquire(result_pipe, session):
+    ready, writer = os.pipe()
+    try:
+        try:
+            # i3lock closes this fd in its raise-loop child and in the main
+            # event loop after MapNotify and the pointer/keyboard grabs.
+            locker = subprocess.Popen(
+                [LOCKER, "--nofork"], pass_fds=(writer,),
+                env={**os.environ, "XSS_SLEEP_LOCK_FD": str(writer)},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        finally:
+            os.close(writer)
+        if not select.select([ready], [], [], READY_TIMEOUT)[0]:
+            locker.kill()
+            locker.wait()
+            raise RuntimeError("The screen locker did not confirm the lock in time.")
+        if os.read(ready, 1):
+            raise RuntimeError("The screen locker sent invalid readiness data.")
+        confirm_live_locker(locker)
+        # pidfd is tied to the authenticating process across PID reuse. Clients
+        # get no proof until the local grab and its logind update have succeeded.
+        try:
+            pidfd = os.pidfd_open(locker.pid)
+        except (AttributeError, OSError):
+            pidfd = None
+        try:
+            with lock_listener(session) as listener:
+                locked_hint(True)
+                if locker.poll() is not None:
+                    raise RuntimeError("The screen locker exited during the lock request.")
+                try:
+                    result_pipe.write(b"OK\n")
+                except BrokenPipeError:
+                    pass
+                finally:
+                    result_pipe.close()
+                serve(locker, listener, pidfd)
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
+            # A temporary system bus failure can otherwise leave a stale hint
+            # after a normal unlock or an unexpected i3lock exit.
+            for delay in (0, .2, 1):
+                time.sleep(delay)
+                try:
+                    locked_hint(False)
+                    break
+                except (OSError, subprocess.SubprocessError):
+                    continue
+    finally:
+        os.close(ready)
+
+
+def shutdown_monitor(_signum, _frame):
+    # Run the unlock-hint cleanup on orderly session or monitor shutdown.
+    raise SystemExit(1)
+
+
+def main(session):
+    if not os.environ.get("DISPLAY"):
+        print("The screen locker requires this session's X11 display.", file=sys.stderr)
+        return 1
+    if not os.access(LOCKER, os.X_OK):
+        print("Install i3lock to lock the current desktop before switching.", file=sys.stderr)
+        return 1
+    reader, writer = os.pipe()
+    if os.fork() == 0:
+        os.close(reader)
+        result_pipe = os.fdopen(writer, "wb", buffering=0)
+        try:
+            os.setsid()
+            signal.signal(signal.SIGTERM, shutdown_monitor)
+            signal.signal(signal.SIGHUP, shutdown_monitor)
+            # No monitor or locker may retain the Erlang port's stdio after
+            # announcing readiness. They stay in the login's systemd scope.
+            with open(os.devnull, "r+b", buffering=0) as stream:
+                for fd in (0, 1, 2):
+                    os.dup2(stream.fileno(), fd)
+            monitor(result_pipe, session)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            if not result_pipe.closed:
+                try:
+                    result_pipe.write(str(exc).encode()[:512] + b"\n")
+                except BrokenPipeError:
+                    pass
+        finally:
+            os._exit(0)
+
+    os.close(writer)
+    try:
+        if select.select([reader], [], [], READY_TIMEOUT + 4)[0]:
+            result = os.read(reader, 520)
+            if result == b"OK\n":
+                return 0
+            if result:
+                print(result.decode(errors="replace").strip(), file=sys.stderr)
+                return 1
+        print("Could not confirm the current desktop is locked.", file=sys.stderr)
+        return 1
+    finally:
+        os.close(reader)
+
+
+def cli(args):
+    try:
+        if len(args) == 3 and args[0] == "--check" and re.fullmatch(r"[0-9]{1,10}", args[1]):
+            return 0 if check_peer(int(args[1]), args[2]) else 1
+        if len(args) == 1:
+            lock_address(os.getuid(), args[0])
+            return main(args[0])
+    except (OSError, ValueError):
+        return 1
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

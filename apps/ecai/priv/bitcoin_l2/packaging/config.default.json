@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "enabled": false,
+  "interface": "",
+  "bring_up": true,
+  "realm": "00000000000000000000000000000000",
+  "network": "regtest",
+  "rpc_port": 18443,
+  "poll_seconds": 5,
+  "round_blocks": 8,
+  "window": 16,
+  "timeout_seconds": 2,
+  "peers": []
+}

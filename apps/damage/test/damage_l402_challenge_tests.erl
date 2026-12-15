@@ -98,6 +98,39 @@ http_locked_secrets_classification_is_preserved_test() ->
         end)
     end).
 
+blocked_mint_never_creates_invoice_or_consumes_proof_test() ->
+    Before = application:get_env(damage, nwc_ledger_mode),
+    try
+        ok = application:set_env(damage, nwc_ledger_mode, operator_signed),
+        with_fixture(valid_invoice(), fun() ->
+            with_http_auth_mock(fun() ->
+                ok = meck:expect(cowboy_req, header, fun(_, R) -> maps:get(auth, R, undefined) end),
+                ok = meck:expect(cowboy_req, parse_header, fun(_, _) -> {<<"application">>, <<"json">>, []} end),
+                ok = meck:expect(cowboy_req, read_body, fun(R) -> {ok, maps:get(body, R), R} end),
+                State = #{action => mint},
+                {stop, Anonymous, _} = damage_nwc_http:is_authorized(#{body => <<"{}">>}, State),
+                {stop, Paid, _} = damage_nwc_http:is_authorized(
+                    #{auth => <<"L402 fixture">>, body => <<"{}">>}, State),
+                {stop, Bad, _} = damage_nwc_http:is_authorized(#{body => <<"[]">>}, State),
+                lists:foreach(fun(R) ->
+                    ?assertEqual(503, maps:get(test_status, R)),
+                    ?assertNot(maps:is_key(<<"www-authenticate">>, maps:get(test_headers, R))),
+                    ?assertMatch(#{<<"usable">> := false,
+                        <<"reason">> := <<"registration_disabled_in_operator_mode">>},
+                        jsx:decode(maps:get(test_body, R), [return_maps]))
+                end, [Anonymous, Paid]),
+                ?assertEqual(400, maps:get(test_status, Bad)),
+                %% Only the two anonymous requests enter authentication. The paid
+                %% request stops before authentication can consume a macaroon use.
+                ?assertEqual(2, meck:num_calls(damage_auth, require_auth, 4)),
+                ?assertEqual(0, meck:num_calls(damage_cln, create_invoice, 4)),
+                ?assertEqual([0, 0, 0], table_sizes())
+            end)
+        end)
+    after
+        restore_env(nwc_ledger_mode, Before)
+    end.
+
 challenge() ->
     damage_l402:challenge_with_body(#{}, <<"/status">>, 1000, <<"{}">>).
 

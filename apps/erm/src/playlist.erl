@@ -22,6 +22,8 @@
 -export([start_link/0]).
 -export([
     all/0,
+    music_revision/0,
+    music_snapshot/0,
     progression/0,
     position/0,
     previous/0,
@@ -50,6 +52,8 @@
     clear/0,
     update_cid/2,
     rescan_all/0,
+    ensure_scanned/0,
+    scan_status/0,
     add_files/1,
     add_files/2,
     sources/0,
@@ -76,7 +80,14 @@
     previous = undefined :: undefined | integer(),
     src_dirs = [] :: [file:filename_all()],
     mode = keep_order :: term(),
-    state_file = undefined :: undefined | file:filename_all()
+    state_file = undefined :: undefined | file:filename_all(),
+    scan = undefined,
+    scan_cache = #{},
+    scan_last = undefined,
+    scan_dirs = [],
+    scan_probe = undefined,
+    scan_timer = undefined,
+    scan_status = #{phase => idle, processed => 0, discovered => 0, probe_failures => 0}
 }).
 
 %%%===================================================================
@@ -87,6 +98,10 @@ start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
 all() -> gen_server:call(?MODULE, all).
+%% A cheap catalogue token for discovery; queue position/order is not metadata.
+%% The owner PID distinguishes a restarted playlist from its previous lifetime.
+music_revision() -> gen_server:call(?MODULE, music_revision).
+music_snapshot() -> gen_server:call(?MODULE, music_snapshot).
 progression() -> gen_server:call(?MODULE, progression).
 position() -> gen_server:call(?MODULE, position).
 previous() -> gen_server:call(?MODULE, previous).
@@ -117,6 +132,8 @@ toggle_like_current() -> gen_server:call(?MODULE, toggle_like_current).
 clear() -> gen_server:call(?MODULE, clear).
 update_cid(Id, Cid) -> gen_server:call(?MODULE, {update_cid, Id, Cid}).
 rescan_all() -> gen_server:call(?MODULE, rescan_all, infinity).
+ensure_scanned() -> gen_server:call(?MODULE, ensure_scanned, infinity).
+scan_status() -> gen_server:call(?MODULE, scan_status).
 add_files(Paths) -> gen_server:call(?MODULE, {add_files, Paths}, infinity).
 add_files(Dir, Recurse) -> gen_server:call(?MODULE, {add_dir, Dir, Recurse}, infinity).
 sources() -> gen_server:call(?MODULE, sources).
@@ -135,7 +152,9 @@ state_file() ->
 init([]) ->
     _ = ensure_table(),
     seed_rand(),
+    put({?MODULE, music_revision}, 0),
     StateFile = state_file(),
+    self() ! scan_tick,
     S0 = #st{state_file = StateFile},
     case restore_state(StateFile, S0) of
         {ok, S1} ->
@@ -143,14 +162,24 @@ init([]) ->
                 "Restored ERM playlist state tracks=~p current=~p previous=~p file=~s",
                 [length(S1#st.order), S1#st.cur, S1#st.previous, StateFile]
             ),
-            {ok, S1};
+            {ok, music_changed(S1)};
         {error, enoent} ->
-            {ok, S0};
+            {ok, music_changed(S0)};
         {error, Reason} ->
             ?LOG_WARNING("Could not restore ERM playlist state ~s: ~p", [StateFile, Reason]),
-            {ok, S0}
+            {ok, music_changed(S0)}
     end.
 
+handle_call(music_revision, _From, S) ->
+    {reply, music_token(), S};
+handle_call(music_snapshot, _From, S = #st{order = Order}) ->
+    {reply, {music_token(), tracks_for_order(Order)}, S};
+handle_call(scan_status, _From, S) ->
+    {reply, S#st.scan_status, S};
+handle_call(ensure_scanned, From, S) ->
+    ensure_scan(From, false, S);
+handle_call(rescan_all, From, S) ->
+    ensure_scan(From, true, S);
 handle_call(all, _From, S = #st{order = Order}) ->
     {reply, indexed_tracks(Order), S};
 handle_call(progression, _From, S = #st{order = Order, cur = Cur}) ->
@@ -195,18 +224,19 @@ handle_call({sync_current_path, Path0}, _From, S) ->
         error ->
             {reply, {error, {track_not_in_playlist, Path}}, S}
     end;
-handle_call({sync_from_paths, Paths0, CurrentPath0}, _From, S) ->
+handle_call({sync_from_paths, Paths0, CurrentPath0}, _From, S0) ->
+    S = cancel_scan(S0),
     Paths = uniq_keep_order([normalize_path(P) || P <- normalize_paths(Paths0)]),
     ExistingByPath = tracks_by_path(),
     ets:delete_all_objects(?TAB),
     Ids = [insert_or_keep_track(P, ExistingByPath) || P <- Paths, is_media_ref(P)],
     CurrentId = current_id_for_path(CurrentPath0, Ids),
-    S1 = persist(S#st{
+    S1 = persist(music_changed(S#st{
         order = Ids,
         previous = preserve_id_or_undefined(S#st.previous, Ids),
         cur = CurrentId,
         mode = mpv_live
-    }),
+    })),
     {reply, {ok, length(Ids)}, S1};
 handle_call(current, _From, S = #st{cur = undefined}) ->
     {reply, error, S};
@@ -236,12 +266,13 @@ handle_call({shuffle_by, Key}, _From, S = #st{order = Order, cur = Cur}) ->
 handle_call({random_by, Key}, _From, S = #st{order = Order}) ->
     Tracks = tracks_for_order(Order),
     {reply, random_track_by(Key, Tracks), S};
-handle_call({load_default, Mode}, _From, S) ->
+handle_call({load_default, Mode}, _From, S0) ->
+    S = cancel_scan(S0),
     RequestedDirs = uniq_keep_order(normalize_dirs(default_dirs())),
     AvailableDirs = valid_source_dirs(RequestedDirs),
     Files = collect_dirs(AvailableDirs, true),
     {Count, S1} = rebuild(Files, RequestedDirs, Mode, S),
-    S2 = persist(S1),
+    S2 = persist(music_changed(S1)),
     ?LOG_INFO(
         "Loaded default ERM media playlist mode=~p tracks=~p current=~p sources=~p available=~p",
         [Mode, Count, S2#st.cur, RequestedDirs, AvailableDirs]
@@ -258,9 +289,10 @@ handle_call(toggle_like_current, _From, S = #st{cur = Id}) ->
         [] ->
             {reply, error, persist(S#st{cur = undefined})}
     end;
-handle_call(clear, _From, S) ->
+handle_call(clear, _From, S0) ->
+    S = cancel_scan(S0),
     ets:delete_all_objects(?TAB),
-    S1 = persist(S#st{order = [], cur = undefined, previous = undefined}),
+    S1 = persist(music_changed(S#st{order = [], cur = undefined, previous = undefined, scan_cache = #{}})),
     {reply, ok, S1};
 handle_call({update_cid, Id, Cid}, _From, S) ->
     case ets:lookup(?TAB, Id) of
@@ -272,39 +304,8 @@ handle_call({update_cid, Id, Cid}, _From, S) ->
     end;
 handle_call(sources, _From, S = #st{src_dirs = Dirs}) ->
     {reply, Dirs, S};
-handle_call(rescan_all, _From, S = #st{src_dirs = StoredDirs}) ->
-    RequestedDirs =
-        uniq_keep_order(
-            normalize_dirs(
-                case StoredDirs of
-                    [] -> default_dirs();
-                    _ -> StoredDirs
-                end
-            )
-        ),
-    AvailableDirs = valid_source_dirs(RequestedDirs),
-    MissingDirs = [Dir || Dir <- RequestedDirs, not lists:member(Dir, AvailableDirs)],
-    case {RequestedDirs, AvailableDirs} of
-        {[_ | _], []} ->
-            %% A removable/mounted library can disappear temporarily. Never
-            %% interpret that as "the library is empty" and wipe persisted
-            %% playlist state.
-            {reply, {error, {no_media_dirs_available, RequestedDirs}}, S};
-        _ ->
-            Scanned = collect_dirs(AvailableDirs, true),
-            %% Keep explicitly-added files/URIs and tracks belonging to a source
-            %% root that is temporarily unavailable. Only available roots are
-            %% authoritative for deletion during this rescan.
-            Preserved = existing_paths_outside_dirs(AvailableDirs),
-            Files = uniq_keep_order(Scanned ++ Preserved),
-            {Count, S1} = rebuild(Files, RequestedDirs, keep_order, S),
-            ?LOG_INFO(
-                "Rescanned ERM media sources available=~p missing=~p scanned=~p preserved=~p total=~p",
-                [AvailableDirs, MissingDirs, length(Scanned), length(Preserved), Count]
-            ),
-            {reply, {ok, Count}, persist(S1)}
-    end;
-handle_call({add_files, Paths0}, _From, S = #st{src_dirs = Dirs0}) ->
+handle_call({add_files, Paths0}, _From, S0) ->
+    S = #st{src_dirs = Dirs0} = cancel_scan(S0),
     Paths = normalize_paths(Paths0),
     {Files, AddedDirs} = expand_media_sources(Paths, true),
     {Count, S1} = add_paths(Files, S),
@@ -313,8 +314,9 @@ handle_call({add_files, Paths0}, _From, S = #st{src_dirs = Dirs0}) ->
         "Added ERM media sources requested=~p dirs=~p files=~p",
         [Paths, AddedDirs, Count]
     ),
-    {reply, {ok, Count}, persist(S1#st{src_dirs = Dirs1})};
-handle_call({add_dir, Dir0, Recurse}, _From, S = #st{src_dirs = Dirs0}) ->
+    {reply, {ok, Count}, persist(music_changed(S1#st{src_dirs = Dirs1}))};
+handle_call({add_dir, Dir0, Recurse}, _From, S0) ->
+    S = #st{src_dirs = Dirs0} = cancel_scan(S0),
     Dir = normalize_path(Dir0),
     case filelib:is_dir(Dir) of
         false ->
@@ -327,7 +329,7 @@ handle_call({add_dir, Dir0, Recurse}, _From, S = #st{src_dirs = Dirs0}) ->
                 "Added ERM media directory dir=~s recurse=~p tracks=~p",
                 [Dir, Recurse, Count]
             ),
-            {reply, {ok, Count}, persist(S1#st{src_dirs = Dirs1})}
+            {reply, {ok, Count}, persist(music_changed(S1#st{src_dirs = Dirs1}))}
     end;
 handle_call(_Req, _From, S) ->
     {reply, error, S}.
@@ -335,15 +337,268 @@ handle_call(_Req, _From, S) ->
 handle_cast(_Msg, S) ->
     {noreply, S}.
 
+handle_info(scan_tick, S) ->
+    {noreply, start_scan_if_idle(S)};
+handle_info({scan_tick, Ref}, S = #st{scan_timer = {_, Ref}}) ->
+    {noreply, start_scan_if_idle(S#st{scan_timer = undefined})};
+handle_info({scan_progress, Ref, Progress}, S = #st{scan = #{ref := Ref}}) ->
+    {noreply, S#st{scan_status = maps:merge(S#st.scan_status, Progress)}};
+handle_info({scan_complete, Ref, Result}, S = #st{scan = #{ref := Ref, mon := Mon}}) ->
+    erlang:demonitor(Mon, [flush]),
+    {noreply, finish_scan(Result, S)};
+handle_info({'DOWN', Mon, process, _Pid, Reason}, S = #st{scan = #{mon := Mon}}) ->
+    {noreply, finish_scan({error, {scan_failed, Reason}}, S)};
 handle_info(_Msg, S) ->
     {noreply, S}.
 
 terminate(_Reason, S) ->
+    _ = cancel_scan(S),
     _ = save_state(S),
     ok.
 
 code_change(_V, S, _Extra) ->
     {ok, S}.
+
+%%%===================================================================
+%%% Background library scanning
+%%%===================================================================
+
+%% All callers share one scan. Disk traversal and ffprobe run outside the
+%% playlist owner, so playback position and GTK status reads remain responsive.
+ensure_scan(From, _Force, S = #st{scan = Scan}) when is_map(Scan) ->
+    Waiters = [From | maps:get(waiters, Scan)],
+    Basis = {scan_source_dirs(S), probe_identity(os:find_executable("ffprobe"))},
+    case Basis =:= {maps:get(dirs, Scan), maps:get(probe, Scan)} of
+        true -> {noreply, S#st{scan = Scan#{waiters => Waiters}}};
+        false ->
+            %% Configuration changed while discovery was running. Existing
+            %% callers join the replacement scan rather than stale results.
+            exit(maps:get(pid, Scan), kill),
+            erlang:demonitor(maps:get(mon, Scan), [flush]),
+            S1 = start_scan(S#st{scan = undefined}),
+            {noreply, S1#st{scan = (S1#st.scan)#{waiters => Waiters}}}
+    end;
+ensure_scan(From, Force, S) ->
+    Dirs = scan_source_dirs(S),
+    Fresh = S#st.scan_last =/= undefined andalso S#st.scan_dirs =:= Dirs andalso
+        S#st.scan_probe =:= probe_identity(os:find_executable("ffprobe")) andalso
+        erlang:monotonic_time(millisecond) - S#st.scan_last < scan_interval(),
+    case not Force andalso Fresh of
+        true -> {reply, {ok, length(S#st.order)}, S};
+        false ->
+            S1 = start_scan(S),
+            Scan = S1#st.scan,
+            {noreply, S1#st{scan = Scan#{waiters => [From]}}}
+    end.
+
+start_scan_if_idle(S = #st{scan = undefined}) -> start_scan(S);
+start_scan_if_idle(S) -> S.
+
+start_scan(S0) ->
+    S = cancel_scan_timer(S0),
+    Parent = self(), Ref = make_ref(), Dirs = scan_source_dirs(S),
+    Existing = tracks_by_path(), Cache = S#st.scan_cache,
+    Probe = os:find_executable("ffprobe"),
+    Status = #{phase => scanning, source_dirs => Dirs, missing_dirs => [],
+               discovered => 0, processed => 0, probe_failures => 0,
+               ffprobe_available => Probe =/= false, last_error => undefined},
+    {Pid, Mon} = spawn_monitor(fun() ->
+        ParentMon = erlang:monitor(process, Parent),
+        Result = try scan_library(Parent, ParentMon, Ref, Dirs, Existing, Cache, Probe)
+                 catch Class:Reason -> {error, {scan_failed, Class, Reason}} end,
+        Parent ! {scan_complete, Ref, Result}
+    end),
+    %% terminate/2 is skipped on an untrappable supervisor kill. A small
+    %% guardian also cancels discovery in that case, including its probe owner.
+    spawn(fun() ->
+        OwnerMon = erlang:monitor(process, Parent),
+        WorkerMon = erlang:monitor(process, Pid),
+        receive
+            {'DOWN', OwnerMon, process, Parent, _} -> exit(Pid, kill);
+            {'DOWN', WorkerMon, process, Pid, _} -> ok
+        end
+    end),
+    S#st{scan = #{ref => Ref, pid => Pid, mon => Mon, waiters => [], dirs => Dirs, probe => probe_identity(Probe)},
+         scan_status = Status}.
+
+scan_source_dirs(#st{src_dirs = Stored}) ->
+    uniq_keep_order(normalize_dirs(Stored ++ default_dirs())).
+
+scan_interval() ->
+    case application:get_env(erm, playlist_scan_interval_ms, 60000) of
+        N when is_integer(N), N >= 1000 -> N;
+        _ -> 60000
+    end.
+
+schedule_scan(S0) ->
+    S = cancel_scan_timer(S0),
+    case application:get_env(erm, playlist_scan_interval_ms, 60000) of
+        false -> S;
+        _ ->
+            Ref = make_ref(),
+            Timer = erlang:send_after(scan_interval(), self(), {scan_tick, Ref}),
+            S#st{scan_timer = {Timer, Ref}}
+    end.
+
+cancel_scan_timer(S = #st{scan_timer = undefined}) -> S;
+cancel_scan_timer(S = #st{scan_timer = {Timer, _}}) ->
+    _ = erlang:cancel_timer(Timer), S#st{scan_timer = undefined}.
+
+cancel_scan(S0 = #st{scan = Scan}) ->
+    case Scan of
+        #{pid := Pid, mon := Mon, waiters := Waiters} ->
+            exit(Pid, kill), erlang:demonitor(Mon, [flush]),
+            lists:foreach(fun(From) -> gen_server:reply(From, {error, scan_cancelled}) end, Waiters);
+        undefined -> ok
+    end,
+    schedule_scan(S0#st{scan = undefined, scan_last = undefined,
+        scan_status = (S0#st.scan_status)#{phase => idle}}).
+
+scan_library(Parent, ParentMon, Ref, Dirs, Existing, Cache, Probe) ->
+    Available = [D || D <- Dirs, readable_directory(D)],
+    Missing = Dirs -- Available,
+    Scanned = uniq_keep_order(collect_dirs(Available, true)),
+    %% Discovery cannot distinguish a deleted track from an unreadable nested
+    %% directory or an offline mount. Keep existing queue entries; the DJ
+    %% validates file existence before matching and again before playback.
+    Preserved = maps:keys(Existing),
+    Paths = uniq_keep_order(Scanned ++ Preserved),
+    RootError = case {Dirs, Available} of
+        {[_ | _], []} -> {no_media_dirs_available, Dirs};
+        _ -> undefined
+    end,
+    Status = #{source_dirs => Dirs, missing_dirs => Missing,
+               discovered => length(Scanned), processed => 0, probe_failures => 0,
+               ffprobe_available => Probe =/= false, last_error => RootError},
+    Parent ! {scan_progress, Ref, Status},
+    ProbeIdentity = probe_identity(Probe),
+    {Rows, Cache1, Status1} = lists:foldl(fun(P, {Acc, C, St}) ->
+        receive {'DOWN', ParentMon, process, Parent, _} -> exit(normal) after 0 -> ok end,
+        {T, Entry, Error} = scan_track(P, maps:get(P, Existing, undefined),
+                                     maps:get(P, Cache, undefined), Probe, ProbeIdentity),
+        C1 = case Entry of undefined -> C; _ -> C#{P => Entry} end,
+        St1 = St#{processed => maps:get(processed, St) + 1,
+                  probe_failures => maps:get(probe_failures, St) + case Error of undefined -> 0; _ -> 1 end},
+        St2 = case {maps:get(last_error, St1), Error} of
+            {undefined, E} when E =/= undefined -> St1#{last_error => E};
+            _ -> St1
+        end,
+        Parent ! {scan_progress, Ref, St2},
+        {[T | Acc], C1, St2}
+    end, {[], #{}, Status}, Paths),
+    {ok, lists:reverse(Rows), Cache1, Status1}.
+
+readable_directory(Dir) ->
+    case file:list_dir(Dir) of {ok, _} -> true; _ -> false end.
+
+probe_identity(false) -> false;
+probe_identity(Path) -> {Path, scan_file_stamp(Path)}.
+scan_file_stamp(Path) ->
+    case file:read_file_info(Path, [{time, posix}]) of
+        {ok, #file_info{type = regular, mtime = Time, size = Size}} -> {Time, Size};
+        _ -> missing
+    end.
+
+scan_track(Path, Existing, Cached, Probe, ProbeIdentity) ->
+    T = case Existing of
+        #track{} -> Existing;
+        undefined -> #track{id = stable_id(Path), path = Path,
+            artist = fallback_artist(filename:dirname(Path)),
+            album = fallback_album(filename:dirname(Path)), directory = filename:dirname(Path)}
+    end,
+    Stamp = scan_file_stamp(Path),
+    Fingerprint = {metadata_v1, Stamp, ProbeIdentity},
+    case {has_uri_scheme(Path), Stamp, Cached =:= Fingerprint} of
+        {true, _, _} -> {T, undefined, undefined};
+        {_, missing, _} -> {T, undefined, undefined};
+        {_, _, true} -> {T, Fingerprint, undefined};
+        _ ->
+            case probe_metadata_result(Path, Probe) of
+                {ok, Tags} ->
+                    Dir = filename:dirname(Path), {Time, _} = Stamp,
+                    {T#track{title = maps:get(title, Tags, undefined),
+                        artist = maps:get(artist, Tags, fallback_artist(Dir)),
+                        album = maps:get(album, Tags, fallback_album(Dir)),
+                        genre = maps:get(genre, Tags, undefined),
+                        bpm = maps:get(bpm, Tags, undefined), directory = Dir, mtime = Time},
+                     Fingerprint, undefined};
+                {error, Reason} -> {T, undefined, Reason}
+            end
+    end.
+
+finish_scan({ok, Rows, Cache, Status}, S = #st{scan = Scan}) ->
+    Existing = tracks_by_path(),
+    Merged = [case maps:get(T#track.path, Existing, undefined) of
+        Old = #track{} -> T#track{id = Old#track.id, liked = Old#track.liked, cid = Old#track.cid};
+        undefined -> T
+    end || T <- Rows],
+    IdSet = maps:from_list([{T#track.id, true} || T <- Merged]),
+    OldOrder = [Id || Id <- S#st.order, maps:is_key(Id, IdSet)],
+    OldSet = maps:from_list([{Id, true} || Id <- OldOrder]),
+    Order0 = OldOrder ++ [T#track.id || T <- Merged, not maps:is_key(T#track.id, OldSet)],
+    ets:delete_all_objects(?TAB), ets:insert(?TAB, Merged),
+    {Mode, Order} = scanned_order(S, Order0),
+    S1 = S#st{order = Order, mode = Mode, cur = preserve_id_or_first(S#st.cur, Order),
+        previous = preserve_id_or_undefined(S#st.previous, Order),
+        src_dirs = maps:get(dirs, Scan), scan = undefined, scan_cache = Cache,
+        scan_dirs = maps:get(dirs, Scan), scan_probe = maps:get(probe, Scan), scan_last = erlang:monotonic_time(millisecond),
+        scan_status = Status#{phase => ready, tracks => length(Order)}},
+    Reply = case {Order, maps:get(last_error, Status)} of
+        {[], {no_media_dirs_available, _} = Error} -> {error, Error};
+        _ -> {ok, length(Order)}
+    end,
+    %% Even identical tags may now refer to an offline/deleted/restored file.
+    %% Advance availability freshness after each completed scan.
+    S2 = music_changed(S1),
+    reply_scan_waiters(Reply, Scan),
+    schedule_scan(persist(S2));
+finish_scan({error, Reason}, S = #st{scan = Scan}) ->
+    reply_scan_waiters({error, Reason}, Scan),
+    schedule_scan(S#st{scan = undefined, scan_last = undefined,
+        scan_status = (S#st.scan_status)#{phase => error, last_error => Reason}}).
+
+%% Only a brand-new queue adopts the configured startup ordering. Existing
+%% queues keep their order and current/previous positions during every refresh.
+scanned_order(#st{order = [], cur = undefined}, Ids) ->
+    Mode = normalize_load_mode(application:get_env(erm, media_playlist_mode, shuffle)),
+    case Mode of
+        shuffle -> {shuffle, reorder_ids(track, Ids)};
+        random -> {random, reorder_ids(track, Ids)};
+        latest -> {latest, reorder_ids(latest, Ids)};
+        {shuffle_by, Key} ->
+            case valid_random_key(Key) of
+                true -> {Mode, reorder_ids(Key, Ids)};
+                false -> {keep_order, Ids}
+            end;
+        _ -> {keep_order, Ids}
+    end;
+scanned_order(#st{mode = Mode}, Ids) -> {Mode, Ids}.
+
+reply_scan_waiters(Reply, Scan) ->
+    lists:foreach(fun(From) -> gen_server:reply(From, Reply) end, maps:get(waiters, Scan)).
+
+valid_scan_cache(Cache) when is_map(Cache) -> Cache;
+valid_scan_cache(_) -> #{}.
+
+%% Keep the revision outside #st so source reload does not change its tuple
+%% shape. Older running owners acquire the counter lazily on first mutation.
+music_token() ->
+    Revision = case get({?MODULE, music_revision}) of
+        N when is_integer(N), N >= 0 -> N;
+        _ -> 0
+    end,
+    {self(), Revision}.
+
+music_changed(S) ->
+    {_, Revision} = music_token(),
+    put({?MODULE, music_revision}, Revision + 1),
+    %% Notification is optional and asynchronous: playlist startup/mutations
+    %% never start the index service or depend on its code being installed.
+    case whereis(erm_music_index) of
+        undefined -> ok;
+        Pid -> Pid ! catalogue_changed
+    end,
+    S.
 
 %%%===================================================================
 %%% Position/progression helpers
@@ -646,27 +901,53 @@ new_track(Id, Path) ->
         album = maps:get(album, Tags, fallback_album(Dir)),
         genre = maps:get(genre, Tags, undefined),
         directory = Dir,
-        mtime = file_mtime(Path)
+        mtime = file_mtime(Path),
+        title = maps:get(title, Tags, undefined),
+        bpm = maps:get(bpm, Tags, undefined)
     }.
 
 refresh_track_file_fields(T = #track{path = Path}) ->
     Dir = filename:dirname(Path),
-    T#track{directory = Dir, mtime = file_mtime(Path)}.
+    Mtime = file_mtime(Path),
+    %% Rescanning upgrades older persisted rows and refreshes edited tags.
+    case not has_uri_scheme(Path) andalso
+         (T#track.mtime =/= Mtime orelse T#track.bpm =:= undefined orelse
+          T#track.title =:= undefined) of
+        true ->
+            Tags = probe_metadata(Path),
+            T#track{directory = Dir, mtime = Mtime,
+                    title = maps:get(title, Tags, T#track.title),
+                    artist = maps:get(artist, Tags, T#track.artist),
+                    album = maps:get(album, Tags, T#track.album),
+                    genre = maps:get(genre, Tags, T#track.genre),
+                    bpm = maps:get(bpm, Tags, undefined)};
+        false -> T#track{directory = Dir, mtime = Mtime}
+    end.
 
 probe_metadata(Path) ->
-    case os:find_executable("ffprobe") of
-        false ->
-            #{};
-        Ffprobe ->
-            Cmd = lists:flatten([
-                shell_quote(Ffprobe),
-                " -v error -show_entries ",
-                "format_tags=artist,album,genre:stream_tags=artist,album,genre ",
-                "-of default=noprint_wrappers=1 ",
-                shell_quote(Path),
-                " 2>/dev/null"
-            ]),
-            parse_ffprobe_tags(os:cmd(Cmd))
+    case probe_metadata_result(Path, os:find_executable("ffprobe")) of
+        {ok, Tags} -> Tags;
+        {error, _} -> #{}
+    end.
+
+probe_metadata_result(_Path, false) -> {error, ffprobe_not_found};
+probe_metadata_result(Path, _Ffprobe) ->
+    %% The shared runner owns and terminates the subprocess on timeout or when
+    %% this scan is cancelled. Paths remain literal argv entries.
+    Args = ["-v","quiet","-protocol_whitelist","file",
+            "-show_entries",
+            "format_tags=title,artist,album,genre,bpm,TBPM,tempo:stream_tags=title,artist,album,genre,bpm,TBPM,tempo",
+            "-of","default=noprint_wrappers=1","-i",to_text(Path)],
+    case media_scan:probe(Args, 65536) of
+        {ok, Output} ->
+            case unicode:characters_to_list(Output) of
+                Text when is_list(Text) -> {ok, parse_ffprobe_tags(Text)};
+                _ -> {error, ffprobe_invalid_output}
+            end;
+        {error, timeout} -> {error, ffprobe_timeout};
+        {error, output_limit} -> {error, ffprobe_output_limit};
+        {error, {exit_status, Status}} -> {error, {ffprobe_exit, Status}};
+        {error, Reason} -> {error, Reason}
     end.
 
 parse_ffprobe_tags(Text) ->
@@ -682,6 +963,11 @@ parse_tag_line(Line0, Acc) ->
                 {undefined, _, _} -> Acc;
                 {_, [], _} -> Acc;
                 {_, _, true} -> Acc;
+                {bpm, _, false} ->
+                    case erm_dj_match:parse_bpm(Value) of
+                        undefined -> Acc;
+                        BPM -> maps:put(bpm, BPM, Acc)
+                    end;
                 {_, _, false} -> maps:put(Key, Value, Acc)
             end;
         _ ->
@@ -700,6 +986,10 @@ normalize_tag_key(Key0) ->
         "artist" -> artist;
         "album" -> album;
         "genre" -> genre;
+        "title" -> title;
+        "bpm" -> bpm;
+        "tbpm" -> bpm;
+        "tempo" -> bpm;
         _ -> undefined
     end.
 
@@ -763,6 +1053,7 @@ save_state(S = #st{state_file = Path}) ->
         previous => S#st.previous,
         src_dirs => S#st.src_dirs,
         mode => S#st.mode,
+        scan_cache => S#st.scan_cache,
         tracks => [track_to_map(T) || T = #track{} <- ets:tab2list(?TAB)]
     },
     Bin = term_to_binary(Snapshot, [compressed]),
@@ -816,6 +1107,7 @@ restore_snapshot(Snapshot, S0) ->
                 cur = Cur,
                 previous = Previous,
                 src_dirs = normalize_dirs(maps:get(src_dirs, Snapshot, [])),
+                scan_cache = valid_scan_cache(maps:get(scan_cache, Snapshot, #{})),
                 mode = maps:get(mode, Snapshot, keep_order)
             }};
         false ->
@@ -832,7 +1124,9 @@ track_to_map(T) ->
         album => T#track.album,
         genre => T#track.genre,
         directory => T#track.directory,
-        mtime => T#track.mtime
+        mtime => T#track.mtime,
+        title => T#track.title,
+        bpm => T#track.bpm
     }.
 
 map_to_track(Map) when is_map(Map) ->
@@ -849,7 +1143,9 @@ map_to_track(Map) when is_map(Map) ->
                 album = maps:get(album, Map, undefined),
                 genre = maps:get(genre, Map, undefined),
                 directory = maps:get(directory, Map, filename:dirname(Path)),
-                mtime = maps:get(mtime, Map, file_mtime(Path))
+                mtime = maps:get(mtime, Map, file_mtime(Path)),
+                title = maps:get(title, Map, undefined),
+                bpm = erm_dj_match:parse_bpm(maps:get(bpm, Map, undefined))
             }};
         _ ->
             error
@@ -943,35 +1239,6 @@ valid_source_dirs(Dirs0) ->
     Dirs = uniq_keep_order(normalize_dirs(Dirs0)),
     [Dir || Dir <- Dirs, filelib:is_dir(Dir)].
 
-existing_paths_outside_dirs(Dirs) ->
-    [
-        Path
-     || #track{path = Path} <- ets:tab2list(?TAB),
-        is_media_ref(Path),
-        path_still_available(Path),
-        not path_under_any_dir(Path, Dirs)
-    ].
-
-path_still_available(Path) ->
-    has_uri_scheme(Path) orelse filelib:is_file(Path).
-
-path_under_any_dir(Path, Dirs) ->
-    lists:any(fun(Dir) -> path_under_dir(Path, Dir) end, Dirs).
-
-path_under_dir(Path0, Dir0) ->
-    Path = normalize_path(Path0),
-    Dir = normalize_path(Dir0),
-    Prefix = ensure_trailing_separator(Dir),
-    Path =:= Dir orelse lists:prefix(Prefix, Path).
-
-ensure_trailing_separator([]) ->
-    [$/];
-ensure_trailing_separator(Dir) ->
-    case lists:last(Dir) of
-        $/ -> Dir;
-        _ -> Dir ++ "/"
-    end.
-
 is_media_ref(Path0) ->
     Path = normalize_path(Path0),
     has_uri_scheme(Path) orelse is_media_file(Path).
@@ -1061,14 +1328,6 @@ uniq_keep_order(List) ->
         List
     ),
     lists:reverse(Out).
-
-shell_quote(Value) ->
-    Text = to_text(Value),
-    [$' | shell_quote_chars(Text)] ++ [$'].
-
-shell_quote_chars([]) -> [];
-shell_quote_chars([$' | Rest]) -> [$', $\\, $', $' | shell_quote_chars(Rest)];
-shell_quote_chars([Ch | Rest]) -> [Ch | shell_quote_chars(Rest)].
 
 to_text(Value) when is_binary(Value) -> unicode:characters_to_list(Value);
 to_text(Value) when is_atom(Value) -> atom_to_list(Value);

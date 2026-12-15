@@ -1,0 +1,125 @@
+@compiler >= 6
+
+include "String.aes"
+include "./core/IAEX141NFTReceiver.aes"
+
+// Immutable software-release provenance. The issuer vouches for the manifest;
+// this contract does not prove compilation, safety, or installation permission.
+contract ECAIReleaseNFT =
+    datatype event
+        = Transfer(address, address, int)
+        | Approval(address, address, int, string)
+        | ApprovalForAll(address, address, string)
+        | Mint(address, int)
+        | ReleaseMinted(bytes(32), bytes(32), int)
+    datatype metadata_type = URL | OBJECT_ID | MAP
+    datatype metadata = MetadataIdentifier(string) | MetadataMap(map(string, string))
+    record meta_info =
+        { name: string, symbol: string, base_url: option(string), metadata_type: metadata_type }
+    record receipt =
+        { token_id: int, release_hash: bytes(32), manifest_uri: string,
+          issuer: address, recipient: address, minted_height: int }
+    record state =
+        { minter: address, info: meta_info, receipts: map(bytes(32), receipt),
+          release_operations: map(bytes(32), bytes(32)), token_operations: map(int, bytes(32)),
+          owners: map(int, address), balances: map(address, int),
+          approvals: map(int, address), operators: map(address, map(address, bool)), supply: int }
+
+    entrypoint init(name: string, symbol: string, minter: address) =
+        require(String.length(name) > 0 && String.length(symbol) > 0, "EMPTY_NAME_OR_SYMBOL")
+        { minter = minter, info = {name = name, symbol = symbol, base_url = None, metadata_type = URL},
+          receipts = {}, release_operations = {}, token_operations = {}, owners = {},
+          balances = {}, approvals = {}, operators = {}, supply = 0 }
+
+    entrypoint protocol_version() : string = "ecai-release-nft/1"
+    entrypoint minter() : address = state.minter
+    entrypoint aex141_extensions() : list(string) = ["ecai_release_receipts_v1"]
+    entrypoint meta_info() : meta_info = state.info
+    entrypoint total_supply() : int = state.supply
+    entrypoint balance(account: address) : option(int) = Map.lookup(account, state.balances)
+    entrypoint owner(token_id: int) : option(address) = Map.lookup(token_id, state.owners)
+
+    entrypoint metadata(token_id: int) : option(metadata) =
+        switch(Map.lookup(token_id, state.token_operations))
+            None => None
+            Some(operation) => Some(MetadataIdentifier(state.receipts[operation].manifest_uri))
+
+    // Original issuer/recipient and digest remain immutable even after transfer.
+    entrypoint receipt_for_release(operation: bytes(32)) : option(int * bytes(32) * string * address * address * int * int) =
+        switch(Map.lookup(operation, state.receipts))
+            None => None
+            Some(r) => Some((r.token_id, r.release_hash, r.manifest_uri, r.issuer, r.recipient, r.minted_height, Chain.block_height))
+
+    stateful entrypoint mint_release(operation: bytes(32), release_hash: bytes(32), manifest_uri: string, to: address, data: option(string)) : int =
+        require(Call.caller == state.minter, "ONLY_MINTER")
+        require(String.length(manifest_uri) > 0 && String.length(manifest_uri) =< 2048, "INVALID_MANIFEST_URI")
+        switch(Map.lookup(operation, state.receipts))
+            Some(r) =>
+                require(r.release_hash == release_hash && r.manifest_uri == manifest_uri && r.recipient == to && r.issuer == Call.caller, "RELEASE_BINDING_CONFLICT")
+                r.token_id
+            None =>
+                // Prevent a second operation key from issuing another token for
+                // the same full digest under this release registry.
+                require(!Map.member(release_hash, state.release_operations), "RELEASE_ALREADY_REGISTERED")
+                let id = state.supply + 1
+                let r = {token_id = id, release_hash = release_hash, manifest_uri = manifest_uri,
+                         issuer = Call.caller, recipient = to, minted_height = Chain.block_height}
+                put(state{receipts[operation] = r, release_operations[release_hash] = operation,
+                          token_operations[id] = operation, owners[id] = to,
+                          balances[to = 0] @b = b + 1, supply = id})
+                require_receiver(None, to, id, data)
+                Chain.event(Mint(to, id))
+                Chain.event(ReleaseMinted(operation, release_hash, id))
+                id
+
+    stateful entrypoint transfer(to: address, token_id: int, data: option(string)) =
+        let from = require_authorized(token_id)
+        move_token(from, to, token_id)
+        require_receiver(Some(from), to, token_id, data)
+        Chain.event(Transfer(from, to, token_id))
+
+    stateful entrypoint transfer_to_contract(token_id: int) =
+        require(Address.is_contract(Call.caller), "CALLER_MUST_BE_A_CONTRACT")
+        let from = require_authorized(token_id)
+        move_token(from, Call.caller, token_id)
+        Chain.event(Transfer(from, Call.caller, token_id))
+
+    stateful entrypoint approve(approved: address, token_id: int, enabled: bool) =
+        let holder = require_owner(token_id)
+        require(Call.caller == holder || is_approved_for_all(holder, Call.caller), "ONLY_OWNER_OR_OPERATOR")
+        if(enabled)
+            put(state{approvals[token_id] = approved})
+        else
+            put(state{approvals = Map.delete(token_id, state.approvals)})
+        Chain.event(Approval(holder, approved, token_id, bool_string(enabled)))
+
+    stateful entrypoint approve_all(operator: address, enabled: bool) =
+        put(state{operators @ops = ops{[Call.caller = {}] @os = os{[operator] = enabled}}})
+        Chain.event(ApprovalForAll(Call.caller, operator, bool_string(enabled)))
+
+    entrypoint get_approved(token_id: int) : option(address) =
+        let _ = require_owner(token_id)
+        Map.lookup(token_id, state.approvals)
+    entrypoint is_approved(token_id: int, approved: address) : bool = get_approved(token_id) == Some(approved)
+    entrypoint is_approved_for_all(holder: address, operator: address) : bool =
+        Map.lookup_default(operator, Map.lookup_default(holder, state.operators, {}), false)
+
+    function require_owner(token_id: int) : address =
+        switch(owner(token_id))
+            None => abort("TOKEN_NOT_EXISTS")
+            Some(holder) => holder
+    function require_authorized(token_id: int) : address =
+        let holder = require_owner(token_id)
+        require(Call.caller == holder || is_approved(token_id, Call.caller) || is_approved_for_all(holder, Call.caller), "ONLY_OWNER_APPROVED_OR_OPERATOR")
+        holder
+    stateful function move_token(from: address, to: address, token_id: int) =
+        require(from != to, "SENDER_MUST_NOT_BE_RECEIVER")
+        put(state{approvals = Map.delete(token_id, state.approvals),
+                  balances[from] @b = b - 1, balances[to = 0] @b = b + 1, owners[token_id] = to})
+    function require_receiver(from: option(address), to: address, token_id: int, data: option(string)) =
+        if(Address.is_contract(to))
+            let receiver = Address.to_contract(to)
+            switch(receiver.on_aex141_received(from, token_id, data, protected = true) : option(bool))
+                Some(true) => ()
+                _ => abort("SAFE_TRANSFER_FAILED")
+    function bool_string(v: bool) : string = if(v) "true" else "false"

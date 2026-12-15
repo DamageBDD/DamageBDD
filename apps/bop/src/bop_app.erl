@@ -61,8 +61,6 @@ start_phase(start_trails_http, _StartType, []) ->
     ?LOG_INFO("Started cowboy.").
 
 stop(_State) ->
-    ok = cowboy:stop_listener(http),
-    application:stop(gun),
-    ok.
+    cowboy:stop_listener(http_bop).
 
 %% internal functions

@@ -51,16 +51,15 @@ handle_call({select_session, Id0}, _From, S = #state{phase = idle}) ->
 handle_call(login, _From, S = #state{phase = idle, user = U, session = Session}) when
     is_binary(U), is_binary(Session)
 ->
-    case start_helper(U, Session) of
-        {ok, Port} ->
-            {reply, {ok, authenticating}, S#state{
-                phase = authenticating,
-                port = Port,
-                started_at = erlang:monotonic_time(millisecond),
-                last_error = undefined
-            }};
-        Error ->
-            {reply, Error, S#state{last_error = sanitize(Error)}}
+    case erm_dm_switch:greeter_action(U) of
+        new_login -> authenticate(U, Session, S);
+        resumed ->
+            %% greetd still owns this greeter. Do not enter accepted or exit:
+            %% the other desktop's locker handles the returning user.
+            {reply, {ok, resumed}, S#state{user = undefined, last_error = undefined}};
+        {error, Reason} ->
+            Error = {switch_session, Reason},
+            {reply, {error, Error}, S#state{last_error = Error}}
     end;
 handle_call(login, _From, S = #state{phase = idle}) ->
     {reply, {error, selection_incomplete}, S};
@@ -73,6 +72,19 @@ handle_call(cancel, _From, S) ->
 handle_call(_, _, S) ->
     {reply, {error, unsupported_call}, S}.
 
+authenticate(User, Session, S) ->
+    case start_helper(User, Session) of
+        {ok, Port} ->
+            {reply, {ok, authenticating}, S#state{
+                phase = authenticating,
+                port = Port,
+                started_at = erlang:monotonic_time(millisecond),
+                last_error = undefined
+            }};
+        Error ->
+            {reply, Error, S#state{last_error = sanitize(Error)}}
+    end.
+
 handle_cast(_, S) -> {noreply, S}.
 
 handle_info({Port, {data, {eol, Data}}}, S = #state{port = Port}) ->
@@ -84,16 +96,15 @@ handle_info({Port, {data, {noeol, _Data}}}, S = #state{port = Port}) ->
 handle_info({Port, {exit_status, Status}}, S = #state{port = Port, phase = Phase}) ->
     case {Status, Phase} of
         {0, accepted} -> {noreply, S#state{port = undefined}};
-        {_, cancelling} -> {noreply, S#state{phase = idle, port = undefined, last_error = undefined}};
-        {_, failed} -> {noreply, S#state{phase = idle, port = undefined}};
-        {0, _} -> {noreply, S#state{phase = idle, port = undefined}};
-        _ -> {noreply, S#state{phase = idle, port = undefined, last_error = {helper_exit, Status}}}
+        {_, cancelling} -> {noreply, finish_attempt(cancelled, undefined, S)};
+        {_, failed} -> {noreply, finish_attempt(S#state.last_error, S#state.last_error, S)};
+        _ -> {noreply, finish_attempt(interrupted, {helper_exit, Status}, S)}
     end;
 handle_info({'EXIT', Port, Reason}, S = #state{port = Port}) ->
-    {noreply, S#state{phase = idle, port = undefined, last_error = sanitize(Reason)}};
+    {noreply, finish_attempt(interrupted, sanitize(Reason), S)};
 handle_info({cancel_timeout, Port}, S = #state{port = Port, phase = Phase}) when Phase =/= accepted ->
     _ = erm_dm_ops:stop_port(Port),
-    {noreply, S#state{phase = idle, port = undefined, last_error = cancellation_timeout}};
+    {noreply, finish_attempt(cancelled, cancellation_timeout, S)};
 handle_info(stop_greeter, S = #state{phase = accepted}) ->
     case erm_dm_config:get(exit_on_accept, true) of
         true ->
@@ -166,8 +177,7 @@ helper_event(_Unknown, S) ->
     S.
 
 request_cancel(S = #state{port = undefined}) ->
-    publish(cancelled),
-    S#state{phase = idle};
+    finish_attempt(cancelled, undefined, S);
 request_cancel(S = #state{port = Port, phase = cancelling}) ->
     %% An existing request already has its own bounded fallback timer.
     S#state{port = Port};
@@ -176,6 +186,12 @@ request_cancel(S = #state{port = Port}) ->
     erlang:send_after(1500, self(), {cancel_timeout, Port}),
     S#state{phase = cancelling};
 request_cancel(S) -> S.
+
+%% Retry becomes available only after the helper has actually relinquished
+%% its greetd conversation. Also notify the chooser on silent helper exits.
+finish_attempt(Result, LastError, S) ->
+    publish({idle, Result}),
+    S#state{phase = idle, port = undefined, last_error = LastError}.
 
 send_cancel(Port) ->
     _ =

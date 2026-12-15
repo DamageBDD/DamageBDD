@@ -1,5 +1,29 @@
 -module(gtkgs).
--export([server/0, create_tree/2, config/2]).
+-export([server/0, create_tree/2, config/2, read/2, motion/3, set_stylesheet/2]).
+
 server() -> fake.
-create_tree(fake, _Tree) -> {ok, [fake_window]}.
-config(_Name, _Options) -> ok.
+set_stylesheet(erm_dm, Css) when is_binary(Css) -> ok.
+
+%% The UI owns the table. Test callers can inspect the projected widget state,
+%% and stopping the UI removes its registry, as in the real GtkGS server.
+create_tree(fake, Tree) ->
+    ets:new(?MODULE, [named_table, protected]),
+    lists:foreach(fun register_node/1, Tree),
+    {ok, [fake_window]}.
+
+register_node({Type, Name, Options}) ->
+    register_node({Type, Name, Options, []});
+register_node({_Type, Name, Options, Children}) ->
+    true = ets:insert_new(?MODULE, {Name, maps:from_list(Options)}),
+    lists:foreach(fun register_node/1, Children).
+
+config(Name, Change) when is_tuple(Change) -> config(Name, [Change]);
+config(Name, Changes) ->
+    Existing = ets:lookup_element(?MODULE, Name, 2),
+    true = ets:insert(?MODULE, {Name, maps:merge(Existing, maps:from_list(Changes))}),
+    ok.
+
+motion(Name, Action, Payload) -> config(Name, [{last_motion, {Action, Payload}}]).
+
+read(Name, Option) ->
+    maps:get(Option, ets:lookup_element(?MODULE, Name, 2), undefined).

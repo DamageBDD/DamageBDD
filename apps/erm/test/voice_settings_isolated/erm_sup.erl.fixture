@@ -1,0 +1,9 @@
+-module(erm_sup).
+-export([apply_voice_settings/2]).
+apply_voice_settings(_,_) ->
+    case application:get_env(erm,fixture_voice_apply) of
+        {ok,Test} ->
+            Test ! {handover,self()},
+            receive release -> ok after 3000 -> {error,fixture_timeout} end;
+        undefined -> {error,fixture_cannot_start}
+    end.

@@ -1,0 +1,15 @@
+%% Install root-owned, not writable by damage or damage-build.
+%% Pin actual platform from the dedicated builder's OTP, not the live node.
+#{identity => <<"damage-build@threadripper0">>,
+  spool => <<"/var/lib/damage-autonomy/builds">>,
+  git => <<"/usr/bin/git">>,
+  rebar3 => <<"/opt/damage-toolchain/bin/rebar3">>,
+  tar => <<"/usr/bin/tar">>,
+  profile => <<"prod">>,
+  release_dir => <<"_build/prod/rel/damage">>,
+  timeout_ms => 1700000,
+  env => [{"PATH", "/opt/damage-toolchain/bin:/usr/bin:/bin"},
+          {"HOME", "/var/lib/damage-autonomy/build-home"},
+          {"REBAR_CACHE_DIR", "/opt/damage-toolchain/rebar-cache"}],
+  platform => #{os => <<"linux">>, arch => <<"x86_64-pc-linux-gnu">>,
+                otp => <<"28">>, nif_abi => <<"2.17">>}}.

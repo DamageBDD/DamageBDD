@@ -49,6 +49,7 @@ error_summary({signed_transaction_failed, Reason}, N) when N < 8 -> error_summar
 error_summary(operation_deadline, _) -> #{error => <<"operation_deadline_exceeded">>};
 error_summary(worker_interrupted, _) -> #{error => <<"worker_interrupted">>};
 error_summary(feature_required, _) -> #{error => <<"feature_required">>};
+error_summary(no_scheduled_occurrences, _) -> #{error => <<"no_scheduled_occurrences">>};
 error_summary(schedule_v2_contract_not_configured, _) -> #{error => <<"schedule_v2_contract_not_configured">>};
 error_summary({invalid_cron, _}, _) -> #{error => <<"invalid_cron">>};
 error_summary({invalid_lock_amount, _}, _) -> #{error => <<"invalid_lock_amount">>};

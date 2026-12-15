@@ -11,8 +11,8 @@ APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
-HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/session-menu", "bin/term.sh",
-                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/x11-env")
+HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
+                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env")
 
 
 class LauncherTests(unittest.TestCase):
@@ -89,6 +89,22 @@ class LauncherTests(unittest.TestCase):
                 p = self.run_launcher(*args)
                 self.assertEqual(p.returncode, 64)
                 self.assertEqual(p.stdout, "")
+
+    def test_switch_commands_use_the_bundled_cli_without_starting_a_desktop(self):
+        for args in (("switch-targets",), ("switch-user",), ("switch-user", "c8")):
+            with self.subTest(args=args):
+                p = self.run_launcher(*args)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                invocation = p.stdout.splitlines()
+                self.assertEqual(invocation[invocation.index("-run"):],
+                                 ["-run", "erm_dm_switch", "cli", *args])
+        self.assertFalse((self.root / "owner.log").exists())
+
+    def test_switch_commands_reject_runtime_options_and_extra_arguments(self):
+        for args in (("switch-user", "-eval"), ("switch-user", "self"),
+                     ("switch-user", "c8", "c1"), ("switch-targets", "c8")):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_launcher(*args).returncode, 64)
 
     def test_public_and_symlink_runtime_rejected(self):
         runtime = self.root / "runtime/erm-dm"
@@ -192,8 +208,9 @@ class StagingTests(unittest.TestCase):
                         dirs_exist_ok=True)
         shutil.copy2(APP / "priv/bin/erm_tmux_server",
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
-        for name in ("erm_desktop", "erm_dm_sup", "erm_dm_session_host", "erm_tmux", "tmux_py",
-                     "erm_mpv", "erm_mpv_proc", "erm_mpv_service"):
+        for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
+                     "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
+                     "erm_cli", "erm_cli_server", "erm_cli_apps"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
         self.make_clean_boot()
@@ -329,8 +346,11 @@ class StagingTests(unittest.TestCase):
         self.assertIn("kernel", cleaned)
         self.assertTrue(os.access(self.release / "bin/erm-desktop", os.X_OK))
         self.assertTrue((self.release / "share/erm-desktop/erm_session").is_file())
-        for name in ("erm-setup", "erm-login-manager", "erm-session", "erm-session-ready", "erm-session-menu"):
+        for name in ("erm", "erm-shell", "erm-setup", "erm-login-manager", "erm-session", "erm-session-ready", "erm-session-menu"):
             self.assertTrue(os.access(self.release / "bin" / name, os.X_OK), name)
+        self.assertEqual(os.readlink(self.release / "bin/erm-shell"), "erm")
+        self.assertEqual((self.release / "bin/erm").read_bytes(),
+                         (APP / "packaging/userspace/erm").read_bytes())
         self.assertEqual((self.release / "bin/erm-session-menu").read_bytes(),
                          (self.herbst / "bin/session-menu").read_bytes())
         for name in ("erm-autostart.desktop", "erm-herbstluftwm.desktop"):
@@ -342,6 +362,7 @@ class StagingTests(unittest.TestCase):
         self.assertEqual((self.release / "postinst.d/40-erm-setup.sh").read_bytes(),
                          (self.release / "share/erm-desktop/postinst.d/40-erm-setup.sh").read_bytes())
         self.assertTrue((self.release / "share/erm-user/shell-and-media.md").is_file())
+        self.assertTrue((self.release / "share/erm-user/cli.md").is_file())
 
     def test_runtime_and_console_transport_must_be_bundled(self):
         for tool in ("beam.smp", "run_erl", "to_erl"):
@@ -430,6 +451,32 @@ class StagingTests(unittest.TestCase):
         p = self.stage()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("erm_mpv_service.beam", p.stderr)
+
+    def test_all_cli_modules_must_be_staged(self):
+        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps"):
+            with self.subTest(module=module):
+                beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
+                beam.unlink()
+                try:
+                    p = self.stage()
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(module + ".beam", p.stderr)
+                    self.assertFalse((self.release / "bin/erm").exists())
+                finally:
+                    beam.touch()
+
+    def test_repeated_staging_keeps_relative_shell_alias(self):
+        for _ in range(2):
+            p = self.stage()
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(os.readlink(self.release / "bin/erm-shell"), "erm")
+
+    def test_staging_rejects_conflicting_shell_alias(self):
+        (self.release / "bin/erm-shell").write_text("another command")
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("conflicting_command_alias", p.stderr)
+        self.assertEqual((self.release / "bin/erm-shell").read_text(), "another command")
 
     def test_dependency_files_without_embedded_preload_fail(self):
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[]}.\n')

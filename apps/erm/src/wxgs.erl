@@ -302,7 +302,7 @@ handle_info(_Info, State) ->
 terminate(_Reason, State0) ->
     Ids = maps:keys(State0#state.objects),
     _ = lists:foldl(fun do_destroy/2, State0, Ids),
-    erm_otp_compat:catch_value(fun() -> wx:destroy() end),
+    erm_otp_compat:catch_value(fun() -> erm_otp_compat:destroy_wx() end),
     ok.
 
 code_change(_OldVsn, State, _Extra) ->

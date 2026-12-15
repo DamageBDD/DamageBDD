@@ -14,6 +14,7 @@
 -include_lib("kernel/include/file.hrl").
 
 -export([
+    ntfy_view/0, ntfy_save/2, ntfy_applied/1,
     start_link/0,
     bootstrap/0,
     reload/0,
@@ -66,6 +67,10 @@ bootstrap_snapshot() ->
             ?LOG_WARNING("Settings bootstrap skipped: ~p", [BootstrapWhy]),
             ok
     end.
+
+ntfy_view() -> gen_server:call(?MODULE, ntfy_view, 5000).
+ntfy_save(Action, Version) -> gen_server:call(?MODULE, {ntfy_save,Action,Version}, 30000).
+ntfy_applied(Version) -> gen_server:call(?MODULE, {ntfy_applied,Version}, 5000).
 
 reload() -> gen_server:call(?MODULE, reload, 30000).
 status() -> gen_server:call(?MODULE, status, 5000).
@@ -134,6 +139,21 @@ init([]) ->
     schedule(Poll),
     {ok, S1}.
 
+handle_call(ntfy_view, _From, S) ->
+    {reply, ntfy_view_state(S), S};
+handle_call({ntfy_save,Action,Version}, _From, S) ->
+    {Reply,S1} = mutate(ntfy, damage, Action, Version, S),
+    {reply,Reply,S1};
+handle_call({ntfy_applied,Version}, _From, S) ->
+    %% Acknowledge only this exact version and the ntfy-only generation.
+    Same = try damage_ntfy_config:desired() =:= damage_ntfy_config:get()
+           catch _:_ -> false end,
+    case Version =:= maps:get(version,S) andalso Same of
+        true ->
+            S1 = S#{pending := ordsets:del_element(<<"damage.ntfy">>,maps:get(pending,S))},
+            {reply,ok,S1};
+        false -> {reply,{error,configuration_changed},S}
+    end;
 handle_call(status, _From, S) ->
     {reply, {ok, status_map(S)}, S};
 handle_call({get, App0}, _From, S) ->
@@ -333,6 +353,22 @@ mutate_valid(Action, App, Payload, Version, S) ->
             {{error, Reason}, S}
     end.
 
+mutate_current(ntfy, damage, Action, S, Snap) ->
+    Base = ntfy_effective(Snap),
+    case damage_ntfy_config:change(Action,Base) of
+        {ok,Props,Extra} ->
+            Overlay0 = maps:get(overlay,Snap),
+            Damage = maps:get(damage,Overlay0),
+            Overlay = Overlay0#{damage := Damage#{ntfy => Props}},
+            case persist_and_reload(Overlay,S) of
+                {{ok,Result},S1} ->
+                    %% Private controller handoff, not an HTTP response. Apply
+                    %% exactly the committed snapshot even if app env changes.
+                    {{ok,(maps:merge(Result,Extra))#{ntfy_options => Props}},S1};
+                Failure -> Failure
+            end;
+        Error -> {Error,S}
+    end;
 mutate_current(save, App, Changes, S, Snap) ->
     case damage_settings_schema:decode_changes(App, Changes) of
         {ok, []} ->
@@ -390,6 +426,17 @@ persist_and_reload(Overlay, S) ->
         {error, Reason} ->
             {{error, Reason}, S}
     end.
+
+ntfy_effective(Snap) ->
+    maps:get(ntfy,maps:get(damage,maps:get(effective,Snap)),
+        application:get_env(damage,ntfy,[])).
+ntfy_view_state(#{snapshot := undefined}) -> {error,configuration_not_loaded};
+ntfy_view_state(S) ->
+    try
+        View = damage_ntfy_config:public(ntfy_effective(maps:get(snapshot,S))),
+        {ok,View#{version => maps:get(version,S),
+                  config_file => to_binary(maps:get(overlay_path,S))}}
+    catch _:_ -> {error,invalid_ntfy_configuration} end.
 
 app_view(_App, #{snapshot := undefined} = S) ->
     {error, {configuration_not_loaded, maps:get(last_error, S)}};
@@ -812,9 +859,9 @@ overlay_body(Overlay) ->
      || App <- damage_settings_schema:apps(),
         map_size(maps:get(App, Overlay)) > 0
     ],
-    iolist_to_binary(
+    unicode:characters_to_binary(
         io_lib:format(
-            "%% DamageBDD managed node settings (XDG damage.config). No secrets.\n~tp.\n",
+            "%% coding: utf-8\n%% DamageBDD managed node settings (XDG damage.config). Keep private.\n~tp.\n",
             [Contents]
         )
     ).

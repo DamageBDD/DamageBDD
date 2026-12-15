@@ -42,7 +42,7 @@
 ]).
 
 -ifdef(TEST).
--export([direct_mpv_call/3, cached_audio_command/2, encode_mpv_named_command/2]).
+-export([direct_mpv_call/3, cached_audio_command/2, encode_mpv_named_command/2, socket_status/2]).
 -endif.
 
 -define(DEFAULT_IPC_PATH, "/tmp/mpv.sock").
@@ -103,14 +103,20 @@ command(Function, Args, Timeout) when
     is_list(Args),
     Timeout =:= infinity
 ->
-    call_or_start({command, Function, Args, Timeout}, infinity);
+    call_or_start(command_request(Function, Args, Timeout), infinity);
 command(Function, Args, Timeout) when
     is_atom(Function),
     is_list(Args),
     is_integer(Timeout),
     Timeout >= 0
 ->
-    call_or_start({command, Function, Args, Timeout}, Timeout + 7000).
+    call_or_start(command_request(Function, Args, Timeout), Timeout + 7000).
+
+command_request(Function, Args, Timeout) ->
+    case get(erm_dj_job_ref) of
+        undefined -> {command, Function, Args, Timeout};
+        Ref -> {dj_command, Ref, Function, Args, Timeout}
+    end.
 
 %% gen_server
 
@@ -131,6 +137,16 @@ handle_call({ensure_started, Path}, _From, S0) ->
             {reply, ok, S1};
         {error, Reason, S1} ->
             {reply, {error, Reason}, S1#st{last_error = Reason}}
+    end;
+handle_call({dj_command, Ref, Function, Args, Timeout}, From, S0) ->
+    %% A command may have waited behind another MPV request after its DJ
+    %% worker was canceled. Check ownership again at the actual owner boundary.
+    case dj_permitted(Ref) of
+        false -> {reply, {error, cancelled}, S0};
+        true ->
+            put(erm_dj_command_ref, Ref),
+            try handle_call({command, Function, Args, Timeout}, From, S0)
+            after erase(erm_dj_command_ref) end
     end;
 handle_call({command, Function, Args, Timeout}, _From, S0) ->
     case ensure_mpv(S0#st.path, S0) of
@@ -489,6 +505,8 @@ hidden_mpv_command(Mpv, Path) ->
         Mpv,
         "--idle=yes",
         "--keep-open=yes",
+        "--prefetch-playlist=yes",
+        "--gapless-audio=weak",
         "--force-window=no",
         "--no-video",
         "--audio-display=no",
@@ -628,12 +646,14 @@ force_detached_mpv_stop(OsPid, Path) when is_integer(OsPid) ->
     end.
 
 bounded_mpv_call(Function, Args, infinity, Path) ->
-    safe_mpv_call(Function, Args, Path);
+    permitted_mpv_call(get(erm_dj_command_ref), Function, Args, Path);
 bounded_mpv_call(Function, Args, Timeout, Path) when is_integer(Timeout), Timeout >= 0 ->
     Parent = self(),
     Ref = make_ref(),
+    DjRef = get(erm_dj_command_ref),
     {Worker, MonitorRef} = spawn_monitor(fun() ->
-        Parent ! {Ref, safe_mpv_call(Function, Args, Path)}
+        put(erm_dj_command_ref, DjRef),
+        Parent ! {Ref, permitted_mpv_call(DjRef, Function, Args, Path)}
     end),
     receive
         {Ref, Result} ->
@@ -646,6 +666,15 @@ bounded_mpv_call(Function, Args, Timeout, Path) when is_integer(Timeout), Timeou
         _ = erlang:demonitor(MonitorRef, [flush]),
         {error, {mpv_command_timeout, Function, Timeout}}
     end.
+
+permitted_mpv_call(DjRef, Function, Args, Path) ->
+    case dj_permitted(DjRef) of
+        true -> safe_mpv_call(Function, Args, Path);
+        false -> {error, cancelled}
+    end.
+dj_permitted(undefined) -> true;
+dj_permitted(Ref) ->
+    try erm_dj_session:permit(Ref) catch _:_ -> false end.
 
 safe_mpv_call(Function, Args, Path) ->
     case direct_mpv_call(Function, Args, Path) of
@@ -668,6 +697,33 @@ direct_mpv_call(load_cached_audio, [File, Format], Path) ->
         {ok, Command} -> send_mpv_named_command(Path, Command);
         Error -> Error
     end;
+direct_mpv_call(stage_file, [Current, File, Format], Path) when is_integer(Current) ->
+    case staged_audio_command(File, Format) of
+        {ok, Command} ->
+            with_playlist(Path, fun(Sock, Playlist) ->
+                case lists:reverse(Playlist) of
+                    [#{<<"id">> := Current, <<"current">> := true} | _] ->
+                        append_audio(Sock, Current, Command);
+                    _ -> {error, playback_changed}
+                end
+            end);
+        Error -> Error
+    end;
+direct_mpv_call(discard_next, [Id, File], Path) when is_integer(Id), (is_binary(File) orelse is_list(File)) ->
+    with_playlist(Path, fun(Sock, Playlist) ->
+        discard_entry(Sock, Id, unicode:characters_to_binary(File), Playlist)
+    end);
+direct_mpv_call(advance_next, [Current, Next], Path) when is_integer(Current), is_integer(Next), Current =/= Next ->
+    with_playlist(Path, fun(Sock, Playlist) ->
+        case {entry_position(Current, Playlist, 0), entry_position(Next, Playlist, 0)} of
+            {_, {_, #{<<"current">> := true}}} -> {ok, ok};
+            {{Index, #{<<"current">> := true}}, {NextIndex, _}} when NextIndex =:= Index + 1 ->
+                %% An explicit index also selects the right track if EOF occurs
+                %% just after this snapshot. playlist-next could skip it twice.
+                select_adjacent(Sock, Current, Index, Next, NextIndex);
+            _ -> {error, playback_changed}
+        end
+    end);
 direct_mpv_call(load_file, [File], Path) ->
     send_mpv_command(Path, [<<"loadfile">>, File, <<"replace">>]);
 direct_mpv_call(load_list, [File], Path) ->
@@ -707,6 +763,104 @@ direct_mpv_call(seek_percent, [Percent0], Path) when is_integer(Percent0); is_fl
     send_mpv_command(Path, [<<"seek">>, Percent, <<"absolute-percent">>]);
 direct_mpv_call(_Function, _Args, _Path) ->
     unsupported.
+
+%% The snapshot and mutation share a connection. Playlist IDs belong to a
+%% single mpv process and can be reused after a player restart.
+with_playlist(Path, Fun) ->
+    with_ipc_socket(normalize_path(Path), fun(Sock) ->
+        read_playlist(Sock, fun(Playlist) -> Fun(Sock, Playlist) end)
+    end).
+
+read_playlist(Sock, Fun) ->
+    case playlist_command(Sock, [<<"get_property">>, <<"playlist">>]) of
+        {ok, {ok, Playlist}} when is_list(Playlist) -> Fun(Playlist);
+        {ok, _} -> {error, invalid_playlist};
+        Error -> Error
+    end.
+
+playlist_command(Sock, Command) ->
+    Id = erlang:unique_integer([positive, monotonic]),
+    Payload = encode_mpv_named_command(Command, Id),
+    socket_request(Sock, Payload, Id, ?IPC_REPLY_TIMEOUT_MS).
+
+discard_entry(Sock, Id, File, Playlist) ->
+    case entry_position(Id, Playlist, 0) of
+        {_, #{<<"current">> := true}} -> {ok, ok};
+        {_, #{<<"playing">> := true}} -> {ok, ok};
+        %% mpv only accepts an index for removal. Validate the ID, file and
+        %% both activity flags on this socket immediately before dispatch.
+        {Index, #{<<"filename">> := File}} -> playlist_command(Sock, [<<"playlist-remove">>, Index]);
+        _ -> {ok, ok}
+    end.
+
+select_adjacent(Sock, Current, Index, Next, NextIndex) ->
+    %% mpv can reach EOF independently of the owner process. Expand the
+    %% property name at command execution so a reordered queue or a completed
+    %% transition cannot restart the playing file. Only integers enter it.
+    Guard = iolist_to_binary(io_lib:format(
+        "${?playlist/~B/current==yes:${?playlist/~B/id==~B:${?playlist/~B/id==~B:playlist-pos}}}",
+        [Index, Index, Current, NextIndex, Next])),
+    case playlist_command(Sock, [<<"expand-properties">>, <<"set">>, Guard, integer_to_binary(NextIndex)]) of
+        {ok, ok} = Ok -> Ok;
+        {error, {mpv_error, _, _}} ->
+            read_playlist(Sock, fun(Entries) ->
+                case entry_position(Next, Entries, 0) of
+                    {_, #{<<"current">> := true}} -> {ok, ok};
+                    _ -> {error, playback_changed}
+                end
+            end);
+        Error -> Error
+    end.
+
+entry_position(Id, [#{<<"id">> := Id} = Entry | _], Index) -> {Index, Entry};
+entry_position(Id, [_ | Rest], Index) -> entry_position(Id, Rest, Index + 1);
+entry_position(_, [], _) -> missing.
+
+staged_audio_command(File, local) when is_binary(File); is_list(File) ->
+    case filename:pathtype(File) of
+        absolute -> {ok, #{<<"name">> => <<"loadfile">>, <<"url">> => unicode:characters_to_binary(File),
+                           <<"flags">> => <<"append">>}};
+        _ -> {error, invalid_local_audio}
+    end;
+staged_audio_command(File, Format) ->
+    case cached_audio_command(File, Format) of
+        {ok, Command} -> {ok, Command#{<<"flags">> => <<"append">>}};
+        Error -> Error
+    end.
+
+append_audio(Sock, Current, Command) ->
+    case dj_permitted(get(erm_dj_command_ref)) of
+        false -> {error, cancelled};
+        true ->
+            case playlist_command(Sock, Command) of
+                {ok, {ok, #{<<"playlist_entry_id">> := Id}}} when is_integer(Id) ->
+                    stage_result(Sock, Id, maps:get(<<"url">>, Command));
+                {ok, ok} ->
+                    %% Older players acknowledge loadfile without returning an
+                    %% entry ID. Verify the new path immediately after its anchor.
+                    File = maps:get(<<"url">>, Command),
+                    read_playlist(Sock, fun(Playlist) ->
+                        case lists:reverse(Playlist) of
+                            [#{<<"id">> := Id, <<"filename">> := File}, #{<<"id">> := Current} | _]
+                              when is_integer(Id), Id =/= Current -> stage_result(Sock, Id, File);
+                            _ -> {error, playback_changed}
+                        end
+                    end);
+                {ok, _} -> {error, invalid_playlist};
+                Error -> Error
+            end
+    end.
+
+stage_result(Sock, Id, File) ->
+    case dj_permitted(get(erm_dj_command_ref)) of
+        %% A surviving MPV may have been launched with a different default.
+        %% Bare append still works if its build lacks proactive demux prefetch.
+        true -> playlist_command(Sock, [<<"set_property">>, <<"prefetch-playlist">>, true]);
+        false -> read_playlist(Sock, fun(Playlist) -> discard_entry(Sock, Id, File, Playlist) end)
+    end,
+    %% Always return the ID once known. The session also cleans up late
+    %% successes if ownership changes after this last permit check.
+    {ok, {ok, Id}}.
 
 cached_audio_command(File0, Format) when is_binary(Format) ->
     File = normalize_path(File0),
@@ -753,22 +907,28 @@ connect_socket(Path) ->
     end.
 
 send_ipc_request(Path, Payload0, RequestId, RecvTimeout) ->
-    Payload = iolist_to_binary(Payload0),
+    with_ipc_socket(Path, fun(Sock) ->
+        case socket_request(Sock, Payload0, RequestId, RecvTimeout) of
+            {error, {mpv_ipc_send_failed, Reason}} -> {error, {mpv_ipc_send_failed, Path, Reason}};
+            Result -> Result
+        end
+    end).
+
+with_ipc_socket(Path, Fun) ->
     try gen_tcp:connect({local, Path}, 0, [binary, {active, false}], 1000) of
         {ok, Sock} ->
-            try
-                case gen_tcp:send(Sock, Payload) of
-                    ok -> recv_request_reply(Sock, RequestId, RecvTimeout, <<>>, 0);
-                    {error, SendReason} -> {error, {mpv_ipc_send_failed, Path, SendReason}}
-                end
-            after
-                gen_tcp:close(Sock)
-            end;
+            try Fun(Sock) after gen_tcp:close(Sock) end;
         {error, ConnectReason} ->
             {error, {mpv_ipc_connect_failed, Path, ConnectReason}}
     catch
         Class:CatchReason:Stacktrace ->
             {error, {exception, Class, CatchReason, Stacktrace}}
+    end.
+
+socket_request(Sock, Payload, RequestId, RecvTimeout) ->
+    case gen_tcp:send(Sock, Payload) of
+        ok -> recv_request_reply(Sock, RequestId, RecvTimeout, <<>>, 0);
+        {error, Reason} -> {error, {mpv_ipc_send_failed, Reason}}
     end.
 
 recv_request_reply(_Sock, RequestId, _Timeout, _Acc, Bytes) when Bytes > ?IPC_REPLY_MAX_BYTES ->
@@ -829,20 +989,118 @@ mpv_reply_result(Reply) ->
     {error, {bad_mpv_reply, Reply}}.
 
 mpv_status(Path) ->
-    maps:from_list([
-        {idle_active, get_property_value(Path, <<"idle-active">>)},
-        {pause, get_property_value(Path, <<"pause">>)},
-        {path, get_property_value(Path, <<"path">>)},
-        {percent_pos, get_property_value(Path, <<"percent-pos">>)},
-        {time_pos, get_property_value(Path, <<"time-pos">>)},
-        {duration, get_property_value(Path, <<"duration">>)}
-    ]).
+    Deadline = erlang:monotonic_time(millisecond) + ?IPC_REPLY_TIMEOUT_MS,
+    Options = [binary, {active, false}, {packet, line}, {packet_size, ?IPC_REPLY_MAX_BYTES}],
+    case gen_tcp:connect({local, Path}, 0, Options, ?IPC_REPLY_TIMEOUT_MS) of
+        {ok, Socket} ->
+            try socket_status(Socket, Deadline) after gen_tcp:close(Socket) end;
+        {error, Why} ->
+            Errors = maps:from_keys(playback_fields(), {error, {mpv_ipc_connect_failed, Path, Why}}),
+            Errors#{listening_media => #{}}
+    end.
 
-get_property_value(Path, Property) ->
-    case send_mpv_command(Path, [<<"get_property">>, Property]) of
-        {ok, {ok, Value}} -> Value;
-        {ok, ok} -> undefined;
-        {error, Reason} -> {error, Reason}
+playback_fields() -> [idle_active, pause, path, percent_pos, time_pos, duration, volume].
+
+socket_status(Socket, Deadline) ->
+    %% One bounded IPC round-trip for transport, selected tags and decoder format.
+    %% Bracket the sample with the path so a playlist advance cannot attach
+    %% the previous recording's artwork or tags to the next one.
+    Properties = [
+        {first_path, <<"path">>}, {idle_active, <<"idle-active">>}, {pause, <<"pause">>},
+        {percent_pos, <<"percent-pos">>}, {time_pos, <<"time-pos">>}, {duration, <<"duration">>},
+        {volume, <<"volume">>}, {title, <<"metadata/by-key/title">>},
+        {artist, <<"metadata/by-key/artist">>}, {album, <<"metadata/by-key/album">>},
+        {date, <<"metadata/by-key/date">>}, {genre, <<"metadata/by-key/genre">>},
+        {codec, <<"current-tracks/audio/codec">>}, {bitrate, <<"current-tracks/audio/demux-bitrate">>},
+        {audio_index, <<"current-tracks/audio/ff-index">>},
+        {external_audio, <<"current-tracks/audio/external">>},
+        {audio_pts, <<"audio-pts">>}, {speed, <<"speed">>},
+        {seeking, <<"seeking">>}, {buffering, <<"paused-for-cache">>},
+        {eof, <<"eof-reached">>},
+        {sample_rate, <<"audio-params/samplerate">>},
+        {channels, <<"audio-params/hr-channels">>}, {path, <<"path">>}
+    ],
+    Indexed = lists:enumerate(Properties),
+    Pending = maps:from_list([{I, K} || {I, {K, _}} <- Indexed]),
+    Payload = [[jsx:encode(#{<<"command">> => [<<"get_property">>, Name], <<"request_id">> => I}),
+                <<"\n">>] || {I, {_, Name}} <- Indexed],
+    Sent = erlang:monotonic_time(millisecond),
+    Sample = case gen_tcp:send(Socket, Payload) of
+        ok -> receive_status(Socket, Pending, #{}, Deadline, ?IPC_REPLY_MAX_BYTES);
+        {error, Why} -> incomplete_status(Pending, #{}, {mpv_ipc_send_failed, Why})
+    end,
+    %% Keep the basic transport working even if a large optional tag or an
+    %% interrupted read prevents us from confirming the closing path.
+    Transport = maps:with(playback_fields(), Sample),
+    Playback = case Sample of
+        #{first_path := P0, path := {error, _}} when is_binary(P0) -> Transport#{path => P0};
+        _ -> Transport
+    end,
+    Media = case Sample of
+        #{first_path := P, path := P, idle_active := false} when is_binary(P), P =/= <<>> ->
+            listening_media(Sample);
+        _ -> #{}
+    end,
+    Playback#{listening_media => Media, visual_clock => visual_clock(Sample, Sent)}.
+
+%% audio-pts is the position of the selected audio. Anchor it at the IPC
+%% measurement, before the caller does any playlist work or GTK rendering.
+visual_clock(#{first_path := P, path := P, audio_index := Index, audio_pts := Pos,
+               speed := Speed, external_audio := false, idle_active := false,
+               seeking := false, buffering := false, pause := false, eof := false,
+               pts_received_ms := Received}, Sent)
+  when is_binary(P), P =/= <<>>, is_integer(Index), Index >= 0,
+       is_number(Pos), Pos >= 0, is_number(Speed), Speed > 0, Received - Sent < 200 ->
+    #{position_ms => round(Pos*1000), sampled_ms => Sent+(Received-Sent) div 2,
+      stream_index => Index, speed => Speed};
+visual_clock(_, _) -> undefined.
+
+receive_status(_, Pending, Sample, _, _) when map_size(Pending) =:= 0 -> Sample;
+receive_status(Socket, Pending, Sample, Deadline, Budget) ->
+    Wait = Deadline - erlang:monotonic_time(millisecond),
+    case Wait > 0 andalso gen_tcp:recv(Socket, 0, max(0, Wait)) of
+        {ok, Line} when byte_size(Line) =< Budget ->
+            Remaining = Budget - byte_size(Line),
+            case decode_mpv_line(Line) of
+                {ok, #{<<"request_id">> := Id} = Reply} when is_map_key(Id, Pending) ->
+                    {Key, Next} = maps:take(Id, Pending),
+                    Value = case mpv_reply_result(Reply) of
+                        {ok, {ok, V}} -> V;
+                        {ok, ok} -> undefined;
+                        {error, _} = Error -> Error
+                    end,
+                    Updated = case Key of
+                        audio_pts -> Sample#{pts_received_ms => erlang:monotonic_time(millisecond)};
+                        _ -> Sample
+                    end,
+                    receive_status(Socket, Next, Updated#{Key => Value}, Deadline, Remaining);
+                _ -> receive_status(Socket, Pending, Sample, Deadline, Remaining)
+            end;
+        {ok, _} -> incomplete_status(Pending, Sample, mpv_ipc_reply_too_large);
+        {error, Why} -> incomplete_status(Pending, Sample, {mpv_ipc_recv_failed, Why});
+        false -> incomplete_status(Pending, Sample, mpv_ipc_reply_timeout)
+    end.
+
+incomplete_status(Pending, Sample, Reason) ->
+    maps:merge(Sample, maps:from_keys(maps:values(Pending), {error, Reason})).
+
+listening_media(Sample) ->
+    Tags = maps:filtermap(fun
+        (_, B) when is_binary(B), byte_size(B) > 0, byte_size(B) =< 2048 ->
+            %% Metadata is plain text, including when it contains a newline.
+            Clean = string:trim(re:replace(B, <<"[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]+">>, <<" ">>,
+                                           [global, unicode, {return, binary}])),
+            case Clean of <<>> -> false; _ -> {true, Clean} end;
+        (_, _) -> false
+    end, maps:with([title, artist, album, genre, codec, channels], Sample)),
+    Rates = maps:filter(fun(_, N) -> is_integer(N) andalso N > 0 end,
+                        maps:with([sample_rate, bitrate], Sample)),
+    WithRate = maps:merge(Tags, Rates),
+    case maps:get(date, Sample) of
+        <<A,B,C,D,_/binary>> when A >= $0, A =< $9, B >= $0, B =< $9,
+                                 C >= $0, C =< $9, D >= $0, D =< $9 ->
+            WithRate#{year => <<A,B,C,D>>};
+        _ -> WithRate
     end.
 
 json_property(Property) when is_binary(Property) -> Property;

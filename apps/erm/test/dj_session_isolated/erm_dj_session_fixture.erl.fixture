@@ -1,0 +1,139 @@
+-module(erm_dj_session_fixture).
+-compile({no_auto_import,[get/1]}).
+-export([reset/0,set/2,get/1,promote/2,start_entry/2,plan/2,recommend/3,recommend/4,prepare/1,stage/4,started/1,play/1,ensure_started/0,command/3,capture/2,ipc_path/0]).
+reset()->
+    ets:new(?MODULE,[named_table,public,set]),
+    lists:foreach(fun({K,V})->set(K,V) end,
+        [{eof,false},{plays,0},{captures,0},{starts,0},{next_id,0},{pause,false},{idle,true},{delay,0},
+         {missing,false},{rows,[]},{track,undefined},{entry,undefined},{voice_delay,0}]).
+set(K,V)->ets:insert(?MODULE,{K,V}),ok.
+get(K)->case ets:lookup(?MODULE,K) of [{_,V}]->V;_->undefined end.
+plan(<<"model request">>,#{intent_progress:=Notify})->
+    set(model_worker,self()),Notify(ecai),
+    receive
+        {model_plan,Reply} -> Reply;
+        try_ollama -> Notify(ollama),receive {model_plan,Reply} -> Reply end
+    end;
+plan(<<"slow",_/binary>>,O)->timer:sleep(500),plan(<<"ambient">>,O);
+plan(<<"pause">>,_)->{ok,#{action=>pause}};
+plan(<<"stop">>,_)->{ok,#{action=>stop}};
+plan(<<"bad">>,_)->{error,unclear_request};
+plan(T,_)->{ok,#{action=>select,context=>#{tags=>[T]}}}.
+recommend(C,Recent,N,Notify)->
+    Stage=case C of #{source:=ektoplazm}->catalog; _->scanning end,
+    Notify(Stage),R=recommend(C,Recent,N),Notify(matching),R.
+recommend(C,Recent,Limit)->
+    ets:update_counter(?MODULE,recommend_calls,1,{recommend_calls,0}),
+    timer:sleep(get(delay)),
+    case get(missing) of
+        true->{ok,[]};
+        {error,R}->{error,R};
+        {rows,Rows}->{ok,Rows};
+        {single,Rows}->{ok,lists:sublist([T || T <- Rows, not lists:member(maps:get(id,T),Recent)],1)};
+        {ranked,Rows}->{ok,lists:sublist([T || T <- Rows, not lists:member(maps:get(id,T),Recent)],Limit)};
+        _->N=case Recent of [<<"a">>|_]-><<"b">>;_-><<"a">> end,
+            {ok,[#{id=>N,path=><<"/music/",N/binary,".mp3">>,title=>N,
+                artist=><<"Artist">>,tags=>maps:get(tags,C,[]),bpm=>110}]}
+    end.
+prepare(#{id:=Id}=T)->
+    ets:update_counter(?MODULE,{prepare,Id},1,{{prepare,Id},0}),
+    await_barrier({hold,Id},{preparing,Id,self()},continue_prepare),
+    case get({fail,Id}) of
+        true->{error,quota_exhausted};
+        _->case get({delay,Id}) of undefined->ok;Ms->timer:sleep(Ms) end,
+            {ok,T#{path=><<"/music/",Id/binary,".mp3">>}}
+    end.
+play(T)->
+    case erm_dj_session:permit(erlang:get(erm_dj_job_ref)) of
+        true->ets:update_counter(?MODULE,plays,1),
+            Id=ets:update_counter(?MODULE,next_id,1),
+            set(entry,Id),set(track,T),set(idle,false),
+            set(rows,[#{<<"id">>=>Id,<<"filename">>=>maps:get(path,T),<<"current">>=>true}]),
+            {ok,T};
+        false->{error,cancelled}
+    end.
+stage(#{id:=TrackId} = T, Player, Current, Ref) ->
+    true = erm_dj_session:permit(Ref),
+    ets:update_counter(?MODULE, {stage_attempt,TrackId}, 1, {{stage_attempt,TrackId},0}),
+    case Player:command(stage_file, [Current,maps:get(path,T),local], 3000) of
+        {ok, Id} ->
+            set({staged, Id},T),
+            await_barrier({hold_stage,TrackId},{appended,TrackId,Id,self()},continue_stage),
+            {ok, T, Id};
+        Error -> Error
+    end.
+
+await_barrier(Key,Message,Resume) ->
+    case get(Key) of
+        Observer when is_pid(Observer) ->
+            Observer ! Message,
+            receive Resume -> ok end;
+        _ -> ok
+    end.
+
+started(#{id := Id} = Track) ->
+    ets:update_counter(?MODULE, {started,Id}, 1, {{started,Id},0}),
+    set(track, Track), ok.
+
+%% MPV advances without calling the matcher or replacing its playlist.
+%% Stream packet order is explicit so tests can deliver stale events too.
+promote(Id, Reason) ->
+    ok = start_entry(Id,Reason),
+    whereis(erm_dj_session) ! {dj_mpv_event,#{<<"event">> => <<"file-loaded">>}},
+    ok.
+
+start_entry(Id, Reason) ->
+    Old = get(entry),
+    Rows = get(rows),
+    [Next] = [R || #{<<"id">> := I} = R <- Rows, I =:= Id],
+    set(rows, [case R of Next -> R#{<<"current">> => true}; _ -> maps:remove(<<"current">>, R) end
+               || R <- Rows]),
+    set(entry, Id), set(eof, false),
+    whereis(erm_dj_session) ! {dj_mpv_event,#{<<"event">> => <<"end-file">>,
+                                             <<"playlist_entry_id">> => Old, <<"reason">> => Reason}},
+    whereis(erm_dj_session) ! {dj_mpv_event,#{<<"event">> => <<"start-file">>,
+                                             <<"playlist_entry_id">> => Id}},
+    ok.
+
+ensure_started()->ets:update_counter(?MODULE,starts,1),ok.
+command(stage_file,[Current,Path,_Format],_) ->
+    Rows = get(rows),
+    case {get(entry), lists:last(Rows)} of
+        {Current,#{<<"id">> := Current, <<"current">> := true}} ->
+            Id = ets:update_counter(?MODULE,next_id,1),
+            set(rows, Rows ++ [#{<<"id">> => Id, <<"filename">> => Path}]),
+            {ok,Id};
+        _ -> {error, playback_changed}
+    end;
+command(discard_next,[Id,Path],_) ->
+    set(rows,[R || R <- get(rows), maps:get(<<"id">>,R) =/= Id orelse
+                                  maps:get(<<"filename">>,R) =/= Path orelse
+                                  maps:get(<<"current">>,R,false)]),
+    ok;
+command(advance_next,[Current,Id],_) ->
+    case lists:dropwhile(fun(R) -> not maps:get(<<"current">>, R, false) end, get(rows)) of
+        [#{<<"id">> := Current}, #{<<"id">> := Id} | _] ->
+            promote(Id,<<"stop">>);
+        [#{<<"id">> := Id}|_] -> ok;
+        _ -> {error,playback_changed}
+    end;
+command(get_property,[<<"playlist">>],_)->
+    {ok,get(rows)};
+command(get_property,[<<"eof-reached">>],_)->
+    case get(eof_read_delay) of undefined->ok; Ms->timer:sleep(Ms) end,
+    {ok,get(eof)};
+command(status,[],_)->{ok,#{idle_active=>get(idle),pause=>get(pause)}};
+command(pause,[],_)->set(pause,true),ok;
+command(play,[],_)->set(pause,false),ok;
+command(stop,[],_)->set(idle,true),ok;
+command(set_volume,[N],_)->set(volume,N),ok.
+capture(O,Notify)->
+    ets:update_counter(?MODULE,captures,1),Notify(listening),
+    case get(meter_observer) of
+        Pid when is_pid(Pid)->Pid!{voice_callbacks,Notify,maps:get(mic_level_fun,O)};
+        _->ok
+    end,
+    receive cancel->{error,cancelled} after get(voice_delay)->
+        case get(voice_failure) of undefined -> Notify(transcribing),{ok,<<"ambient">>}; R -> {error,R} end
+    end.
+ipc_path()->get(socket_path).

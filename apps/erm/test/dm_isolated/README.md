@@ -16,7 +16,7 @@ The only Erlang stand-ins are local-user discovery and the GTK widget registry.
 No PAM authentication, actual X server, login seat, real user service, or saved
 user configuration is touched.
 
-The sixteen cases cover:
+The suite covers the following cases.
 
 - authenticated X probe before WM launch and exact per-login token before user
   environment publication and runtime startup through `erm-session.target`;
@@ -35,7 +35,10 @@ The sixteen cases cover:
   state only once;
 - restarting the user ERM service while keeping Xorg and the WM alive;
 - resolving the selected `ERM_SESSION_ID` through the trusted catalog;
-- the real GtkGS `{gtkgs, Name, select, Data, [Index, Text, true]}` event shape;
+- the collapsed desktop options, configured default and alternate session selected through
+  the GtkGS `{gtkgs, Name, select, Data, [Index, Text, true]}` event;
+- greeter controls and messages while the helper prompts, acknowledges cancellation,
+  rejects a sign-in or exits unexpectedly, including a second sign-in attempt;
 - waiting for native cancellation acknowledgement before allowing another login;
 - rejecting shared or symlinked Xauthority runtime directories;
 - a total command timeout even while the child produces output;

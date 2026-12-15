@@ -7,9 +7,15 @@ const TOKEN_DECIMALS = 8;
 let mounted = false;
 let host = null;
 let currentRangeDays = 30;
-let templateCatalog = null;
+let templateRequest = 0;
 let modalReturnFocus = null;
 let modalKeyHandler = null;
+
+document.addEventListener("auth:changed", () => {
+  ++templateRequest;
+  host?.querySelector("#sv2-template-list")?.replaceChildren();
+  hideModal();
+});
 
 export async function updateSchedulesTable() {
   ensureStyles();
@@ -57,7 +63,7 @@ function mount(root) {
 
       <details id="sv2-starters" class="sv2-starters" open>
         <summary>Start with a ready-made check</summary>
-        <p>Choose a template, enter your endpoint, then review a 7-day budget. Nothing runs or spends until you enable it.</p>
+        <p>Choose a template, then review a 7-day budget. Nothing runs or spends until you enable it.</p>
         <div id="sv2-template-list" class="sv2-template-grid" aria-live="polite">Loading starter checks…</div>
       </details>
 
@@ -351,17 +357,19 @@ function renderChart(buckets) {
 async function loadTemplates() {
   const container = host?.querySelector("#sv2-template-list");
   if (!container) return;
+  const request = ++templateRequest;
+  container.textContent = "Loading starter checks…";
   try {
-    if (!templateCatalog) {
-      const response = await apiFetch(`${API}/templates`);
-      if (!Array.isArray(response.data)) throw new Error("Invalid starter catalogue response.");
-      templateCatalog = response.data;
-    }
+    const response = await apiFetch(`${API}/templates`, {cache: "no-store"});
+    if (request !== templateRequest) return;
+    if (!Array.isArray(response.data)) throw new Error("Invalid starter catalogue response.");
+    const templateCatalog = response.data;
     container.innerHTML = templateCards(templateCatalog);
     container.querySelectorAll("[data-template-id]").forEach(button => {
       button.addEventListener("click", () => openTemplateModal(templateCatalog.find(t => t.id === button.dataset.templateId)));
     });
   } catch (error) {
+    if (request !== templateRequest) return;
     container.innerHTML = `<div class="sv2-empty error">${escapeHtml(error.message)}<button type="button" class="sv2-secondary">Retry starter checks</button></div>`;
     container.querySelector("button").addEventListener("click", loadTemplates);
   }
@@ -375,9 +383,9 @@ function openTemplateModal(template) {
       <div class="sv2-eyebrow">Starter check · ${escapeHtml(template.category)}</div>
       <h3>${escapeHtml(template.title)}</h3><p class="sv2-form-intro">${escapeHtml(template.description)}</p>
       ${templateFields(template)}
-      <p class="sv2-template-note">${escapeHtml(template.authorization)}</p>
+      ${template.kind === "local_feature" ? "" : `<p class="sv2-template-note">${escapeHtml(template.authorization)}</p>
       <p class="sv2-template-note">Use public, non-secret URLs and text: these are stored in feature/report artifacts. Security probes are read-only; a pass is not a full vulnerability assessment.</p>
-      <label class="sv2-consent"><input name="authorized" type="checkbox" required><span>I own this system or have explicit permission to monitor it.</span></label>
+      <label class="sv2-consent"><input name="authorized" type="checkbox" required><span>I own this system or have explicit permission to monitor it.</span></label>`}
       <p id="sv2-template-error" class="sv2-inline-error" role="alert"></p>
       <div class="sv2-form-actions"><button type="submit" class="sv2-primary">Review schedule</button></div>
     </form>`);
@@ -388,7 +396,7 @@ function openTemplateModal(template) {
     const button = form.querySelector('[type="submit"]');
     try {
       const values = Object.fromEntries(new FormData(form));
-      const params = templateParams(template, values, form.elements.authorized.checked);
+      const params = templateParams(template, values, form.elements.authorized?.checked);
       form.dataset.busy = "true";
       setBusy(button, true);
       form.querySelectorAll("input").forEach(input => { input.disabled = true; });

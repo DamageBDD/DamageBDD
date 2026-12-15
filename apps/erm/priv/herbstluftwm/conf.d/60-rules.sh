@@ -55,7 +55,6 @@ else
     hc rule title="WhatsApp Web" tag=8
 fi
 
-
 # File chooser placement was previously appended after startup.
 hc rule class=filechooser floating=on floatplacement=center \
     floating_geometry=1100x700+0+0 focus=on
