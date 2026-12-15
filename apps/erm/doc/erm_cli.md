@@ -31,6 +31,7 @@ graphical autostart hook already starts the service.
 | `erm maps` | Open Maps; requires the native libshumate capability |
 | `erm anatomy` | Open the anatomy viewer |
 | `erm voice` | Open voice status and training controls |
+| `erm node-unlock` | Check the local DamageBDD node and enter its password when locked |
 | `erm shell` / `erm-shell` | Attach to the running user VM's console |
 | `erm shell --reconnect` | Wait for/reconnect to the service console |
 | `erm start`, `erm status`, `erm stop` | Control the user service |

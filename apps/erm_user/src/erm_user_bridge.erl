@@ -11,9 +11,18 @@
 
 start_link() -> start_link(maps:from_list(application:get_all_env(erm_user))).
 start_link(Opts) -> gen_server:start_link({local, ?MODULE}, ?MODULE, Opts, []).
+request(node_unlock_status) -> request_unlock(node_unlock_status);
+request({node_unlock, _} = Op) -> request_unlock(Op);
 request(Op) ->
     try gen_server:call(?MODULE, {request, Op}, 7500)
     catch exit:_ -> {error, unavailable} end.
+
+%% The widget's short-lived worker performs this exchange. Only the request
+%% for connection settings reaches the long-lived bridge server's mailbox.
+request_unlock(Op) ->
+    try gen_server:call(?MODULE, unlock_options, 1000) of
+        {ok, O} -> perform(Op, O)
+    catch _:_ -> {error, unavailable} end.
 %% Explicit local client, useful to ERM commands without depending on a running
 %% desktop supervisor. The operation allowlist is identical to the OTP client.
 request(Op, Opts) ->
@@ -35,6 +44,8 @@ init(Opts) ->
     end.
 handle_call(status, _From, S) ->
     {reply, maps:with([connected, last_error], S), S};
+handle_call(unlock_options, _From, #{opts := O} = S) ->
+    {reply, {ok, O}, S};
 handle_call({request, Op}, From, #{jobs := Jobs} = S) when map_size(Jobs) < ?MAX_JOBS ->
     case operation(Op) of
         {ok, WireOp} -> {noreply, launch(WireOp, From, S)};
@@ -118,22 +129,30 @@ operation(capabilities) -> {ok, <<"capabilities">>};
 operation(Op) when Op =:= <<"ping">>; Op =:= <<"status">>; Op =:= <<"capabilities">> -> {ok, Op};
 operation(_) -> {error, unsupported_operation}.
 
+perform(node_unlock_status, O) ->
+    connect_request(#{<<"op">> => <<"node_unlock">>}, O);
+perform({node_unlock, <<>>}, _O) ->
+    {error, password_required};
+perform({node_unlock, Password}, O) when is_binary(Password), byte_size(Password) =< ?MAX_FRAME ->
+    connect_request(#{<<"op">> => <<"node_unlock">>, <<"password">> => Password}, O);
 perform(Op, O) ->
     case operation(Op) of
-        {ok, WireOp} ->
-            case server_uid(O) of
-                {ok, Uid} ->
-                    SocketPath = maps:get(bridge_socket, O),
-                    case erm_user_config:validate_socket(SocketPath, Uid) of
-                        ok -> authenticate_connect(SocketPath, WireOp, O);
-                        Error -> Error
-                    end;
+        {ok, WireOp} -> connect_request(#{<<"op">> => WireOp}, O);
+        Error -> Error
+    end.
+
+connect_request(Fields, O) ->
+    case server_uid(O) of
+        {ok, Uid} ->
+            SocketPath = maps:get(bridge_socket, O),
+            case erm_user_config:validate_socket(SocketPath, Uid) of
+                ok -> authenticate_connect(SocketPath, Fields, O);
                 Error -> Error
             end;
         Error -> Error
     end.
 
-authenticate_connect(Path, Op, O) ->
+authenticate_connect(Path, Fields, O) ->
     case erm_user_config:read_token(maps:get(bridge_token_file, O)) of
         {ok, Token} ->
             case gen_tcp:connect({local, Path}, 0,
@@ -141,7 +160,7 @@ authenticate_connect(Path, Op, O) ->
                      {send_timeout, maps:get(request_timeout_ms, O)}, {send_timeout_close, true}],
                     maps:get(connect_timeout_ms, O)) of
                 {ok, Socket} ->
-                    try exchange(Socket, #{<<"v">> => 1, <<"op">> => Op, <<"token">> => Token},
+                    try exchange(Socket, Fields#{<<"v">> => 1, <<"token">> => Token},
                                  maps:get(request_timeout_ms, O))
                     after gen_tcp:close(Socket) end;
                 {error, _} -> {error, unavailable}
@@ -150,7 +169,14 @@ authenticate_connect(Path, Op, O) ->
     end.
 
 exchange(Socket, Request, Timeout) ->
-    case gen_tcp:send(Socket, jsx:encode(Request)) of
+    Body = jsx:encode(Request),
+    case iolist_size(Body) =< ?MAX_FRAME of
+        true -> exchange_frame(Socket, Body, Timeout);
+        false -> {error, invalid_request}
+    end.
+
+exchange_frame(Socket, Body, Timeout) ->
+    case gen_tcp:send(Socket, Body) of
         ok ->
             case gen_tcp:recv(Socket, 0, Timeout) of
                 {ok, B} when byte_size(B) =< ?MAX_FRAME -> decode_response(B);
@@ -173,6 +199,9 @@ decode_response(B) ->
 remote_error(<<"unauthorized">>) -> {error, unauthorized};
 remote_error(<<"forbidden">>) -> {error, forbidden};
 remote_error(<<"invalid_request">>) -> {error, invalid_request};
+remote_error(<<"password_required">>) -> {error, password_required};
+remote_error(<<"invalid_password">>) -> {error, invalid_password};
+remote_error(<<"uninitialized">>) -> {error, uninitialized};
 remote_error(<<"unavailable">>) -> {error, unavailable};
 remote_error(_) -> {error, remote_error}.
 

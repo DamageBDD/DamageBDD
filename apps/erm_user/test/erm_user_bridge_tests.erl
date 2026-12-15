@@ -73,6 +73,11 @@ limits_test() ->
 path_validation_test() ->
     ?assertEqual({error, unsafe_socket_path}, erm_user_config:validate_socket("relative.sock", 0)),
     ?assertEqual({error, unsafe_socket_path}, erm_user_config:validate_socket("/run/../tmp/socket", 0)).
+unlock_checks_socket_before_sending_test() ->
+    Opts = #{bridge_server_uid => erm_user_config:uid(), bridge_socket => "relative.sock"},
+    ?assertEqual({error, password_required}, erm_user_bridge:request({node_unlock, <<>>}, Opts)),
+    [?assertEqual({error, unsafe_socket_path}, erm_user_bridge:request(Op, Opts))
+     || Op <- [node_unlock_status, {node_unlock, <<"fixture">>}]].
 server_user_resolution_test() ->
     ?assertEqual({ok, 0}, erm_user_bridge:server_uid(#{bridge_server_user => "root"})),
     ?assertEqual({error, unknown_bridge_server_user},
@@ -92,6 +97,10 @@ protocol_authorization_test() ->
 protocol_redacts_peer_error_test() ->
     ?assertEqual({error, remote_error}, exchange_reply(
         jsx:encode(#{v => 1, ok => false, error => <<"secret-token-do-not-log">>}))).
+protocol_unlock_error_test() ->
+    [?assertEqual({error, Reason}, exchange_reply(
+        jsx:encode(#{v => 1, ok => false, error => atom_to_binary(Reason, utf8)})))
+     || Reason <- [invalid_password, password_required, uninitialized]].
 protocol_rejects_extra_fields_test() ->
     ?assertEqual({error, invalid_response}, exchange_reply(
         jsx:encode(#{v => 1, ok => true, result => #{}, token => <<"secret">>}))).

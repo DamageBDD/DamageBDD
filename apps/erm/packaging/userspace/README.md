@@ -85,7 +85,7 @@ erm shell
 ```
 
 `erm open APP` is equivalent to `erm APP`. Available apps are Lens, Chat, DJ,
-Games, Player, Maps, Anatomy and Voice; `erm apps` lists their command names without
+Games, Player, Maps, Anatomy, Voice and Node Unlock; `erm apps` lists their command names without
 requiring a running service. `erm status`, `erm logs`, `erm check`, `erm stop`
 and `erm credentials` expose the existing service helpers.
 
@@ -290,6 +290,30 @@ Explicit user overrides remain authoritative. The cookie is never shared with
 Damage, and shell attachment works without it. Legacy modules which directly call Damage or
 ECAI APIs are not made remote automatically; expose each required capability
 through the bridge before enabling such a component.
+
+### Unlock the local DamageBDD node
+
+After upgrading both DamageBDD and the ERM desktop, run `erm node-unlock` as
+the desktop user. You can also open the widget with `erm_node_unlock:show().`
+in the ERM console. The widget checks the wallet state before enabling the
+password field. Enter the existing node password and press **Unlock** or Enter.
+An uninitialized wallet needs the first-run password setup in DamageBDD.
+
+Standalone ERM uses the bridge configured above. The node administrator must
+explicitly grant `node_unlock` to the desktop principal. For a user who already
+has the three default operations, set `desktop_principal` to its grant ID and
+`token_digest` to the digest printed by `erm credentials`. Run this from the
+installed Damage release directory.
+
+```sh
+sudo ./bin/erm-bridge-grant --id "$desktop_principal" \
+    --sha256 "$token_digest" --gid "$(id -g damage)" \
+    --ops ping,status,capabilities,node_unlock
+```
+
+The command replaces that principal's operation list. For a custom grant,
+retain the user's existing operations and add `node_unlock`. Grant changes take
+effect on the next request. Choose **Check status** to retry in the open widget.
 
 The user service retains normal control-group termination. New managed tmux
 servers and the user runtime's new MPV backend run in separate transient user

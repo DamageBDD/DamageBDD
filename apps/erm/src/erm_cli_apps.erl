@@ -26,7 +26,8 @@ catalog() ->
         {"player", "MPV music player", player},
         {"maps", "Maps (requires libshumate)", maps},
         {"anatomy", "Anatomy viewer", anatomy},
-        {"voice", "Voice status and training", voice}
+        {"voice", "Voice status and training", voice},
+        {"node-unlock", "Unlock the local DamageBDD node", node_unlock}
     ].
 
 %% The injected call function is exported only in isolated TEST builds. It is
@@ -122,6 +123,7 @@ dispatch(games, Call) -> Call(erm_games, show, []);
 dispatch(maps, Call) -> Call(erm_maps, show, []);
 dispatch(anatomy, Call) -> Call(erm_anatomy, show, []);
 dispatch(voice, Call) -> Call(erm_voice_widget, start, []);
+dispatch(node_unlock, Call) -> Call(erm_node_unlock, show, []);
 dispatch(player, Call) ->
     case Call(application, get_env, [erm, media_enabled, auto]) of
         false -> {error, media_disabled};

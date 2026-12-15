@@ -1,0 +1,10 @@
+%% Controlled local-node responses for the isolated widget tests.
+-module(erm_node_unlock_client).
+-export([status/0, unlock/1]).
+
+status() -> request(status).
+unlock(Password) -> request({unlock, Password}).
+
+request(Operation) ->
+    node_unlock_test ! {node_request, self(), Operation},
+    receive {reply, Response} -> Response end.

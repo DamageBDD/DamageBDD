@@ -59,6 +59,11 @@ get_apps() ->
             label => "ECAI Operator"
         },
         #{
+            module => erm_node_unlock,
+            icon => create_bitmap("Unlock node"),
+            label => "Unlock DamageBDD node"
+        },
+        #{
             module => erm_dose,
             icon => create_bitmap("Dose"),
             label => "dose"

@@ -1,0 +1,8 @@
+-module(damage_node_unlock).
+-export([status/0, unlock/1]).
+status() ->
+    put(embedded_request, status),
+    get(embedded_reply).
+unlock(Password) ->
+    put(embedded_request, {unlock, Password}),
+    get(embedded_reply).

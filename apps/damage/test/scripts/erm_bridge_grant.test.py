@@ -28,6 +28,15 @@ class GrantTests(unittest.TestCase):
         self.assertNotIn('"' + "a"*64 + '"', content)
         self.assertIn("c"*64, content)
         self.assertEqual(0o640, self.path.stat().st_mode & 0o777)
+    def test_unlock_is_opt_in_and_can_be_revoked(self):
+        self.assertEqual(0, self.grant().returncode)
+        self.assertNotIn('<<"node_unlock">>', self.path.read_text())
+        ops = "ping,status,capabilities,node_unlock"
+        self.assertEqual(0, self.grant("alice", "a"*64, "--ops", ops).returncode)
+        self.assertIn('<<"node_unlock">>', self.path.read_text())
+        self.assertEqual(0, self.grant().returncode)
+        self.assertNotIn('<<"node_unlock">>', self.path.read_text())
+
     def test_duplicate_digest_cannot_disable_existing_registry(self):
         self.assertEqual(0, self.grant().returncode)
         before = self.path.read_bytes()

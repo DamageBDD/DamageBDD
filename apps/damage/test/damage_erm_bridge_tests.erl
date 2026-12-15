@@ -8,6 +8,7 @@ bridge_test_() ->
       {"disabled listener is absent", fun disabled/0},
       {"correct capability authenticates", fun() -> fixture(fun authenticates/1) end},
       {"incorrect token is rejected", fun() -> fixture(fun bad_token/1) end},
+      {"unlock requires an explicit grant and a strict request", fun() -> fixture(fun unlock/1) end},
       {"operations are scoped", fun() -> fixture(fun forbidden/1) end},
       {"capabilities expose only principal grant", fun() -> fixture(fun capabilities/1) end},
       {"revocation applies without restarting listener", fun() -> fixture(fun revoke/1) end},
@@ -94,6 +95,22 @@ forbidden(C) ->
     ok = write_grants(maps:get(grants,C),[G]),
     ?assertEqual(error_reply(<<"forbidden">>),reply(C,request(C,<<"status">>))),
     ?assertEqual(error_reply(<<"forbidden">>),reply(C,request(C,<<"rpc">>))).
+unlock(C) ->
+    Query = request(C, <<"node_unlock">>),
+    Submit = Query#{<<"password">> => <<>>},
+    ?assertEqual(error_reply(<<"forbidden">>), reply(C, Query)),
+    ?assertEqual(error_reply(<<"forbidden">>), reply(C, Submit)),
+    WrongToken = Submit#{<<"token">> := binary:copy(<<"b">>, 64)},
+    ?assertEqual(error_reply(<<"unauthorized">>), reply(C, WrongToken)),
+    Grant = maps:get(grant, C),
+    Ops = maps:get(operations, Grant) ++ [<<"node_unlock">>],
+    ok = write_grants(maps:get(grants, C), [Grant#{operations := Ops}]),
+    ?assertEqual(error_reply(<<"password_required">>), reply(C, Submit)),
+    lists:foreach(fun(Bad) ->
+        ?assertEqual(error_reply(<<"invalid_request">>), reply(C, Bad))
+    end, [Submit#{<<"op">> := <<"status">>}, Submit#{<<"password">> := []},
+          Submit#{<<"extra">> => true}]).
+
 capabilities(C) ->
     R = reply(C,request(C,<<"capabilities">>)),
     ?assertEqual(#{<<"principal">> => <<"test-user">>,
