@@ -21,15 +21,15 @@ block_hash(<<Header:80/binary, _/binary>>) ->
 publish(Link, Raw) when is_binary(Raw), byte_size(Raw) >= 81,
                          byte_size(Raw) =< ?MAX_BLOCK ->
     safe(fun() ->
-        ChunkIds = [put(Link, B) || B <- chunks(Raw)],
-        PageIds = [put(Link, <<"EBP1", (iolist_to_binary(Ids))/binary>>)
+        ChunkIds = [put_object(Link, B) || B <- chunks(Raw)],
+        PageIds = [put_object(Link, <<"EBP1", (iolist_to_binary(Ids))/binary>>)
                    || Ids <- groups(ChunkIds, ?FANOUT)],
-        GroupIds = [put(Link, <<"EBG1", (iolist_to_binary(Ids))/binary>>)
+        GroupIds = [put_object(Link, <<"EBG1", (iolist_to_binary(Ids))/binary>>)
                     || Ids <- groups(PageIds, ?FANOUT)],
         Root = <<"EBM1", (byte_size(Raw)):32/big,
                  (block_hash(Raw))/binary, (content_id(Raw))/binary,
                  (iolist_to_binary(GroupIds))/binary>>,
-        {ok, put(Link, Root)}
+        {ok, put_object(Link, Root)}
     end);
 publish(_, _) -> {error, invalid_block_size}.
 
@@ -62,7 +62,7 @@ fetch(Link, Peer, RootId, Timeout) when is_binary(Peer), byte_size(Peer) =:= 32,
     end);
 fetch(_, _, _, _) -> {error, invalid_arguments}.
 
-put(Link, B) ->
+put_object(Link, B) ->
     Expected = content_id(B),
     case ecai_l2:put(Link, B) of
         {ok, Expected} -> Expected;

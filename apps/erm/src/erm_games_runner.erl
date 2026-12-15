@@ -206,7 +206,12 @@ loop(Owner,Mon,Token,Port,Tail) ->
         {Port,{exit_status,Code}} -> Owner ! {game_exited,Token,Code,Tail};
         {'EXIT',Port,normal} -> loop(Owner,Mon,Token,Port,Tail);
         {'EXIT',Port,Reason} -> Owner ! {game_failed,Token,{port_exit,Reason}};
-        {'DOWN',Mon,process,Owner,_} -> catch port_close(Port),ok;
+        {'DOWN',Mon,process,Owner,_} ->
+            try port_close(Port) of
+                true -> ok
+            catch
+                error:badarg -> ok
+            end;
         _ -> loop(Owner,Mon,Token,Port,Tail)
     end.
 tail(A,B) ->

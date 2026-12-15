@@ -146,9 +146,12 @@ write_stamp(Path, UID, Now) ->
         {ok, Info} ->
             true = safe_info(Info, UID),
             {ok, Existing} = file:open(Path, [read, write, binary, raw]),
-            case catch same_file(Existing, Info, UID) of
-                ok -> {ok, Existing};
-                _ -> file:close(Existing), {error, unsafe_tls_cooldown_file}
+            try
+                ok = same_file(Existing, Info, UID),
+                {ok, Existing}
+            catch _:_ ->
+                file:close(Existing),
+                {error, unsafe_tls_cooldown_file}
             end
     end,
     {ok, Fd} = Open,

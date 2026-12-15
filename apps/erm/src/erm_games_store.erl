@@ -89,7 +89,10 @@ write_atomic(Path,Bytes)->
                     R=try
                         ok=file:change_mode(Tmp,8#600),ok=file:write(F,Bytes),ok=file:sync(F),
                         ok=file:close(F),file:rename(Tmp,Path)
-                    catch _:Why->{error,Why} after catch file:close(F) end,
+                    catch _:Why ->
+                        try file:close(F) catch _:_ -> ok end,
+                        {error,Why}
+                    end,
                     case R of ok->ok;_->file:delete(Tmp),R end;
                 E->E
             end;

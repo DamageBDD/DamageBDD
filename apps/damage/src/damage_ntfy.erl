@@ -32,7 +32,9 @@ request(Expected,Op) ->
         {ok,Pid,Lease} when Expected =:= any; Expected =:= Pid ->
             try gen_server:call(Pid,{request,Lease,Op},15000)
             catch exit:_ -> {error,unavailable} end;
-        {ok,_,Lease} -> _ = catch release(Lease), {error,unavailable};
+        {ok,_,Lease} ->
+            try release(Lease) catch _:_ -> ok end,
+            {error,unavailable};
         Error -> Error
     end.
 enqueue(Job) ->

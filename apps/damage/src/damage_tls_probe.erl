@@ -75,7 +75,9 @@ observe(Target, IP, Settings, Kind, Capabilities, Trust) ->
                 try ssl:connect(IP, maps:get(port, Target), AF ++ Trust ++ Opts, Timeout) of
                     {ok, Socket} ->
                         try successful(Socket, Target, Settings, Kind, Offer, Table)
-                        after _ = catch ssl:close(Socket, 1000) end;
+                        after
+                            try ssl:close(Socket, 1000) catch _:_ -> ok end
+                        end;
                     {error, Reason} -> failed(Kind, Reason, Table)
                 catch
                     error:badarg -> empty(Kind, local_capability_error, false);

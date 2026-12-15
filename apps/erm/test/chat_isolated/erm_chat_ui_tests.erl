@@ -186,9 +186,11 @@ malformed_reply_requires_history_before_resend_test_() -> {timeout, 15, fun() ->
 end) end}.
 
 status_and_diagnostics_redact_token_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
-    Public = [erm_chat:status(), sys:get_status(erm_chat),
-              erm_chat:format_status(#{state => #{token => ?TOKEN}}),
-              erm_chat:format_status(normal, [[], #{token => ?TOKEN}]), objects()],
+    CrashStatus = #{state => #{token => ?TOKEN}, reason => {error, ?TOKEN},
+                    message => {configure, ?TOKEN}, log => [{in, ?TOKEN}]},
+    ?assertEqual(#{state => redacted, reason => redacted, message => redacted, log => []},
+                 erm_chat:format_status(CrashStatus)),
+    Public = [erm_chat:status(), sys:get_status(erm_chat), objects()],
     ?assertEqual(nomatch, binary:match(term_to_binary(Public), ?TOKEN)),
     ?assertEqual(<<>>, text(erm_chat_token)),
     ?assertMatch(#{credentials_configured := true}, erm_chat:status())

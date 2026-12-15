@@ -214,7 +214,9 @@ info(ntfy_tick,Req,S) ->
 info({ntfy_close,Ref,_},Req,#{ref := Ref}=S) -> finish(Req,S);
 info({'DOWN',Mon,process,_,_},Req,#{broker_monitor := Mon}=S) -> finish(Req,S);
 info(_,Req,S) -> {ok,Req,S,hibernate}.
-finish(Req,S) -> _ = catch cowboy_req:stream_body(<<>>,fin,Req), {stop,Req,S}.
+finish(Req,S) ->
+    try cowboy_req:stream_body(<<>>,fin,Req) catch _:_ -> ok end,
+    {stop,Req,S}.
 
 %% Cowboy changes process for WebSockets. Register here, never in init/2.
 websocket_init(S) ->

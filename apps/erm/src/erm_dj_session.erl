@@ -440,7 +440,7 @@ start_ahead(Slot,Kind,Track,Fun,Timeout,S) ->
                     {received,Ref}->demonitor(Mon,[flush]);
                     {'DOWN',Mon,process,Parent,_}->
                         case Result of
-                            {ok,#{path:=Path},Id}->catch Player:command(discard_next,[Id,Path],3000);
+                            {ok,#{path:=Path},Id}->discard_next(Player,Id,Path);
                             _->ok
                         end
                 end
@@ -499,7 +499,13 @@ adopt_stage(S=#{entry:=Old,staged:=#{entry:=Id,track:=T},queue:=[_|Rest],warm:=W
     %% the already-loaded audio or holds the session's player permit callback.
     Parent=self(),
     spawn_link(fun()->
-        case catch M:started(T) of
+        Result = try M:started(T)
+                 catch
+                     throw:Value -> Value;
+                     exit:Why -> {'EXIT',Why};
+                     error:Why:Stack -> {'EXIT',{Why,Stack}}
+                 end,
+        case Result of
             {ok,_}->ok;
             ok->ok;
             Reason->Parent!{accounting_error,Id,Reason}
@@ -525,7 +531,12 @@ discard_stale(staging,{ok,T,Id},S)->discard(Id,T,S);
 discard_stale(_,_,_)->ok.
 discard(Id,#{path:=Path},S)->
     Player=module(player_module,erm_mpv_proc,S),
-    spawn(fun()->catch Player:command(discard_next,[Id,Path],3000) end),ok.
+    spawn(fun()->discard_next(Player,Id,Path) end),ok.
+
+discard_next(Player,Id,Path) ->
+    try Player:command(discard_next,[Id,Path],3000)
+    catch _:_ -> ok
+    end.
 
 cancel_ahead(Slot,S)->
     case maps:get(Slot,S) of

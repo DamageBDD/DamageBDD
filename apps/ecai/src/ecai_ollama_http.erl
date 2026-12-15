@@ -425,9 +425,11 @@ reply_inference(Response, true, Headers0, Req0, State) ->
     Req1 = cowboy_req:reply(200, Headers, Body, Req0),
     {stop, Req1, State}.
 
+-ifdef(TEST).
 tags_response() ->
     Models = [tag_model(M) || M <- ecai_ollama_model_registry:list()],
     #{<<"models">> => Models}.
+-endif.
 
 tag_model(Model) ->
     Name = maps:get(name, Model),

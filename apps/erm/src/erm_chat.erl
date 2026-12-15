@@ -8,7 +8,7 @@
          show/0, hide/0, stop/0, status/0, new/0, open/1, send/1,
          refresh/0, stop_waiting/0, configure/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
-         terminate/2, code_change/3, format_status/1, format_status/2]).
+         terminate/2, code_change/3, format_status/1]).
 
 -record(state, {config, api = erm_chat_api, window, widgets = #{}, gtk_monitor,
                 chats = #{}, order = [], active, jobs = #{}, sidebar_epoch = 0,
@@ -168,8 +168,10 @@ terminate(_, S) ->
     _ = safe(fun() -> gtkgs:remove_stylesheet(erm_chat) end),
     ok.
 code_change(_, S, _) -> {ok, S}.
-format_status(_) -> #{state => redacted}.
-format_status(_, _) -> [{data, [{"State", redacted}]}].
+format_status(Status) ->
+    maps:map(fun(log, _) -> [];
+                (_, _) -> redacted
+             end, Status).
 
 %% Each job carries its target, and each read carries a generation. No worker
 %% can mutate widgets or relabel a reply as belonging to another conversation.

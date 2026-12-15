@@ -123,7 +123,8 @@ trial(M,Cat,V,Built,I)->
         <<"truth_matrix">>=>case Truth of null->null;_->?A:json_matrix(Truth) end,
         <<"results">>=>maps:from_list([{Mode,R}||{Mode,R,_}<-Results])},
       maps:from_list([{Mode,Us}||{Mode,_,Us}<-Results])}.
-auto(0.0,D)->D;auto(V,_)->V.
+auto(Value, Default) when is_float(Value), Value == 0.0 -> Default;
+auto(Value, _) -> Value.
 metrics(_,null,null,_)->null;
 metrics(#{<<"candidate">>:=null},IDs,_,_)->
     #{<<"correct_matches">>=>0,<<"false_matches">>=>0,<<"missed_true">>=>length([I||I<-IDs,I>0]),
