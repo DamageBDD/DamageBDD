@@ -41,6 +41,14 @@ workspace launcher. Reloading the WM reapplies configuration and publishes the
 same token without recreating workspaces. The X11, clipboard and window menu
 helpers retain their existing Python 3 implementation.
 
+F1 shows a browser's current tag on the RandR primary monitor and focuses
+the browser window. With several browsers open, it prefers one on the
+primary monitor's visible tag, then one on the browser shortcut's default
+tag, then the most recently focused browser. If there is no browser, F1
+opens tag `2` on desktop or `web` on touch. If the primary output cannot be
+matched to a WM monitor, F1 uses monitor `0`. A tag already visible on
+another monitor swaps onto the primary when both monitors permit it.
+
 The ERM tmux worker publishes `ERM_TMUX_PATH`, `ERM_TMUX_OUTER_SOCKET` and the
 corresponding inner/config endpoint variables to the WM after reconciliation.
 F11/F12 and the other named terminal shortcuts attach to the exact outer

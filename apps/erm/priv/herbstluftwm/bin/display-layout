@@ -19,6 +19,7 @@ CEREBRUS = (
     ('DP-5', '1920x1080', 0, 0, 'normal', False),
 )
 DISABLED = ('DP-1', 'DP-2', 'DP-4')
+RECTANGLE_FORMAT = '{width}x{height}{x:+d}{y:+d}'
 ROTATIONS = {
     'normal': (1, 0, 0, 0, 1, 0),
     'left': (0, -1, 1, 1, 0, 0),
@@ -38,6 +39,8 @@ def parse_outputs(text):
         match = re.match(r'^(\S+) (connected|disconnected)\b(.*)$', line)
         if match:
             name, state, detail = match.groups()
+            # RandR tools can print negative offsets as either -N or +-N.
+            detail = detail.replace('+-', '-')
             current = {'connected': state == 'connected', 'primary': bool(re.search(r'\bprimary\b', detail)),
                        'geometry': None, 'modes': [], 'current_mode': None, 'current_rate': None}
             geometry = re.search(r'\b(\d+)x(\d+)([+-]\d+)([+-]\d+)', detail)
@@ -320,10 +323,20 @@ class Layout:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('apply', 'status'), nargs='?', default='status')
+    parser.add_argument('action', choices=('apply', 'status', 'primary-rectangle'), nargs='?', default='status',
+                        help='apply the layout, report status, or print the active RandR primary rectangle')
     parser.add_argument('--rectangle', action='store_true', help='print only the active Hotlotus WxH+X+Y rectangle')
     args = parser.parse_args()
     layout = Layout()
+    if args.action == 'primary-rectangle':
+        if not layout.env.get('DISPLAY') or layout.env.get('XDG_SESSION_TYPE') == 'wayland':
+            return 1
+        _, outputs = parse_outputs(layout.command(['xrandr', '--current']) or '')
+        for output in outputs.values():
+            if output['primary'] and output['connected'] and output['geometry']:
+                print(RECTANGLE_FORMAT.format(**output['geometry']))
+                return 0
+        return 1
     try:
         result = layout.execute(apply=args.action == 'apply')
     except (ValueError, TypeError) as error:
@@ -335,7 +348,7 @@ def main():
     if args.rectangle:
         geometry = result['hotlotus']['geometry']
         if geometry and result['hotlotus']['present']:
-            print('{width}x{height}{x:+d}{y:+d}'.format(**geometry))
+            print(RECTANGLE_FORMAT.format(**geometry))
         else:
             return 1
     else:

@@ -238,8 +238,78 @@ def clean(value, limit=16000):
 def browser_class(class_name, browser):
     class_name = class_name.casefold()
     if browser == "firefox":
-        return any(x in class_name for x in ("firefox", "floorp", "librewolf", "waterfox", "zen"))
+        return (any(x in class_name for x in ("firefox", "floorp", "librewolf", "waterfox"))
+                or bool(re.search(r"(?:^|[. _-])zen(?:$|[. _-])", class_name)))
     return any(x in class_name for x in ("chrom", "brave", "vivaldi", "microsoft-edge"))
+
+
+def primary_monitor():
+    monitors = [line.split(maxsplit=2) for line in hc("list_monitors").splitlines()]
+    if len(monitors) > 1:
+        try:
+            result = subprocess.run([Path(__file__).with_name("display-layout"), "primary-rectangle"],
+                                    capture_output=True, text=True, timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            return "0"
+        if result.returncode == 0:
+            rectangle = result.stdout.strip()
+            for fields in monitors:
+                if len(fields) >= 2 and fields[1].replace("+-", "-") == rectangle:
+                    return fields[0].removesuffix(":")
+    return "0"
+
+
+def show_browser_tag(monitor, fallback_tag, window_id=None):
+    use = ["use", fallback_tag]
+    verify = ["compare", "monitors.focus.tag", "=", fallback_tag]
+    if window_id:
+        # Read the live tag inside the WM command. The browser can move after
+        # the snapshot, and tag names can contain spaces or command separators.
+        tag = ["substitute", "BROWSER_TAG", f"clients.{window_id}.tag"]
+        use = [*tag, "use", "BROWSER_TAG"]
+        verify = [*tag, "compare", "monitors.focus.tag", "=", "BROWSER_TAG"]
+
+    # 'use' needs swapping enabled to bring an already visible tag here.
+    # Restore the previous policy even on failure, within the same IPC call.
+    # A native tag lock can prevent the swap. Verify the result before jumpto
+    # so a locked tag cannot take focus back to the secondary monitor.
+    # Keep control words distinct from a literal fallback tag (e.g. ":").
+    token = uuid.uuid4().hex
+    outer, inner, saved = "and_" + token, "chain_" + token, "swap_" + token
+    swap = "settings.swap_monitors_to_get_tag"
+    command = ["and", outer, "focus_monitor", monitor,
+               outer, "substitute", saved, swap, "chain",
+               inner, "set_attr", swap, "true", inner, *use, inner, "set_attr", swap, saved,
+               outer, "focus_monitor", monitor, outer, *verify]
+    if window_id:
+        command += [outer, "jumpto", window_id]
+    hc(*command)
+
+
+def focus_browser(fallback_tag):
+    monitor = primary_monitor()
+    visible_tag = hc("get_attr", f"monitors.{monitor}.tag").rstrip("\n")
+    try:
+        state = read_json(runtime_dir() / "windows.json")
+    except (OSError, RuntimeError):
+        state = None
+    for attempt in range(2):
+        # Use the cache for focus history only. The daemon can be stopped or
+        # a browser can have opened, closed or moved since its last hook.
+        state = snapshot(state)
+        browsers = (w for w in state["windows"] if browser_class(w["class"], "firefox")
+                    or browser_class(w["class"], "chromium"))
+        browser = max(browsers, default=None, key=lambda w: (
+            w["tag"] == visible_tag, w["tag"] == fallback_tag,
+            w["id"] == state["current"], w["rank"]))
+        wid = browser["id"] if browser else None
+        try:
+            show_browser_tag(monitor, fallback_tag, wid)
+            return 0
+        except RuntimeError as error:
+            if attempt or not wid or hc("try", "get_attr", f"clients.{wid}.winid").strip():
+                target = f"browser window {wid}" if wid else f"fallback tag {fallback_tag!r}"
+                raise RuntimeError(f"Could not show {target} on monitor {monitor}. Check monitor tag locks.") from error
 
 
 def match_browser_window(tab, browser, windows):
@@ -347,6 +417,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("daemon", help="Refresh the runtime cache from HLWM hooks")
+    focus = commands.add_parser("focus-browser", help="Show a browser's tag on the primary monitor")
+    focus.add_argument("fallback_tag")
     for name in ("menu", "list"):
         command = commands.add_parser(name)
         command.add_argument("--font", default="Noto Sans 14")
@@ -355,6 +427,8 @@ def main():
     args = parser.parse_args()
     if args.command == "daemon":
         return daemon()
+    if args.command == "focus-browser":
+        return focus_browser(args.fallback_tag)
     if args.command == "refresh":
         hc("emit_hook", "window_index_refresh")
         return 0

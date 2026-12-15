@@ -107,6 +107,24 @@ class DisplayLayoutTests(unittest.TestCase):
         self.assertEqual(json.loads(second.stdout)['layout'], 'unchanged')
         self.assertEqual(self.mutations(), initial)
 
+    def test_primary_rectangle_uses_current_randr_geometry_only(self):
+        self.state['randr'] = self.state['randr'].replace('2560x1440+1920+0', '2560x1440+-1920-40')
+        self.save()
+        result = self.run_helper('primary-rectangle')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, '2560x1440-1920-40\n')
+        self.assertEqual(self.commands(), [['xrandr', '--current']])
+
+    def test_primary_rectangle_requires_an_active_primary(self):
+        for query in ('DP-0 connected 2560x1440+0+0', 'DP-0 connected primary',
+                      'DP-0 disconnected primary 2560x1440+0+0'):
+            with self.subTest(query=query):
+                self.state['randr'] = query
+                self.save()
+                result = self.run_helper('primary-rectangle')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+
     def test_absent_hotlotus_leaves_auto_layout_intact(self):
         self.state['devices'] = self.state['devices'].replace('hotlotus', 'other')
         self.save()

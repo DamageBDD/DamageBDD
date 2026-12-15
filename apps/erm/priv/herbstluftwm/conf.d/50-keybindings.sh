@@ -12,7 +12,7 @@ else
 fi
 
 # Original-style monitor/tag hotkeys, made safe for single-monitor devices.
-hc keybind F1  spawn "$HLWM_BIN/focus-tag.sh" 0 "$F1_TAG"
+hc keybind F1  spawn "$HLWM_BIN/window-index" focus-browser "$F1_TAG"
 hc keybind F11 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" 1 "$F11_TAG" term0
 hc keybind F12 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" 0 "$F12_TAG" term1
 

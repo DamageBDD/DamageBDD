@@ -12,7 +12,7 @@ PACKAGE = APP / "packaging" / "desktop"
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
-                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/x11-env")
+                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env")
 
 
 class LauncherTests(unittest.TestCase):

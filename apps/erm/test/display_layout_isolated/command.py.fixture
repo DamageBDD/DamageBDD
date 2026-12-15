@@ -14,7 +14,7 @@ with open(os.environ['ERM_LAYOUT_TEST_LOG'], 'a') as stream:
     stream.write(json.dumps([name, *args]) + '\n')
 
 if name == 'xrandr':
-    if args == ['--query']:
+    if args in (['--query'], ['--current']):
         print(state['randr'], end='')
     elif args[:1] == ['--dryrun']:
         sys.exit(state.get('dryrun_status', 0))

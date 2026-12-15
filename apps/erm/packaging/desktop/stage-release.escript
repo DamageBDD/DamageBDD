@@ -36,7 +36,8 @@ main([Release0, Source0]) ->
         required_executable(filename:join(Herbst, "autostart")),
         lists:foreach(fun(Name) ->
             required_executable(filename:join([Herbst, "bin", Name])) end,
-            ["display-layout", "erm-switch-lock", "session-menu", "term.sh", "focus-term.sh", "focus-tag.sh", "x11-env"]),
+            ["display-layout", "erm-switch-lock", "session-menu", "term.sh", "focus-term.sh", "focus-tag.sh",
+             "window-index", "x11-env"]),
         required(filename:join([Herbst, "lib", "common.sh"])),
         lists:foreach(fun(Name) ->
             required(filename:join([Herbst, "conf.d", Name ++ ".sh"])) end,
