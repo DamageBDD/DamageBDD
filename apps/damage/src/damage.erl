@@ -1254,15 +1254,13 @@ normalize_step_module(M) when is_list(M) ->
     list_to_atom(M).
 execute_step_module(
     Config,
-    #{public_key := AeAccount} = ContextIn,
+    #{public_key := _} = ContextIn,
     {StepKeyWord, LineNo, Body, Args} = Step,
     StepModule
 ) ->
     try execute_step_function(Config, ContextIn, Step, StepModule) of
         Context when is_map(Context) ->
-            Context0 = maps:put(step_found, true, Context),
-            damage_metrics:update(success, AeAccount),
-            Context0;
+            maps:put(step_found, true, Context);
         {throw, Reason, Stack} ->
             ?LOG_ERROR(
                 "Step execution failed module=~p line=~p reason=~s stack=~s step=~s",
@@ -1274,7 +1272,6 @@ execute_step_module(
                     safe_log_term(ContextIn, Step)
                 ]
             ),
-            damage_metrics:update(fail, AeAccount),
             formatter:format(
                 Config,
                 step,
@@ -1286,7 +1283,6 @@ execute_step_module(
                 maps:put(failing_step, Step, maps:put(fail, Reason, ContextIn))
             );
         {error, Reason, Stacktrace} ->
-            damage_metrics:update(fail, AeAccount),
             ?LOG_ERROR("Step execution failed module=~p line=~p stack=~s", [
                 StepModule, LineNo, safe_log_term(ContextIn, Stacktrace)
             ]),
@@ -1304,7 +1300,6 @@ execute_step_module(
             Reason = damage_utils:strf(<<"invalid context from ~p ~p ~p">>, [
                 StepModule, Step, Error
             ]),
-            damage_metrics:update(fail, AeAccount),
             ?LOG_ERROR("Step execution failed unhandled module=~p line=~p error=~s stack=~s", [
                 StepModule,
                 LineNo,
@@ -1325,7 +1320,6 @@ execute_step_module(
             Reason = damage_utils:strf(<<"Unauthorized to execute step ~p ~p.">>, [
                 StepModule, Step
             ]),
-            damage_metrics:update(fail, AeAccount),
             formatter:format(
                 Config,
                 step,
@@ -1340,7 +1334,6 @@ execute_step_module(
             Reason = damage_utils:strf(<<"invalid context from ~p ~p ~p">>, [
                 StepModule, Step, Other
             ]),
-            damage_metrics:update(fail, AeAccount),
             ?LOG_ERROR("Step execution failed unhandled module=~p line=~p result=~s", [
                 StepModule, LineNo, safe_log_term(ContextIn, Other)
             ]),
@@ -1373,7 +1366,6 @@ execute_step_module(
                             safe_log_term(ContextIn, Step)
                         ]
                     ),
-                    damage_metrics:update(fail, AeAccount),
                     formatter:format(
                         Config,
                         step,
@@ -1403,7 +1395,6 @@ execute_step_module(
                             safe_log_term(ContextIn, Step)
                         ]
                     ),
-                    damage_metrics:update(fail, AeAccount),
                     formatter:format(
                         Config,
                         step,
@@ -1427,7 +1418,6 @@ execute_step_module(
                     safe_log_term(ContextIn, Step)
                 ]
             ),
-            damage_metrics:update(fail, AeAccount),
             formatter:format(
                 Config,
                 step,
@@ -1580,6 +1570,11 @@ execute_step(Config, Step, #{fail := _} = Context) ->
             Context
     end;
 execute_step(Config, Step, Context) ->
+    damage_metrics:observe_step(Config, maps:get(public_key, Context, undefined), fun() ->
+        run_step(Config, Step, Context)
+    end).
+
+run_step(Config, Step, Context) ->
     {LineNo, StepKeyWord, Body, StepArgs} = normalize_step(Step),
     case damage_context:render_body_args(Body, Context) of
         {error, {Body1, Args1}, Reason} ->
@@ -1589,7 +1584,6 @@ execute_step(Config, Step, Context) ->
                 step,
                 {StepKeyWord, LineNo, Body1, Args2, Context, {fail, Reason}}
             ),
-            damage_metrics:update(fail, maps:get(public_key, Context)),
             maps:put(failing_step, tuple_to_list(Step), Context);
         {ok, {Body1, Args1}} ->
             Args2 = merge_step_args(Args1, StepArgs),
@@ -1703,7 +1697,6 @@ execute_step_resolved(Config, Context, Step, LineNo, StepKeyWord, Body1, Args2) 
                         step,
                         {StepKeyWord, LineNo, Body1, Args2, Context, notfound}
                     ),
-                    damage_metrics:update(notfound, maps:get(public_key, Context)),
                     maps:put(
                         fail,
                         {step_not_found, StepKeyWord, LineNo},
@@ -1724,7 +1717,6 @@ execute_step_resolved(Config, Context, Step, LineNo, StepKeyWord, Body1, Args2) 
                 step,
                 {StepKeyWord, LineNo, Body1, Args2, Context, invalid_context}
             ),
-            damage_metrics:update(notfound, maps:get(public_key, Context)),
             maps:put(failing_step, Step, Context)
     end.
 

@@ -301,83 +301,81 @@ generate_l402_invoice(Req0, State) ->
             end
     end.
 
-generate_l402_invoice_ready(execute_feature, Req, State, Scope) ->
-    maybe_dynamic_price(Req, State, Scope);
-generate_l402_invoice_ready(execute_feature_from_ipfs, Req, State, Scope) ->
-    maybe_dynamic_ipfs_price(Req, State, Scope);
+generate_l402_invoice_ready(Action, Req, State, Scope) when
+    Action =:= execute_feature; Action =:= execute_feature_from_ipfs
+->
+    case cowboy_req:method(Req) of
+        Method when Method =:= <<"POST">>; Method =:= <<"PUT">> ->
+            quote_execution_request(Req, State, Scope);
+        _ -> static_l402(Req, State, Scope)
+    end;
+generate_l402_invoice_ready(mint, Req, State, Scope) ->
+    damage_nwc_http:with_l402_mint_ready(Req, State, fun(R, S) -> static_l402(R, S, Scope) end);
 generate_l402_invoice_ready(_Action, Req, State, Scope) ->
     static_l402(Req, State, Scope).
 
-maybe_dynamic_price(Req0, State, Scope) ->
-    case cowboy_req:has_body(Req0) of
-        true ->
-            {ok, FeatureBin, Req1} = cowboy_req:read_body(Req0),
-            case dry_run_cost_msat(FeatureBin, State, Req1) of
-                {ok, AmountMsat, DryRec} ->
-                    Body = jsx:encode(#{
-                        status => <<"payment_required">>,
-                        scope => Scope,
-                        amount_msat => AmountMsat,
-                        dry_run => DryRec
-                    }),
-                    handle_l402_challenge(
-                        Req1,
-                        State,
-                        fun() ->
-                            damage_l402:challenge_with_body(
-                                Req1, Scope, AmountMsat, Body
-                            )
-                        end
-                    );
-                {error, _Why} ->
-                    static_l402(Req1, State, Scope)
-            end;
-        false ->
-            static_l402(Req0, State, Scope)
+quote_execution_request(Req, State, Scope) ->
+    Finish = fun(Context, S, R, _StreamMode) -> quote_execution(Context, S, R, Scope) end,
+    try cowboy_req:parse_header(<<"content-type">>, Req) of
+        {<<"application">>, <<"json">>, _} -> execution_json_request(Req, State, attempt_atom, Finish);
+        {<<"text">>, <<"plain">>, _} -> execution_text_request(Req, State, Finish);
+        {<<"application">>, <<"x-www-form-urlencoded">>, _} ->
+            execution_text_request(Req, State, Finish);
+        _ -> execution_quote_error(415, <<"UNSUPPORTED_EXECUTION_CONTENT_TYPE">>, Req, State)
+    catch
+        exit:{request_error, _, _} ->
+            execution_quote_error(400, <<"INVALID_EXECUTION_CONTENT_TYPE">>, Req, State)
     end.
 
-maybe_dynamic_ipfs_price(Req0, State, Scope) ->
-    case cowboy_req:has_body(Req0) of
-        true ->
-            {ok, Body, Req1} = cowboy_req:read_body(Req0),
-            case decode_json(Body) of
-                {ok, Json0} when is_map(Json0) ->
-                    case hydrate_feature_json(Json0) of
-                        {ok, Json1} ->
-                            case normalize_execution_json_context(Json1) of
-                                {ok, ExecutionJson} ->
-                                    case dry_run_ipfs_cost_msat(ExecutionJson, State, Req1) of
-                                        {ok, AmountMsat, DryRec} ->
-                                            BodyOut = jsx:encode(#{
-                                                status => <<"payment_required">>,
-                                                scope => Scope,
-                                                amount_msat => AmountMsat,
-                                                dry_run => DryRec
-                                            }),
-                                            handle_l402_challenge(
-                                                Req1,
-                                                State,
-                                                fun() ->
-                                                    damage_l402:challenge_with_body(
-                                                        Req1, Scope, AmountMsat, BodyOut
-                                                    )
-                                                end
-                                            );
-                                        {error, _Why} ->
-                                            static_l402(Req1, State, Scope)
-                                    end;
-                                {error, _Why} ->
-                                    static_l402(Req1, State, Scope)
-                            end;
-                        {error, _Why} ->
-                            static_l402(Req1, State, Scope)
-                    end;
+quote_execution(#{feature := Feature} = Context, State, Req, Scope) when
+    is_binary(Feature), byte_size(Feature) > 0
+->
+    case damage_auth:l402_execution_account() of
+        {ok, Account} ->
+            DryContext = Context#{stream => nostream, public_key => Account},
+            case execute_bdd(DryContext, State, Req, [{dry_run, true}]) of
+                {200, #{status := <<"ok">>, cost := Cost, feature_hash := _} = Dry}
+                  when is_number(Cost), Cost >= 0 ->
+                    quote_funded_execution(Account, Cost, Dry, Req, State, Scope);
+                {Code, _} when is_integer(Code), Code >= 400, Code < 500 ->
+                    execution_quote_error(Code, <<"EXECUTION_DRY_RUN_REJECTED">>, Req, State);
                 _ ->
-                    static_l402(Req1, State, Scope)
+                    execution_quote_error(503, <<"EXECUTION_DRY_RUN_UNAVAILABLE">>, Req, State)
             end;
-        false ->
-            static_l402(Req0, State, Scope)
+        {error, _} ->
+            execution_quote_error(503, <<"L402_EXECUTION_ACCOUNT_UNAVAILABLE">>, Req, State)
+    end;
+quote_execution(_, State, Req, _Scope) ->
+    execution_quote_error(400, <<"MISSING_FEATURE">>, Req, State).
+
+quote_funded_execution(Account, Cost, Dry, Req, State, Scope) ->
+    %% The execution still checks again on redemption. This read reserves no tokens.
+    case damage_balance_cache:has_enough_damage(Account, charge_hits(Cost)) of
+        {ok, _, Snapshot} when not is_map_key(error, Snapshot) ->
+            MinSats = application:get_env(damage, l402_min_sats, 1),
+            case price_feed:execution_quote(ceil_damage(cost_hits_to_damage(Cost)), MinSats) of
+                {ok, #{sats := Sats, damage_amount := Damage} = Quote} when Sats > 0 ->
+                    Amount = 1000 * Sats,
+                    DryOut = Dry#{
+                        cost_hits => Cost, cost_damage => Damage, cost_sats => Sats,
+                        cost_btc => sats_to_btc(Sats), sats => Sats, amount_msat => Amount
+                    },
+                    Body = jsx:encode(#{
+                        status => <<"payment_required">>, scope => Scope,
+                        amount_msat => Amount, dry_run => DryOut, quote => Quote
+                    }),
+                    handle_l402_challenge(Req, State, fun() ->
+                        damage_l402:challenge_with_body(Req, Scope, Amount, Body)
+                    end);
+                _ -> execution_quote_error(503, <<"L402_PRICE_UNAVAILABLE">>, Req, State)
+            end;
+        _ -> execution_quote_error(503, <<"L402_EXECUTION_BALANCE_UNAVAILABLE">>, Req, State)
     end.
+
+execution_quote_error(Status, Error, Req, State) ->
+    Headers = #{<<"content-type">> => <<"application/json">>, <<"cache-control">> => <<"no-store">>},
+    Body = jsx:encode(#{status => <<"notok">>, error => Error, retryable => Status >= 500}),
+    {stop, cowboy_req:reply(Status, Headers, Body, Req), State}.
 
 static_l402(Req, State, Scope) ->
     PriceMsat = application:get_env(damage, l402_price_msat, 1000),
@@ -499,68 +497,6 @@ secret_reason_bin(Reason) ->
     case secrets_unavailable_reason(Reason) of
         true -> <<"node_locked">>;
         false -> to_bin(io_lib:format("~p", [Reason]))
-    end.
-
-dry_run_cost_msat(FeatureBin, State, Req) ->
-    case damage_auth:l402_execution_account() of
-        {ok, L402Account} ->
-            %% Price the protected execution using the same account that will
-            %% execute after payment: the node's configured l402_account.
-            Context0 = #{
-                feature => FeatureBin,
-                stream => nostream,
-                concurrency => 1,
-                color_formatter => false,
-                public_key => L402Account
-            },
-            dry_run_cost_msat_for_context(Context0, State, Req);
-        {error, _Why} = Error ->
-            Error
-    end.
-
-dry_run_ipfs_cost_msat(ExecutionJson, State, Req) ->
-    case damage_auth:l402_execution_account() of
-        {ok, L402Account} ->
-            Context0 = maps:merge(
-                ExecutionJson,
-                #{
-                    stream => nostream,
-                    concurrency => 1,
-                    color_formatter => false,
-                    public_key => L402Account
-                }
-            ),
-            dry_run_cost_msat_for_context(Context0, State, Req);
-        {error, _Why} = Error ->
-            Error
-    end.
-
-dry_run_cost_msat_for_context(Context0, State, Req) ->
-    case execute_bdd(Context0, State, Req, [{dry_run, true}]) of
-        {200, #{status := <<"ok">>, cost := Cost, feature_hash := FeatureHash} = DryRec} ->
-            %% Convert DAMAGE cost hits -> whole DAMAGE -> sats -> msat.
-            CostDamage = ceil_damage(cost_hits_to_damage(Cost)),
-            ?LOG_DEBUG("cost_hits=~p cost_damage=~p", [Cost, CostDamage]),
-            Sats = price_feed:damage_to_sats(CostDamage),
-            MinSats = application:get_env(damage, l402_min_sats, 1),
-            Sats1 = max(MinSats, Sats),
-            AmountMsat = Sats1 * 1000,
-
-            %% Return dry-run + explicit keys client wants
-            DryOut =
-                DryRec#{
-                    cost_hits => Cost,
-                    cost_damage => CostDamage,
-                    feature_hash => FeatureHash,
-                    sats => Sats1,
-                    amount_msat => AmountMsat
-                },
-
-            {ok, AmountMsat, DryOut};
-        {200, Other} ->
-            {error, {dry_run_not_ok, Other}};
-        {Code, Err} ->
-            {error, {dry_run_failed, Code, Err}}
     end.
 
 content_types_provided(Req, State) ->
@@ -770,6 +706,11 @@ get_config(Config, Context, Req0) ->
 -spec execute_bdd_once(proplists:proplist(), map(), binary()) ->
     {200 | 400 | 500 | 503, map()}.
 execute_bdd_once(Config, Context, FeatureData) ->
+    damage_metrics:observe_feature(Config, fun() ->
+        run_bdd_once(Config, Context, FeatureData)
+    end).
+
+run_bdd_once(Config, Context, FeatureData) ->
     Response =
         case damage:execute_data(Config, Context, FeatureData) of
             %% Failing step (runner-level assertion failure)
@@ -1468,8 +1409,11 @@ redacted_log_term(Context, Term) ->
     end.
 
 decode_json(Data) ->
+    decode_json(Data, atom).
+
+decode_json(Data, Labels) ->
     try
-        {ok, jsx:decode(Data, [{labels, atom}, return_maps])}
+        {ok, jsx:decode(Data, [{labels, Labels}, return_maps])}
     catch
         Class:Reason:Stack ->
             {error, {Class, Reason, Stack}}
@@ -2361,8 +2305,16 @@ from_json(Req0, #{action := tx} = State) ->
             {stop, Req2, State}
     end;
 from_json(Req0, State) ->
-    {ok, Data, Req1} = cowboy_req:read_body(Req0),
-    case decode_json(Data) of
+    execution_json_request(Req0, State, atom, fun execute_feature_http/4).
+
+execution_json_request(Req0, State, Labels, Finish) ->
+    case cowboy_req:read_body(Req0) of
+        {ok, Data, Req1} -> execution_json_body(Data, Req1, State, Labels, Finish);
+        {more, _, Req1} -> execution_quote_error(413, <<"FEATURE_TOO_LARGE">>, Req1, State)
+    end.
+
+execution_json_body(Data, Req1, State, Labels, Finish) ->
+    case decode_json(Data, Labels) of
         {error, DecodeError} ->
             json_decode_failed(Req1, State, "JSON decoding failed", DecodeError);
         {ok, Json0} when is_map(Json0) ->
@@ -2375,19 +2327,28 @@ from_json(Req0, State) ->
                                     stream_mode_error_reply(Req1, State, Reason);
                                 StreamMode ->
                                     ExecutionJson = maps:put(stream, StreamMode, ExecutionJson0),
-                                    execute_feature_http(ExecutionJson, State, Req1, StreamMode)
+                                    Finish(ExecutionJson, State, Req1, StreamMode)
                             end;
                         {error, Reason} ->
                             runtime_context_error_reply(Req1, State, Reason)
                     end;
                 {error, Why} ->
                     ipfs_hydration_error_reply(Req1, State, Why)
-            end
+            end;
+        {ok, _} -> execution_quote_error(400, <<"INVALID_EXECUTION_JSON">>, Req1, State)
     end.
 
 from_html(Req0, State) ->
+    execution_text_request(Req0, State, fun execute_feature_http/4).
+
+execution_text_request(Req0, State, Finish) ->
+    case cowboy_req:read_body(Req0) of
+        {ok, Body, Req1} -> execution_text_body(Body, Req1, State, Finish);
+        {more, _, Req1} -> execution_quote_error(413, <<"FEATURE_TOO_LARGE">>, Req1, State)
+    end.
+
+execution_text_body(Body, Req1, State, Finish) ->
     try
-        {ok, Body, Req1} = cowboy_req:read_body(Req0),
         Concurrency = normalize_concurrency(
             cowboy_req:header(<<"x-damage-concurrency">>, Req1, <<"1">>)
         ),
@@ -2418,7 +2379,7 @@ from_html(Req0, State) ->
                             color_formatter => ColorFormatter
                         },
                         Context = maps:merge(RuntimeContext, BaseContext),
-                        execute_feature_http(Context, State, Req1, StreamMode)
+                        Finish(Context, State, Req1, StreamMode)
                 end
         end
     catch
@@ -2426,7 +2387,7 @@ from_html(Req0, State) ->
             ?LOG_ERROR("from_html request preparation crashed ~p:~p ~p", [
                 Class, Reason, Stack
             ]),
-            reply_execution_crash(Req0, State, Class, Reason)
+            reply_execution_crash(Req1, State, Class, Reason)
     end.
 
 %% Own the complete streaming lifecycle in one place. A caller must never pass

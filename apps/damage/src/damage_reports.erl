@@ -11,6 +11,7 @@
 -license("Apache-2.0").
 
 -export([init/2]).
+-export([malformed_request/2]).
 -export([content_types_provided/2]).
 -export([to_json/2]).
 -export([to_html/2]).
@@ -102,6 +103,12 @@ trails() ->
     ].
 
 init(Req, Opts) -> {cowboy_rest, Req, Opts}.
+
+malformed_request(Req, State) ->
+    case cowboy_req:binding(hash, Req) of
+        undefined -> {false, Req, State};
+        Hash -> {not damage_ipfs:valid_cid(Hash), Req, State}
+    end.
 
 is_authorized(Req, State) ->
     case cowboy_req:binding(hash, Req) of

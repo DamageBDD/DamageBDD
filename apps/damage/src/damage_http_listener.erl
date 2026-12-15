@@ -31,7 +31,7 @@ child_spec(Ref, Ip, Port) ->
     Protocol = #{
         dynamic_buffer => {512, 131072},
         env => #{dispatch => {persistent_term, ?DISPATCH}},
-        metrics_callback => fun prometheus_cowboy2_instrumenter:observe/1,
+        metrics_callback => fun damage_metrics:observe_http/1,
         stream_handlers => [cowboy_telemetry_h, cowboy_metrics_h, cowboy_stream_h],
         middlewares => [cowboy_router, throttling_middleware, cowboy_handler],
         idle_timeout => 90_000_000,

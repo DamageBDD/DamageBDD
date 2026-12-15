@@ -8,7 +8,7 @@
 -endif.
 -export([read_contract/3, decode_contracts/2, decode_node_lookup/1,
          decode_lookup/2, deployment_contract_id/1, confirmed_missing/1,
-         contract_id/1, keypair/1,
+         contract_id/1, check_ledger_admin/2, keypair/1,
          validate_keypair/2, initialize_once/4, journal/1, call/1, mode/1]).
 
 %% The private_key field is a compatibility placeholder for the supplied
@@ -115,6 +115,22 @@ encode_contract(Raw) ->
     try {ok, aeser_api_encoder:encode(contract_pubkey, Raw)}
     catch _:_ -> {error, invalid_contract_id} end.
 
+%% The live ledger, not the configured owner or an operator grant, identifies
+%% the signer authorized for register(). Only compare public addresses.
+check_ledger_admin(Signer, Reply) when is_map(Reply) ->
+    case {return_type(field(return_type, Reply)), account_id(Signer)} of
+        {<<"ok">>, {ok, Expected}} ->
+            case account_id(field(return_value, Reply)) of
+                {ok, Expected} -> ok;
+                {ok, _Other} -> {error, ledger_admin_mismatch};
+                _ -> {error, ledger_admin_unavailable}
+            end;
+        _ -> {error, ledger_admin_unavailable}
+    end;
+check_ledger_admin(_, _) -> {error, ledger_admin_unavailable}.
+
+account_id({address, Raw}) when is_binary(Raw), byte_size(Raw) =:= 32 ->
+    {ok, aeser_api_encoder:encode(account_pubkey, Raw)};
 account_id(Value) -> api_id(account_pubkey, Value).
 api_id(Type, Value) ->
     try
@@ -343,8 +359,9 @@ call(Fun) ->
     try Fun() catch Class:_ -> {error, {operation_failed, Class}} end.
 
 field(Key, Map) ->
-    maps:get(Key, Map, maps:get(atom_to_binary(Key, utf8), Map,
-        maps:get(atom_to_list(Key), Map, undefined))).
+    %% damage_ae adds decoded string-key fields alongside original RPC fields.
+    maps:get(atom_to_list(Key), Map, maps:get(Key, Map,
+        maps:get(atom_to_binary(Key, utf8), Map, undefined))).
 text(B) when is_binary(B) -> B;
 text(L) when is_list(L) ->
     try unicode:characters_to_binary(L) catch _:_ -> undefined end;
