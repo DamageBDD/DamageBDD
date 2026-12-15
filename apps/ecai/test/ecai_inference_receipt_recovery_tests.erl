@@ -202,3 +202,27 @@ callback_loop(State) ->
             {reply, Reply, NewState} = ecai_ollama_pool:handle_call(Msg, From, State),
             gen_server:reply(From, Reply), callback_loop(NewState)
     end.
+
+rate_limit_is_preserved_without_replay_test() ->
+    with_store(fun(S0) ->
+        {reply, {ok, claimed}, S1} = call({receipt_claim, id(), #{request_id => id()}}, S0),
+        {reply, ok, S2} = call({receipt_sent, id(), #{}}, S1),
+        Reason = {ollama_http_status, 429, #{retry_after_seconds => 30, body => <<"secret">>}},
+        {reply, ok, S3} = call({receipt_uncertain, id(), Reason}, S2),
+        {reply, {ok, R}, S3} = call({inference_receipt, id()}, S3),
+        Expected = #{code => ollama_http_status, http_status => 429, retry_after_seconds => 30},
+        ?assertEqual(Expected, maps:get(error_detail, R)),
+        ?assertEqual(nomatch, binary:match(term_to_binary(R), <<"secret">>)),
+        ?assertMatch({reply, {blocked, #{status := uncertain}}, S3},
+            call({receipt_claim, id(), #{}}, S3))
+    end).
+
+rate_limit_rechecks_stored_hints_test() ->
+    with_store(fun(S0) ->
+        lists:foreach(fun({Code, N}) ->
+            D = #{code => ollama_http_status, http_status => Code, retry_after_seconds => N},
+            S = seed(uncertain, #{error_detail => D}, S0),
+            {reply, {ok, R}, S} = call({inference_receipt, id()}, S),
+            ?assertEqual(maps:remove(retry_after_seconds, D), maps:get(error_detail, R))
+        end, [{429, -1}, {429, 86401}, {429, <<"secret">>}, {500, 60}])
+    end).

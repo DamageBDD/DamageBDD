@@ -19,7 +19,7 @@
 -ifdef(TEST).
 -export([decode_json/1, ollama_generation_options/1, anthropic_payload/3,
          decode_anthropic_response/3, anthropic_headers/1, anthropic_native_options/1,
-         bounded_native_request/2]).
+         bounded_native_request/2, ollama_rate_limit/1]).
 -endif.
 
 -define(DEFAULT_HOST, "localhost").
@@ -185,6 +185,24 @@ normalize_provider("ollama") -> ollama;
 normalize_provider("openai") -> openai;
 normalize_provider(Other) -> Other.
 
+%% Keep only one unambiguous delay in seconds. Never propagate a raw
+%% rate-limit response, or treat the hint as permission to repeat a request.
+ollama_rate_limit(Response) ->
+    Hint = case maps:get(headers, Response, []) of
+        Headers when is_list(Headers) ->
+            case [V || {<<"retry-after">>, V} <- Headers] of
+                [Value] when is_binary(Value), byte_size(Value) =< 32 ->
+                    case re:run(Value, <<"\\A[ \\t]*([0-9]+)[ \\t]*\\z">>, [{capture, [1], binary}]) of
+                        {match, [Digits]} ->
+                            ecai_inference_diagnostics:retry_hint(binary_to_integer(Digits));
+                        nomatch -> #{}
+                    end;
+                _ -> #{}
+            end;
+        _ -> #{}
+    end,
+    {error, {ollama_http_status, 429, Hint}}.
+
 ollama_probe(Opts) ->
     case auth_headers(Opts) of
         {error, _} = Error ->
@@ -204,6 +222,8 @@ ollama_probe(Opts) ->
                     Status >= 200, Status < 300
                 ->
                     decode_ollama_tags(Json, maps:get(body, Response, <<>>));
+                {ok, #{status := 429} = Limited} ->
+                    ollama_rate_limit(Limited);
                 {ok, #{status := Status, json := Json, body := RawBody}} ->
                     {error, {ollama_http_status, Status, provider_error(Json, RawBody)}};
                 {ok, #{status := Status, body := RawBody}} ->
@@ -282,6 +302,8 @@ ollama_request(Prompt, JsonMode, Opts) ->
                     Status >= 200, Status < 300
                 ->
                     decode_ollama_response(JsonMode, Json, RawBody, elapsed_ms(Started));
+                {ok, #{status := 429} = Limited} ->
+                    ollama_rate_limit(Limited);
                 {ok, #{status := Status, json := Json, body := RawBody}} ->
                     {error, {ollama_http_status, Status, provider_error(Json, RawBody)}};
                 {ok, #{status := Status, body := RawBody}} ->
@@ -351,6 +373,8 @@ ollama_native_request_ready(Kind, Request0, Opts) ->
                 ->
                     Normalized = json_binary_keys(Json),
                     {ok, Normalized, native_ollama_meta(Normalized, elapsed_ms(Started))};
+                {ok, #{status := 429} = Limited} ->
+                    ollama_rate_limit(Limited);
                 {ok, #{status := Status, json := Json, body := RawBody}} ->
                     {error, {ollama_http_status, Status, provider_error(Json, RawBody)}};
                 {ok, #{status := Status, body := RawBody}} ->

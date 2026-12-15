@@ -1,10 +1,18 @@
 %% Bounded, allowlisted diagnostics: never publish upstream bodies, headers,
 %% prompts, credential names, tokens, filesystem paths or exception terms.
 -module(ecai_inference_diagnostics).
--export([public_error/1]).
+-export([public_error/1, retry_hint/1]).
+
+%% One day is the largest delay retained in public diagnostics. A missing
+%% or unsupported hint leaves the delay unknown, never implicitly zero.
+retry_hint(Seconds) when is_integer(Seconds), Seconds >= 0, Seconds =< 86400 ->
+    #{retry_after_seconds => Seconds};
+retry_hint(_) -> #{}.
 
 public_error(undefined) -> undefined;
 public_error(none) -> undefined;
+public_error({ollama_http_status, 429, #{retry_after_seconds := Seconds}}) ->
+    maps:merge(#{code => ollama_http_status, http_status => 429}, retry_hint(Seconds));
 public_error({Tag, Status, _Body}) when
     (Tag =:= ollama_http_status orelse Tag =:= openai_http_status orelse
      Tag =:= anthropic_http_status), is_integer(Status) ->

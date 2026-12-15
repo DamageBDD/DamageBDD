@@ -1771,7 +1771,12 @@ public_receipt_attempt(Receipt) ->
                 (lists:member(K, [code, phase, reason]) andalso is_atom(V)) orelse
                 (K =:= http_status andalso is_integer(V) andalso V >= 100 andalso V =< 599)
             end, D),
-            Base#{error_detail => Detail};
+            Hint = case D of
+                #{code := ollama_http_status, http_status := 429, retry_after_seconds := Seconds} ->
+                    ecai_inference_diagnostics:retry_hint(Seconds);
+                _ -> #{}
+            end,
+            Base#{error_detail => maps:merge(Detail, Hint)};
         _ -> Base
     end.
 

@@ -5,6 +5,7 @@
     start_link/0,
     start_link/1,
     learn_now/0,
+    resume_after_rate_limit/0,
     reload_runtime/0,
     module_changed/2,
     status/0
@@ -57,7 +58,13 @@
 
 start_link() -> start_link(#{}).
 start_link(Opts) -> gen_server:start_link({local, ?SERVER}, ?MODULE, Opts, []).
-learn_now() -> gen_server:cast(?SERVER, learn_now).
+learn_now() ->
+    case status_snapshot() of
+        #{phase := rate_limited} -> {error, learning_rate_limited};
+        _ -> gen_server:cast(?SERVER, learn_now)
+    end.
+%% Operator action only. This neither approves a receipt nor changes providers.
+resume_after_rate_limit() -> gen_server:call(?SERVER, resume_after_rate_limit, infinity).
 reload_runtime() -> gen_server:call(?SERVER, reload_runtime, 30000).
 module_changed(App, Module) -> gen_server:cast(?SERVER, {module_changed, App, Module}).
 status() -> status_snapshot().
@@ -87,12 +94,29 @@ init(Opts) ->
         fresh -> self() ! start_cycle;
         resume -> self() ! resume_cycle;
         finalize -> self() ! finalize_cycle;
+        rate_limited -> ok;
         idle -> ok
     end,
     {ok, State1}.
 
 handle_call(status, _From, State) ->
     {reply, status_map(State, runtime_policy_status()), State};
+handle_call(resume_after_rate_limit, _From, State = #state{phase = rate_limited}) ->
+    case can_resume(State, fun read_receipt/1, erlang:system_time(second)) of
+        ok ->
+            case ecai_code_runtime_config:learning_admission() of
+                {ok, _} ->
+                    %% Rebuild the queue from a fresh pin. Successful cards remain reusable.
+                    %% Keep the durable hold until the new queue is checkpointed.
+                    Next = State#state{phase = idle, opts = maps:remove(rate_limits, State#state.opts)},
+                    {noreply, Started} = handle_info(start_cycle, Next),
+                    {reply, ok, Started};
+                Error -> {reply, Error, State}
+            end;
+        Error -> {reply, Error, State}
+    end;
+handle_call(resume_after_rate_limit, _From, State) ->
+    {reply, {error, learner_not_rate_limited}, State};
 handle_call(reload_runtime, _From, State0) ->
     Runtime = ecai_code_runtime_config:get(),
     Learning = maps:get(learning, Runtime),
@@ -110,6 +134,8 @@ handle_call(reload_runtime, _From, State0) ->
 handle_call(_Request, _From, State) ->
     {reply, {error, unsupported_call}, State}.
 
+handle_cast(_, State = #state{phase = rate_limited}) ->
+    {noreply, State};
 handle_cast(learn_now, State0 = #state{phase = idle}) ->
     State1 = (cancel_cycle_timer(State0))#state{refresh_requested = false, ready = false},
     self() ! start_cycle,
@@ -134,6 +160,9 @@ handle_cast({module_changed, App, Module}, State0) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info(Msg, State = #state{phase = rate_limited})
+    when Msg =:= start_cycle; Msg =:= resume_cycle; Msg =:= finalize_cycle ->
+    {noreply, State};
 handle_info(resume_cycle, State0) ->
     case ecai_code_runtime_config:learning_admission() of
         {ok, _} ->
@@ -246,6 +275,16 @@ terminate(_Reason, State0) ->
     ),
     ok.
 
+%% Allow an operator upgrading a suspended learner to attach the verified
+%% pre-upgrade 429 receipt before any queued results or timers are handled.
+code_change(_Old, State, {hold_rate_limit, Id}) ->
+    case rate_limit(Id, read_receipt(Id)) of
+        none -> {error, no_matching_learning_rate_limit};
+        Limit ->
+            Held = hold_rate_limit(State, Id, Limit),
+            ok = checkpoint_and_publish(Held, progress_policy(Held)),
+            {ok, Held}
+    end;
 code_change(_Old, State, _Extra) -> {ok, State}.
 
 begin_full_cycle(State, Commit, Queue, Errors) ->
@@ -327,6 +366,7 @@ enqueue_module_change(_App, _Module, State0 = #state{phase = Phase}) when
     ok = checkpoint_and_publish(State1),
     {noreply, State1}.
 
+dispatch(State = #state{phase = rate_limited}) -> State;
 dispatch(State0) ->
     case can_dispatch(State0) of
         false ->
@@ -359,6 +399,7 @@ normalize_phase(State = #state{inflight = Inflight}) when map_size(Inflight) > 0
 normalize_phase(State) ->
     State#state{phase = queued}.
 
+maybe_finalize(State = #state{phase = rate_limited}) -> State;
 maybe_finalize(State = #state{queue = [], inflight = Inflight}) when map_size(Inflight) =:= 0 ->
     self() ! finalize_cycle,
     State;
@@ -373,7 +414,70 @@ apply_learning_result(_Entry, {ok, App, _Module, Change}, State) ->
     State#state{changed_apps = Changed, completed = State#state.completed + 1};
 apply_learning_result(Entry, {error, Reason}, State) ->
     logger:error("ECAI code learning failed entry=~p reason=~p", [Entry, Reason]),
-    State#state{last_error = {Entry, Reason}}.
+    Failed = case State#state.phase of
+        rate_limited -> State;
+        _ -> State#state{last_error = {Entry, Reason}}
+    end,
+    maybe_hold(Failed, {Entry, Reason}).
+
+%% The billing-sensitive pool returns an error tag on the first failure and
+%% a receipt state on a blocked repeat. Read the actual status from DETS via
+%% its redacted operator API. Never log the provider body or retry a claim.
+read_receipt(Id) ->
+    try ecai_ollama_pool:inference_receipt(Id)
+    catch exit:_ -> {error, receipt_unavailable} end.
+
+maybe_hold(State, {_, {knowledge_card_failed, _, _,
+                        {inference_uncertain, learning, _, Id, _}}}) ->
+    case rate_limit(Id, read_receipt(Id)) of
+        none -> State;
+        Limit -> hold_rate_limit(State, Id, Limit)
+    end;
+maybe_hold(State, _) -> State.
+
+rate_limit(Id, {ok, #{request_id := Id, role := learning, status := uncertain,
+                      error_detail := #{code := ollama_http_status, http_status := 429} = D} = R}) ->
+    Info = maps:with([node_id, model, attempt, uncertain_at], R),
+    maps:merge(Info, maps:with([http_status, retry_after_seconds], D));
+rate_limit(_, _) -> none.
+
+rate_limits(State) -> maps:get(rate_limits, State#state.opts, #{}).
+
+hold_rate_limit(State, Id, Limit) ->
+    logger:warning("ECAI learning paused HTTP 429 receipt=~p detail=~p", [Id, Limit]),
+    Limits = (rate_limits(State))#{Id => Limit},
+    (cancel_cycle_timer(State))#state{
+        phase = rate_limited, ready = false, refresh_requested = false,
+        opts = (State#state.opts)#{rate_limits => Limits}
+    }.
+
+can_resume(#state{inflight = Tasks}, _, _) when map_size(Tasks) > 0 ->
+    {error, learning_still_draining};
+can_resume(State, Read, Now) ->
+    case maps:to_list(rate_limits(State)) of
+        [] -> {error, missing_rate_limit_receipt};
+        Limits -> check_limits(Limits, Read, Now)
+    end.
+
+check_limits([], _, _) -> ok;
+check_limits([{Id, Limit} | Rest], Read, Now) ->
+    case remaining_delay(Limit, Now) of
+        0 ->
+            case Read(Id) of
+                {ok, #{role := learning, request_id := Id, status := Status}}
+                    when Status =:= completed; Status =:= retry_approved ->
+                    check_limits(Rest, Read, Now);
+                _ -> {error, {receipt_review_required, Id}}
+            end;
+        Seconds -> {error, {retry_after_seconds, Seconds}}
+    end.
+
+remaining_delay(#{retry_after_seconds := Seconds, uncertain_at := At}, Now) ->
+    %% Timestamps are recorded at whole-second precision. Round up.
+    try max(0, calendar:rfc3339_to_system_time(binary_to_list(At), [{unit, second}])
+               + Seconds + 1 - Now)
+    catch error:_ -> unknown end;
+remaining_delay(_, _) -> 0.
 
 take_task_by_monitor(MRef, Inflight) ->
     case
@@ -448,6 +552,7 @@ status_map(State, Policy) ->
     #{
         cycle => State#state.cycle,
         source_commit => cycle_commit(State),
+        rate_limits => rate_limits(State),
         phase => State#state.phase,
         current =>
             case Inflight of
@@ -781,24 +886,49 @@ learning_repo_root(Opts) ->
         )
     ).
 
-learn_analysis(App, Analysis, Opts) ->
-    Module = maps:get(module, Analysis),
+learn_analysis(App, Current, Opts) ->
+    Module = maps:get(module, Current),
     Prev = ecai_learning_store:get_analysis(App, Module),
-    AnalysisChanged = analysis_changed(Prev, Analysis),
-    CardCurrent = module_card_current(App, Module, Analysis, Opts),
-    ok = ecai_learning_store:put_analysis(App, Module, Analysis),
+    AnalysisChanged = analysis_changed(Prev, Current),
+    CardCurrent = module_card_current(App, Module, Current, Opts),
     case AnalysisChanged orelse (not CardCurrent) of
         false ->
+            ok = ecai_learning_store:put_analysis(App, Module, Current),
             {ok, App, Module, unchanged};
         true ->
-            case ecai_code_knowledge:learn_module(App, Analysis, ollama_opts(Opts)) of
+            Input = stable_card_input(Prev, Current),
+            %% Keep the pending request reproducible until its card is durable.
+            ok = ecai_learning_store:put_analysis(App, Module, Input),
+            case ecai_code_knowledge:learn_module(App, Input, ollama_opts(Opts)) of
                 {ok, Card} ->
                     ok = ecai_learning_store:put_module_knowledge(App, Module, Card),
+                    %% The release snapshot must record the actual pinned checkout.
+                    case Input =:= Current of
+                        true -> ok;
+                        false -> ok = ecai_learning_store:put_analysis(App, Module, Current)
+                    end,
                     {ok, App, Module, changed};
                 {error, Reason} ->
                     {error, {knowledge_card_failed, App, Module, Reason}}
             end
     end.
+
+%% analysed_at is included both in the prompt and in analysis_sha256.
+%% Reuse the original card input only when all source bytes, module, path
+%% and structural facts still match. An unrelated commit (including a fix
+%% to this learner) must not turn a pending receipt into a new request.
+stable_card_input({ok, #{source_origin := canonical_repository, base_commit := OldCommit,
+                         source := Bytes, source_sha256 := Hash,
+                         analysed_at := _, analysis_sha256 := _} = Old},
+                  #{source_origin := canonical_repository, base_commit := Commit,
+                    source := Bytes, source_sha256 := Hash} = New)
+    when is_binary(Bytes), is_binary(Hash), is_binary(Commit), is_binary(OldCommit) ->
+    Keys = [analysed_at, analysis_sha256, base_commit],
+    case maps:without(Keys, Old) =:= maps:without(Keys, New) of
+        true -> Old;
+        false -> New
+    end;
+stable_card_input(_, New) -> New.
 
 module_card_current(App, Module, Analysis, Opts) ->
     Hash = maps:get(source_sha256, Analysis, undefined),
@@ -1184,6 +1314,7 @@ checkpoint_state(State) ->
     Checkpoint = #{
         schema_version => ?CHECKPOINT_VERSION,
         source_commit => cycle_commit(State),
+        rate_limits => rate_limits(State),
         phase => State#state.phase,
         apps => State#state.apps,
         queue => State#state.queue,
@@ -1240,6 +1371,20 @@ restore_checkpoint(Base, {ok, #{schema_version := ?CHECKPOINT_VERSION} = Cp}) ->
         next_run_at_ms = maps:get(next_run_at_ms, Cp, undefined),
         resume_count = maps:get(resume_count, Cp, 0) + 1
     },
+    case maps:get(rate_limits, Cp, #{}) of
+        Limits when is_map(Limits), map_size(Limits) > 0 ->
+            {State0#state{phase = rate_limited, ready = false, refresh_requested = false,
+                opts = (State0#state.opts)#{rate_limits => Limits}}, rate_limited};
+        _ ->
+            case maybe_hold(State0, State0#state.last_error) of
+                #state{phase = rate_limited} = Held -> {Held, rate_limited};
+                Other -> restore_phase(Phase0, Pending, Other)
+            end
+    end;
+restore_checkpoint(Base, _) ->
+    {Base, fresh}.
+
+restore_phase(Phase0, Pending, State0) ->
     case Phase0 of
         finalizing ->
             {State0#state{phase = finalizing, queue = [], inflight = #{}}, finalize};
@@ -1251,9 +1396,7 @@ restore_checkpoint(Base, {ok, #{schema_version := ?CHECKPOINT_VERSION} = Cp}) ->
             {State0#state{phase = finalizing}, finalize};
         _ ->
             {State0#state{phase = queued, ready = false}, resume}
-    end;
-restore_checkpoint(Base, _) ->
-    {Base, fresh}.
+    end.
 
 restore_schedule(State, idle) ->
     schedule_at_checkpoint(State);
@@ -1299,6 +1442,56 @@ now_iso8601() ->
     ).
 
 -ifdef(TEST).
+
+rate_limit_holds_queue_test() ->
+    Id = binary:copy(<<"a">>, 64),
+    R = #{role => learning, request_id => Id, status => uncertain, attempt => 1,
+          error_detail => #{code => ollama_http_status, http_status => 429,
+                            retry_after_seconds => 12, body => <<"secret">>}},
+    ?assertEqual(none, rate_limit(Id, {ok, R#{role => chat}})),
+    ?assertEqual(none, rate_limit(Id, {ok, R#{error_detail => #{http_status => 503}}})),
+    Limit = rate_limit(Id, {ok, R}),
+    ?assertEqual(#{http_status => 429, retry_after_seconds => 12, attempt => 1}, Limit),
+    Held = hold_rate_limit(#state{phase = learning, queue = [pending], total = 3,
+        refresh_requested = true}, Id, Limit),
+    Drained = apply_learning_result(other, {ok, damage, other, changed}, Held),
+    ?assertMatch(#{phase := rate_limited, completed := 1, queued := 1, failed_count := 1,
+                   ready := false, refresh_requested := false, next_run_at_ms := undefined},
+                 status_map(Drained, #{})),
+    ?assertEqual(Drained, dispatch(Drained)),
+    ?assertEqual(Drained, maybe_finalize(Drained)),
+    [?assertEqual({noreply, Drained}, handle_info(Msg, Drained)) ||
+        Msg <- [start_cycle, resume_cycle, finalize_cycle]],
+    ?assertEqual({noreply, Drained}, handle_cast(learn_now, Drained)),
+    ?assertEqual({noreply, Drained}, handle_cast({module_changed, damage, other}, Drained)).
+
+rate_limit_restart_and_review_test() ->
+    Id = binary:copy(<<"b">>, 64),
+    Limits = #{Id => #{uncertain_at => <<"2026-12-15T23:49:31Z">>, retry_after_seconds => 30}},
+    Cp = #{schema_version => 2, phase => rate_limited, total => 4, completed => 1,
+           queued_count => 1, queue => [pending], inflight_entries => [in_flight],
+           ready => true, refresh_requested => true, rate_limits => Limits},
+    {Held, rate_limited} = restore_checkpoint(#state{}, {ok, Cp}),
+    ?assertMatch(#{rate_limits := Limits, queued := 2, failed_count := 1, ready := false},
+                 status_map(Held, #{})),
+    Now = calendar:rfc3339_to_system_time("2026-12-15T23:49:31Z", [{unit, second}]),
+    Read = fun(Status) -> fun(K) -> {ok, #{request_id => K, role => learning, status => Status}} end end,
+    ?assertMatch({error, {retry_after_seconds, _}}, can_resume(Held, Read(completed), Now)),
+    ?assertEqual({error, learning_still_draining},
+        can_resume(Held#state{inflight = #{task => task}}, Read(completed), Now + 40)),
+    ?assertEqual({error, {receipt_review_required, Id}}, can_resume(Held, Read(uncertain), Now + 40)),
+    ?assertEqual(ok, can_resume(Held, Read(retry_approved), Now + 40)),
+    ?assertEqual(ok, can_resume(Held, Read(completed), Now + 40)).
+
+unchanged_source_retains_card_input_test() ->
+    Old = #{source_origin => canonical_repository, base_commit => <<"old">>,
+        analysed_at => <<"before">>, analysis_sha256 => <<"one">>, module => sample,
+        source => <<"original">>, source_sha256 => <<"sha">>, repo_path => <<"sample.erl">>},
+    New = Old#{base_commit => <<"new">>, analysed_at => <<"after">>, analysis_sha256 => <<"two">>},
+    ?assertEqual(Old, stable_card_input({ok, Old}, New)),
+    [?assertEqual(Changed, stable_card_input({ok, Old}, Changed)) ||
+        Changed <- [New#{source => <<"changed">>}, New#{repo_path => <<"moved">>},
+                    New#{module => different}, New#{exports => [changed]}]].
 
 entry_failure_survives_later_success_test() ->
     Entry = {canonical_file, damage, <<"abc">>, <<"failed.erl">>},
