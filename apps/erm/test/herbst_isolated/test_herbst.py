@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -281,6 +282,32 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         self.assertTrue(any(row[:1] == ['st'] for row in rows))
         self.assertFalse(any(row[:1] == ['xterm'] for row in rows))
 
+    def test_named_terminal_rules_follow_shortcut_tags_on_each_platform(self):
+        for platform, expected in [('desktop', ['4', '1', '3']),
+                                   ('pinephone', ['code', 'main', 'term'])]:
+            with self.subTest(platform=platform):
+                self.log.unlink(missing_ok=True)
+                self.env['ERM_HLWM_PLATFORM'] = platform
+                result = self.run_autostart()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = self.commands()
+                rules = [row for row in rows if row[0] == 'rule']
+                for i, tag in enumerate(expected):
+                    name = 'term' + str(i)
+                    shortcut, = [row for row in rows if row[0] == 'keybind' and row[-1] == name]
+                    self.assertEqual(shortcut[-2], tag)
+                    self.assertIn(['rule', 'class=' + name, 'tag=' + tag], rules)
+                    legacy, = [row for row in rules if 'instance=' + name in row]
+                    self.assertEqual(legacy[-1], 'tag=' + tag)
+                    regex, = [arg[6:] for arg in legacy if arg.startswith('class~')]
+                    for cls in ('st', 'XTerm', 'UXTerm'):
+                        self.assertIsNotNone(re.fullmatch(regex, cls))
+                    self.assertIsNone(re.fullmatch(regex, 'Firefox'))
+                    if platform == 'pinephone':
+                        generic, = [row for row in rules if 'tag=term' in row
+                                    and any('Alacritty' in arg for arg in row)]
+                        self.assertLess(rules.index(generic), rules.index(legacy))
+
     def test_registered_f11_uses_single_monitor_and_exact_tmux_session(self):
         endpoint = self.root / 'outer.sock'
         os.mknod(endpoint, stat.S_IFSOCK | 0o600)
@@ -327,13 +354,15 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         config.mkdir(parents=True)
         (config / 'local.sh').write_text('ERM_HLWM_DPI=144\n')
         post = config / 'local-post.sh'
-        post.write_text('hc set_attr my_user_override loaded\n')
+        post.write_text('hc rule class=spotify tag=6\n')
         original = post.read_bytes()
         result = self.run_autostart()
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = self.commands()
         self.assertIn(['setenv', 'XFT_DPI', '144'], rows)
-        self.assertLess(rows.index(['set_attr', 'my_user_override', 'loaded']), rows.index(['unlock']))
+        replay, = [row for row in rows if 'apply_rules' in row]
+        self.assertLess(rows.index(['rule', 'class=spotify', 'tag=6']), rows.index(replay))
+        self.assertLess(rows.index(replay), rows.index(['unlock']))
         self.assertEqual(post.read_bytes(), original)
 
     def test_incomplete_environment_does_not_publish_ready(self):

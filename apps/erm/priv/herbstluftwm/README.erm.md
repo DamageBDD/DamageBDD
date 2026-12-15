@@ -12,6 +12,21 @@ The first is read before environment/theme selection; the second is read after
 the WM configuration, before unlocking. The package does not overwrite an
 existing configuration or automatically source an unrelated user `autostart`.
 
+Run `herbstclient reload` or press Super+Shift+R to restore the configured
+rules for open windows. Put personal `hc rule` commands in `local-post.sh`.
+ERM loads these last, then applies the final rules to clients on every tag.
+A window moved by hand returns to its configured tag. Windows without a
+matching placement keep their tag. Native rule hooks and matching `once` rules
+can fire during this pass.
+
+Named tmux terminals follow their shortcut tags even after their titles change.
+
+| Terminal | Desktop tag | Touch tag |
+| --- | --- | --- |
+| `term0` | `4` | `code` |
+| `term1` | `1` | `main` |
+| `term2` | `3` | `term` |
+
 For a managed login, the session host sets `ERM_MANAGED_SESSION=1`, an exact
 `DISPLAY` / `XAUTHORITY` pair, and `ERM_HLWM_SESSION_TOKEN`. The X11 helper then
 validates only that pair. Failure never causes discovery of another login.
@@ -242,11 +257,11 @@ monitor's actual index; HDMI-0 is not assumed to be monitor 3. The named
 `media` in touch mode, on that monitor. The rule uses `focus=on` and
 `switchtag=on` so the media window becomes visible.
 
-When the rectangle, monitor index or media tag changes, an `apply_tmp_rule`
-also recovers an already-open media window. An identical reload does not
-refocus that existing window. When no Hotlotus rectangle matches, new media
-windows use the current visible tag. Set `ERM_MEDIA_ON_HOTLOTUS=0` to retain
-that behavior even when Hotlotus is present.
+When the rectangle, monitor index or media tag changes, the reload can show
+the configured media tag on that output. Later reloads return a misplaced
+media window to its tag without switching the visible tag. When no Hotlotus
+rectangle matches, new media windows use the current visible tag. Set
+`ERM_MEDIA_ON_HOTLOTUS=0` to retain that behavior when Hotlotus is present.
 
 Readiness and user attributes use the documented herbstluftwm commands:
 <https://herbstluftwm.org/herbstluftwm.html>.

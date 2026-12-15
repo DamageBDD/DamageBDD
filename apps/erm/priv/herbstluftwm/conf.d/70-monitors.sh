@@ -12,7 +12,6 @@ mapfile -t monitor_lines < <(hc list_monitors)
 MON_COUNT=${#monitor_lines[@]}
 monitor_ids=()
 for line in "${monitor_lines[@]}"; do monitor_ids+=("${line%%:*}"); done
-if (( MON_COUNT >= 2 )); then hc rule title=term0 monitor=1; fi
 
 hint_tag_monitor() {
     hc chain \
@@ -28,6 +27,7 @@ fi
 # to an unrelated monitor. Without a match, 60-rules keeps new media visible
 # on the current tag.
 hotlotus_monitor=
+changed_media_role=
 if [[ ${ERM_MEDIA_ON_HOTLOTUS:-1} == 1 ]] && exists python3 && exists xrandr && \
         [[ -x $HLWM_BIN/display-layout ]]; then
     hotlotus_rectangle=$("$HLWM_BIN/display-layout" status --rectangle 2>/dev/null) || hotlotus_rectangle=
@@ -51,12 +51,8 @@ if [[ -n $hotlotus_monitor ]]; then
         media_role="$hotlotus_rectangle:$hotlotus_monitor:$media_tag"
         previous_media_role=$(hc get_attr my_erm_media_role 2>/dev/null) || previous_media_role=
         if [[ $previous_media_role != "$media_role" ]]; then
-            # Also recover an already-open window on the first upgraded reload
-            # or after a layout change. Do not refocus it on every later reload.
-            hc apply_tmp_rule --all "${media_rule[@]}"
+            changed_media_role=$media_role
         fi
-        hc try new_attr string my_erm_media_role
-        hc set_attr my_erm_media_role "$media_role"
     else
         hc rule label=erm-media class=erm_mpv focus=on switchtag=on
         hc remove_attr my_erm_media_role 2>/dev/null || true

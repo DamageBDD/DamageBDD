@@ -1,5 +1,29 @@
 # Bash helpers shared by sourced configuration.
 hc() { herbstclient "$@"; }
+
+# Use the final native rule list so a later matching rule can override an
+# earlier tag before the WM moves the client. Keep launch-time tag switches
+# out of the replay, except for media when its dedicated output has changed.
+restore_window_rules() {
+    local label="erm-reload-quiet-$$"
+    local -a quiet=(switchtag=off)
+    if [[ -n $changed_media_role ]]; then
+        quiet=(not class=erm_mpv switchtag=off)
+    fi
+
+    # One WM command keeps the temporary rule invisible to new clients.
+    # 'chain' removes it even on replay failure; the temporary boolean carries
+    # that failure past cleanup. Native --all suppresses client focus changes.
+    hc mktemp bool RESTORED and , rule "label=$label" "${quiet[@]}" \
+        , chain . and : apply_rules --all : set_attr RESTORED true . unrule "$label" \
+        , compare RESTORED = true || return 1
+
+    if [[ -n $changed_media_role ]]; then
+        hc chain , try new_attr string my_erm_media_role \
+            , set_attr my_erm_media_role "$changed_media_role"
+    fi
+}
+
 exists() { command -v "$1" >/dev/null 2>&1; }
 read_file() { [[ -r $1 ]] && tr -d '\0' < "$1" 2>/dev/null || true; }
 run_once() {
