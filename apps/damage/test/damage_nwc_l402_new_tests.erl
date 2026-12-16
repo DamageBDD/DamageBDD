@@ -22,17 +22,40 @@ stage(Tab) ->
     ?assertMatch({error, #{usable := false, reason := new_wallet_acceptance_required}},
                  damage_nwc_http:l402_mint_readiness()),
     no_invoice(#{}, 503),
-    lists:foreach(fun({K, V}) ->
+    %% The console may identify a stage but must not echo a dependency
+    %% exception, a payload, the affected identity, or an unsigned transaction.
+    Fail = fun(Step) -> {error, {new_wallet_check_failed, Step}} end,
+    Sensitive = <<"private-fixture-must-never-be-printed">>,
+    lists:foreach(fun({K, V, Expected}) ->
         ets:insert(Tab, {K, V}),
-        ?assertMatch({error, _}, Check()),
+        ?assertEqual(Expected, Check()),
         ets:delete(Tab, K)
-    end, [{owner, ak(7)}, {ledger, ct(9)}, {admin, ak(7)}, {default, ct(8)},
-          {listener, hex(8)}, {subscribed, false}, {store_error, true}, {funds, 0}]),
+    end, [{owner, ak(7), Fail(account_registry)},
+          {ledger, ct(9), Fail(ledger_binding)},
+          {admin, ak(7), Fail(ledger_admin)},
+          {default, ct(8), Fail(default_mapping)},
+          {listener, hex(8), Fail(nwc_listener)},
+          {health, degraded, Fail(nwc_listener)},
+          {subscribed, false, {error, no_subscribed_mint_relay}},
+          {store_error, true, {error, new_wallet_index_unavailable}},
+          {prior_policy, Sensitive, Fail(client_policy)},
+          {totals, Sensitive, Fail(client_totals)},
+          {preview, {error, Sensitive}, Fail(registration_preview)},
+          {preview, {ok, Sensitive}, Fail(transaction_fields)},
+          {account, {error, Sensitive}, Fail(fee_account)},
+          {funds, 0, {error, registration_funds_or_nonce_unavailable}}]),
+    ?assertEqual(Fail(wallet_identity),
+        damage_nwc_l402_new:staged_check(fun(_) -> error(Sensitive) end)),
     ok = application:set_env(damage, nwc_registry_auto_initialize, true),
     ?assertEqual({error, incompatible_global_nwc_settings}, Check()),
     ok = application:set_env(damage, nwc_registry_auto_initialize, false),
     accept(P),
     ?assertEqual({error, acceptance_already_configured}, Check()),
+    %% The HTTP response must keep the generic reason for the same fault.
+    ets:insert(Tab, {preview, {error, Sensitive}}),
+    ?assertMatch({error, #{reason := new_wallet_check_failed, usable := false}},
+        damage_nwc_http:l402_mint_readiness()),
+    no_invoice(#{}, 503),
     ?assertEqual(0, meck:num_calls(damage_ae, contract_call_tracked, 5)),
     ?assertEqual(0, meck:num_calls(damage_ae, contract_deploy_for, 3)),
     ?assertEqual(0, meck:num_calls(damage_cln, create_invoice, 4)),
@@ -189,7 +212,7 @@ mocks(Tab) ->
     X(damage_nostr, nsec_to_npub, fun(fake_nsec) -> {hex(5), ignored} end),
     X(nostrlib_schnorr, new_publickey, fun(S) -> {ok, G(client, crypto:hash(sha256, S))} end),
     X(damage_nwc_listener, state_summary, fun() ->
-        #{service_pubkey => G(listener, hex(5)), stopped => false, health_status => healthy,
+        #{service_pubkey => G(listener, hex(5)), stopped => false, health_status => G(health, healthy),
           connected_relays => [#{url => ?REL, subscribed => G(subscribed, true), conn_pid => self()}]}
     end),
     X(secrets, ready, fun() -> true end),
@@ -219,16 +242,18 @@ mocks(Tab) ->
                 D#{?NEW => G(ledger, ct(3))};
             "admin" -> G(admin, ak(4));
             "policy_of" -> G(prior_policy, {true,0,0,0,0});
-            "client_totals" -> {0,0,0}
+            "client_totals" -> G(totals, {0,0,0})
         end,
         #{"return_type" => "ok", "return_value" => Val}
     end),
     X(damage_ae, contract_call_prepare_checked, fun(_, _, _, "register", _) ->
         B = aeser_rlp:encode([<<43>>, <<1>>, <<1,4:256>>, <<1>>, <<5,3:256>>,
                               <<3>>, <<1>>, <<0>>, <<0>>, <<1>>, <<1>>, <<42>>]),
-        {ok, aeser_api_encoder:encode(transaction, B)}
+        G(preview, {ok, aeser_api_encoder:encode(transaction, B)})
     end),
-    X(damage_ae, get_ae_balance, fun(A) -> #{id => A, balance => G(funds, 10), nonce => 0} end),
+    X(damage_ae, get_ae_balance, fun(A) ->
+        G(account, #{id => A, balance => G(funds, 10), nonce => 0})
+    end),
     X(damage_ae, contract_call_tracked, fun(#{public_key := A}, Ct, _, "register", [_,S,T,H]) ->
         true = A =:= ak(4) andalso list_to_binary(Ct) =:= ct(3),
         ets:insert(Tab, {prior_policy, {false, list_to_integer(S), list_to_integer(T), 0,

@@ -16,9 +16,9 @@ digest(Term) -> crypto:hash(sha256, term_to_binary(Term, [deterministic])).
 %% Run the same unsigned registration checks while the public gate is closed.
 %% Neither an order nor a keypair ever leaves this diagnostic.
 staged_check(Params) ->
-    protected(fun() ->
+    protected(staged, fun() ->
         Pins = staged_pins(),
-        {Client, _} = fresh_client(),
+        {Client, _} = checked(client_generation, fun fresh_client/0),
         {_, _, _, _, Ceiling} = check_ledger(Pins, #{}, Params, Client),
         Pins = staged_pins(),
         {ok, #{state => staged, usable => false, registry_name => ?NAME,
@@ -61,12 +61,25 @@ redeem(#{action := mint, authenticated := true, auth_type := l402, public_key :=
     end);
 redeem(_, _, _) -> {error, mint_authentication_required}.
 
-protected(Fun) ->
+%% Only a fixed step name can cross the operator diagnostic boundary.
+%% In particular never log exceptions, stack arguments or response bodies.
+checked(Step, Fun) ->
+    try Fun()
+    catch
+        throw:{stop, Reason} when is_atom(Reason) -> throw({stop, Reason});
+        _:_ -> throw({check_failed, Step})
+    end.
+
+protected(Fun) -> protected(public, Fun).
+
+protected(Context, Fun) ->
     %% Keys, errors from external services and exception args must never
     %% appear in a client response or reach the generic mint error logger.
     try Fun()
     catch
-        throw:{stop, Reason} -> {error, Reason};
+        throw:{stop, Reason} when is_atom(Reason) -> {error, Reason};
+        throw:{check_failed, Step} when Context =:= staged, is_atom(Step) ->
+            {error, {new_wallet_check_failed, Step}};
         _:_ -> {error, new_wallet_check_failed}
     end.
 
@@ -102,27 +115,51 @@ preflight(Pins, Json, Params, Client) ->
 check_ledger(#{owner := Owner, registry_ct := Parent, ledger_ct := Ct,
             admin := Admin, service_pubkey := Wallet} = Pins, Json, Params, Client) ->
     Policy = policy(Json),
-    need(damage_l402:subscription_ready() =:= true, settlement_listener_unavailable),
-    {Wallet, Relays} = Params(Json),
-    live_listener(Wallet, Relays),
+    checked(settlement_listener, fun() ->
+        need(damage_l402:subscription_ready() =:= true, settlement_listener_unavailable)
+    end),
+    Relays = checked(wallet_identity, fun() ->
+        {Wallet, Rs} = Params(Json),
+        Rs
+    end),
+    checked(nwc_listener, fun() -> live_listener(Wallet, Relays) end),
     need(Owner =/= Admin andalso Parent =/= Ct, invalid_new_wallet_pins),
-    <<"ae_mainnet">> = damage_utils:to_bin(vanillae:network_id()),
-    {ok, Active} = damage_node_registry:resolve_contract_id(),
-    Active = damage_node_registry:contract_id(),
-    {ok, Owner} = damage_auth:l402_execution_account(),
-    {ok, Parent} = damage_node_registry:get_registry_ct_from_node_registry(Owner),
-    {ok, Ct} = damage_nwc_registry_safety:read_contract(Owner, Parent, ?NAME),
+    checked(network, fun() ->
+        <<"ae_mainnet">> = damage_utils:to_bin(vanillae:network_id())
+    end),
+    checked(node_registry, fun() ->
+        {ok, Active} = damage_node_registry:resolve_contract_id(),
+        Active = damage_node_registry:contract_id()
+    end),
+    checked(execution_account, fun() -> {ok, Owner} = damage_auth:l402_execution_account() end),
+    checked(account_registry, fun() ->
+        {ok, Parent} = damage_node_registry:get_registry_ct_from_node_registry(Owner)
+    end),
+    checked(ledger_binding, fun() ->
+        {ok, Ct} = damage_nwc_registry_safety:read_contract(Owner, Parent, ?NAME)
+    end),
     %% This profile is deliberately unavailable if a legacy default appears.
-    {error, absent} = damage_nwc_registry_safety:read_contract(Owner, Parent, <<"nwc_ledger">>),
-    #{public_key := Pub} = KeyPair = secrets:node_keypair(),
-    Admin = damage_utils:to_bin(Pub),
-    ok = damage_ae_wallet:validate_keypair(KeyPair),
-    Reply = damage_nwc_http:ledger_call_user_dry(Admin, Ct, "admin", []),
-    ok = damage_nwc_registry_safety:check_ledger_admin(Admin, Reply),
+    checked(default_mapping, fun() ->
+        {error, absent} = damage_nwc_registry_safety:read_contract(Owner, Parent, <<"nwc_ledger">>)
+    end),
+    KeyPair = checked(node_signer, fun() ->
+        #{public_key := Pub} = KP = secrets:node_keypair(),
+        Admin = damage_utils:to_bin(Pub),
+        ok = damage_ae_wallet:validate_keypair(KP),
+        KP
+    end),
+    checked(ledger_admin, fun() ->
+        Reply = damage_nwc_http:ledger_call_user_dry(Admin, Ct, "admin", []),
+        ok = damage_nwc_registry_safety:check_ledger_admin(Admin, Reply)
+    end),
     %% The contract's register() overwrites an existing policy. Refuse any
     %% non-default policy and any historical credits or debits.
-    {true, 0, 0, 0, 0} = read(Admin, Ct, "policy_of", Client),
-    {0, 0, 0} = read(Admin, Ct, "client_totals", Client),
+    checked(client_policy, fun() ->
+        {true, 0, 0, 0, 0} = read(Admin, Ct, "policy_of", Client)
+    end),
+    checked(client_totals, fun() ->
+        {0, 0, 0} = read(Admin, Ct, "client_totals", Client)
+    end),
     Ceiling = check_registration_funds(Admin, Ct, args(Client, Policy)),
     {digest({?NAME, Pins, Json, Relays}), KeyPair, Relays, Policy, Ceiling}.
 
@@ -179,16 +216,23 @@ read(Admin, Ct, Method, Client) ->
 %% Protected dry-run may give the caller a synthetic balance. Also require
 %% the real node account to cover the full fee and execution ceiling.
 check_registration_funds(Admin, Ct, Args) ->
-    {ok, Tx} = damage_ae:contract_call_prepare_checked(#{public_key => Admin},
-        binary_to_list(Ct), damage_nwc_http:ledger_src_path(), "register", Args),
-    {transaction, Bin} = aeser_api_encoder:decode(Tx),
-    {account_pubkey, AK} = aeser_api_encoder:decode(Admin),
-    {contract_pubkey, CT} = aeser_api_encoder:decode(Ct),
-    [<<43>>, <<1>>, <<1, AK:32/binary>>, N, <<5, CT:32/binary>>, <<3>>,
-     F, _, A, G, P, _] = aeser_rlp:decode(Bin),
-    [Nonce, Fee, 0, Gas, Price] = [binary:decode_unsigned(B) || B <- [N,F,A,G,P]],
-    Info = damage_ae:get_ae_balance(Admin),
-    Admin = damage_utils:to_bin(field(id, Info)),
+    {ok, Tx} = checked(registration_preview, fun() ->
+        {ok, _} = damage_ae:contract_call_prepare_checked(#{public_key => Admin},
+            binary_to_list(Ct), damage_nwc_http:ledger_src_path(), "register", Args)
+    end),
+    [Nonce, Fee, 0, Gas, Price] = checked(transaction_fields, fun() ->
+        {transaction, Bin} = aeser_api_encoder:decode(Tx),
+        {account_pubkey, AK} = aeser_api_encoder:decode(Admin),
+        {contract_pubkey, CT} = aeser_api_encoder:decode(Ct),
+        [<<43>>, <<1>>, <<1, AK:32/binary>>, N, <<5, CT:32/binary>>, <<3>>,
+         F, _, A, G, P, _] = aeser_rlp:decode(Bin),
+        [_, _, 0, _, _] = [binary:decode_unsigned(B) || B <- [N,F,A,G,P]]
+    end),
+    Info = checked(fee_account, fun() ->
+        Account = damage_ae:get_ae_balance(Admin),
+        Admin = damage_utils:to_bin(field(id, Account)),
+        Account
+    end),
     Balance = field(balance, Info),
     need(Fee > 0 andalso Gas > 0 andalso Price > 0 andalso Nonce > 0
          andalso field(nonce, Info) =:= Nonce - 1 andalso is_integer(Balance)
