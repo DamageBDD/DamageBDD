@@ -8,42 +8,26 @@ if exists xset; then
     fi
 fi
 exists xsetroot && xsetroot -cursor_name left_ptr
-# One shell on this X display. Its DOCK windows own the work-area struts.
-# Never pad an empty desktop, or race a separate tray manager at login.
+# A single panel VM owns the tray and docks on all monitors.
 hc emit_hook quit_panel
-case $PLATFORM in
-    pinephone) panel_height=54 ;;
-    surface) panel_height=48 ;;
-    *) panel_height=38 ;;
-esac
-
-erm_legacy_panel() {
-    local monitor
-    if [[ ! -x $HLWM_CONFIG/panel.sh ]] || ! exists dzen2; then
-        printf '%s\n' 'ERM: legacy dzen2 panel unavailable.' >&2
-        return
-    fi
-    run_once stalonetray stalonetray
-    for monitor in "${monitor_ids[@]}"; do "$HLWM_CONFIG/panel.sh" "$monitor" & done
-}
-
-case ${ERM_PANEL:-auto} in
-    off) ;;
-    legacy) erm_legacy_panel ;;
-    *)
-        # No user login, runtime restart or WM repaint depends on the UI.
-        (
-            edge=${ERM_PANEL_EDGE:-top}
-            [[ $edge == bottom ]] || edge=top
-            if [[ ${ERM_PANEL_HEIGHT:-} =~ ^[0-9]{1,3}$ ]]; then panel_height=$ERM_PANEL_HEIGHT; fi
-            args=(--edge "$edge" --height "$panel_height" --primary "${terminal_primary:-0}")
-            [[ ! -v ERM_PANEL_ZONES ]] || args+=("--zones=$ERM_PANEL_ZONES")
-            if [[ -x /usr/bin/python3 && -r $HLWM_CONFIG/panel/main.py ]]; then
-                /usr/bin/python3 -B "$HLWM_CONFIG/panel/main.py" "${args[@]}" && exit 0
-                [[ $? == 78 ]] || exit 1
+if [[ ${ERM_PANEL:-auto} != off ]]; then
+    (
+        export PLATFORM ERM_PANEL_EDGE ERM_PANEL_HEIGHT ERM_PANEL_ZONES
+        export ERM_PANEL_PRIMARY="${terminal_primary:-0}"
+        release=${ERM_DESKTOP_RELEASE:-} ebin=
+        if [[ -z $release ]]; then
+            case $HLWM_CONFIG in
+                */lib/erm-*/priv/herbstluftwm)
+                    release=${HLWM_CONFIG%/lib/erm-*/priv/herbstluftwm} ;;
+                */apps/erm/priv/herbstluftwm)
+                    ebin=${HLWM_CONFIG%/apps/erm/priv/herbstluftwm}/_build/default/lib/erm/ebin ;;
+                */lib/erm/priv/herbstluftwm)
+                    ebin=${HLWM_CONFIG%/priv/herbstluftwm}/ebin ;;
+            esac
+            if [[ -n $ebin && -r $ebin/erm_panel.beam ]] && exists erl; then
+                exec erl +S 2:2 +A 1 -noshell -noinput -pa "$ebin" -s erm_panel main
             fi
-            printf '%s\n' 'ERM: install the GTK3 panel dependencies. Trying dzen2.' >&2
-            erm_legacy_panel
-        ) </dev/null &
-        ;;
-esac
+        fi
+        exec "${release:-/opt/erm-user}/bin/erm-desktop" panel
+    ) </dev/null &
+fi

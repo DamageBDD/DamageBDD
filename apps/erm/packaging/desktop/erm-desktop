@@ -2,7 +2,7 @@
 # Fixed clean-boot roles from the same immutable ERM userspace release.
 set -eu
 case "${1:-}" in
-    greeter|session|xsession|check|check-release) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
+    greeter|session|xsession|panel|check|check-release) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
     switch-user)
         [ "$#" -le 2 ] || exit 64
         if [ "$#" -eq 2 ]; then
@@ -11,7 +11,7 @@ case "${1:-}" in
         fi
         role=switch-user ;;
     switch-targets) [ "$#" -eq 1 ] || exit 64; role=switch-targets ;;
-    *) echo 'usage: erm-desktop {greeter|session|xsession|check|check-release|switch-targets|switch-user [SESSION]}' >&2; exit 64 ;;
+    *) echo 'usage: erm-desktop {greeter|session|xsession|panel|check|check-release|switch-targets|switch-user [SESSION]}' >&2; exit 64 ;;
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
@@ -91,6 +91,10 @@ ulimit -c 0
 ERL_CRASH_DUMP=/dev/null
 export ERL_CRASH_DUMP
 case "$role" in
+    panel)
+        exec "$BINDIR/erlexec" +S 2:2 +A 1 -boot "$rel/desktop_clean" \
+            -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
+            -mode interactive -pa "$root"/lib/*/ebin -noshell -noinput -s erm_panel main ;;
     switch-targets|switch-user)
         exec "$BINDIR/erlexec" +S 1:1 +A 1 -boot "$rel/desktop_clean" \
             -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \

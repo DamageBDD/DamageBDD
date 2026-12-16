@@ -9,9 +9,10 @@
 # ERM_HLWM_TMUX_CLIPBOARD=0  # preserve clipboard setup; still update sessions
 # export HLWM_X11_DISPLAY=:1 # pin a particular local X11 session if necessary
 # ERM_HLWM_NOTIFY=1          # show reload notification
-# ERM_PANEL=auto            # auto | off | legacy (dzen2 + stalonetray)
+# ERM_PANEL=auto            # auto | off
+# ERM_DESKTOP_RELEASE=/opt/erm-user  # for a copied config and a custom release path
 # ERM_PANEL_EDGE=top        # top | bottom
-# ERM_PANEL_HEIGHT=38       # logical pixels, 34..80 (Surface 48, PinePhone 54)
+# ERM_PANEL_HEIGHT=38       # root pixels, 34..80 (Surface 48, PinePhone 54)
 # ERM_PANEL_ZONES=Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York
 # ERM_TERM_FONT='Hack:pixelsize=15'
 # ERM_TERM_FONT_SIZE=15      # xterm fallback font size

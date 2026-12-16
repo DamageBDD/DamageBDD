@@ -1,0 +1,70 @@
+%% Optional end-to-end GTKGS test. Run only on disposable displays with a
+%% private bus. Connect to the same native node that ships with ERM.
+-module(erm_panel_native_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+native_test_() ->
+    case {os:getenv("ERM_PANEL_TEST_SESSION"),os:getenv("ERM_PANEL_TEST_GTK")} of
+        {"1",Bin} when is_list(Bin),Bin=/=[] ->
+            {timeout,30,fun() -> smoke(filename:absname(Bin)) end};
+        _ -> []
+    end.
+
+smoke(Path) ->
+    application:set_env(erm,gtknode4_cnode_executable,Path),
+    {ok,Sup} = erm_panel_sup:boot(),
+    unlink(Sup),
+    Ref = monitor(process,Sup),
+    try
+        await(fun(#{docks:=Ds}) -> Ds=/=[] end),
+        {W,H} = erm_panel_x11:screen(),
+        %% Reconfigure from one output to two and back, without restarting.
+        D = #{index=>0,rect=>{0,0,W div 2,H},tags=>[{$#,<<"1">>},{$!,<<"2">>}],
+              title=><<"Editor">>,focused=>true},
+        Other = D#{index=>1,rect=>{W div 2,0,W div 2,H},focused=>false},
+        erm_panel ! {panel_desktop,[D,Other]},
+        #{docks:=[A,B]} = erm_panel:status(),
+        ?assertNotEqual(maps:get(primary,A),maps:get(primary,B)),
+        ?assertNotEqual(maps:get(xid,A),maps:get(xid,B)),
+        erm_panel ! {panel_desktop,[D#{rect=>{0,0,W,H},title=>binary:copy(<<"m">>,250),
+            tags=>[{$:,integer_to_binary(N)} || N <- lists:seq(1,9)]}]},
+        #{docks:=[#{xid:=Bar}]} = erm_panel:status(),
+        ok = erm_panel:show(clock),
+        #{overlay:=clock} = erm_panel:status(),
+        erm_panel ! {gtkgs,0,change,search,[#{text=><<"Sydney">>}]},
+        erm_panel ! {gtkgs,0,keypress,[],[escape]},
+        #{overlay:=none} = erm_panel:status(),
+        await(fun(#{samples:=N}) -> N>=1 end),
+        erm_panel ! {panel_hook,activity},
+        #{overlay:=activity} = erm_panel:status(),
+        Item = #{id=><<"test">>,icon=><<"audio-volume-high-symbolic">>,
+                 pixmap=>undefined,attention=>false,title=><<"Sound">>},
+        erm_panel ! {panel_items,[Item#{id=>integer_to_binary(I)} || I <- lists:seq(1,15)]},
+        #{status_notifiers:=15} = erm_panel:status(),
+        %% Allow GTK a frame to negotiate the natural width of the title
+        %% and the full tray, then check the actual dock on the server.
+        timer:sleep(120),
+        C = erm_panel_x11_wire:open(),
+        try
+            <<_:128,Width:16,_/binary>> = erm_panel_x11_wire:ask(C,get_geometry,0,<<Bar:32>>),
+            ?assertEqual(W,Width)
+        after erm_panel_x11_wire:close(C) end,
+        erm_panel ! {panel_items,[Item]},
+        erm_panel ! {panel_menu,<<"test">>,[#{id=>1,label=><<"Muted">>,enabled=>true}]},
+        #{overlay:={sni,_,_},status_notifiers:=1} = erm_panel:status(),
+        erm_panel ! {panel_hook,reload},
+        receive {'DOWN',Ref,process,Sup,shutdown} -> ok after 7000 -> error(shutdown_timeout) end,
+        ?assertEqual(stopped,erm_panel:status()),
+        ?assertEqual(undefined,whereis(erm_panel_x11))
+    after
+        case is_process_alive(Sup) of true -> gen_server:stop(Sup); false -> ok end,
+        application:unset_env(erm,gtknode4_cnode_executable)
+    end.
+
+await(Check) -> await(Check,100).
+await(_,0) -> error({panel_timeout,erm_panel:status()});
+await(Check,N) ->
+    case Check(erm_panel:status()) of
+        true -> ok;
+        false -> timer:sleep(50),await(Check,N-1)
+    end.

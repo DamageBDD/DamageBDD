@@ -53,21 +53,23 @@ for argument do
     esac
 done
 
-# Only the userspace package needs the lock helper and GTK3 panel runtime.
-# The GTK3 typelibs provide Gtk.Socket for XEmbed. GTK4 ships separately.
+# Quick switching acknowledges the X11 keyboard/pointer grab through i3lock.
+# All native ERM packages use this package name on their respective distros.
 if [ "$package_name" = erm-user ]; then
     case "$target" in
-        deb) desktop_deps='x11-utils i3lock gir1.2-gtk-3.0 python3-gi python3-cairo libdbusmenu-gtk3-4 tzdata' ;;
-        rpm) desktop_deps='xprop i3lock gtk3 python3-gobject python3-cairo libdbusmenu-gtk3 tzdata' ;;
-        pacman) desktop_deps='xorg-xprop i3lock gtk3 python-gobject python-cairo libdbusmenu-gtk3 tzdata' ;;
-        *) desktop_deps= ;;
+        deb) xprop_package=x11-utils ;;
+        rpm) xprop_package=xprop ;;
+        pacman) xprop_package=xorg-xprop ;;
+        *) xprop_package= ;;
     esac
-    for dependency in $desktop_deps; do
-        case "$dependencies" in
-            *" $dependency "*) ;;
-            *) set -- --depends "$dependency" "$@" ;;
-        esac
-    done
+    if [ -n "$xprop_package" ]; then
+        for dependency in "$xprop_package" i3lock; do
+            case "$dependencies" in
+                *" $dependency "*) ;;
+                *) set -- --depends "$dependency" "$@" ;;
+            esac
+        done
+    fi
 fi
 
 if [ "$package_name" = erm-user ] && [ "$after_remove" = no ]; then

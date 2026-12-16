@@ -1,0 +1,141 @@
+-module(erm_panel_hlwm_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+multihead_snapshot_test() ->
+    Command = fun
+        (["list_monitors"]) ->
+            {ok, <<"0: 1920x1080+0+0 with tag \"one two\" [FOCUS]\n"
+                   "1: 0x600+0+0 with tag \"invalid\"\n"
+                   "3: 900x1600+1920+38 with tag \"3\" (name \"right\")\n">>};
+        (["chain", ",", "tag_status", "0", ",", "echo", B,
+          ",", "tag_status", "3", ",", "echo", B,
+          ",", "try", "get_attr", "clients.focus.title"]) ->
+            {ok, <<"\t#one two\t:dev\t!3\t.4\t-5\t", B/binary, "\n",
+                   "\t%one two\t+3\t", B/binary, "\n<x>\tA\nB  東京"/utf8>>}
+    end,
+    ?assertEqual([#{index => 0, rect => {0, 0, 1920, 1080}, focused => true,
+                    title => <<"<x> A B 東京"/utf8>>,
+                    tags => [{$#, <<"one two">>}, {$:, <<"dev">>}, {$!, <<"3">>},
+                             {$., <<"4">>}, {$-, <<"5">>}]},
+                  #{index => 3, rect => {1920, 38, 900, 1600}, focused => false,
+                    title => <<>>, tags => [{$%, <<"one two">>}, {$+, <<"3">>}]}],
+                 erm_panel_hlwm:snapshot(Command)).
+
+discard_incomplete_snapshot_test() ->
+    ?assertEqual(error, erm_panel_hlwm:snapshot(fun(_) -> error end)),
+    ?assertEqual(error, erm_panel_hlwm:snapshot(fun(_) -> {ok, <<"no screens">>} end)),
+    ?assertEqual(error, erm_panel_hlwm:snapshot(fun
+        (["list_monitors"]) -> {ok, <<"3: 640x480+15+0">>};
+        (["chain" | _]) -> {ok, <<"partial reply">>}
+    end)).
+
+argv_test() ->
+    Name = <<"$(ignored) * 'test' 東京"/utf8>>,
+    ?assertEqual(["and", ",", "focus_monitor", "2", ",", "use", Name],
+                 erm_panel_hlwm:select_args(2, Name)),
+    ?assertEqual(["and", ".", "focus_monitor", "0", ".", "use", <<",">>],
+                 erm_panel_hlwm:select_args(0, <<",">>)),
+    ?assertEqual({ok, Name}, erm_panel_hlwm:run(os:find_executable("printf"), ["%s", Name], 1000)),
+    ?assertEqual(error, erm_panel_hlwm:run(os:find_executable("sleep"), ["30"], 40)).
+
+framing_test() ->
+    {[], A} = erm_panel_hlwm:frames(<<"window_title_changed\t0x4\ntitle\n">>, <<>>),
+    {Lines, <<"erm_">>} = erm_panel_hlwm:frames(<<"reload", 0, "tag_changed\t3", 0, "erm_">>, A),
+    ?assertEqual([refresh, refresh], lists:map(fun erm_panel_hlwm:event/1, Lines)),
+    {[Hook], <<>>} = erm_panel_hlwm:frames(<<"panel\tclock", 0>>, <<"erm_">>),
+    ?assertEqual(clock, erm_panel_hlwm:event(Hook)),
+    {[], drop} = erm_panel_hlwm:frames(binary:copy(<<"x">>, 65537), <<>>),
+    ?assertEqual({[<<"monitor_removed">>], <<>>},
+                 erm_panel_hlwm:frames(<<"quit_panel", 0, "monitor_removed", 0>>, drop)),
+    ?assertEqual(refresh, erm_panel_hlwm:event(<<"monitors_changed">>)),
+    ?assertEqual(ignore, erm_panel_hlwm:event(<<"quit_panel\t1">>)).
+
+%% Exercise the shared owner contract without launching any WM or X server.
+shared_events_test() ->
+    Test = self(),
+    Client = fun(Args) ->
+        Test ! {query, self(), Args},
+        receive {reply, Result} -> Result after 1000 -> error end
+    end,
+    true = register(hlwm_events, self()),
+    try
+        {ok, Server} = gen_server:start_link({local, erm_panel_hlwm}, erm_panel_hlwm, Client, []),
+        Listener = receive
+            {'$gen_call', From, {subscribe, Pid}} -> gen_server:reply(From, ok), Pid
+        after 1000 -> error(no_subscription) end,
+        Ref = monitor(process, Listener),
+        ok = erm_panel_hlwm:subscribe(),
+        %% Keep the first query blocked while a burst of events is delivered.
+        %% Clock and activity hooks must remain responsive during the query.
+        First = query(["list_monitors"]),
+        [Listener ! {hlwm_event, self(), #{raw => "monitor_changed"}} || _ <- lists:seq(1, 30)],
+        lists:foreach(fun({Raw, Expected}) ->
+            Listener ! {hlwm_event, self(), #{raw => Raw}},
+            receive {panel_hook, Action} -> ?assertEqual(Expected, Action)
+            after 500 -> error({no_hook, Raw}) end
+        end, [{"erm_panel\tclock", clock}, {"erm_panel\tactivity", activity},
+              {"reload", reload}, {"quit_panel", quit}]),
+        ?assertEqual({0, 0, 800, 600}, desktop(First, <<"0: 800x600+0+0">>)),
+        ?assertEqual({0, 0, 900, 720}, desktop(query(["list_monitors"]), <<"0: 900x720+0+0">>)),
+        %% The entire burst needs only one follow-up query. A failed update
+        %% after selecting a tag must leave the last layout intact.
+        ok = erm_panel_hlwm:use(0, <<",">>),
+        query(["and", ".", "focus_monitor", "0", ".", "use", <<",">>]) ! {reply, {ok, <<>>}},
+        query(["list_monitors"]) ! {reply, error},
+        receive
+            {query, _, _} -> error(extra_query);
+            {panel_desktop, _} -> error(lost_layout)
+        after 150 -> ok end,
+        gen_server:stop(Server),
+        receive {'DOWN', Ref, process, Listener, _} -> ok
+        after 1000 -> error(orphan_subscription) end
+    after unregister(hlwm_events) end.
+
+query(Args) ->
+    receive {query, Worker, Actual} -> ?assertEqual(Args, Actual), Worker
+    after 1000 -> error({no_query, Args}) end.
+
+desktop(Worker, Monitor) ->
+    Worker ! {reply, {ok, Monitor}},
+    receive
+        {query, Worker, ["chain", ",", "tag_status", "0", ",", "echo", B | _]} ->
+            Worker ! {reply, {ok, <<"\t#one\t", B/binary, "Title">>}}
+    after 1000 -> error(no_tags) end,
+    receive {panel_desktop, [#{rect := Rect}]} -> Rect
+    after 1000 -> error(no_desktop) end.
+
+idle_exit_test() ->
+    Owner = self(),
+    {Listener, Ref} = spawn_monitor(fun() ->
+        erm_panel_hlwm:idle(Owner, os:find_executable("printf"), ["erm_panel\\tactivity\\0"])
+    end),
+    receive {event, Listener, activity} -> ok after 500 -> error(no_event) end,
+    receive {'DOWN', Ref, process, Listener, wm_exit} -> ok
+    after 500 -> error(no_exit) end.
+
+%% The real idle client can ignore stdin EOF. Verify the actual Linux child
+%% exits if the panel owner disappears without executing terminate/2.
+idle_owner_death_test() ->
+    Owner = spawn(fun() -> receive stop -> ok end end),
+    {Listener, Ref} = spawn_monitor(fun() ->
+        erm_panel_hlwm:idle(Owner, os:find_executable("sleep"), ["30"])
+    end),
+    try
+        Identity = await_child(Listener, 100),
+        ?assert(erm_dm_ops:process_alive(Identity)),
+        exit(Owner, kill),
+        receive {'DOWN', Ref, process, Listener, normal} -> ok
+        after 3500 -> error(orphan_listener) end,
+        ?assertNot(erm_dm_ops:process_alive(Identity))
+    after exit(Owner, kill) end.
+
+await_child(_, 0) -> error(no_idle_child);
+await_child(Pid, N) ->
+    case process_info(Pid, links) of
+        {links, [Port]} when is_port(Port) ->
+            case erm_dm_ops:port_identity(Port) of
+                undefined -> timer:sleep(5), await_child(Pid, N - 1);
+                Id -> Id
+            end;
+        _ -> timer:sleep(5), await_child(Pid, N - 1)
+    end.

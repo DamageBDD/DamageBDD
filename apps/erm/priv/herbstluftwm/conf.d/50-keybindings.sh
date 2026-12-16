@@ -65,7 +65,7 @@ else
     printf 'HLWM: could not prepare Ctrl+Alt+Backspace; an existing X-server termination action may remain. Check setxkbmap -query; use %s for the ERM session menu.\n' "$Mod-Shift-q" >&2
 fi
 hc keybind "$Mod-Shift-r" reload
-if [[ ${ERM_PANEL:-auto} != off && ${ERM_PANEL:-auto} != legacy ]]; then
+if [[ ${ERM_PANEL:-auto} != off ]]; then
     hc keybind "$Mod-Control-t" emit_hook erm_panel clock
     hc keybind "$Mod-Control-i" emit_hook erm_panel activity
 fi

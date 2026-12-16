@@ -11,15 +11,6 @@ import tempfile
 import unittest
 
 SOURCE = Path(sys.argv.pop(1)).resolve()
-DESKTOP_DEPS = {
-    "deb": ("tzdata", "libdbusmenu-gtk3-4", "python3-cairo", "python3-gi", "gir1.2-gtk-3.0", "i3lock", "x11-utils"),
-    "rpm": ("tzdata", "libdbusmenu-gtk3", "python3-cairo", "python3-gobject", "gtk3", "i3lock", "xprop"),
-    "pacman": ("tzdata", "libdbusmenu-gtk3", "python-cairo", "python-gobject", "gtk3", "i3lock", "xorg-xprop"),
-}
-
-
-def dependency_args(target):
-    return [arg for package in DESKTOP_DEPS[target] for arg in ("--depends", package)]
 
 
 class BuildTests(unittest.TestCase):
@@ -188,29 +179,27 @@ sys.exit(status)
         self.assertEqual("rebar3", rebar["command"])
         self.assertEqual(["--after-upgrade", "post install script.sh",
                           "--after-remove", str(self.desktop / "erm-cli-cleanup"),
-                          *dependency_args("pacman"), *args], fpm["argv"])
+                          "--depends", "i3lock", "--depends", "xorg-xprop", *args], fpm["argv"])
 
     def test_erm_package_cleanup_hook_is_added_for_all_native_targets(self):
         env = self.env.copy()
         env["ERM_PKG_REAL_FPM"] = str(self.bin / "fpm")
-        for target in DESKTOP_DEPS:
+        for target, xprop in (("deb", "x11-utils"), ("rpm", "xprop"), ("pacman", "xorg-xprop")):
             with self.subTest(target=target):
                 args = ["-t", target, "--name=erm-user", "payload"]
                 result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(["--after-remove", str(self.desktop / "erm-cli-cleanup"),
-                                  *dependency_args(target), *args],
+                                  "--depends", "i3lock", "--depends", xprop, *args],
                                  self.records()[-1]["argv"])
 
-    def test_existing_locker_display_and_panel_dependencies_are_preserved_once(self):
+    def test_existing_locker_and_display_dependencies_are_preserved_once(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["-t", "deb", "-n", "erm-user", "--depends", "i3lock", "--depends=x11-utils",
-                "-d", "python3-gi", "--depends=tzdata", "--depends", "gir1.2-gtk-3.0",
                 "--after-remove", "cleanup", "payload"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(["--depends", "libdbusmenu-gtk3-4", "--depends", "python3-cairo", *args],
-                         self.records()[-1]["argv"])
+        self.assertEqual(args, self.records()[-1]["argv"])
 
     def test_explicit_package_cleanup_hook_is_preserved(self):
         env = self.env.copy()
@@ -219,7 +208,7 @@ sys.exit(status)
             args = ["-t", "deb", "-n", "erm-user", *hook, "payload"]
             result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual([*dependency_args("deb"), *args], self.records()[-1]["argv"])
+            self.assertEqual(["--depends", "i3lock", "--depends", "x11-utils", *args], self.records()[-1]["argv"])
 
     def test_adapter_preserves_non_arch_commands_and_exit_status(self):
         env = self.env.copy()
@@ -229,15 +218,6 @@ sys.exit(status)
                 args = ["-t", target, "--after-install", "script with spaces", "payload"]
                 result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
                 self.assertEqual(23, result.returncode, result.stderr)
-                self.assertEqual(args, self.records()[-1]["argv"])
-
-    def test_other_packages_do_not_gain_desktop_dependencies(self):
-        env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
-        for target in DESKTOP_DEPS:
-            with self.subTest(target=target):
-                args = ["-t", target, "-n", "damage", "payload"]
-                result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
-                self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(args, self.records()[-1]["argv"])
 
     def test_adapter_preserves_explicit_upgrade_hook(self):

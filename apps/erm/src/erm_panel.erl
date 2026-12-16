@@ -1,0 +1,270 @@
+%% ERM desktop panel. The only process that mutates GTKGS widgets.
+-module(erm_panel).
+-behaviour(gen_server).
+-export([main/0, start/0, stop/0, status/0, show/1, start_link/0]).
+-export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2]).
+-ifdef(TEST).
+-export([config/1]).
+-endif.
+
+%% Release entry point. Do not call main/0 in the user's running VM.
+main() ->
+    nonode@nohost = node(),
+    %% Register the dedicated supervisor as an OTP application so SIGTERM
+    %% closes its renderer and releases the tray before distribution stops.
+    ok = application:load({application,erm_panel_session,[
+        {description,"ERM desktop panel"},{vsn,"1"},
+        {applications,[kernel,stdlib]},{mod,{erm_panel_sup,[]}}]}),
+    case application:start(erm_panel_session) of
+        ok ->
+            Ref = monitor(process,erm_panel_sup),
+            receive
+                {'DOWN',Ref,process,_,shutdown} -> init:stop();
+                {'DOWN',Ref,process,_,normal} -> init:stop();
+                {'DOWN',Ref,process,_,Reason} -> failed(Reason)
+            end;
+        {error,Reason} -> failed(Reason)
+    end.
+
+failed(Reason) ->
+    io:format(standard_error,"ERM panel failed to start or stopped unexpectedly (~p)~n",[Reason]),
+    init:stop(1).
+
+%% Optional interactive start for an ERM shell with a running GTKGS stack.
+start() ->
+    case {whereis(?MODULE),whereis(gtkgs)} of
+        {Pid,_} when is_pid(Pid) -> {ok,Pid};
+        {_,undefined} -> {error,gtkgs_not_running};
+        _ ->
+            case erm_panel_sup:start_link(shared) of
+                {ok,Sup} -> unlink(Sup), {ok,whereis(?MODULE)};
+                Error -> Error
+            end
+    end.
+
+stop() ->
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid -> gen_server:stop(Pid)
+    end.
+status() ->
+    case whereis(?MODULE) of
+        undefined -> stopped;
+        Pid -> gen_server:call(Pid,status)
+    end.
+show(Kind) when Kind =:= clock; Kind =:= activity; Kind =:= menu ->
+    gen_server:cast(?MODULE,{open,Kind}).
+
+start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
+
+init([]) ->
+    process_flag(trap_exit,true),
+    ok = gtknode4:await_ready(6000),
+    monitor(process,gtkgs:server()),
+    ok = erm_panel_view:style(),
+    ok = erm_panel_x11:subscribe(),
+    ok = erm_panel_sni:subscribe(),
+    ok = erm_panel_hlwm:subscribe(),
+    Opts = config(fun os:getenv/2),
+    Db = erm_panel_clock:load(),
+    Parent = self(),
+    Sampler = spawn_link(fun() -> sample(Parent,erm_panel_metrics:new()) end),
+    self() ! pointer,
+    self() ! minute,
+    {ok,times(#{config=>Opts,db=>Db,bars=>[],history=>[],items=>[],count=>0,
+                popup=>none,hover=>none,mask=>0,sampler=>Sampler,
+                xi=>erm_panel_x11:buttons()})}.
+
+config(Env) ->
+    Default = case Env("PLATFORM","") of "pinephone" -> 54; "surface" -> 48; _ -> 38 end,
+    Edge = case Env("ERM_PANEL_EDGE","top") of "bottom" -> bottom; _ -> top end,
+    Zones = Env("ERM_PANEL_ZONES","Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York"),
+    #{edge=>Edge,height=>number(Env("ERM_PANEL_HEIGHT",""),34,80,Default),
+      primary=>number(Env("ERM_PANEL_PRIMARY",""),0,65535,0),
+      zones=>lists:sublist(lists:uniq([string:trim(Z) || Z <-
+          binary:split(unicode:characters_to_binary(Zones),<<",">>,[global]),Z=/= <<>>]),6)}.
+
+number(Value,Low,High,Default) ->
+    case string:to_integer(Value) of
+        {V,[]} when V>=Low,V=<High -> V;
+        _ -> Default
+    end.
+
+sample(Owner,State) ->
+    Start = erlang:monotonic_time(millisecond),
+    {M,New} = erm_panel_metrics:sample(State),
+    Owner ! {sample,self(),M},
+    Wait = max(50,1000+Start-erlang:monotonic_time(millisecond)),
+    receive stop -> ok after Wait -> sample(Owner,New) end.
+
+times(#{db:=Db,config:=#{zones:=Ids}}=S) ->
+    T = erlang:system_time(second),
+    S#{now=>T,local=>erm_panel_clock:local(T),pins=>erm_panel_clock:pins(Db,T,Ids)}.
+
+handle_call(status,_,#{bars:=Bars,history:=H,items:=Items,count:=N,popup:=P}=S) ->
+    {reply,#{docks=>[maps:with([index,rect,xid,primary],B) || B <- Bars],
+             samples=>length(H),status_notifiers=>length(Items),xembed=>N,
+             overlay=>case P of none -> none; _ -> maps:get(kind,P) end},S};
+handle_call(_,_,S) -> {reply,{error,unsupported},S}.
+
+handle_cast({open,Kind},S) -> {noreply,toggle(Kind,focused(S),S)};
+handle_cast(_,S) -> {noreply,S}.
+
+handle_info({panel_desktop,Ds},S) -> {noreply,desktop(Ds,S)};
+handle_info({panel_hook,Hook},S) when Hook=:=quit; Hook=:=reload -> {stop,normal,S};
+handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity ->
+    {noreply,toggle(Kind,focused(S),S)};
+handle_info({panel_items,Items},#{items:=Items}=S) -> {noreply,S};
+handle_info({panel_items,Items},S) -> {noreply,tray(S#{items=>Items},0)};
+handle_info({panel_xembed,N},#{count:=N}=S) -> {noreply,S};
+handle_info({panel_xembed,N},S) -> {noreply,tray(S#{count=>N},0)};
+handle_info({panel_menu,Key,[_|_]=Rows},#{items:=Items}=S) ->
+    case lists:any(fun(#{id:=K}) -> Key=:=K end,Items) of
+        true -> {noreply,open({sni,Key,Rows},primary(S),true,S)};
+        false -> {noreply,S}
+    end;
+handle_info({sample,Pid,M},#{sampler:=Pid,history:=Old,bars:=Bars,popup:=P}=S) ->
+    History = [M|lists:sublist(Old,59)],
+    [erm_panel_view:metrics(B,History) || B <- Bars],
+    {noreply,S#{history=>History,popup=>erm_panel_flyout:activity(P,History)}};
+handle_info(minute,S) ->
+    #{bars:=Bars,popup:=P,local:=Local,pins:=Pins} = Next = times(S),
+    erlang:send_after(60010-erlang:system_time(millisecond) rem 60000,self(),minute),
+    [erm_panel_view:clocks(B,Local,Pins) || B <- Bars],
+    {noreply,Next#{popup=>erm_panel_flyout:tick(P,Next)}};
+handle_info(pointer,S) ->
+    {X,Y,Mask} = erm_panel_x11:pointer(),
+    Next = pointer(X,Y,Mask,S),
+    erlang:send_after(case maps:get(popup,Next) of none -> 110; _ -> 50 end,self(),pointer),
+    {noreply,Next};
+handle_info({panel_button,Id,Button,_X,_Y},#{popup:=#{xid:=Id,pinned:=false}=P}=S)
+  when Button=:=1 ->
+    {noreply,S#{popup=>erm_panel_flyout:pin(P)}};
+handle_info({panel_button,_,Button,X,Y},S) -> {noreply,press(Button,X,Y,S)};
+handle_info({gtkgs,_,click,Action,_},S) -> {noreply,click(Action,S)};
+handle_info({gtkgs,_,change,search,[#{text:=T}]},#{popup:=P}=S) ->
+    {noreply,S#{popup=>erm_panel_flyout:search(P,T,S)}};
+handle_info({gtkgs,_,keypress,_,[escape|_]},S) -> {noreply,close(S)};
+handle_info({gtkgs,Ref,Event,_,_},#{popup:=#{win:=Ref}}=S)
+  when Event=:=destroy; Event=:=hidden -> {noreply,close(S)};
+handle_info({'DOWN',_,process,_,Why},S) -> {stop,{renderer_down,Why},S};
+handle_info({'EXIT',Pid,Reason},#{sampler:=Pid}=S) -> {stop,{sampler_down,Reason},S};
+handle_info(_,S) -> {noreply,S}.
+
+terminate(_,#{sampler:=Pid}=S) ->
+    Pid ! stop,
+    try teardown(S) catch _:_ -> ok end,
+    [try gtkgs:remove_stylesheet(K) catch _:_ -> ok end ||
+     K <- [erm_panel_style,erm_panel_tray,erm_panel_graph]],
+    ok.
+
+desktop([],S) ->
+    {W,H} = erm_panel_x11:screen(),
+    desktop([#{index=>0,rect=>{0,0,W,H},tags=>[],title=><<>>,focused=>true}],S);
+desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,history:=History,
+             local:=Local,pins:=Pins}=S) ->
+    Old = [{I,R} || #{index:=I,monitor:=#{rect:=R}} <- Bars],
+    New = [{I,R} || #{index:=I,rect:=R} <- Ds],
+    case Old=:=New of
+        true -> S#{bars=>lists:zipwith(fun erm_panel_view:update/2,Bars,Ds)};
+        false ->
+            Reset = teardown(S),
+            First = case lists:keymember(Pref,1,New) of true -> Pref; false -> element(1,hd(New)) end,
+            Built = [erm_panel_view:open(D,Config,I=:=First) || #{index:=I}=D <- Ds],
+            Ready = tray(Reset#{bars=>Built},0),
+            [begin
+                 erm_panel_view:clocks(B,Local,Pins),
+                 case History of [] -> ok; _ -> erm_panel_view:metrics(B,History) end,
+                 erm_panel_view:show(B)
+             end || B <- maps:get(bars,Ready)],
+            Ready
+    end.
+
+teardown(#{bars:=Bars}=S) ->
+    Reset = close(S),
+    erm_panel_x11:detach(),
+    [gtkgs:destroy(Win) || #{win:=Win} <- Bars],
+    Reset#{bars=>[]}.
+
+tray(#{bars:=Bars,items:=Items,count:=N}=S,Page) ->
+    S#{bars=>[erm_panel_view:tray(B,Items,N,Page) || B <- Bars]}.
+primary(#{bars:=Bars}) ->
+    case [B || #{primary:=true}=B <- Bars] of [B] -> B; [] -> none end.
+focused(#{bars:=Bars}=S) ->
+    case [B || #{monitor:=#{focused:=true}}=B <- Bars] of [B|_] -> B; [] -> primary(S) end.
+
+click({open,I,Kind},#{bars:=Bars}=S) ->
+    case [B || #{index:=Index}=B <- Bars,I=:=Index] of
+        [B] -> toggle(Kind,B,S);
+        _ -> S
+    end;
+click(close,S) -> close(S);
+click({use,I,Name},S) -> erm_panel_hlwm:use(I,Name),close(S);
+click({spawn,Args},S) ->
+    spawn(fun() -> erm_panel_hlwm:command(["spawn"|Args]) end),close(S);
+click(windows,S) -> click({spawn,["rofi","-show","window"]},S);
+click(next_tray,S) -> tray(close(S),maps:get(page,primary(S))+1);
+click({activate,Id},S) ->
+    {X,Y,_} = erm_panel_x11:pointer(),
+    erm_panel_sni:action(Id,activate,X,Y),close(S);
+click({item,Key,Id},S) -> erm_panel_sni:click(Key,Id),close(S);
+click(_,S) -> S.
+
+toggle(K,#{index:=I},#{popup:=#{index:=I,kind:=K,pinned:=false}=P}=S) ->
+    S#{popup=>erm_panel_flyout:pin(P)};
+toggle(K,#{index:=I},#{popup:=#{index:=I,kind:=K}}=S) -> close(S);
+toggle(K,B,S) -> open(K,B,true,S).
+
+open(_,none,_,S) -> S;
+open(K,B,Pin,S) ->
+    Next = close(S),
+    Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next)}.
+
+close(#{popup:=P}=S) ->
+    erm_panel_flyout:close(P),
+    S#{popup=>none,hover=>blocked}.
+
+locate(X,Y,#{bars:=Bars}) ->
+    case [{B,Hit} || B <- Bars,Hit <- [erm_panel_view:hit(B,X,Y)],Hit=/=outside] of
+        [] -> {none,outside};
+        [First|_] -> First
+    end.
+
+press(Button,X,Y,S) ->
+    case locate(X,Y,S) of
+        {_,{icon,Id}} when Button>=2,Button=<5 ->
+            Action = element(Button-1,{secondary,menu,up,down}),
+            erm_panel_sni:action(Id,Action,X,Y),close(S);
+        _ -> S
+    end.
+
+pointer(X,Y,Mask,#{mask:=Old,xi:=Xi,popup:=Popup}=S) ->
+    New = Mask band (bnot Old) band 16#700,
+    Inside = case Popup of none -> false; #{rect:=Rect} -> erm_panel_view:inside(Rect,X,Y) end,
+    {Bar,Hit} = locate(X,Y,S),
+    Next = S#{mask=>Mask},
+    case {Inside,Hit,New} of
+        {false,outside,Bits} when Bits=/=0 -> close(Next);
+        {true,_,256} when not Xi -> Next#{popup=>erm_panel_flyout:pin(Popup)};
+        {false,_,Bits} when not Xi, Bits>=512 -> press(if Bits>=1024 -> 3; true -> 2 end,X,Y,Next);
+        _ -> hover(Bar,Hit,Inside,Next)
+    end.
+
+hover(_,_,true,S) -> S#{hover=>none};
+hover(_,clock,_,#{hover:=blocked}=S) -> S;
+hover(#{index:=I}=B,clock,_,#{popup:=none,hover:=H}=S) ->
+    Now = erlang:monotonic_time(millisecond),
+    case H of
+        {I,Since} when Now-Since>=300 -> open(clock,B,false,S);
+        {I,_} -> S;
+        _ -> S#{hover=>{I,Now}}
+    end;
+hover(#{index:=I},clock,_,#{popup:=#{index:=I}}=S) -> S#{hover=>none};
+hover(_,_,false,#{popup:=#{pinned:=false},hover:=H}=S) ->
+    Now = erlang:monotonic_time(millisecond),
+    case H of
+        {leave,Since} when Now-Since>=200 -> close(S);
+        {leave,_} -> S;
+        _ -> S#{hover=>{leave,Now}}
+    end;
+hover(_,_,_,S) -> S#{hover=>none}.
