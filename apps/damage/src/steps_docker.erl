@@ -9,13 +9,14 @@
 
 -include_lib("damage.hrl").
 -include_lib("kernel/include/logger.hrl").
--include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
 
 -export([step/6]).
 
 -ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
 -export([ipfs_add_path_and_get_hash/2, pick_ipfs_root_hash/2]).
+-export([with_run_script/3, run_args/5, docker_error_hint/1]).
 -endif.
 
 %% erlfmt:ignore-begin
@@ -183,28 +184,28 @@ run_docker_tagged(Config, Tag0, RunUser0, ScriptBin0, Ctx0) ->
     ok = ensure_dir(WorkDir),
     ok = ensure_dir(OutDir),
 
-    %% The Gherkin docstring is intentionally executable *inside the container*.
-    %% Never interpolate it into a host shell command. Write it to a file and
-    %% bind-mount that file read-only into the container.
-    ScriptPath = filename:join(WorkDir, "script-" ++ unique_stage_id() ++ ".sh"),
-    case file:write_file(ScriptPath, ScriptBin, [binary]) of
-        ok ->
-            ok;
-        {error, Reason} ->
-            throw(
-                damage_utils:strf(
-                    "Docker step could not write the container script to ~s: ~p. "
-                    "Check that the DamageBDD run directory exists, is writable, and has free disk space.",
-                    [ScriptPath, Reason]
-                )
-            )
-    end,
-
     ContainerName = unique_container_name(),
+    {Ctx1, ScriptPath} = with_run_script(WorkDir, ScriptBin, fun(Path) ->
+        Args = run_args(OutDir, Path, ContainerName, RunUser, Tag),
+        ?LOG_DEBUG(
+            "Docker run image=~p container=~p user=~p script_path=~p",
+            [Tag, ContainerName, RunUser, Path]
+        ),
+        run_docker(Config, Args, Ctx0)
+    end),
+    maps:merge(Ctx1, #{
+        docker_workdir => WorkDir,
+        docker_outdir => OutDir,
+        docker_script_path => ScriptPath,
+        docker_container_name => ContainerName,
+        docker_container => ContainerName
+    }).
+
+run_args(OutDir, ScriptPath, ContainerName, RunUser, Tag) ->
     OutMount = OutDir ++ ":/out/",
     ScriptMount = ScriptPath ++ ":/tmp/damagebdd-script.sh:ro",
 
-    Args = [
+    [
         "run",
         "--network=host",
         "--name",
@@ -224,37 +225,46 @@ run_docker_tagged(Config, Tag0, RunUser0, ScriptBin0, Ctx0) ->
         binary_to_list(Tag),
         "/bin/sh",
         "/tmp/damagebdd-script.sh"
-    ],
+    ].
 
-    ?LOG_DEBUG(
-        "Docker run image=~p container=~p user=~p script_path=~p",
-        [Tag, ContainerName, RunUser, ScriptPath]
-    ),
-    Ctx1 =
-        try
-            run_docker(Config, Args, Ctx0)
-        after
-            %% Keep the bind source path present while the stopped container is
-            %% retained.  `docker cp` may remount the stopped container and Docker
-            %% expects every recorded bind source to still exist with the same
-            %% type.  Deleting this file here can make a later `docker cp` fail
-            %% with e.g. `mkdirat tmp/damagebdd-script.sh: file exists`.
-            %%
-            %% Scrub the contents immediately instead: the executable build script
-            %% is not retained, but the empty regular file keeps the bind mount
-            %% valid until the run directory/container is cleaned up.
-            scrub_script_file(ScriptPath)
-        end,
+%% A 0077 service umask creates a 0600 file. The container's non-root user
+%% can have a different numeric UID. Keep the host directory private and
+%% bind only the individual file, read-only. /bin/sh needs no execute bit.
+with_run_script(WorkDir, ScriptBin, Run) ->
+    Dir = filename:join(WorkDir, "script-" ++ unique_stage_id()),
+    Path = filename:join(Dir, "damagebdd-script.sh"),
+    script_ok(file:make_dir(Dir), create_directory, Dir),
+    script_ok(file:change_mode(Dir, 8#700), protect_directory, Dir),
+    case file:open(Path, [write, binary, exclusive]) of
+        {ok, Fd} ->
+            try
+                try
+                    script_ok(file:write(Fd, ScriptBin), write_script, Path)
+                after
+                    script_ok(file:close(Fd), close_script, Path)
+                end,
+                script_ok(file:change_mode(Path, 8#644), allow_container_read, Path),
+                {Run(Path), Path}
+            after
+                %% docker cp may remount the stopped container. Leave a
+                %% private empty regular file at the original bind source.
+                scrub_script_file(Path)
+            end;
+        {error, _} = Error ->
+            script_ok(Error, create_script, Path)
+    end.
 
-    maps:merge(Ctx1, #{
-        docker_workdir => WorkDir,
-        docker_outdir => OutDir,
-        docker_script_path => ScriptPath,
-        docker_container_name => ContainerName,
-        docker_container => ContainerName
-    }).
+script_ok(ok, _Action, _Path) ->
+    ok;
+script_ok({error, Reason}, Action, Path) ->
+    throw(damage_utils:strf("Docker script staging failed (~p) at ~s: ~p", [Action, Path, Reason])).
 
 scrub_script_file(ScriptPath) ->
+    case file:change_mode(ScriptPath, 8#600) of
+        ok -> ok;
+        {error, ModeReason} ->
+            ?LOG_WARNING("Cannot reset Docker script mode at ~s: ~p", [ScriptPath, ModeReason])
+    end,
     case file:write_file(ScriptPath, <<>>, [binary]) of
         ok ->
             ok;
@@ -937,6 +947,10 @@ docker_error_hint(Lower) ->
             {<<"error during connect">>, <<
                 "DamageBDD could not connect to Docker. Check the Docker daemon, DOCKER_HOST, "
                 "and the Docker socket."
+            >>},
+            {<<"cannot open /tmp/damagebdd-script.sh: permission denied">>, <<
+                "The container shell cannot read /tmp/damagebdd-script.sh. "
+                "Check the script bind source permissions and container user."
             >>},
             {<<"permission denied">>, <<
                 "Docker access was denied. Check permissions for the Docker socket "
