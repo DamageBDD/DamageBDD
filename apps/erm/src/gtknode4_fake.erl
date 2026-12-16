@@ -42,6 +42,7 @@ init(Opts) ->
         list_selection_index => true,
         libshumate => fake,
         pointer_events => true,
+        lens_layout => true,
         dialogs => deterministic
     },
     {ok, #state{test_mode = TestMode}, Capabilities}.
@@ -287,6 +288,9 @@ read_prop(Key, _Object, Props) ->
         error -> {error, {unknown_native_property, Key}}
     end.
 
+apply_injected_state(video_state, Payload, Object0) ->
+    Props = maps:get(props, Object0),
+    Object0#{props := maps:merge(Props, maps:with([playing, muted], Payload))};
 apply_injected_state(viewport, Payload, Object0) ->
     Props = maps:get(props, Object0),
     Object0#{props := Props#{viewport_state => Payload}};

@@ -29,7 +29,8 @@ main([Root]) ->
             true -> ok;
             false -> error({missing_userspace_launcher, Launcher})
         end,
-        io:format("ERM userspace boot graph verified; started apps: ~p~n", [Started])
+        verify_lens_verifier(Root, Instructions),
+        io:format("ERM userspace boot graph verified; Lens verifier present; started apps: ~p~n", [Started])
     catch
         Class:Reason ->
             io:format(standard_error, "ERM userspace release verification failed: ~p:~p~n", [Class, Reason]),
@@ -42,3 +43,34 @@ main(_) ->
 started_app({apply, {application, Start, [App | _]}})
     when Start =:= start_boot; Start =:= start -> {true, App};
 started_app(_) -> false.
+
+%% Inspect the selected release, not the build VM's code path. Merely finding
+%% the dependency in _build/default or on the host cannot make it usable by the
+%% installed user service. No verifier code executes during packaging checks.
+verify_lens_verifier(Root, Instructions) ->
+    case filelib:wildcard(filename:join([Root, "lib", "*", "ebin", "nostrlib_schnorr.beam"])) of
+        [Beam] ->
+            case beam_lib:chunks(Beam, [exports]) of
+                {ok, {nostrlib_schnorr, [{exports, Exports}]}} ->
+                    case lists:member({verify, 3}, Exports) of
+                        true -> ok;
+                        false -> error(lens_verifier_verify3_missing)
+                    end;
+                _ -> error(lens_verifier_invalid_beam)
+            end,
+            AppDir = filename:basename(filename:dirname(filename:dirname(Beam))),
+            Suffix = filename:split(filename:join(["lib", AppDir, "ebin"])),
+            BootPaths = lists:append([Paths || {path, Paths} <- Instructions]),
+            case lists:any(fun(P) -> lists:suffix(Suffix, filename:split(P)) end, BootPaths) of
+                true -> ok;
+                false -> error(lens_verifier_not_on_boot_code_path)
+            end,
+            Preloaded = lists:append([Modules || {primLoad, Modules} <- Instructions]),
+            case lists:member(nostrlib_schnorr, Preloaded) of
+                true -> ok;
+                false -> error(lens_verifier_not_in_boot_modules)
+            end;
+        [] -> error({lens_verifier_missing,
+            "Include {nostrlib, load} in this release and ensure its source/dependency is present"});
+        _ -> error(lens_verifier_multiple_versions)
+    end.

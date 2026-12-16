@@ -1,8 +1,12 @@
 %%% NIP-01 validation and NIP-71/NIP-92 media event helpers. OTP 27+.
 %%% All externally sourced events MUST pass verify/1 before model insertion.
 -module(erm_lens_nostr).
+-ifdef(TEST).
+-export([signature_result/1]).
+-endif.
 -export([
     verify/1,
+    verifier_status/0,
     event_fields/1,
     validate/1,
     id/1,
@@ -31,18 +35,45 @@ verify(E) ->
                     true ->
                         Pub = binary:decode_hex(maps:get(<<"pubkey">>, E)),
                         Sig = binary:decode_hex(maps:get(<<"sig">>, E)),
-                        case nostrlib_schnorr:verify(Hash, Pub, Sig) of
-                            true -> ok;
-                            _ -> {error, bad_signature}
-                        end
+                        verify_signature(Hash, Pub, Sig)
                 end
             catch
-                error:undef -> {error, schnorr_verifier_unavailable};
                 _:_ -> {error, verification_failed}
             end;
         Error ->
             Error
     end.
+
+%% Only a missing top-level verifier is "unavailable". An undef from inside
+%% its implementation (or another exception) is a local verifier fault, never
+%% evidence that an event signature is valid. No fallback accepts unsigned data.
+verify_signature(Hash, Pub, Sig) ->
+    case verifier_status() of
+        #{available := true} ->
+            signature_result(fun() -> nostrlib_schnorr:verify(Hash, Pub, Sig) end);
+        _ -> {error, schnorr_verifier_unavailable}
+    end.
+
+signature_result(Verify) ->
+    try Verify() of
+        true -> ok;
+        _ -> {error, bad_signature}
+    catch
+        _:_ -> {error, schnorr_verifier_failed}
+    end.
+
+%% Availability check only: no crypto work or relay access on a status request.
+verifier_status() ->
+    Status = case code:ensure_loaded(nostrlib_schnorr) of
+        {module, nostrlib_schnorr} ->
+            case erlang:function_exported(nostrlib_schnorr, verify, 3) of
+                true -> #{available => true, reason => ready};
+                false -> #{available => false, reason => missing_verify_api}
+            end;
+        {error, nofile} -> #{available => false, reason => missing_module};
+        _ -> #{available => false, reason => load_failed}
+    end,
+    Status#{module => nostrlib_schnorr, code_path => code:which(nostrlib_schnorr)}.
 
 %% Strip unsigned extension fields before retention and retransmission.
 event_fields(E) ->

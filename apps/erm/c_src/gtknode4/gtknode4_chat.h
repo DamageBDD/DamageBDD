@@ -68,6 +68,26 @@ static gboolean gn4_chat_key_pressed(GtkEventControllerKey *controller,
     return TRUE;
   }
 
+  if (GTK_IS_WINDOW(entry->widget) && entry->lens_shortcuts && shortcut_modifiers == 0) {
+    /* Keep native editing, sliders, selection, and button activation intact. */
+    GtkWidget *focus = gtk_window_get_focus(GTK_WINDOW(entry->widget));
+    for (GtkWidget *w = focus; w; w = gtk_widget_get_parent(w)) {
+      if (GTK_IS_EDITABLE(w) || GTK_IS_TEXT_VIEW(w) || GTK_IS_RANGE(w) ||
+          GTK_IS_LIST_BOX(w) || (key == GDK_KEY_space && GTK_IS_BUTTON(w)))
+        return FALSE;
+    }
+    if (key == GDK_KEY_Down || key == GDK_KEY_Right) action = "next";
+    else if (key == GDK_KEY_Up || key == GDK_KEY_Left) action = "previous";
+    else if (key == GDK_KEY_space) action = "toggle_play";
+    else if (gdk_keyval_to_lower(key) == GDK_KEY_m) action = "toggle_mute";
+    if (action) {
+      if (entry->chat_pressed_key == key) return TRUE;
+      entry->chat_pressed_key = key;
+      gn4_chat_emit_key(entry, action, "");
+      return TRUE;
+    }
+  }
+
   if (!GTK_IS_WINDOW(entry->widget) || !entry->chat_shortcuts ||
       gn4_chat_focus_composing(GTK_WINDOW(entry->widget)))
     return FALSE;

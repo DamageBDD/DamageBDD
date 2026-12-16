@@ -506,3 +506,43 @@ cc -O0 -g $(pkg-config --cflags gtk4) \
   -lei -lm -pthread -o /tmp/erm-lens-video-test
 xvfb-run -a /tmp/erm-lens-video-test
 ```
+
+### Compact media layout
+
+The optional hello capability `lens_layout => true` advertises these additions:
+
+| Option | Target | Behavior |
+| --- | --- | --- |
+| `{icon_name, "media-playback-start-symbolic"}` | Button | Uses a native theme icon in place of its text child. Reconfiguration replaces the icon; configuring `label` alone restores text. Include `tooltip` and `accessible_label` with a human-readable action. |
+| `{max_width, 680}` | Frame/native box, at creation | Centers an inner box capped to this logical-pixel width, shrinking to the space available. The limit can subsequently be configured from 1–16384. An ordinary box cannot acquire the wrapper through configuration; recreate it with the option. Child minimum widths still apply. |
+| `{lens_shortcuts, true}` | Window | Emits `keypress` arguments `[next, <<>>]` for Down/Right, `[previous, <<>>]` for Up/Left, `[toggle_play, <<>>]` for Space, `[toggle_mute, <<>>]` for M. Defaults off. |
+
+`max_width` applies to content inside the frame, whereas `allocated_width`
+reports the frame's full allocated width. `icon_name`, `max_width`, and
+`lens_shortcuts` are also readable properties on their supported targets.
+Check the capability before configuring these options on an older native node.
+Independent `hexpand`/`vexpand` options keep toolbar buttons compact without
+changing layout defaults for other applications. `classes` replaces a widget's
+CSS classes; `class` adds and `remove_class` removes classes. These existing
+options, plus tooltip and accessibility labels, do not require the new capability.
+
+Shortcuts ignore modified keys, text fields, text editors, sliders, and list
+selection. Space retains focused-button activation. A held shortcut is handled
+once until release; controllers are disconnected when their widget is destroyed.
+
+Native video controls emit `video_state` with
+`[#{changed => playing | muted, playing => boolean(), muted => boolean()}]`
+when the stream changes outside
+programmatic configuration or viewport gating. Use the event's normal widget
+`data` to reject stale feed generations and keep external play/mute controls
+synchronized. Only `changed=playing` expresses a playback action; changing mute
+on a paused clip must not pause global playback. A fully clipped/unmapped play
+request is rejected before pausing any other video. Visibility pauses,
+exclusive-playback pauses of other videos, and
+`config` calls do not emit this user-control notification.
+
+Native regression tests: `sh apps/erm/test/lens_layout/run.sh` exercises real
+GTK accessibility labels, icon replacement, 360/1280/1880-pixel allocations,
+limit changes, keyboard focus, and widget cleanup. The existing
+`test/lens_video/test_gtk_video.c` also checks video state notifications and
+suppression during programmatic playback/visibility changes.

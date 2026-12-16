@@ -21,6 +21,17 @@ class ReleaseVerifierTests(unittest.TestCase):
         (self.root / "releases/start_erl.data").write_text("15.2 0.1.0\n")
         (self.root / "bin").mkdir()
         (self.root / "bin/erm-user").write_text("#!/bin/sh\n")
+        # Inert packaging fixture: inspected, never used for cryptography.
+        self.verifier_ebin = self.root / "lib/nostrlib-0.1.0/ebin"
+        self.verifier_ebin.mkdir(parents=True)
+        source = Path(self.tmp.name) / "nostrlib_schnorr.erl"
+        source.write_text('-module(nostrlib_schnorr).\n-export([verify/3]).\nverify(_,_,_) -> false.\n')
+        subprocess.run([os.environ.get("ERLC", "erlc"), "-o", str(self.verifier_ebin), str(source)],
+                       check=True, capture_output=True)
+        (self.verifier_ebin / "nostrlib.app").write_text(
+            '{application,nostrlib,[{vsn,"0.1.0"},{description,"Verifier fixture"},'
+            '{modules,[nostrlib_schnorr]},{registered,[]},{applications,[kernel,stdlib]}]}.\n'
+        )
 
     def boot(self, started, loaded=()):
         instructions = [
@@ -31,6 +42,8 @@ class ReleaseVerifierTests(unittest.TestCase):
             "{apply,{application,load,[{application,%s,[]}]}}" % app
             for app in loaded
         ]
+        instructions += ['{path,["$ROOT/lib/nostrlib-0.1.0/ebin"]}',
+                         '{primLoad,[nostrlib_schnorr]}']
         self.script.write_text(
             '{script,{"erm_user","0.1.0"},[' + ",".join(instructions) + "]}.\n"
         )
@@ -67,23 +80,23 @@ class ReleaseVerifierTests(unittest.TestCase):
         # Generate the actual OTP start.script using the installed libraries;
         # only the tiny user application is a fixture. Paths stay argv values.
         code = '''
-            [Root,Ebin] = init:get_plain_arguments(),
+            [Root,Ebin,VerifierEbin] = init:get_plain_arguments(),
             lists:foreach(fun(A) -> application:load(A) end,[kernel,stdlib,sasl,compiler]),
             Version = fun(A) -> {ok,V}=application:get_key(A,vsn), V end,
             Release = {release,{"erm_user","0.1.0"},
                        {erts,erlang:system_info(version)},
                        [{A,Version(A)} || A <- [kernel,stdlib,sasl,compiler]] ++
-                       [{erm_user,"0.1.0"}]},
+                       [{nostrlib,"0.1.0",load},{erm_user,"0.1.0"}]},
             Base = filename:join([Root,"releases","0.1.0","start"]),
             ok = file:write_file(Base++".rel",io_lib:format("~p.~n",[Release])),
-            case systools:make_script(Base,[{path,[Ebin]},silent]) of
+            case systools:make_script(Base,[{path,[Ebin,VerifierEbin]},silent]) of
                 {ok,_,[]} -> halt(0);
                 Other -> io:format("~p~n",[Other]), halt(1)
             end.
         '''
         generated = subprocess.run(
             [os.environ.get("ERL", "erl"), "-noshell", "-eval", code,
-             "-extra", str(self.root), str(ebin)],
+             "-extra", str(self.root), str(ebin), str(self.verifier_ebin)],
             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             timeout=30, check=False,
         )

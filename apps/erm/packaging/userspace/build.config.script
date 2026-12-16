@@ -68,8 +68,47 @@ true = is_list(SelectedOptions),
 %% Profiles concatenate relx releases/overlays instead of replacing them.
 %% Keep only the selected standalone release and its own packaging metadata;
 %% dependency, compiler and native-port settings still come from the parent.
+%% Lens verifies every Nostr event before retention. The desktop release
+%% does not boot Damage, so its verifier must be an explicit code dependency.
+%% nostrlib is a library application: include/load it without starting a relay
+%% or client. Preserve version pins and explicit included-application lists.
+VerifierGoal = fun
+    (nostrlib) -> {nostrlib, load};
+    ({nostrlib, Type}) when is_atom(Type) -> {nostrlib, load};
+    ({nostrlib, []}) -> {nostrlib, load, []};
+    ({nostrlib, [H | _] = Included}) when is_atom(H) -> {nostrlib, load, Included};
+    ({nostrlib, Vsn}) when is_list(Vsn) -> {nostrlib, Vsn, load};
+    ({nostrlib, Type, Included}) when is_atom(Type), is_list(Included) ->
+        {nostrlib, load, Included};
+    ({nostrlib, Vsn, Type}) when is_list(Vsn), is_atom(Type) -> {nostrlib, Vsn, load};
+    ({nostrlib, Vsn, Included}) when is_list(Vsn), is_list(Included) ->
+        {nostrlib, Vsn, load, Included};
+    ({nostrlib, Vsn, _Type, Included}) when is_list(Vsn), is_list(Included) ->
+        {nostrlib, Vsn, load, Included};
+    (Goal) -> error({invalid_lens_verifier_release_goal, Goal})
+end,
+VerifierGoals = fun(Goals) ->
+    IsVerifier = fun
+        (nostrlib) -> true;
+        (Goal) when is_tuple(Goal), tuple_size(Goal) > 0 -> element(1, Goal) =:= nostrlib;
+        (_) -> false
+    end,
+    case [G || G <- Goals, IsVerifier(G)] of
+        [] -> Goals ++ [{nostrlib, load}];
+        [_] -> [case IsVerifier(G) of true -> VerifierGoal(G); false -> G end || G <- Goals];
+        _ -> error(duplicate_lens_verifier_release_goals)
+    end
+end,
+VerifierRelease = fun
+    ({release, Name, Goals}) -> {release, Name, VerifierGoals(Goals)};
+    ({release, Name, Goals, Options}) -> {release, Name, VerifierGoals(Goals), Options};
+    (Entry) -> Entry
+end,
 ScopedProfiles = [
-    {Name, [Entry || Entry = {Key, _} <- Options,
+    {Name, [case Entry of
+        {relx, Relx} when Name =:= Selected -> {relx, [VerifierRelease(R) || R <- Relx]};
+        _ -> Entry
+    end || Entry = {Key, _} <- Options,
         (Key =/= relx orelse Name =:= Selected),
         (Key =/= pkg orelse Name =:= erm_pkg)]}
     || {Name, Options} <- Profiles

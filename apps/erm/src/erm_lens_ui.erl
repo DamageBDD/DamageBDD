@@ -9,7 +9,7 @@
 -module(erm_lens_ui).
 
 -ifdef(TEST).
--export([compact_term/1, render/1, action/2]).
+-export([compact_term/1, render/1, action/2, lens_tree/1]).
 -endif.
 -behaviour(gen_server).
 
@@ -65,7 +65,8 @@ init(C) ->
         revision => -1,
         job => undefined,
         pending_tip => undefined,
-        message => <<"Browsing without a wallet">>,
+        message => <<>>,
+        feed_info => #{}, relay_info => #{},
         timer => Timer,
         wallet_outcome_unknown => false,
         build_failures => 0,
@@ -138,6 +139,17 @@ handle_info({gtkgs, Ref, viewport, {video, Gen, Id}, View}, S = #{generation := 
 handle_info({gtkgs, Ref, video_error, {video, Gen, Id}, [Error]}, S = #{generation := Gen}) ->
     case maps:get(Id, maps:get(photos, S), undefined) of
         #{video := Ref} -> {noreply, media_result(Id, 1, {error, Error}, S)};
+        _ -> {noreply, S}
+    end;
+handle_info({gtkgs, Ref, video_state, {video, Gen, Id}, [State]}, S = #{generation := Gen})
+  when is_map(State) ->
+    {noreply, native_video_state(Ref, Id, State, S)};
+handle_info({gtkgs, lens_window, keypress, _, [Key, _]}, S) ->
+    case Key of
+        toggle_play -> {noreply, keyboard_playback(video_pause, S)};
+        toggle_mute -> {noreply, keyboard_playback(video_mute, S)};
+        next -> {noreply, action(next, S)};
+        previous -> {noreply, action(previous, S)};
         _ -> {noreply, S}
     end;
 handle_info({gtkgs, lens_confirm, destroy, _, _}, S) ->
@@ -297,25 +309,15 @@ update(S) ->
         _Shown ->
             Info = gen_server:call(erm_lens_feed, status, 1000),
             SyncStatus = gen_server:call(erm_lens_sync, status, 1000),
-            Stats = fmt(
-                "~p verified events cached · ~p rejected · ~p relay samples\n~ts",
-                [
-                    maps:get(events, Info),
-                    maps:get(rejected, Info),
-                    map_size(SyncStatus),
-                    maps:get(message, S)
-                ]
-            ),
-            case ui_config(lens_status, [{text, Stats}]) of
-                ok -> ok;
-                {error, Why} -> error({status_update_failed, Why})
-            end,
+            SInfo = S#{feed_info => Info, relay_info => SyncStatus},
+            update_summary(SInfo),
+            update_empty(SInfo),
             Revision = {maps:get(epoch, Info, undefined), maps:get(revision, Info)},
             S1 = case Revision =/= maps:get(revision, S) of
-                true -> refresh_tail(Revision, S);
-                false -> S
+                true -> refresh_tail(Revision, SInfo);
+                false -> SInfo
             end,
-            maybe_extend(S1)
+            maybe_extend(resize_media(S1))
     end.
 
 build(S) ->
@@ -334,10 +336,7 @@ do_build(S) ->
     ),
     try
         Server = gtkgs:server(),
-        safe(fun() -> gtkgs:set_stylesheet(lens_feed,
-            <<".lens-feed { background: #11141b; color: #f5f7fa; } "
-              ".lens-feed button { min-height: 40px; border-radius: 12px; } "
-              ".lens-card { background: #1b202a; border-radius: 16px; padding: 8px; }">>) end),
+        ok = expect_ok(gtkgs:set_stylesheet(lens_feed, erm_lens_theme:stylesheet()), stylesheet),
         Tree = lens_tree(S),
         case gtkgs:create_tree(Server, Tree) of
             {ok, [Window]} ->
@@ -378,39 +377,89 @@ do_build(S) ->
     end.
 
 lens_tree(S) ->
-    [
-        {window, lens_window, [{title, "ERM Lens"}, {width, 480}, {height, 840}, {map, false}], [
-            {frame, lens_root, [{orient, vertical}, {spacing, 8}, {margin, 12}, {expand, true}, {class, 'lens-feed'}], [
-                {label, lens_title, [{text, "ERM Lens"}, {align, start}, {class, 'title-1'}]},
-                {label, lens_scope, [
-                    {text, "Short videos from Nostr · scroll to explore"},
-                    {wrap, true}
-                ]},
-                {frame, lens_modes, [{orient, horizontal}, {spacing, 6}, {homogeneous, true}], [
-                    button(lens_shorts, "Shorts", shorts),
-                    button(lens_popular, "Popular", popular),
-                    button(lens_newest, "Newest", newest),
-                    button(lens_following, "Following", following)
-                ]},
-                {frame, lens_tools, [{orient, horizontal}, {spacing, 6}, {homogeneous, true}], [
-                    button(lens_refresh, "Refresh", refresh),
-                    button(lens_new, "Compose", compose),
-                    button(lens_account, "Wallet", wallet)
-                ]},
-                {frame, lens_playback, [{orient, horizontal}, {spacing, 6}, {homogeneous, true}], [
-                    button(lens_play, playback_label(S), video_pause),
-                    button(lens_sound, sound_label(S), video_mute)
-                ]},
-                lens_body_node(S),
-                {frame, lens_pages, [{orient, horizontal}, {spacing, 8}, {homogeneous, true}], [
-                    button(lens_prev, "Previous", previous), button(lens_next, "Next", next)
-                ]},
-                {label, lens_status, [
-                    {text, "Connecting to relays…"}, {wrap, true}, {align, start}
+    Layout = case ui_capability(lens_layout, S) of
+        true -> [{lens_shortcuts, true}]; false -> []
+    end,
+    [{window, lens_window, [{title, "ERM Lens"}, {width, 520}, {height, 860},
+                           {class, 'lens-feed'}, {map, false}] ++ Layout, [
+        {frame, lens_root, [{orient, vertical}, {spacing, 10}, {margin, 12},
+                           {hexpand, true}, {vexpand, true}, {class, 'lens-feed'}], [
+            {frame, lens_header, row_options() ++ bounded_width(640, S) ++ [{class, 'lens-header'}], [
+                {label, undefined, [{text, "◉"}, {class, 'lens-mark'}]},
+                {label, lens_title, [{text, "Lens"}, {align, start}, {class, 'lens-brand'}]},
+                {frame, undefined, [{hexpand, true}, {vexpand, false}], []},
+                icon_button(lens_refresh, "Refresh feed", refresh, refresh, S),
+                icon_button(lens_new, "Compose a post", compose, compose, S),
+                icon_button(lens_account, "Wallet and account", wallet, wallet, S)
+            ]},
+            {frame, lens_modes_shell, row_options() ++ bounded_width(640, S), [
+                {frame, lens_modes, row_options() ++ [{homogeneous, true}, {class, 'lens-tabs'}], [
+                    tab(lens_shorts, "Shorts", shorts, S), tab(lens_popular, "Popular", popular, S),
+                    tab(lens_newest, "Newest", newest, S), tab(lens_following, "Following", following, S)
                 ]}
+            ]},
+            {frame, lens_playback, row_options() ++ bounded_width(640, S), [
+                {label, lens_scope, [{text, scope_text(maps:get(mode, S))}, {align, fill},
+                    {hexpand, true}, {vexpand, false}, {wrap, true}, {class, 'lens-muted'}]},
+                icon_button(lens_play, playback_label(S), video_pause, playback_icon(S), S),
+                icon_button(lens_sound, sound_label(S), video_mute, sound_icon(S), S)
+            ]},
+            lens_body_node(S),
+            {frame, lens_pages, row_options() ++ bounded_width(640, S) ++ [{class, 'lens-footer'}], [
+                icon_button(lens_prev, "Previous page", previous, previous, S),
+                {label, lens_status, [{text, "Discovering posts…"}, {wrap, true},
+                    {hexpand, true}, {vexpand, false}, {class, 'lens-muted'}]},
+                icon_button(lens_diagnostics, "Feed details", diagnostics, diagnostics, S),
+                icon_button(lens_next, "Next page", next, next, S)
             ]}
         ]}
-    ].
+    ]}].
+
+row_options() -> [{orient, horizontal}, {spacing, 6}, {hexpand, true}, {vexpand, false}].
+
+scope_text(shorts) -> "Short videos · scroll to explore";
+scope_text(popular) -> "Popular across Nostr";
+scope_text(newest) -> "Fresh from the relays";
+scope_text(following) -> "From authors you follow".
+
+tab(Name, Text, Mode, S) ->
+    {button, Name, [{label, Text}, {data, Mode}, {min_height, 32},
+        {hexpand, true}, {vexpand, false}, {accessible_label, tab_a11y(Text, Mode, S)},
+        {classes, erm_lens_theme:tab_classes(Mode, maps:get(mode, S))}]}.
+
+tab_a11y(Text, Mode, S) ->
+    case maps:get(mode, S) of Mode -> Text ++ ", selected"; _ -> Text end.
+
+icon_button(Name, Text, Data, Icon, S) ->
+    {button, Name, icon_options(Text, Data, Icon, S)}.
+
+icon_options(Text, Data, Icon, S) ->
+    Base = [{data, Data}, {min_height, 32}, {hexpand, false}, {vexpand, false},
+            {tooltip, Text}, {accessible_label, Text}, {class, 'lens-icon'}],
+    case ui_capability(lens_layout, S) of
+        true -> [{icon_name, erm_lens_theme:icon(Icon)}, {min_width, 32} | Base];
+        false -> [{label, short_action(Text)} | Base]
+    end.
+
+short_action("Refresh feed") -> "Refresh";
+short_action("Compose a post") -> "Post";
+short_action("Wallet and account") -> "Wallet";
+short_action("Previous page") -> "Previous";
+short_action("Next page") -> "Next";
+short_action("Feed details") -> "Details";
+short_action("Follow author") -> "Follow";
+short_action("Hide this author") -> "Hide";
+short_action("Like post") -> "Like";
+short_action("Write a comment") -> "Reply";
+short_action("Preview a tip") -> "Tip";
+short_action("Play videos") -> "Play";
+short_action("Pause videos") -> "Pause";
+short_action("Unmute videos") -> "Unmute";
+short_action("Mute videos") -> "Mute";
+short_action(Text) -> Text.
+
+bounded_width(Width, S) ->
+    case ui_capability(lens_layout, S) of true -> [{max_width, Width}]; false -> [] end.
 
 backend_status() ->
     case {whereis(gtknode4), whereis(gtkgs)} of
@@ -446,6 +495,7 @@ widget_profile() ->
                 [] ->
                     {ok, #{
                         widgets => Widgets,
+                        lens_layout => maps:get(lens_layout, Caps, false),
                         picture => lists:member(picture, Widgets),
                         video => lists:member(video, Widgets),
                         scrolled => lists:member(scrolled_box, Widgets),
@@ -464,9 +514,10 @@ widget_profile() ->
     end.
 
 lens_body_node(S) ->
-    Body = {frame, lens_body, [{orient, vertical}, {spacing, 16}, {expand, true}], []},
+    Body = {frame, lens_body, [{orient, vertical}, {spacing, 16}, {hexpand, true},
+                              {vexpand, false}, {valign, start}] ++ bounded_width(640, S), []},
     case ui_capability(scrolled, S) of
-        true -> {scrolled, lens_scroll, [{orient, vertical}, {expand, true}, {hscroll, never}], [Body]};
+        true -> {scrolled, lens_scroll, [{orient, vertical}, {hexpand, true}, {vexpand, true}, {hscroll, never}], [Body]};
         false -> Body
     end.
 
@@ -627,7 +678,8 @@ demonitor_ref(_) ->
     ok.
 
 button(Name, Text, Data) ->
-    {button, Name, [{label, Text}, {data, Data}, {min_height, 48}, {expand, true}]}.
+    {button, Name, [{label, Text}, {data, Data}, {min_height, 36},
+                    {hexpand, true}, {vexpand, false}, {class, 'lens-primary'}]}.
 
 new(Type, Parent, Options) ->
     case gtkgs:create(Type, Parent, Options) of
@@ -654,12 +706,13 @@ render_rows(Rows, S) ->
     Start = Page * PageSize,
     Visible = lists:sublist(lists:nthtail(min(Start, length(Rows)), Rows), PageSize),
     Gen = erlang:unique_integer([monotonic, positive]),
-    PageRoot = new(frame, lens_body, [{orient, vertical}, {spacing, 16}, {map, false}]),
+    PageRoot = new(frame, lens_body, [{orient, vertical}, {spacing, 16},
+        {hexpand, true}, {vexpand, false}, {map, false}]),
     try
         Photos = make_cards(Visible, PageRoot, Gen, S),
-        case Visible of
-            [] -> new(label, PageRoot, [{text, empty_text(S)}, {wrap, true}]);
-            _ -> ok
+        EmptyRefs = case Visible of
+            [] -> empty_card(PageRoot, S);
+            _ -> #{}
         end,
         ok = expect_ok(gtkgs:config(PageRoot, [{map, true}]), map_page),
         _ = pause_videos(S),
@@ -667,11 +720,12 @@ render_rows(Rows, S) ->
         erm_lens_media:cancel_before(self(), Gen),
         reset_scroll(S),
         S1 = S#{rows := Rows, page := Page, generation := Gen,
-            cards := [PageRoot], photos := Photos, snapshot_loaded := true,
+            cards := [PageRoot], photos := Photos, snapshot_loaded := true, empty_refs => EmptyRefs,
             active_video => undefined, video_order => video_ids(Visible), viewports => #{},
             blocks => [#{root => PageRoot, ids => [maps:get(id, P) || P <- Visible], start => Start}],
             rendered_end => Start + length(Visible)},
         request_images(Photos, Gen, maps:get(config, S)),
+        update_navigation(S1),
         S1
     catch
         _:_ ->
@@ -694,9 +748,26 @@ page_size(S) ->
         false -> 1
     end.
 
-empty_text(#{mode := shorts}) ->
-    "Finding short videos… Relay samples arrive automatically. Try Refresh or Popular if none are available.";
-empty_text(_) -> "No posts yet. Waiting for the next relay sample…".
+empty_card(Parent, S) ->
+    {Heading, Copy} = erm_lens_theme:empty(maps:get(mode, S), maps:get(feed_info, S, #{}),
+                                         maps:get(relay_info, S, #{})),
+    Box = new(frame, Parent, [{orient, vertical}, {spacing, 16}, {margin, 4},
+        {min_height, 330}, {hexpand, true}, {vexpand, false}, {class, 'lens-empty'}]),
+    new(label, Box, [{text, "◉"}, {class, 'lens-empty-mark'}, {margin, 12}]),
+    H = new(label, Box, [{text, Heading}, {wrap, true},
+                     {max_width_chars, 26}, {class, 'lens-empty-title'}]),
+    C = new(label, Box, [{text, Copy}, {wrap, true},
+                     {max_width_chars, 32}, {class, 'lens-empty-copy'}]),
+    Buttons = action_row(Box, empty_actions(S)),
+    new(label, Box, [{text, "Independent voices. One post at a time."}, {wrap, true}, {class, 'lens-muted'}]),
+    #{heading => H, copy => C, actions => Buttons}.
+
+empty_actions(S) ->
+    Health = maps:get(health, maps:get(feed_info, S, #{}), #{}),
+    case maps:get(state, Health, ready) of
+        ready -> [{"Refresh feed", refresh}, {"Explore Popular", popular}];
+        _ -> [{"Feed details", diagnostics}, {"Try again", refresh}]
+    end.
 
 make_cards(Posts, Parent, Gen, S) ->
     maps:from_list([{maps:get(id, P), card(P, Parent, Gen, S)} || P <- Posts]).
@@ -704,47 +775,51 @@ make_cards(Posts, Parent, Gen, S) ->
 card(P, Parent, Gen, S) ->
     Id = maps:get(id, P),
     Author = maps:get(author, P),
-    Card = new(frame, Parent, [{orient, vertical}, {spacing, 8}, {margin, 4}, {class, 'lens-card'}]),
-    _ = new(label, Card, [
-        {text, <<"nostr:", (binary:part(Author, 0, 16))/binary, "…"/utf8>>}, {align, start}
-    ]),
+    Card = new(frame, Parent, [{orient, vertical}, {spacing, 10}, {margin, 3},
+                              {hexpand, true}, {vexpand, false}, {class, 'lens-card'}]),
+    Byline = new(frame, Card, row_options()),
+    _ = new(label, Byline, [{text, <<"◉"/utf8>>}, {class, 'lens-mark'}]),
+    _ = new(label, Byline, [{text, <<"nostr:", (binary:part(Author, 0, min(12, byte_size(Author))))/binary, "…"/utf8>>},
+        {align, start}, {hexpand, true}, {class, 'lens-author'}]),
+    _ = new(button, Byline, icon_options("Follow author", {follow, Author}, follow, S)),
+    _ = new(button, Byline, icon_options("Hide this author", {mute, Author}, mute, S)),
     Media = case maps:get(videos, P, []) of
         [Video | _] ->
             Ref = case ui_capability(video, S) of
-                true -> new(video, Card, [{min_height, 360}, {expand, true},
-                    {playing, false}, {muted, maps:get(video_muted, S, true)},
+                true -> new(video, Card, [{min_height, maps:get(media_height, S, 380)}, {hexpand, true}, {vexpand, false},
+                    {class, 'lens-media'}, {playing, false}, {muted, maps:get(video_muted, S, true)},
                     {loop, true}, {viewport, true}, {data, {video, Gen, Id}}]);
                 false -> undefined
             end,
             Text = case Ref of
-                undefined -> "Video needs the rebuilt GTK backend. Images and browsing are available.";
-                _ -> "Ready to preload when nearby"
+                undefined -> "This backend cannot play video yet. You can still explore posts and authors.";
+                _ -> "Scroll into view to load"
             end,
-            Detail = new(label, Card, [{text, Text}, {wrap, true}]),
+            Detail = new(label, Card, [{text, Text}, {wrap, true}, {class, 'lens-muted'}]),
             #{video => Ref, detail => Detail, index => 1, image => Video#{type => video},
               ready => false, requested => false, loaded => false, playing => false};
         [] ->
             Image = hd(maps:get(images, P)),
             Pic = case ui_capability(picture, S) of
-                true -> new(picture, Card, [{min_height, 280}, {tooltip, "Post image"}]);
+                true -> new(picture, Card, [{min_height, 280}, {hexpand, true}, {vexpand, false},
+                    {class, 'lens-media'}, {tooltip, maps:get(alt, Image, "Post image")}]);
                 false -> undefined
             end,
-            Detail = new(label, Card, [{text, "Loading image…"}, {wrap, true}]),
+            Detail = new(label, Card, [{text, "Loading image…"}, {wrap, true}, {class, 'lens-muted'}]),
             #{picture => Pic, detail => Detail, index => 1, image => Image}
     end,
-    _ = new(label, Card, [
-        {text, shorten(maps:get(caption, P), 240)}, {wrap, true}, {align, start}, {width_chars, 28}
-    ]),
-    _ = new(label, Card, [
-        {text, fmt("~p likes · ~p comments · ~p reposts", [
-            maps:get(likes, P), maps:get(comments, P), maps:get(reposts, P)])}, {align, start}
-    ]),
-    action_row(Card, [{"Like", {like, Id}}, {"Comment", {comment, Id}}, {"Tip", {tip, Id}}]),
-    More = case maps:is_key(video, Media) of
-        true -> [{"Follow", {follow, Author}}, {"Hide author", {mute, Author}}];
-        false -> [{"Follow", {follow, Author}}, {"Hide author", {mute, Author}}, {"Next image", {image, Id}}]
+    _ = new(label, Card, [{text, shorten(maps:get(caption, P), 240)}, {wrap, true},
+        {align, start}, {max_width_chars, 48}, {class, 'lens-caption'}]),
+    Actions = new(frame, Card, row_options()),
+    lists:foreach(fun({Text, Key}) ->
+        new(button, Actions, icon_options(Text, {Key, Id}, Key, S))
+    end, [{"Like post", like}, {"Write a comment", comment}, {"Preview a tip", tip}]),
+    _ = new(label, Actions, [{text, fmt("~p likes · ~p replies", [maps:get(likes, P), maps:get(comments, P)])},
+        {wrap, true}, {hexpand, true}, {class, 'lens-counts'}]),
+    case maps:is_key(picture, Media) andalso length(maps:get(images, P, [])) > 1 of
+        true -> new(button, Actions, icon_options("Next image", {image, Id}, image, S));
+        false -> ok
     end,
-    action_row(Card, More),
     Media#{card => Card, post => P}.
 
 request_images(Photos, Gen, C) ->
@@ -772,7 +847,12 @@ viewport(Ref, Id, View, S) ->
             Views = (maps:get(viewports, S, #{}))#{Id => View},
             Active = erm_lens_viewport:select(maps:get(video_order, S, []), Views,
                                              maps:get(active_video, S, undefined)),
-            maybe_extend(reconcile_video(S#{viewports => Views, active_video => Active}));
+            Next = maybe_extend(reconcile_video(S#{viewports => Views, active_video => Active})),
+            case Active =/= maps:get(active_video, S, undefined) of
+                true -> update_navigation(Next);
+                false -> ok
+            end,
+            Next;
         _ -> S
     end.
 
@@ -782,11 +862,15 @@ media_result(Id, Index, Result, S) ->
         #{video := Video, detail := Label, index := Index} = Photo when Video =/= undefined ->
             P1 = case Result of
                 {ok, Path} ->
-                    safe(fun() -> gtkgs:config(Label, [{text, "Preloaded · scroll to play"}]) end),
+                    ReadyText = case maps:get(playing, Photo, false) of
+                        true -> "Playing";
+                        false -> "Ready to play"
+                    end,
+                    safe(fun() -> gtkgs:config(Label, [{text, ReadyText}]) end),
                     Photo#{ready => true, path => Path, requested => false};
                 {error, Why} ->
                     safe(fun() -> gtkgs:config(Label,
-                        [{text, fmt("Video unavailable: ~ts", [compact_term(Why)])}]) end),
+                        [{text, "Video unavailable. Try another post or refresh."}, {tooltip, compact_term(Why)}]) end),
                     safe(fun() -> gtkgs:config(Video, [{playing, false}, {file, <<>>}]) end),
                     Photo#{ready => false, loaded => false, playing => false,
                            error => Why, requested => false}
@@ -799,7 +883,7 @@ media_result(Id, Index, Result, S) ->
                     safe(fun() -> gtkgs:config(Label, [{text, maps:get(alt, Image, <<>>)}]) end);
                 {error, Why} ->
                     safe(fun() -> gtkgs:config(Label,
-                        [{text, fmt("Image unavailable: ~ts", [compact_term(Why)])}]) end)
+                        [{text, "Image could not be loaded."}, {tooltip, compact_term(Why)}]) end)
             end,
             S;
         _ -> S
@@ -822,6 +906,10 @@ reconcile_video(S) ->
                 case Id =/= Active orelse not Allowed of
                     true ->
                         safe(fun() -> gtkgs:config(V, [{playing, false}]) end),
+                        case Id =:= Active andalso maps:get(ready, P, false) of
+                            true -> safe(fun() -> gtkgs:config(maps:get(detail, P), [{text, "Paused"}]) end);
+                            false -> ok
+                        end,
                         P#{playing => false};
                     false -> P
                 end;
@@ -836,7 +924,10 @@ reconcile_video(S) ->
                 true -> Prepared;
                 false ->
                     case ui_config(V, [{playing, Desired}]) of
-                        ok -> Prepared#{Active := P#{playing => Desired}};
+                        ok ->
+                            DetailText = case Desired of true -> "Playing"; false -> "Paused" end,
+                            safe(fun() -> gtkgs:config(maps:get(detail, P), [{text, DetailText}]) end),
+                            Prepared#{Active := P#{playing => Desired}};
                         _ -> Prepared
                     end
             end;
@@ -895,7 +986,116 @@ pause_videos(S) ->
 playback_label(S) ->
     case maps:get(playback_paused, S, false) of true -> "Play videos"; false -> "Pause videos" end.
 sound_label(S) ->
-    case maps:get(video_muted, S, true) of true -> "Sound off"; false -> "Sound on" end.
+    case maps:get(video_muted, S, true) of true -> "Unmute videos"; false -> "Mute videos" end.
+
+keyboard_playback(Action, S) ->
+    case ui_capability(video, S) andalso maps:get(video_order, S, []) =/= [] of
+        true -> action(Action, S);
+        false -> S
+    end.
+
+playback_icon(S) -> case maps:get(playback_paused, S, false) of true -> play; false -> pause end.
+sound_icon(S) -> case maps:get(video_muted, S, true) of true -> muted; false -> sound end.
+
+update_playback(S) ->
+    HasVideo = ui_capability(video, S) andalso maps:get(video_order, S, []) =/= [],
+    lists:foreach(fun({Ref, Text, Data, Icon}) ->
+        safe(fun() -> gtkgs:config(Ref, [{enable, HasVideo} | icon_options(Text, Data, Icon, S)]) end)
+    end, [{lens_play, playback_label(S), video_pause, playback_icon(S)},
+          {lens_sound, sound_label(S), video_mute, sound_icon(S)}]).
+
+update_navigation(S) ->
+    lists:foreach(fun({Ref, Mode, Text}) ->
+        safe(fun() -> gtkgs:config(Ref, [{classes, erm_lens_theme:tab_classes(Mode, maps:get(mode, S))},
+            {accessible_label, tab_a11y(Text, Mode, S)}]) end)
+    end, [{lens_shorts, shorts, "Shorts"}, {lens_popular, popular, "Popular"},
+          {lens_newest, newest, "Newest"}, {lens_following, following, "Following"}]),
+    safe(fun() -> gtkgs:config(lens_scope, [{text, scope_text(maps:get(mode, S))}]) end),
+    Page = current_page(S),
+    safe(fun() -> gtkgs:config(lens_prev, [{enable, Page > 0}]) end),
+    safe(fun() -> gtkgs:config(lens_next, [{enable, (Page + 1) * page_size(S) < length(maps:get(rows, S))}]) end),
+    update_playback(S),
+    update_summary(S).
+
+update_summary(S) ->
+    Text = case maps:get(message, S, <<>>) of
+        <<>> -> case maps:get(rows, S, []) of
+            [] -> case maps:get(state, maps:get(health, maps:get(feed_info, S, #{}), #{}), ready) of
+                ready -> "Discovering posts";
+                _ -> "Feed needs attention"
+            end;
+            _ -> "Scroll to discover"
+        end;
+        Message -> Message
+    end,
+    safe(fun() -> gtkgs:config(lens_status, [{text, Text}]) end).
+
+update_empty(S) ->
+    case maps:get(empty_refs, S, #{}) of
+        #{heading := H, copy := C} ->
+            {Heading, Copy} = erm_lens_theme:empty(maps:get(mode, S), maps:get(feed_info, S, #{}),
+                                                 maps:get(relay_info, S, #{})),
+            safe(fun() -> gtkgs:config(H, [{text, Heading}]) end),
+            safe(fun() -> gtkgs:config(C, [{text, Copy}]) end),
+            Refs = maps:get(actions, maps:get(empty_refs, S), []),
+            lists:foreach(fun({Ref, {Text, Action}}) ->
+                safe(fun() -> gtkgs:config(Ref, [{label, Text}, {data, Action}]) end)
+            end, lists:zip(Refs, lists:sublist(empty_actions(S), length(Refs))));
+        _ -> ok
+    end.
+
+resize_media(S) ->
+    Height = safe_native_read(lens_scroll, viewport_height),
+    Width = safe_native_read(lens_body, allocated_width),
+    case is_number(Height) andalso Height > 0 andalso is_number(Width) andalso Width > 0 of
+        true ->
+            Target = erm_lens_theme:media_height(Height, min(640, Width)),
+            case maps:get(media_height, S, undefined) =:= Target of
+                true -> S;
+                false ->
+                    maps:foreach(fun(_, P) -> case P of
+                        #{video := V} when V =/= undefined ->
+                            safe(fun() -> gtkgs:config(V, [{min_height, Target}]) end);
+                        _ -> ok
+                    end end, maps:get(photos, S, #{})),
+                    S#{media_height => Target}
+            end;
+        false -> S
+    end.
+
+native_video_state(Ref, Id, State, S) ->
+    case maps:get(Id, maps:get(photos, S), undefined) of
+        #{video := Ref} = Photo ->
+            Playing = maps:get(playing, State, maps:get(playing, Photo, false)),
+            Changed = maps:get(changed, State, legacy),
+            Muted = case Changed of
+                playing -> maps:get(video_muted, S, true);
+                _ -> maps:get(muted, State, maps:get(video_muted, S, true))
+            end,
+            case is_boolean(Playing) andalso is_boolean(Muted) of
+                true ->
+                    Active = Id =:= maps:get(active_video, S, undefined),
+                    %% A manual start on a partially visible neighboring card
+                    %% cannot override selection from the actual viewport.
+                    %% Native exclusivity may have paused the current card:
+                    %% invalidate cached playback before reconciling it.
+                    Photos = maps:map(fun(_, P) -> case P of
+                        #{video := V} when V =/= undefined ->
+                            safe(fun() -> gtkgs:config(V, [{muted, Muted}]) end),
+                            P#{playing => false};
+                        _ -> P
+                    end end, maps:get(photos, S)),
+                    Paused = case Active andalso (Changed =:= playing orelse Changed =:= legacy) of
+                        true -> not Playing;
+                        false -> maps:get(playback_paused, S, false)
+                    end,
+                    S1 = S#{playback_paused => Paused, video_muted => Muted, photos := Photos},
+                    update_playback(S1),
+                    reconcile_video(S1);
+                false -> S
+            end;
+        _ -> S
+    end.
 
 refresh_tail(Revision, S = #{rows := []}) ->
     render(S#{snapshot_loaded := false, revision := Revision});
@@ -903,7 +1103,9 @@ refresh_tail(Revision, S) ->
     Fresh = gen_server:call(erm_lens_feed, {snapshot, maps:get(mode, S)}, 1000),
     Limit = erm_lens_config:integer(max_events, maps:get(config, S), 4000, 1, 20000),
     Rows = erm_lens_viewport:merge(maps:get(rows, S), Fresh, Limit),
-    S#{rows := Rows, revision := Revision}.
+    Next = S#{rows := Rows, revision := Revision},
+    update_navigation(Next),
+    Next.
 
 maybe_extend(S) ->
     End = maps:get(rendered_end, S, 0),
@@ -1000,7 +1202,7 @@ fallback_image_text(Image) ->
 action_row(Parent, Actions) ->
     Row = new(frame, Parent, [{orient, horizontal}, {spacing, 6}, {homogeneous, true}]),
     [
-        new(button, Row, [{label, L}, {data, A}, {min_height, 48}, {expand, true}])
+        new(button, Row, [{label, L}, {data, A}, {min_height, 36}, {hexpand, true}, {vexpand, false}])
      || {L, A} <- Actions
     ].
 
@@ -1008,11 +1210,11 @@ action(Mode, S) when Mode =:= shorts; Mode =:= popular; Mode =:= newest; Mode =:
     change_view(#{mode => Mode, page => 0, snapshot_loaded => false}, S);
 action(video_pause, S) ->
     S1 = S#{playback_paused => not maps:get(playback_paused, S, false)},
-    safe(fun() -> gtkgs:config(lens_play, [{label, playback_label(S1)}]) end),
+    update_playback(S1),
     reconcile_video(S1);
 action(video_mute, S) ->
     S1 = S#{video_muted => not maps:get(video_muted, S, true)},
-    safe(fun() -> gtkgs:config(lens_sound, [{label, sound_label(S1)}]) end),
+    update_playback(S1),
     maps:foreach(fun(_, P) ->
         case P of
             #{video := V} when V =/= undefined ->
@@ -1024,11 +1226,18 @@ action(video_mute, S) ->
 action(refresh, S) ->
     erm_lens_sync:refresh(),
     change_view(#{page => 0, snapshot_loaded => false},
-        message(<<"Sampling relays; new posts appear automatically.">>, S));
+        S#{message := <<>>});
 action(next, S) ->
-    change_view(#{page => current_page(S) + 1}, S);
+    Page = current_page(S),
+    case (Page + 1) * page_size(S) < length(maps:get(rows, S)) of
+        true -> change_view(#{page => Page + 1}, S);
+        false -> S
+    end;
 action(previous, S) ->
-    change_view(#{page => max(0, current_page(S) - 1)}, S);
+    case current_page(S) of
+        0 -> S;
+        Page -> change_view(#{page => Page - 1}, S)
+    end;
 action({mute, Pub}, S) ->
     erm_lens_feed:mute(Pub),
     render(message(<<"Muted locally for this session.">>, S#{snapshot_loaded := false}));
@@ -1059,6 +1268,21 @@ action({like, Id}, S) ->
     run(
         publish, fun() -> erm_lens_wallet:sign_publish(erm_lens_nostr:reaction(pub(C), E), C) end, S
     );
+action(diagnostics, S) ->
+    Info = maps:get(feed_info, S, #{}),
+    Relay = maps:get(relay_info, S, #{}),
+    Health = maps:get(health, Info, #{}),
+    panel(lens_details, "Feed details", [
+        label(maps:get(message, Health, <<"Relay samples are checked before entering your feed.">>)),
+        label(maps:get(action, Health, <<"Refresh to request a new sample.">>)),
+        label(fmt("Cached events: ~p\nAccepted events: ~p\nRejected events: ~p\nLast rejection: ~ts", [
+            maps:get(events, Info, 0), maps:get(verified, Info, 0), maps:get(rejected, Info, 0),
+            compact_term(maps:get(last_rejection, Info, none))])),
+        label(fmt("Relay connections: ~p\n~ts", [map_size(Relay),
+            compact_term(maps:map(fun(_, V) -> maps:get(state, V, unknown) end, Relay))])),
+        button(lens_details_refresh, "Refresh feed", refresh)
+    ]),
+    S;
 action(compose, S) ->
     panel(lens_compose, "New picture", [
         label("Paste an already-uploaded HTTPS image URL. Uploading is not included yet."),
@@ -1213,13 +1437,13 @@ pub(C) ->
 panel(Name, Title, Children) ->
     destroy(Name),
     {ok, [_]} = gtkgs:create_tree(gtkgs:server(), [
-        {window, Name, [{title, Title}, {width, 420}, {height, 440}, {map, true}], [
+        {window, Name, [{title, Title}, {width, 360}, {height, 440}, {class, 'lens-feed'}, {map, true}], [
             {frame, undefined, [{orient, vertical}, {spacing, 10}, {margin, 16}], Children}
         ]}
     ]),
     ok.
-entry(Name, Text) -> {entry, Name, [{text, Text}, {min_height, 48}, {expand, true}]}.
-label(Text) -> {label, undefined, [{text, Text}, {wrap, true}, {width_chars, 32}, {align, start}]}.
+entry(Name, Text) -> {entry, Name, [{text, Text}, {min_height, 36}, {hexpand, true}, {vexpand, false}]}.
+label(Text) -> {label, undefined, [{text, Text}, {wrap, true}, {max_width_chars, 28}, {align, start}]}.
 read(Name) ->
     case gtkgs:read(Name, text) of
         B when is_binary(B) -> B;
@@ -1260,6 +1484,7 @@ change_view(Changes, S) ->
     Next = render(maps:merge(S, Changes)),
     case maps:get(generation, Next) =:= maps:get(generation, S) of
         false ->
+            update_navigation(Next),
             Next;
         true ->
             %% A failed render must not advance navigation metadata while old

@@ -1558,6 +1558,14 @@ native_option({text, Text}, Acc) ->
     maps:put(text, to_binary(Text), Acc);
 native_option({title, Text}, Acc) ->
     maps:put(title, to_binary(Text), Acc);
+native_option({icon_name, Name}, Acc) ->
+    maps:put(icon_name, to_binary(Name), Acc);
+native_option({max_width, N}, Acc) when is_integer(N), N >= 1, N =< 16384 ->
+    maps:put(max_width, N, Acc);
+native_option({max_width, V}, _) -> error({invalid_max_width, V});
+native_option({lens_shortcuts, Bool}, Acc) when is_boolean(Bool) ->
+    maps:put(lens_shortcuts, Bool, Acc);
+native_option({lens_shortcuts, V}, _) -> error({invalid_lens_shortcuts, V});
 native_option({tooltip, Text}, Acc) ->
     maps:put(tooltip, to_binary(Text), Acc);
 native_option({items, Items}, Acc) ->

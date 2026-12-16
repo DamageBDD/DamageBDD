@@ -2,6 +2,7 @@
 #include "gtknode4_identity.h"
 #include "gtknode4_motion.h"
 #include "gtknode4_orbit.h"
+#include "gtknode4_clamp.h"
 
 #include <errno.h>
 #include <math.h>
@@ -72,6 +73,7 @@ typedef struct {
   GtkAdjustment *chat_adjustment;
   gboolean submit_on_enter;
   gboolean chat_shortcuts;
+  gboolean lens_shortcuts;
   gboolean chat_preedit;
   guint chat_pressed_key;
   gboolean follow_bottom;
@@ -90,6 +92,7 @@ typedef struct {
   char *title;
   char *tooltip;
   char *accessible_label;
+  char *icon_name;
   char *placeholder;
   char *orientation;
   char *css_class;
@@ -127,6 +130,8 @@ typedef struct {
   gboolean submit_on_enter;
   gboolean has_modal;
   gboolean modal;
+  gboolean has_lens_shortcuts;
+  gboolean lens_shortcuts;
   gboolean has_chat_shortcuts;
   gboolean chat_shortcuts;
   gboolean has_scroll_end;
@@ -191,6 +196,8 @@ typedef struct {
   int width;
   gboolean has_height;
   int height;
+  gboolean has_max_width;
+  int max_width;
   gboolean has_min_width;
   int min_width;
   gboolean has_min_height;
@@ -293,6 +300,7 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->title);
   g_free(opts->tooltip);
   g_free(opts->accessible_label);
+  g_free(opts->icon_name);
   g_free(opts->placeholder);
   g_free(opts->orientation);
   g_free(opts->css_class);
@@ -435,6 +443,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("title", title)
     GN4_STRING_OPTION("tooltip", tooltip)
     GN4_STRING_OPTION("accessible_label", accessible_label)
+    GN4_STRING_OPTION("icon_name", icon_name)
     GN4_STRING_OPTION("placeholder", placeholder)
     GN4_STRING_OPTION("orientation", orientation)
     GN4_STRING_OPTION("class", css_class)
@@ -482,6 +491,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_BOOL_OPTION("selectable", has_selectable, selectable)
     GN4_BOOL_OPTION("submit_on_enter", has_submit_on_enter, submit_on_enter)
     GN4_BOOL_OPTION("chat_shortcuts", has_chat_shortcuts, chat_shortcuts)
+    GN4_BOOL_OPTION("lens_shortcuts", has_lens_shortcuts, lens_shortcuts)
     GN4_BOOL_OPTION("modal", has_modal, modal)
     GN4_BOOL_OPTION("scroll_end", has_scroll_end, scroll_end)
     GN4_BOOL_OPTION("follow_bottom", has_follow_bottom, follow_bottom)
@@ -532,6 +542,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_NUMBER_OPTION("margin", has_margin, margin)
     GN4_NUMBER_OPTION("width_chars", has_width_chars, width_chars)
     GN4_NUMBER_OPTION("max_width_chars", has_max_width_chars, max_width_chars)
+    GN4_NUMBER_OPTION("max_width", has_max_width, max_width)
     GN4_NUMBER_OPTION("min_children", has_min_children, min_children)
     GN4_NUMBER_OPTION("max_children", has_max_children, max_children)
     GN4_NUMBER_OPTION("selected_index", has_selected_index, selected_index)
@@ -769,18 +780,52 @@ static void gn4_video_exclusive(Gn4Widget *entry) {
   }
 }
 
+static void gn4_video_emit_state(Gn4Widget *entry, const char *changed) {
+  if (entry->suppress_events || entry->destroying || entry->video_sync)
+    return;
+  ei_x_buff event;
+  gn4_event_begin(entry, &event, "video_state", 3);
+  ei_x_encode_atom(&event, "changed");
+  ei_x_encode_atom(&event, changed);
+  ei_x_encode_atom(&event, "playing");
+  ei_x_encode_atom(&event, entry->video_playing ? "true" : "false");
+  ei_x_encode_atom(&event, "muted");
+  ei_x_encode_atom(&event, entry->video_muted ? "true" : "false");
+  gn4_event_send(entry, &event);
+}
+
+static void gn4_on_video_muted(GObject *object, GParamSpec *pspec, gpointer data) {
+  Gn4Widget *entry = data;
+  (void)pspec;
+  if (entry->destroying) return;
+  gboolean muted = gtk_media_stream_get_muted(GTK_MEDIA_STREAM(object));
+  if (muted == entry->video_muted) return;
+  entry->video_muted = muted;
+  gn4_video_emit_state(entry, "muted");
+}
+
 static void gn4_on_video_playing(GObject *object, GParamSpec *pspec, gpointer data) {
   Gn4Widget *entry = data;
   (void)pspec;
   if (entry->destroying || entry->video_sync)
     return;
-  entry->video_playing = gtk_media_stream_get_playing(GTK_MEDIA_STREAM(object));
+  gboolean playing = gtk_media_stream_get_playing(GTK_MEDIA_STREAM(object));
+  /* GObject can defer a nested notify until the current callback returns.
+   * Ignore that echo after an offscreen request was rejected below. */
+  if (playing == entry->video_playing) return;
+  entry->video_playing = playing;
   if (entry->video_playing) {
     gboolean mapped;
-    gn4_video_exclusive(entry);
-    if (gn4_viewport_fraction(entry, &mapped) <= 0)
+    if (gn4_viewport_fraction(entry, &mapped) <= 0 || !mapped) {
+      /* A rejected offscreen action must not pause the visible video or
+       * leave an intent that restarts unexpectedly on a later scroll. */
+      entry->video_playing = FALSE;
       gn4_video_set_playing(entry, FALSE);
+    } else {
+      gn4_video_exclusive(entry);
+    }
   }
+  gn4_video_emit_state(entry, "playing");
 }
 
 static void gn4_encode_viewport(ei_x_buff *buffer, double fraction, gboolean mapped) {
@@ -852,6 +897,7 @@ static void gn4_video_file(Gn4Widget *entry, const char *filename) {
     gtk_media_stream_set_muted(stream, entry->video_muted);
     gtk_media_stream_set_loop(stream, entry->video_loop);
     g_signal_connect(stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), entry);
+    g_signal_connect(stream, "notify::muted", G_CALLBACK(gn4_on_video_muted), entry);
   }
 }
 
@@ -1431,7 +1477,11 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   /* Validate markup and chat option target types before mutating widgets.
    * pango_parse_markup does not permit HTML links, scripts or resources. */
-  if ((opts->has_selectable && !GTK_IS_LABEL(target)) ||
+  if ((opts->icon_name && !GTK_IS_BUTTON(target)) ||
+      (opts->has_max_width && (!G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_clamp_get_type()) ||
+       opts->max_width < 1 || opts->max_width > 16384)) ||
+      (opts->has_lens_shortcuts && !GTK_IS_WINDOW(widget)) ||
+      (opts->has_selectable && !GTK_IS_LABEL(target)) ||
       (opts->has_max_width_chars && (!GTK_IS_LABEL(target) ||
        opts->max_width_chars < 1 || opts->max_width_chars > 4096)) ||
       (opts->has_change_events && !GTK_IS_ENTRY(target)) ||
@@ -1465,6 +1515,10 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   entry->suppress_events = TRUE;
 
+  if (opts->has_max_width) {
+    ((Gn4Clamp *)widget)->max_width = opts->max_width;
+    gtk_widget_queue_resize(widget);
+  }
   if (opts->has_change_events)
     entry->change_events = opts->change_events;
 
@@ -1545,6 +1599,8 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
       gtk_label_set_attributes(GTK_LABEL(target), NULL);
     }
   }
+  if (opts->icon_name)
+    gtk_button_set_icon_name(GTK_BUTTON(target), opts->icon_name);
   if (opts->text) {
     if (GTK_IS_LABEL(target)) {
       gtk_label_set_text(GTK_LABEL(target), opts->text);
@@ -1573,6 +1629,10 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   }
   if (opts->has_submit_on_enter) {
     entry->submit_on_enter = opts->submit_on_enter;
+    gn4_chat_install_keys(entry);
+  }
+  if (opts->has_lens_shortcuts) {
+    entry->lens_shortcuts = opts->lens_shortcuts;
     gn4_chat_install_keys(entry);
   }
   if (opts->has_chat_shortcuts) {
@@ -1863,6 +1923,8 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
         ? g_object_new(gn4_orbit_get_type(), "orientation", orientation, "spacing", spacing, NULL)
         : gtk_box_new(orientation, spacing);
     signal_widget = widget;
+    if (opts->has_max_width && !opts->orbit_field)
+      widget = gn4_clamp_new(signal_widget, opts->max_width);
   } else if (strcmp(type, "flow_box") == 0) {
     widget = gtk_flow_box_new();
     gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(widget), GTK_SELECTION_NONE);
@@ -2146,7 +2208,14 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
                             Gn4Widget *entry, const char *key) {
   GtkWidget *widget = entry->widget;
   GtkWidget *target = entry->signal_widget ? entry->signal_widget : widget;
-  if (strcmp(key, "allocated_height") == 0) {
+  if (strcmp(key, "icon_name") == 0 && GTK_IS_BUTTON(target)) {
+    gn4_send_reply_ok_binary(st, ref, gtk_button_get_icon_name(GTK_BUTTON(target)));
+  } else if (strcmp(key, "max_width") == 0 &&
+             G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_clamp_get_type())) {
+    gn4_send_reply_ok_long(st, ref, ((Gn4Clamp *)widget)->max_width);
+  } else if (strcmp(key, "lens_shortcuts") == 0 && GTK_IS_WINDOW(widget)) {
+    gn4_send_reply_ok_bool(st, ref, entry->lens_shortcuts);
+  } else if (strcmp(key, "allocated_height") == 0) {
     gn4_send_reply_ok_long(st, ref, gtk_widget_get_height(widget));
   } else if (strcmp(key, "allocated_width") == 0) {
     gn4_send_reply_ok_long(st, ref, gtk_widget_get_width(widget));
@@ -2743,7 +2812,9 @@ gboolean gn4_send_hello(Gn4State *st) {
   ei_x_encode_tuple_header(&hello, 2);
   ei_x_encode_atom(&hello, st->register_name);
   ei_x_encode_atom(&hello, st->node_name);
-  ei_x_encode_map_header(&hello, 10);
+  ei_x_encode_map_header(&hello, 11);
+  ei_x_encode_atom(&hello, "lens_layout");
+  ei_x_encode_atom(&hello, "true");
   ei_x_encode_atom(&hello, "chat_ui");
   ei_x_encode_long(&hello, 2);
   ei_x_encode_atom(&hello, "motion"); ei_x_encode_long(&hello, 1);

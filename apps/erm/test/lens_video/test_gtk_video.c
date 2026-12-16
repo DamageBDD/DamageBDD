@@ -7,7 +7,9 @@
 #undef main
 #undef ei_reg_send
 
-static unsigned events, video_errors;
+static unsigned events, video_errors, video_states;
+static char last_changed[64];
+static gboolean last_playing, last_muted;
 int lens_test_send(ei_cnode *ec, int fd, char *name, char *buf, int len) {
   (void)ec; (void)fd; (void)name; (void)len;
   int index = 0, version, arity; char atom[64]; long id; unsigned long long sequence;
@@ -19,6 +21,16 @@ int lens_test_send(ei_cnode *ec, int fd, char *name, char *buf, int len) {
   assert(!ei_decode_long(buf, &index, &id));
   assert(!ei_decode_atom(buf, &index, atom));
   if (!strcmp(atom, "video_error")) video_errors++;
+  if (!strcmp(atom, "video_state")) {
+    video_states++;
+    assert(!ei_decode_map_header(buf, &index, &arity) && arity == 3);
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "changed"));
+    assert(!ei_decode_atom(buf, &index, last_changed));
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "playing"));
+    assert(!ei_decode_atom(buf, &index, atom)); last_playing = !strcmp(atom, "true");
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "muted"));
+    assert(!ei_decode_atom(buf, &index, atom)); last_muted = !strcmp(atom, "true");
+  }
   events++;
   return 0;
 }
@@ -56,6 +68,7 @@ static void install_stream(Gn4Widget *entry) {
   entry->video_stream = g_object_new(lens_test_stream_get_type(), NULL);
   gtk_video_set_media_stream(GTK_VIDEO(entry->widget), entry->video_stream);
   g_signal_connect(entry->video_stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), entry);
+  g_signal_connect(entry->video_stream, "notify::muted", G_CALLBACK(gn4_on_video_muted), entry);
 }
 int main(void) {
   gtk_init();
@@ -101,6 +114,23 @@ int main(void) {
   assert(!gtk_media_stream_get_playing(a->video_stream));
   assert(gtk_media_stream_get_playing(b->video_stream));
   assert(!a->video_playing && b->video_playing);
+  assert(video_states == 0); /* Config/viewport changes are not user intent. */
+  gtk_media_stream_pause(b->video_stream);
+  assert(!b->video_playing && video_states == 1);
+  assert(!strcmp(last_changed, "playing") && !last_playing);
+  gtk_media_stream_set_muted(b->video_stream, FALSE); /* Mute while paused. */
+  assert(!b->video_muted && video_states == 2);
+  assert(!strcmp(last_changed, "muted") && !last_muted && !last_playing);
+  gtk_media_stream_play(b->video_stream);
+  assert(b->video_playing && video_states == 3);
+  assert(!strcmp(last_changed, "playing") && last_playing);
+  gtk_media_stream_set_muted(b->video_stream, TRUE);
+  assert(b->video_muted && video_states == 4);
+  assert(!strcmp(last_changed, "muted") && last_muted);
+  Gn4Options mute_opts = {.has_muted = TRUE, .muted = FALSE};
+  assert(gn4_apply_options(b, &mute_opts));
+  assert(!b->video_muted && video_states == 4);
+  settle(); assert(video_states == 4); /* No delayed config notifications. */
   GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll->widget));
   gtk_adjustment_set_value(adjustment, gtk_adjustment_get_upper(adjustment)); settle();
   assert(gn4_viewport_fraction(a, &mapped) < 0.2);
@@ -112,8 +142,14 @@ int main(void) {
   assert(gn4_viewport_fraction(b, &mapped) == 0 && mapped);
   assert(!gtk_media_stream_get_playing(b->video_stream));
   assert(gn4_apply_options(a, &opts)); assert(gtk_media_stream_get_playing(a->video_stream));
+  gtk_media_stream_play(b->video_stream); /* Reject native play while fully clipped. */
+  assert(!gtk_media_stream_get_playing(b->video_stream) && !b->video_playing);
+  assert(gtk_media_stream_get_playing(a->video_stream));
+  assert(video_states == 5 && !strcmp(last_changed, "playing") && !last_playing);
   gtk_widget_set_visible(window->widget, FALSE);
   assert(!gtk_media_stream_get_playing(a->video_stream));
+  settle();
+  assert(video_states == 5); /* Hide/offscreen gating must not set global pause. */
   assert(gn4_viewport_fraction(a, &mapped) == 0 && !mapped);
   gtk_media_stream_error(b->video_stream, g_quark_from_static_string("lens-test"), 1,
                          "test codec unavailable");
