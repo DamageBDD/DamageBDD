@@ -6,7 +6,7 @@
 -ifdef(ERM_SHOP_TEST_NODE).
 shop_test_() ->
     {foreach, fun setup/0, fun cleanup/1,
-      [fun preview_and_search/0, fun unavailable_then_recover/0,
+      [fun preview_and_search/0, fun woolworths_flow/0, fun offline_demo/0, fun unavailable_then_recover/0,
        fun settle_after_restart/0, fun close_during_create/0,
        fun expiry_then_retry/0, fun amount_mismatch/0, fun stale_writer/0]}.
 
@@ -75,6 +75,76 @@ preview_and_search() ->
     ?assertEqual(0,damage_cln:value(creates)),
     ok = erm_shop:close(), ok = erm_shop:show(), status(quantity,2),
     click(shop_primary), view(cart), click({remove,<<"mug">>}), status(quantity,0).
+
+woolworths_flow() ->
+    ok = application:unset_env(erm,shop),
+    Prev = os:getenv("XDG_CACHE_HOME"),
+    true = os:putenv("XDG_CACHE_HOME",filename:join(os:getenv("XDG_STATE_HOME"),"cache")),
+    Get = fun(_) ->
+        Row = #{code => <<"000042">>,product_name => <<"Bread">>,quantity => <<"600 g">>,
+                stores_tags => [<<"woolworths">>],countries_tags => [<<"en:australia">>]},
+        {ok,iolist_to_binary(json:encode(#{page => 1,page_size => 100,count => 1,products => [Row]}))}
+    end,
+    Fetch = fun() -> erm_shop_off:fetch(Get,fun timer:sleep/1) end,
+    {ok,P} = gen_server:start_link({local,erm_shop_catalogue},erm_shop_catalogue,{test,Fetch,3600},[]),
+    try
+        add_mug(), click(shop_home), view(shop),
+        click(button(try_woolworths)), status(mode,woolworths), status(quantity,0),
+        Id = <<"off-000042">>,
+        wait(fun() -> maps:is_key(Id,maps:get(cards,sys:get_state(erm_shop))) end),
+        click({detail,Id}),view(detail),
+        click({change,Id,1}),status(quantity,1),
+        click(shop_primary),view(cart),
+        click({change,Id,1}),status(quantity,2),
+        ?assertEqual(<<"A$8.00">>,property(shop_total,text)),
+        click({collection,drive_up}),view(cart),
+        click(button(copy_project)), wait(fun() -> property(shop_notice,show) =:= true end),
+        ?assertEqual(erm_shop_ui:project_url(),maps:get(clipboard_text,property(erm_shop_window,options))),
+        click(shop_primary),view(pay),ready(),status(phase,scan),
+        click(button(demo_cancel)),view(cart),status(quantity,2),
+        click(shop_primary),view(pay),ready(),
+        click(shop_primary),status(phase,wallet),
+        {demo_confirm,Order} = property(shop_primary,data),
+        click(shop_primary),view(receipt),status(quantity,0),status(orders,1),
+        whereis(erm_shop) ! {gtkgs,ignored,click,{demo_confirm,Order},[]},
+        status(orders,1),
+        click(shop_primary),status(view,receipt),
+        wait(fun() -> property(shop_primary,data) =:= {demo_progress,Order,preparing} end),
+        ok = erm_shop:close(),
+        application:set_env(erm,shop,#{mode => woolworths,estimates_cents => #{<<"000042">> => 999}}),
+        ok = erm_shop:show(),click(shop_orders),view(orders),
+        click({receipt,Order}),view(receipt),
+        click(shop_primary),wait(fun() -> property(shop_primary,data) =:= {demo_progress,Order,ready} end),
+        click(shop_primary),wait(fun() -> property(shop_primary,data) =:= {nav,shop} end),
+        {ok,_,#{orders := [#{outcome := collected,total_cents := 800,collection := drive_up}]}} = erm_shop_store:open(woolworths),
+        {ok,_,#{cart := #{<<"mug">> := 1}}} = erm_shop_store:open(preview),
+        {ok,_,#{orders := []}} = erm_shop_store:open(live),
+        ?assertEqual(0,damage_cln:value(creates))
+    after
+        erm_shop:close(),
+        gen_server:stop(P),
+        true = os:putenv("XDG_CACHE_HOME",Prev)
+    end.
+
+offline_demo() ->
+    Prev = os:getenv("XDG_CACHE_HOME"),
+    true = os:putenv("XDG_CACHE_HOME",filename:join(os:getenv("XDG_STATE_HOME"),"cache")),
+    {ok,P} = gen_server:start_link({local,erm_shop_catalogue},erm_shop_catalogue,
+                                   {test,fun() -> {error,offline} end,3600},[]),
+    try
+        application:set_env(erm,shop,#{mode => woolworths}),
+        ok = erm_shop:show(),view(shop),
+        wait(fun() -> maps:is_key(catalogue,sys:get_state(erm_shop)) end),
+        click(button(use_samples)), view(shop),
+        click({change,<<"off-sample-1">>,1}),status(quantity,1),
+        click(shop_primary), view(cart),
+        click(shop_primary), view(pay),ready(),click(shop_primary),status(phase,wallet),
+        click(shop_primary),view(receipt),status(orders,1),
+        ?assertEqual(0,damage_cln:value(creates))
+    after
+        erm_shop:close(), gen_server:stop(P),
+        true = os:putenv("XDG_CACHE_HOME",Prev)
+    end.
 
 unavailable_then_recover() ->
     add_mug(), damage_cln:set(network,<<"bitcoin">>),

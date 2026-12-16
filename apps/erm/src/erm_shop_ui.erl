@@ -1,7 +1,7 @@
 %% Native GTKGS. Keep search, navigation and the primary action mounted while
 %% changing the page. Use flow boxes for reflow without a resize/poll loop.
 -module(erm_shop_ui).
--export([open/1, draw/1, edited/2, countdown/1, notice/1, close/0]).
+-export([open/1, draw/1, edited/2, countdown/1, notice/1, close/0, project_url/0, redraw_cart/1]).
 
 open(#{config := C} = S) ->
     try
@@ -15,11 +15,8 @@ open(#{config := C} = S) ->
              {class,"shop_head"},{hexpand,true},{valign,start}]),
         Head = row(Banner,10,""),
         label(Head,"ϟ","shop_logo",[{align,center},{valign,center}]),
-        label(Head,maps:get(merchant,C),"shop_brand",[{wrap,true}]),
-        case maps:get(mode,C) of
-            preview -> label(Head,"PREVIEW","shop_badge",[{valign,center}]);
-            live -> label(Head,string:uppercase(atom_to_binary(maps:get(network,C))),"shop_badge",[{valign,center}])
-        end,
+        w(label,shop_brand,Head,[{label,maps:get(merchant,C)},{class,"shop_brand"},{wrap,true}]),
+        w(label,shop_badge,Head,[{class,"shop_badge"},{valign,center}]),
         Nav = w(frame,shop_nav,Banner,[{orient,horizontal},{spacing,2},{valign,center},{align,'end'}]),
         [btn(Nav,Name,Text,{nav,View},"shop_nav",[]) ||
             {Name,Text,View} <- [{shop_home,"Shop",shop},{shop_saved,"Saved",saved},
@@ -49,7 +46,14 @@ close() ->
     try gtkgs:destroy(erm_shop_window), gtkgs:remove_stylesheet(erm_shop_style)
     catch _:_ -> ok end.
 
-draw(#{view := V, model := M} = S) ->
+draw(#{view := V, model := M,config := C} = S) ->
+    set(shop_brand,{label,maps:get(merchant,C)}),
+    set(shop_badge,{label,case maps:get(mode,C) of
+        preview -> "PREVIEW";
+        woolworths when is_map_key(samples,C) -> "OFFLINE SAMPLES  ·  DEMO";
+        woolworths -> "DEMO  ·  NOT CONNECTED";
+        live -> string:uppercase(atom_to_binary(maps:get(network,C)))
+    end}),
     Gallery = V =:= shop orelse V =:= saved,
     Locked = V =:= pay orelse V =:= blocked,
     set(shop_nav,{show,not Locked}),
@@ -69,7 +73,7 @@ draw(#{view := V, model := M} = S) ->
     end,
     [set(Name,{classes,selected(V =:= Tab,"shop_nav")}) ||
         {Name,Tab} <- [{shop_home,shop},{shop_saved,saved},{shop_orders,orders}]],
-    set(shop_saved,{label,saved_label(M)}),
+    set(shop_saved,{label,saved_label(M,C)}),
     notice(maps:get(notice,S)),
     footer(S),
     _ = gtkgs:destroy(shop_page),
@@ -100,10 +104,10 @@ edited(Action, #{view := V, model := M, cards := Cards, config := #{index := Ix}
         {saved, {save,_}, _} -> draw(S);
         {cart, _, _} when Qty =:= 0 -> redraw_cart(S);
         {cart, _, {ok,#{qty := Q, subtotal := Line, plus := Plus}}} ->
-            #{sats := Price, limit := Limit} = maps:get(Id,Ix),
+            #{limit := Limit} = P = maps:get(Id,Ix),
             set(Q,{label,integer_to_binary(Qty)}),
             set(Plus,{enable,Qty < Limit}),
-            set(Line,{label,money(Qty*Price*1000)}),
+            set(Line,{label,price(P,Qty)}),
             case erm_shop_model:quote(M,maps:get(config,S)) of
                 {ok,Quote} -> set(shop_breakdown,{label,breakdown(Quote)});
                 _ -> ok
@@ -112,7 +116,7 @@ edited(Action, #{view := V, model := M, cards := Cards, config := #{index := Ix}
         {_, _, {ok,#{add := Add, save := Save}}} ->
             P = maps:get(Id,Ix),
             update_buttons(P,M,Add,Save),
-            set(shop_saved,{label,saved_label(M)}),
+            set(shop_saved,{label,saved_label(M,maps:get(config,S))}),
             footer(S), S;
         _ -> draw(S)
     end,
@@ -130,6 +134,9 @@ redraw_cart(S) ->
     case is_number(Top) of true -> set(shop_scroll,{scroll_value,Top}); false -> ok end,
     Next.
 
+saved_label(#{saved := Saved},#{index := Index}) ->
+    saved_label(#{saved => [I || I <- Saved, is_map_key(I,Index)]}).
+
 saved_label(#{saved := []}) -> "Saved";
 saved_label(#{saved := Saved}) -> ["Saved  ",integer_to_list(length(Saved))].
 
@@ -137,10 +144,28 @@ notice(B) -> set(shop_notice,[{label,B},{show,B =/= <<>>}]).
 footer(#{view := V, model := M, config := C} = S) ->
     N = erm_shop_model:count(M),
     Quote = erm_shop_model:quote(M,C),
-    Sum = case Quote of {ok,Q} -> money(maps:get(total_msat,Q)); _ -> "Review unavailable items" end,
+    Sum = case Quote of {ok,Q} -> total(Q); _ -> "Review unavailable items" end,
     Items = case N of 1 -> "1 item"; _ -> [integer_to_list(N)," items"] end,
+    Demo = maps:get(mode,C) =:= woolworths,
     {Hint,Total,Caption,Data,Enabled} = case V of
         blocked -> {"Checkout paused","Reopen Shop to retry","",none,false};
+        orders when Demo -> {"Simulated orders","No payments","Shop",{nav,shop},true};
+        {receipt,#{outcome := collected}} when Demo ->
+            {"Demo complete","Nothing charged","Shop again",{nav,shop},true};
+        {receipt,#{id := Id,outcome := Stage}} when Demo ->
+            CTA = case Stage of confirmed -> "Simulate picking"; preparing -> "Mark ready"; ready -> "Simulate pickup" end,
+            {"Demo order",outcome(Stage),CTA,{demo_progress,Id,Stage},true};
+        pay when Demo ->
+            #{step := Step,quote := #{id := Id} = Bill} = maps:get(demo,S),
+            case Step of
+                scan -> {"Demo estimate",total(Bill),"Simulate scan",{demo_wallet,Id},maps:get(qr,S) =/= undefined};
+                wallet -> {"Demo estimate",total(Bill),"Confirm demo",{demo_confirm,Id},true}
+            end;
+        cart when Demo, N > 0 ->
+            {["Estimate   ·   ",Items],Sum,"Try checkout",checkout,element(1,Quote) =:= ok};
+        _ when Demo, N > 0 ->
+            {["Estimate   ·   ",Items],Sum,"Review cart  →",{nav,cart},true};
+        _ when Demo, V =/= cart -> {"Indicative AUD prices","Demo only","View cart",{nav,cart},true};
         orders -> {"Accounting","Payment journal","Export CSV",export,has_receipts(M)};
         {receipt,#{outcome := expired}} -> {"Invoice expired","No payment received","Review cart",{nav,cart},true};
         {receipt,#{outcome := review}} -> {"Merchant review","Payment amount differs","All orders",{nav,orders},true};
@@ -163,7 +188,8 @@ footer(#{view := V, model := M, config := C} = S) ->
     S.
 
 gallery(Page, #{view := V, category := Category, config := C, query := Query,
-                page := N, sort := Sort, model := M}) ->
+                page := N, sort := Sort, model := M} = S) ->
+    catalogue_bar(Page,S),
     All = maps:get(products,C),
     Products = [P || P <- All, V =:= shop orelse lists:member(maps:get(id,P),maps:get(saved,M))],
     Results = erm_shop_model:filter(Products,Query,Category,Sort),
@@ -175,6 +201,12 @@ gallery(Page, #{view := V, category := Category, config := C, query := Query,
     label(Bar,case length(Results) of 1 -> "1 item"; Count -> [integer_to_list(Count)," items"] end,
           "shop_muted",[{valign,center}]),
     case Results of
+        [] when All =:= [] ->
+            case maps:get(last_error,maps:get(catalogue,S,#{}),undefined) of
+                undefined -> empty(Page,"Fetching the catalogue","You can keep this window open while products load.");
+                _ -> empty(Page,"Catalogue unavailable","Check the connection or try a demo with fictional groceries.")
+            end,
+            btn(Page,undefined,"Try offline samples",use_samples,"shop_soft",[{align,start}]), #{};
         [] when Products =:= [] ->
             empty(Page,"Save something for later","Select the heart on a product to find it here."),
             btn(Page,undefined,"Browse products",{nav,shop},"shop_soft",[{align,start}]), #{};
@@ -189,7 +221,57 @@ gallery(Page, #{view := V, category := Category, config := C, query := Query,
             Cards
     end.
 
-card(Grid,#{id := Id, name := Name, sats := Sats} = P,M) ->
+catalogue_bar(Page,#{config := #{mode := preview},view := shop}) ->
+    btn(Page,undefined,"Try the Woolworths demo  →",try_woolworths,"shop_soft",[{align,start}]);
+catalogue_bar(Page,#{config := #{samples := true},view := V}) ->
+    label(Page,"Offline samples  /  Fictional groceries and prices","shop_product",[{wrap,true}]),
+    case V of
+        shop -> btn(Page,undefined,"Return to catalogue",use_catalogue,"shop_soft",[{align,start}]);
+        _ -> ok
+    end;
+catalogue_bar(Page,#{config := #{mode := woolworths},view := V} = S) ->
+    Bar = flow(Page,8,2,false),
+    Info = col(Bar,3,""),
+    label(Info,"Woolworths  /  Australia","shop_product"),
+    label(Info,"Open Food Facts contributors · ODbL · Estimates only, no live stock","shop_muted",[{wrap,true}]),
+    Sync = maps:get(catalogue,S,#{}),
+    label(Info,sync_status(Sync),"shop_muted",[{wrap,true}]),
+    case V of
+        shop ->
+            Buttons = w(frame,undefined,Bar,[{orient,horizontal},{spacing,6},{align,'end'},{valign,center}]),
+            case maps:is_key(sample_config,S) of
+                true -> btn(Buttons,undefined,"Sample shop",sample_shop,"shop_plain",[]);
+                false -> ok
+            end,
+            btn(Buttons,undefined,"Refresh",sync_catalogue,"shop_soft",
+                [{enable,not maps:get(syncing,Sync,true)}]);
+        _ -> ok
+    end;
+catalogue_bar(_,_) -> ok.
+
+sync_status(Sync) ->
+    Result = case maps:get(synced_at,Sync,undefined) of
+        undefined -> [];
+        At -> [integer_to_list(maps:get(count,Sync))," of ",integer_to_list(maps:get(total,Sync)),
+               " matches cached  ·  ",timestamp(At),"  "]
+    end,
+    [Result,case {maps:get(syncing,Sync,true),maps:get(last_error,Sync,undefined)} of
+        {true,_} -> "Updating…";
+        {_,undefined} -> "";
+        {_,cache_write_failed} -> "Cache write failed";
+        _ -> "Sync failed · retry scheduled"
+    end].
+
+timestamp(At) ->
+    {{Y,M,D},{H,Min,_}} = calendar:system_time_to_local_time(At,second),
+    io_lib:format("~2..0B/~2..0B/~B  ~2..0B:~2..0B",[D,M,Y,H,Min]).
+
+price(#{aud_cents := Cents},N) -> erm_shop_model:aud(Cents*N);
+price(#{sats := Sats},N) -> money(Sats*N*1000).
+total(#{total_cents := Cents}) -> erm_shop_model:aud(Cents);
+total(#{total_msat := MSat}) -> money(MSat).
+
+card(Grid,#{id := Id, name := Name} = P,M) ->
     Card = col(Grid,0,"shop_card"),
     picture(Card,P,140),
     Info = col(Card,8,"shop_info"),
@@ -197,7 +279,7 @@ card(Grid,#{id := Id, name := Name, sats := Sats} = P,M) ->
     label(Top,Name,"shop_product",[{wrap,true},{hexpand,true}]),
     Save = heart(Top,Id,Name),
     Bottom = row(Info,6,""),
-    label(Bottom,money(Sats*1000),"shop_money",[{hexpand,true}]),
+    label(Bottom,price(P,1),"shop_money",[{hexpand,true}]),
     btn(Bottom,undefined,"Details",{detail,Id},"shop_plain",[{tooltip,["View ",Name]}]),
     Add = btn(Bottom,undefined,"Add",{change,Id,1},"shop_soft",[{tooltip,["Add ",Name," to cart"]}]),
     update_buttons(P,M,Add,Save),
@@ -217,6 +299,15 @@ update_buttons(#{id := Id,limit := Limit},#{cart := Cart,saved := Saved},Add,Sav
     set(Save,[{label,case Liked of true -> "♥"; false -> "♡" end},
               {classes,selected(Liked,"shop_heart")}]).
 
+picture(Parent,#{code := Code,category := Category,quantity := Qty,brand := Brand},_) ->
+    Tint = case Category of
+        <<"Drinks">> -> "flask"; <<"Dairy">> -> "cap"; <<"Bakery">> -> "mug";
+        <<"Produce">> -> "tote"; <<"Snacks">> -> "print"; _ -> "notebook"
+    end,
+    Box = col(Parent,4,"shop_info shop_art_" ++ Tint),
+    label(Box,string:uppercase(Category),"shop_kicker"),
+    label(Box,case Brand of <<>> -> Code; _ -> Brand end,"shop_product",[{wrap,true}]),
+    label(Box,case Qty of <<>> -> "Pack size unspecified"; _ -> Qty end,"shop_muted",[{wrap,true}]);
 picture(Parent,#{art := Art, image := Image, category := Category},H) ->
     Path = case Image of
         undefined -> filename:join([priv(),"shop",atom_to_list(Art) ++ ".svg"]);
@@ -247,9 +338,13 @@ detail(Page,Id,#{model := M, config := C}) ->
     Info = col(Grid,14,"shop_panel"),
     label(Info,string:uppercase(maps:get(category,P)),"shop_kicker"),
     label(Info,maps:get(name,P),"shop_title",[{wrap,true}]),
-    label(Info,money(maps:get(sats,P)*1000),"shop_price"),
+    label(Info,price(P,1),"shop_price"),
     body(Info,maps:get(description,P)),
-    body(Info,maps:get(pickup,C)),
+    case maps:is_key(aud_cents,P) of
+        true when is_map_key(samples,C) -> body(Info,"Fictional product for offline demonstrations.");
+        true -> body(Info,"Indicative price only. Open Food Facts community data. No store stock or pricing connection.");
+        false -> body(Info,maps:get(pickup,C))
+    end,
     L = maps:get(limit,P),
     label(Info,["Limit per order   ",integer_to_list(L)],"shop_muted"),
     Actions = row(Info,8,""),
@@ -266,8 +361,16 @@ cart(Page,#{model := #{cart := Cart} = M, config := C}) ->
             Cards = maps:from_list([cart_line(Page,Id,Qty,maps:get(index,C))
                                     || {Id,Qty} <- lists:sort(maps:to_list(Cart))]),
             Panel = col(Page,8,"shop_panel"),
-            label(Panel,"LOCAL PICKUP","shop_kicker"),
-            body(Panel,maps:get(pickup,C)),
+            case maps:get(mode,C) of
+                woolworths ->
+                    label(Panel,"HOW WOULD YOU LIKE TO COLLECT?","shop_kicker",[{wrap,true}]),
+                    Methods = flow(Panel,6,2,true),
+                    [btn(Methods,undefined,collection(K),{collection,K},
+                         selected(K =:= maps:get(collection,C),"shop_chip"),[]) || K <- [counter,drive_up]];
+                _ ->
+                    label(Panel,"LOCAL PICKUP","shop_kicker"),
+                    body(Panel,maps:get(pickup,C))
+            end,
             case erm_shop_model:quote(M,C) of
                 {ok,Q} ->
                     w(label,shop_breakdown,Panel,[{class,"shop_muted"},{label,breakdown(Q)},
@@ -275,9 +378,11 @@ cart(Page,#{model := #{cart := Cart} = M, config := C}) ->
                 _ -> body(Panel,"Remove unavailable items before checkout.")
             end,
             body(Panel,case maps:get(mode,C) of
+                woolworths -> "Woolworths is not connected. Try the full checkout without placing an order or paying.";
                 live -> "This cart locks until payment or expiry. Check routing fees in your wallet before paying.";
                 preview -> "Preview checkout uses sample prices. No invoice or payment will be created."
             end),
+            case maps:get(mode,C) of woolworths -> support(Panel); _ -> ok end,
             btn(Page,undefined,"←  Continue shopping",{nav,shop},"shop_plain",[{align,start}]),
             Cards
     end.
@@ -285,18 +390,18 @@ cart(Page,#{model := #{cart := Cart} = M, config := C}) ->
 cart_line(Page,Id,Qty,Ix) ->
     Line = row(Page,16,"shop_line"),
     case maps:find(Id,Ix) of
-        {ok,#{name := Name,sats := Price,limit := Limit} = P} when Qty =< Limit ->
+        {ok,#{name := Name,limit := Limit} = P} when Qty =< Limit ->
             thumbnail(Line,P),
             Panel = col(Line,8,""),
             Top = row(Panel,12,""),
             label(Top,Name,"shop_product",[{hexpand,true},{wrap,true}]),
-            Sub = label(Top,money(Price*Qty*1000),"shop_money"),
+            Sub = label(Top,price(P,Qty),"shop_money"),
             Actions = row(Panel,6,""),
             btn(Actions,undefined,"−",{change,Id,-1},"shop_step",[{tooltip,["Decrease ",Name]}]),
             Q = label(Actions,integer_to_binary(Qty),"shop_qty",[{align,center},{width_chars,3}]),
             Plus = btn(Actions,undefined,"+",{change,Id,1},"shop_step",
                        [{enable,Qty < Limit},{tooltip,["Increase ",Name]}]),
-            label(Actions,[money(Price*1000)," each"],"shop_muted",[{hexpand,true},{wrap,true}]),
+            label(Actions,[price(P,1)," each"],"shop_muted",[{hexpand,true},{wrap,true}]),
             btn(Actions,undefined,"Remove",{remove,Id},"shop_plain",[]),
             {Id,#{qty => Q, plus => Plus, subtotal => Sub}};
         _ ->
@@ -312,6 +417,8 @@ thumbnail(Parent,#{art := Art,image := undefined}) when Art =/= none ->
                               {valign,center},{min_width,76},{min_height,64}]);
 thumbnail(_,_) -> ok.
 
+breakdown(#{total_cents := Cents}) ->
+    ["Estimated total  ",erm_shop_model:aud(Cents),"   ·   Nothing to pay"];
 breakdown(#{tax_msat := Tax, included_tax_bps := Bps, total_msat := Total}) ->
     Tail = case Bps of
         0 -> "No added fees";
@@ -328,6 +435,43 @@ preview(Page,#{config := C,model := M}) ->
     body(Summary,"A live shop displays a one-time invoice here. Scan it in your wallet and confirm the amount and merchant."),
     lines(Summary,Q).
 
+collection(counter) -> "In-store counter";
+collection(drive_up) -> "Drive-up pickup".
+
+project_url() -> <<"https://damagebdd.com/socials.html">>.
+
+support(Panel) ->
+    label(Panel,"Help make ERM Shop real","shop_product",[{wrap,true}]),
+    body(Panel,"Support the project by sharing feedback or introducing us to a retailer for a pilot."),
+    label(Panel,project_url(),"shop_muted",[{selectable,true},{wrap,true}]),
+    btn(Panel,undefined,"Copy project link",copy_project,"shop_soft",[{align,start}]).
+
+payment(Page,#{demo := #{quote := Bill,step := Step},qr := QR}) ->
+    header(Page,"02   /   DEMO CHECKOUT",case Step of scan -> "Lightning checkout"; wallet -> "Review in demo wallet" end),
+    Grid = flow(Page,16,2,true),
+    Scan = col(Grid,10,"shop_scan"),
+    Details = col(Grid,12,"shop_panel"),
+    case Step of
+        scan ->
+            label(Scan,"DEMO QR   ·   NO PAYMENT","shop_kicker"),
+            case QR of
+                undefined -> body(Scan,"Preparing demo QR…");
+                unavailable -> body(Scan,"QR unavailable. You can still simulate the scan.");
+                Path -> w(picture,shop_qr,Scan,[{file,Path},{align,center},
+                            {min_width,245},{min_height,245},{class,"shop_qr"}])
+            end,
+            body(Scan,"Use Simulate scan below. This QR contains a demo reference only.");
+        wallet ->
+            label(Scan,"SIMULATED WALLET","shop_kicker"),
+            label(Scan,total(Bill),"shop_amount"),
+            body(Scan,"Confirm to preview your receipt and follow a simulated pickup. No funds will move.")
+    end,
+    btn(Scan,undefined,"Back to cart",demo_cancel,"shop_soft",[{align,start}]),
+    label(Details,"ESTIMATED TOTAL","shop_kicker"),
+    label(Details,total(Bill),"shop_amount"),
+    label(Details,collection(maps:get(collection,Bill)),"shop_product"),
+    body(Details,"Woolworths is not connected. No payment or order will be sent."),
+    lines(Details,Bill);
 payment(Page,#{model := #{active := O}, verified := Verified, qr := QR}) ->
     header(Page,"02   /   LIGHTNING","Pay with your wallet"),
     Grid = flow(Page,16,2,true),
@@ -367,7 +511,7 @@ countdown(At) ->
 orders(Page,#{model := #{orders := Orders} = M, page := N}) ->
     header(Page,"HISTORY","Orders"),
     case Orders of
-        [] -> body(Page,"Receipts and expired checkout attempts will appear here.");
+        [] -> body(Page,"Your orders will appear here.");
         _ ->
             {Visible,Num,Last} = slice(Orders,N,10),
             [begin
@@ -376,9 +520,9 @@ orders(Page,#{model := #{orders := Orders} = M, page := N}) ->
                 label(Text,[order_number(O),"   ·   ",outcome(Result)],"shop_product",
                       [{hexpand,true},{wrap,true}]),
                 label(Text,when_text(O),"shop_muted",[{wrap,true}]),
-                label(Line,money(Total),"shop_money",[{wrap,true}]),
+                label(Line,total(O),"shop_money",[{wrap,true}]),
                 btn(Line,undefined,"View",{receipt,Id},"shop_soft",[])
-            end || #{id := Id,total_msat := Total,outcome := Result} = O <- Visible],
+            end || #{id := Id,outcome := Result} = O <- Visible],
             pager(Page,Num,Last),
             case has_receipts(M) of
                 true -> body(Page,"CSV includes all received payments, with debit and credit amounts in msat.");
@@ -386,7 +530,32 @@ orders(Page,#{model := #{orders := Orders} = M, page := N}) ->
             end
     end.
 
-has_receipts(#{orders := List}) -> lists:any(fun(#{outcome := K}) -> K =/= expired end,List).
+has_receipts(#{orders := List}) -> lists:any(fun(O) -> maps:is_key(invoice,O) andalso maps:get(outcome,O) =/= expired end,List).
+
+receipt(Page,#{total_cents := _,outcome := Stage} = O) ->
+    header(Page,"03   /   DEMO RECEIPT",outcome(Stage)),
+    Grid = flow(Page,16,2,true),
+    Panel = col(Grid,10,"shop_panel"),
+    label(Panel,order_number(O),"shop_kicker"),
+    label(Panel,total(O),"shop_amount"),
+    label(Panel,collection(maps:get(collection,O)),"shop_product"),
+    body(Panel,"Estimate only. No funds moved and no order was sent to Woolworths."),
+    lines(Panel,O),
+    Steps = col(Grid,10,"shop_panel"),
+    label(Steps,"SIMULATED PICKUP","shop_kicker"),
+    case Stage of
+        ready ->
+            <<_:26/binary,Code:6/binary>> = maps:get(id,O),
+            label(Steps,["Demo pickup code  ",string:uppercase(Code)],"shop_money");
+        _ -> ok
+    end,
+    Stages = [confirmed,preparing,ready,collected],
+    {Done,[_|Future]} = lists:splitwith(fun(K) -> K =/= Stage end,Stages),
+    [label(Steps,["✓  ",outcome(K)],"shop_muted") || K <- Done],
+    label(Steps,["●  ",outcome(Stage)],"shop_price",[{wrap,true}]),
+    [label(Steps,["○  ",outcome(K)],"shop_muted") || K <- Future],
+    support(Steps),
+    btn(Page,undefined,"All orders",{nav,orders},"shop_plain",[{align,start}]);
 
 receipt(Page,#{outcome := Outcome, invoice := I} = O) ->
     header(Page,order_number(O),outcome(Outcome)),
@@ -411,11 +580,17 @@ receipt(Page,#{outcome := Outcome, invoice := I} = O) ->
     label(Panel,maps:get(label,O),"shop_hash",[{selectable,true},{wrap,true}]),
     btn(Page,undefined,"All orders",{nav,orders},"shop_plain",[{align,start}]).
 
+order_number(#{total_cents := _,id := <<Short:8/binary,_/binary>>}) -> ["DEMO  ",string:uppercase(Short)];
 order_number(#{id := <<Short:8/binary,_/binary>>}) -> ["ORDER  ",string:uppercase(Short)].
+outcome(confirmed) -> "Demo confirmed";
+outcome(preparing) -> "Picking items";
+outcome(ready) -> "Ready for pickup";
+outcome(collected) -> "Collected";
 outcome(paid) -> "Payment received";
 outcome(expired) -> "Invoice expired";
 outcome(review) -> "Amount needs review".
 
+when_text(#{total_cents := _,created_at := At}) -> timestamp(At);
 when_text(#{invoice := I}) ->
     {Text,At} = case I of
         #{paid_at := N} -> {"Received",N};
@@ -427,8 +602,11 @@ lines(Panel,#{lines := Lines}) ->
     [begin
          R = row(Panel,8,"shop_receipt_line"),
          label(R,[integer_to_list(Qty)," × ",Name],"shop_body",[{wrap,true},{hexpand,true}]),
-         label(R,money(Qty*Unit),"shop_money")
-     end || #{name := Name, qty := Qty, unit_msat := Unit} <- Lines].
+         label(R,case L of
+             #{unit_cents := Cents} -> erm_shop_model:aud(Qty*Cents);
+             #{unit_msat := Unit} -> money(Qty*Unit)
+         end,"shop_money")
+     end || #{name := Name, qty := Qty} = L <- Lines].
 
 slice(List,N,Size) ->
     Last = (length(List)-1) div Size,

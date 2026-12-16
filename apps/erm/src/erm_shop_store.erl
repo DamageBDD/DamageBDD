@@ -7,7 +7,7 @@
 
 -define(MAX_RECORD, 131072).
 
-open(Mode) when Mode =:= preview; Mode =:= live ->
+open(Mode) when Mode =:= preview; Mode =:= live; Mode =:= woolworths ->
     try
         Root = case os:getenv("XDG_STATE_HOME") of
             [$/|_] = Path -> Path;
@@ -38,13 +38,15 @@ replay(File, {#{dir := Dir, seq := Prev, head := Head, mode := Mode} = S, Model}
     Hash = crypto:hash(sha256, Data),
     <<131,104,_/binary>> = Data, %% uncompressed ETF small tuple
     {erm_shop_v1, Mode, Seq, Head, Event} = binary_to_term(Data, [safe]),
-    true = Mode =:= live orelse element(1, Event) =:= basket,
-    {S#{seq := Seq, head := Hash}, erm_shop_model:apply_event(Model, Event)}.
+    {S#{seq := Seq, head := Hash}, transition(Mode, Model, Event)}.
+
+transition(woolworths, M, E) -> erm_shop_model:apply_demo(M,E);
+transition(preview, M, {basket,_,_} = E) -> erm_shop_model:apply_event(M,E);
+transition(live, M, E) -> erm_shop_model:apply_event(M,E).
 
 append(#{dir := Dir, seq := Prev, head := Head, mode := Mode} = S, Model, Event) ->
     try
-        true = Mode =:= live orelse element(1, Event) =:= basket,
-        Next = erm_shop_model:apply_event(Model, Event),
+        Next = transition(Mode, Model, Event),
         Seq = Prev + 1,
         Data = term_to_binary({erm_shop_v1, Mode, Seq, Head, Event}),
         true = byte_size(Data) + 32 =< ?MAX_RECORD,
@@ -72,6 +74,7 @@ publish(Dir, File, Data) ->
 
 %% Deliberately export only fixed enums, numbers and hex identifiers. No
 %% merchant-supplied spreadsheet formulas, request strings or CLN secrets.
+export(#{mode := woolworths}, _) -> {error,demo_only};
 export(#{dir := Dir, seq := Seq}, #{orders := Orders}) ->
     Name = "journal-" ++ integer_to_list(Seq) ++ "-" ++
         binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(4))) ++ ".csv",

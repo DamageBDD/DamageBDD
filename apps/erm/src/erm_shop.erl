@@ -55,9 +55,10 @@ init([]) ->
     end.
 
 start_window(Store, #{active := Active} = M, C) ->
+    case maps:get(mode,C) of woolworths -> self() ! load_catalogue; _ -> ok end,
     Mon = monitor(process, gtkgs:server()),
     View = case Active of undefined -> shop; _ -> pay end,
-    S = #{config => C, model => M, store => Store, view => View, origin => shop,
+    S = #{config => restore_source(C,M), model => M, store => Store, view => View, origin => shop,
           query => <<>>, category => all, sort => featured, page => 0,
           gtk_monitor => Mon, notice => <<>>, job => undefined, poll => undefined,
           search => undefined, qr => undefined, verified => false, blocked => false},
@@ -73,7 +74,8 @@ start_window(Store, #{active := Active} = M, C) ->
 handle_call(show, _, S) ->
     {reply, gtkgs:config(erm_shop_window, {show, true}), S};
 handle_call(status, _, #{model := M, config := C, view := V, job := Job} = S) ->
-    Phase = case maps:get(active,M) of
+    Phase = case maps:get(demo,S,maps:get(active,M)) of
+        #{step := Step} -> Step;
         undefined -> idle;
         #{invoice := undefined} -> requesting;
         _ -> pending
@@ -86,6 +88,14 @@ handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 
 handle_cast(_, S) -> {noreply, S}.
 
+handle_info(load_catalogue,#{config := #{mode := woolworths}} = S) ->
+    _ = erm_shop_catalogue:ensure_started(),
+    {noreply,load_catalogue(S)};
+handle_info({catalogue_changed,Pid},#{config := #{mode := woolworths}} = S) ->
+    case Pid =:= whereis(erm_shop_catalogue) of
+        true -> {noreply,load_catalogue(S)};
+        false -> {noreply,S}
+    end;
 handle_info({gtkgs, erm_shop_window, Event, _, _}, S) when Event =:= destroy; Event =:= hidden ->
     {stop, normal, S};
 handle_info({'DOWN', Mon, process, _, _}, #{gtk_monitor := Mon} = S) ->
@@ -121,6 +131,47 @@ handle_info({clock, Hash}, #{verified := true, model := #{active :=
     end;
 handle_info(_, S) -> {noreply, S}.
 
+restore_source(#{mode := woolworths} = C,#{cart := Cart}) ->
+    case [Id || <<"off-sample-",_/binary>> = Id <- maps:keys(Cart)] of
+        [] -> C;
+        _ -> samples(C)
+    end;
+restore_source(C,_) -> C.
+
+samples(C) -> erm_shop_model:catalogue(C#{samples => true},#{products => erm_shop_estimate:samples()}).
+
+%% Keep existing checkout and receipt snapshots pinned across background updates.
+load_catalogue(#{config := C,view := V} = S) ->
+    Snapshot = erm_shop_catalogue:snapshot(),
+    New = case maps:get(products,Snapshot) of
+        _ when is_map_key(samples,C) -> C;
+        [] -> C;
+        _ -> erm_shop_model:catalogue(C,Snapshot)
+    end,
+    Updated = S#{config := New,catalogue => maps:remove(products,Snapshot)},
+    case V of
+        _ when is_map_key(samples,C) -> Updated;
+        {detail,Id} ->
+            case is_map_key(Id,maps:get(index,New)) of
+                true -> draw(Updated);
+                false -> notice("The catalogue changed. Choose another item.",goto(shop,Updated))
+            end;
+        shop -> draw(Updated);
+        saved -> draw(Updated);
+        cart -> draw(Updated);
+        _ -> Updated
+    end.
+
+switch_catalogue(#{mode := Mode} = C, S) ->
+    case erm_shop_store:open(Mode) of
+        {ok,Store,M} ->
+            Next = S#{config := restore_source(C,M),store := Store,model := M,category := all,
+                      page := 0,query := <<>>,origin := shop},
+            case Mode of woolworths -> self() ! load_catalogue; _ -> ok end,
+            goto(shop,maps:remove(catalogue,Next));
+        _ -> notice("Could not open the saved cart.",S)
+    end.
+
 search(Text, #{view := V, search := Timer} = S) when (V =:= shop orelse V =:= saved),
                                                     is_binary(Text) ->
     cancel(Timer),
@@ -144,6 +195,18 @@ shortcut(_,S) -> S.
 %% History and checkout navigation never create a fresh invoice.
 click(_, #{blocked := true} = S) -> S;
 click(_, #{job := #{kind := preflight}} = S) -> S;
+click(_, #{view := pay, demo := _, job := Job} = S) when Job =/= undefined -> S;
+click(demo_cancel, #{view := pay,demo := _} = S) ->
+    goto(cart,maps:remove(demo,drop_qr(S)));
+click({demo_wallet,Id}, #{view := pay,demo := #{step := scan,quote := #{id := Id}} = D} = S) ->
+    draw(S#{demo := D#{step := wallet}});
+click({demo_confirm,Id}, #{view := pay,demo := #{step := wallet,quote := #{id := Id} = Q}} = S) ->
+    Next = maps:remove(demo,drop_qr(S)),
+    case commit({demo_confirmed,Q,erlang:system_time(second)},Next) of
+        #{blocked := true} = Bad -> Bad;
+        #{model := #{orders := [O|_]}} = Done -> goto({receipt,O},Done)
+    end;
+click(_,#{view := pay,demo := _} = S) -> S;
 click(refresh, #{view := pay} = S) -> check(S);
 click(copy, #{view := pay, verified := true, model := #{active :=
         #{invoice := #{expires_at := At, bolt11 := Bolt}}}} = S) ->
@@ -156,6 +219,44 @@ click(copy, #{view := pay, verified := true, model := #{active :=
             end
     end;
 click(_, #{model := #{active := A}} = S) when A =/= undefined -> S;
+click(try_woolworths, #{view := shop,config := #{mode := preview} = Original} = S) ->
+    {ok,C} = erm_shop_model:config(#{mode => woolworths}),
+    switch_catalogue(C,S#{sample_config => Original});
+click(sample_shop, #{view := shop,sample_config := C,config := #{mode := woolworths}} = S) ->
+    switch_catalogue(C,maps:remove(sample_config,S));
+click(A,#{config := #{mode := woolworths},model := #{cart := Cart}} = S)
+        when (A =:= use_samples orelse A =:= use_catalogue), map_size(Cart) > 0 ->
+    notice("Finish or empty this cart before switching products.",S);
+click(use_samples,#{view := V,config := #{mode := woolworths,products := []} = C} = S)
+        when V =:= shop; V =:= saved ->
+    goto(shop,S#{config := samples(C),page := 0,category := all,query := <<>>});
+click(use_catalogue,#{view := shop,config := #{samples := true} = C} = S) ->
+    New = maps:remove(samples,C#{products := [],index := #{}}),
+    stop_search(S),
+    load_catalogue(S#{config := New,page := 0,category := all,query := <<>>,search := undefined,notice := <<>>});
+click({collection,Method},#{view := cart,config := #{mode := woolworths} = C} = S)
+        when Method =:= counter; Method =:= drive_up ->
+    erm_shop_ui:redraw_cart(S#{config := C#{collection := Method}});
+click(sync_catalogue, #{view := shop,config := #{mode := woolworths}} = S) ->
+    case erm_shop_catalogue:refresh() of
+        ok -> load_catalogue(S#{notice := <<>>});
+        {error,cooldown} -> notice("Refresh paused. Automatic sync will resume on schedule.",S);
+        {error,syncing} -> S;
+        _ -> notice("Could not start catalogue sync.",S)
+    end;
+click({demo_progress,Id,Stage} = E, #{view := {receipt,#{id := Id,outcome := Stage}},
+                                       config := #{mode := woolworths}} = S)
+        when Stage =:= confirmed; Stage =:= preparing; Stage =:= ready ->
+    case commit(E,S) of
+        #{blocked := true} = Bad -> Bad;
+        Done -> click({receipt,Id},Done#{view := orders})
+    end;
+click(copy_project, #{view := V,config := #{mode := woolworths}} = S)
+        when element(1,V) =:= receipt; V =:= cart ->
+    case gtkgs:config(erm_shop_window,{clipboard_text,erm_shop_ui:project_url()}) of
+        ok -> notice("Project link copied. Share it with a retailer or send feedback.",S);
+        _ -> notice(erm_shop_ui:project_url(),S)
+    end;
 click({nav, V}, S) when V =:= shop; V =:= saved; V =:= cart; V =:= orders ->
     goto(V, S#{page := 0});
 click({detail, Id}, #{view := V, config := #{index := Index}} = S)
@@ -187,6 +288,9 @@ click(checkout, #{view := cart, config := C, model := M} = S) ->
             S1 = notice("Connecting to the merchant node…", S),
             ok = gtkgs:config(shop_primary, {enable, false}),
             work(preflight, fun() -> {erm_shop_cln:preflight(C), Event} end, S1);
+        {demo,#{id := Id} = Q} ->
+            D = #{quote => Q,step => scan},
+            work(qr,fun() -> erm_shop_qr:render_demo(Id) end,goto(pay,S#{demo => D}));
         {error, preview} -> goto(preview, S);
         _ -> notice("Review the items in your cart first.", S)
     end;
@@ -198,6 +302,7 @@ click(Action, #{view := V, model := M, config := C} = S)
                 #{blocked := true} = Failed -> Failed;
                 S1 -> erm_shop_ui:edited(Action, S1#{notice := <<>>})
             end;
+        {error, saved_limit} -> notice("You can save up to 100 products.",S);
         {error, quantity_limit} -> notice("You’ve reached the limit for this item.", S);
         _ -> S
     end;
@@ -279,6 +384,9 @@ complete(sync, {ok, I}, #{model := M = #{active := #{invoice := Prior}}} = S) ->
             end
     end;
 complete(sync, {error, Why}, S) -> failed(Why,S);
+complete(qr, Reply, #{demo := _} = S) ->
+    Path = case Reply of {ok,File} -> File; _ -> unavailable end,
+    draw(S#{qr := Path});
 complete(qr, Reply, #{model := #{active := #{invoice := I}}} = S) ->
     Path = case Reply of {ok, File} -> File; _ -> unavailable end,
     case maps:get(expires_at,I) > erlang:system_time(second) of

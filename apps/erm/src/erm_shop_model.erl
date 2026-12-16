@@ -1,9 +1,18 @@
-%% The catalogue is trusted local configuration. Only an immutable, reviewed
+%% Only the local merchant catalogue can issue invoices. An immutable, reviewed
 %% quote can become an order. Neither a UI action nor a timer can settle one.
 -module(erm_shop_model).
 -export([config/1, products/0, filter/4, quote/2, edit/3, checkout/2,
-         new/0, apply_event/2, reconcile/2, journal/1, amount/1, count/1]).
+         new/0, apply_event/2, reconcile/2, journal/1, amount/1, count/1, catalogue/2, apply_demo/2, aud/1]).
 
+config(#{mode := woolworths} = Opts) ->
+    Prices = maps:get(estimates_cents,Opts,#{}),
+    case erm_shop_estimate:valid_overrides(Prices) of
+        true ->
+            {ok,#{mode => woolworths, merchant => <<"ERM Shop">>, products => [], index => #{},
+                  estimates_cents => Prices,
+                  collection => counter}};
+        false -> {error,invalid_shop_config}
+    end;
 config(Opts) when is_map(Opts) ->
     try
         Mode = maps:get(mode, Opts, preview),
@@ -30,6 +39,10 @@ config(Opts) when is_map(Opts) ->
                included_tax_bps => Bps, products => Items, index => Index}}
     catch _:_ -> {error, invalid_shop_config} end;
 config(_) -> {error, invalid_shop_config}.
+
+catalogue(#{mode := woolworths,estimates_cents := Overrides} = C,#{products := Rows}) ->
+    Items = erm_shop_estimate:products(Rows,Overrides),
+    C#{products := Items,index := maps:from_list([{maps:get(id,P),P} || P <- Items])}.
 
 product(#{id := Id, name := Name, sats := Price} = P) ->
     true = valid_id(Id) andalso valid_text(Name, 80),
@@ -79,9 +92,12 @@ filter(Products, Query, Category, Sort) ->
         matches(P, Words)],
     case Sort of
         featured -> Matches;
-        asc -> lists:sort(fun(A,B) -> maps:get(sats,A) =< maps:get(sats,B) end, Matches);
-        desc -> lists:sort(fun(A,B) -> maps:get(sats,A) >= maps:get(sats,B) end, Matches)
+        asc -> lists:sort(fun(A,B) -> price(A) =< price(B) end, Matches);
+        desc -> lists:sort(fun(A,B) -> price(A) >= price(B) end, Matches)
     end.
+
+price(#{sats := Sats}) -> Sats;
+price(#{aud_cents := Cents}) -> Cents.
 
 matches(_, []) -> true;
 matches(P, Words) ->
@@ -94,12 +110,16 @@ new() -> #{cart => #{}, saved => [], active => undefined, orders => [],
 
 count(#{cart := Cart}) -> lists:sum(maps:values(Cart)).
 
-edit(#{active := undefined, cart := Cart, saved := Saved0}, Action, #{index := Index}) ->
-    Saved = [I || I <- Saved0, is_map_key(I, Index)],
+edit(#{active := undefined, cart := Cart, saved := Saved0}, Action, #{index := Index} = C) ->
+    Saved = case maps:get(mode,C,preview) of
+        woolworths -> Saved0;
+        _ -> [I || I <- Saved0, is_map_key(I, Index)]
+    end,
     case Action of
         {save, Id} when is_map_key(Id, Index) ->
             case lists:member(Id, Saved) of
                 true -> {ok, {basket, Cart, lists:delete(Id, Saved)}};
+                false when length(Saved) >= 100 -> {error, saved_limit};
                 false -> {ok, {basket, Cart, [Id|Saved]}}
             end;
         {remove, Id} -> {ok, {basket, maps:remove(Id, Cart), Saved}};
@@ -116,6 +136,15 @@ edit(#{active := undefined, cart := Cart, saved := Saved0}, Action, #{index := I
     end;
 edit(_, _, _) -> {error, checkout_active}.
 
+%% Cent estimates have a separate type and cannot be submitted to CLN.
+quote(#{cart := Cart}, #{mode := woolworths,index := Index}) ->
+    Lines = [#{id => Id, qty => Qty, name => maps:get(name,P), unit_cents => maps:get(aud_cents,P)}
+        || {Id,Qty} <- lists:sort(maps:to_list(Cart)), {ok,P} <- [maps:find(Id,Index)],
+           integer_in(Qty,1,maps:get(limit,P))],
+    case length(Lines) =:= map_size(Cart) of
+        true -> {ok,#{lines => Lines,total_cents => cents(Lines)}};
+        false -> {error,unavailable_items}
+    end;
 quote(#{cart := Cart}, #{index := Index, included_tax_bps := Bps}) ->
     Lines = [#{id => Id, qty => Qty, name => maps:get(name, P), unit_msat => 1000 * maps:get(sats,P)}
         || {Id, Qty} <- lists:sort(maps:to_list(Cart)), {ok,P} <- [maps:find(Id, Index)],
@@ -131,6 +160,15 @@ totals(Lines, Bps) ->
     Tax = (Total * Bps + (10000 + Bps) div 2) div (10000 + Bps),
     #{lines => Lines, total_msat => Total, included_tax_bps => Bps, tax_msat => Tax}.
 
+cents(Lines) -> lists:sum([Qty * Unit || #{qty := Qty,unit_cents := Unit} <- Lines]).
+
+checkout(#{active := undefined} = Model, #{mode := woolworths} = C) ->
+    case quote(Model,C) of
+        {ok,#{total_cents := 0}} -> {error,empty_cart};
+        {ok,Q} -> {demo,Q#{id => binary:encode_hex(crypto:strong_rand_bytes(16),lowercase),
+                            collection => maps:get(collection,C)}};
+        Error -> Error
+    end;
 checkout(#{active := undefined} = Model, #{mode := live} = Config) ->
     case quote(Model, Config) of
         {ok, #{total_msat := 0}} -> {error, empty_cart};
@@ -144,6 +182,29 @@ checkout(#{active := undefined} = Model, #{mode := live} = Config) ->
     end;
 checkout(_, #{mode := preview}) -> {error, preview};
 checkout(_, _) -> {error, checkout_active}.
+
+%% Only the demo store replays these records. Quotes are pinned when entering
+%% checkout. The customer's simulated acknowledgement is the only commit.
+apply_demo(M,{basket,_,_} = E) -> apply_event(M,E);
+apply_demo(#{cart := Cart,orders := Orders,ids := Ids} = M,
+           {demo_confirmed,#{id := Id,lines := Lines,total_cents := Amount} = Q,At}) ->
+    true = map_size(Q) =:= 4 andalso is_binary(Id) andalso is_integer(At) andalso At > 0,
+    true = lists:member(maps:get(collection,Q),[counter,drive_up]),
+    match = re:run(Id,<<"^[a-f0-9]{32}\\z">>,[{capture,none}]),
+    true = not is_map_key(Id,Ids) andalso map_size(Cart) > 0 andalso length(Lines) =:= map_size(Cart),
+    Cart = maps:from_list([{I,N} || #{id := <<"off-",_/binary>> = I,qty := N,name := Name,
+                                     unit_cents := Price} = L <- Lines,
+                           map_size(L) =:= 4, valid_text(Name,640), integer_in(Price,1,1000000)]),
+    Amount = cents(Lines),
+    O = Q#{outcome => confirmed,created_at => At},
+    M#{cart := #{},ids := Ids#{Id => true},orders := [O|Orders]};
+apply_demo(#{orders := Orders} = M,{demo_progress,Id,Stage}) ->
+    [O] = [Item || #{id := I,outcome := Old} = Item <- Orders, I =:= Id, Old =:= Stage],
+    Next = case Stage of confirmed -> preparing; preparing -> ready; ready -> collected end,
+    M#{orders := [case Item =:= O of true -> O#{outcome := Next}; false -> Item end || Item <- Orders]}.
+
+aud(Cents) when is_integer(Cents), Cents >= 0 ->
+    iolist_to_binary(io_lib:format("A$~B.~2..0B",[Cents div 100,Cents rem 100])).
 
 %% These are the only transitions replayed by the journal. Reject malformed,
 %% duplicate or out-of-sequence records instead of silently starting afresh.

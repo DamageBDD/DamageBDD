@@ -3,7 +3,7 @@
 %% the transport and rejects ambiguous text before changing case for QR.
 -module(erm_shop_qr).
 -include_lib("kernel/include/file.hrl").
--export([available/0, render/1, remove/1, copy/1]).
+-export([available/0, render/1, render_demo/1, remove/1, copy/1]).
 
 -define(TIMEOUT_MS, 2500).
 -define(MAX_PNG, 262144).
@@ -35,6 +35,14 @@ render(Invoice) ->
                 false -> {error, qrencode_unavailable};
                 Exe -> render_private(Exe, string:uppercase(Invoice))
             end
+    end.
+
+%% Plain text, never a URI, payment request or wallet credential.
+render_demo(<<Id:32/binary>>) ->
+    case {re:run(Id, <<"^[0-9a-f]{32}$">>, [{capture,none}]),os:find_executable("qrencode")} of
+        {match,Exe} when is_list(Exe) ->
+            render_private(Exe, <<"ERM SHOP DEMO - NO PAYMENT - NO ORDER ",Id/binary>>);
+        _ -> {error,qrencode_unavailable}
     end.
 
 invoice_text(B) when is_binary(B), byte_size(B) =< 8192 ->

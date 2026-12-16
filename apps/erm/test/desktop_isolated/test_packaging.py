@@ -10,6 +10,7 @@ import unittest
 APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
 SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
+                "erm_shop_catalogue", "erm_shop_catalogue_http", "erm_shop_off", "erm_shop_estimate",
                 "erm_shop_cln", "erm_shop_rest", "erm_shop_qr")
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))

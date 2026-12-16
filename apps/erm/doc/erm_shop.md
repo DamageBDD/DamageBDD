@@ -33,6 +33,85 @@ focuses search. Escape clears filters or goes back without cancelling a pending
 payment. Preview stops before invoice creation and has its own local cart.
 The older wx sample remains available separately.
 
+## Woolworths Australia demo
+
+Open **Shop → Try the Woolworths demo** in the default preview. To open this
+catalogue directly, merge the following settings into the ERM application
+configuration and restart the desktop. Leave any actual merchant configuration
+intact on a live till. Use a separate demo session or account in that case.
+
+```erlang
+[{erm, [
+    {shop, #{mode => woolworths, estimates_cents => #{}}},
+    {shop_catalogue_interval, 21600}
+]}].
+```
+
+For a one-session demo on a preview desktop run the following in its ERM shell.
+
+```erlang
+erm_shop:close().
+application:set_env(erm,shop,#{mode => woolworths}).
+erm_shop:show().
+erm_shop_catalogue:status().
+```
+
+1. Wait for the first sync or select **Try offline samples** while the catalogue
+   is empty. The six fictional products are labelled and never enter the API
+   cache. Finish or empty a sample cart before switching back. Shop restores a
+   saved sample basket with its original items after restart.
+2. Search by name, brand or barcode, filter by category, sort, save favourites,
+   inspect the estimate basis, add products and choose **Review cart**.
+3. Adjust quantities and choose in-store counter or drive-up pickup. Review
+   the estimated AUD total and press **Try checkout**. The support link copies
+   the [project community page](https://damagebdd.com/socials.html) so you
+   can send feedback or introduce a pilot retailer. It requests no payment.
+4. Press **Simulate scan** to open the simulated wallet. The QR contains plain
+   demo text and a random reference. No wallet, camera or Bitcoin is required.
+   If qrencode is missing the simulation still works. **Back to cart** cancels
+   before confirmation. The estimate stays fixed while the wallet is open.
+5. **Confirm demo** saves a local itemised receipt and clears the basket.
+   Advance through simulated picking, ready for pickup and collection. A
+   demo pickup code appears at the ready stage. Open **Orders** to resume
+   any confirmed demo after a restart. Unconfirmed attempts leave the cart
+   intact. No real store, order submission, stock reservation, Lightning
+   invoice or payment is involved. The separate woolworths journal under
+   `$XDG_STATE_HOME/erm/shop/` rejects live events and has no CSV export.
+
+### Catalogue and price assumptions
+
+[Open Food Facts contributors](https://world.openfoodfacts.org/) supply
+community product metadata under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/).
+The catalogue is a selection, with no Woolworths affiliation, shelf prices or
+stock information. The [official search API](https://openfoodfacts.github.io/documentation/docs/Product-Opener/v2/search/get-search/)
+is queried for Australia and Woolworths by popularity. Shop checks both tags
+on each record, requires a name and numeric barcode, and deduplicates barcodes.
+Search, sorting and basket changes are local. No personal or cart data is sent.
+
+The client uses the first three pages of up to 100 rows with seven seconds
+between pages. The displayed count compares accepted products with the API
+match count. The [API guidance](https://openfoodfacts.github.io/documentation/docs/Product-Opener/api/)
+asks applications to register usage and use bulk exports for larger collections.
+Review it before deployment. The fixed HTTPS origin uses system CA trust.
+The first successful sync atomically publishes a private JSON snapshot at
+`$XDG_CACHE_HOME/erm/shop/off-au-woolworths-v1.json` (normally under
+`~/.cache`). A bad page, empty result or network error keeps the last good
+snapshot. Rates and backoff apply to one ERM runtime.
+
+The worker starts on first use. It continues with Shop closed until ERM exits.
+The default interval is six hours and accepts 3600–604800 seconds. Use
+`erm_shop_catalogue:status().` for counts, last error and Unix timestamps.
+Use **Refresh** or `erm_shop_catalogue:refresh().` to request another sync.
+An active request, a one-minute cooldown or error backoff can defer refresh.
+
+AUD values are illustrative local presets for eight broad categories, with
+a size adjustment when a label gives a usable weight or volume. A missing
+size uses the category default. Set `estimates_cents => #{<<"000042">> => 389}`
+for an example A$3.89 override by barcode. Values are integer cents in
+1–1,000,000. They never enter the satoshi price or accounting fields.
+A later sync may update an editable basket. Remove missing items before
+checkout. Confirmed receipts retain the quote used at confirmation.
+
 ## Configure a merchant
 
 Merge the `shop` entry into the existing `erm` settings in

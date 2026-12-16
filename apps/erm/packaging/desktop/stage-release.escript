@@ -28,6 +28,7 @@ main([Release0, Source0]) ->
             ["erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
              "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
              "erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
+             "erm_shop_catalogue", "erm_shop_catalogue_http", "erm_shop_off", "erm_shop_estimate",
              "erm_shop_cln", "erm_shop_rest", "erm_shop_qr",
              "erm_cli", "erm_cli_server", "erm_cli_apps"]),
         required(filename:join([Priv, "applications", "erm-shop.desktop"])),
