@@ -27,6 +27,11 @@ discard_incomplete_snapshot_test() ->
     ?assertEqual(error, erm_panel_hlwm:snapshot(fun
         (["list_monitors"]) -> {ok, <<"3: 640x480+15+0">>};
         (["chain" | _]) -> {ok, <<"partial reply">>}
+    end)),
+    ?assertEqual(error, erm_panel_hlwm:snapshot(fun
+        (["list_monitors"]) -> {ok, <<"0: 900x600+0+0\n1: 900x600+900+0">>};
+        (["chain", ",", "tag_status", "0", ",", "echo", B | _]) ->
+            {ok, <<"\t#one\t", B/binary, "\n", B/binary, "Editor">>}
     end)).
 
 argv_test() ->
@@ -41,7 +46,8 @@ argv_test() ->
 framing_test() ->
     {[], A} = erm_panel_hlwm:frames(<<"window_title_changed\t0x4\ntitle\n">>, <<>>),
     {Lines, <<"erm_">>} = erm_panel_hlwm:frames(<<"reload", 0, "tag_changed\t3", 0, "erm_">>, A),
-    ?assertEqual([refresh, refresh], lists:map(fun erm_panel_hlwm:event/1, Lines)),
+    ?assertEqual([background, refresh], lists:map(fun erm_panel_hlwm:event/1, Lines)),
+    ?assertEqual(refresh, erm_panel_hlwm:event(<<"focus_changed\t0x42\tEditor">>)),
     {[Hook], <<>>} = erm_panel_hlwm:frames(<<"panel\tclock", 0>>, <<"erm_">>),
     ?assertEqual(clock, erm_panel_hlwm:event(Hook)),
     {[], drop} = erm_panel_hlwm:frames(binary:copy(<<"x">>, 65537), <<>>),
@@ -77,8 +83,17 @@ shared_events_test() ->
               {"reload", reload}, {"quit_panel", quit}]),
         ?assertEqual({0, 0, 800, 600}, desktop(First, <<"0: 800x600+0+0">>)),
         ?assertEqual({0, 0, 900, 720}, desktop(query(["list_monitors"]), <<"0: 900x720+0+0">>)),
-        %% The entire burst needs only one follow-up query. A failed update
-        %% after selecting a tag must leave the last layout intact.
+        %% A second click overtakes a query already in flight. Even a
+        %% complete response from the first click must not flash onscreen.
+        ok = erm_panel_hlwm:use(0, <<"one">>),
+        query(erm_panel_hlwm:select_args(0, <<"one">>)) ! {reply, {ok, <<>>}},
+        Old = query(["list_monitors"]),
+        ok = erm_panel_hlwm:use(0, <<"two">>),
+        _ = sys:get_state(Server), % Ensure the selection has reached the server.
+        reply_desktop(Old, <<"0: 640x480+0+0">>),
+        query(erm_panel_hlwm:select_args(0, <<"two">>)) ! {reply, {ok, <<>>}},
+        ?assertEqual({0, 0, 1024, 768}, desktop(query(["list_monitors"]), <<"0: 1024x768+0+0">>)),
+        %% A failed update must leave the last layout intact.
         ok = erm_panel_hlwm:use(0, <<",">>),
         query(["and", ".", "focus_monitor", "0", ".", "use", <<",">>]) ! {reply, {ok, <<>>}},
         query(["list_monitors"]) ! {reply, error},
@@ -96,13 +111,16 @@ query(Args) ->
     after 1000 -> error({no_query, Args}) end.
 
 desktop(Worker, Monitor) ->
+    reply_desktop(Worker, Monitor),
+    receive {panel_desktop, [#{rect := Rect}]} -> Rect
+    after 1000 -> error(no_desktop) end.
+
+reply_desktop(Worker, Monitor) ->
     Worker ! {reply, {ok, Monitor}},
     receive
         {query, Worker, ["chain", ",", "tag_status", "0", ",", "echo", B | _]} ->
             Worker ! {reply, {ok, <<"\t#one\t", B/binary, "Title">>}}
-    after 1000 -> error(no_tags) end,
-    receive {panel_desktop, [#{rect := Rect}]} -> Rect
-    after 1000 -> error(no_desktop) end.
+    after 1000 -> error(no_tags) end.
 
 idle_exit_test() ->
     Owner = self(),

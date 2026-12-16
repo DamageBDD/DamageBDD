@@ -11,6 +11,8 @@
 
 -record(state, {command, subscribers = #{}, desktop, listener, worker, pending = false, select}).
 -define(REPAIR_MS, 10000).
+-define(FRAME_MS, 16).
+-define(BACKGROUND_MS, 75).
 -define(MAX_HOOK, 65536).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, fun ?MODULE:command/1, []).
@@ -62,15 +64,17 @@ handle_call(subscribe, {Pid, _}, S = #state{subscribers = Subs, desktop = Deskto
 handle_call(_, _, S) -> {reply, error, S}.
 
 handle_cast({use, Index, Name}, S) ->
-    {noreply, schedule(S#state{select = select_args(Index, Name)})};
+    {noreply, schedule(S#state{select = select_args(Index, Name)}, 0)};
 handle_cast(_, S) -> {noreply, S}.
 
 handle_info(listen, S = #state{listener = undefined}) ->
     Owner = self(),
     Listener = spawn_monitor(fun() -> listen(Owner) end),
-    {noreply, schedule(S#state{listener = Listener})};
+    {noreply, schedule(S#state{listener = Listener}, ?FRAME_MS)};
 handle_info({event, Pid, refresh}, S = #state{listener = {Pid, _}}) ->
-    {noreply, schedule(S)};
+    {noreply, schedule(S, ?FRAME_MS)};
+handle_info({event, Pid, background}, S = #state{listener = {Pid, _}}) ->
+    {noreply, schedule(S, ?BACKGROUND_MS)};
 handle_info({event, Pid, Hook}, S = #state{listener = {Pid, _}}) ->
     broadcast({panel_hook, Hook}, S),
     {noreply, S};
@@ -83,7 +87,9 @@ handle_info({'DOWN', Ref, process, Pid, Reason}, S = #state{listener = {Pid, Ref
     {noreply, S#state{listener = undefined}};
 handle_info(repair, S) ->
     erlang:send_after(?REPAIR_MS, self(), repair),
-    {noreply, schedule(S)};
+    {noreply, schedule(S, ?BACKGROUND_MS)};
+handle_info({timeout, Timer, refresh}, S = #state{pending = {Timer, _}}) ->
+    handle_info(refresh, S);
 handle_info(refresh, S = #state{worker = undefined, select = Selection, command = Command}) ->
     Worker = spawn_monitor(fun() ->
         case Selection of undefined -> ok; Args -> Command(Args) end,
@@ -91,10 +97,18 @@ handle_info(refresh, S = #state{worker = undefined, select = Selection, command 
     end),
     {noreply, S#state{worker = Worker, pending = false, select = undefined}};
 handle_info({'DOWN', Ref, process, Pid, Reason}, S = #state{worker = {Pid, Ref}}) ->
-    S1 = publish(Reason, S#state{worker = undefined, pending = false}),
-    case S#state.pending of
-        true -> {noreply, schedule(S1)};
-        false -> {noreply, S1}
+    Idle = S#state{worker = undefined, pending = false},
+    %% Don't paint the old selection after the user has requested a new
+    %% one. Ordinary title traffic must still allow snapshots to publish.
+    case S#state.select of
+        undefined ->
+            Next = publish(Reason, Idle),
+            case S#state.pending of
+                false -> {noreply, Next};
+                true -> {noreply, schedule(Next, ?FRAME_MS)};
+                Delay -> {noreply, schedule(Next, Delay)}
+            end;
+        _ -> handle_info(refresh, Idle)
     end;
 handle_info({'DOWN', Ref, process, Pid, _}, S = #state{subscribers = Subs}) ->
     case maps:get(Pid, Subs, undefined) of
@@ -108,10 +122,20 @@ terminate(_, #state{listener = {Pid, Ref}}) ->
     receive {'DOWN', Ref, process, Pid, _} -> ok after 4500 -> ok end;
 terminate(_, _) -> ok.
 
-schedule(S = #state{worker = undefined, pending = false}) ->
-    erlang:send_after(75, self(), refresh),
-    S#state{pending = true};
-schedule(S) -> S#state{pending = true}.
+%% Coalesce monitor and tag hooks for one frame. A click takes priority
+%% over a queued background update. Ignore old timeouts using their refs.
+schedule(S = #state{worker = undefined, pending = false}, Delay) ->
+    S#state{pending = {erlang:start_timer(Delay, self(), refresh), Delay}};
+schedule(S = #state{pending = {Timer, Wait}}, Delay) when Delay < Wait ->
+    erlang:cancel_timer(Timer),
+    schedule(S#state{pending = false}, Delay);
+schedule(S = #state{worker = undefined}, _) -> S;
+schedule(S = #state{pending = Pending}, Delay) ->
+    %% Only one follow-up can be waiting while a query is in flight.
+    case Pending of
+        N when is_integer(N), N =< Delay -> S;
+        _ -> S#state{pending = Delay}
+    end.
 
 publish({desktop, Desktop}, S) when is_list(Desktop), Desktop =/= S#state.desktop ->
     broadcast({panel_desktop, Desktop}, S),
@@ -207,9 +231,9 @@ event(<<"monitor", _/binary>>) -> refresh;
 event(Line) ->
     case hd(binary:split(Line, <<"\t">>)) of
         <<"focus_changed">> -> refresh;
-        <<"window_title_changed">> -> refresh;
+        <<"window_title_changed">> -> background;
         <<"urgent">> -> refresh;
-        <<"geometry_changed">> -> refresh;
+        <<"geometry_changed">> -> background;
         _ -> ignore
     end.
 
@@ -250,7 +274,13 @@ details(Command, Screens) ->
                 Parts when length(Parts) =:= length(Screens) + 1 ->
                     {Rows, [Raw]} = lists:split(length(Screens), Parts),
                     Title = title(Raw),
-                    [desktop(Screen, Row, Title) || {Screen, Row} <- lists:zip(Screens, Rows)];
+                    Desktops = [desktop(Screen, Row, Title) || {Screen, Row} <- lists:zip(Screens, Rows)],
+                    %% A monitor can disappear between list_monitors and
+                    %% tag_status. Keep the last complete row until retry.
+                    case lists:any(fun(#{tags := Ts}) -> Ts =:= [] end, Desktops) of
+                        true -> error;
+                        false -> Desktops
+                    end;
                 _ -> error
             end;
         error -> error

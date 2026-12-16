@@ -75,7 +75,6 @@ init([]) ->
     process_flag(trap_exit,true),
     ok = gtknode4:await_ready(6000),
     monitor(process,gtkgs:server()),
-    ok = erm_panel_view:style(),
     ok = erm_panel_x11:subscribe(),
     ok = erm_panel_sni:subscribe(),
     ok = erm_panel_hlwm:subscribe(),
@@ -176,7 +175,9 @@ desktop([],S) ->
     {W,H} = erm_panel_x11:screen(),
     desktop([#{index=>0,rect=>{0,0,W,H},tags=>[],title=><<>>,focused=>true}],S);
 desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,history:=History,
-             local:=Local,pins:=Pins}=S) ->
+             local:=Local,pins:=Pins}=S0) ->
+    Capacity = erm_panel_view:style(Ds,maps:get(styled_tags,S0,0)),
+    S = S0#{styled_tags=>Capacity},
     Old = [{I,R} || #{index:=I,monitor:=#{rect:=R}} <- Bars],
     New = [{I,R} || #{index:=I,rect:=R} <- Ds],
     case Old=:=New of

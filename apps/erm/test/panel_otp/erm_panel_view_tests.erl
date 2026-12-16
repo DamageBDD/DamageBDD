@@ -21,6 +21,37 @@ geometry_test() ->
     ?assertMatch(#{clock_width:=72,pins:=0},?V:layout(320)),
     ?assertMatch(#{pins:=2},?V:layout(1920)).
 
+monitor_focus_test() ->
+    Tags = [{$#,<<"1">>},{$-,<<"2">>},{$:,<<"3">>}],
+    Other = [{$+,<<"1">>},{$%,<<"2">>},{$:,<<"3">>}],
+    %% Invalid dummy refs make any unexpected GTK call fail the test.
+    D = #{index=>0,tags=>Tags,title=><<>>,focused=>true},
+    B = #{monitor=>D,index=>0,width=>1440,tag_budget=>400,tag_slots=>?V:tag_slots(full,Tags),
+          tag_refs=>[a,b,c],tag_box=>box,title=>title},
+    Next = D#{tags=>Other,focused=>false},
+    ?assertMatch(#{monitor:=Next,tag_refs:=[a,b,c],tag_layout:={_,full}},?V:update(B,Next)),
+    ?assertEqual(?V:tag_slots(compact,Tags),?V:tag_slots(compact,Other)).
+
+tag_changes_test() ->
+    {Keys,Old} = ?V:tag_slots(full,[{$#,<<"1">>},{$.,<<"2">>},{$!,<<"3">>}]),
+    {Keys,New} = ?V:tag_slots(full,[{$:,<<"1">>},{$#,<<"2">>},{$!,<<"3">>}]),
+    ?assertEqual(<<"ep_tags ep_selected1 ep_empty2 ep_urgent3">>,?V:tag_classes(Old)),
+    ?assertEqual(<<"ep_tags ep_occupied1 ep_selected2 ep_urgent3">>,?V:tag_classes(New)),
+    {[A],Styles} = ?V:tag_slots(compact,[{$#,<<"1">>}]),
+    {[B],Styles} = ?V:tag_slots(compact,[{$#,<<"2">>}]),
+    ?assertEqual([{label,<<"2 ▾"/utf8>>}],?V:tag_patch(0,A,B)),
+    ?assertEqual({open,3,tags},proplists:get_value(data,?V:tag_patch(3,hd(Keys),A))).
+
+rename_tag_test() ->
+    Name = <<"東京-work"/utf8>>,
+    {[A,B],_} = ?V:tag_slots(full,[{$:,<<"1">>},{$:,Name}]),
+    Opts = ?V:tag_patch(1,A,B),
+    ?assertEqual({use,1,Name},proplists:get_value(data,Opts)),
+    ?assertEqual(?V:clip(Name,6),proplists:get_value(label,Opts)),
+    ?assertEqual(<<"Workspace ",Name/binary>>,proplists:get_value(tooltip,Opts)),
+    ?assertEqual(proplists:get_value(tooltip,Opts),proplists:get_value(accessible_label,Opts)),
+    ?assertNot(proplists:is_defined(class,Opts)).
+
 tray_pages_test() ->
     %% Page with both StatusNotifier and XEmbed, then a native-only page,
     %% and wrap back to the first page without losing or duplicating icons.

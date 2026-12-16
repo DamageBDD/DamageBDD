@@ -1,14 +1,15 @@
 %% One responsive dock per monitor. GTKGS owns widgets and accessibility,
 %% the X connection supplies the desktop hints before the first map.
 -module(erm_panel_view).
--export([style/0, open/3, update/2, metrics/2, clocks/3, tray/4, hit/3,
+-export([style/2, open/3, update/2, metrics/2, clocks/3, tray/4, hit/3,
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
          bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3]).
 -ifdef(TEST).
--export([layout/1, page/4, spark/1]).
+-export([layout/1, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1]).
 -endif.
 
 -define(SLOT, 26).
+-define(MIN_TAG_WIDTH, 29).
 
 bin(Text) -> unicode:characters_to_binary(Text).
 widget(Type,Parent,Opts) ->
@@ -16,8 +17,10 @@ widget(Type,Parent,Opts) ->
 row(P,C) -> widget(frame,P,[{orient,horizontal},{class,C}]).
 col(P,C) -> widget(frame,P,[{orient,vertical},{class,C}]).
 button(P,Text,Data,C,Hint) ->
-    widget(button,P,[{label,bin(Text)},{data,Data},{class,C},
-                     {tooltip,bin(Hint)},{accessible_label,bin(Hint)}]).
+    widget(button,P,[{class,C}|button_content(Text,Data,Hint)]).
+button_content(Text,Data,Hint) ->
+    Tip = bin(Hint),
+    [{label,bin(Text)},{data,Data},{tooltip,Tip},{accessible_label,Tip}].
 label(P,Text,C) -> widget(label,P,[{label,bin(Text)},{class,C},{align,start}]).
 set(Ref,Options) -> ok = gtkgs:config(Ref,Options).
 
@@ -59,7 +62,7 @@ layout(W) ->
       tag_budget=>Budget,cpu_width=>Cpu,net_width=>Net}.
 
 tag_width({_,N}) ->
-    case string:length(N) of 1 -> 29; Size -> 16+min(6,Size)*13 end.
+    case string:length(N) of 1 -> ?MIN_TAG_WIDTH; Size -> 16+min(6,Size)*13 end.
 
 open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     Top = case Edge of top -> Y; bottom -> Y+H-Size end,
@@ -89,32 +92,90 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     set(Cpu,[{show,W>=435},{width,maps:get(cpu_width,Layout)}]),
     set(Pins,{show,false}),
     B = maps:merge(Window,Layout),
-    update(B#{index=>I,monitor=>D,primary=>Primary,tag_box=>Tags,title=>Title,
+    update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,
               cpu=>Cpu,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
               icons=>[],slots=>[],page=>0},D).
 
-update(#{monitor:=D,tag_refs:=_}=B,D) -> B;
-update(#{index:=I,width:=W,tag_box:=Box,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
-    Compact = W<760 orelse lists:sum([tag_width(T) || T <- Tags])>maps:get(tag_budget,B),
-    Refs = case maps:get(tag_state,B,undefined) of
-        Tags -> maps:get(tag_refs,B);
+update(#{monitor:=D,tag_slots:=_}=B,D) -> B;
+update(#{width:=W,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
+    Next = update_tags(B,Tags),
+    case B of
+        #{monitor:=#{title:=Name}} -> ok;
         _ ->
-            [gtkgs:destroy(R) || R <- maps:get(tag_refs,B,[])],
-            case {Tags,Compact} of
-                {[],_} -> [];
-                {_,true} ->
-                    Active = [N || {M,N} <- Tags,M =:= $# orelse M =:= $+],
-                    Current = case Active of [] -> "Tags"; [A|_] -> clip(A,4) end,
-                    [button(Box,[Current," ▾"],{open,I,tags},"ep_selected","Choose workspace")];
-                _ ->
-                    [button(Box,clip(N,6),
-                            {use,I,N},tag_class(M),["Workspace ",N]) || {M,N} <- Tags]
-            end
+            Limit = min(64,max(0,W div 18)),
+            set(Title,[{label,clip(Name,Limit)},{tooltip,Name},
+                       {show,Limit>3 andalso Name=/= <<>>},{enable,os:find_executable("rofi")=/=false}])
     end,
-    Limit = min(64,max(0,W div 18)),
-    set(Title,[{label,clip(Name,Limit)},{tooltip,Name},{show,Limit>3 andalso Name=/= <<>>},
-               {enable,os:find_executable("rofi")=/=false}]),
-    B#{monitor=>D,tag_state=>Tags,tag_refs=>Refs}.
+    Next#{monitor=>D}.
+
+%% Focus moves flip #/+ and %/- without changing their appearance. Keep
+%% each GTK button in its slot so neither the row nor the title collapses
+%% between synchronous GTKGS calls. Only names affect the width budget.
+update_tags(#{monitor:=#{tags:=Tags},tag_slots:=_}=B,Tags) -> B;
+update_tags(#{index:=I,tag_box:=Box}=B,Tags) ->
+    Names = [N || {_,N} <- Tags],
+    Mode = case B of
+        #{tag_layout:={Names,Cached}} -> Cached;
+        _ -> tag_mode(B,Tags)
+    end,
+    Refs = maps:get(tag_refs,B,[]),
+    {OldKeys,OldStyles} = previous_slots(B),
+    {Keys,Styles} = Slots = tag_slots(Mode,Tags),
+    Next = sync_tags(Box,I,Refs,OldKeys,Keys),
+    %% Switching the two buttons individually can paint a frame with no
+    %% selection or two selections. Commit all states on the parent once.
+    case Styles =:= OldStyles of
+        true -> ok;
+        false -> set(Box,{classes,tag_classes(Styles)})
+    end,
+    maps:remove(tag_state,B#{tag_layout=>{Names,Mode},tag_slots=>Slots,tag_refs=>Next}).
+
+previous_slots(#{tag_slots:=Previous}) -> Previous;
+previous_slots(#{tag_state:=Tags}=B) ->
+    %% Live upgrade from individually styled buttons. Keep their bindings
+    %% and install the new parent classes on the first desktop snapshot.
+    {Keys,_} = tag_slots(tag_mode(B,Tags),Tags),
+    {Keys,[]};
+previous_slots(_) -> {[],[]}.
+
+tag_mode(#{width:=W},_) when W<760 -> compact;
+tag_mode(#{tag_budget:=Budget},Tags) ->
+    case lists:sum([tag_width(T) || T <- Tags]) > Budget of
+        true -> compact;
+        false -> full
+    end.
+
+tag_slots(_,[]) -> {[],[]};
+tag_slots(full,Tags) -> lists:unzip([{N,tag_class(M)} || {M,N} <- Tags]);
+tag_slots(compact,Tags) ->
+    Current = case lists:search(fun({M,_}) -> M =:= $# orelse M =:= $+ end,Tags) of
+        {value,{_,N}} -> clip(N,4);
+        false -> <<"Tags">>
+    end,
+    {[{menu,bin([Current," ▾"])}],["ep_selected"]}.
+
+tag_classes(Styles) ->
+    iolist_to_binary(["ep_tags",[[" ",C,integer_to_list(N)] || {N,C} <- lists:enumerate(Styles)]]).
+
+sync_tags(_,_,Refs,Keys,Keys) -> Refs;
+sync_tags(_,_,Refs,_,[]) ->
+    [gtkgs:destroy(R) || R <- Refs],
+    [];
+sync_tags(Box,I,[],[],Keys) ->
+    [widget(button,Box,tag_content(I,Key)) || Key <- Keys];
+sync_tags(Box,I,[R|Refs],[Old|As],[New|Bs]) ->
+    case tag_patch(I,Old,New) of
+        [] -> ok;
+        Patch -> set(R,Patch)
+    end,
+    [R|sync_tags(Box,I,Refs,As,Bs)].
+
+tag_patch(_,Same,Same) -> [];
+tag_patch(_,{menu,_},{menu,Text}) -> [{label,Text}];
+tag_patch(I,_,New) -> tag_content(I,New).
+
+tag_content(I,{menu,Text}) -> button_content(Text,{open,I,tags},"Choose workspace");
+tag_content(I,N) -> button_content(clip(N,6),{use,I,N},["Workspace ",N]).
 
 tag_class($#) -> "ep_selected";
 tag_class($+) -> "ep_selected";
@@ -219,8 +280,31 @@ hit(#{rect:={X,_,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
             end
     end.
 
-style() ->
-    ok = gtkgs:set_stylesheet(erm_panel_style, <<
+%% Install the positional selectors once. Only grow the sheet if a larger
+%% row can be displayed. Tag names never enter CSS or class names.
+style(Ds,Capacity) ->
+    Need = lists:max([min(length(Tags),max(1,W div ?MIN_TAG_WIDTH)) ||
+                      #{tags:=Tags,rect:={_,_,W,_}} <- Ds]),
+    case Capacity > 0 andalso Need =< Capacity of
+        true -> Capacity;
+        false ->
+            Size = max(16,Need),
+            ok = gtkgs:set_stylesheet(erm_panel_style,[base_css(),tag_css(Size)]),
+            Size
+    end.
+
+tag_css(Size) ->
+    States = [{"ep_selected","color: #0c2628; background: #60e5c4;"},
+              {"ep_occupied","color: #f0f6fc; background: #243347;"},
+              {"ep_empty","color: #889fb7;"},
+              {"ep_urgent","color: white; background: #8e4cae;"},
+              {"ep_remote","color: #8acbff; box-shadow: inset 0 -2px #7cbaff;"}],
+    Positions = [integer_to_list(I) || I <- lists:seq(1,Size)],
+    [[lists:join(", ",[[".ep .",C,N," > button:nth-child(",N,")"] || N <- Positions]),
+      " { ",Props," }\n"] || {C,Props} <- States].
+
+base_css() ->
+    <<
 "window.ep { background: #101823; color: #eff5fc; font: 13px 'DejaVu Sans', sans-serif; }
 .ep button { min-height: 0; min-width: 0; border: 0; box-shadow: none; color: #c6d6e9;
   background: transparent; padding: 0 7px; margin: 4px 1px; border-radius: 6px; font-weight: 600; }
@@ -230,12 +314,9 @@ style() ->
 .ep button:disabled { color: #8094aa; }
 .ep .ep_bar { border-bottom: 1px solid #304256; }
 .ep button.ep_brand { background: #203345; color: #78efcf; margin: 4px 5px; letter-spacing: 1px; }
-.ep .ep_tags button { min-width: 16px; padding: 0 5px; font: bold 12px 'DejaVu Sans'; }
-.ep button.ep_selected { color: #0c2628; background: #60e5c4; }
-.ep button.ep_occupied { color: #f0f6fc; background: #243347; }
-.ep button.ep_empty { color: #889fb7; }
-.ep button.ep_urgent { color: white; background: #8e4cae; }
-.ep button.ep_remote { color: #8acbff; box-shadow: inset 0 -2px #7cbaff; }
+.ep .ep_tags button { min-width: 16px; padding: 0 5px; font: bold 12px 'DejaVu Sans';
+  transition: none; }
+.ep .ep_tags button:hover { outline: 1px solid #8299ae; outline-offset: -1px; }
 .ep .ep_view scrollbar { opacity: 0; min-height: 0; }
 .ep button.ep_title { color: #afc4d8; font-weight: normal; }
 .ep button.ep_percent { color: #60e5c4; }
@@ -264,4 +345,4 @@ style() ->
 .ep .ep_sheet button.ep_close { padding: 1px 6px; margin: 0 0 0 10px; color: #b4c8db; }
 .ep .ep_sheet button.ep_menu { background-color: #1c2b3c; }
 .ep .ep_sheet button.ep_menu:hover { background-color: #30465f; }
-">>).
+">>.

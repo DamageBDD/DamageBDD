@@ -21,13 +21,20 @@ smoke(Path) ->
         await(fun(#{docks:=Ds}) -> Ds=/=[] end),
         {W,H} = erm_panel_x11:screen(),
         %% Reconfigure from one output to two and back, without restarting.
-        D = #{index=>0,rect=>{0,0,W div 2,H},tags=>[{$#,<<"1">>},{$!,<<"2">>}],
+        D = #{index=>0,rect=>{0,0,W div 2,H},tags=>[{$#,<<"1">>},{$-,<<"2">>}],
               title=><<"Editor">>,focused=>true},
-        Other = D#{index=>1,rect=>{W div 2,0,W div 2,H},focused=>false},
+        Other = D#{index=>1,rect=>{W div 2,0,W div 2,H},focused=>false,title=><<>>,
+                   tags=>[{$%,<<"1">>},{$+,<<"2">>}]},
         erm_panel ! {panel_desktop,[D,Other]},
         #{docks:=[A,B]} = erm_panel:status(),
         ?assertNotEqual(maps:get(primary,A),maps:get(primary,B)),
         ?assertNotEqual(maps:get(xid,A),maps:get(xid,B)),
+        Refs = tag_refs(),
+        Left = D#{focused=>false,title=><<>>,tags=>[{$+,<<"1">>},{$%,<<"2">>}]},
+        Right = Other#{focused=>true,title=><<"Terminal">>,tags=>[{$-,<<"1">>},{$#,<<"2">>}]},
+        [erm_panel ! {panel_desktop,Ds} || _ <- lists:seq(1,4), Ds <- [[Left,Right],[D,Other]]],
+        ?assertEqual(Refs,tag_refs()),
+        tag_switches(D#{rect=>{0,0,W,H}}),
         erm_panel ! {panel_desktop,[D#{rect=>{0,0,W,H},title=>binary:copy(<<"m">>,250),
             tags=>[{$:,integer_to_binary(N)} || N <- lists:seq(1,9)]}]},
         #{docks:=[#{xid:=Bar}]} = erm_panel:status(),
@@ -87,4 +94,27 @@ await(Check,N) ->
     case Check(erm_panel:status()) of
         true -> ok;
         false -> timer:sleep(50),await(Check,N-1)
+    end.
+
+tag_refs() ->
+    #{bars:=Bars} = sys:get_state(erm_panel),
+    [Refs || #{tag_refs:=Refs} <- Bars].
+
+tag_switches(D) ->
+    erm_panel ! {panel_desktop,[D]},
+    [Refs] = tag_refs(),
+    erm_panel ! {panel_desktop,[D#{tags=>[{$.,<<"1">>},{$#,<<"2">>}]}]},
+    ?assertEqual([Refs],tag_refs()),
+    case Refs of
+        [Only] ->
+            ?assertEqual({open,0,tags},gtkgs:read(Only,data)),
+            ?assertMatch(#{label:=<<"2 ▾"/utf8>>},gtkgs:read(Only,options));
+        [First,Second] ->
+            Box = gtkgs:read(First,parent),
+            ?assertMatch(#{classes:=<<"ep_tags ep_empty1 ep_selected2">>},gtkgs:read(Box,options)),
+            ?assertEqual({use,0,<<"2">>},gtkgs:read(Second,data)),
+            erm_panel ! {panel_desktop,[D#{tags=>[{$#,<<"dev">>}]}]},
+            ?assertEqual([[First]],tag_refs()),
+            ?assertEqual({use,0,<<"dev">>},gtkgs:read(First,data)),
+            ?assertMatch(#{label:=<<"dev">>,tooltip:=<<"Workspace dev">>},gtkgs:read(First,options))
     end.
