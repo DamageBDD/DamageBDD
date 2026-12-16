@@ -29,6 +29,7 @@
 -define(DEFAULT_GAS_PRICE_CACHE_TTL_MS, 10000).
 -define(AE_TX_SESSION_KEY, {?MODULE, tx_session}).
 -define(MAX_FEE_ITERATIONS, 6).
+-define(WALLET_SPEND_TTL_BLOCKS, 10).
 %% Match the official SDK dry-run funding model: this amount exists only
 %% in the temporary dry-run state and is never transferred on-chain.
 -define(DEFAULT_DRY_RUN_ACCOUNT_AMOUNT, 100000000000000000000000000000000000).
@@ -94,6 +95,8 @@
     contract_deploy_for/3,
     contract_call_payfor_user/5,
     contract_call_payfor_user_safe/5,
+    prepare_wallet_spend/5,
+    submit_wallet_spend/8,
     contract_call_payfor_tx/1,
     make_transaction_signature_base58/2,
     make_transaction_signature/2,
@@ -141,6 +144,12 @@
     safe_payfor_attempt/2,
     safe_payfor_submit/4,
     safe_payfor_receipt/1,
+    wallet_spend_data/5,
+    wallet_spend_call/4,
+    wallet_spend_matches/5,
+    wallet_spend_signature/4,
+    wallet_spend_result/3,
+    wallet_spend_post/5,
     tracked_submission/2
 ]).
 -endif.
@@ -3177,6 +3186,165 @@ contract_call_payfor_tx(
             end
         end)
     end).
+
+%% A wallet signs exactly one DAMAGE spend. The node only signs its outer
+%% PayingFor transaction. Caller, beneficiary and cost come from the persisted
+%% quote, never from the submitted signature or from an arbitrary transaction.
+-spec prepare_wallet_spend(binary(), binary(), pos_integer(), binary(), binary()) ->
+    {ok, binary()} | {error, atom()}.
+prepare_wallet_spend(Caller, Node, Hits, Feature, Quote) ->
+    try
+        Spend = wallet_spend_data(Caller, Node, Hits, Feature, Quote),
+        {ok, Node} = secrets:node_wallet_address(),
+        {ok, _} = with_ae_session(fun() ->
+            TTL = wallet_spend_height() + ?WALLET_SPEND_TTL_BLOCKS,
+            Price = gas_price(),
+            Build = fun(Nonce, Gas, Fee) ->
+                wallet_spend_call(Spend, Nonce, {Gas, Price, Fee}, TTL)
+            end,
+            {ok, #{tx := Tx, gas_limit := GasLimit}} = build_account_contract_tx(
+                contract_call_tx, Caller, Build, contract_call_gas_limit(), Price
+            ),
+            true = GasLimit =< contract_call_gas_limit(),
+            ok = tracked_preflight(Caller, Tx),
+            {ok, Tx}
+        end)
+    catch
+        _:_ -> {error, wallet_spend_unavailable}
+    end.
+
+%% FATE ABI of token.aes spend(address, int, string, string). The payment
+%% commitment precedes execution, so its final field is a quote identifier.
+wallet_spend_data(Caller, Node, Hits, Feature, Quote) when
+    is_binary(Caller), is_binary(Node), Caller =/= Node,
+    is_integer(Hits), Hits > 0, Hits < (1 bsl 256),
+    is_binary(Feature), byte_size(Feature) =:= 64,
+    is_binary(Quote), byte_size(Quote) =:= 64
+->
+    {account_pubkey, <<Signer:32/binary>>} = aeser_api_encoder:decode(Caller),
+    {account_pubkey, <<Recipient:32/binary>>} = aeser_api_encoder:decode(Node),
+    true = Signer =/= Recipient,
+    Feature = binary:encode_hex(binary:decode_hex(Feature), lowercase),
+    Quote = binary:encode_hex(binary:decode_hex(Quote), lowercase),
+    {ok, Data} = aeb_fate_abi:create_calldata("spend", [{address, Recipient}, Hits, Feature, Quote]),
+    #{caller => Caller, signer => Signer, data => Data}.
+
+wallet_spend_call(#{caller := Caller, data := Data}, Nonce, {Gas, Price, Fee}, TTL) ->
+    vanillae:contract_call_with_ttl(
+        Caller, Nonce, Gas, Price, Fee, 0, ?DAMAGE_TOKEN_CONTRACT, Data, TTL
+    ).
+
+wallet_spend_height() ->
+    {ok, Session} = current_ae_session(),
+    Timeout = env_pos_int(ae_node_pool_request_timeout_ms, 30000),
+    {ok, #{status := 200, json := Header}} =
+        damage_ae_node_pool:get_json(Session, "v3/headers/top", Timeout),
+    Height = tracked_field(height, Header),
+    true = is_integer(Height) andalso Height >= 0,
+    Height.
+
+%% Rebuild the exact bytes under the current fee and gas ceilings. This also
+%% binds contract, ABI, zero native amount, destination, feature and quote.
+wallet_spend_matches(Spend, Tx, Nonce, Height, PriceLimit) ->
+    try
+        #{nonce := Nonce, ttl := TTL, gas := Gas, gas_price := Price} =
+            vanillae:decode_contract_call(Tx),
+        true = TTL > Height andalso TTL =< Height + ?WALLET_SPEND_TTL_BLOCKS,
+        true = Gas > 0 andalso Gas =< contract_call_gas_limit(),
+        true = Price >= vanillae:min_gas_price() andalso Price =< PriceLimit,
+        Build = fun(Limit, Fee) -> wallet_spend_call(Spend, Nonce, {Limit, Price, Fee}, TTL) end,
+        {ok, #{tx := Tx}} = build_contract_tx(contract_call_tx, Build, Gas, Price),
+        true
+    catch
+        _:_ -> false
+    end.
+
+wallet_spend_signature(#{signer := Signer}, Tx, Sig, Network) when
+    is_binary(Tx), byte_size(Tx) =< 2048, is_binary(Sig), byte_size(Sig) =:= 64,
+    is_binary(Network), byte_size(Network) > 0
+->
+    try
+        Message = <<Network/binary, "-inner_tx", (tx_bin(Tx))/binary>>,
+        crypto:verify(eddsa, none, Message, Sig, [Signer, ed25519])
+    catch
+        _:_ -> false
+    end;
+wallet_spend_signature(_, _, _, _) ->
+    false.
+
+-spec submit_wallet_spend(binary(), binary(), pos_integer(), binary(), binary(),
+                          binary(), binary(), fun((binary()) -> ok | error)) ->
+    {confirmed | rejected, binary()} | {not_submitted, atom()} |
+    {uncertain, binary() | undefined, atom()}.
+submit_wallet_spend(Caller, Node, Hits, Feature, Quote, Tx, Sig, BeforePost) ->
+    %% Validate the detached signature before entering the payer nonce queue.
+    try
+        Spend = wallet_spend_data(Caller, Node, Hits, Feature, Quote),
+        Network = list_to_binary(vanillae:network_id()),
+        true = wallet_spend_signature(Spend, Tx, Sig, Network),
+        {Spend, Network}
+    of
+        {Intent, NetworkId} ->
+            safe_payfor_locked([Caller, Node], fun() ->
+                safe_payfor_attempt(
+                    fun() ->
+                        NetworkId = list_to_binary(vanillae:network_id()),
+                        Price = gas_price(),
+                        {ok, Nonce} = next_nonce(Caller),
+                        true = wallet_spend_matches(Intent, Tx, Nonce, wallet_spend_height(), Price),
+                        %% Use a fresh top and the exact bytes, even if estimation
+                        %% is disabled. Reverts must never reach the sponsor.
+                        ok = tracked_preflight(Caller, Tx),
+                        Inner = attach_signature(tx_bin(Tx), Sig),
+                        {ok, PayerNonce} = next_nonce(Node),
+                        {ok, #{tx := Outer}} = build_paying_for_tx(Node, PayerNonce, Inner, Price),
+                        {ok, #{public_key := Node, private_key := Private}} = safe_node_keypair(),
+                        Signed = sign_transaction_base58(Private, Outer),
+                        {ok, Signed, tracked_tx_hash(Signed)}
+                    end,
+                    fun(Signed, Hash) ->
+                        #{nonce := Nonce} = vanillae:decode_contract_call(Tx),
+                        Result = wallet_spend_post(
+                            Signed, Hash, BeforePost, fun post_tx_detailed/1,
+                            #{wait => fun wait_tx/1, once => fun tracked_probe_call/1}
+                        ),
+                        safe_invalidate_damage_balance(Caller),
+                        safe_invalidate_damage_balance(Node),
+                        wallet_spend_result(Caller, Nonce, Result)
+                    end
+                )
+            end)
+    catch
+        _:_ -> {not_submitted, invalid_wallet_spend}
+    end.
+
+%% Durably bind the local outer hash before crossing the submission boundary.
+%% Failure in the checkpoint callback cannot result in a network write.
+wallet_spend_post(Signed, Hash, BeforePost, Post, Observers) ->
+    try BeforePost(Hash) of
+        ok -> safe_payfor_submit(Signed, Hash, Post, Observers);
+        _ -> {not_submitted, checkpoint_failed}
+    catch
+        _:_ -> {not_submitted, checkpoint_failed}
+    end.
+
+wallet_spend_result(Caller, Nonce, {confirmed, Hash, Call}) ->
+    Contract = list_to_binary(?DAMAGE_TOKEN_CONTRACT),
+    %% tx_info/2 converts binary JSON values into charlists. Compare both
+    %% representations and require the expected unit result of spend/4.
+    Matches = tracked_hash_equal(Caller, tracked_field(caller_id, Call)) andalso
+        tracked_hash_equal(Contract, tracked_field(contract_id, Call)) andalso
+        tracked_field(caller_nonce, Call) =:= Nonce,
+    Receipt = tracked_mined_reply({ok, #{call_info => Call}}),
+    case {Matches, Receipt, tracked_field(return_value, Call)} of
+        {true, confirmed, {}} -> {confirmed, Hash};
+        {true, {rejected, _}, _} -> {rejected, Hash};
+        _ -> {uncertain, Hash, wallet_receipt_mismatch}
+    end;
+wallet_spend_result(_, _, {uncertain, Hash, _}) ->
+    {uncertain, Hash, transaction_confirmation_unavailable};
+wallet_spend_result(_, _, {not_submitted, _} = Failed) ->
+    Failed.
 
 %% @doc Staged PayingFor contract call. Retains the legacy tuple API:
 %%   {not_submitted, Reason} -- failure before the submission boundary;

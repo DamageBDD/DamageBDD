@@ -1,5 +1,9 @@
 # Browser authentication and wallet-only operations
 
+For the optional signed agent API and sponsorship settings, see
+[Operate signed agent verification](agent-wallet-verification.md).
+The review below describes the original browser session boundary.
+
 ## Scope and baseline
 
 This change is incremental on the supplied `latest-damage.tar.gz` plus the combined

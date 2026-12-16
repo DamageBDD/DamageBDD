@@ -3,6 +3,8 @@
 -export([allowed/3, capabilities/1, rejection/0]).
 
 allowed(_Method, _Path, Mode) when Mode =/= wallet -> true;
+allowed(<<"GET">>, <<"/accounts/wallet/receipt/", Id:64/binary>>, wallet) ->
+    re:run(Id, <<"^[0-9a-f]{64}$">>, [{capture, none}]) =:= match;
 allowed(<<"GET">>, Path, wallet) ->
     lists:member(trim(Path), [
         <<"/">>,
@@ -18,6 +20,8 @@ allowed(<<"GET">>, Path, wallet) ->
     ]);
 allowed(<<"POST">>, Path, wallet) ->
     lists:member(trim(Path), [
+        <<"/accounts/wallet/quote">>,
+        <<"/accounts/wallet/execute">>,
         <<"/ai/bdd/generate">>,
         <<"/ai/bdd/validate">>,
         <<"/ai/bdd/cancel">>,
@@ -44,13 +48,14 @@ capabilities(wallet) ->
         exchange_connections => true,
         receive_tokens => true,
         execute => false,
+        signed_verification => damage_wallet_verification:enabled(),
         transfer => false,
         schedules => false,
         account_context => false,
         nwc => false,
         billing => false,
         reason =>
-            <<"Wallet sign-in is available. Paid execution, transfers, schedules, account-context and NWC changes need a verified user-signing flow that is not yet available here. Use your wallet app for transfers; use a separate email account for managed execution.">>
+            <<"Wallet sign-in alone cannot pay for a run. For locally signed agent verification, see https://damagebdd.com/agents. Transfers, schedules, account-context and NWC changes remain restricted.">>
     };
 capabilities(_) ->
     %% These indicate the authentication path, not balance, entitlement or node readiness.

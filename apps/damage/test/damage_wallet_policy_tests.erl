@@ -19,6 +19,15 @@ wallet_authoring_test_() ->
      || Path <-
             [<<"/ai/bdd/generate">>, <<"/ai/bdd/validate">>, <<"/ai/bdd/cancel">>]
     ].
+wallet_only_signed_routes_test() ->
+    Id = binary:copy(<<"a">>, 64),
+    ?assert(damage_wallet_policy:allowed(<<"POST">>, <<"/accounts/wallet/quote">>, wallet)),
+    ?assert(damage_wallet_policy:allowed(<<"POST">>, <<"/accounts/wallet/execute">>, wallet)),
+    ?assert(damage_wallet_policy:allowed(<<"GET">>, <<"/accounts/wallet/receipt/",Id/binary>>, wallet)),
+    ?assertNot(damage_wallet_policy:allowed(<<"GET">>, <<"/accounts/wallet/receipt/xyz">>, wallet)),
+    ?assertNot(damage_wallet_policy:allowed(<<"POST">>, <<"/accounts/wallet/receipt/",Id/binary>>, wallet)),
+    ?assertNot(damage_wallet_policy:allowed(<<"GET">>, <<"/accounts/wallet/execute">>, wallet)).
+
 wallet_mutations_denied_test_() ->
     [
         ?_assertNot(damage_wallet_policy:allowed(Method, Path, wallet))

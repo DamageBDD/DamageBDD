@@ -494,6 +494,9 @@
 
         %% Aeternity
         {ae_network_id, "ae_mainnet"},
+        %% Enable after checking the node's sponsorship budget. The node pays
+        %% AE fees for separately signed, prepaid DAMAGE verification calls.
+        {wallet_verification_enabled, false},
         {ae_tls, true},
         {ae_nodes, [{"mainnet.aeternity.io", 443, "/"}]},
         {ae_mdw_nodes, [{"mainnet.aeternity.io", 443, "/mdw/"}]},

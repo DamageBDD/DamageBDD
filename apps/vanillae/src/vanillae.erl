@@ -76,6 +76,8 @@
          contract_call/5,
          contract_call/6,
          contract_call/10,
+         contract_call_with_ttl/9,
+         decode_contract_call/1,
          decode_bytearray_fate/1, decode_bytearray/2,
          encode_call_data/3,
          verify_signature/3]).
@@ -1344,31 +1346,26 @@ contract_call(CallerID, Gas, AACI, ConID, Fun, Args) ->
 
 contract_call(CallerID, Nonce, Gas, GP, Fee, Amount, AACI, ConID, Fun, Args) ->
     case encode_call_data(AACI, Fun, Args) of
-        {ok, CD} -> contract_call2(CallerID, Nonce, Gas, GP, Fee, Amount, ConID, CD);
+        {ok, CD} -> contract_call_with_ttl(CallerID, Nonce, Gas, GP, Fee, Amount, ConID, CD, 0);
         Error    -> Error
     end.
 
-contract_call2(CallerID, Nonce, Gas, GasPrice, Fee, Amount, ConID, CallData) ->
+%% The TTL is an absolute key-block height. Legacy calls use zero. Include
+%% this field before fee estimation as its encoded size affects the fee.
+contract_call_with_ttl(CallerID, Nonce, Gas, GasPrice, Fee, Amount, ConID, CallData, TTL)
+  when is_binary(CallData), is_integer(TTL), TTL >= 0 ->
     CallerBin = unicode:characters_to_binary(CallerID),
     try
         {account_pubkey, PK}  = aeser_api_encoder:decode(CallerBin),
-        contract_call3(PK, Nonce, Gas, GasPrice, Fee, Amount, ConID, CallData)
-    catch
-        Error:Reason -> {Error, Reason}
-    end.
-
-contract_call3(PK, Nonce, Gas, GasPrice, Fee, Amount, ConID, CallData) ->
-    ConBin = unicode:characters_to_binary(ConID),
-    try
+        ConBin = unicode:characters_to_binary(ConID),
         {contract_pubkey, CK} = aeser_api_encoder:decode(ConBin),
-        contract_call4(PK, Nonce, Gas, GasPrice, Fee, Amount, CK, CallData)
+        contract_call4(PK, Nonce, Gas, GasPrice, Fee, Amount, CK, CallData, TTL)
     catch
         Error:Reason -> {Error, Reason}
     end.
 
-contract_call4(PK, Nonce, Gas, GasPrice, Fee, Amount, CK, CallData) ->
+contract_call4(PK, Nonce, Gas, GasPrice, Fee, Amount, CK, CallData, TTL) ->
     ABI = 3,
-    TTL = 0,
     CallVersion = 1,
     Type = contract_call_tx,
     Fields =
@@ -1382,23 +1379,29 @@ contract_call4(PK, Nonce, Gas, GasPrice, Fee, Amount, CK, CallData) ->
          {gas,         Gas},
          {gas_price,   GasPrice},
          {call_data,   CallData}],
-    Template =
-        [{caller_id,   id},
-         {nonce,       int},
-         {contract_id, id},
-         {abi_version, int},
-         {fee,         int},
-         {ttl,         int},
-         {amount,      int},
-         {gas,         int},
-         {gas_price,   int},
-         {call_data,   binary}],
-    TXB = aeser_chain_objects:serialize(Type, CallVersion, Template, Fields),
+    TXB = aeser_chain_objects:serialize(Type, CallVersion, contract_call_template(), Fields),
     try
         {ok, aeser_api_encoder:encode(transaction, TXB)}
     catch
         error:Reason -> {error, Reason}
     end.
+
+%% Strict decoding for unsigned FATE calls before adding a sponsor signature.
+decode_contract_call(Encoded) ->
+    {transaction, Bin} = aeser_api_encoder:decode(Encoded),
+    maps:from_list(aeser_chain_objects:deserialize(contract_call_tx, 1, contract_call_template(), Bin)).
+
+contract_call_template() ->
+    [{caller_id,   id},
+     {nonce,       int},
+     {contract_id, id},
+     {abi_version, int},
+     {fee,         int},
+     {ttl,         int},
+     {amount,      int},
+     {gas,         int},
+     {gas_price,   int},
+     {call_data,   binary}].
 
 
 -spec prepare_contract(File) -> {ok, AACI} | {error, Reason}

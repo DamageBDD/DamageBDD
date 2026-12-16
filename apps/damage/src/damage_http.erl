@@ -17,7 +17,7 @@
 -export([to_json/2]).
 -export([to_text/2]).
 -export([from_json/2, allowed_methods/2, from_html/2, is_authorized/2]).
--export([trails/0, execute_bdd/4]).
+-export([trails/0, execute_bdd/4, execute_bdd_once/3]).
 -import(damage_utils, [float_to_full_integer/1, to_bin/1]).
 
 -define(TRAILS_TAG, ["Executing Tests"]).
@@ -2397,6 +2397,16 @@ execution_text_body(Body, Req1, State, Finish) ->
 %% Check the node lock before opening a Cowboy stream. Once stream_reply/3 has
 %% emitted status 200 the HTTP status cannot be changed, so lock state belongs
 %% at this transport boundary rather than in a later formatter footer.
+%% An external API key can authenticate without a managed wallet. Do not
+%% perform real work and discover the missing settlement key afterwards.
+execute_feature_http(_, #{access_token := <<"ae1.", _/binary>>, public_key := A} = State, Req0, _)
+        when not is_map_key(private_key, State) ->
+    Req = cowboy_req:reply(409, #{<<"content-type">> => <<"application/json">>,
+        <<"cache-control">> => <<"no-store">>}, jsx:encode(#{
+            error => wallet_signature_required, address => A, executed => false,
+            quote_url => <<"/accounts/wallet/quote">>, guide => <<"https://damagebdd.com/agents">>
+        }), Req0),
+    {stop, Req, State};
 execute_feature_http(Context0, State, Req0, StreamMode) ->
     case node_secrets_ready() of
         true ->

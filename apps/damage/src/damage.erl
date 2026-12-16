@@ -432,9 +432,9 @@ execute_file_prepared(Config, Context, Filename) ->
                 of
                     {true, _} ->
                         maps:get(cost, FinalContext, 0);
-                    {false, schedule_v2} ->
-                        %% Schedule V2 performs its own escrow settlement after
-                        %% execution. step_spend/2 accumulates the measured cost
+                    {false, Mode} when Mode =:= schedule_v2; Mode =:= wallet_prepaid ->
+                        %% Schedule V2 and signed wallets settle outside legacy
+                        %% billing. step_spend/2 accumulates the measured cost
                         %% directly in the run context instead of touching the
                         %% legacy per-account spend accumulator.
                         maps:get(cost, FinalContext, 0);
@@ -1499,10 +1499,10 @@ step_spend(Config, Context) ->
     of
         {true, _} ->
             maps:put(cost, maps:get(cost, Context0, 0) + Spend, Context0);
-        {false, schedule_v2} ->
-            %% Schedule V2 reserves and settles DAMAGE through its escrow
-            %% contract. Keep exact step metering in this run context and do
-            %% not mutate the legacy wallet-process spend accumulator.
+        {false, Mode} when Mode =:= schedule_v2; Mode =:= wallet_prepaid ->
+            %% Escrow and prepaid runs settle independently. Keep exact
+            %% step metering local to this run and leave the legacy wallet
+            %% accumulator untouched.
             maps:put(cost, maps:get(cost, Context0, 0) + Spend, Context0);
         {false, _} ->
             damage_ae:spend(maps:get(public_key, Context), Spend),

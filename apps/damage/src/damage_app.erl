@@ -60,6 +60,7 @@ get_trails() ->
             damage_invoice_http,
             damage_accounts,
             damage_browser_auth_http,
+            damage_wallet_verify_http,
             damage_tests,
             damage_analytics,
             damage_reports,

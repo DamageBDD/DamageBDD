@@ -100,6 +100,7 @@ damage_jabber_base_init([]) ->
                     type => worker,
                     modules => [damage_enterprise_invoices]
                 },
+                #{id => damage_wallet_receipts, start => {damage_wallet_receipts, start_link, []}},
                 #{
                     id => damage_browser_auth,
                     start => {damage_browser_auth, start_link, []},

@@ -1137,6 +1137,10 @@ balance(AeAccount) ->
 
 %% Return atomic values as decimal strings so mobile/web clients do not lose
 %% precision when balances exceed JavaScript's safe integer range.
+wallet_snapshot_for(#{access_token := <<"ae1.", _/binary>>} = State, AeAccount)
+        when not is_map_key(private_key, State) ->
+    %% A self-signed agent has no managed Lightning ledger.
+    wallet_snapshot_for(#{auth_mode => wallet}, AeAccount);
 wallet_snapshot_for(#{auth_mode := wallet}, AeAccount) ->
     Public = damage_balance_cache:public_snapshot(AeAccount),
     #{
