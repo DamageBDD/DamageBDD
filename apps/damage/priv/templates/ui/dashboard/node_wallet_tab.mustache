@@ -2,9 +2,9 @@
 <section class="workspace-page node-wallet-workspace" aria-labelledby="node-wallet-heading" data-node-wallet-root>
   <div class="workspace-heading node-wallet-heading">
     <div>
-      <p class="workspace-eyebrow">NODE ADMINISTRATION · CORE LIGHTNING WALLET</p>
+      <p class="workspace-eyebrow">NODE ADMINISTRATION</p>
       <h1 id="node-wallet-heading">Node wallet</h1>
-      <p>Track funds, manage channels, and review every payment in one place.</p>
+      <p>View the node’s DAMAGE and Bitcoin balances and manage Lightning channels.</p>
     </div>
     <div class="node-wallet-heading-actions">
       <span id="node-wallet-state" class="node-wallet-state" data-state="loading" role="status" aria-live="polite">
@@ -14,6 +14,23 @@
       <button id="node-wallet-refresh" class="workspace-button workspace-primary" type="button">Refresh wallet</button>
     </div>
   </div>
+
+  <section class="workspace-card node-wallet-damage" aria-labelledby="node-wallet-damage-label">
+    <div>
+      <h2 id="node-wallet-damage-label">Node DAMAGE balance</h2>
+      <div class="node-wallet-damage-amount" role="status" aria-live="polite" aria-atomic="true">
+        <strong id="node-wallet-damage-value">Loading…</strong>
+        <span id="node-wallet-damage-unit" hidden>DAMAGE</span>
+      </div>
+      <small id="node-wallet-damage-observation" hidden>Updated <time id="node-wallet-damage-observed"></time></small>
+    </div>
+    <div id="node-wallet-damage-identity" hidden>
+      <span>Æternity node account</span>
+      <code id="node-wallet-damage-address"></code>
+      <button type="button" class="workspace-button" data-node-wallet-copy-target="node-wallet-damage-address">Copy address</button>
+    </div>
+    <button id="node-wallet-damage-refresh" type="button" class="workspace-button" aria-label="Refresh node DAMAGE balance">Refresh</button>
+  </section>
 
   <div id="node-wallet-notice" class="node-wallet-notice" data-tone="info" role="status" aria-live="polite">
     Loading a fresh CLN snapshot. Unknown values remain unknown until the node reports them.
@@ -62,7 +79,7 @@
   <section id="node-wallet-panel-overview" class="node-wallet-panel" role="tabpanel" aria-labelledby="node-wallet-tab-overview" data-node-wallet-panel="overview">
     <div class="wallet-overview-grid">
       <article class="workspace-card wallet-allocation-card">
-        <div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">FUNDS AT A GLANCE</p><h2>Where your funds are</h2><p>Your on-chain funds and local channel balance. Receiving capacity is not added to your funds.</p></div></div>
+        <div class="node-wallet-card-heading"><div><p class="node-wallet-kicker">FUNDS AT A GLANCE</p><h2>Bitcoin funds</h2><p>Your on-chain funds and local channel balance. Receiving capacity is not added to your funds.</p></div></div>
         <div id="wallet-allocation" class="wallet-allocation" aria-live="polite"><p>Waiting for wallet observations…</p></div>
       </article>
       <article class="workspace-card wallet-liquidity-card">

@@ -27,6 +27,18 @@ test('formatters preserve unknown values instead of presenting them as zero', ()
   assert.match(wallet.formatMsatAsSats(1500), /1\.5 sats/);
 });
 
+test('node DAMAGE preserves atomic precision and distinguishes unavailable from zero', () => {
+  assert.equal(wallet.formatDamage('0', 8), '0');
+  assert.equal(wallet.formatDamage('1', 8), '0.00000001');
+  assert.equal(wallet.formatDamage('643300001864', 8), '6,433.00001864');
+  assert.equal(wallet.formatDamage('4200000000000000', 8), '42,000,000');
+  assert.equal(wallet.formatDamage('900719925474099312345678', 8), '9,007,199,254,740,993.12345678');
+  for (const value of [undefined, null, 0, '', '-1', '1e8', '0.00']) {
+    assert.equal(wallet.formatDamage(value, 8), null);
+  }
+  assert.equal(wallet.formatDamage('1', 18), null);
+});
+
 test('node wallet page is node-admin-only and fully wired into dashboard navigation', () => {
   assert.match(sidebar, /id="dashboard-link-node-wallet"/);
   assert.match(sidebar, /data-dashboard-panel="node-wallet-admin-tab"/);

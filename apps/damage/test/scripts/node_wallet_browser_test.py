@@ -100,6 +100,10 @@ window.fetch = async (url, options = {}) => {
   const path = rawUrl.startsWith('http') ? new URL(rawUrl).pathname : rawUrl.split('?', 1)[0];
   const body = options.body ? JSON.parse(options.body) : null;
   window.__walletCalls.push({path, method: options.method || 'GET', body});
+  if (path.endsWith('/damage')) {
+    if (window.__holdDamage) await new Promise(resolve => { window.__releaseDamage = resolve; });
+    return walletRespond(window.__nodeDamage, window.__nodeDamage.ok ? 200 : 503);
+  }
   if (path.endsWith('/summary')) return walletRespond(window.__walletSummary);
   if (path.endsWith('/activity')) return walletRespond(window.__walletActivity);
   if (path.endsWith('/invoice')) return walletRespond({
@@ -169,6 +173,9 @@ def run(out: Path, chromium: str) -> None:
         page.set_content(html, wait_until="load")
         page.wait_for_function("!!window.dashboardNavigation?.activePanel")
         page.evaluate("([summary, activity]) => { window.__walletSummary = summary; window.__walletActivity = activity; }", [SUMMARY, ACTIVITY])
+        node_damage = {"ok": True, "account": "ak_fixture_node", "balance_base_units": "123456789123456",
+                       "decimals": 8, "observed_at": "2026-12-16T00:00:00Z"}
+        page.evaluate("value => { window.__nodeDamage = value; window.__holdDamage = true; }", node_damage)
         page.add_script_tag(content=MOCK_SCRIPT)
         page.add_script_tag(type="module", content=wallet_js)
 
@@ -179,6 +186,43 @@ def run(out: Path, chromium: str) -> None:
         assert page.locator("#node-wallet-lightning-spendable").inner_text() != "Unknown"
         assert page.locator("#node-wallet-capability-send-lightning").inner_text() == "Available"
         passed("fresh CLN summary drives visible state, balances, and capability gates")
+
+        balance = page.locator("#node-wallet-damage-value")
+        assert balance.inner_text() == "Loading…"
+        page.evaluate("window.__releaseDamage()")
+        page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === '1,234,567.89123456'")
+        assert page.locator("#node-wallet-damage-address").inner_text() == node_damage["account"]
+        assert page.locator("#node-wallet-damage-unit").is_visible()
+        assert page.locator("#node-wallet-damage-observed").get_attribute("datetime") == node_damage["observed_at"]
+        passed("the node token balance resolves independently from the CLN summary")
+
+        page.evaluate("window.__holdDamage = false; window.__nodeDamage = {ok:false, account:'ak_fixture_node'}")
+        page.locator("#node-wallet-damage-refresh").click()
+        page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === 'Unavailable'")
+        assert page.locator("#node-wallet-damage-unit").is_hidden()
+        assert page.locator("#node-wallet-capability-send-lightning").inner_text() == "Available"
+        page.evaluate("value => { window.__nodeDamage = value; }", {**node_damage, "balance_base_units": "0"})
+        page.locator("#node-wallet-damage-refresh").click()
+        page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === '0'")
+        assert page.locator("#node-wallet-damage-unit").is_visible()
+        passed("DAMAGE retry distinguishes a confirmed zero from an unavailable token read")
+
+        page.evaluate("window.__holdDamage = true; window.__releaseDamage = null")
+        page.locator("#node-wallet-damage-refresh").click()
+        page.wait_for_function("!!window.__releaseDamage")
+        page.evaluate("""() => {
+            document.dispatchEvent(new CustomEvent('auth:changed', {detail: {authenticated: false}}));
+            window.__holdDamage = false;
+            window.__releaseDamage();
+        }""")
+        page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === 'Unavailable'")
+        assert page.locator("#node-wallet-damage-identity").is_hidden()
+        passed("a completed request from a previous session cannot restore the balance")
+        page.evaluate("document.dispatchEvent(new Event('auth:changed'))")
+        page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === '0'")
+        passed("node unlock reloads the visible balance")
+
+
 
         page.locator('[data-node-wallet-tab="receive"]').click()
         page.locator("#node-wallet-invoice-amount").fill("21000")

@@ -29,6 +29,7 @@
 -export([
     snapshot/1,
     public_snapshot/1,
+    read_token_balance/1,
     snapshot/2,
     damage_balance/1,
     refresh/1,
@@ -370,6 +371,49 @@ fetch_snapshot(AeAccount, ForceTop) ->
         updated_at_ms => now_ms()
     }}.
 
+%% A confirmed amount for wallet display. The billing/cache paths tolerate
+%% missing data by returning zero. Here both identity and amount must match.
+-spec read_token_balance(binary()) -> {ok, non_neg_integer()} | unavailable.
+read_token_balance(<<"ak_", _/binary>> = Account) ->
+    Contract = list_to_binary(token_contract()),
+    Indexed = try
+        mdw_get_json(fun(Prefix) ->
+            [Prefix, "v3/aex9/", Contract, "/balances/", Account]
+        end, erlang:min(5000, request_timeout_ms()))
+    catch
+        _:_ -> unavailable
+    end,
+    case Indexed of
+        {ok, #{account := Account, contract := Contract, amount := N}}
+            when is_integer(N), N >= 0 -> {ok, N};
+        {ok, #{account := Account, contract := Contract, amount := <<D, _/binary>> = Digits}}
+            when D >= $0, D =< $9 ->
+            try {ok, binary_to_integer(Digits)}
+            catch error:badarg -> dry_token_balance(Account, Contract)
+            end;
+        _ -> dry_token_balance(Account, Contract)
+    end.
+
+dry_token_balance(Account, Contract) ->
+    %% A missing indexed row or a failed middleware lookup cannot prove a
+    %% zero balance. The token contract's successful None is authoritative.
+    try
+        Source = application:get_env(damage, damage_token_contract_source, "contracts/token.aes"),
+        Path = case filelib:is_regular(Source) of
+            true -> Source;
+            false -> damage_ae:contract_path(damage, Source)
+        end,
+        damage_ae:contract_call_dry(#{public_key => Account, private_key => undefined},
+            binary_to_list(Contract), Path, "balance", [binary_to_list(Account)])
+    of
+        #{"return_type" := "ok", "return_value" := {variant, [0, 1], 1, {N}}}
+            when is_integer(N), N >= 0 -> {ok, N};
+        #{"return_type" := "ok", "return_value" := {variant, [0, 1], 0, {}}} -> {ok, 0};
+        _ -> unavailable
+    catch
+        _:_ -> unavailable
+    end.
+
 fetch_damage_balance_mdw(AeAccount) ->
     fetch_damage_balance_mdw(AeAccount, false).
 
@@ -457,14 +501,16 @@ fetch_sats_ledger(AeAccount) ->
 %% Middleware HTTP
 %%====================================================================
 
-mdw_get_json(PathFun) ->
+mdw_get_json(PathFun) -> mdw_get_json(PathFun, request_timeout_ms()).
+
+mdw_get_json(PathFun, TimeoutMs) ->
     case damage_ae:get_ae_mdw_node() of
         {ok, ConnPid, PathPrefix} ->
             try
                 Path = PathFun(PathPrefix),
                 Headers = [{<<"accept">>, <<"application/json">>}],
                 StreamRef = gun:get(ConnPid, Path, Headers),
-                await_json(ConnPid, StreamRef, request_timeout_ms())
+                await_json(ConnPid, StreamRef, TimeoutMs)
             after
                 try
                     gun:close(ConnPid)

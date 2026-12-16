@@ -37,6 +37,7 @@
     retrieve_decrypt/2,
     import/0,
     node_keypair/0,
+    node_wallet_address/0,
     make_keypair/0,
     keypair_from_mnemonic/1,
     export_node_wallet_seedphrase/0,
@@ -350,6 +351,20 @@ normalize_node_password(Pw) when is_list(Pw) ->
 normalize_node_password(_) ->
     {error, invalid_password}.
 
+handle_call(node_wallet_address, _From, #{public_key := Address} = State) ->
+    {reply, {ok, to_bin(Address)}, State};
+handle_call(node_wallet_address, _From, State) ->
+    %% A dashboard GET must never initialize a new wallet. Resolve a cold
+    %% identity inside this process so only its public address leaves it.
+    Reply = case get_node_password_cached(State) of
+        {error, _} = Error -> Error;
+        {Password, _} ->
+            case read_keypair(keystore_path(), Password) of
+                #{public_key := Address} -> {ok, to_bin(Address)};
+                {error, _} = Error -> Error
+            end
+    end,
+    {reply, Reply, State};
 handle_call(node_unlock_status, _From, State) ->
     Status = try node_unlock_status(State) catch _:_ -> {error, unavailable} end,
     {reply, Status, State};
@@ -730,6 +745,11 @@ export_node_wallet_seedphrase() ->
     catch
         _:_ -> {error, node_wallet_export_unavailable}
     end.
+
+-spec node_wallet_address() -> {ok, binary()} | {error, term()}.
+node_wallet_address() ->
+    Pid = gproc:lookup_local_name({?MODULE, secrets}),
+    gen_server:call(Pid, node_wallet_address, ?ASKPASS_TIMEOUT).
 
 node_keypair() ->
     Pid = gproc:lookup_local_name({?MODULE, secrets}),

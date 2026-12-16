@@ -47,6 +47,7 @@ first_run_export_and_restart() ->
                 ?assertEqual(nomatch, binary:match(DiskBytes, maps:get(private_key, KeyPair))),
                 Reply = gen_server:call(Pid, node_keypair),
                 ?assertEqual([private_key, public_key], lists:sort(maps:keys(Reply))),
+                ?assertEqual({ok, maps:get(public_key, Reply)}, gen_server:call(Pid, node_wallet_address)),
                 ?assertEqual(Reply, gen_server:call(Pid, node_keypair)),
                 ?assertEqual(false, maps:is_key(mnemonic, sys:get_state(Pid))),
                 {ok, Export} = gen_server:call(Pid, export_node_wallet_seedphrase),
@@ -60,6 +61,8 @@ first_run_export_and_restart() ->
         %% A fresh process has no signing-key or mnemonic cache.
         Pid2 = start_fixture(#{node_password => binary_to_list(Password)}),
         try
+            ?assertEqual({ok, maps:get(public_key, Signing)}, gen_server:call(Pid2, node_wallet_address)),
+            ?assertNot(maps:is_key(private_key, sys:get_state(Pid2))),
             ?assertEqual(Signing, gen_server:call(Pid2, node_keypair)),
             {ok, Reloaded} = gen_server:call(Pid2, export_node_wallet_seedphrase),
             ?assertEqual(Phrase, maps:get(seed_phrase, Reloaded)),
@@ -79,6 +82,7 @@ unlock_requires_existing_keystore() ->
             ?assertEqual({ok, uninitialized}, gen_server:call(Pid, node_unlock_status)),
             true = os:putenv("DAMAGE_SECRET_KEY", "wrong"),
             ?assertEqual({ok, uninitialized}, gen_server:call(Pid, node_unlock_status)),
+            ?assertEqual({error, missing_keypair}, gen_server:call(Pid, node_wallet_address)),
             ?assertEqual({error, missing_keypair}, gen_server:call(Pid, Unlock)),
             ?assertEqual({error, enoent}, file:read_file(Path)),
             ?assertEqual(ok, gen_server:call(Pid, {set_node_password, password()})),

@@ -27,6 +27,8 @@ trails() ->
     [
         trail("/api/node_admin/wallet/summary", wallet_summary, get,
             "Truthful Core Lightning node-wallet status, balances and capabilities."),
+        trail("/api/node_admin/wallet/damage", wallet_damage, get,
+            "Read the node wallet's DAMAGE token balance."),
         trail("/api/node_admin/wallet/activity", wallet_activity, get,
             "Inspectable on-chain transactions, outgoing payments and incoming invoices."),
         trail("/api/node_admin/wallet/address", wallet_address, post,
@@ -67,6 +69,7 @@ allowed_methods(Req, State = #{action := Action}) ->
     Methods =
         case Action of
             wallet_summary -> [<<"GET">>];
+            wallet_damage -> [<<"GET">>];
             wallet_activity -> [<<"GET">>];
             wallet_address -> [<<"POST">>];
             wallet_invoice -> [<<"POST">>];
@@ -111,10 +114,31 @@ is_authorized(Req, State) ->
 
 to_json(Req, #{action := wallet_summary} = State) ->
     safe_json(Req, State, wallet_summary());
+to_json(Req, #{action := wallet_damage} = State) ->
+    {Status, Balance} = wallet_damage(),
+    reply_json(Status, Req, State, Balance#{observed_at => observed_at()});
 to_json(Req0, #{action := wallet_activity} = State) ->
     {Limit0, Req} = qs_int(Req0, <<"limit">>, ?DEFAULT_ACTIVITY_LIMIT),
     Limit = clamp(Limit0, 1, ?MAX_ACTIVITY_LIMIT),
     safe_json(Req, State, wallet_activity(Limit)).
+
+wallet_damage() ->
+    Unknown = #{ok => false, account => null, balance_base_units => null,
+        decimals => ?DAMAGE_DECIMALS},
+    try secrets:node_wallet_address() of
+        {ok, <<"ak_", _/binary>> = Account} ->
+            Snapshot = Unknown#{account := Account},
+            try damage_balance_cache:read_token_balance(Account) of
+                {ok, Amount} when is_integer(Amount), Amount >= 0 ->
+                    {200, Snapshot#{ok := true, balance_base_units := integer_to_binary(Amount)}};
+                _ -> {503, Snapshot}
+            catch
+                _:_ -> {503, Snapshot}
+            end;
+        _ -> {503, Unknown}
+    catch
+        _:_ -> {503, Unknown}
+    end.
 
 wallet_summary() ->
     ObservedAt = observed_at(),

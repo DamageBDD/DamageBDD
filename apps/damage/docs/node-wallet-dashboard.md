@@ -2,10 +2,10 @@
 
 ## Purpose
 
-The **Node wallet** page gives an authenticated `node_admin` a single operator
-workspace for the Core Lightning internal wallet. It is intentionally separate
-from channel administration: wallet operations move funds, while the existing
-CLN pages manage topology and channels.
+The **Node wallet** page shows the DAMAGE held by the node’s æternity account
+alongside the operator controls for its Core Lightning wallet. The DAMAGE card
+identifies the node by its public address and has its own balance read and
+observation time. The dashboard header shows the signed-in account’s assets.
 
 The page provides four modes:
 
@@ -39,6 +39,7 @@ Relevant files:
 
 | Method | Route | Purpose |
 |---|---|---|
+| `GET` | `/api/node_admin/wallet/damage` | Node address and exact token balance. `balance_base_units` is a decimal string on success. An unavailable read returns HTTP 503 and a null balance. |
 | `GET` | `/api/node_admin/wallet/summary` | Fresh node state, balances, capabilities, fee estimates and raw source observations |
 | `GET` | `/api/node_admin/wallet/activity` | `listtransactions`, `listpays` and invoice activity |
 | `POST` | `/api/node_admin/wallet/address` | Generate `bech32`, `p2tr` or both address forms with `newaddr` |

@@ -44,6 +44,31 @@
 .damage-dashboard .node-wallet-state[data-state="disabled"],
 .damage-dashboard .node-wallet-state[data-state="unconfigured"] { color: var(--wallet-bad); border-color: color-mix(in srgb, var(--wallet-bad) 52%, var(--ws-line)); }
 
+.damage-dashboard .node-wallet-damage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px 24px;
+  padding: 18px 20px;
+  margin-bottom: 20px;
+  border-inline-start: 3px solid var(--ws-accent);
+}
+.damage-dashboard .node-wallet-damage h2 { margin: 0 0 6px; color: var(--ws-muted); font-size: 14px; font-weight: 600; }
+.damage-dashboard .node-wallet-damage-amount { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+.damage-dashboard .node-wallet-damage-amount strong { font-size: clamp(22px, 2.4vw, 32px); font-variant-numeric: tabular-nums; line-height: 1.2; overflow-wrap: anywhere; }
+.damage-dashboard .node-wallet-damage-amount span { color: var(--ws-accent); font-size: 14px; font-weight: 650; }
+.damage-dashboard .node-wallet-damage small,
+.damage-dashboard #node-wallet-damage-identity > span { color: var(--ws-muted); font-size: 12px; }
+.damage-dashboard #node-wallet-damage-identity code {
+  display: block; margin: 4px 0 6px; font-size: 12px; overflow-wrap: anywhere; user-select: all;
+}
+.damage-dashboard #node-wallet-damage-identity button { min-height: 28px; padding: 2px 8px; font-size: 12px; }
+@media (max-width: 900px) {
+  .damage-dashboard .node-wallet-damage { grid-template-columns: minmax(0, 1fr) auto; }
+  .damage-dashboard #node-wallet-damage-identity { grid-column: 1 / -1; }
+  .damage-dashboard #node-wallet-damage-refresh { grid-column: 2; grid-row: 1; align-self: start; }
+}
+
 .damage-dashboard .node-wallet-notice {
   margin: -4px 0 16px;
   padding: 12px 14px;

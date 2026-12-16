@@ -8,6 +8,7 @@ const state = {
   paymentReview: null,
   withdrawalReview: null,
   summaryPromise: null,
+  damageRequest: null,
   activityPromise: null
 };
 
@@ -52,6 +53,15 @@ export function formatSats(value, { unknown = "Unknown" } = {}) {
 export function formatMsatAsSats(value, options = {}) {
   const msat = valueOfAmount(value);
   return msat === null ? (options.unknown || "Unknown") : formatSats(msat / 1000, options);
+}
+
+// The wallet API returns raw AEX-9 units as a string to preserve every digit.
+export function formatDamage(raw, decimals) {
+  if (decimals !== 8 || typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+  const digits = raw.padStart(decimals + 1, "0");
+  const whole = BigInt(digits.slice(0, -decimals)).toLocaleString("en-US");
+  const fraction = digits.slice(-decimals).replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : whole;
 }
 
 export function statusTone(walletState) {
@@ -246,7 +256,7 @@ function renderSummary(summary) {
 
   const warnings = summary.warnings || [];
   if (walletState === "ready") {
-    setNotice("Core Lightning is ready. Balances and send controls reflect the snapshot timestamp shown above.", "good");
+    setNotice("Core Lightning is ready.", "good");
   } else if (walletState === "degraded") {
     setNotice(walletHealthNotice(summary), "warn");
   } else if (walletState === "syncing") {
@@ -286,6 +296,46 @@ function renderSourceHealth() {
     const info = sourceDiagnostic(name, source);
     return `<article class="node-wallet-source-card" data-ok="${ok}"><strong>${escapeHtml(info.title)}</strong><span>${escapeHtml(info.detail)}</span>${info.action ? `<details><summary>Impact and remedy</summary><p>${escapeHtml(info.action)}</p></details>` : ''}</article>`;
   }).join("");
+}
+
+function renderNodeDamage(label, snapshot = null) {
+  const amount = snapshot?.ok === true ? formatDamage(snapshot.balance_base_units, snapshot.decimals) : null;
+  text("node-wallet-damage-value", amount ?? label);
+  byId("node-wallet-damage-unit").hidden = amount === null;
+  const account = snapshot?.account;
+  const showAccount = typeof account === "string" && account.startsWith("ak_");
+  text("node-wallet-damage-address", showAccount ? account : "");
+  byId("node-wallet-damage-identity").hidden = !showAccount;
+  const observed = amount !== null && snapshot?.observed_at;
+  byId("node-wallet-damage-observation").hidden = !observed;
+  const time = byId("node-wallet-damage-observed");
+  time.dateTime = observed || "";
+  time.textContent = observed ? timestamp(observed) : "";
+}
+
+async function loadNodeDamage() {
+  if (state.damageRequest || !byId("node-wallet-damage-value")) return;
+  const request = fetchJson(`${API_BASE}/damage`);
+  state.damageRequest = request;
+  const button = byId("node-wallet-damage-refresh");
+  button.disabled = true;
+  renderNodeDamage("Loading…");
+  try {
+    const snapshot = await request;
+    if (state.damageRequest === request) renderNodeDamage("Unavailable", snapshot);
+  } catch (error) {
+    if (state.damageRequest === request) renderNodeDamage("Unavailable", error.data);
+  } finally {
+    if (state.damageRequest === request) {
+      state.damageRequest = null;
+      button.disabled = false;
+    }
+  }
+}
+
+function refreshWallet() {
+  loadNodeDamage();
+  loadSummary().catch(() => {});
 }
 
 async function loadSummary({ force = false } = {}) {
@@ -799,7 +849,8 @@ function bindTabs() {
 }
 
 function bindEvents() {
-  byId("node-wallet-refresh")?.addEventListener("click", () => loadSummary({ force: true }).catch(() => {}));
+  byId("node-wallet-refresh")?.addEventListener("click", refreshWallet);
+  byId("node-wallet-damage-refresh")?.addEventListener("click", loadNodeDamage);
   byId("node-wallet-invoice-form")?.addEventListener("submit", submitInvoice);
   byId("node-wallet-address-form")?.addEventListener("submit", submitAddress);
   byId("node-wallet-decode-form")?.addEventListener("submit", decodePayment);
@@ -860,14 +911,21 @@ export function initNodeWallet() {
   bindTabs();
   bindEvents();
   document.addEventListener("damage:wallet-tab", (event) => selectWalletTab(event.detail?.tab, {focus: false}));
-  document.addEventListener("damage:walletrefresh", () => loadSummary().catch(() => {}));
+  document.addEventListener("damage:walletrefresh", refreshWallet);
+  document.addEventListener("auth:changed", (event) => {
+    if (!byId("node-wallet-damage-value")) return;
+    state.damageRequest = null;
+    renderNodeDamage("Unavailable");
+    byId("node-wallet-damage-refresh").disabled = false;
+    if (event.detail?.authenticated !== false && panelIsVisible()) loadNodeDamage();
+  });
   selectWalletTab(window.__damageWalletTab || "overview", {focus: false});
   delete window.__damageWalletTab;
   renderReceiptJson();
   document.addEventListener("damage:panelchange", (event) => {
-    if (event.detail?.id === "node-wallet-admin-tab") loadSummary().catch(() => {});
+    if (event.detail?.id === "node-wallet-admin-tab") refreshWallet();
   });
-  if (panelIsVisible() || window.location.hash === "#node-wallet-admin-tab") loadSummary().catch(() => {});
+  if (panelIsVisible() || window.location.hash === "#node-wallet-admin-tab") refreshWallet();
   return true;
 }
 
