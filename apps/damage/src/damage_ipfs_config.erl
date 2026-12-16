@@ -90,6 +90,7 @@ normalize(Opts) when is_map(Opts) ->
         {reconcile_batch, 32},
         {max_peers, 128},
         {loop_timeout_ms, 120000},
+        {sudarfs, []},
         {headers, []}
     ],
     C = maps:merge(maps:from_list(Defaults), Opts),
@@ -170,10 +171,35 @@ normalize(Opts) when is_map(Opts) ->
         ipfs_api => Api,
         data_dir => DataDir,
         kubo_repo => KuboRepo,
-        kubo_binary => text(maps:get(kubo_binary, C))
+        kubo_binary => text(maps:get(kubo_binary, C)),
+        sudarfs => sudarfs_options(maps:get(sudarfs, C), DataDir)
     };
 normalize(_) ->
     error({invalid_ipfs_config, expected_key_value_tuples}).
+
+%% The tracker receives its own options and journal directory. Its module
+%% validates commitment/indexing limits; this boundary validates the switch
+%% even when disabled. Match the outer proplist's first-occurrence semantics.
+sudarfs_options(Opts, DataDir) when is_list(Opts) ->
+    case lists:all(fun({K, _}) when is_atom(K) -> true; (_) -> false end, Opts) of
+        true -> sudarfs_options(maps:from_list(lists:reverse(Opts)), DataDir);
+        false -> error({invalid_ipfs_config, sudarfs})
+    end;
+sudarfs_options(Opts, DataDir) when is_map(Opts) ->
+    Defaults = #{
+        enabled => true,
+        data_dir => filename:join(DataDir, "sudarfs"),
+        buffer_limit => 100,
+        commit_interval_ms => 60000,
+        max_entries => 100000
+    },
+    C = maps:merge(Defaults, Opts),
+    case is_boolean(maps:get(enabled, C)) of
+        true -> C#{data_dir => damage_config:normalize_path(maps:get(data_dir, C))};
+        false -> error({invalid_ipfs_config, {sudarfs, enabled}})
+    end;
+sudarfs_options(_, _) ->
+    error({invalid_ipfs_config, sudarfs}).
 
 call(Name, Request, Timeout) ->
     try gen_server:call(Name, Request, Timeout) of

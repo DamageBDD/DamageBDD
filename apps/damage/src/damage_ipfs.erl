@@ -15,6 +15,9 @@
 -export([
     pin/1,
     add/1,
+    add/2,
+    %% Internal transport bypass for SudarFS. Never use it for a receipt.
+    add_raw/1,
     get/1, get/2,
     cat/1,
     cat_binary/1,
@@ -72,10 +75,42 @@ code_change(_, C, _) -> {ok, C}.
 %% Immediate legacy API: response shapes remain owned by the ipfs dependency.
 %% Use pin_async/1 to register durable desired state for retry/reconciliation.
 pin(Hashes) -> request({pin, Hashes}).
-add({data, _, _} = What) -> request({add, What});
-add({file, _} = What) -> request({add, What});
-add({directory, _} = What) -> request({add, What});
-add(_) -> {error, invalid_add_request}.
+
+%% Keep the legacy upload result byte-for-byte/term-for-term compatible.
+%% Tracking is best effort here: a successful add is NOT a SudarFS receipt.
+%% Observation happens after the bounded upload worker has finished, so it
+%% cannot consume the client slot while waiting on retention or the journal.
+add(What) ->
+    Result = add_raw(What),
+    observe_add(What, Result),
+    Result.
+
+%% Strict receipt API. If upload succeeds but recording fails, retain its
+%% result in the error: callers must not mistake partial success for an
+%% upload that never happened. Reject non-map metadata before any upload.
+add(What, Meta) when is_map(Meta) ->
+    case add_raw(What) of
+        {ok, _} = Result ->
+            case record_add(What, Result, Meta) of
+                {ok, Receipt} -> {ok, Receipt};
+                {error, Reason} ->
+                    {error, {sudarfs_record_failed, #{
+                        reason => Reason,
+                        upload_result => Result
+                    }}}
+            end;
+        Error -> Error
+    end;
+add(_, _) ->
+    {error, invalid_metadata}.
+
+%% INTERNAL: the existing transport, without a second tracking pass.
+%% sudarfs:put/3 uses this outside its gen_server before record_add/4.
+add_raw({data, _, _} = What) -> request({add, What});
+add_raw({file, _} = What) -> request({add, What});
+add_raw({directory, _} = What) -> request({add, What});
+add_raw(_) -> {error, invalid_add_request}.
+
 ls(Cid) -> request({ls, Cid}).
 get(Cid) -> cat_binary(Cid).
 get(Cid, Path) -> fetch_request({get, Cid, Path}).
@@ -97,9 +132,94 @@ status() ->
         pinner => damage_ipfs_pinner:status(),
         reconciler => damage_ipfs_reconciler:status(),
         health => damage_ipfs_health:status(),
-        peers => damage_ipfs_peers:status()
+        peers => damage_ipfs_peers:status(),
+        sudarfs => sudarfs_status()
     }.
 test() -> status().
+
+observe_add(What, {ok, _} = Result) ->
+    Observation = safe_sudarfs(fun() ->
+        case sudarfs_target() of
+            disabled -> ok;
+            unmanaged -> ok;
+            Target -> record_add(Target, What, Result, #{})
+        end
+    end),
+    case Observation of
+        {error, Reason} ->
+            %% Never log the input, filenames, metadata or raw reply.
+            %% Detailed partial-success evidence belongs to add/2.
+            logger:warning(
+                "IPFS upload succeeded but SudarFS recording failed; "
+                "no durable receipt was acknowledged (reason=~p)",
+                [sudarfs_error_class(Reason)]
+            );
+        _ -> ok
+    end;
+observe_add(_, _) ->
+    ok.
+
+record_add(What, Result, Meta) ->
+    safe_sudarfs(fun() -> record_add(sudarfs_target(), What, Result, Meta) end).
+
+record_add({ok, Pid}, What, Result, Meta) ->
+    case safe_sudarfs(fun() -> sudarfs:record_add(Pid, What, Result, Meta) end) of
+        {ok, Receipt} when is_map(Receipt) -> {ok, Receipt};
+        {error, _} = Error -> Error;
+        _ -> {error, invalid_sudarfs_response}
+    end;
+record_add(disabled, _, _, _) ->
+    {error, disabled};
+record_add(unmanaged, _, _, _) ->
+    {error, not_started};
+record_add({error, _} = Error, _, _, _) ->
+    Error.
+
+%% Consult the live subtree's immutable flag, not mutable application env.
+%% Manually started legacy clients may have no supervisor or tracker at all.
+sudarfs_target() ->
+    case damage_ipfs_sup:sudarfs_enabled() of
+        false -> disabled;
+        Enabled ->
+            case whereis(sudarfs) of
+                Pid when is_pid(Pid) -> {ok, Pid};
+                undefined when Enabled =:= true -> {error, not_started};
+                undefined -> unmanaged
+            end
+    end.
+
+sudarfs_status() ->
+    safe_sudarfs(fun() ->
+        case sudarfs_target() of
+            {ok, Pid} -> sudarfs:state(Pid);
+            disabled -> #{enabled => false, status => disabled};
+            unmanaged -> {error, not_started};
+            {error, _} = Error -> Error
+        end
+    end).
+
+safe_sudarfs(Fun) ->
+    try Fun() of
+        Result -> Result
+    catch
+        exit:{noproc, _} -> {error, not_started};
+        exit:{timeout, _} -> {error, timeout};
+        exit:{normal, _} -> {error, unavailable};
+        exit:{shutdown, _} -> {error, unavailable};
+        Class:Reason -> {error, {sudarfs_exception, Class, Reason}}
+    end.
+
+sudarfs_error_class({partial_success, #{reason := Reason}}) ->
+    sudarfs_error_class(Reason);
+sudarfs_error_class(Reason) when is_atom(Reason) ->
+    Reason;
+sudarfs_error_class(Reason) when is_tuple(Reason), tuple_size(Reason) > 0 ->
+    case element(1, Reason) of
+        Tag when is_atom(Tag) -> Tag;
+        _ -> unknown
+    end;
+sudarfs_error_class(_) ->
+    unknown.
 
 request(R) ->
     case whereis(damage_ipfs_client) of

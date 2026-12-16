@@ -585,6 +585,15 @@
             {peer_interval_ms, 30000},
             {backend, damage_ipfs_backend},
             {data_dir, "~/.local/state/damage/runtime/ipfs"},
+            %% SudarFS keeps durable upload receipts and local manifests.
+            %% Its journal defaults to the IPFS data_dir plus /sudarfs.
+            {sudarfs, [
+                {enabled, true},
+                {buffer_limit, 100},
+                {commit_interval_ms, 60000},
+                {max_entries, 100000},
+                {max_journal_bytes, 268435456}
+            ]},
             {request_timeout_ms, 50000},
             {connect_timeout_ms, 5000},
             {http_timeout_ms, 15000},
