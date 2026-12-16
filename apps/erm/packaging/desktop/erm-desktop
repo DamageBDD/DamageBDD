@@ -3,6 +3,12 @@
 set -eu
 case "${1:-}" in
     greeter|session|xsession|panel|check|check-release) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
+    menu)
+        [ "$#" -eq 2 ] || exit 64
+        case "$2" in
+            apps|passmenu|passcopy|clipmenu|windows|tabs|session|dmenu|index) role=menu ;;
+            *) exit 64 ;;
+        esac ;;
     switch-user)
         [ "$#" -le 2 ] || exit 64
         if [ "$#" -eq 2 ]; then
@@ -11,7 +17,7 @@ case "${1:-}" in
         fi
         role=switch-user ;;
     switch-targets) [ "$#" -eq 1 ] || exit 64; role=switch-targets ;;
-    *) echo 'usage: erm-desktop {greeter|session|xsession|panel|check|check-release|switch-targets|switch-user [SESSION]}' >&2; exit 64 ;;
+    *) echo 'usage: erm-desktop {greeter|session|xsession|panel|menu MODE|check|check-release|switch-targets|switch-user [SESSION]}' >&2; exit 64 ;;
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
@@ -77,7 +83,13 @@ PROGNAME=erl
 ERM_DESKTOP_RELEASE=$root
 ERL_EPMD_ADDRESS=127.0.0.1
 export ROOTDIR BINDIR EMU PROGNAME ERM_DESKTOP_RELEASE ERL_EPMD_ADDRESS
-PATH=$BINDIR:/usr/local/bin:/usr/bin:/bin
+if [ "$role" = menu ]; then
+    # The application catalog and TryExec checks need this login's PATH.
+    export ERM_MENU_DESKTOP_PATH=${PATH:-$HOME/.local/bin:$HOME/.bin:/usr/local/bin:/usr/bin:/bin}
+    PATH=$BINDIR:$ERM_MENU_DESKTOP_PATH
+else
+    PATH=$BINDIR:/usr/local/bin:/usr/bin:/bin
+fi
 if [ "$role" = session ] || [ "$role" = xsession ]; then
     PATH=$HOME/.local/bin:$HOME/.bin:/usr/local/bin:/usr/bin:/bin
     # Restore this session path after erlexec has prepended its ERTS directory.
@@ -105,6 +117,10 @@ ulimit -c 0
 ERL_CRASH_DUMP=/dev/null
 export ERL_CRASH_DUMP
 case "$role" in
+    menu)
+        exec "$BINDIR/erlexec" +S 2:2 +A 1 -boot "$rel/desktop_clean" \
+            -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
+            -mode interactive -pa "$root"/lib/*/ebin -noshell -s erm_menu main -extra "$2" ;;
     panel)
         exec "$BINDIR/erlexec" +S 2:2 +A 1 -boot "$rel/desktop_clean" \
             -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \

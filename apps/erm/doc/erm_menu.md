@@ -1,0 +1,130 @@
+# ERM menu
+
+ERM uses one GTKGS picker for applications, windows, browser tabs, passwords,
+clipboard history and session actions. The Erlang model ranks matches and maps
+every visible row to its original value. Duplicate titles remain independent.
+The [HLWM controls](../priv/herbstluftwm/README.erm.md#erm-picker) work without
+Rofi, dmenu or the passmenu executable.
+
+## Run it
+
+In a full DamageBDD checkout with the default profile, run the following
+from the repository root in an X11 session.
+
+```sh
+rebar3 compile
+apps/erm/priv/herbstluftwm/bin/erm-menu apps
+```
+
+The existing native GTKGS renderer must be available in the built ERM
+application. If it needs rebuilding, run `make -C apps/erm/c_src/gtknode4`
+before compiling. No renderer source or protocol change is needed.
+
+For a packaged desktop, build and deploy the updated ERM user release
+through the normal installer. The build entry is
+`apps/erm/packaging/userspace/build.sh release`. The installed launcher is
+`/opt/erm-user/bin/erm-menu`. A checkout build does not update an installed
+release. Reload with `herbstclient reload` once the active WM theme points to
+the new files. The picker uses a private short-lived GTKGS runtime and can
+open even while the main ERM service is restarting.
+
+```sh
+menu=/opt/erm-user/bin/erm-menu
+"$menu" apps
+"$menu" clipmenu
+"$menu" passmenu
+printf '%s\n' London Sydney Kochi | "$menu" dmenu
+printf '%s\n' identical identical | "$menu" index
+```
+
+In `dmenu` mode stdout contains the original selected UTF-8 line. In
+`index` mode it contains the zero-based source index. Both accept up to
+50,000 newline-delimited rows and 32 MiB of input. Empty input shows an
+empty state. Only supplied choices are accepted. Success exits 0,
+cancellation exits 1 and an unavailable picker exits 69.
+
+Use `bin/window-index menu` or `bin/window-index menu --browser-only` in
+the theme directory for the live window and tab lists. The index passes
+the labels, hidden search metadata and urgency to the picker. It resolves
+the returned index against the same snapshot and revalidates the tab
+before activation. Session actions go through `bin/session-menu`, with
+Cancel first and xmessage or xterm available for recovery.
+
+## Reuse from Erlang
+
+Use an existing GTKGS renderer on the same X11 display. `pick/2` waits for
+a choice. `open/2` returns immediately and sends the result to the caller.
+
+```erlang
+Rows = [#{label => <<"Reports">>, detail => <<"DamageBDD">>,
+          icon => <<"folder-symbolic">>, keywords => <<"runs checks">>,
+          value => {open, reports}},
+        #{label => <<"Schedules">>, value => {open, schedules}}],
+Opts = #{title => <<"Workspace">>, prompt => <<"Find a tool">>,
+         action => <<"Open">>, rank => true, touch => false},
+Ref = erm_menu:open(Rows, Opts),
+receive
+    {erm_menu, Ref, {ok, Choice}} -> Choice;
+    {erm_menu, Ref, cancel} -> cancel;
+    {erm_menu, Ref, {error, Reason}} -> {error, Reason}
+end.
+```
+
+A binary row uses itself as both label and value. A map requires a UTF-8
+`label` and any opaque `value`. Optional fields are `detail`, `keywords`,
+`icon` (a GTK theme name) and `urgent`. The caller handles the returned
+value after the window closes. Keep secrets out of labels, keywords and
+queries. The menu closes when its owner exits. A concurrent invocation
+returns `cancel` if a picker is already active on that screen.
+
+An empty query preserves the input order. Each search word must match.
+Case folding and NFC normalization cover Unicode. Ranking prefers exact
+names and prefixes, then substrings, additional metadata and ordered
+abbreviations. Set `rank => false` to keep recency order during filtering.
+The view keeps one page of row widgets and reuses them between queries.
+Edit `priv/menu.css` to change the appearance. Set `ERM_MENU_TOUCH=1` for
+larger standalone controls. HLWM supplies its own touch setting.
+
+## Providers
+
+* **Applications** read XDG application directories and bundled ERM desktop
+  files. A user override can hide a system entry. The picker checks that the
+  selected file is unchanged and calls `gio launch` with its path. GIO
+  handles desktop entry execution and terminal preferences.
+* **Passwords** use `PASSWORD_STORE_DIR` or `~/.password-store`. The picker
+  lists entry names only and skips hidden paths and symlink children. On
+  acceptance it closes, checks the original X11 input window, decrypts
+  through `pass show`, checks focus again and sends the first line to
+  `xdotool` on stdin. It never presses Return. Some clients reject
+  targeted X11 input. The focus check identifies a window and cannot
+  identify an individual field inside a browser. The optional unbound
+  `passcopy` mode uses `pass show -c`. Clipboard managers may retain
+  copied secrets even after the clipboard is cleared.
+* **Clipboard** reads the current user's private `clipmenu.6.$USER`
+  directory under `CM_DIR`, `XDG_RUNTIME_DIR`, `TMPDIR` or `/tmp`, in that
+  order. It shows up to 1,000 recent text previews from a bounded index.
+  It rechecks the selection and gives the full file to `xclip` for
+  CLIPBOARD, preserving newlines and leaving PRIMARY alone. If there is
+  no v6 cache, an existing CopyQ server can supply up to 100 text items.
+  The picker never starts a second history collector.
+
+All filtering, selection, X11 navigation and GTKGS widgets live in Erlang.
+The desktop keeps its existing session and window-index helpers. Fixed
+file-descriptor redirection lets external programs detach or receive EOF.
+Query text, passwords and clipboard contents are never shell programs.
+The standalone picker disables GTKGS event history and ERM file logging.
+
+## Verify
+
+```sh
+apps/erm/test/menu_isolated/run.escript
+apps/erm/test/panel_otp/run.escript
+python3 -B apps/erm/test/herbst_isolated/test_menu.py
+python3 -B apps/erm/test/session_actions_isolated/test_session_menu.py
+python3 -B apps/erm/test/desktop_isolated/test_packaging.py
+ERM_MENU_TEST_X11=1 python3 -B apps/erm/test/herbst_isolated/test_menu_x11.py
+```
+
+The last test needs the default-profile build, Xvfb, xvfb-run, xauth,
+herbstluftwm, xmessage, xdotool and xclip. It uses a disposable desktop,
+a temporary home, synthetic password names and a private clipboard cache.

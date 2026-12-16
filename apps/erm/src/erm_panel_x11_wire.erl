@@ -116,12 +116,13 @@ cookie(_,_,_) -> error(invalid_xauthority).
 
 padded(B) -> [B, <<0:(((-byte_size(B)) band 3)*8)>>].
 
-setup(<<_:32,Base:32/native,Mask:32/native,_:32,Vendor:16/native,_:16,Roots,Formats,_:80,Data/binary>>, N)
+setup(<<_:32,Base:32/native,Mask:32/native,_:32,Vendor:16/native,_:16,
+        Roots,Formats,_:32,Min,Max,_:32,Data/binary>>, N)
   when N < Roots ->
     Skip = ((Vendor + 3) band -4) + Formats*8,
     <<_:Skip/binary,Root/binary>> = Data,
     {Id,Visual} = root(Root,N),
-    #{root=>Id,visual=>Visual,base=>Base,mask=>Mask,screen=>N};
+    #{root=>Id,visual=>Visual,base=>Base,mask=>Mask,screen=>N,keycodes=>{Min,Max}};
 setup(_,_) -> error(no_such_x11_screen).
 
 root(<<Id:32/native,_:224,Visual:32/native,_:24,Depths,Data/binary>>, N) ->
@@ -181,12 +182,16 @@ opcode(get_property) -> 20;
 opcode(set_selection_owner) -> 22;
 opcode(get_selection_owner) -> 23;
 opcode(send_event) -> 25;
+opcode(grab_button) -> 28;
+opcode(ungrab_keyboard) -> 32;
+opcode(grab_key) -> 33;
 opcode(grab_server) -> 36;
 opcode(ungrab_server) -> 37;
 opcode(query_pointer) -> 38;
 opcode(set_input_focus) -> 42;
 opcode(get_input_focus) -> 43;
 opcode(query_extension) -> 98;
+opcode(get_keyboard_mapping) -> 101;
 opcode(N) when is_integer(N) -> N.
 
 send(#{socket:=Socket,seq:=Seq}, Request, Arg, Body) ->

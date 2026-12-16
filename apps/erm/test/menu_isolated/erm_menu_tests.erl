@@ -1,0 +1,95 @@
+-module(erm_menu_tests).
+-include_lib("eunit/include/eunit.hrl").
+-import(erm_menu_model,[new/3,query/2,move/2,page/1,info/1,choose/2,selection/1]).
+
+ranking_test() ->
+    Items = [<<"File Manager">>,<<"Mail client">>,<<"Web Mail">>,<<"Mail">>,
+             #{label=><<"Contacts">>,keywords=><<"mail">>,value=>contacts}],
+    S = new(Items,8,true),
+    ?assertEqual([4,2,3,5],ids(query(S,<<"MAIL">>))),
+    ?assertEqual([2,3,4,5],ids(query(new(Items,8,false),<<"mail">>))),
+    ?assertEqual([1],ids(query(S,<<"flmgr">>))),
+    ?assertEqual([3],ids(query(S,<<"mail web">>))),
+    ?assertEqual([1,2,3,4,5],ids(query(S,<<"  ">>))).
+
+ids(S) -> [Id || {Id,_,_} <- page(S)].
+
+unicode_and_data_test() ->
+    Rows = [#{value=>make_ref(),label=><<"Cafe",16#301/utf8>>,keywords=><<"account">>},
+            #{value=>{id,7},label=><<"Café"/utf8>>,detail=><<"Office">>}],
+    S = query(new(Rows,4,true),<<"CAFÉ"/utf8>>),
+    ?assertEqual([1,2],ids(S)),
+    ?assertEqual({ok,{id,7}},selection(move(S,next))),
+    ?assertEqual({ok,{id,7}},selection(query(S,<<"office café"/utf8>>))),
+    [{_,_,Preview}|_] = page(S),
+    ?assertNot(maps:is_key(value,Preview)),
+    ?assertNot(maps:is_key(keywords,Preview)).
+
+navigation_test() ->
+    S = new([integer_to_binary(N) || N <- lists:seq(1,20)],8,true),
+    ?assertEqual({1,20,20},info(S)),
+    ?assertEqual([17,18,19,20],ids(move(S,previous))),
+    ?assertEqual(none,choose(S,9)),
+    ?assertEqual({ok,<<"1">>},selection(move(move(S,previous),next))),
+    P = move(move(S,page_down),page_down),
+    ?assertEqual({ok,<<"17">>},selection(P)),
+    ?assertEqual({ok,<<"9">>},selection(move(P,page_up))),
+    ?assertEqual(none,choose(query(S,<<"11">>),1)),
+    ?assertEqual({ok,<<"11">>},selection(query(S,<<"11">>))).
+
+empty_test() ->
+    lists:foreach(fun(S) ->
+        ?assertEqual(none,selection(move(S,next))),
+        ?assertEqual([],page(S)),
+        ?assertEqual(none,choose(S,1))
+    end,[new([],3,true),query(new([<<"old">>],3,false),<<"new">>)]).
+
+stdin_test() ->
+    Text = <<"one\r\n\ntwo\ntwo\n">>,
+    Rows = erm_menu:parse("index",Text),
+    ?assertEqual([<<"one">>,<<>>,<<"two">>,<<"two">>],[L || #{label:=L} <- Rows]),
+    ?assertEqual({ok,<<"3">>},selection(move(query(new(Rows,4,true),<<"two">>),next))),
+    ?assertEqual({ok,<<"  α β  "/utf8>>},selection(new(erm_menu:parse("dmenu",<<"  α β  "/utf8>>),4,true))),
+    ?assertEqual([],erm_menu:parse("tabs",<<>>)).
+
+browser_metadata_test() ->
+    Text = <<"[web] Browser — Docs"/utf8,0,"meta",31,"hidden words",31,"urgent",31,"true\n",
+             "[web] Browser — Docs"/utf8,0,"meta",31,"second\n">>,
+    S = new(erm_menu:parse("windows",Text),6,false),
+    ?assertMatch([{1,_,#{label:= <<"[web] Browser">>,urgent:=true,detail:= <<"Docs">>}}],
+                 page(query(S,<<"hidden">>))),
+    ?assertEqual({ok,<<"1">>},selection(query(S,<<"second">>))).
+
+accept_before_paint_test() ->
+    {V,M} = fixture(),
+    self() ! {gtkgs,input,keypress,query,['Return',<<"second">>]},
+    ?assertEqual({ok,<<"second">>},run(V,M)).
+
+cancel_and_stale_test() ->
+    {V,M} = fixture(),
+    self() ! {gtkgs,input,keypress,query,['Return',<<"no match">>]},
+    self() ! {gtkgs,button,click,{choose,1},[]},
+    self() ! {gtkgs,window,keypress,[],[escape,<<>>]},
+    ?assertEqual(cancel,run(V,M)),
+    self() ! {gtkgs,window,destroy,[],[]},
+    ?assertEqual(cancel,run(V,M)).
+
+fixture() -> {#{window=>window,entry=>input},new([<<"first">>,<<"second">>],4,true)}.
+run(V,M) -> erm_menu:loop(V,M,#{socket=>socket},{make_ref(),make_ref()},true).
+
+focus_test() ->
+    ?assertEqual(ignore,erm_menu_x11:event(#{},<<10,3,0:48,1,0:184>>)),
+    ?assertEqual(ignore,erm_menu_x11:event(#{},<<10,2,0:48,0,0:184>>)),
+    ?assertEqual(cancel,erm_menu_x11:event(#{},<<10,3,0:48,0,0:184>>)),
+    ?assertEqual(cancel,erm_menu_x11:event(#{},<<29,0:248>>)).
+
+layout_test() ->
+    {Width,Rows,_} = erm_menu_view:layout(360,600,true),
+    ?assert(Width<360 andalso Rows>=1),
+    ?assertMatch({_,7,"em_touch"},erm_menu_view:layout(1920,1080,true)).
+
+output_limits_test() ->
+    ?assertEqual({ok,<<"\n  hi  \n">>},erm_menu_exec:run("printf",["\n  hi  \n"],1000,40)),
+    ?assertEqual({error,too_large},erm_menu_exec:run("printf",["abc"],1000,2)),
+    ?assertEqual({error,not_found},erm_menu_exec:run("/nonexistent/erm-test",[],1000,10)),
+    ?assertEqual({error,timeout},erm_menu_exec:run("sleep",["2"],10,4)).

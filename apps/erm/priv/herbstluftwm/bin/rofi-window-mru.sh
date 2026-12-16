@@ -8,7 +8,7 @@ remember_window() {
     local wid="$1" class
     [[ "$wid" =~ ^0x[0-9a-fA-F]+$ && "$wid" != 0x0 ]] || return 0
     class=$(hc get_attr "clients.$wid.class" 2>/dev/null) || return 0
-    [[ "${class,,}" != rofi ]] || return 0
+    [[ "${class,,}" != rofi && "${class,,}" != erm_menu ]] || return 0
     # A single WM command keeps increments atomic, including menu startup.
     hc chain \
         , try new_attr uint clients.my_rofi_mru_counter 0 \
@@ -50,7 +50,7 @@ if [[ "${1:-}" == --watch ]]; then
     exit 0
 fi
 
-# Include the current window even if focus changed just before opening Rofi.
+# Include the current window even if focus changed just before opening the picker.
 current=$(hc get_attr clients.focus.winid 2>/dev/null)
 remember_window "$current"
 
@@ -61,7 +61,7 @@ window_rows() {
         wid=${object#clients.}
         [[ "$wid" =~ ^0x[0-9a-fA-F]+$ ]] || continue
         class=$(hc get_attr "$object.class" 2>/dev/null) || continue
-        [[ "${class,,}" != rofi ]] || continue
+        [[ "${class,,}" != rofi && "${class,,}" != erm_menu ]] || continue
         rank=$(hc get_attr "$object.my_rofi_mru" 2>/dev/null) || rank=0
         tag=$(hc get_attr "$object.tag" 2>/dev/null) || continue
         title=$(hc get_attr "$object.title" 2>/dev/null) || continue
@@ -80,10 +80,8 @@ mapfile -t rows < <(window_rows | LC_ALL=C sort -s -t $'\t' -k1,1nr -k2,2nr | cu
 (( ${#rows[@]} )) || exit 0
 
 # Return an index into this exact snapshot; identical titles remain distinct.
-# -no-sort preserves recency while filtering. Escape never switches windows.
-selection=$(printf '%s\n' "${rows[@]}" | rofi -dmenu -i -no-sort \
-    -no-custom -no-markup-rows -format i -display-columns 2 \
-    -p Windows -font "${1:-Noto Sans 14}") || exit 0
+# Keep the XIDs local and send only the printable labels to GTKGS.
+selection=$(printf '%s\n' "${rows[@]#*$'\t'}" | "$(dirname -- "$0")/erm-menu" index) || exit 0
 [[ "$selection" =~ ^[0-9]+$ ]] || exit 0
 (( selection < ${#rows[@]} )) || exit 0
 wid=${rows[selection]%%$'\t'*}

@@ -3,7 +3,7 @@
 -module(erm_panel_x11).
 -behaviour(gen_server).
 
--export([start_link/0, subscribe/0, screen/0, pointer/0, buttons/0, find_window/1,
+-export([start_link/0, subscribe/0, screen/0, pointer/0, buttons/0, find_window/1, find_window/2,
          dock/3, overlay/2, move_resize/2, focus/1, unfocus/1, tray/3, tray/4, detach/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -ifdef(TEST).
@@ -90,10 +90,8 @@ handle_call(pointer,_,S=#state{c=C,root=Root}) ->
     <<_:128,X:16/signed-native,Y:16/signed-native,_:32,Mask:16/native,_/binary>> =
         ask(C,query_pointer,0,<<Root:32/native>>),
     {reply,{X,Y,Mask},S};
-handle_call({find,Instance},_,S=#state{c=C,root=Root}) ->
-    <<_:256,Children/binary>> = ask(C,query_tree,0,<<Root:32/native>>),
-    Xids = lists:reverse([Id || <<Id:32/native>> <= Children]),
-    {reply,find_instance(C,Xids,Instance),S};
+handle_call({find,Instance},_,S=#state{c=C}) ->
+    {reply,find_window(C,Instance),S};
 handle_call({place,Id,Rect,Mode},_,S=#state{c=C,windows=Windows}) ->
     case valid_rect(Rect) andalso valid_id(Id,S) of
         true ->
@@ -191,6 +189,12 @@ valid_rect(_) -> false.
 valid_id(Id,#state{root=Root,instance=Instance,owner=Owner}) ->
     is_integer(Id) andalso Id > 0 andalso Id < 16#20000000 andalso
         Id =/= Root andalso Id =/= Instance andalso Id =/= Owner.
+
+%% Also used by short-lived GTKGS windows before the WM reparents them.
+find_window(#{root:=Root}=C,Instance) ->
+    <<_:256,Children/binary>> = ask(C,query_tree,0,<<Root:32/native>>),
+    Xids = lists:reverse([Id || <<Id:32/native>> <= Children]),
+    find_instance(C,Xids,Instance).
 
 find_instance(_,[],_) -> {error,not_found};
 find_instance(C,[Id|More],Instance) ->

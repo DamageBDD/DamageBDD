@@ -4,14 +4,16 @@
 -behaviour(supervisor).
 -behaviour(application).
 -export([start/2,stop/1]).
--export([start_link/1, init/1, boot/0]).
+-export([start_link/1, init/1, boot/0, renderer/1]).
 
 start(_Type,[]) -> boot().
 stop(_) -> ok.
 
 start_link(Mode) -> supervisor:start_link({local, ?MODULE}, ?MODULE, Mode).
 
-boot() ->
+boot() -> start_link(renderer(erm_panel)).
+
+renderer(Role) when Role =:= erm_panel; Role =:= erm_menu ->
     %% Only the dedicated, initially undistributed VM may configure its
     %% own loopback C-node connection. Never change a running ERM's cookie.
     nonode@nohost = node(),
@@ -20,8 +22,9 @@ boot() ->
     application:set_env(kernel, connect_all, false),
     {ok,_} = erm_dm_ops:run("epmd", ["-daemon","-address","127.0.0.1"], 5000),
     Suffix = os:getpid() ++ "@127.0.0.1",
-    Node = list_to_atom("erm_panel_" ++ Suffix),
-    Native = list_to_atom("erm_panel_ui_" ++ Suffix),
+    Prefix = atom_to_list(Role),
+    Node = list_to_atom(Prefix ++ "_" ++ Suffix),
+    Native = list_to_atom(Prefix ++ "_ui_" ++ Suffix),
     {ok,_} = net_kernel:start(Node, #{name_domain => longnames}),
     ok = net_kernel:allow([Native]),
     Cookie = binary:encode_hex(crypto:strong_rand_bytes(32)),
@@ -31,7 +34,7 @@ boot() ->
     Port = #{cnode_node => Native, use_erm_display => false,
              env => [{"GDK_BACKEND","x11"},{"GTK_CSD","0"},{"GDK_SCALE","1"},
                      {"GDK_DPI_SCALE","1"}]},
-    start_link(#{mode => local_cnode, port => Port}).
+    #{mode => local_cnode, port => Port}.
 
 init(Mode) ->
     Renderer = case Mode of

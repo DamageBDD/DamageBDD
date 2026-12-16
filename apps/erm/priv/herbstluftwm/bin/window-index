@@ -109,7 +109,7 @@ def snapshot(previous=None):
     windows = []
     for i, wid in enumerate(ids):
         attrs = dict(zip(fields, values[1 + i * len(fields):1 + (i + 1) * len(fields)]))
-        if not attrs["class"] or attrs["class"].casefold() == "rofi":
+        if not attrs["class"] or attrs["class"].casefold() in ("erm_menu", "rofi"):
             continue
         windows.append({"id": wid, **attrs, "rank": old.get(wid, {}).get("rank", 0)})
     if any(w["id"] == current for w in windows):
@@ -118,7 +118,7 @@ def snapshot(previous=None):
             if w["id"] == current and (previous_current != current or not w["rank"]):
                 w["rank"] = max([x["rank"] for x in windows] + [0]) + 1
     else:
-        # Rofi itself must never displace the actual last focused application.
+        # The picker must never displace the actual last focused application.
         current = previous.get("current", "")
     return {"version": 1, "updated": time.time(), "current": current, "windows": windows}
 
@@ -423,7 +423,7 @@ def entries_for(state, sessions, browser_only=False):
     return entries + tabs
 
 
-def rofi_rows(entries):
+def menu_rows(entries):
     rows = []
     for entry in entries:
         row = clean(entry["label"], 3000) + "\0meta\x1f" + clean(entry.get("meta", ""))
@@ -440,7 +440,7 @@ def activate(entry, root):
         hc("jumpto", entry["id"])
         return
     session = entry["session"]
-    # Revalidate after Rofi closes: a tab or browser may have disappeared.
+    # Revalidate after the picker closes: a tab or browser may have disappeared.
     latest = next((s for s in browser_sessions(root) if s["session"] == session), None)
     if not latest or not any(t.get("id") == entry["id"] and t.get("window_id") == entry["window_id"]
                              for t in latest["tabs"] if isinstance(t, dict)):
@@ -465,17 +465,15 @@ def activate(entry, root):
 def menu(args):
     root = runtime_dir()
     entries = entries_for(get_windows(root), browser_sessions(root), args.browser_only)
-    if not entries:
-        if args.browser_only:
-            subprocess.run(["rofi", "-e", "No connected browser tabs. Install/enable the bundled browser extension."], check=False)
+    result = subprocess.run([Path(__file__).resolve().with_name("erm-menu"),
+                             "tabs" if args.browser_only else "windows"],
+                            input=menu_rows(entries), encoding="utf-8", stdout=subprocess.PIPE)
+    if result.returncode == 1:
         return 0
-    result = subprocess.run(["rofi", "-dmenu", "-i", "-no-sort", "-no-custom", "-no-markup-rows",
-                             "-format", "i", "-p", "Tabs" if args.browser_only else "Windows + tabs",
-                             "-font", args.font], input=rofi_rows(entries), encoding="utf-8", capture_output=True)
     if result.returncode:
-        return 0
+        raise RuntimeError("Could not open the ERM picker")
     selected = result.stdout.strip()
-    if not selected.isascii() or not selected.isdecimal():
+    if not re.fullmatch(r"[0-9]{1,9}", selected):
         return 0
     index = int(selected)
     if index < len(entries):
@@ -499,7 +497,7 @@ def main():
         layout.add_argument(arg)
     for name in ("menu", "list"):
         command = commands.add_parser(name)
-        command.add_argument("--font", default="Noto Sans 14")
+        command.add_argument("--font", help=argparse.SUPPRESS)  # older user bindings
         command.add_argument("--browser-only", action="store_true")
     commands.add_parser("refresh", help="Request an asynchronous index refresh")
     args = parser.parse_args()

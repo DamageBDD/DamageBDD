@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Use the same release as this WM configuration, or the checkout's compiled
+# application. Leave stdin and stdout available for the line picker protocol.
+set -eu
+[[ $# == 1 ]] || exit 64
+case $1 in
+    apps|passmenu|passcopy|clipmenu|windows|tabs|session|dmenu|index) ;;
+    *) exit 64 ;;
+esac
+dir=$(dirname -- "$(readlink -f -- "$0")")
+release=${ERM_DESKTOP_RELEASE:-} ebin=
+if [[ -x $dir/erm-desktop ]]; then
+    exec "$dir/erm-desktop" menu "$1"
+fi
+if [[ -z $release ]]; then
+    case $dir in
+        */lib/erm-*/priv/herbstluftwm/bin)
+            release=${dir%/lib/erm-*/priv/herbstluftwm/bin} ;;
+        */apps/erm/priv/herbstluftwm/bin)
+            ebin=${dir%/apps/erm/priv/herbstluftwm/bin}/_build/default/lib/erm/ebin ;;
+        */lib/erm/priv/herbstluftwm/bin)
+            ebin=${dir%/priv/herbstluftwm/bin}/ebin ;;
+    esac
+    if [[ -n $ebin && -r $ebin/erm_menu.beam ]] && command -v erl >/dev/null; then
+        ulimit -c 0
+        export ERM_MENU_DESKTOP_PATH=$PATH
+        export ERL_CRASH_DUMP=/dev/null ERL_EPMD_ADDRESS=127.0.0.1
+        exec erl +S 2:2 +A 1 -boot no_dot_erlang -noshell -pa "$ebin" -s erm_menu main -extra "$1"
+    fi
+fi
+desktop=${release:-/opt/erm-user}/bin/erm-desktop
+if [[ ! -x $desktop ]]; then
+    printf 'ERM menu requires a built checkout or an installed desktop release.\n' >&2
+    exit 69
+fi
+exec "$desktop" menu "$1"

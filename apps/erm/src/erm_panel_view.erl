@@ -104,7 +104,7 @@ update(#{width:=W,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
         _ ->
             Limit = min(64,max(0,W div 18)),
             set(Title,[{label,clip(Name,Limit)},{tooltip,Name},
-                       {show,Limit>3 andalso Name=/= <<>>},{enable,os:find_executable("rofi")=/=false}])
+                       {show,Limit>3 andalso Name=/= <<>>}])
     end,
     Next#{monitor=>D}.
 

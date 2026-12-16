@@ -23,6 +23,7 @@ hc rule fixedsize floating=on floatplacement=center focus=on
 hc rule class~'(Onboard|onboard)' floating=on sticky=on focus=off floatplacement=bottomleft
 
 # Launchers.
+hc rule class=erm_menu floating=on floatplacement=center focus=on
 hc rule class~'(Rofi|rofi|jgmenu|Jgmenu|Xfce4-appfinder|xfce4-appfinder)' floating=on floatplacement=center focus=on
 
 # KDE portal dialogs.

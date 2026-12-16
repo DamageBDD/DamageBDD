@@ -52,8 +52,8 @@ Optional panels and desktop services start after readiness.
 
 Autostart never starts a second ERM process or invokes the legacy Python tmux
 workspace launcher. Reloading the WM reapplies configuration and publishes the
-same token without recreating workspaces. The X11, clipboard and window menu
-helpers retain their existing Python 3 implementation.
+same token without recreating workspaces. The existing Python window index and browser bridge supply the window
+and tab snapshot. ERM renders the picker in GTKGS.
 
 F1 shows a browser's current tag on the RandR primary monitor and focuses
 the browser window. With several browsers open, it prefers one on the
@@ -151,9 +151,9 @@ leave the X server's byte-order restriction and Xauthority file in place.
 
 | Control | Action |
 | --- | --- |
-| ERM | Open the terminal, installed ERM applications or session menu. Rofi adds an application picker. |
+| ERM | Open applications, clipboard history, passwords, a terminal or session actions. |
 | Workspace | Select a tag on its monitor. Mint indicates the current tag, blue another monitor and purple an urgent window. Small displays group tags in a menu. |
-| Window title | Hover for the full title. Click for the window picker if rofi is installed. |
+| Window title | Hover for the full title. Click to search windows and browser tabs. |
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |
 | Clock | Hover for a preview. Click or press Super+Ctrl+T to pin it. Search by city, region, abbreviation or offset, including `UTC+05:30`. Scroll to browse installed time zones. Escape or the close button dismisses it. |
 | Tray | Click to activate. StatusNotifier actions include right-click menus, middle-click and wheel input when supported. The arrow cycles through crowded pages. |
@@ -218,6 +218,28 @@ ERM_PANEL_TEST_SESSION=1 ERM_PANEL_TEST_GTK="$PWD/apps/erm/priv/bin/gtknode4" \
   apps/erm/test/panel_otp/run.escript
 ```
 
+## ERM picker
+
+The picker floats on the focused monitor. Super is the default modifier.
+Type to filter, use ↑/↓, Tab/Shift+Tab or the mouse wheel to navigate,
+and use Page Up/Down to skip a page. Press Enter or click an item to
+choose it. Escape, closing the window and switching focus cancel.
+
+| Shortcut | Action |
+| --- | --- |
+| Super+Delete or XF86HomePage | Search applications by name, description or keyword |
+| XF86Launch5 on touch | Open the application picker with larger controls |
+| Super+Escape | Find a recent window or connected browser tab |
+| Super+Ctrl+Escape | Search browser tabs only |
+| Super+Shift+P | Type the selected password into the original X11 window |
+| Super+Ctrl+V | Restore a history entry to CLIPBOARD |
+| Super+Shift+V | Type the current clipboard using the existing paste helper |
+
+Applications use GIO. Passwords require `pass` and `xdotool`. History
+uses the existing private clipmenud v6 cache and `xclip`, with a CopyQ
+fallback when no cache exists. See [the menu API and setup guide](../../doc/erm_menu.md)
+for storage paths, CLI examples, testing and security considerations.
+
 ## Switching users, restarting ERM and ending the session
 
 | Shortcut | Action |
@@ -238,8 +260,8 @@ logout: herbstluftwm exits and the ERM session host cleans up the graphical
 login, closes its remaining graphical applications and returns to the display
 manager. Save work first; managed tmux workspaces also end on logout. Escape
 or closing the prompt cancels.
-The menu uses rofi when installed, otherwise xmessage, otherwise the packaged
-xterm. It works while the ERM user runtime is unavailable. Concurrent triggers
+The menu uses the ERM picker. If the picker is unavailable, the session
+helper tries xmessage and then the packaged xterm. It works while the ERM user runtime is unavailable. Concurrent triggers
 open only one menu for the display/session.
 
 The installed command is `/opt/erm-user/bin/erm-session-menu`. From this asset

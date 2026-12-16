@@ -17,7 +17,7 @@ hc keybind F11 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh
 hc keybind F12 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" primary "$F12_TAG" term1
 
 # Keep old hardware launch behaviour on desktop.
-# On touch devices, XF86Launch5 can remain your jgmenu key if preferred.
+# On touch devices, XF86Launch5 opens the application picker.
 if [ "$TOUCH_MODE" = 0 ]; then
     hc keybind XF86Launch5 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" 2 "$TERM2_TAG" term2
 else
@@ -81,16 +81,15 @@ fi
 # unavailable. Use the same st/xterm choice as the named terminal hotkeys.
 hc keybind "$Mod-Return" spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/term.sh" --plain
 
-# Window index daemon is started after unlocking; menus use its cache.
-if exists rofi; then
-    if [[ $TOUCH_MODE == 1 ]]; then ROFI_FONT='Noto Sans 22'; else ROFI_FONT='Noto Sans 14'; fi
-    hc keybind XF86HomePage spawn "$HLWM_BIN/app-menu.sh" "$TOUCH_MODE"
-    hc keybind "$Mod-Delete" spawn "$HLWM_BIN/app-menu.sh" "$TOUCH_MODE"
-    hc keybind "$Mod-Escape" spawn "$HLWM_BIN/window-index" menu --font "$ROFI_FONT"
-    hc keybind "$Mod-Control-Escape" spawn "$HLWM_BIN/window-index" menu --browser-only --font "$ROFI_FONT"
-fi
-if [[ $TOUCH_MODE == 1 ]] && exists jgmenu_run; then
-    hc keybind XF86Launch5 spawn jgmenu_run
+# The WM spawns every menu (including the panel's actions) in this environment.
+# window-index retains its MRU snapshot and browser activation protocol.
+hc setenv ERM_MENU_TOUCH "$TOUCH_MODE"
+hc keybind XF86HomePage spawn "$HLWM_BIN/erm-menu" apps
+hc keybind "$Mod-Delete" spawn "$HLWM_BIN/erm-menu" apps
+hc keybind "$Mod-Escape" spawn "$HLWM_BIN/window-index" menu
+hc keybind "$Mod-Control-Escape" spawn "$HLWM_BIN/window-index" menu --browser-only
+if [[ $TOUCH_MODE == 1 ]]; then
+    hc keybind XF86Launch5 spawn "$HLWM_BIN/erm-menu" apps
 fi
 if exists onboard; then
     hc keybind XF86Launch1 spawn "$HLWM_BIN/toggle-keyboard.sh"
@@ -183,10 +182,8 @@ hc keybind "$Mod-i" jumpto urgent
 hc keybind "$Mod-Page_Up" cycle -1
 hc keybind "$Mod-Page_Down" cycle +1
 
-# Clipboard
-if exists copyq; then
-    hc keybind "$Mod-Control-v" spawn copyq show
-fi
+# History restores a selection. The separate paste key still types the clipboard.
+hc keybind "$Mod-Control-v" spawn "$HLWM_BIN/erm-menu" clipmenu
 
 if exists xclip && exists xdotool; then
     hc keybind "$Mod-Shift-v" spawn "$HLWM_BIN/paste-clipboard.sh"
@@ -198,10 +195,8 @@ hc keybind "$Mod-apostrophe" spawn dunstctl history-pop
 hc keybind "$Mod-Shift-apostrophe" spawn dunstctl history
 hc keybind "$Mod-Control-Delete" spawn dunstctl close-all
 
-# Password menu
-if exists passmenu; then
-    hc keybind "$Mod-Shift-p" spawn passmenu --type
-fi
+# Type the selected password into the previously focused window.
+hc keybind "$Mod-Shift-p" spawn "$HLWM_BIN/erm-menu" passmenu
 
 # Audio
 hc keybind XF86AudioRaiseVolume spawn pactl set-sink-volume @DEFAULT_SINK@ +5%

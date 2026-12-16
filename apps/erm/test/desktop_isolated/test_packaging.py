@@ -15,7 +15,10 @@ SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
-                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env")
+                      "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env", "bin/erm-menu")
+MENU_MODULES = ("erm_menu", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
+                "erm_appmenu", "erm_clipmenu", "erm_passmenu",
+                "erm_panel_sup", "erm_panel_x11", "erm_panel_x11_wire")
 
 
 class LauncherTests(unittest.TestCase):
@@ -95,6 +98,19 @@ class LauncherTests(unittest.TestCase):
         p = self.run_launcher("session")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(p.stdout.splitlines()[-4:], ["-run", "erm_desktop", "main", "session"])
+
+    def test_standalone_menu_keeps_stdin_and_has_only_fixed_modes(self):
+        for mode in ("apps", "windows", "tabs", "session", "index", "dmenu", "passmenu", "passcopy", "clipmenu"):
+            with self.subTest(mode=mode):
+                result = self.run_launcher("menu", mode, ERL_FLAGS="-name hostile@localhost")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(args[:3], ["unset"] * 3)
+                self.assertEqual(args[-6:], ["-noshell", "-s", "erm_menu", "main", "-extra", mode])
+                self.assertNotIn("-noinput", args)
+        for args in (("menu",), ("menu", "-eval"), ("menu", "unknown"), ("menu", "apps", "extra")):
+            self.assertEqual(self.run_launcher(*args).returncode, 64)
+        self.assertFalse((self.root / "owner.log").exists())
 
     def test_check_needs_no_graphical_runtime_and_creates_no_cookie_home(self):
         p = self.run_launcher("check", XDG_RUNTIME_DIR="")
@@ -224,6 +240,7 @@ class StagingTests(unittest.TestCase):
             (self.release / name).chmod(0o755)
         self.herbst = self.release / "lib/erm-0.1.0/priv/herbstluftwm"
         shutil.copytree(APP / "priv/herbstluftwm", self.herbst)
+        shutil.copy2(APP / "priv/menu.css", self.release / "lib/erm-0.1.0/priv/menu.css")
         shutil.copytree(APP / "priv/shop", self.release / "lib/erm-0.1.0/priv/shop")
         shutil.copytree(APP / "priv/applications", self.release / "lib/erm-0.1.0/priv/applications")
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
@@ -232,7 +249,7 @@ class StagingTests(unittest.TestCase):
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
         for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
                      "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
-                     *SHOP_MODULES,
+                     *SHOP_MODULES, *MENU_MODULES,
                      "erm_cli", "erm_cli_server", "erm_cli_apps"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
@@ -369,13 +386,16 @@ class StagingTests(unittest.TestCase):
         self.assertIn("kernel", cleaned)
         self.assertTrue(os.access(self.release / "bin/erm-desktop", os.X_OK))
         self.assertTrue((self.release / "share/erm-desktop/erm_session").is_file())
-        for name in ("erm", "erm-shell", "erm-setup", "erm-login-manager", "erm-session", "erm-session-ready", "erm-session-menu"):
+        for name in ("erm", "erm-shell", "erm-setup", "erm-login-manager", "erm-session", "erm-session-ready",
+                     "erm-session-menu", "erm-menu"):
             self.assertTrue(os.access(self.release / "bin" / name, os.X_OK), name)
         self.assertEqual(os.readlink(self.release / "bin/erm-shell"), "erm")
         self.assertEqual((self.release / "bin/erm").read_bytes(),
                          (APP / "packaging/userspace/erm").read_bytes())
         self.assertEqual((self.release / "bin/erm-session-menu").read_bytes(),
                          (self.herbst / "bin/session-menu").read_bytes())
+        self.assertEqual((self.release / "bin/erm-menu").read_bytes(),
+                         (self.herbst / "bin/erm-menu").read_bytes())
         for name in ("erm-autostart.desktop", "erm-herbstluftwm.desktop"):
             self.assertTrue((self.release / "share/erm-user" / name).is_file(), name)
         unit = (self.release / "share/erm-user/systemd/user/erm-user.service").read_text()
@@ -499,8 +519,14 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("mug.svg", p.stderr)
 
-    def test_all_cli_and_shop_modules_must_be_staged(self):
-        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES):
+    def test_missing_picker_stylesheet_fails_staging(self):
+        (self.release / "lib/erm-0.1.0/priv/menu.css").unlink()
+        result = self.stage()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("menu.css", result.stderr)
+
+    def test_all_cli_shop_and_menu_modules_must_be_staged(self):
+        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES, *MENU_MODULES):
             with self.subTest(module=module):
                 beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
                 beam.unlink()

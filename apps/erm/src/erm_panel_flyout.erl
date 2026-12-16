@@ -1,7 +1,7 @@
 %% A hover preview never takes keyboard focus. Click or use a WM hook to
 %% pin it. Only one overlay exists across all displays.
 -module(erm_panel_flyout).
--export([open/4, pin/1, close/1, search/3, tick/2, activity/2]).
+-export([open/4, pin/1, close/1, search/3, tick/2, activity/2, tool/1]).
 -import(erm_panel_view,[widget/3, row/2, col/2, label/3, button/5, set/2, bin/1,
                         clip/2, pct/1, rate/1, bytes/1]).
 -ifdef(TEST).
@@ -57,24 +57,24 @@ spec({sni,Key,Rows},_) ->
 
 menu(Name,Side,Items) -> {Name,{Side,294,min(580,76+length(Items)*34)},Items}.
 
-apps() ->
+tool(Name) ->
     Dir = case code:priv_dir(erm) of
         {error,_} -> filename:absname("apps/erm/priv");
         Priv -> Priv
     end,
-    Tool = fun(Name) -> filename:join([Dir,"herbstluftwm","bin",Name]) end,
-    Rofi = case os:find_executable("rofi") of
-        false -> [];
-        _ -> [{"Applications",{spawn,[Tool("app-menu.sh"),os:getenv("TOUCH_MODE","0")]},true}]
-    end,
+    filename:join([Dir,"herbstluftwm","bin",Name]).
+
+apps() ->
+    Menus = [{Label,{spawn,[tool("erm-menu"),Mode]},true} ||
+        {Label,Mode} <- [{"Applications","apps"},{"Clipboard","clipmenu"},{"Passwords","passmenu"}]],
     Commands = case os:find_executable("erm") of
         false -> [];
         Path -> [{Title,{spawn,[Path,Arg]},true} || {Title,Arg} <-
                  [{"ECAI Chat","chat"},{"Voice","voice"},{"Maps","maps"},
                   {"Media","player"},{"ECDJ","dj"},{"Shop","shop"}]]
     end,
-    Rofi ++ [{"Terminal",{spawn,[Tool("term.sh"),"--plain"]},true}] ++
-        Commands ++ [{"Session…",{spawn,[Tool("session-menu")]},true}].
+    Menus ++ [{"Terminal",{spawn,[tool("term.sh"),"--plain"]},true}] ++
+        Commands ++ [{"Session…",{spawn,[tool("session-menu")]},true}].
 
 item(P,{Text,Action,Enabled}) ->
     B = button(P,clip(Text,29),Action,"ep_menu",Text),

@@ -81,10 +81,11 @@ Ctrl+Alt+Backspace and Super+Shift+Q open the same session menu. It offers:
   X server; in SDDM it leaves display-server cleanup to SDDM. Save work first:
   logout also stops the managed tmux workspaces and their running processes.
 
-The menu is also available at `/opt/erm-user/bin/erm-session-menu`, with a
-rofi/xmessage frontend or the already-packaged xterm fallback. It does not
-require a responsive ERM VM. A successful restart request means systemd
-accepted the job; use the service status/logs to check startup completion.
+The menu is also available at `/opt/erm-user/bin/erm-session-menu`. The GTKGS
+picker runs independently of the ERM user service. If the picker is
+unavailable, the helper tries xmessage and then xterm. Escape cancels the
+request across all three interfaces. A successful restart request means
+systemd accepted the job. Check the service status and logs for completion.
 The helper executes fixed argument lists and never evaluates menu text as a
 shell command. Repeated shortcuts share a per-session lock.
 

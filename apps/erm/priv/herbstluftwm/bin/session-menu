@@ -153,17 +153,18 @@ def terminal_prompt(result_path, targets):
 
 def choose(directory, targets):
     rows = menu_rows(targets)
-    rofi = shutil.which("rofi")
-    if rofi:
+    picker = Path(SELF).with_name("erm-menu")
+    if picker.is_file() and os.access(picker, os.X_OK):
         completed = subprocess.run(
-            [rofi, "-no-config", "-dmenu", "-no-custom", "-format", "i", "-selected-row", "0",
-             "-p", TITLE, "-mesg", EXPLANATION, "-l", str(len(rows))],
+            [picker, "session"],
             input="".join(label + "\n" for _, label, _ in rows),
-            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            encoding="utf-8", stdout=subprocess.PIPE,
         )
-        if completed.returncode != 0:
+        if completed.returncode == 0:
+            return {str(i): word for i, (word, _, _) in enumerate(rows)}.get(completed.stdout.strip(), "cancel")
+        # A missing runtime may need a recovery UI. Escape must never reopen one.
+        if completed.returncode != 69:
             return "cancel"
-        return {str(i): word for i, (word, _, _) in enumerate(rows)}.get(completed.stdout.strip(), "cancel")
 
     xmessage = shutil.which("xmessage")
     if xmessage:
@@ -177,7 +178,7 @@ def choose(directory, targets):
 
     xterm = shutil.which("xterm")
     if not xterm:
-        raise RuntimeError("No session prompt is available. Install xterm, rofi or xmessage.")
+        raise RuntimeError("No session prompt is available. Check ERM or install xterm or xmessage.")
     # Do not infer the child's choice from xterm's exit code. The only result
     # channel is a fresh private file whose contents must match a row in the original prompt.
     with tempfile.TemporaryDirectory(prefix="prompt-", dir=directory) as temporary:
