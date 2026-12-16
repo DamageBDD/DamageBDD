@@ -47,11 +47,26 @@ init([]) ->
     process_flag(trap_exit, true),
     case erm_shop_model:config(application:get_env(erm, shop, #{})) of
         {ok, #{mode := Mode} = C} ->
-            case erm_shop_store:open(Mode) of
+            case open_store(Mode,C) of
                 {ok, Store, M} -> start_window(Store, M, C);
                 {error, Why} -> {stop, Why}
             end;
         {error, Why} -> {stop, Why}
+    end.
+
+%% Never abandon an existing basket on a launch shortcut. Store selection
+%% is journalled through the same transition as the in-window switcher.
+open_store(Mode,C) ->
+    case erm_shop_store:open(Mode) of
+        {ok,Journal,#{cart := Cart} = M} = Open when Mode =:= woolworths, map_size(Cart) =:= 0 ->
+            Before = maps:get(store_filter,M,woolworths),
+            case maps:get(initial_store,C,Before) of
+                Before -> Open;
+                off when Before =/= woocommerce -> Open;
+                off -> erm_shop_store:append(Journal,M,{select_store,woolworths});
+                Requested -> erm_shop_store:append(Journal,M,{select_store,Requested})
+            end;
+        Result -> Result
     end.
 
 start_window(Store, #{active := Active} = M, C) ->
@@ -82,6 +97,7 @@ handle_call(status, _, #{model := M, config := C, view := V, job := Job} = S) ->
     end,
     Screen = case V of {Kind, _} -> Kind; _ -> V end,
     {reply, #{open => true, view => Screen, mode => maps:get(mode,C), phase => Phase,
+              catalogue => maps:get(store_filter,M,maps:get(mode,C)),
               busy => Job =/= undefined, blocked => maps:get(blocked,S),
               quantity => erm_shop_model:count(M), orders => length(maps:get(orders,M))}, S};
 handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
@@ -147,6 +163,8 @@ load_catalogue(#{config := C,view := V} = S) ->
     Snapshot = erm_shop_catalogue:select(Store),
     New = case maps:get(products,Snapshot) of
         _ when is_map_key(samples,C) -> C;
+        [] when Store =:= woocommerce ->
+            maps:remove(woocommerce,C#{products := [],index := #{}});
         [] -> C;
         _ -> erm_shop_model:catalogue(C,Snapshot)
     end,
@@ -165,14 +183,22 @@ load_catalogue(#{config := C,view := V} = S) ->
     end.
 
 switch_catalogue(#{mode := Mode} = C, S) ->
-    case erm_shop_store:open(Mode) of
+    case open_store(Mode,C) of
         {ok,Store,M} ->
             Next = S#{config := restore_source(C,M),store := Store,model := M,category := all,
                       page := 0,query := <<>>,origin := shop},
             case Mode of woolworths -> self() ! load_catalogue; _ -> ok end,
-            goto(shop,maps:remove(catalogue,Next));
+            Shop = goto(shop,maps:remove(catalogue,Next)),
+            case {maps:get(initial_store,C,undefined),maps:get(store_filter,M,woolworths)} of
+                {off,woocommerce} -> restored_cart(Shop);
+                {woocommerce,Other} when Other =/= woocommerce -> restored_cart(Shop);
+                _ -> Shop
+            end;
         _ -> notice("Could not open the saved cart.",S)
     end.
+
+restored_cart(S) ->
+    notice("Restored your cart. Finish or empty it before changing stores.",S).
 
 search(Text, #{view := V, search := Timer} = S) when (V =:= shop orelse V =:= saved),
                                                     is_binary(Text) ->
@@ -221,14 +247,17 @@ click(copy, #{view := pay, verified := true, model := #{active :=
             end
     end;
 click(_, #{model := #{active := A}} = S) when A =/= undefined -> S;
+click(try_woocommerce, #{view := shop,config := #{mode := preview} = Original} = S) ->
+    {ok,C} = erm_shop_model:config(#{mode => woocommerce}),
+    switch_catalogue(C,S#{sample_config => Original});
 click(try_woolworths, #{view := shop,config := #{mode := preview} = Original} = S) ->
     {ok,C} = erm_shop_model:config(#{mode => woolworths}),
-    switch_catalogue(C,S#{sample_config => Original});
+    switch_catalogue(C#{initial_store => off},S#{sample_config => Original});
 click(sample_shop, #{view := shop,sample_config := C,config := #{mode := woolworths}} = S) ->
     switch_catalogue(C,maps:remove(sample_config,S));
 click({store,Store},#{view := shop,config := #{mode := woolworths} = C,
                       model := #{cart := Cart} = M} = S) when not is_map_key(samples,C) ->
-    case lists:member(Store,[woolworths,coles,aldi,iga,australia])
+    case lists:member(Store,[woolworths,coles,aldi,iga,australia,woocommerce])
          andalso Store =/= maps:get(store_filter,M,woolworths) of
         false -> S;
         true when map_size(Cart) > 0 ->
@@ -238,13 +267,14 @@ click({store,Store},#{view := shop,config := #{mode := woolworths} = C,
                 #{blocked := true} = Failed -> Failed;
                 Next ->
                     stop_search(Next),
-                    load_catalogue(Next#{config := C#{products := [],index := #{}},
+                    load_catalogue(Next#{config := maps:remove(woocommerce,C#{products := [],index := #{}}),
                         page := 0,category := all,query := <<>>,search := undefined,notice := <<>>})
             end
     end;
 click(A,#{config := #{mode := woolworths},model := #{cart := Cart}} = S)
         when (A =:= use_samples orelse A =:= use_catalogue), map_size(Cart) > 0 ->
     notice("Finish or empty this cart before switching products.",S);
+click(use_samples,#{model := #{store_filter := woocommerce}} = S) -> S;
 click(use_samples,#{view := V,config := #{mode := woolworths,products := []} = C} = S)
         when V =:= shop; V =:= saved ->
     goto(shop,S#{config := samples(C),page := 0,category := all,query := <<>>});

@@ -6,7 +6,8 @@
 -ifdef(ERM_SHOP_TEST_NODE).
 shop_test_() ->
     {foreach, fun setup/0, fun cleanup/1,
-      [fun preview_and_search/0, fun woolworths_flow/0, fun offline_demo/0, fun store_selection/0, fun unavailable_then_recover/0,
+      [fun preview_and_search/0, fun woolworths_flow/0, fun woocommerce_flow/0,
+       fun offline_demo/0, fun store_selection/0, fun unavailable_then_recover/0,
        fun settle_after_restart/0, fun close_during_create/0,
        fun expiry_then_retry/0, fun amount_mismatch/0, fun stale_writer/0]}.
 
@@ -123,6 +124,57 @@ woolworths_flow() ->
     after
         erm_shop:close(),
         gen_server:stop(P),
+        true = os:putenv("XDG_CACHE_HOME",Prev)
+    end.
+
+woocommerce_flow() ->
+    ok = application:unset_env(erm,shop),
+    Prev = os:getenv("XDG_CACHE_HOME"),
+    true = os:putenv("XDG_CACHE_HOME",filename:join(os:getenv("XDG_STATE_HOME"),"cache")),
+    Name = <<"Fixture Grocer">>,
+    Site = #{url => <<"https://grocer.example">>,name => Name},
+    ok = application:set_env(erm,shop_woocommerce,Site),
+    {ok,#{key := Key}} = erm_shop_woocommerce:configure(Site),
+    Row = #{code => <<"1">>,name => <<"Carrots">>,category => <<"Veg">>,sku => <<"CAR">>,
+            aud_cents => 349,limit => 2,on_sale => true},
+    Sold = Row#{code := <<"2">>,name := <<"Potatoes">>,limit := 0},
+    Woo = fun(_) -> {ok,#{total => 2,products => [Row,Sold]}} end,
+    {ok,P} = gen_server:start_link({local,erm_shop_catalogue},erm_shop_catalogue,
+        {test,fun() -> {error,offline} end,Woo,woocommerce,3600},[]),
+    try
+        ok = erm_shop:show(),click(button(try_woocommerce)),status(catalogue,woocommerce),
+        Id = <<"wc-",Key/binary,"-1">>, Disabled = <<"wc-",Key/binary,"-2">>,
+        wait(fun() -> maps:is_key(Id,maps:get(cards,sys:get_state(erm_shop))) end),
+        ?assertEqual(false,gtkgs:read(button({change,Disabled,1}),enable)),
+        whereis(erm_shop) ! {gtkgs,ignored,click,{change,Disabled,1},[]},
+        status(quantity,0),
+        click({detail,Id}),view(detail),click({change,Id,1}),status(quantity,1),
+        click(shop_home),view(shop),click({change,Id,1}),status(quantity,2),
+        ?assertEqual(false,gtkgs:read(button({change,Id,1}),enable)),
+        click(button(sample_shop)),status(mode,preview),
+        click(button(try_woolworths)),status(catalogue,woocommerce),status(quantity,2),
+        wait(fun() -> maps:is_key(Id,maps:get(cards,sys:get_state(erm_shop))) end),
+        ?assertEqual(true,property(shop_notice,show)),
+        click({store,coles}),wait(fun() -> property(shop_notice,show) =:= true end),
+        status(catalogue,woocommerce),
+        click(shop_primary),view(cart),
+        ?assertEqual(<<"A$6.98">>,property(shop_total,text)),
+        click(shop_primary),view(pay),ready(),status(phase,scan),
+        click(shop_primary),status(phase,wallet),
+        {demo_confirm,Order} = property(shop_primary,data),
+        click(shop_primary),view(receipt),status(orders,1),status(quantity,0),
+        ok = erm_shop:close(),
+        {ok,_,#{orders := [#{id := Order,total_cents := 698,
+                            woocommerce := #{key := Key,name := Name}}]}} = erm_shop_store:open(woolworths),
+        {ok,_,#{orders := []}} = erm_shop_store:open(live),
+        ok = erm_shop:show(),click(button(try_woolworths)),status(catalogue,woolworths),
+        ok = erm_shop:close(),ok = application:set_env(erm,shop,#{mode => woocommerce}),
+        ok = erm_shop:show(),status(catalogue,woocommerce),status(orders,1),
+        click(shop_orders),view(orders),click({receipt,Order}),view(receipt),
+        ?assertEqual(0,damage_cln:value(creates))
+    after
+        erm_shop:close(),gen_server:stop(P),
+        application:unset_env(erm,shop_woocommerce),
         true = os:putenv("XDG_CACHE_HOME",Prev)
     end.
 

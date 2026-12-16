@@ -1,0 +1,169 @@
+{
+  "products": [
+    {
+      "aud_cents": 148,
+      "category": "FRUIT",
+      "code": "166",
+      "limit": 99,
+      "name": "Apple Gala – each",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 98,
+      "category": "VEGETABLES",
+      "code": "264",
+      "limit": 99,
+      "name": "Zucchini – each (app 160gm)",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 550,
+      "category": "HERBS",
+      "code": "176",
+      "limit": 99,
+      "name": "Basil – bunch",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 890,
+      "category": "EGGS - GARLIC",
+      "code": "253",
+      "limit": 1,
+      "name": "Eggs – Free Range 700gm – dozen",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 5200,
+      "category": "SET BOXES",
+      "code": "34",
+      "limit": 99,
+      "name": "$52 Fruit and Salad Box",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 128,
+      "category": "FRUIT",
+      "code": "202",
+      "limit": 99,
+      "name": "Kiwifruit – each",
+      "on_sale": true,
+      "sku": ""
+    },
+    {
+      "aud_cents": 699,
+      "category": "FRUIT",
+      "code": "185",
+      "limit": 99,
+      "name": "Blueberries – 125 gram punnet",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 390,
+      "category": "VEGETABLES",
+      "code": "426",
+      "limit": 99,
+      "name": "Lettuce Cos Baby – each",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 450,
+      "category": "HERBS",
+      "code": "195",
+      "limit": 99,
+      "name": "Coriander – bunch",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 725,
+      "category": "EGGS - GARLIC",
+      "code": "251",
+      "limit": 99,
+      "name": "Eggs – Caged 700gm – dozen",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 4800,
+      "category": "SET BOXES",
+      "code": "151",
+      "limit": 99,
+      "name": "$48 Mixed (Fruit and Vegetables) box",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 120,
+      "category": "FRUIT",
+      "code": "205",
+      "limit": 99,
+      "name": "Lemons – each (app. 130GM)",
+      "on_sale": true,
+      "sku": ""
+    },
+    {
+      "aud_cents": 98,
+      "category": "FRUIT",
+      "code": "181",
+      "limit": 99,
+      "name": "Banana – each",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 490,
+      "category": "VEGETABLES",
+      "code": "281",
+      "limit": 99,
+      "name": "Broccolini – bunch",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 450,
+      "category": "HERBS",
+      "code": "213",
+      "limit": 99,
+      "name": "Mint – bunch",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 188,
+      "category": "HERBS",
+      "code": "401",
+      "limit": 99,
+      "name": "Garlic – Knob",
+      "on_sale": true,
+      "sku": ""
+    },
+    {
+      "aud_cents": 4800,
+      "category": "SET BOXES",
+      "code": "148",
+      "limit": 99,
+      "name": "$48 Fruit Only Box",
+      "on_sale": false,
+      "sku": ""
+    },
+    {
+      "aud_cents": 148,
+      "category": "FRUIT",
+      "code": "190",
+      "limit": 99,
+      "name": "Grapefruit – each",
+      "on_sale": true,
+      "sku": ""
+    }
+  ],
+  "shop_key": "3b01f142360c2b41d9f9",
+  "synced_at": 1797455091,
+  "total": 18
+}

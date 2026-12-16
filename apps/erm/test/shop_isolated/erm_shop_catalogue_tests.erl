@@ -1,6 +1,7 @@
 -module(erm_shop_catalogue_tests).
 -include_lib("eunit/include/eunit.hrl").
 -ifdef(ERM_SHOP_TEST_NODE).
+-include_lib("kernel/include/file.hrl").
 
 sample() ->
     #{total => 1222,products => [#{name => <<"Test loaf">>,category => <<"Bread">>,
@@ -81,6 +82,7 @@ with_cache(Fun) ->
         case whereis(erm_shop_catalogue) of undefined -> ok; Pid -> gen_server:stop(Pid) end,
         application:unset_env(erm,shop_catalogue_export),
         application:unset_env(erm,shop_catalogue_daily),
+        application:unset_env(erm,shop_woocommerce),
         true = os:putenv("XDG_CACHE_HOME",Before)
     end.
 
@@ -169,6 +171,95 @@ local_export_test() ->
         ?assertMatch(#{count := 2},erm_shop_catalogue:status()),
         ?assertEqual({error,unsupported},gen_server:call(erm_shop_catalogue,{select,<<"../any">>})),
         ?assertMatch(#{store := australia},erm_shop_catalogue:status())
+    end).
+
+woo_worker(Fetch) ->
+    {ok,P} = gen_server:start_link({local,erm_shop_catalogue},erm_shop_catalogue,
+        {test,fun() -> {error,offline} end,Fetch,woocommerce,3600},[]),
+    P.
+
+woo_reply() ->
+    {ok,#{total => 1,products => [#{code => <<"21">>,name => <<"Peaches">>,sku => <<>>,
+            category => <<"Fruit">>,aud_cents => 450,on_sale => true,limit => 3}]}}.
+
+woo_journal_test() ->
+    {ok,#{products := [Row]} = Data} = woo_reply(),
+    K = <<"11111111111111111111">>, K2 = <<"22222222222222222222">>,
+    Shop = #{key => K,name => <<"Fruit shop">>},
+    {ok,Base} = erm_shop_model:config(#{mode => woocommerce,estimates_cents => #{<<"21">> => 1}}),
+    Snapshot = Data#{store => woocommerce,shop_key => K,store_name => maps:get(name,Shop)},
+    C = erm_shop_model:catalogue(Base,Snapshot),
+    M0 = erm_shop_model:apply_demo(erm_shop_model:new(),{select_store,woocommerce}),
+    {ok,Add} = erm_shop_model:edit(M0,{change,<<"wc-",K/binary,"-21">>,1},C),
+    M = erm_shop_model:apply_demo(M0,Add),
+    {demo,#{total_cents := 450,woocommerce := Shop} = Bill} = erm_shop_model:checkout(M,C),
+    [begin
+        Updated = erm_shop_model:catalogue(Base,Changed),
+        ?assertEqual({error,unavailable_items},erm_shop_model:checkout(M,Updated))
+     end || Changed <- [Snapshot#{shop_key := K2},Snapshot#{products := [Row#{limit := 0}]}]],
+    Modified = Bill#{woocommerce := Shop#{key := K2}},
+    ?assertException(error,_,erm_shop_model:apply_demo(M,{demo_confirmed,Modified,1})),
+    ?assertMatch(#{orders := [#{total_cents := 450,woocommerce := Shop}]},
+                 erm_shop_model:apply_demo(M,{demo_confirmed,Bill,1})).
+
+woo_outage_test() ->
+    with_cache(fun() ->
+        woo_worker(fun(#{url := <<"https://fruitandveg2u.com.au">>}) -> {error,{http_status,503}} end),
+        await(fun(#{last_error := E}) -> E =:= {http_status,503} end),
+        #{origin := woo_seed,store := woocommerce,count := 18,synced_at := At,
+          next_sync := Due} = erm_shop_catalogue:status(),
+        ?assert(is_integer(At)),
+        ?assert(Due > erlang:system_time(second)+3500),
+        ?assertEqual({error,cooldown},erm_shop_catalogue:refresh()),
+        application:set_env(erm,shop_woocommerce,<<"http://wrong.example">>),
+        ?assertMatch(#{last_error := invalid_woocommerce_url,products := []},
+                     erm_shop_catalogue:select(woocommerce))
+    end).
+
+woo_cache_test() ->
+    with_cache(fun() ->
+        Parent = self(),
+        Get = fun(#{url := URL}) -> Parent ! {woo,self(),URL}, receive R -> R end end,
+        P = woo_worker(Get),
+        receive {woo,J,<<"https://fruitandveg2u.com.au">>} -> J ! woo_reply()
+        after 1000 -> error(no_woo) end,
+        await(fun(#{origin := O}) -> O =:= woocommerce end),
+        #{shop_key := Key,count := 1,products := Rows} = erm_shop_catalogue:snapshot(),
+        File = filename:join([filename:basedir(user_cache,"erm"),"shop",
+                              "woocommerce-" ++ binary_to_list(Key) ++ "-v1.json"]),
+        {ok,Info} = file:read_file_info(File),
+        ?assertEqual(8#600,Info#file_info.mode band 8#777),
+        gen_server:stop(P),
+        woo_worker(Get),
+        ?assertMatch(#{origin := woo_cache,products := Rows,syncing := false},
+                     erm_shop_catalogue:snapshot()),
+        URL = <<"https://other.example">>,
+        application:set_env(erm,shop_woocommerce,URL),
+        #{shop_key := Other,count := 0,products := []} = erm_shop_catalogue:select(woocommerce),
+        ?assertNotEqual(Key,Other),
+        receive {woo,J2,URL} -> J2 ! {error,{retry_after,500}} after 1000 -> error(no_other) end,
+        await(fun(#{last_error := E}) -> E =:= {retry_after,500} end),
+        application:unset_env(erm,shop_woocommerce),
+        ?assertMatch(#{origin := woo_cache,products := Rows,shop_key := Key},
+                     erm_shop_catalogue:select(woocommerce))
+    end).
+
+woo_concurrent_test() ->
+    with_cache(fun() ->
+        Parent = self(),
+        Off = fun() -> Parent ! {off,self()},receive R -> R end end,
+        Woo = fun(_) -> woo_reply() end,
+        {ok,_} = gen_server:start_link({local,erm_shop_catalogue},erm_shop_catalogue,
+                                      {test,Off,Woo,woolworths,3600},[]),
+        Job = receive {off,J} -> J after 1000 -> error(no_off) end,
+        erm_shop_catalogue:select(woocommerce),
+        await(fun(#{origin := O}) -> O =:= woocommerce end),
+        Before = erm_shop_catalogue:snapshot(),
+        Job ! {error,{retry_after,240}},
+        await(fun(_) -> maps:get(jobs,sys:get_state(erm_shop_catalogue)) =:= #{} end),
+        ?assertEqual(Before,erm_shop_catalogue:snapshot()),
+        ?assertMatch(#{last_error := {retry_after,240}},erm_shop_catalogue:select(woolworths)),
+        ?assertEqual(Before,erm_shop_catalogue:select(woocommerce))
     end).
 
 -endif.

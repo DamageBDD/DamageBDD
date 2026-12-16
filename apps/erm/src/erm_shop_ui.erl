@@ -50,6 +50,7 @@ draw(#{view := V, model := M,config := C} = S) ->
     set(shop_brand,{label,maps:get(merchant,C)}),
     set(shop_badge,{label,case maps:get(mode,C) of
         preview -> "PREVIEW";
+        woolworths when map_get(store_filter,M) =:= woocommerce -> "DEMO  ·  NO ORDERS";
         woolworths when is_map_key(samples,C) -> "OFFLINE SAMPLES  ·  DEMO";
         woolworths -> "DEMO  ·  NOT CONNECTED";
         live -> string:uppercase(atom_to_binary(maps:get(network,C)))
@@ -147,6 +148,9 @@ footer(#{view := V, model := M, config := C} = S) ->
     Sum = case Quote of {ok,Q} -> total(Q); _ -> "Review unavailable items" end,
     Items = case N of 1 -> "1 item"; _ -> [integer_to_list(N)," items"] end,
     Demo = maps:get(mode,C) =:= woolworths,
+    Woo = maps:get(store_filter,M,undefined) =:= woocommerce,
+    Summary = case Woo of true -> "Demo subtotal"; false -> "Demo estimate" end,
+    Basket = case Woo of true -> "Demo cart"; false -> "Estimate" end,
     {Hint,Total,Caption,Data,Enabled} = case V of
         blocked -> {"Checkout paused","Reopen Shop to retry","",none,false};
         orders when Demo -> {"Simulated orders","No payments","Shop",{nav,shop},true};
@@ -158,13 +162,14 @@ footer(#{view := V, model := M, config := C} = S) ->
         pay when Demo ->
             #{step := Step,quote := #{id := Id} = Bill} = maps:get(demo,S),
             case Step of
-                scan -> {"Demo estimate",total(Bill),"Simulate scan",{demo_wallet,Id},maps:get(qr,S) =/= undefined};
-                wallet -> {"Demo estimate",total(Bill),"Confirm demo",{demo_confirm,Id},true}
+                scan -> {Summary,total(Bill),"Simulate scan",{demo_wallet,Id},maps:get(qr,S) =/= undefined};
+                wallet -> {Summary,total(Bill),"Confirm demo",{demo_confirm,Id},true}
             end;
         cart when Demo, N > 0 ->
-            {["Estimate   ·   ",Items],Sum,"Try checkout",checkout,element(1,Quote) =:= ok};
+            {[Basket,"   ·   ",Items],Sum,"Try checkout",checkout,element(1,Quote) =:= ok};
         _ when Demo, N > 0 ->
-            {["Estimate   ·   ",Items],Sum,"Review cart  →",{nav,cart},true};
+            {[Basket,"   ·   ",Items],Sum,"Review cart  →",{nav,cart},true};
+        _ when Demo, Woo, V =/= cart -> {"Listed prices in AUD","Demo only","View cart",{nav,cart},true};
         _ when Demo, V =/= cart -> {"Indicative AUD prices","Demo only","View cart",{nav,cart},true};
         orders -> {"Accounting","Payment journal","Export CSV",export,has_receipts(M)};
         {receipt,#{outcome := expired}} -> {"Invoice expired","No payment received","Review cart",{nav,cart},true};
@@ -197,7 +202,10 @@ gallery(Page, #{view := V, category := Category, config := C, query := Query,
     case Results of
         [] when All =:= [] ->
             empty_catalogue(Page,S),
-            btn(Page,undefined,"Try offline samples",use_samples,"shop_soft",[{align,start}]), #{};
+            case maps:get(store_filter,M,woolworths) of
+                woocommerce -> ok;
+                _ -> btn(Page,undefined,"Try offline samples",use_samples,"shop_soft",[{align,start}])
+            end, #{};
         [] when Products =:= [] ->
             empty(Page,"Save something for later","Select the heart on a product to find it here."),
             btn(Page,undefined,"Browse products",{nav,shop},"shop_soft",[{align,start}]), #{};
@@ -229,6 +237,11 @@ empty_catalogue(Page,#{model := M,view := V} = S) ->
         {saved,_,_} ->
             empty(Page,"No products to show","Return to Shop to choose a different catalogue."),
             btn(Page,undefined,"Browse products",{nav,shop},"shop_soft",[{align,start}]);
+        {_,woocommerce,true} ->
+            empty(Page,"Loading WooCommerce products","Fetching the store’s public catalogue.");
+        {_,woocommerce,false} ->
+            empty(Page,"No WooCommerce products available",
+                  "Check the store URL and AUD pricing, or choose another catalogue.");
         {_,australia,true} ->
             empty(Page,"Loading Australian groceries","Products will appear here as soon as they’re ready.");
         {_,australia,false} ->
@@ -239,7 +252,9 @@ empty_catalogue(Page,#{model := M,view := V} = S) ->
     end.
 
 catalogue_bar(Page,#{config := #{mode := preview},view := shop}) ->
-    btn(Page,undefined,"Try Australian groceries  →",try_woolworths,"shop_soft",[{align,start}]);
+    Options = flow(Page,8,2,false),
+    btn(Options,undefined,"Try Australian groceries  →",try_woolworths,"shop_soft",[]),
+    btn(Options,undefined,"Browse WooCommerce  →",try_woocommerce,"shop_soft",[]);
 catalogue_bar(Page,#{config := #{samples := true},view := V}) ->
     label(Page,"Offline samples  /  Fictional groceries and prices","shop_product",[{wrap,true}]),
     case V of
@@ -250,13 +265,16 @@ catalogue_bar(Page,#{config := #{mode := woolworths},model := M,view := V} = S) 
     Store = maps:get(store_filter,M,woolworths),
     Bar = flow(Page,8,2,false),
     Info = col(Bar,3,""),
-    Title = case V of
-        shop -> "Australian groceries";
-        saved -> ["Saved  /  ",store_label(Store)]
-    end,
-    label(Info,Title,"shop_product"),
-    label(Info,"Open Food Facts contributors · ODbL · AUD estimates · No live stock","shop_muted",[{wrap,true}]),
     Sync = maps:get(catalogue,S,#{}),
+    {Title,Source} = case Store of
+        woocommerce ->
+            {maps:get(store_name,Sync,<<"WooCommerce">>),
+             "WooCommerce  ·  AUD prices and availability at capture  ·  Demo checkout"};
+        _ -> {"Australian groceries","Open Food Facts contributors · ODbL · AUD estimates · No live stock"}
+    end,
+    label(Info,case V of shop -> Title; saved -> ["Saved  /  ",store_label(Store)] end,
+          "shop_product",[{wrap,true}]),
+    label(Info,Source,"shop_muted",[{wrap,true}]),
     label(Info,sync_status(Sync),"shop_muted",[{wrap,true}]),
     case V of
         shop ->
@@ -267,25 +285,30 @@ catalogue_bar(Page,#{config := #{mode := woolworths},model := M,view := V} = S) 
             end,
             btn(Buttons,undefined,"Refresh",sync_catalogue,"shop_soft",
                 [{enable,not maps:get(syncing,Sync,true)}]),
-            Stores = flow(Page,6,5,true),
+            Stores = flow(Page,6,6,true),
             [btn(Stores,undefined,store_label(K),{store,K},selected(K =:= Store,"shop_store"),
-                 [{tooltip,store_tip(K)}]) || K <- [woolworths,coles,aldi,iga,australia]];
+                 [{tooltip,store_tip(K)}]) || K <- [woolworths,coles,aldi,iga,australia,woocommerce]];
         _ -> ok
     end;
 catalogue_bar(_,_) -> ok.
 
+store_label(woocommerce) -> "WooCommerce";
 store_label(woolworths) -> "Woolworths";
 store_label(coles) -> "Coles";
 store_label(aldi) -> "ALDI";
 store_label(iga) -> "IGA";
 store_label(australia) -> "All Australia".
 
+store_tip(woocommerce) -> "Browse the configured store’s public products";
 store_tip(iga) -> "Includes Piedemonte’s IGA. Coverage varies by store.";
 store_tip(australia) -> "Include Australian products without a store tag";
 store_tip(Store) -> ["Australian products tagged ",store_label(Store)," on Open Food Facts"].
 
 sync_status(Sync) ->
     Source = case maps:get(origin,Sync,empty) of
+        woocommerce -> "Store API";
+        woo_cache -> "Saved store catalogue";
+        woo_seed -> "Offline selection";
         bundled -> "Bundled catalogue";
         search -> "Product search";
         file -> "Local export";
@@ -308,7 +331,15 @@ sync_status(Sync) ->
         {true,_} -> "Updating…";
         {false,_} -> sync_result(Error,Sync)
     end,
-    lists:join(" · ",[Part || Part <- [Source,Matches,Search,Status],Part =/= []]).
+    Snapshot = case Sync of
+        #{store := woocommerce,synced_at := At} when is_integer(At) -> ["Captured ",timestamp(At)];
+        _ -> []
+    end,
+    Action = case {Snapshot,Error,maps:get(syncing,Sync,true)} of
+        {[_|_],undefined,false} -> [];
+        _ -> Status
+    end,
+    lists:join(" · ",[Part || Part <- [Source,Snapshot,Matches,Search,Action],Part =/= []]).
 
 sync_result(undefined,#{unchanged := true}) -> "No new daily updates";
 sync_result(undefined,#{synced_at := At}) when is_integer(At) -> ["Updated ",timestamp(At)];
@@ -323,11 +354,16 @@ sync_result(Reason,Sync) ->
 sync_error({search_503,Reason}) -> ["Search HTTP 503 · Daily export · ",sync_error(Reason)];
 sync_error({http_status,Code}) -> ["HTTP ",integer_to_list(Code)];
 sync_error({retry_after,_}) -> "Refresh paused by server";
+sync_error(invalid_woocommerce_url) -> "Check shop_woocommerce in ERM settings";
+sync_error(unsupported_currency) -> "The store must list prices in AUD";
+sync_error(invalid_response) -> "Invalid catalogue response";
 sync_error(empty_catalogue) -> "No matching products";
 sync_error(bulk_unavailable) -> "Export unavailable";
 sync_error(invalid_bulk) -> "Invalid export";
 sync_error(cache_write_failed) -> "Couldn’t save catalogue";
 sync_error(timeout) -> "Update timed out";
+sync_error(catalogue_dns_failed) -> "Couldn’t resolve a public store address";
+sync_error(catalogue_proxy_failed) -> "Check the catalogue proxy and CA trust";
 sync_error(catalogue_http_failed) -> "Connection failed";
 sync_error(_) -> "Update failed".
 
@@ -357,9 +393,10 @@ card(Grid,#{id := Id, name := Name} = P,M) ->
 heart(Parent,Id,Name) ->
     btn(Parent,undefined,"♡",{save,Id},"shop_heart",[{tooltip,["Save or unsave ",Name]}]).
 
-update_buttons(#{id := Id,limit := Limit},#{cart := Cart,saved := Saved},Add,Save) ->
+update_buttons(#{id := Id,limit := Limit} = Product,#{cart := Cart,saved := Saved},Add,Save) ->
     Qty = maps:get(Id,Cart,0),
-    Label = if Limit =:= 0 -> "Sold out";
+    Label = if Limit =:= 0, is_map_key(sku,Product) -> "Unavailable";
+               Limit =:= 0 -> "Sold out";
                Qty =:= 0 -> "+ Add";
                true -> ["+ Add  ·  ",integer_to_list(Qty)]
             end,
@@ -368,6 +405,24 @@ update_buttons(#{id := Id,limit := Limit},#{cart := Cart,saved := Saved},Add,Sav
     set(Save,[{label,case Liked of true -> "♥"; false -> "♡" end},
               {classes,selected(Liked,"shop_heart")}]).
 
+picture(Parent,#{source := woocommerce,category := Cat,limit := Limit,on_sale := Sale},_) ->
+    Tint = case string:lowercase(Cat) of
+        <<"fruit">> -> "mug";
+        <<"vegetables">> -> "tote";
+        <<"herbs">> -> "flask";
+        <<"specials">> -> "print";
+        <<"set boxes">> -> "cap";
+        _ -> "notebook"
+    end,
+    Box = col(Parent,6,"shop_info shop_art_" ++ Tint),
+    label(Box,string:uppercase(Cat),"shop_kicker",[{wrap,true}]),
+    Status = case Limit of 0 -> "Unavailable"; 1 -> "Available  ·  Limit 1"; _ -> "Available" end,
+    Line = row(Box,6,""),
+    label(Line,Status,"shop_product",[{hexpand,true},{wrap,true}]),
+    case Sale andalso Limit > 0 of
+        true -> label(Line,"ON SALE","shop_sale",[{valign,center}]);
+        false -> ok
+    end;
 picture(Parent,#{code := Code,category := Category,quantity := Qty,brand := Brand},_) ->
     Tint = case Category of
         <<"Drinks">> -> "flask"; <<"Dairy">> -> "cap"; <<"Bakery">> -> "mug";
@@ -410,6 +465,9 @@ detail(Page,Id,#{model := M, config := C}) ->
     label(Info,price(P,1),"shop_price"),
     body(Info,maps:get(description,P)),
     case maps:is_key(aud_cents,P) of
+        true when is_map_key(woocommerce,C) ->
+            body(Info,[maps:get(name,maps:get(woocommerce,C)),
+                       " · Listed price and availability at the last capture. No stock is reserved."]);
         true when is_map_key(samples,C) -> body(Info,"Fictional product for offline demonstrations.");
         true -> body(Info,"Indicative price only. Open Food Facts community data. No store stock or pricing connection.");
         false -> body(Info,maps:get(pickup,C))
@@ -432,6 +490,10 @@ cart(Page,#{model := #{cart := Cart} = M, config := C}) ->
             Panel = col(Page,8,"shop_panel"),
             case maps:get(mode,C) of
                 woolworths ->
+                    case maps:find(woocommerce,C) of
+                        {ok,#{name := Store}} -> label(Panel,[Store,"  ·  Demo pickup"],"shop_product",[{wrap,true}]);
+                        error -> ok
+                    end,
                     label(Panel,"HOW WOULD YOU LIKE TO COLLECT?","shop_kicker",[{wrap,true}]),
                     Methods = flow(Panel,6,2,true),
                     [btn(Methods,undefined,collection(K),{collection,K},
@@ -447,7 +509,7 @@ cart(Page,#{model := #{cart := Cart} = M, config := C}) ->
                 _ -> body(Panel,"Remove unavailable items before checkout.")
             end,
             body(Panel,case maps:get(mode,C) of
-                woolworths -> "No retailer is connected. Try the full checkout without placing an order or paying.";
+                woolworths -> "Pickup is simulated. Try the full checkout without placing an order or paying.";
                 live -> "This cart locks until payment or expiry. Check routing fees in your wallet before paying.";
                 preview -> "Preview checkout uses sample prices. No invoice or payment will be created."
             end),
@@ -486,6 +548,8 @@ thumbnail(Parent,#{art := Art,image := undefined}) when Art =/= none ->
                               {valign,center},{min_width,76},{min_height,64}]);
 thumbnail(_,_) -> ok.
 
+breakdown(#{woocommerce := _,total_cents := Cents}) ->
+    ["Product subtotal  ",erm_shop_model:aud(Cents),"   ·   No shipping or checkout fees calculated"];
 breakdown(#{total_cents := Cents}) ->
     ["Estimated total  ",erm_shop_model:aud(Cents),"   ·   Nothing to pay"];
 breakdown(#{tax_msat := Tax, included_tax_bps := Bps, total_msat := Total}) ->
@@ -536,10 +600,15 @@ payment(Page,#{demo := #{quote := Bill,step := Step},qr := QR}) ->
             body(Scan,"Confirm to preview your receipt and follow a simulated pickup. No funds will move.")
     end,
     btn(Scan,undefined,"Back to cart",demo_cancel,"shop_soft",[{align,start}]),
-    label(Details,"ESTIMATED TOTAL","shop_kicker"),
+    case maps:find(woocommerce,Bill) of
+        {ok,#{name := Store}} ->
+            label(Details,Store,"shop_product",[{wrap,true}]),
+            label(Details,"DEMO SUBTOTAL","shop_kicker");
+        error -> label(Details,"ESTIMATED TOTAL","shop_kicker")
+    end,
     label(Details,total(Bill),"shop_amount"),
     label(Details,collection(maps:get(collection,Bill)),"shop_product"),
-    body(Details,"No retailer is connected. No payment or order will be sent."),
+    body(Details,"Simulated pickup only. No payment or order will be sent."),
     lines(Details,Bill);
 payment(Page,#{model := #{active := O}, verified := Verified, qr := QR}) ->
     header(Page,"02   /   LIGHTNING","Pay with your wallet"),
@@ -608,7 +677,11 @@ receipt(Page,#{total_cents := _,outcome := Stage} = O) ->
     label(Panel,order_number(O),"shop_kicker"),
     label(Panel,total(O),"shop_amount"),
     label(Panel,collection(maps:get(collection,O)),"shop_product"),
-    body(Panel,"Estimate only. No funds moved and no retailer received an order."),
+    case maps:find(woocommerce,O) of
+        {ok,#{name := Store}} -> label(Panel,["WooCommerce  ·  ",Store],"shop_muted",[{wrap,true}]);
+        error -> ok
+    end,
+    body(Panel,"Demo only. No funds moved and no retailer received an order."),
     lines(Panel,O),
     Steps = col(Grid,10,"shop_panel"),
     label(Steps,"SIMULATED PICKUP","shop_kicker"),
@@ -728,6 +801,7 @@ base_css() -> <<
 ".erm_shop {background:#f6f7fa;color:#15253a;font-family:'Inter','Cantarell',sans-serif;font-size:15px;}\n"
 ".erm_shop .shop_head {background:white;padding:15px 24px;border-bottom:1px solid #e1e6ee;}\n"
 ".erm_shop .shop_brand {font-size:22px;font-weight:800;letter-spacing:-0.6px;}\n"
+".erm_shop .shop_sale {background:#126149;color:white;border-radius:6px;padding:3px 7px;font-size:10px;font-weight:800;letter-spacing:1px;}\n"
 ".erm_shop .shop_logo {background:#294acf;color:white;border-radius:12px;font-weight:900;font-size:28px;min-width:38px;min-height:38px;}\n"
 ".erm_shop .shop_badge {color:#754407;background:#fff1c9;font-weight:800;font-size:10px;letter-spacing:1px;border-radius:7px;padding:5px 9px;margin:6px 0;}\n"
 ".erm_shop .shop_tools {padding:16px 24px 0;}\n"

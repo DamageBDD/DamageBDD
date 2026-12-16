@@ -4,6 +4,13 @@
 -export([config/1, products/0, filter/4, quote/2, edit/3, checkout/2,
          new/0, apply_event/2, reconcile/2, journal/1, amount/1, count/1, catalogue/2, apply_demo/2, aud/1]).
 
+%% WooCommerce and OFF both use the existing AUD demo and journal.
+%% This alias selects the storefront on launch without enabling CLN.
+config(#{mode := woocommerce} = Opts) ->
+    case config(Opts#{mode := woolworths}) of
+        {ok,C} -> {ok,C#{initial_store => woocommerce}};
+        Error -> Error
+    end;
 config(#{mode := woolworths} = Opts) ->
     Prices = maps:get(estimates_cents,Opts,#{}),
     case erm_shop_estimate:valid_overrides(Prices) of
@@ -40,9 +47,27 @@ config(Opts) when is_map(Opts) ->
     catch _:_ -> {error, invalid_shop_config} end;
 config(_) -> {error, invalid_shop_config}.
 
+catalogue(#{mode := woolworths} = C,#{store := woocommerce,shop_key := Key,
+                                       store_name := Name,products := Rows}) ->
+    Items = [woo_item(P,Key) || P <- Rows],
+    index(C#{woocommerce => #{key => Key,name => Name}},featured(Items));
 catalogue(#{mode := woolworths,estimates_cents := Overrides} = C,#{products := Rows}) ->
-    Items = erm_shop_estimate:products(Rows,Overrides),
+    index(maps:remove(woocommerce,C),erm_shop_estimate:products(Rows,Overrides)).
+
+index(C,Items) ->
     C#{products := Items,index := maps:from_list([{maps:get(id,P),P} || P <- Items])}.
+
+woo_item(#{code := Code,sku := SKU,category := Category} = P,Key) ->
+    Ref = case SKU of <<>> -> <<"Product ",Code/binary>>; _ -> <<"SKU ",SKU/binary>> end,
+    P#{id => <<"wc-",Key/binary,"-",Code/binary>>,source => woocommerce,
+       description => <<Category/binary,"  ·  "/utf8,Ref/binary>>}.
+
+%% Lead with one available item from each department before filling the
+%% first page. Keep each department's remaining items in catalogue order.
+featured(Items) ->
+    {Available,Unavailable} = lists:partition(fun(#{limit := L}) -> L > 0 end,Items),
+    First = lists:uniq(fun(#{category := Cat}) -> Cat end,Available),
+    First ++ (Available -- First) ++ Unavailable.
 
 product(#{id := Id, name := Name, sats := Price} = P) ->
     true = valid_id(Id) andalso valid_text(Name, 80),
@@ -136,13 +161,15 @@ edit(#{active := undefined, cart := Cart, saved := Saved0}, Action, #{index := I
     end;
 edit(_, _, _) -> {error, checkout_active}.
 
-%% Cent estimates have a separate type and cannot be submitted to CLN.
-quote(#{cart := Cart}, #{mode := woolworths,index := Index}) ->
+%% Both listed and estimated AUD prices stay separate from CLN amounts.
+quote(#{cart := Cart}, #{mode := woolworths,index := Index} = C) ->
     Lines = [#{id => Id, qty => Qty, name => maps:get(name,P), unit_cents => maps:get(aud_cents,P)}
         || {Id,Qty} <- lists:sort(maps:to_list(Cart)), {ok,P} <- [maps:find(Id,Index)],
            integer_in(Qty,1,maps:get(limit,P))],
     case length(Lines) =:= map_size(Cart) of
-        true -> {ok,#{lines => Lines,total_cents => cents(Lines)}};
+        true ->
+            Bill = maps:with([woocommerce],C),
+            {ok,Bill#{lines => Lines,total_cents => cents(Lines)}};
         false -> {error,unavailable_items}
     end;
 quote(#{cart := Cart}, #{index := Index, included_tax_bps := Bps}) ->
@@ -186,18 +213,20 @@ checkout(_, _) -> {error, checkout_active}.
 %% Only the demo store replays these records. Quotes are pinned when entering
 %% checkout. The customer's simulated acknowledgement is the only commit.
 apply_demo(#{cart := Cart} = M,{select_store,Store}) when map_size(Cart) =:= 0 ->
-    true = lists:member(Store,[woolworths,coles,aldi,iga,australia]),
+    true = lists:member(Store,[woolworths,coles,aldi,iga,australia,woocommerce]),
     M#{store_filter => Store};
 apply_demo(M,{basket,_,_} = E) -> apply_event(M,E);
 apply_demo(#{cart := Cart,orders := Orders,ids := Ids} = M,
            {demo_confirmed,#{id := Id,lines := Lines,total_cents := Amount} = Q,At}) ->
-    true = map_size(Q) =:= 4 andalso is_binary(Id) andalso is_integer(At) andalso At > 0,
+    Prefix = demo_prefix(maps:get(store_filter,M,woolworths),Q),
+    true = is_binary(Id) andalso is_integer(At) andalso At > 0,
     true = lists:member(maps:get(collection,Q),[counter,drive_up]),
     match = re:run(Id,<<"^[a-f0-9]{32}\\z">>,[{capture,none}]),
     true = not is_map_key(Id,Ids) andalso map_size(Cart) > 0 andalso length(Lines) =:= map_size(Cart),
-    Cart = maps:from_list([{I,N} || #{id := <<"off-",_/binary>> = I,qty := N,name := Name,
+    Cart = maps:from_list([{I,N} || #{id := I,qty := N,name := Name,
                                      unit_cents := Price} = L <- Lines,
-                           map_size(L) =:= 4, valid_text(Name,640), integer_in(Price,1,1000000)]),
+                           map_size(L) =:= 4, binary:match(I,Prefix) =:= {0,byte_size(Prefix)},
+                           valid_text(Name,640), integer_in(Price,1,1000000)]),
     Amount = cents(Lines),
     O = Q#{outcome => confirmed,created_at => At},
     M#{cart := #{},ids := Ids#{Id => true},orders := [O|Orders]};
@@ -205,6 +234,14 @@ apply_demo(#{orders := Orders} = M,{demo_progress,Id,Stage}) ->
     [O] = [Item || #{id := I,outcome := Old} = Item <- Orders, I =:= Id, Old =:= Stage],
     Next = case Stage of confirmed -> preparing; preparing -> ready; ready -> collected end,
     M#{orders := [case Item =:= O of true -> O#{outcome := Next}; false -> Item end || Item <- Orders]}.
+
+%% Scope the journal to a merchant even if two sites reuse an integer ID.
+demo_prefix(woocommerce,#{woocommerce := #{key := Key,name := Name} = Merchant} = Q)
+        when map_size(Q) =:= 5, map_size(Merchant) =:= 2 ->
+    match = re:run(Key,<<"^[a-f0-9]{20}\\z">>,[{capture,none}]),
+    true = valid_text(Name,256),
+    <<"wc-",Key/binary,"-">>;
+demo_prefix(Store,Q) when Store =/= woocommerce, map_size(Q) =:= 4 -> <<"off-">>.
 
 aud(Cents) when is_integer(Cents), Cents >= 0 ->
     iolist_to_binary(io_lib:format("A$~B.~2..0B",[Cents div 100,Cents rem 100])).

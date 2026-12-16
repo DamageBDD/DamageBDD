@@ -11,7 +11,7 @@ APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
 SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
                 "erm_shop_catalogue", "erm_shop_catalogue_http", "erm_shop_off", "erm_shop_off_bulk", "erm_shop_estimate",
-                "erm_shop_cln", "erm_shop_rest", "erm_shop_qr")
+                "erm_shop_woocommerce", "erm_shop_cln", "erm_shop_rest", "erm_shop_qr")
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
@@ -504,6 +504,13 @@ class StagingTests(unittest.TestCase):
         p = self.stage()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("erm-shop.desktop", p.stderr)
+
+    def test_woocommerce_starter_is_staged(self):
+        path = self.release / "lib/erm-0.1.0/priv/shop/woocommerce-au.json"
+        path.unlink()
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("woocommerce-au.json", p.stderr)
 
     def test_shop_starter_catalogue_is_staged(self):
         path = self.release / "lib/erm-0.1.0/priv/shop/off-au.jsonl"

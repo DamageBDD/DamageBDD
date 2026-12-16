@@ -1,20 +1,24 @@
-%% Local OFF snapshots, independent of the payment worker. Start on first
+%% Read-only online catalogues, independent of the payment worker. Start on first
 %% use and keep scheduling while the ERM desktop is up, even with Shop closed.
 -module(erm_shop_catalogue).
 -behaviour(gen_server).
 -include_lib("kernel/include/file.hrl").
--export([start_link/0, ensure_started/0, status/0, snapshot/0, select/1, refresh/0]).
+-export([start_link/0, start_link/1, ensure_started/0, status/0, snapshot/0, select/1, refresh/0]).
 -export([init/1,handle_call/3,handle_info/2,handle_cast/2,terminate/2]).
 
-start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
+-define(DEFAULT_SHOP,<<"https://fruitandveg2u.com.au">>).
 
-ensure_started() ->
+start_link() -> start_link(woolworths).
+start_link(Store) -> gen_server:start_link({local,?MODULE},?MODULE,{initial,Store},[]).
+
+ensure_started() -> ensure_started(woolworths).
+ensure_started(Store) ->
     case whereis(?MODULE) of
         undefined ->
             Result = case whereis(erm_sup) of
-                undefined -> gen_server:start({local,?MODULE},?MODULE,[],[]);
+                undefined -> gen_server:start({local,?MODULE},?MODULE,{initial,Store},[]);
                 Sup -> supervisor:start_child(Sup,#{id => ?MODULE, restart => transient,
-                    start => {?MODULE,start_link,[]}})
+                    start => {?MODULE,start_link,[Store]}})
             end,
             case Result of
                 {ok,_} -> ok;
@@ -31,8 +35,10 @@ refresh() ->
     end.
 status() -> maps:remove(products,snapshot()).
 select(Store) ->
-    _ = ensure_started(),
-    view({select,Store}).
+    case lists:member(Store,[woolworths,coles,aldi,iga,australia,woocommerce]) of
+        true -> _ = ensure_started(Store),view({select,Store});
+        false -> view(unsupported)
+    end.
 snapshot() -> view(snapshot).
 view(Request) ->
     case call(Request) of
@@ -45,33 +51,45 @@ call(Request) ->
     try gen_server:call(?MODULE,Request,1500)
     catch exit:_ -> {error,unavailable} end.
 
-init([]) ->
+init([]) -> init({initial,woolworths});
+init({initial,Store}) when Store =:= woolworths; Store =:= coles; Store =:= aldi;
+                           Store =:= iga; Store =:= australia; Store =:= woocommerce ->
     Interval = case application:get_env(erm,shop_catalogue_interval,21600) of
         I when is_integer(I), I >= 3600, I =< 604800 -> I;
         _ -> 21600
     end,
-    setup({fun erm_shop_off:fetch/1,fun erm_shop_catalogue_http:delta/1},Interval);
+    setup({fun erm_shop_off:fetch/1,fun erm_shop_catalogue_http:delta/1},
+          fun erm_shop_woocommerce:fetch/1,Interval,Store);
 init(Args) -> test_init(Args).
 
 -ifdef(ERM_SHOP_TEST_NODE).
-test_init({test,Fetch,Interval}) -> setup(Fetch,Interval).
+test_init({test,Fetch,Interval}) ->
+    setup(Fetch,fun(_) -> {error,offline} end,Interval,woolworths);
+test_init({test,Fetch,Woo,Store,Interval}) -> setup(Fetch,Woo,Interval,Store).
 -else.
 test_init(_) -> {stop,badarg}.
 -endif.
 
-%% Keep the five small catalogues separate. Only the visible filter schedules
-%% work. A switch displays its own rows immediately and lets the current job
-%% finish, so switching cannot multiply downloads or bypass server backoff.
-setup(Fetch,Interval) ->
+%% Schedule only the selected store. Allow one worker per provider so a
+%% long OFF download never holds up WooCommerce or shares its retry limits.
+setup(Fetch,Woo,Interval,Store) ->
     process_flag(trap_exit,true),
-    S = #{fetch => Fetch,interval => Interval,entries => #{},store => woolworths,
-          timer => undefined,job => undefined,phase => idle,gate => 0,search_down => 0},
-    {ok,activate(woolworths,S)}.
+    S = #{fetch => Fetch,woo => Woo,interval => Interval,entries => #{},store => Store,
+          timer => undefined,jobs => #{},gate => 0,search_down => 0},
+    {ok,activate(Store,S)}.
+
+provider(woocommerce) -> woocommerce;
+provider(_) -> off.
+
+job(#{store := Store,jobs := Jobs}) -> maps:get(provider(Store),Jobs,undefined).
+
+gate(#{store := woocommerce}) -> 0;
+gate(#{gate := Gate}) -> Gate.
 
 cache(Name) ->
     filename:join([filename:basedir(user_cache,"erm"),"shop",Name]).
 
-starter(Store) ->
+asset(Name) ->
     Base = case code:priv_dir(erm) of
         {error,_} ->
             case filelib:is_dir("apps/erm/priv/shop") of
@@ -80,7 +98,47 @@ starter(Store) ->
             end;
         Priv -> Priv
     end,
-    erm_shop_off_bulk:read(filename:join([Base,"shop","off-au.jsonl"]),Store).
+    filename:join([Base,"shop",Name]).
+
+woo_config() ->
+    Default = #{url => ?DEFAULT_SHOP,name => <<"Fruit and Veg 2U">>},
+    erm_shop_woocommerce:configure(application:get_env(erm,shop_woocommerce,Default)).
+
+woo_entry({ok,#{key := Key,name := Name,url := Url} = Shop},Interval) ->
+    Path = cache("woocommerce-" ++ binary_to_list(Key) ++ "-v1.json"),
+    Data = case load_woo(Path,Key) of
+        {ok,Saved} -> Saved;
+        _ when Url =:= ?DEFAULT_SHOP ->
+            case load_woo(asset("woocommerce-au.json"),Key) of
+                {ok,Starter} -> Starter#{origin := woo_seed};
+                _ -> empty()
+            end;
+        _ -> empty()
+    end,
+    At = case maps:get(origin,Data) of woo_cache -> maps:get(synced_at,Data); _ -> undefined end,
+    initial(woocommerce,Path,Data#{shop => Shop,shop_key => Key,store_name => Name},At,Interval);
+woo_entry({error,Reason},Interval) ->
+    E = initial(woocommerce,undefined,(empty())#{shop => invalid},undefined,Interval),
+    E#{last_error := Reason,next_sync := erlang:system_time(second)+Interval}.
+
+empty() -> #{products => [],total => 0,synced_at => undefined,origin => empty}.
+
+%% The merchant key is checked inside the file as well as in its path.
+load_woo(Path,Key) ->
+    try
+        {ok,#file_info{type = regular,size = Size}} = file:read_link_info(Path),
+        true = Size =< 2097152,
+        {ok,B} = file:read_file(Path),
+        #{<<"shop_key">> := Key,<<"total">> := Total,<<"synced_at">> := At,
+          <<"products">> := Rows} = json:decode(B),
+        true = is_integer(At) andalso At > 0 andalso At =< erlang:system_time(second)+300,
+        true = is_integer(Total) andalso Total >= length(Rows) andalso Total =< 999999999,
+        true = Rows =/= [] andalso length(Rows) =< 300,
+        Ps = [erm_shop_woocommerce:restore(Row) || Row <- Rows],
+        true = length(lists:usort([maps:get(code,P) || P <- Ps])) =:= length(Ps),
+        {ok,#{products => Ps,total => Total,synced_at => At,origin => woo_cache}}
+    catch _:_ -> error end.
+
 
 entry(Store,#{interval := Interval,fetch := Fetch}) ->
     Path = cache("off-au-" ++ atom_to_list(Store) ++ "-v1.json"),
@@ -88,7 +146,7 @@ entry(Store,#{interval := Interval,fetch := Fetch}) ->
     Data = case {Fetch,maps:get(products,Cached)} of
         {F,_} when is_function(F) -> Cached;
         {_,[]} ->
-            case starter(Store) of
+            case erm_shop_off_bulk:read(asset("off-au.jsonl"),Store) of
                 {ok,Rows} -> maps:merge(Cached,Rows#{origin => bundled});
                 _ -> Cached
             end;
@@ -100,10 +158,26 @@ entry(Store,#{interval := Interval,fetch := Fetch}) ->
         undefined -> maps:get(synced_at,Data);
         _ -> undefined
     end,
+    initial(Store,Path,Data,At,Interval).
+
+initial(Store,Path,Data,At,Interval) ->
     Data#{path => Path,store => Store,failures => 0,last_error => undefined,
           retry_at => case At of undefined -> 0; _ -> At+60 end,
           next_sync => case At of undefined -> 0; _ -> At+Interval end}.
 
+activate(woocommerce,#{entries := Entries,jobs := Jobs,interval := Interval} = S) ->
+    Config = woo_config(),
+    Shop = case Config of {ok,C} -> C; _ -> invalid end,
+    case maps:get(woocommerce,Entries,undefined) of
+        #{shop := Shop} when map_get(store,S) =:= woocommerce -> S;
+        #{shop := Shop} -> schedule(S#{store := woocommerce});
+        _ ->
+            %% A changed URL must not inherit a previous merchant's products.
+            stop_job(maps:get(woocommerce,Jobs,undefined)),
+            E = woo_entry(Config,Interval),
+            schedule(S#{store := woocommerce,entries := Entries#{woocommerce => E},
+                        jobs := maps:remove(woocommerce,Jobs)})
+    end;
 activate(Store,#{entries := Entries} = S) ->
     New = case maps:is_key(Store,Entries) of
         true -> Entries;
@@ -113,49 +187,62 @@ activate(Store,#{entries := Entries} = S) ->
 
 current(#{entries := Entries,store := Store}) -> maps:get(Store,Entries).
 
-public(#{job := Job,phase := Phase,gate := Gate} = S) ->
+public(S) ->
+    Gate = gate(S), Job = job(S),
+    Phase = case Job of undefined -> idle; _ -> maps:get(phase,Job) end,
     E = current(S),
-    D = maps:without([path,failures],E),
+    D = maps:without([path,failures,shop],E),
     Due = max(Gate,maps:get(next_sync,E)),
     D#{count => length(maps:get(products,E)),syncing => Job =/= undefined,phase => Phase,
        retry_at := max(Gate,maps:get(retry_at,E)),
        next_sync := case Job of undefined -> Due; _ -> undefined end}.
 
 handle_call(snapshot,_,S) -> {reply,public(S),S};
-handle_call({select,Store},_,#{store := Store} = S) -> {reply,public(S),S};
+handle_call({select,Store},_,#{store := Store} = S) when Store =/= woocommerce -> {reply,public(S),S};
 handle_call({select,Store},_,S) when Store =:= woolworths; Store =:= coles; Store =:= aldi;
-                                   Store =:= iga; Store =:= australia ->
+                                   Store =:= iga; Store =:= australia; Store =:= woocommerce ->
     New = activate(Store,S),
     {reply,public(New),New};
-handle_call(refresh,_,#{job := Job} = S) when Job =/= undefined ->
-    {reply,{error,syncing},S};
 handle_call(refresh,_,#{timer := T} = S) ->
-    case maps:get(retry_at,public(S)) > erlang:system_time(second) of
-        true -> {reply,{error,cooldown},S};
-        false ->
+    Now = erlang:system_time(second),
+    case public(S) of
+        #{syncing := true} -> {reply,{error,syncing},S};
+        #{retry_at := At} when At > Now -> {reply,{error,cooldown},S};
+        _ ->
             _ = erlang:cancel_timer(T),
             {reply,ok,start_fetch(S)}
     end;
 handle_call(_,_,S) -> {reply,{error,unsupported},S}.
 handle_cast(_,S) -> {noreply,S}.
 
-handle_info({timeout,T,sync},#{timer := T,job := undefined} = S) when is_reference(T) ->
+handle_info({timeout,T,sync},#{timer := T} = S) when is_reference(T) ->
     {noreply,start_fetch(S)};
-handle_info({daily,Token},#{job := {_,Token,_,Store},entries := Entries} = S) ->
+handle_info({daily,Token},#{jobs := #{off := #{token := Token,store := Store} = J} = Jobs,
+                             entries := Entries} = S) ->
     E = maps:get(Store,Entries),
-    {noreply,notify(S#{phase := daily,search_down := erlang:system_time(second)+3600,
+    {noreply,notify(S#{jobs := Jobs#{off := J#{phase := daily}},
+        search_down := erlang:system_time(second)+3600,
         entries := Entries#{Store := E#{search_error => {http_status,503}}}})};
-handle_info({result,Token,Reply},#{job := {_,Token,Deadline,Store}} = S) ->
-    _ = erlang:cancel_timer(Deadline),
-    {noreply,finish(Reply,Store,S)};
-handle_info({timeout,D,deadline},#{job := {Pid,_,D,Store}} = S) ->
-    exit(Pid,kill),
-    {noreply,finish({error,timeout},Store,S)};
-handle_info({'EXIT',Pid,_},#{job := {Pid,_,D,Store}} = S) ->
-    _ = erlang:cancel_timer(D),
-    {noreply,finish({error,sync_failed},Store,S)};
+handle_info({result,Token,Reply},S) -> complete(token,Token,Reply,S);
+handle_info({timeout,D,deadline},S) -> complete(deadline,D,{error,timeout},S);
+handle_info({'EXIT',Pid,_},S) -> complete(pid,Pid,{error,sync_failed},S);
 handle_info(_,S) -> {noreply,S}.
 
+complete(Key,Ref,Reply,#{jobs := Jobs} = S) ->
+    case [J || J <- maps:values(Jobs),maps:get(Key,J) =:= Ref] of
+        [#{store := Store,deadline := D,phase := Phase} = J] ->
+            case Key of deadline -> stop_job(J); _ -> erlang:cancel_timer(D) end,
+            Rest = maps:remove(provider(Store),Jobs),
+            {noreply,finish(Reply,Store,Phase,S#{jobs := Rest})};
+        [] -> {noreply,S}
+    end.
+
+stop_job(undefined) -> ok;
+stop_job(#{pid := Pid,deadline := D}) ->
+    _ = erlang:cancel_timer(D),exit(Pid,kill),ok.
+
+source(#{store := woocommerce,woo := Woo} = S) ->
+    {woocommerce,{Woo,maps:get(shop,current(S))}};
 source(#{fetch := F}) when is_function(F) -> {test,F};
 source(#{fetch := Fetch,search_down := Down}) ->
     case application:get_env(erm,shop_catalogue_export,undefined) of
@@ -170,7 +257,7 @@ source(#{fetch := Fetch,search_down := Down}) ->
 
 daily_enabled() -> application:get_env(erm,shop_catalogue_daily,true) =:= true.
 
-start_fetch(#{store := Store} = S) ->
+start_fetch(#{store := Store,jobs := Jobs} = S) ->
     Parent = self(), Token = make_ref(),
     #{products := Rows,path := Path} = current(S),
     {Phase,_} = Source = source(S),
@@ -181,10 +268,18 @@ start_fetch(#{store := Store} = S) ->
         catch _:_ -> {error,sync_failed} end,
         Parent ! {result,Token,Result}
     end),
-    Timeout = case Phase of file -> 1200000; test -> 150000; _ -> 810000 end,
-    notify(S#{job := {Pid,Token,erlang:start_timer(Timeout,self(),deadline),Store},
-              phase := Phase,timer := undefined}).
+    Timeout = case Phase of file -> 1200000; test -> 150000; woocommerce -> 150000; _ -> 810000 end,
+    J = #{pid => Pid,token => Token,deadline => erlang:start_timer(Timeout,self(),deadline),
+          store => Store,phase => Phase},
+    notify(S#{jobs := Jobs#{provider(Store) => J},timer := undefined}).
 
+fetch({woocommerce,{_,invalid}},_,_,_) -> {error,invalid_woocommerce_url};
+fetch({woocommerce,{Woo,#{key := Key} = Shop}},woocommerce,_,_) ->
+    case Woo(Shop) of
+        {ok,#{products := [_|_]} = Data} -> {ok,Data#{origin => woocommerce,shop_key => Key}};
+        {ok,_} -> {error,empty_catalogue};
+        {error,_} = Error -> Error
+    end;
 fetch({test,Fetch},_,_,_) -> Fetch();
 fetch({file,File},Store,_,_) ->
     case (is_list(File) orelse is_binary(File)) andalso filename:pathtype(File) =:= absolute of
@@ -278,7 +373,7 @@ restore_change(#{<<"product">> := Row,<<"stores">> := Tags}) ->
     true = length(Tags) =:= length(Stores) andalso lists:member(australia,Stores),
     {Code,maps:from_list([{K,P} || K <- Stores])}.
 
-finish(Reply,Store,#{entries := Entries,interval := Interval,phase := Phase,fetch := F} = S) ->
+finish(Reply,Store,Phase,#{entries := Entries,interval := Interval,fetch := F} = S) ->
     E = maps:get(Store,Entries),
     Now = erlang:system_time(second),
     {New,Pause} = case Reply of
@@ -298,12 +393,17 @@ finish(Reply,Store,#{entries := Entries,interval := Interval,phase := Phase,fetc
                 retry_at := Now+Delay},Hold}
     end,
     Gate = case {Phase,is_function(F)} of
+        {woocommerce,_} -> maps:get(gate,S);
         {file,_} -> 0;
         {_,true} -> 0;
         {search,_} -> Now+max(7,Pause);
         _ -> Now+Pause
     end,
-    notify(schedule(S#{entries := Entries#{Store := New},gate := Gate,phase := idle,job := undefined})).
+    Updated = S#{entries := Entries#{Store := New},gate := Gate},
+    case provider(maps:get(store,S)) =:= provider(Store) of
+        true -> notify(schedule(Updated));
+        false -> Updated
+    end.
 
 backoff({retry_after,Secs},_,_) -> {max(60,Secs),max(60,Secs)};
 backoff({search_503,{retry_after,_} = R},I,F) -> backoff(R,I,F);
@@ -314,20 +414,22 @@ backoff({http_status,429},_,_) -> {60,60};
 backoff({http_status,Code},Interval,_) when Code >= 400, Code < 500 -> {Interval,0};
 backoff(_,Interval,F) -> {min(Interval,(60 bsl min(F,8)) + rand:uniform(15)),0}.
 
-schedule(#{job := undefined,timer := Timer,gate := Gate} = S) ->
+schedule(#{timer := Timer} = S) ->
     case Timer of undefined -> ok; _ -> erlang:cancel_timer(Timer) end,
-    Due = max(Gate,maps:get(next_sync,current(S))),
-    Delay = max(0,Due-erlang:system_time(second)),
-    S#{timer := erlang:start_timer(Delay*1000,self(),sync)};
-schedule(S) -> S.
+    case job(S) of
+        undefined ->
+            Due = max(gate(S),maps:get(next_sync,current(S))),
+            Delay = max(0,Due-erlang:system_time(second)),
+            S#{timer := erlang:start_timer(Delay*1000,self(),sync)};
+        _ -> S#{timer := undefined}
+    end.
 
 notify(S) ->
     case whereis(erm_shop) of undefined -> ok; Pid -> Pid ! {catalogue_changed,self()} end,
     S.
-terminate(_,#{job := {Pid,_,_,_}}) -> exit(Pid,kill),ok;
-terminate(_,_) -> ok.
+terminate(_,#{jobs := Jobs}) -> lists:foreach(fun stop_job/1,maps:values(Jobs)).
 
-%% No prices, order data, credentials or executable Erlang terms in the cache.
+%% OFF caches exclude prices. WooCommerce prices live only in its separate snapshots.
 load(Path) ->
     try
         {ok,#file_info{type = regular,size = Size}} = file:read_link_info(Path),

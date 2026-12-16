@@ -33,6 +33,91 @@ focuses search. Escape clears filters or goes back without cancelling a pending
 payment. Preview stops before invoice creation and has its own local cart.
 The older wx sample remains available separately.
 
+## WooCommerce groceries
+
+Open **Shop → Browse WooCommerce** from Preview or choose **WooCommerce**
+in the Australian grocery store selector. The default shop is
+[Fruit and Veg 2U](https://fruitandveg2u.com.au/), a Sydney greengrocer.
+Its public [WooCommerce Store API](https://developer.woocommerce.com/docs/apis/store-api/)
+provides product data without credentials. ERM has no ordering relationship
+with this shop. Only product pages are requested.
+
+Search by product name, category or SKU. The cards show the advertised AUD
+price and availability at the capture time displayed above the filters.
+Unavailable items have a disabled Add button. The cart uses integer cents
+from the active price, including sale prices. It excludes shipping and any
+checkout adjustments. Open Food Facts estimates never override these prices.
+
+Follow **Review cart → Try checkout → Simulate scan → Confirm demo**.
+The existing grocery checkout keeps the reviewed amount fixed during the
+simulation. The QR contains a local reference. The receipt records the shop
+and itemised amounts and supports simulated picking and collection. No stock
+is reserved, order submitted, invoice created or funds moved. The project
+link is available in the cart and receipt.
+
+### Store and network settings
+
+For direct launch on a demo desktop, merge the following into the existing
+application settings. Keep live merchant settings on a separate account.
+
+```erlang
+[{erm, [
+    {shop, #{mode => woocommerce}},
+    {shop_woocommerce, #{url => <<"https://fruitandveg2u.com.au">>,
+                         name => <<"Fruit and Veg 2U">>}},
+    {shop_catalogue_interval, 21600}
+]}].
+```
+
+The store and interval above are the defaults. For a one-session test from
+the running Preview desktop, use the ERM shell.
+
+```erlang
+erm_shop:close().
+application:set_env(erm,shop,#{mode => woocommerce}).
+erm_shop:show().
+erm_shop_catalogue:status().
+```
+
+The status should show `store => woocommerce`. A successful fetch reports
+`origin => woocommerce` and `last_error => undefined`. Shop retains its
+existing grocery journal and internal `mode => woolworths` for compatibility.
+An existing cart takes priority over the launch selection. Finish or empty
+it before changing stores. When switching to another WooCommerce site, use
+its public HTTPS WordPress root, including any installation subdirectory,
+then reopen Shop. Omit the API path, credentials, query and fragment. The
+display name is optional. Each site has separate product IDs and a private
+`$XDG_CACHE_HOME/erm/shop/woocommerce-<site-key>-v1.json` snapshot.
+
+By default ERM connects directly to public addresses on port 443, verifies
+the hostname against system CA trust and rejects redirects. On networks
+that require a trusted HTTP CONNECT proxy, set the ERM application option
+`{shop_catalogue_proxy, "http://proxy.example:8118"}` with your proxy host
+and port. This optional setting applies to both catalogue providers. The
+proxy resolves the store address and must restrict destinations to public
+sites. ERM still verifies TLS using the store hostname. Use a proxy without
+credentials and configure trusted CA certificates in the runtime if needed.
+The default `direct` setting ignores shell proxy variables.
+
+### Coverage and recovery
+
+- The worker requests `GET /wp-json/wc/store/v1/products` in ascending ID
+  order, up to three pages of 100 simple products. It uses the active AUD
+  price with two decimal places, accepting 1 to 1,000,000 cents. It skips
+  products requiring options, ranges or currency conversion. Backorders
+  and unsupported quantity steps cannot be added. The upper bound is 99
+  units, reduced by any stricter published limit.
+- The selected catalogue refreshes every six hours by default. **Refresh**
+  respects a one-minute cooldown and server retry requests. WooCommerce can
+  sync while Open Food Facts is waiting for a daily file or retry.
+- A failed, empty or inconsistent download keeps the previous successful
+  snapshot. `woo_cache` indicates a saved capture. Without one, the default
+  shop can show `woo_seed`, 18 selected product records captured on
+  17 December 2026 Sydney time from the public products endpoint. These are
+  stored in `priv/shop/woocommerce-au.json` without images or descriptions.
+  Other shops never use this selection. The window reports failures and
+  the next retry time alongside the capture date.
+
 ## Australian grocery demo
 
 Open **Shop → Try Australian groceries** in the default preview. To open this
