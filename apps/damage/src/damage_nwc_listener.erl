@@ -5,6 +5,10 @@
 
 -behaviour(gen_server).
 
+-ifdef(TEST).
+-export([test_state/2, handle_ws_message/2]).
+-endif.
+
 -include_lib("kernel/include/logger.hrl").
 
 -export([
@@ -78,7 +82,12 @@
     circuit_open_ms = ?DEFAULT_CIRCUIT_OPEN_MS,
     health_status = starting
 }).
-%% damage_nwc_listener.erl / damage_nwc_wallet listener state
+-ifdef(TEST).
+test_state(Wallet, Sink) ->
+    #state{service_pubkey = Wallet, conns = #{
+        <<"fixture">> => #{conn_pid => Sink, stream_ref => fixture}
+    }}.
+-endif.
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -90,14 +99,7 @@ publish_info() ->
     gen_server:cast(?MODULE, publish_info).
 
 supported_methods() ->
-    [
-        <<"get_info">>,
-        <<"get_balance">>,
-        <<"pay_invoice">>,
-        <<"make_invoice">>,
-        <<"lookup_invoice">>,
-        <<"list_transactions">>
-    ].
+    damage_nwc_request_handler:supported_methods().
 
 %% Keep NWC listener/probe relays bounded and predictable. A large relay list
 %% makes the gen_server spend time connecting to bad relays while ephemeral
@@ -226,6 +228,8 @@ handle_call(state_summary, _From, State) ->
 handle_call(_Call, _From, State) ->
     {reply, ok, State}.
 
+handle_cast({wallet_request, Event}, State) ->
+    {noreply, handle_request_event(Event, State)};
 handle_cast({add_relays, NewRelays0}, State = #state{relays = Relays0}) ->
     NewRelays = sanitize_nwc_relays(NewRelays0),
     Relays = sanitize_nwc_relays(Relays0 ++ NewRelays),
@@ -629,20 +633,29 @@ handle_ws_message(Msg, State) when is_binary(Msg) ->
 handle_ws_message(_Msg, State) ->
     State.
 
-handle_request_event(#{<<"id">> := EventId} = Event, #state{seen = Seen} = State) ->
+handle_request_event(Event, #state{seen = Seen, service_pubkey = Wallet} = State)
+    when is_map(Event) ->
+    EventId = maps:get(<<"id">>, Event, maps:get(id, Event, undefined)),
     case maps:is_key(EventId, Seen) of
-        true ->
-            ?LOG_DEBUG("NWC Event seen ~p", [event_summary(Event)]),
-            State;
+        true -> State;
         false ->
-            ?LOG_DEBUG("NWC Event unseen ~p", [event_summary(Event)]),
-            handle_new_request_event(Event, State#state{seen = maps:put(EventId, true, Seen)})
-    end.
+            case damage_nwc_request_event:verify(Event, Wallet) of
+                {ok, #{id := EventId} = Verified} ->
+                    Wire = maps:from_list([{atom_to_binary(K), V} || {K, V} <- maps:to_list(Verified)]),
+                    handle_new_request_event(Wire, State#state{seen = maps:put(EventId, true, Seen)});
+                {error, _} -> State
+            end
+    end;
+handle_request_event(_, State) ->
+    State.
 
 handle_new_request_event(Event, #state{crypto_handler = CryptoHandler} = State) ->
     case decode_request(CryptoHandler, Event) of
         {ok, RequestCtx} ->
-            Method = maps:get(<<"method">>, RequestCtx, <<"unknown">>),
+            Method = case maps:get(<<"method">>, RequestCtx, undefined) of
+                M when is_binary(M), byte_size(M) =< 64 -> M;
+                _ -> <<"unknown">>
+            end,
             ClientPub = maps:get(<<"pubkey">>, Event, undefined),
             RequestId = maps:get(<<"id">>, Event, undefined),
             ResponsePayload =
@@ -660,7 +673,10 @@ handle_new_request_event(Event, #state{crypto_handler = CryptoHandler} = State) 
                         )
                 end,
             log_response_payload(Method, ClientPub, RequestId, ResponsePayload),
-            Res = send_response(Event, ResponsePayload, State),
+            Res = case send_response(Event, ResponsePayload, State) of
+                ok -> ok;
+                _ -> publication_failed
+            end,
             ?LOG_DEBUG("Send NIP-47 response result=~p payload_summary=~p", [
                 Res, response_payload_summary(ResponsePayload)
             ]),
@@ -693,9 +709,6 @@ nwc_error_payload(Method, Error0) ->
         <<"response">> => null
     }.
 
-normalize_nwc_result(<<"pay_invoice">>, Result0) ->
-    Result = normalize_map(Result0),
-    #{<<"preimage">> => maps:get(<<"preimage">>, Result, <<>>)};
 normalize_nwc_result(<<"get_balance">>, Result0) ->
     Result = normalize_map(Result0),
     #{<<"balance">> => maps:get(<<"balance">>, Result, 0)};
@@ -730,34 +743,28 @@ response_payload_summary(Payload) when is_map(Payload) ->
         response => term_shape(maps:get(<<"response">>, Payload, undefined))
     }.
 
-nwc_error_summary(Reason) ->
-    compact_term(Reason).
+nwc_error_summary(invalid_request_json) -> invalid_request_json;
+nwc_error_summary({request_decrypt_failed, _}) -> decryption_failed;
+nwc_error_summary(_) -> request_failed.
 
 decode_request(CryptoHandler, Event) ->
     ClientPub = maps:get(<<"pubkey">>, Event, undefined),
     case
         damage_otp_compat:catch_value(fun() -> apply(CryptoHandler, nwc_decode_request, [Event]) end)
     of
-        {ok, Req0} when is_map(Req0) ->
+        {ok, #{<<"method">> := Method} = Req0} when is_binary(Method), byte_size(Method) =< 64 ->
             {ok, ensure_client_pubkey(Req0, ClientPub)};
-        {ok, _Req} = Ok ->
-            Ok;
+        {ok, _} ->
+            {error, invalid_request_json};
         {'EXIT', Reason} ->
             {error, Reason};
         Error ->
             {error, Error}
     end.
 
-ensure_client_pubkey(Req, undefined) ->
-    Req;
-ensure_client_pubkey(Req = #{<<"client_pubkey">> := _}, _ClientPub) ->
-    Req;
-ensure_client_pubkey(Req = #{client_pubkey := _}, _ClientPub) ->
-    Req;
 ensure_client_pubkey(Req, ClientPub) ->
-    %% NIP-47 plaintext usually contains method/params only. The nostr event
-    %% pubkey is the client key and is required for ledger-event filtering.
-    maps:put(<<"client_pubkey">>, ClientPub, Req).
+    %% Only the verified envelope identifies the requesting client.
+    maps:put(<<"client_pubkey">>, ClientPub, maps:remove(client_pubkey, Req)).
 
 send_response(_Event, _Payload, #state{conns = Conns}) when map_size(Conns) =:= 0 ->
     {error, disconnected};
@@ -781,9 +788,9 @@ send_response(Event, Payload, _State = #state{crypto_handler = CryptoHandler, co
                     ),
                     {error, Results}
             end;
-        {error, Reason} ->
-            ?LOG_WARNING("Failed to encode NIP-47 response: ~p", [compact_term(Reason)]),
-            {error, Reason}
+        {error, _} ->
+            ?LOG_WARNING("Failed to encode NIP-47 response"),
+            {error, encoding_failed}
     end.
 
 encode_response(CryptoHandler, Event, Payload) ->
@@ -863,6 +870,7 @@ normalize_map(Map) when is_map(Map) ->
 
 normalize_value(V) when is_map(V) ->
     normalize_map(V);
+normalize_value([]) -> [];
 normalize_value(V) when is_list(V) ->
     case io_lib:printable_list(V) of
         true -> to_binary(V);

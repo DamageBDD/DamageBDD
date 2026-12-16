@@ -3,9 +3,14 @@
 -author("Steven Joseph <steven@stevenjoseph.in>").
 -license("Apache-2.0").
 
--include_lib("kernel/include/logger.hrl").
+-export([handle_nip47_request/1, supported_methods/0]).
 
--export([handle_nip47_request/1]).
+%% One read-only allowlist for both relay subscribers and the info event.
+%% No node payment is safe until durable reservation, settlement and replay
+%% checks cover the entire operation. Invoice creation also needs a working
+%% client-specific credit path. External L402 settlement is independent.
+supported_methods() ->
+    [<<"get_info">>, <<"get_balance">>, <<"lookup_invoice">>, <<"list_transactions">>].
 
 handle_nip47_request(#{<<"method">> := <<"get_info">>}) ->
     {ok, #{
@@ -14,169 +19,61 @@ handle_nip47_request(#{<<"method">> := <<"get_info">>}) ->
         pubkey => damage_nostr:public_key_hex(),
         network => <<"bitcoin">>,
         block_height => 0,
-        methods => [
-            <<"get_info">>,
-            <<"get_balance">>,
-            <<"pay_invoice">>,
-            <<"make_invoice">>,
-            <<"lookup_invoice">>,
-            <<"list_transactions">>
-        ]
+        methods => supported_methods()
     }};
-handle_nip47_request(#{<<"method">> := <<"get_balance">>} = Req) ->
-    case resolve_request_session(Req) of
-        {ok, Owner, LedgerCt, ClientPubHex} ->
-            try damage_nwc_wallet:ledger_balance_msat(Owner, LedgerCt, ClientPubHex) of
-                {ok, BalanceMsat} when is_integer(BalanceMsat) ->
-                    {ok, #{balance => BalanceMsat}};
-                {error, Why} ->
-                    {error, nwc_error(<<"LEDGER_BALANCE_FAILED">>, fmt(Why))};
-                Other ->
-                    {error, nwc_error(<<"LEDGER_BALANCE_FAILED">>, fmt(Other))}
-            catch
-                Class:Reason ->
-                    {error, nwc_error(<<"LEDGER_BALANCE_FAILED">>, fmt({Class, Reason}))}
-            end;
-        {error, Code, Message} ->
-            {error, nwc_error(Code, Message)}
+handle_nip47_request(#{<<"method">> := Method} = Req) ->
+    case lists:member(Method, supported_methods()) of
+        true ->
+            try read(Method, Req, maps:get(<<"params">>, Req, #{}))
+            catch _:_ -> {error, nwc_error(<<"INTERNAL">>, <<"Wallet read failed">>)} end;
+        false ->
+            {error, nwc_error(<<"RESTRICTED">>, <<"Wallet is read-only">>)}
     end;
-handle_nip47_request(
-    #{
-        <<"method">> := <<"pay_invoice">>,
-        <<"params">> := #{<<"invoice">> := Invoice}
-    } = Req
-) ->
-    handle_pay_invoice(Req, Invoice);
-handle_nip47_request(
-    #{
-        <<"method">> := <<"pay_invoice">>,
-        <<"params">> := #{invoice := Invoice}
-    } = Req
-) ->
-    handle_pay_invoice(Req, Invoice);
-handle_nip47_request(
-    #{
-        <<"method">> := <<"make_invoice">>,
-        <<"params">> := Params
-    } = Req
-) ->
-    handle_make_invoice(Req, Params);
-handle_nip47_request(
-    #{
-        <<"method">> := <<"lookup_invoice">>,
-        <<"params">> := Params
-    }
-) ->
-    handle_lookup_invoice(Params);
-handle_nip47_request(
-    #{
-        <<"method">> := <<"list_transactions">>,
-        <<"params">> := Params
-    } = Req
-) when is_map(Params) ->
+handle_nip47_request(_) ->
+    {error, nwc_error(<<"BAD_REQUEST">>, <<"Missing method">>)}.
+
+read(<<"get_balance">>, Req, _) ->
+    case resolve_request_session(Req) of
+        {ok, Owner, Ct, Client} ->
+            case damage_nwc_wallet:ledger_balance_msat(Owner, Ct, Client) of
+                {ok, B} when is_integer(B), B >= 0 -> {ok, #{balance => B}};
+                _ -> {error, nwc_error(<<"LEDGER_BALANCE_FAILED">>, <<"Balance unavailable">>)}
+            end;
+        {error, Code, Message} -> {error, nwc_error(Code, Message)}
+    end;
+read(<<"list_transactions">>, Req, Params) when is_map(Params) ->
     handle_list_transactions(Req, Params);
-handle_nip47_request(#{<<"method">> := <<"list_transactions">>} = Req) ->
-    handle_list_transactions(Req, #{});
-handle_nip47_request(Req) ->
-    ?LOG_WARNING("Unhandled NIP-47 method=~p", [maps:get(<<"method">>, Req, undefined)]),
-    {error, nwc_error(<<"NOT_IMPLEMENTED">>, <<"NIP-47 method is not implemented yet">>)}.
+read(<<"lookup_invoice">>, Req, Params) when is_map(Params) ->
+    %% Never pass a caller-supplied label to the node-wide CLN invoice list.
+    %% Only return a matching entry in the authenticated client's history.
+    case resolve_request_session(Req) of
+        {ok, Owner, Ct, Client} -> lookup(Owner, Ct, Client, invoice_hash(Params));
+        {error, Code, Message} -> {error, nwc_error(Code, Message)}
+    end;
+read(_, _, _) ->
+    {error, nwc_error(<<"BAD_REQUEST">>, <<"Invalid parameters">>)}.
 
-handle_pay_invoice(Req, Invoice0) ->
-    Invoice = to_bin(Invoice0),
-    case request_pubkey(Req) of
-        undefined ->
-            {error, nwc_error(<<"UNAUTHORIZED">>, <<"No account mapping for request pubkey">>)};
-        _AeAccount ->
-            ?LOG_INFO(
-                "NWC pay_invoice request invoice_sha256=~p",
-                [lower_hex(crypto:hash(sha256, Invoice))]
-            ),
-            try damage_cln:pay_invoice(Invoice) of
-                PayRes ->
-                    ?LOG_INFO("NWC pay_invoice completed"),
-                    normalize_pay_invoice_result(PayRes)
-            catch
-                Class:Reason ->
-                    ?LOG_WARNING("NWC pay_invoice crashed class=~p", [Class]),
-                    {error, nwc_error(<<"PAYMENT_FAILED">>, fmt({Class, Reason}))}
-            end
-    end.
+invoice_hash(#{<<"payment_hash">> := Hash}) -> Hash;
+invoice_hash(#{<<"invoice">> := Bolt}) when is_binary(Bolt), byte_size(Bolt) > 0,
+                                         byte_size(Bolt) =< 8192 ->
+    case damage_cln:decode_invoice(Bolt) of
+        #{payment_hash := Hash} -> Hash;
+        #{<<"payment_hash">> := Hash} -> Hash;
+        _ -> undefined
+    end;
+invoice_hash(_) -> undefined.
 
-normalize_pay_invoice_result(#{status := complete} = Res) ->
-    {ok, #{
-        preimage => pick_first([
-            maps:get(payment_preimage, Res, undefined),
-            maps:get(preimage, Res, undefined)
-        ]),
-        fees_paid => msat_to_int(maps:get(amount_sent_msat, Res, 0)) -
-            msat_to_int(maps:get(amount_msat, Res, 0)),
-        type => <<"outgoing">>,
-        invoice => maps:get(bolt11, Res, <<>>)
-    }};
-normalize_pay_invoice_result(#{status := <<"complete">>} = Res) ->
-    normalize_pay_invoice_result(maps:put(status, complete, Res));
-normalize_pay_invoice_result(#{payment_preimage := Preimage} = Res) ->
-    {ok, #{
-        preimage => to_bin(Preimage),
-        fees_paid => msat_to_int(maps:get(amount_sent_msat, Res, 0)) -
-            msat_to_int(maps:get(amount_msat, Res, 0)),
-        type => <<"outgoing">>,
-        invoice => maps:get(bolt11, Res, <<>>)
-    }};
-normalize_pay_invoice_result(#{preimage := Preimage} = Res) ->
-    {ok, #{
-        preimage => to_bin(Preimage),
-        fees_paid => msat_to_int(maps:get(amount_sent_msat, Res, 0)) -
-            msat_to_int(maps:get(amount_msat, Res, 0)),
-        type => <<"outgoing">>,
-        invoice => maps:get(bolt11, Res, <<>>)
-    }};
-normalize_pay_invoice_result(#{code := _, message := _} = Err) ->
-    {error, nwc_error(<<"PAYMENT_FAILED">>, jsx:encode(normalize_map(Err)))};
-normalize_pay_invoice_result(#{<<"code">> := _, <<"message">> := _} = Err) ->
-    {error, nwc_error(<<"PAYMENT_FAILED">>, jsx:encode(Err))};
-normalize_pay_invoice_result(Other) ->
-    ?LOG_WARNING("Unexpected CLN pay_invoice result"),
-    {error, nwc_error(<<"PAYMENT_FAILED">>, to_bin(Other))}.
-
-handle_make_invoice(Req, Params) ->
-    AmountMsat = read_int(Params, [<<"amount">>, amount, <<"amount_msat">>, amount_msat], 0),
-    Description = read_bin(
-        Params,
-        [<<"description">>, description, <<"memo">>, memo],
-        <<"DamageBDD NWC invoice">>
-    ),
-    Expiry = read_int(Params, [<<"expiry">>, expiry], 3600),
-    Label = make_nwc_label(request_pubkey(Req)),
-    try damage_cln:create_invoice(AmountMsat, Description, Expiry, Label) of
-        #{bolt11 := Bolt11, payment_hash := PaymentHash} = Inv ->
-            {ok, #{
-                invoice => Bolt11,
-                payment_hash => PaymentHash,
-                expires_at => maps:get(expires_at, Inv, 0)
-            }};
-        Other ->
-            {error, nwc_error(<<"INTERNAL">>, to_bin(Other))}
-    catch
-        Class:Reason ->
-            {error, nwc_error(<<"INTERNAL">>, fmt({Class, Reason}))}
-    end.
-
-handle_lookup_invoice(Params) ->
-    case read_optional_bin(Params, [<<"payment_hash">>, payment_hash, <<"invoice">>, invoice]) of
-        undefined ->
-            {error, nwc_error(<<"BAD_REQUEST">>, <<"payment_hash or invoice required">>)};
-        Lookup ->
-            try damage_cln:list_invoices_by_label(Lookup) of
-                #{invoices := Invoices} ->
-                    {ok, #{invoices => Invoices}};
-                Other ->
-                    {ok, normalize_map(Other)}
-            catch
-                Class:Reason ->
-                    {error, nwc_error(<<"INTERNAL">>, fmt({Class, Reason}))}
-            end
-    end.
+lookup(Owner, Ct, Client, Hash) when is_binary(Hash), byte_size(Hash) =:= 64 ->
+    case damage_nwc_wallet:ledger_transactions(Owner, Ct, Client, 100, 0) of
+        {ok, Txs} when is_list(Txs) ->
+            case [Tx || #{ref := Ref} = Tx <- Txs, Ref =:= Hash] of
+                [Tx] -> {ok, ledger_tx_to_nwc(Tx)};
+                _ -> {error, nwc_error(<<"NOT_FOUND">>, <<"No match in recent wallet history">>)}
+            end;
+        _ -> {error, nwc_error(<<"INTERNAL">>, <<"Wallet history unavailable">>)}
+    end;
+lookup(_, _, _, _) ->
+    {error, nwc_error(<<"BAD_REQUEST">>, <<"Invalid payment hash or invoice">>)}.
 
 handle_list_transactions(Req, Params) ->
     case resolve_request_session(Req) of
@@ -195,13 +92,11 @@ handle_list_transactions(Req, Params) ->
                         transaction_matches(Params, ledger_tx_to_nwc(Tx))
                     ],
                     {ok, #{transactions => take(Limit, drop(Offset, Filtered))}};
-                {error, Why} ->
-                    {error, nwc_error(<<"INTERNAL">>, fmt(Why))};
-                Other ->
-                    {error, nwc_error(<<"INTERNAL">>, fmt(Other))}
+                _ ->
+                    {error, nwc_error(<<"INTERNAL">>, <<"Wallet history unavailable">>)}
             catch
-                Class:Reason ->
-                    {error, nwc_error(<<"INTERNAL">>, fmt({Class, Reason}))}
+                _:_ ->
+                    {error, nwc_error(<<"INTERNAL">>, <<"Wallet history unavailable">>)}
             end;
         {error, Code, Message} ->
             {error, nwc_error(Code, Message)}
@@ -211,8 +106,7 @@ request_pubkey(#{<<"client_pubkey">> := WalletPubKey}) ->
     WalletPubKey;
 request_pubkey(#{client_pubkey := WalletPubKey}) ->
     WalletPubKey;
-request_pubkey(Unknown) ->
-    ?LOG_DEBUG("request_pubkey ~p", [Unknown]),
+request_pubkey(_) ->
     undefined.
 
 resolve_request_session(Req) ->
@@ -224,8 +118,8 @@ resolve_request_session(Req) ->
             case damage_nwc_wallet:resolve_owner_and_ledger_by_client_pubkey(ClientPubHex) of
                 {ok, Owner, LedgerCt} ->
                     {ok, Owner, LedgerCt, ClientPubHex};
-                {error, Why} ->
-                    {error, <<"UNAUTHORIZED">>, fmt({unknown_nwc_client, Why})}
+                {error, _} ->
+                    {error, <<"UNAUTHORIZED">>, <<"Wallet session unavailable">>}
             end
     end.
 
@@ -236,18 +130,6 @@ nwc_error(Code, Message) ->
             message => to_bin(Message)
         }
     }.
-
-make_nwc_label(undefined) ->
-    make_nwc_label(<<>>);
-make_nwc_label(ClientPub0) ->
-    Ts = integer_to_binary(erlang:system_time(second)),
-    Rand = lower_hex(crypto:strong_rand_bytes(6)),
-    ClientPart =
-        case normalize_label_key(ClientPub0) of
-            <<>> -> <<"anon">>;
-            Key -> Key
-        end,
-    <<"nwc:", ClientPart/binary, ":", Ts/binary, ":", Rand/binary>>.
 
 read_int(Map, [K | Ks], Default) ->
     case maps:get(K, Map, undefined) of
@@ -261,14 +143,6 @@ read_int(Map, [K | Ks], Default) ->
 read_int(_Map, [], Default) ->
     Default.
 
-read_bin(Map, [K | Ks], Default) ->
-    case maps:get(K, Map, undefined) of
-        undefined -> read_bin(Map, Ks, Default);
-        V -> to_bin(V)
-    end;
-read_bin(_Map, [], Default) ->
-    Default.
-
 read_optional_bin(Map, [K | Ks]) ->
     case maps:get(K, Map, undefined) of
         undefined -> read_optional_bin(Map, Ks);
@@ -276,15 +150,6 @@ read_optional_bin(Map, [K | Ks]) ->
     end;
 read_optional_bin(_Map, []) ->
     undefined.
-
-pick_first([undefined | T]) ->
-    pick_first(T);
-pick_first([<<>> | T]) ->
-    pick_first(T);
-pick_first([H | _]) ->
-    to_bin(H);
-pick_first([]) ->
-    <<>>.
 
 msat_to_int(V) ->
     integer_or_default(V, 0).
@@ -408,38 +273,6 @@ normalize_client_pubkey(Key0) ->
         match -> Lower;
         nomatch -> lower_hex(Key)
     end.
-
-normalize_label_key(undefined) ->
-    <<>>;
-normalize_label_key(<<>>) ->
-    <<>>;
-normalize_label_key(Key0) ->
-    Key = normalize_client_pubkey(Key0),
-    case byte_size(Key) of
-        N when N >= 12 ->
-            <<Short:12/binary, _/binary>> = Key,
-            Short;
-        _ ->
-            Key
-    end.
-
-fmt(V) when is_binary(V) -> V;
-fmt(V) -> to_bin(io_lib:format("~p", [V])).
-
-normalize_map(Map) when is_map(Map) ->
-    maps:from_list([{to_bin(K), normalize_value(V)} || {K, V} <- maps:to_list(Map)]).
-
-normalize_value(V) when is_map(V) ->
-    normalize_map(V);
-normalize_value(V) when is_list(V) ->
-    case io_lib:printable_list(V) of
-        true -> unicode:characters_to_binary(V);
-        false -> [normalize_value(I) || I <- V]
-    end;
-normalize_value(V) when is_atom(V) ->
-    atom_to_binary(V, utf8);
-normalize_value(V) ->
-    V.
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> unicode:characters_to_binary(L);

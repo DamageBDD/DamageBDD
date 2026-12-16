@@ -3,40 +3,9 @@
 %%%
 %%% NWC wallet-side handler for DamageBDD.
 %%%
-%%% Purpose
-%%%   - plugs into damage_nostr.erl
-%%%   - handles incoming NIP-47 request events (kind 23194)
-%%%   - decrypts request content with NIP-04
-%%%   - dispatches supported wallet methods
-%%%   - enforces per-client ledger policy via DamageNWCLedger
-%%%   - publishes encrypted response events (kind 23195)
-%%%
-%%% Expected integration from damage_nostr:
-%%%
-%%%   1) subscribe to wallet requests:
-%%%      ["REQ","nwc_wallet",#{kinds => [23194], '#p' => [WalletPubHex]}]
-%%%
-%%%   2) route incoming events here:
-%%%      damage_nwc_wallet:handle_event(Event, State).
-%%%
-%%%   3) leave state as damage_nostr #state{} record; this module only reads:
-%%%      - public_key
-%%%      - private_key
-%%%      - conn_pid
-%%%      - streamref
-%%%
-%%% Assumptions
-%%%   - wallet pubkey is the pubkey of the running damage_nostr process
-%%%   - ledger entries are keyed by client pubkey hex
-%%%   - resolve_owner_and_ledger_by_client_pubkey/1 currently scans known owners
-%%%     via identity_server:list_accounts/0 if available, or can be replaced with
-%%%     a direct reverse index later
-%%%
-%%% Supported methods
-%%%   - get_info
-%%%   - get_balance
-%%%   - pay_invoice
-%%%   - make_invoice
+%%% The legacy subscriber forwards only the original event. The supervised
+%%% listener owns verification, decryption, duplicate suppression, dispatch
+%%% and replies. This module also supplies ledger reads for both subscribers.
 %%%
 %%% Response shape
 %%%   #{
@@ -93,221 +62,16 @@ subscribe_request(WalletPubKey0) ->
     ]).
 
 -spec handle_event(map(), tuple()) -> ok.
-handle_event(
-    #{
-        <<"id">> := EventId,
-        <<"kind">> := ?NWC_REQ_KIND,
-        <<"pubkey">> := ClientPubHex,
-        <<"content">> := EncContent
-    } = Event,
-    State
-) ->
-    handle_request_event(
-        #{
-            event_id => EventId,
-            client_pubkey => hex64(ClientPubHex),
-            content => EncContent,
-            event => Event
-        },
-        State
-    );
-handle_event(Event, _State) ->
-    ?LOG_DEBUG("Ignoring non-NWC event ~p", [maps:get(<<"kind">>, Event, undefined)]),
-    ok.
+handle_event(Event, State) ->
+    handle_request_event(#{event => Event}, State).
 
 -spec handle_request_event(map(), tuple()) -> ok.
-handle_request_event(
-    #{
-        event_id := RequestEventId,
-        client_pubkey := ClientPubHex,
-        content := EncContent
-    },
-    State
-) ->
-    WalletPriv = state_private_key(State),
-    case damage_nostr:nip04_decrypt_content(EncContent, WalletPriv, ClientPubHex) of
-        {ok, Plain} ->
-            ?LOG_DEBUG("NWC decrypted request ~p", [Plain]),
-            case decode_json_map(Plain) of
-                {ok, ReqJson} ->
-                    handle_request_json(RequestEventId, ClientPubHex, ReqJson, State);
-                {error, Why} ->
-                    send_error(RequestEventId, ClientPubHex, <<"PARSE_ERROR">>, fmt(Why), State)
-            end;
-        {error, Why} ->
-            ?LOG_WARNING("NWC decrypt failed ~p", [Why]),
-            send_error(RequestEventId, ClientPubHex, <<"DECRYPT_FAILED">>, fmt(Why), State)
-    end.
-
-%%%===================================================================
-%%% Request dispatch
-%%%===================================================================
-
-handle_request_json(RequestEventId, ClientPubHex, ReqJson, State) ->
-    Method = maps:get(<<"method">>, ReqJson, <<>>),
-    Params = maps:get(<<"params">>, ReqJson, #{}),
-    case dispatch(Method, ClientPubHex, Params, State) of
-        {ok, Result} ->
-            send_response(RequestEventId, ClientPubHex, Method, Result, State);
-        {error, Code, Message} ->
-            send_error(RequestEventId, ClientPubHex, Code, Message, State)
-    end.
-
-dispatch(<<"get_info">>, _ClientPubHex, _Params, State) ->
-    {ok, wallet_info(State)};
-dispatch(<<"get_balance">>, ClientPubHex, _Params, _State) ->
-    case resolve_owner_and_ledger_by_client_pubkey(ClientPubHex) of
-        {ok, Owner, LedgerCt} ->
-            case ledger_balance_msat(Owner, LedgerCt, ClientPubHex) of
-                {ok, Msat} ->
-                    {ok, #{balance => Msat, currency => <<"msat">>}};
-                {error, Why} ->
-                    {error, <<"LEDGER_BALANCE_FAILED">>, fmt(Why)}
-            end;
-        {error, Why} ->
-            {error, <<"UNKNOWN_CLIENT">>, fmt(Why)}
-    end;
-dispatch(<<"pay_invoice">>, ClientPubHex, Params, State) ->
-    handle_pay_invoice(ClientPubHex, Params, State);
-dispatch(<<"make_invoice">>, _ClientPubHex, Params, _State) ->
-    handle_make_invoice(Params);
-dispatch(Method, _ClientPubHex, _Params, _State) ->
-    {error, <<"NOT_IMPLEMENTED">>, <<Method/binary, " not supported">>}.
-
-%%%===================================================================
-%%% Method handlers
-%%%===================================================================
-
-handle_pay_invoice(ClientPubHex, Params, _State) ->
-    Invoice = maps:get(<<"invoice">>, Params, maps:get(invoice, Params, <<>>)),
-    case Invoice of
-        <<>> ->
-            {error, <<"INVALID_PARAMS">>, <<"missing invoice">>};
-        _ ->
-            case damage_cln:decode_invoice(Invoice) of
-                {ok, Decoded} ->
-                    AmountMsat = invoice_amount_msat(Params, Decoded),
-                    case resolve_owner_and_ledger_by_client_pubkey(ClientPubHex) of
-                        {ok, Owner, LedgerCt} ->
-                            case authorize_amount_msat(Owner, LedgerCt, ClientPubHex, AmountMsat) of
-                                ok ->
-                                    case damage_cln:pay_invoice(Invoice) of
-                                        {ok, PayRes} ->
-                                            FeesPaidMsat = pay_fees_msat(PayRes),
-                                            _ = debit_after_payment(
-                                                Owner,
-                                                LedgerCt,
-                                                ClientPubHex,
-                                                AmountMsat,
-                                                payment_ref(PayRes),
-                                                payment_meta(PayRes)
-                                            ),
-                                            {ok, #{
-                                                preimage => pay_preimage(PayRes),
-                                                fees_paid => FeesPaidMsat,
-                                                payment_hash => pay_hash(PayRes)
-                                            }};
-                                        {error, Why} ->
-                                            {error, <<"PAYMENT_FAILED">>, fmt(Why)};
-                                        Other ->
-                                            {error, <<"PAYMENT_FAILED">>, fmt(Other)}
-                                    end;
-                                {error, Code, Msg} ->
-                                    {error, Code, Msg}
-                            end;
-                        {error, Why} ->
-                            {error, <<"UNKNOWN_CLIENT">>, fmt(Why)}
-                    end;
-                {error, Why} ->
-                    {error, <<"BAD_INVOICE">>, fmt(Why)};
-                Other ->
-                    {error, <<"BAD_INVOICE">>, fmt(Other)}
-            end
-    end.
-
-handle_make_invoice(Params) ->
-    AmountMsat = invoice_amount_msat_from_params(Params),
-    Desc = invoice_desc_from_params(Params),
-    Label = invoice_label_from_params(Params),
-    case AmountMsat > 0 of
-        true ->
-            case damage_cln:create_invoice(AmountMsat, Desc, Label) of
-                #{bolt11 := _} = Invoice ->
-                    _ = damage_nwc_invoice_watch_sup:start_child(Label),
-                    {ok, #{
-                        type => <<"incoming">>,
-                        invoice => invoice_bolt11(Invoice),
-                        payment_hash => invoice_payment_hash(Invoice),
-                        label => Label
-                    }};
-                {error, Why} ->
-                    {error, <<"INVOICE_CREATE_FAILED">>, fmt(Why)};
-                Other ->
-                    {error, <<"INVOICE_CREATE_FAILED">>, fmt(Other)}
-            end;
-        false ->
-            {error, <<"INVALID_PARAMS">>, <<"amount must be > 0">>}
-    end.
-
-invoice_amount_msat_from_params(Params) ->
-    case maps:get(<<"amount_msat">>, Params, maps:get(amount_msat, Params, undefined)) of
-        undefined ->
-            case maps:get(<<"amount_sats">>, Params, maps:get(amount_sats, Params, undefined)) of
-                undefined ->
-                    normalize_nonneg_int(
-                        maps:get(<<"amount">>, Params, maps:get(amount, Params, 0))
-                    );
-                Sats ->
-                    normalize_nonneg_int(Sats) * 1000
-            end;
-        Msat ->
-            normalize_nonneg_int(Msat)
-    end.
-
-invoice_desc_from_params(Params) ->
-    case maps:get(<<"description">>, Params, maps:get(description, Params, undefined)) of
-        undefined -> <<"DamageBDD">>;
-        Desc -> normalize_desc(Desc)
-    end.
-
-invoice_label_from_params(Params) ->
-    case maps:get(<<"label">>, Params, maps:get(label, Params, undefined)) of
-        undefined ->
-            Ts = integer_to_binary(erlang:system_time(millisecond)),
-            <<"nwc_", Ts/binary>>;
-        Label ->
-            normalize_label(Label)
-    end.
-
-normalize_label(V) when is_binary(V), V =/= <<>> -> V;
-normalize_label(V) when is_list(V), V =/= [] -> unicode:characters_to_binary(V);
-normalize_label(_) -> <<"DamageBDD">>.
-
-normalize_desc(V) when is_binary(V) -> V;
-normalize_desc(V) when is_list(V) -> unicode:characters_to_binary(V);
-normalize_desc(_) -> <<"DamageBDD">>.
-
-normalize_nonneg_int(I) when is_integer(I), I >= 0 -> I;
-normalize_nonneg_int(B) when is_binary(B) ->
-    try binary_to_integer(B) of
-        V when V >= 0 -> V;
-        _ -> 0
-    catch
-        _:_ -> 0
-    end;
-normalize_nonneg_int(L) when is_list(L) ->
-    try list_to_integer(L) of
-        V when V >= 0 -> V;
-        _ -> 0
-    catch
-        _:_ -> 0
-    end;
-normalize_nonneg_int(_) ->
-    0.
-
-%%%===================================================================
-%%% Responses
-%%%===================================================================
+handle_request_event(#{event := Event}, _State) when is_map(Event) ->
+    %% Both subscribers may receive the same event. Never decrypt, respond
+    %% or invoke CLN independently here. Ignore unsigned wrapper fields.
+    gen_server:cast(damage_nwc_listener, {wallet_request, Event});
+handle_request_event(_, _) ->
+    ok.
 
 -spec send_response(binary(), binary(), binary(), map(), tuple()) -> ok.
 send_response(RequestEventId, ClientPubHex, Method, Result, State) ->
@@ -360,14 +124,7 @@ wallet_info(State) ->
         color => <<"#1d4ed8">>,
         pubkey => hex64(state_public_key(State)),
         network => network_name(),
-        methods => [
-            <<"get_info">>,
-            <<"get_balance">>,
-            <<"pay_invoice">>,
-            <<"make_invoice">>,
-            <<"lookup_invoice">>,
-            <<"list_transactions">>
-        ],
+        methods => damage_nwc_request_handler:supported_methods(),
         notifications => []
     }.
 
@@ -388,19 +145,60 @@ network_name() ->
     {ok, binary(), binary()} | {error, term()}.
 resolve_owner_and_ledger_by_client_pubkey(ClientPubHex0) ->
     ClientPubHex = hex64(ClientPubHex0),
-    case damage_nwc_session_index:get(ClientPubHex) of
-        {ok, #{owner := Owner, ledger_ct := LedgerCt}} ->
-            {ok, to_bin(Owner), to_bin(LedgerCt)};
-        {error, not_found} ->
+    try damage_nwc_session_index:get(ClientPubHex) of
+        {ok, #{owner := Owner, ledger_ct := LedgerCt} = Session} ->
+            active_session(ClientPubHex, to_bin(Owner), to_bin(LedgerCt), Session);
+        _ ->
             {error, not_found}
+    catch
+        _:_ -> {error, session_unavailable}
+    end.
+
+active_session(Client, Owner, Ct, Session) ->
+    Meta = maps:get(meta, Session, #{}),
+    Policy = maps:get(<<"policy">>, Meta, #{}),
+    Active = maps:get(client_pubkey, Session, Client) =:= Client
+        andalso maps:get(<<"revoked">>, Meta, false) =:= false
+        andalso maps:get(<<"revoked">>, Policy, false) =:= false,
+    case {Active, application:get_env(damage, nwc_l402_new_wallets)} of
+        {false, _} -> {error, inactive_session};
+        {true, {ok, #{ledger_ct := Ct} = Pins}} ->
+            case {Pins, Session, Meta} of
+                {#{owner := Owner, service_pubkey := Wallet}, #{client_pubkey := Client},
+                 #{<<"wallet_pubkey">> := Wallet}} -> {ok, Owner, Ct};
+                _ -> {error, session_mismatch}
+            end;
+        {true, _} -> {ok, Owner, Ct}
     end.
 
 -spec ledger_balance_msat(binary(), binary(), binary()) ->
     {ok, integer()} | {error, term()}.
-ledger_balance_msat(_Owner, LedgerCt, ClientPubHex) ->
-    %% Read NWC balance from public middleware LedgerEvent logs, not dry-run.
-    %% The contract emits balance_after on credit/debit/register/revoke/limit events.
-    damage_nwc_ledger_events:client_balance_msat(LedgerCt, ClientPubHex).
+ledger_balance_msat(Owner, LedgerCt, ClientPubHex) ->
+    case application:get_env(damage, nwc_l402_new_wallets) of
+        {ok, #{ledger_ct := LedgerCt, owner := Owner, admin := Admin}} ->
+            %% A bounded event window can miss this wallet entirely. A missing
+            %% or inconsistent contract response must never become a zero.
+            read_client_totals(Admin, LedgerCt, ClientPubHex);
+        {ok, #{ledger_ct := LedgerCt}} ->
+            {error, session_mismatch};
+        _ ->
+            damage_nwc_ledger_events:client_balance_msat(LedgerCt, ClientPubHex)
+    end.
+
+read_client_totals(Admin, LedgerCt, Client) ->
+    try
+        Args = [binary_to_list(Client)],
+        #{"return_type" := "ok", "return_value" := {false, _, _, _, _}} =
+            damage_nwc_http:ledger_call_user_dry(Admin, LedgerCt, "policy_of", Args),
+        #{"return_type" := "ok", "return_value" := {Balance, Credits, Debits}} =
+            damage_nwc_http:ledger_call_user_dry(Admin, LedgerCt, "client_totals", Args),
+        true = is_integer(Balance) andalso Balance >= 0 andalso
+               is_integer(Credits) andalso Credits >= 0 andalso
+               is_integer(Debits) andalso Debits >= 0 andalso Balance =:= Credits - Debits,
+        {ok, Balance}
+    catch
+        _:_ -> {error, balance_unavailable}
+    end.
 
 -spec ledger_policy(binary(), binary(), binary()) ->
     {ok, map()} | {error, term()}.
@@ -471,69 +269,7 @@ ledger_mode() ->
     end.
 
 %%%===================================================================
-%%% CLN normalization helpers
-%%%===================================================================
-
-invoice_amount_msat(Params, Decoded) ->
-    case maps:get(<<"amount">>, Params, maps:get(amount, Params, undefined)) of
-        undefined -> decode_msat_from_invoice(Decoded);
-        A when is_integer(A) -> A;
-        A when is_binary(A) -> binary_to_integer(A);
-        A when is_list(A) -> list_to_integer(A)
-    end.
-
-decode_msat_from_invoice(Decoded) ->
-    case maps:get(amount_msat, Decoded, maps:get(<<"amount_msat">>, Decoded, 0)) of
-        #{msat := M} -> M;
-        #{<<"msat">> := M} -> M;
-        M when is_integer(M) -> M;
-        B when is_binary(B) -> binary_to_integer(B);
-        L when is_list(L) -> list_to_integer(L);
-        _ -> 0
-    end.
-
-pay_preimage(#{payment_preimage := V}) -> to_bin(V);
-pay_preimage(#{<<"payment_preimage">> := V}) -> to_bin(V);
-pay_preimage(#{preimage := V}) -> to_bin(V);
-pay_preimage(#{<<"preimage">> := V}) -> to_bin(V);
-pay_preimage(_) -> <<>>.
-
-pay_hash(#{payment_hash := V}) -> to_bin(V);
-pay_hash(#{<<"payment_hash">> := V}) -> to_bin(V);
-pay_hash(_) -> <<>>.
-
-pay_fees_msat(#{amount_sent_msat := #{msat := Sent}, amount_msat := #{msat := Amt}}) when
-    is_integer(Sent), is_integer(Amt), Sent >= Amt
-->
-    Sent - Amt;
-pay_fees_msat(#{
-    <<"amount_sent_msat">> := #{<<"msat">> := Sent}, <<"amount_msat">> := #{<<"msat">> := Amt}
-}) when is_integer(Sent), is_integer(Amt), Sent >= Amt ->
-    Sent - Amt;
-pay_fees_msat(_) ->
-    0.
-
-payment_ref(PayRes) ->
-    case pay_hash(PayRes) of
-        <<>> -> <<"nwc_payment">>;
-        H -> H
-    end.
-
-payment_meta(PayRes) ->
-    jsx:encode(#{source => <<"nwc">>, payment_hash => pay_hash(PayRes)}).
-
-invoice_bolt11(#{bolt11 := V}) -> to_bin(V);
-invoice_bolt11(#{<<"bolt11">> := V}) -> to_bin(V);
-invoice_bolt11(#{invoice := V}) -> to_bin(V);
-invoice_bolt11(#{<<"invoice">> := V}) -> to_bin(V);
-invoice_bolt11(_) -> <<>>.
-
-invoice_payment_hash(#{payment_hash := V}) -> to_bin(V);
-invoice_payment_hash(#{<<"payment_hash">> := V}) -> to_bin(V);
-invoice_payment_hash(_) -> <<>>.
-
-%%%===================================================================
-%%% damage_nostr state accessors
+%%% Legacy response state access
 %%%===================================================================
 
 state_public_key(State) -> element(state_pos(public_key), State).
@@ -543,20 +279,13 @@ state_streamref(State) -> element(state_pos(streamref), State).
 
 state_pos(conn_pid) -> 2;
 state_pos(streamref) -> 3;
-state_pos(public_key) -> 5;
-state_pos(private_key) -> 6.
+%% damage_nostr includes heartbeat_timer and reconnect_timer before the keys.
+state_pos(public_key) -> 6;
+state_pos(private_key) -> 7.
 
 %%%===================================================================
 %%% Generic helpers
 %%%===================================================================
-
-decode_json_map(Bin) ->
-    try jsx:decode(Bin, [return_maps]) of
-        M when is_map(M) -> {ok, M};
-        Other -> {error, {not_a_map, Other}}
-    catch
-        C:R -> {error, {C, R}}
-    end.
 
 fmt(Term) -> to_bin(io_lib:format("~p", [Term])).
 

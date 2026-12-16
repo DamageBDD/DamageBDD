@@ -1,8 +1,19 @@
 #!/bin/sh
+set -eu
 SHA=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 SHORT=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
 TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-ENV=${DAMAGE_BUILD_ENV:-dev}
+# Rebar passes the active profile directory to compile hooks. Combined
+# profiles use '+' (e.g. linux+prod). Never infer prod from a tag or parent.
+BUILD_ENV=${DAMAGE_BUILD_ENV:-dev}
+if [ -n "${REBAR_BUILD_DIR:-}" ]; then
+    dir=${REBAR_BUILD_DIR%/}
+    case "+${dir##*/}+" in
+        *+test+*|*+dev+*) BUILD_ENV=dev ;;
+        *+prod+*) BUILD_ENV=prod ;;
+        *) if [ "$BUILD_ENV" = prod ]; then BUILD_ENV=dev; fi ;;
+    esac
+fi
 
 rm apps/damage/src/damage_build_info.erl -f
 cat > apps/damage/src/damage_build_info.erl <<EOF
@@ -19,5 +30,5 @@ cat > apps/damage/src/damage_build_info.erl <<EOF
 git_sha() -> <<"$SHA">>.
 git_sha_short() -> <<"$SHORT">>.
 build_time() -> <<"$TS">>.
-build_env() -> <<"$ENV">>.
+build_env() -> <<"$BUILD_ENV">>.
 EOF

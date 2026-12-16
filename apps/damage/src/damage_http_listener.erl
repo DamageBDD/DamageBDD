@@ -7,7 +7,7 @@
 -export([start_link/3, execute/2]).
 
 -ifdef(TEST).
--export([child_spec/3]).
+-export([child_spec/3, protocol_options/0]).
 -endif.
 
 -define(DISPATCH, {?MODULE, dispatch}).
@@ -28,16 +28,20 @@ child_spec(Ref, Ip, Port) ->
         connection_type => supervisor,
         socket_opts => Family ++ [{ip, Ip}, {port, Port}, {buffer, 512}]
     },
-    Protocol = #{
+    ranch:child_spec(Ref, ranch_tcp, Transport, ?MODULE, protocol_options()).
+
+protocol_options() ->
+    #{
         dynamic_buffer => {512, 131072},
         env => #{dispatch => {persistent_term, ?DISPATCH}},
         metrics_callback => fun damage_metrics:observe_http/1,
-        stream_handlers => [cowboy_telemetry_h, cowboy_metrics_h, cowboy_stream_h],
+        %% cowboy_telemetry_h replaces metrics_callback for the remaining
+        %% chain. Capture our callback first so both observers run once.
+        stream_handlers => [cowboy_metrics_h, cowboy_telemetry_h, cowboy_stream_h],
         middlewares => [cowboy_router, throttling_middleware, cowboy_handler],
         idle_timeout => 90_000_000,
         request_timeout => 90_000_000
-    },
-    ranch:child_spec(Ref, ranch_tcp, Transport, ?MODULE, Protocol).
+    }.
 
 activate(Dispatch) ->
     persistent_term:put(?DISPATCH, Dispatch).

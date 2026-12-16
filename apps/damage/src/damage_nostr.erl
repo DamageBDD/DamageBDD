@@ -12,6 +12,10 @@
 
 -behaviour(gen_server).
 
+-ifdef(TEST).
+-export([encode_nwc_payload/1]).
+-endif.
+
 %% API
 
 -export([start_link/1, stop/1]).
@@ -1222,10 +1226,11 @@ nwc_decode_request(#{<<"content">> := Content, <<"pubkey">> := ClientPubKey} = E
                         maps:merge(Req, #{
                             <<"client_pubkey">> => ClientPubKey,
                             <<"request_event_id">> => maps:get(<<"id">>, Event, <<>>)
-                        })}
+                        })};
+                _ -> {error, invalid_request_json}
             catch
-                _:Reason ->
-                    {error, {invalid_request_json, Reason, Plain}}
+                _:_ ->
+                    {error, invalid_request_json}
             end;
         Err ->
             {error, {request_decrypt_failed, Err}}
@@ -1241,7 +1246,7 @@ nwc_encode_response(
     PrivKey = service_private_key(),
     PubKey = public_key_hex(),
     TS = erlang:system_time(seconds),
-    Plain = jsx:encode(normalize_nwc_payload(Payload)),
+    Plain = encode_nwc_payload(Payload),
     PeerPubKey = npub_or_hex_to_lower_hex64(ClientPubKey),
     case nip04_encrypt(Plain, PrivKey, PeerPubKey) of
         {ok, CipherB64, IvB64} ->
@@ -1258,6 +1263,11 @@ nwc_encode_response(
 nwc_encode_response(Other, _Payload, _Kind) ->
     {error, {invalid_response_target, Other}}.
 
+encode_nwc_payload(Payload) ->
+    jsx:encode(normalize_nwc_payload(Payload)).
+
+%% NIP-47 uses JSON null for the inactive result/error and arrays for lists.
+normalize_nwc_payload(V) when V =:= null; is_boolean(V); V =:= [] -> V;
 normalize_nwc_payload(Map) when is_map(Map) ->
     maps:from_list([{normalize_nwc_key(K), normalize_nwc_payload(V)} || {K, V} <- maps:to_list(Map)]);
 normalize_nwc_payload(List) when is_list(List) ->
