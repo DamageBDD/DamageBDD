@@ -667,9 +667,9 @@
         {smtp_port, 25},
 
         %% Worker pools and external supervised commands.
+        %% Configure AI steps under ai_profiles. They run directly via damage_ai:run/4.
         {pools, [
             {damage, [{size, 4}, {max_overflow, 8}], []},
-            {damage_ai, [{size, 1}, {max_overflow, 2}], []},
             {formatter, [{size, 4}, {max_overflow, 16}], []}
         ]},
         {abduco_workers, []},
@@ -1202,7 +1202,9 @@
         %%      {api_key_file, undefined}, {api_key_secret, undefined}]
         %% ]},
 
-        %% Private corpus policy. The runtime accepts these tuple/proplist forms.
+        %% Private corpus policy. Empty lists reserve no configured roots.
+        %% Each corpus ID and each field must be unique. Replace the empty
+        %% entries with the examples below to configure private access.
         {private_corpora, []},
         %% {private_corpora, [
         %%     {<<"engineering">>, [

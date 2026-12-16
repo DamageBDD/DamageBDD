@@ -72,7 +72,7 @@ Config = #{
     llm_destinations => [<<"local-ollama">>],
     allow_remote_llm => false
 }.
-Existing = application:get_env(ecai, private_corpora, #{}).
+Existing = ecai_private_policy:corpora().
 application:set_env(ecai, private_corpora, Existing#{Corpus => Config}).
 ```
 
@@ -139,7 +139,7 @@ Destination = #{trust => local, options => #{
     port => 11434,
     model => <<"REPLACE_WITH_INSTALLED_LOCAL_MODEL">>
 }}.
-Destinations = application:get_env(ecai, private_llm_destinations, #{}).
+Destinations = ecai_private_policy:destinations().
 application:set_env(ecai, private_llm_destinations,
                     Destinations#{<<"local-ollama">> => Destination}).
 

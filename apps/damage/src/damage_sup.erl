@@ -35,6 +35,9 @@ damage_jabber_base_init([]) ->
         end,
 
     %% Build poolboy child specs *but do not start them until the end*
+    %% Older node configs include damage_ai, which now exposes a direct
+    %% run/4 API and has no Poolboy start_link/1 callback. CLN has its
+    %% own supervisor. Preserve all other configured pools and their order.
     PoolSpecs =
         [
             poolboy:child_spec(
@@ -42,7 +45,7 @@ damage_jabber_base_init([]) ->
                 [{name, {local, Name}}, {worker_module, Name}] ++ SizeArgs,
                 WorkerArgs
             )
-         || {Name, SizeArgs, WorkerArgs} <- Pools, Name =/= cln
+         || {Name, SizeArgs, WorkerArgs} <- Pools, Name =/= cln, Name =/= damage_ai
         ],
 
     %% Start order matters: put providers before consumers.

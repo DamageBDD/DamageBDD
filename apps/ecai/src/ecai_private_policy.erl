@@ -2,6 +2,42 @@
 %% boundary, NEVER from a request body. BEAM callers are trusted application code.
 -module(ecai_private_policy).
 -export([resolve/3, destination/2, guard/1, fail/1, run/1, assert_public_record/1]).
+-export([corpora/0, destinations/0]).
+
+%% The operator sample uses proplists, while provisioned nodes may use maps.
+%% Convert only the known dictionaries. Paths and ACLs must remain lists.
+%% Reject duplicate keys before a conversion can hide a reserved directory.
+-spec corpora() -> map().
+corpora() ->
+    Raw = application:get_env(ecai, private_corpora, #{}),
+    maps:map(fun(_, Entry) ->
+        Config = dictionary(Entry, private_corpora),
+        case maps:get(base_dir, Config, undefined) of
+            Dir when is_binary(Dir), byte_size(Dir) > 0 -> Config;
+            [_ | _] -> Config;
+            _ -> invalid_config(private_corpora)
+        end
+    end, dictionary(Raw, private_corpora)).
+
+-spec destinations() -> map().
+destinations() ->
+    Raw = application:get_env(ecai, private_llm_destinations, #{}),
+    maps:map(fun(_, Entry) ->
+        case dictionary(Entry, private_llm_destinations) of
+            #{options := Opts} = D -> D#{options := dictionary(Opts, private_llm_destinations)};
+            D -> D
+        end
+    end, dictionary(Raw, private_llm_destinations)).
+
+dictionary(Map, _) when is_map(Map) -> Map;
+dictionary(List, Setting) -> dictionary(List, Setting, #{}).
+
+dictionary([], _, Acc) -> Acc;
+dictionary([{K, V} | Rest], Setting, Acc) when not is_map_key(K, Acc) ->
+    dictionary(Rest, Setting, Acc#{K => V});
+dictionary(_, Setting, _) -> invalid_config(Setting).
+
+invalid_config(Setting) -> erlang:error({invalid_ecai_config, Setting}).
 
 -spec resolve(binary(), binary(), read | write) -> map().
 resolve(Corpus, Principal, Action) ->
@@ -10,7 +46,7 @@ resolve(Corpus, Principal, Action) ->
         true -> ok;
         false -> fail(unauthenticated)
     end,
-    Corpora = application:get_env(ecai, private_corpora, #{}),
+    Corpora = corpora(),
     Config =
         case maps:find(Corpus, Corpora) of
             {ok, C} when is_map(C) -> C#{corpus => Corpus};
@@ -34,7 +70,7 @@ destination(Config, Id) when is_binary(Id) ->
         false -> fail(llm_destination_forbidden);
         true -> ok
     end,
-    Destinations = application:get_env(ecai, private_llm_destinations, #{}),
+    Destinations = destinations(),
     case maps:find(Id, Destinations) of
         {ok, D} when is_map(D) -> D;
         _ -> fail(llm_destination_unavailable)

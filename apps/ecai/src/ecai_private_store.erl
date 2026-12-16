@@ -92,7 +92,7 @@ read(Path, PrivateKey, Context) ->
 -spec assert_public(file:filename_all()) -> ok.
 assert_public(BaseDir) ->
     Dir = canonical_path(path_list(BaseDir)),
-    Corpora = application:get_env(ecai, private_corpora, #{}),
+    Corpora = ecai_private_policy:corpora(),
     Reserved = lists:any(
         fun(C) ->
             Root = canonical_path(path_list(maps:get(base_dir, C))),
