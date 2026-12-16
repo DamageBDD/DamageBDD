@@ -193,19 +193,10 @@ gallery(Page, #{view := V, category := Category, config := C, query := Query,
     All = maps:get(products,C),
     Products = [P || P <- All, V =:= shop orelse lists:member(maps:get(id,P),maps:get(saved,M))],
     Results = erm_shop_model:filter(Products,Query,Category,Sort),
-    Bar = row(Page,10,""),
-    Filters = flow(Bar,6,8,false),
-    [btn(Filters,undefined,case K of all -> "All"; _ -> K end,
-         {category,K},selected(K =:= Category,"shop_chip"),[]) ||
-         K <- [all|lists:usort([maps:get(category,P) || P <- All])]],
-    label(Bar,case length(Results) of 1 -> "1 item"; Count -> [integer_to_list(Count)," items"] end,
-          "shop_muted",[{valign,center}]),
+    filters(Page,All,Category,length(Results)),
     case Results of
         [] when All =:= [] ->
-            case maps:get(last_error,maps:get(catalogue,S,#{}),undefined) of
-                undefined -> empty(Page,"Fetching the catalogue","You can keep this window open while products load.");
-                _ -> empty(Page,"Catalogue unavailable","Check the connection or try a demo with fictional groceries.")
-            end,
+            empty_catalogue(Page,S),
             btn(Page,undefined,"Try offline samples",use_samples,"shop_soft",[{align,start}]), #{};
         [] when Products =:= [] ->
             empty(Page,"Save something for later","Select the heart on a product to find it here."),
@@ -221,19 +212,50 @@ gallery(Page, #{view := V, category := Category, config := C, query := Query,
             Cards
     end.
 
+filters(_,[],_,_) -> ok;
+filters(Page,All,Category,Count) ->
+    Bar = row(Page,10,""),
+    Filters = flow(Bar,5,9,false),
+    [btn(Filters,undefined,case K of all -> "All"; _ -> K end,
+         {category,K},selected(K =:= Category,"shop_chip"),[]) ||
+         K <- [all|lists:usort([maps:get(category,P) || P <- All])]],
+    label(Bar,case Count of 1 -> "1 item"; _ -> [integer_to_list(Count)," items"] end,
+          "shop_muted",[{valign,center}]).
+
+empty_catalogue(Page,#{model := M,view := V} = S) ->
+    Store = maps:get(store_filter,M,woolworths),
+    Sync = maps:get(catalogue,S,#{}),
+    case {V,Store,maps:get(syncing,Sync,true)} of
+        {saved,_,_} ->
+            empty(Page,"No products to show","Return to Shop to choose a different catalogue."),
+            btn(Page,undefined,"Browse products",{nav,shop},"shop_soft",[{align,start}]);
+        {_,australia,true} ->
+            empty(Page,"Loading Australian groceries","Products will appear here as soon as they’re ready.");
+        {_,australia,false} ->
+            empty(Page,"Catalogue unavailable","Try the offline demo while you wait for the next update.");
+        _ ->
+            empty(Page,["No ",store_label(Store)," products loaded"],
+                  "Store tags depend on community contributions. Select All Australia to browse across stores.")
+    end.
+
 catalogue_bar(Page,#{config := #{mode := preview},view := shop}) ->
-    btn(Page,undefined,"Try the Woolworths demo  →",try_woolworths,"shop_soft",[{align,start}]);
+    btn(Page,undefined,"Try Australian groceries  →",try_woolworths,"shop_soft",[{align,start}]);
 catalogue_bar(Page,#{config := #{samples := true},view := V}) ->
     label(Page,"Offline samples  /  Fictional groceries and prices","shop_product",[{wrap,true}]),
     case V of
         shop -> btn(Page,undefined,"Return to catalogue",use_catalogue,"shop_soft",[{align,start}]);
         _ -> ok
     end;
-catalogue_bar(Page,#{config := #{mode := woolworths},view := V} = S) ->
+catalogue_bar(Page,#{config := #{mode := woolworths},model := M,view := V} = S) ->
+    Store = maps:get(store_filter,M,woolworths),
     Bar = flow(Page,8,2,false),
     Info = col(Bar,3,""),
-    label(Info,"Woolworths  /  Australia","shop_product"),
-    label(Info,"Open Food Facts contributors · ODbL · Estimates only, no live stock","shop_muted",[{wrap,true}]),
+    Title = case V of
+        shop -> "Australian groceries";
+        saved -> ["Saved  /  ",store_label(Store)]
+    end,
+    label(Info,Title,"shop_product"),
+    label(Info,"Open Food Facts contributors · ODbL · AUD estimates · No live stock","shop_muted",[{wrap,true}]),
     Sync = maps:get(catalogue,S,#{}),
     label(Info,sync_status(Sync),"shop_muted",[{wrap,true}]),
     case V of
@@ -244,23 +266,70 @@ catalogue_bar(Page,#{config := #{mode := woolworths},view := V} = S) ->
                 false -> ok
             end,
             btn(Buttons,undefined,"Refresh",sync_catalogue,"shop_soft",
-                [{enable,not maps:get(syncing,Sync,true)}]);
+                [{enable,not maps:get(syncing,Sync,true)}]),
+            Stores = flow(Page,6,5,true),
+            [btn(Stores,undefined,store_label(K),{store,K},selected(K =:= Store,"shop_store"),
+                 [{tooltip,store_tip(K)}]) || K <- [woolworths,coles,aldi,iga,australia]];
         _ -> ok
     end;
 catalogue_bar(_,_) -> ok.
 
+store_label(woolworths) -> "Woolworths";
+store_label(coles) -> "Coles";
+store_label(aldi) -> "ALDI";
+store_label(iga) -> "IGA";
+store_label(australia) -> "All Australia".
+
+store_tip(iga) -> "Includes Piedemonte’s IGA. Coverage varies by store.";
+store_tip(australia) -> "Include Australian products without a store tag";
+store_tip(Store) -> ["Australian products tagged ",store_label(Store)," on Open Food Facts"].
+
 sync_status(Sync) ->
-    Result = case maps:get(synced_at,Sync,undefined) of
-        undefined -> [];
-        At -> [integer_to_list(maps:get(count,Sync))," of ",integer_to_list(maps:get(total,Sync)),
-               " matches cached  ·  ",timestamp(At),"  "]
+    Source = case maps:get(origin,Sync,empty) of
+        bundled -> "Bundled catalogue";
+        search -> "Product search";
+        file -> "Local export";
+        daily -> "Daily updates · Partial catalogue";
+        cache -> "Saved catalogue";
+        empty -> []
     end,
-    [Result,case {maps:get(syncing,Sync,true),maps:get(last_error,Sync,undefined)} of
+    Matches = case Sync of
+        #{count := N,total := Total} when N < Total -> io_lib:format("~B of ~B matches",[N,Total]);
+        _ -> []
+    end,
+    Error = maps:get(last_error,Sync,undefined),
+    Search = case {Error,maps:get(search_error,Sync,undefined)} of
+        {undefined,{http_status,503}} -> "Search HTTP 503";
+        _ -> []
+    end,
+    Status = case {maps:get(syncing,Sync,true),maps:get(phase,Sync,idle)} of
+        {true,daily} -> "Fetching daily updates…";
+        {true,file} -> "Reading local export…";
         {true,_} -> "Updating…";
-        {_,undefined} -> "";
-        {_,cache_write_failed} -> "Cache write failed";
-        _ -> "Sync failed · retry scheduled"
-    end].
+        {false,_} -> sync_result(Error,Sync)
+    end,
+    lists:join(" · ",[Part || Part <- [Source,Matches,Search,Status],Part =/= []]).
+
+sync_result(undefined,#{unchanged := true}) -> "No new daily updates";
+sync_result(undefined,#{synced_at := At}) when is_integer(At) -> ["Updated ",timestamp(At)];
+sync_result(undefined,_) -> [];
+sync_result(Reason,Sync) ->
+    Retry = case maps:get(next_sync,Sync,undefined) of
+        At when is_integer(At) -> [" · Retry ",timestamp(At)];
+        _ -> []
+    end,
+    [sync_error(Reason),Retry].
+
+sync_error({search_503,Reason}) -> ["Search HTTP 503 · Daily export · ",sync_error(Reason)];
+sync_error({http_status,Code}) -> ["HTTP ",integer_to_list(Code)];
+sync_error({retry_after,_}) -> "Refresh paused by server";
+sync_error(empty_catalogue) -> "No matching products";
+sync_error(bulk_unavailable) -> "Export unavailable";
+sync_error(invalid_bulk) -> "Invalid export";
+sync_error(cache_write_failed) -> "Couldn’t save catalogue";
+sync_error(timeout) -> "Update timed out";
+sync_error(catalogue_http_failed) -> "Connection failed";
+sync_error(_) -> "Update failed".
 
 timestamp(At) ->
     {{Y,M,D},{H,Min,_}} = calendar:system_time_to_local_time(At,second),
@@ -378,7 +447,7 @@ cart(Page,#{model := #{cart := Cart} = M, config := C}) ->
                 _ -> body(Panel,"Remove unavailable items before checkout.")
             end,
             body(Panel,case maps:get(mode,C) of
-                woolworths -> "Woolworths is not connected. Try the full checkout without placing an order or paying.";
+                woolworths -> "No retailer is connected. Try the full checkout without placing an order or paying.";
                 live -> "This cart locks until payment or expiry. Check routing fees in your wallet before paying.";
                 preview -> "Preview checkout uses sample prices. No invoice or payment will be created."
             end),
@@ -470,7 +539,7 @@ payment(Page,#{demo := #{quote := Bill,step := Step},qr := QR}) ->
     label(Details,"ESTIMATED TOTAL","shop_kicker"),
     label(Details,total(Bill),"shop_amount"),
     label(Details,collection(maps:get(collection,Bill)),"shop_product"),
-    body(Details,"Woolworths is not connected. No payment or order will be sent."),
+    body(Details,"No retailer is connected. No payment or order will be sent."),
     lines(Details,Bill);
 payment(Page,#{model := #{active := O}, verified := Verified, qr := QR}) ->
     header(Page,"02   /   LIGHTNING","Pay with your wallet"),
@@ -539,7 +608,7 @@ receipt(Page,#{total_cents := _,outcome := Stage} = O) ->
     label(Panel,order_number(O),"shop_kicker"),
     label(Panel,total(O),"shop_amount"),
     label(Panel,collection(maps:get(collection,O)),"shop_product"),
-    body(Panel,"Estimate only. No funds moved and no order was sent to Woolworths."),
+    body(Panel,"Estimate only. No funds moved and no retailer received an order."),
     lines(Panel,O),
     Steps = col(Grid,10,"shop_panel"),
     label(Steps,"SIMULATED PICKUP","shop_kicker"),
@@ -668,8 +737,11 @@ base_css() -> <<
 ".erm_shop flowboxchild {padding:0;border:none;background:transparent;}\n"
 ".erm_shop button {background:none;color:#243857;box-shadow:none;text-shadow:none;border:1px solid transparent;border-radius:10px;font-weight:600;font-size:14px;min-height:30px;min-width:24px;padding:2px 12px;}\n"
 ".erm_shop button:hover {background:#e3e9f4;color:#162d7e;}\n"
-".erm_shop button.shop_chip {border-radius:18px;padding:0 15px;color:#41536c;}\n"
+".erm_shop button.shop_chip {border-radius:18px;padding:0 11px;color:#41536c;}\n"
 ".erm_shop button.shop_chip.shop_selected {background:#15253a;color:white;}\n"
+".erm_shop button.shop_store {background:white;border:1px solid #d8dfeb;}\n"
+".erm_shop button.shop_store:hover {border-color:#8399ef;background:#eef2ff;}\n"
+".erm_shop button.shop_store.shop_selected {background:#284acf;border-color:#284acf;color:white;}\n"
 ".erm_shop button.shop_nav.shop_selected,.erm_shop button.shop_soft {background:#e8edff;color:#2541ae;}\n"
 ".erm_shop button.shop_soft:hover,.erm_shop button.shop_nav:hover {background:#d4dfff;color:#172f96;}\n"
 ".erm_shop button.shop_sort,.erm_shop button.shop_step {background:white;border:1px solid #d8dfeb;}\n"

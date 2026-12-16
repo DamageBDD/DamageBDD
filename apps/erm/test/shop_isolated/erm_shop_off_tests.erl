@@ -41,6 +41,23 @@ scope_and_schema_test() ->
     ?assertNot(erm_shop_off:valid_product(A#{code => <<"+7">>})),
     ?assertNot(erm_shop_off:valid_product(A#{name => <<>>})).
 
+store_scope_test() ->
+    Item = (row(<<"001">>))#{<<"stores_tags">> := [<<" Woolworths ">>,<<"Coles">>,<<"IGA-NZ">>]},
+    ?assertMatch({ok,#{products := [#{code := <<"001">>}]}},single([Item])),
+    ?assertEqual(skip,erm_shop_off:product(Item,iga)),
+    Branch = Item#{<<"stores_tags">> := [<<"Piedemonte's IGA">>]},
+    ?assertMatch(#{code := <<"001">>},erm_shop_off:product(Branch,iga)),
+    ?assertEqual(skip,erm_shop_off:product(Item#{<<"countries_tags">> := [<<"en:austria">>]},australia)),
+    [begin
+        Get = fun(Url) ->
+            #{query := Q} = uri_string:parse(Url),
+            Params = maps:from_list(uri_string:dissect_query(Q)),
+            Expected = maps:get(<<"stores_tags">>,Params,undefined),
+            response(page(1,1,1,[Item]))
+        end,
+        ?assertMatch({ok,#{products := [#{code := <<"001">>}]}},erm_shop_off:fetch(Store,Get,fun timer:sleep/1))
+    end || {Store,Expected} <- [{coles,<<"coles">>},{australia,undefined}]].
+
 bounded_text_test() ->
     Long = binary:copy(<<"🍇"/utf8>>, 200),
     Item = (row(<<"9876">>))#{<<"product_name">> => Long, <<"brands">> => null,

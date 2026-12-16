@@ -48,6 +48,7 @@ preset(Category, Name) ->
     Rules = [
         {<<"Snacks">>, 350, 150, "snack snacks chips crisps biscuits cookies chocolate crackers bars confectionery nuts"},
         {<<"Meals">>, 750, 400, "meals pizzas pizza soups soup lasagne lasagna dumplings"},
+        {<<"Pantry">>, 450, 500, "beans lentils chickpeas legumes"},
         {<<"Dairy">>, 450, 500, "dairy yoghurt yoghurts yogurt yogurts cheese cheeses butter cream"},
         {<<"Drinks">>, 300, 1000, "beverages drinks juice juices water waters milk milks soda lemonade"},
         {<<"Bakery">>, 400, 600, "bakery bread breads loaves rolls wraps cakes muffins bagels"},

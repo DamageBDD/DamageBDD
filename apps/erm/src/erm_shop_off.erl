@@ -1,9 +1,10 @@
 %% A read-only Open Food Facts search. The two tags are checked again on
 %% every record. No remote field can turn a result into a merchant product.
 -module(erm_shop_off).
--export([fetch/0, valid_product/1]).
+-export([fetch/0, fetch/1, product/2, valid_product/1]).
 -ifdef(ERM_SHOP_TEST_NODE).
--export([fetch/2]).
+-export([fetch/2,fetch/3]).
+fetch(Get,Pause) -> fetch(woolworths,Get,Pause).
 -endif.
 
 %% OFF asks clients to use data dumps beyond a few hundred rows, and caps
@@ -11,11 +12,12 @@
 -define(MAX_PAGES, 3).
 -define(PAGE_DELAY_MS, 7000).
 
-fetch() ->
-    fetch(fun erm_shop_catalogue_http:get/1, fun timer:sleep/1).
+fetch() -> fetch(woolworths).
+fetch(Store) ->
+    fetch(Store,fun erm_shop_catalogue_http:get/1, fun timer:sleep/1).
 
-fetch(Get, Pause) ->
-    try pages(Get, Pause, 1, undefined, []) of
+fetch(Store,Get, Pause) ->
+    try pages(Store,Get, Pause, 1, undefined, []) of
         {ok, Total, Rows} ->
             Products = lists:uniq(fun(#{code := Code}) -> Code end, Rows),
             case Products of
@@ -27,15 +29,19 @@ fetch(Get, Pause) ->
         error:_ -> {error, invalid_response}
     end.
 
-url(Page) ->
+url(Store,Page) ->
+    Filter = case Store of
+        australia -> <<>>;
+        _ -> <<"&stores_tags=",(atom_to_binary(Store))/binary>>
+    end,
     <<"https://world.openfoodfacts.org/api/v2/search?"
-      "countries_tags_en=australia&stores_tags=woolworths"
+      "countries_tags_en=australia",Filter/binary,
       "&fields=code,product_name_en,product_name,brands,quantity,"
       "categories_tags_en,countries_tags,stores_tags"
       "&sort_by=popularity_key&page_size=100&page=", (integer_to_binary(Page))/binary>>.
 
-pages(Get, Pause, Page, Previous, Acc) ->
-    case Get(url(Page)) of
+pages(Store,Get, Pause, Page, Previous, Acc) ->
+    case Get(url(Store,Page)) of
         {error, _} = Error -> Error;
         {ok, Body} ->
             #{<<"products">> := Rows} = Data = json:decode(Body),
@@ -50,7 +56,7 @@ pages(Get, Pause, Page, Previous, Acc) ->
             N = length(Rows),
             N = number(maps:get(<<"page_count">>, Data, N)),
             N = min(Size, Total - Skip),
-            Items = [P || Row <- Rows, P <- [product(Row)], P =/= skip],
+            Items = [P || Row <- Rows, P <- [product(Row,Store)], P =/= skip],
             %% An entire unusable page signals a filter or schema problem.
             %% Never publish the other pages as a completed sync.
             true = Items =/= [] orelse Total =:= 0,
@@ -58,7 +64,7 @@ pages(Get, Pause, Page, Previous, Acc) ->
             case Skip + N < Total andalso Page < ?MAX_PAGES of
                 true ->
                     ok = Pause(?PAGE_DELAY_MS),
-                    pages(Get, Pause, Page + 1, {Total, Size}, Next);
+                    pages(Store,Get, Pause, Page + 1, {Total, Size}, Next);
                 false ->
                     {ok, Total, lists:append(lists:reverse(Next))}
             end
@@ -67,10 +73,11 @@ pages(Get, Pause, Page, Previous, Acc) ->
 number(N) when is_integer(N), N >= 0, N =< 999999999 -> N;
 number(B) when is_binary(B), byte_size(B) =< 9 -> number(binary_to_integer(B)).
 
-product(#{<<"code">> := Code, <<"countries_tags">> := Countries,
-          <<"stores_tags">> := Stores} = Row) when is_list(Countries), is_list(Stores) ->
+product(#{<<"code">> := Code, <<"countries_tags">> := Countries} = Row,Store) when is_list(Countries) ->
+    Stores = maps:get(<<"stores_tags">>,Row,[]),
     case valid_code(Code) andalso lists:member(<<"en:australia">>, Countries)
-                          andalso lists:member(<<"woolworths">>, Stores) of
+                          andalso (Store =:= australia orelse
+                                   tagged(Stores,atom_to_binary(Store))) of
         true ->
             Name = case field(Row, <<"product_name_en">>, 160) of
                 <<>> -> field(Row, <<"product_name">>, 160);
@@ -85,7 +92,17 @@ product(#{<<"code">> := Code, <<"countries_tags">> := Countries,
             end;
         false -> skip
     end;
-product(_) -> skip.
+product(_,_) -> skip.
+
+tagged(Tags,Store) when is_list(Tags) ->
+    lists:any(fun(T) -> is_binary(T) andalso byte_size(T) =< 100 andalso
+                        matches_store(string:casefold(string:trim(T)),Store) end,Tags);
+tagged(_,_) -> false.
+
+%% OFF sometimes records the specific grocery shop. Recognise this named
+%% branch explicitly without matching arbitrary strings containing "iga".
+matches_store(<<"piedemonte's iga">>,<<"iga">>) -> true;
+matches_store(Tag,Store) -> Tag =:= Store.
 
 category([_|_] = Values) -> clean(lists:last(Values), 96);
 category(_) -> <<>>.

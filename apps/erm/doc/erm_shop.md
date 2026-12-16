@@ -33,9 +33,9 @@ focuses search. Escape clears filters or goes back without cancelling a pending
 payment. Preview stops before invoice creation and has its own local cart.
 The older wx sample remains available separately.
 
-## Woolworths Australia demo
+## Australian grocery demo
 
-Open **Shop → Try the Woolworths demo** in the default preview. To open this
+Open **Shop → Try Australian groceries** in the default preview. To open this
 catalogue directly, merge the following settings into the ERM application
 configuration and restart the desktop. Leave any actual merchant configuration
 intact on a live till. Use a separate demo session or account in that case.
@@ -56,10 +56,12 @@ erm_shop:show().
 erm_shop_catalogue:status().
 ```
 
-1. Wait for the first sync or select **Try offline samples** while the catalogue
-   is empty. The six fictional products are labelled and never enter the API
-   cache. Finish or empty a sample cart before switching back. Shop restores a
-   saved sample basket with its original items after restart.
+1. Start with Woolworths or select **Coles**, **ALDI**, **IGA** or **All
+   Australia**. Products appear from a saved snapshot or the bundled selection
+   while the background worker checks for updates. Finish or empty the basket
+   before switching stores. The demo remembers the filter across restarts.
+   If a catalogue has no products, try All Australia or choose the separate
+   fictional samples. Those six samples never enter the Open Food Facts cache.
 2. Search by name, brand or barcode, filter by category, sort, save favourites,
    inspect the estimate basis, add products and choose **Review cart**.
 3. Adjust quantities and choose in-store counter or drive-up pickup. Review
@@ -78,31 +80,78 @@ erm_shop_catalogue:status().
    invoice or payment is involved. The separate woolworths journal under
    `$XDG_STATE_HOME/erm/shop/` rejects live events and has no CSV export.
 
-### Catalogue and price assumptions
+### Product data and attribution
 
-[Open Food Facts contributors](https://world.openfoodfacts.org/) supply
-community product metadata under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/).
-The catalogue is a selection, with no Woolworths affiliation, shelf prices or
-stock information. The [official search API](https://openfoodfacts.github.io/documentation/docs/Product-Opener/v2/search/get-search/)
-is queried for Australia and Woolworths by popularity. Shop checks both tags
-on each record, requires a name and numeric barcode, and deduplicates barcodes.
-Search, sorting and basket changes are local. No personal or cart data is sent.
+The catalogue contains community records from
+[Open Food Facts contributors](https://world.openfoodfacts.org/data).
+The bundled database in `priv/shop/off-au.jsonl` and the derived product
+snapshots are offered under the
+[Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+The starter file contains 238 distinct groceries selected from complete
+JSON records in extracts of the [December 2026 daily data](https://static.openfoodfacts.org/data/delta/index.txt)
+retrieved on 16 December. It keeps barcodes, display fields, English
+categories, the Australian country tag and relevant store tags. No product
+photos, contributor details, prices or stock are bundled.
 
-The client uses the first three pages of up to 100 rows with seven seconds
-between pages. The displayed count compares accepted products with the API
-match count. The [API guidance](https://openfoodfacts.github.io/documentation/docs/Product-Opener/api/)
-asks applications to register usage and use bulk exports for larger collections.
-Review it before deployment. The fixed HTTPS origin uses system CA trust.
-The first successful sync atomically publishes a private JSON snapshot at
-`$XDG_CACHE_HOME/erm/shop/off-au-woolworths-v1.json` (normally under
-`~/.cache`). A bad page, empty result or network error keeps the last good
-snapshot. Rates and backoff apply to one ERM runtime.
+| Filter | Bundled products |
+| --- | ---: |
+| Woolworths | 73 |
+| Coles | 82 |
+| ALDI | 5 |
+| IGA | 1 |
+| All Australia | 238 |
 
-The worker starts on first use. It continues with Shop closed until ERM exits.
-The default interval is six hours and accepts 3600–604800 seconds. Use
-`erm_shop_catalogue:status().` for counts, last error and Unix timestamps.
-Use **Refresh** or `erm_shop_catalogue:refresh().` to request another sync.
-An active request, a one-minute cooldown or error backoff can defer refresh.
+Store selections overlap. All Australia also includes records without a
+store tag. Store matching ignores case and outer whitespace. IGA accepts
+the exact IGA tag and the specific branch tag `Piedemonte's IGA`, which
+accounts for the single bundled result. A tag indicates a contributor
+associated a product with that store. Retailers have no connection to the
+demo. The historical `woolworths` config and journal name covers every
+Australian grocery selection so existing carts and receipts still load.
+
+### Refresh and recovery
+
+Only the selected filter refreshes on a schedule. The worker starts on first
+use and continues with Shop closed until ERM exits. The default is six hours
+with a configurable range of 3600–604800 seconds. Search, sorting and cart
+changes are local. The client sends no cart data or credentials.
+
+- Shop requests up to three popularity-sorted pages of 100 records, spaced
+  seven seconds apart, from the [Open Food Facts search API](https://openfoodfacts.github.io/documentation/docs/Product-Opener/v2/search/get-search/).
+  It checks the Australian country tag and selected store on each product,
+  requires a name and numeric barcode, and deduplicates barcodes.
+- On HTTP 503 without a numeric Retry-After, Shop tries the latest official
+  daily change file from `static.openfoodfacts.org`. It applies matching
+  changes over the existing selection and keeps up to 300 products per filter.
+  This is a partial catalogue. It does not replay missed files or reconstruct
+  a national inventory. A search provider backoff applies across store switches.
+- The daily download can be tens of megabytes. The compressed limit is 64 MiB
+  and the expanded limit is 1 GiB. Only the filtered Australian records are
+  cached for reuse across stores. Set `{shop_catalogue_daily, false}` in the
+  ERM application settings to skip the daily download on metered connections.
+- A local Open Food Facts export can replace both network sources. Set
+  `{shop_catalogue_export, "/absolute/path/products.jsonl.gz"}` and restart ERM.
+  Shop reads JSON Lines or tab-separated exports with a header, plain or
+  gzip-compressed. Include code, product name, countries_tags and stores_tags
+  or stores. It stops at 300 unique matches. Replace the source file atomically
+  when a new export is ready. The periodic worker rereads the configured path.
+- HTTPS uses system CA trust and fixed Open Food Facts hosts. Review the
+  [API guidance](https://openfoodfacts.github.io/documentation/docs/Product-Opener/api/)
+  before deployment. Product snapshots are written atomically under
+  `$XDG_CACHE_HOME/erm/shop/off-au-<filter>-v1.json` (normally under
+  `~/.cache`). Failed downloads and empty results preserve the last usable
+  selection. Bundled records have no sync time until an update succeeds.
+
+Use **Refresh** or `erm_shop_catalogue:refresh().` to request an update. A
+running request, a one-minute cooldown or a provider delay can defer it.
+`erm_shop_catalogue:status().` reports store, origin, counts, sync phase,
+error and Unix timestamps. A successful daily fallback has `origin => daily`,
+`search_error => {http_status,503}` and `last_error => undefined`. The
+`unchanged` flag indicates a valid daily file with no changes for this
+selection. If both requests fail, the last error includes the daily failure
+and the window shows the retry time.
+
+### Demo price assumptions
 
 AUD values are illustrative local presets for eight broad categories, with
 a size adjustment when a label gives a usable weight or volume. A missing

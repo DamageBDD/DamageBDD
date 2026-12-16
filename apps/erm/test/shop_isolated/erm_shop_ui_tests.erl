@@ -6,7 +6,7 @@
 -ifdef(ERM_SHOP_TEST_NODE).
 shop_test_() ->
     {foreach, fun setup/0, fun cleanup/1,
-      [fun preview_and_search/0, fun woolworths_flow/0, fun offline_demo/0, fun unavailable_then_recover/0,
+      [fun preview_and_search/0, fun woolworths_flow/0, fun offline_demo/0, fun store_selection/0, fun unavailable_then_recover/0,
        fun settle_after_restart/0, fun close_during_create/0,
        fun expiry_then_retry/0, fun amount_mismatch/0, fun stale_writer/0]}.
 
@@ -123,6 +123,37 @@ woolworths_flow() ->
     after
         erm_shop:close(),
         gen_server:stop(P),
+        true = os:putenv("XDG_CACHE_HOME",Prev)
+    end.
+
+store_selection() ->
+    Prev = os:getenv("XDG_CACHE_HOME"),
+    true = os:putenv("XDG_CACHE_HOME",filename:join(os:getenv("XDG_STATE_HOME"),"cache")),
+    ok = application:set_env(erm,shop_catalogue_export,filename:absname("priv/shop/off-au.jsonl")),
+    try
+        application:set_env(erm,shop,#{mode => woolworths}),
+        ok = erm_shop:show(),view(shop),
+        Loaded = fun(Store) -> wait(fun() ->
+            S = sys:get_state(erm_shop),
+            case maps:get(catalogue,S,#{}) of
+                #{origin := file,store := Store,syncing := false} -> true;
+                _ -> false
+            end end) end,
+        Loaded(woolworths),
+        click({store,coles}),Loaded(coles),
+        [#{id := Id}|_] = maps:get(products,maps:get(config,sys:get_state(erm_shop))),
+        click({change,Id,1}),status(quantity,1),
+        click({store,australia}), wait(fun() -> property(shop_notice,show) =:= true end),
+        ?assertMatch(#{store := coles},erm_shop_catalogue:status()),
+        ok = erm_shop:close(),
+        ok = erm_shop:show(),Loaded(coles),status(quantity,1),
+        click(shop_primary),view(cart),click({remove,Id}),status(quantity,0),
+        click(shop_home),view(shop),click({store,australia}),Loaded(australia),
+        ?assertEqual(0,damage_cln:value(creates))
+    after
+        erm_shop:close(),
+        case whereis(erm_shop_catalogue) of undefined -> ok; P -> gen_server:stop(P) end,
+        application:unset_env(erm,shop_catalogue_export),
         true = os:putenv("XDG_CACHE_HOME",Prev)
     end.
 

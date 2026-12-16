@@ -185,6 +185,9 @@ checkout(_, _) -> {error, checkout_active}.
 
 %% Only the demo store replays these records. Quotes are pinned when entering
 %% checkout. The customer's simulated acknowledgement is the only commit.
+apply_demo(#{cart := Cart} = M,{select_store,Store}) when map_size(Cart) =:= 0 ->
+    true = lists:member(Store,[woolworths,coles,aldi,iga,australia]),
+    M#{store_filter => Store};
 apply_demo(M,{basket,_,_} = E) -> apply_event(M,E);
 apply_demo(#{cart := Cart,orders := Orders,ids := Ids} = M,
            {demo_confirmed,#{id := Id,lines := Lines,total_cents := Amount} = Q,At}) ->

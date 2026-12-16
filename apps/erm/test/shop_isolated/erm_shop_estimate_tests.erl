@@ -21,6 +21,10 @@ category_and_metadata_test() ->
     ?assertMatch(#{category := <<"Pantry">>, aud_cents := 450},
                  product((row())#{category => <<>>, name => <<"Breadfruit">>, quantity => <<>>})).
 
+legumes_test() ->
+    ?assertMatch(#{category := <<"Pantry">>},
+                 product((row())#{category => <<"Butter beans">>,name => <<"Butter beans">>})).
+
 pack_tiers_test() ->
     [?assertEqual(Cents, maps:get(aud_cents, product((row())#{quantity => Label})))
      || {Label, Cents} <- [{<<"1L">>,300}, {<<"1000ml">>,300}, {<<"500 mL">>,225},

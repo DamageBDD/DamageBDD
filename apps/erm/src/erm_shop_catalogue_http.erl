@@ -1,12 +1,10 @@
 %% Single-purpose HTTPS client for the Open Food Facts catalogue.
 %% One GET, no redirects, cookies, credentials or shared connection state.
 -module(erm_shop_catalogue_http).
--export([get/1]).
+-export([get/1, delta/1]).
 -ifdef(ERM_SHOP_TEST_NODE).
 -export([request/4]).
 -endif.
-
--define(MAX_BODY, 4194304).
 
 get(<<"https://world.openfoodfacts.org/", Rest/binary>>) when byte_size(Rest) =< 16384 ->
     case re:run(Rest, <<"^[!-~]+\\z">>, [{capture, none}]) of
@@ -15,7 +13,29 @@ get(<<"https://world.openfoodfacts.org/", Rest/binary>>) when byte_size(Rest) =<
     end;
 get(_) -> {error, invalid_catalogue_url}.
 
-request(Host, Port, Target, Trust) ->
+%% Never interpret an index entry as a URL or an arbitrary path. The larger
+%% response budget only applies to a pinned daily archive on the static host.
+delta(Name) ->
+    request("static.openfoodfacts.org", 443, {delta,Name}, fun public_key:cacerts_get/0).
+
+request(Host, Port, Resource, Trust) ->
+    case resource(Resource) of
+        invalid -> {error,invalid_catalogue_url};
+        Spec -> https(Host,Port,Spec,Trust)
+    end.
+
+resource({delta,<<"index.txt">>}) ->
+    {<<"/data/delta/index.txt">>, "*/*", 65536, 25000};
+resource({delta,<<"openfoodfacts_products_",Start:10/binary,"_",End:10/binary,".json.gz">> = Name})
+        when Start < End ->
+    case re:run(<<Start/binary,End/binary>>, <<"^[0-9]{20}\\z">>, [{capture,none}]) of
+        match -> {<<"/data/delta/",Name/binary>>, "*/*", 67108864, 600000};
+        nomatch -> invalid
+    end;
+resource(Target) when is_binary(Target) -> {Target, "application/json", 4194304, 25000};
+resource(_) -> invalid.
+
+https(Host, Port, {Target,Accept,Limit,Timeout}, Trust) ->
     try
         {ok, _} = application:ensure_all_started(ssl),
         TLS = [binary, {active, false}, {packet, http_bin}, {packet_size, 16384},
@@ -27,12 +47,12 @@ request(Host, Port, Target, Trust) ->
         try
             Authority = case Port of 443 -> Host; _ -> [Host, ":", integer_to_list(Port)] end,
             ok = ssl:send(S, ["GET ", Target, " HTTP/1.1\r\nHost: ", Authority,
-                 "\r\nAccept: application/json\r\nAccept-Encoding: identity\r\n",
+                 "\r\nAccept: ", Accept, "\r\nAccept-Encoding: identity\r\n",
                  "User-Agent: ERMShop/1.0 (https://damagebdd.com)\r\n",
                  "Connection: close\r\n\r\n"]),
-            Deadline = erlang:monotonic_time(millisecond) + 25000,
+            Deadline = erlang:monotonic_time(millisecond) + Timeout,
             {http_response, _, Code, _} = recv(S, 0, Deadline),
-            response(S, Deadline, Code, headers(S, Deadline, 100, #{}))
+            response(S, Deadline, Code, headers(S, Deadline, 100, #{}), Limit)
         after
             ssl:close(S, 1000)
         end
@@ -62,26 +82,26 @@ headers(S, D, Left, Acc) when Left > 0 ->
             headers(S, D, Left - 1, Next)
     end.
 
-response(S, D, 200, H) ->
+response(S, D, 200, H, Limit) ->
     <<"identity">> = string:lowercase(maps:get(<<"content-encoding">>, H, <<"identity">>)),
     Body = case {maps:find(<<"content-length">>, H), maps:find(<<"transfer-encoding">>, H)} of
         {{ok, Len}, error} when byte_size(Len) =< 8 ->
             match = re:run(Len, <<"^[0-9]+\\z">>, [{capture, none}]),
             N = binary_to_integer(Len),
-            true = N > 0 andalso N =< ?MAX_BODY,
+            true = N > 0 andalso N =< Limit,
             ok = ssl:setopts(S, [{packet, raw}]),
             recv(S, N, D);
         {error, {ok, Encoding}} ->
             <<"chunked">> = string:lowercase(Encoding),
-            chunks(S, D, ?MAX_BODY, 32768, [])
+            chunks(S, D, Limit, 32768, [])
     end,
     {ok, Body};
-response(_, _, Code, #{<<"retry-after">> := Seconds}) when Code =:= 429; Code =:= 503 ->
+response(_, _, Code, #{<<"retry-after">> := Seconds}, _) when Code =:= 429; Code =:= 503 ->
     case re:run(Seconds, <<"^[0-9]{1,9}\\z">>, [{capture, none}]) of
         match -> {error, {retry_after, binary_to_integer(Seconds)}};
         _ -> {error, {http_status, Code}}
     end;
-response(_, _, Code, _) -> {error, {http_status, Code}}.
+response(_, _, Code, _, _) -> {error, {http_status, Code}}.
 
 %% Limit both total payload and framing work. Require a complete final chunk.
 chunks(S, D, Remaining, Count, Acc) when Count > 0 ->

@@ -89,7 +89,6 @@ handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
 handle_info(load_catalogue,#{config := #{mode := woolworths}} = S) ->
-    _ = erm_shop_catalogue:ensure_started(),
     {noreply,load_catalogue(S)};
 handle_info({catalogue_changed,Pid},#{config := #{mode := woolworths}} = S) ->
     case Pid =:= whereis(erm_shop_catalogue) of
@@ -109,6 +108,8 @@ handle_info({gtkgs, shop_search, keypress, _, ['Return', Text]}, S) ->
     {noreply, search(Text, S)};
 handle_info({timeout, Ref, {query, Text}}, #{search := Ref} = S) ->
     {noreply, draw(S#{search := undefined, query := Text, page := 0})};
+handle_info({clear_cooldown,Msg},#{notice := Msg} = S) ->
+    {noreply,notice(<<>>,S)};
 handle_info({timeout, Ref, poll}, #{poll := Ref} = S) ->
     {noreply, check(S#{poll := undefined})};
 handle_info({timeout, Ref, deadline}, #{job := #{timer := Ref, pid := Pid}} = S) ->
@@ -142,7 +143,8 @@ samples(C) -> erm_shop_model:catalogue(C#{samples => true},#{products => erm_sho
 
 %% Keep existing checkout and receipt snapshots pinned across background updates.
 load_catalogue(#{config := C,view := V} = S) ->
-    Snapshot = erm_shop_catalogue:snapshot(),
+    Store = maps:get(store_filter,maps:get(model,S),woolworths),
+    Snapshot = erm_shop_catalogue:select(Store),
     New = case maps:get(products,Snapshot) of
         _ when is_map_key(samples,C) -> C;
         [] -> C;
@@ -224,6 +226,22 @@ click(try_woolworths, #{view := shop,config := #{mode := preview} = Original} = 
     switch_catalogue(C,S#{sample_config => Original});
 click(sample_shop, #{view := shop,sample_config := C,config := #{mode := woolworths}} = S) ->
     switch_catalogue(C,maps:remove(sample_config,S));
+click({store,Store},#{view := shop,config := #{mode := woolworths} = C,
+                      model := #{cart := Cart} = M} = S) when not is_map_key(samples,C) ->
+    case lists:member(Store,[woolworths,coles,aldi,iga,australia])
+         andalso Store =/= maps:get(store_filter,M,woolworths) of
+        false -> S;
+        true when map_size(Cart) > 0 ->
+            notice("Finish or empty this cart before changing stores.",S);
+        true ->
+            case commit({select_store,Store},S) of
+                #{blocked := true} = Failed -> Failed;
+                Next ->
+                    stop_search(Next),
+                    load_catalogue(Next#{config := C#{products := [],index := #{}},
+                        page := 0,category := all,query := <<>>,search := undefined,notice := <<>>})
+            end
+    end;
 click(A,#{config := #{mode := woolworths},model := #{cart := Cart}} = S)
         when (A =:= use_samples orelse A =:= use_catalogue), map_size(Cart) > 0 ->
     notice("Finish or empty this cart before switching products.",S);
@@ -240,7 +258,16 @@ click({collection,Method},#{view := cart,config := #{mode := woolworths} = C} = 
 click(sync_catalogue, #{view := shop,config := #{mode := woolworths}} = S) ->
     case erm_shop_catalogue:refresh() of
         ok -> load_catalogue(S#{notice := <<>>});
-        {error,cooldown} -> notice("Refresh paused. Automatic sync will resume on schedule.",S);
+        {error,cooldown} ->
+            At = maps:get(retry_at,erm_shop_catalogue:status(),erlang:system_time(second)),
+            Seconds = max(1,At-erlang:system_time(second)),
+            Text = case Seconds of
+                N when N < 60 -> ["Refresh available in ",integer_to_list(N)," s."];
+                N -> ["Refresh available in ",integer_to_list((N+59) div 60)," min."]
+            end,
+            #{notice := Msg} = Next = notice(Text,S),
+            _ = erlang:send_after(min(4000,Seconds*1000),self(),{clear_cooldown,Msg}),
+            Next;
         {error,syncing} -> S;
         _ -> notice("Could not start catalogue sync.",S)
     end;

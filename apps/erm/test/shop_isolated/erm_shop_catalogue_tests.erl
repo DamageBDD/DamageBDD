@@ -71,4 +71,104 @@ isolation_test() ->
     ?assertEqual({error,journal_write_failed},erm_shop_store:append(SL,ML,E)),
     {ok,_,M2} = erm_shop_store:open(woolworths).
 
+
+with_cache(Fun) ->
+    Before = os:getenv("XDG_CACHE_HOME"),
+    Dir = filename:join(Before,integer_to_list(erlang:unique_integer([positive]))),
+    true = os:putenv("XDG_CACHE_HOME",Dir),
+    try Fun()
+    after
+        case whereis(erm_shop_catalogue) of undefined -> ok; Pid -> gen_server:stop(Pid) end,
+        application:unset_env(erm,shop_catalogue_export),
+        application:unset_env(erm,shop_catalogue_daily),
+        true = os:putenv("XDG_CACHE_HOME",Before)
+    end.
+
+-define(OFF_BATCH,<<"openfoodfacts_products_1797317257_1797403872.json.gz">>).
+
+row(Code,Name,Tags) ->
+    [json:encode(#{code => Code,product_name => Name,stores_tags => Tags,
+                   countries_tags => [<<"en:australia">>],private_field => <<"do not save">>}),10].
+
+fallback_test() ->
+    with_cache(fun() ->
+        Parent = self(),
+        Search = fun(Store) -> Parent ! {search,Store},{error,{http_status,503}} end,
+        Get = fun
+            (<<"index.txt">>) ->
+                {ok,<<"../../invalid\nopenfoodfacts_products_1797230512_1797317257.json.gz\r\n",
+                      (?OFF_BATCH)/binary,"\n">>};
+            (?OFF_BATCH) ->
+                Parent ! {download,self()},
+                receive deliver -> {ok,zlib:gzip([row(<<"0001">>,<<"Bread">>,[<<"Woolworths">>]),
+                                                  row(<<"0002">>,<<"Milk">>,[<<"Coles">>])])} end
+        end,
+        Pid = worker({Search,Get},3600),
+        receive {search,woolworths} -> ok after 1000 -> error(no_search) end,
+        Job = receive {download,Pid1} -> Pid1 after 1000 -> error(no_download) end,
+        #{phase := daily,count := Count,origin := bundled,search_error := {http_status,503}} =
+            erm_shop_catalogue:status(),
+        ?assert(Count > 0),
+        ?assertMatch(#{store := coles,origin := bundled},erm_shop_catalogue:select(coles)),
+        ?assertEqual({error,syncing},erm_shop_catalogue:refresh()),
+        Job ! deliver,
+        await(fun(#{origin := O,syncing := Busy}) -> O =:= daily andalso not Busy end),
+        #{products := Coles,store := coles,search_error := {http_status,503},last_error := undefined} =
+            erm_shop_catalogue:snapshot(),
+        ?assert(lists:any(fun(#{code := K}) -> K =:= <<"0002">> end,Coles)),
+        ?assertNot(lists:any(fun(#{code := K}) -> K =:= <<"0001">> end,Coles)),
+        #{products := Woolies,store := woolworths,origin := daily} = erm_shop_catalogue:select(woolworths),
+        ?assertEqual(Count+1,length(Woolies)),
+        ?assertMatch(#{code := <<"0001">>},lists:last(Woolies)),
+        ?assertEqual({error,cooldown},erm_shop_catalogue:refresh()),
+        ?assertEqual(none,receive {search,_} -> extra_search; {download,_} -> extra_download after 0 -> none end),
+        Cache = filename:join([filename:basedir(user_cache,"erm"),"shop","off-au-daily-v1.json"]),
+        {ok,Data} = file:read_file(Cache),
+        ?assertEqual(nomatch,binary:match(Data,<<"do not save">>)),
+        gen_server:stop(Pid),
+        worker({Search,Get},3600),
+        ?assertMatch(#{origin := daily,products := Woolies,syncing := false},erm_shop_catalogue:snapshot())
+    end).
+
+failed_daily_test() ->
+    with_cache(fun() ->
+        Search = fun(_) -> {error,{http_status,503}} end,
+        Get = fun(<<"index.txt">>) -> {ok,?OFF_BATCH}; (?OFF_BATCH) -> {ok,<<"truncated">>} end,
+        worker({Search,Get},3600),
+        await(fun(#{last_error := E}) -> E =:= {search_503,invalid_bulk} end),
+        #{origin := bundled,count := Count,synced_at := undefined,next_sync := T} = erm_shop_catalogue:status(),
+        ?assert(Count > 0),
+        ?assert(T > erlang:system_time(second)+3500)
+    end).
+
+disabled_daily_test() ->
+    with_cache(fun() ->
+        ok = application:set_env(erm,shop_catalogue_daily,false),
+        worker({fun(_) -> {error,{http_status,503}} end,fun(_) -> error(unexpected_download) end},3600),
+        await(fun(#{last_error := E}) -> E =:= {http_status,503} end),
+        ?assertMatch(#{origin := bundled},erm_shop_catalogue:status())
+    end).
+
+local_export_test() ->
+    with_cache(fun() ->
+        Path = filename:join(os:getenv("XDG_CACHE_HOME"),"export.gz"),
+        ok = filelib:ensure_dir(Path),
+        ok = file:write_file(Path,zlib:gzip([row(<<"054">>,<<"Rolls">>,[<<"Woolworths">>]),
+                                             row(<<"055">>,<<"Oats">>,[<<"ALDI">>,<<"IGA">>])])),
+        ok = application:set_env(erm,shop_catalogue_export,Path),
+        ok = erm_shop_catalogue:ensure_started(),
+        await(fun(#{origin := O}) -> O =:= file end),
+        ?assertMatch(#{products := [#{code := <<"054">>}]},erm_shop_catalogue:snapshot()),
+        [begin
+            #{store := Store} = erm_shop_catalogue:select(Store),
+            await(fun(#{origin := O}) -> O =:= file end),
+            ?assertMatch(#{products := [#{code := <<"055">>}]},erm_shop_catalogue:snapshot())
+         end || Store <- [aldi,iga]],
+        #{store := australia} = erm_shop_catalogue:select(australia),
+        await(fun(#{origin := O}) -> O =:= file end),
+        ?assertMatch(#{count := 2},erm_shop_catalogue:status()),
+        ?assertEqual({error,unsupported},gen_server:call(erm_shop_catalogue,{select,<<"../any">>})),
+        ?assertMatch(#{store := australia},erm_shop_catalogue:status())
+    end).
+
 -endif.
