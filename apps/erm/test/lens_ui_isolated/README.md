@@ -42,3 +42,31 @@ screen also verifies that GTK accepted the production stylesheet.
 Build products and generated media stay in the requested output directory.
 The harness raises errors rather than silently substituting mocked GTK
 widgets or static images when native dependencies are unavailable.
+
+## Actual audio output check
+
+```sh
+python3 apps/erm/test/lens_ui_isolated/run_audio.py --out /tmp/erm-lens-audio
+```
+
+This additionally requires PulseAudio, `pactl`, `parec` and AAC decoding in
+the GTK media backend. It creates an MP4 with a 440 Hz AAC test tone, starts
+a private PulseAudio server with only a null sink, and records that sink's
+PCM monitor. No host audio server, microphone or physical output is used.
+
+The test activates the real Lens speaker button through GTKGS and checks
+silence while muted, nonzero PCM after unmuting, continued audio after
+scrolling to the next video, silence after muting, and a second successful
+unmute. It also checks GTK's detected audio track and actual volume. Merely
+having `muted=false` is insufficient: a stream with zero gain is silent.
+An additional lowered-volume roundtrip confirms that unmuting preserves a
+chosen level instead of always resetting it to maximum. The on-demand
+`erm_lens_ui:audio_status/0` report must agree with the native stream state.
+
+`audio-results.json` records RMS, peak and native stream state; the `.s16le`
+files contain only the generated test tone. This verifies audio delivery to
+the private sink, not the user's speakers or desktop mixer configuration.
+In containers that prohibit Unix sockets, `--tcp` uses an authenticated
+loopback PulseAudio endpoint with an ephemeral private cookie, plus the
+isolated TCP Xvfb transport described above. All test servers are stopped
+on completion or failure.

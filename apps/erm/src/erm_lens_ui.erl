@@ -15,7 +15,7 @@
 
 -include_lib("kernel/include/logger.hrl").
 
--export([start_link/1, show/0, status/0, acknowledge_wallet_check/0]).
+-export([start_link/1, show/0, status/0, audio_status/0, acknowledge_wallet_check/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
 -define(TICK_MS, 2000).
@@ -29,6 +29,10 @@ show() ->
 
 status() ->
     gen_server:call(?MODULE, status, 3000).
+
+%% Explicit synchronous native probe; status/0 itself only returns cached state.
+audio_status() ->
+    gen_server:call(?MODULE, audio_status, 10000).
 
 %% Explicit operator acknowledgment only; status() never clears an uncertain
 %% payment. This session interlock is not a durable transaction ledger.
@@ -94,6 +98,8 @@ handle_call(acknowledge_wallet_check, _From, S) ->
     {reply, {error, operation_in_progress}, S};
 handle_call(status, _From, S) ->
     {reply, status_snapshot(S), S};
+handle_call(audio_status, _From, S) ->
+    {reply, audio_snapshot(S), S};
 handle_call(_, _, S) ->
     {reply, {error, unsupported_call}, S}.
 
@@ -496,6 +502,7 @@ widget_profile() ->
                     {ok, #{
                         widgets => Widgets,
                         lens_layout => maps:get(lens_layout, Caps, false),
+                        video_audio => maps:get(video_audio, Caps, false),
                         picture => lists:member(picture, Widgets),
                         video => lists:member(video, Widgets),
                         scrolled => lists:member(scrolled_box, Widgets),
@@ -608,6 +615,47 @@ status_snapshot(S) ->
                 #{kind := Kind} -> Kind
             end
     }.
+
+audio_snapshot(S) ->
+    Id = maps:get(active_video, S, undefined),
+    Base = #{active_video => Id, requested_muted => maps:get(video_muted, S, true),
+             playback_paused => maps:get(playback_paused, S, false)},
+    case {ui_capability(video_audio, S), maps:get(Id, maps:get(photos, S, #{}), undefined)} of
+        {_, undefined} -> Base#{state => no_video};
+        {false, _} -> Base#{state => unsupported_backend};
+        {true, #{video := Ref}} when Ref =/= undefined ->
+            case safe_native_read(Ref, video_audio) of
+                Stream when is_map(Stream) -> Base#{state => audio_state(Stream), stream => Stream};
+                _ -> Base#{state => probe_failed}
+            end;
+        _ -> Base#{state => no_video}
+    end.
+
+audio_state(#{error := Error}) when is_binary(Error), Error =/= <<>> -> backend_error;
+audio_state(#{available := false}) -> loading;
+audio_state(#{prepared := false}) -> loading;
+audio_state(#{has_audio := false}) -> no_decoded_audio;
+audio_state(#{muted := true}) -> muted;
+audio_state(#{volume := Volume}) when is_number(Volume), Volume =< 0 -> zero_volume;
+audio_state(#{playing := false}) -> paused;
+audio_state(#{has_audio := true, muted := false, volume := Volume}) when is_number(Volume), Volume > 0 ->
+    output_unconfirmed;
+audio_state(_) -> probe_failed.
+
+audio_description(Report) ->
+    Message = case maps:get(state, Report) of
+        no_video -> "No video is selected.";
+        unsupported_backend -> "Rebuild the native GTK bridge for audio diagnostics.";
+        loading -> "The selected clip is still loading.";
+        no_decoded_audio -> "The player has no decoded audio track. The clip may be silent or its audio codec unavailable.";
+        muted -> "The selected player is muted.";
+        zero_volume -> "The selected player's volume is zero. Toggle sound to restore it.";
+        paused -> "The selected player is paused.";
+        output_unconfirmed -> "The player is unmuted with a decoded audio track. Check the session output device if it remains silent.";
+        backend_error -> "The media backend reported an error.";
+        _ -> "Audio diagnostics are unavailable."
+    end,
+    fmt("Audio: ~ts\n~ts", [Message, compact_term(maps:get(stream, Report, #{}))]).
 
 safe_gtknode4_status() ->
     case whereis(gtknode4) of
@@ -1280,6 +1328,7 @@ action(diagnostics, S) ->
             compact_term(maps:get(last_rejection, Info, none))])),
         label(fmt("Relay connections: ~p\n~ts", [map_size(Relay),
             compact_term(maps:map(fun(_, V) -> maps:get(state, V, unknown) end, Relay))])),
+        label(audio_description(audio_snapshot(S))),
         button(lens_details_refresh, "Refresh feed", refresh)
     ]),
     S;

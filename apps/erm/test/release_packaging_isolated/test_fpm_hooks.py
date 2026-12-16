@@ -99,6 +99,20 @@ class ArchHookTests(unittest.TestCase):
         self.assertFalse((commands / "erm").is_symlink())
         self.assertFalse((commands / "erm-shell").is_symlink())
 
+    def test_real_arch_package_declares_audio_runtime_once(self):
+        self.package_script("--depends", "gst-libav >= 1.24", "--depends=gst-plugins-good",
+                            package_name="erm-user", destination="/opt/erm-user")
+        with tarfile.open(self.root / "erm-hook-fixture.pkg.tar.gz") as package:
+            member = next(name for name in package.getnames() if name in [".PKGINFO", "./.PKGINFO"])
+            metadata = package.extractfile(member).read().decode()
+        dependencies = [line.split(" = ", 1)[1] for line in metadata.splitlines()
+                        if line.startswith("depend = ")]
+        self.assertEqual(["gst-plugins-base"], [d for d in dependencies if d.startswith("gst-plugins-base")])
+        self.assertEqual(["gst-plugins-good"], [d for d in dependencies if d.startswith("gst-plugins-good")])
+        self.assertEqual(["gst-libav>=1.24"], [d for d in dependencies if d.startswith("gst-libav")])
+        self.assertNotIn("pipewire-pulse", dependencies)
+        self.assertNotIn("pulseaudio", dependencies)
+
     def test_private_source_hook_modes_recover_through_real_provider_runner(self):
         plugin = os.environ.get("ERM_TEST_PKG_SOURCE")
         if not plugin or not shutil.which("escript"):

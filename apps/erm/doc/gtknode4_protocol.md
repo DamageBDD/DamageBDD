@@ -469,6 +469,21 @@ validated by its bounded media worker. Videos start paused and muted. `playing`,
 native video widgets. Unmapping immediately pauses the stream; a 100 ms check
 also guards minimized windows and content outside the viewport. Native video
 controls participate in the same exclusive playback rule.
+The bridge remembers each player's last positive volume. When an explicit
+unmute encounters zero gain left by GTK media controls, it restores that
+volume (initially 1.0); a nonzero volume remains unchanged. Reapplying
+`muted=false` while already unmuted is not an unmute action and preserves zero
+gain. Muting, loading, preloading and viewport changes never remove mute
+automatically.
+
+Backends advertising `video_audio=true` support
+`gtkgs:read(Video, video_audio)`. This read-only map reports the decoder's actual
+state: `available` (a stream exists), `prepared`, `has_audio`, `muted`, `volume`,
+`playing`, `backend` (GTK implementation name), and `error` (a bounded UTF-8
+message or `undefined`). `volume` and `backend` are `undefined` without a stream;
+`muted` then reports the requested setting. An unprepared stream's `has_audio=false`
+does not establish that the source is silent. These properties diagnose local
+playback state; they do not assert that an OS audio output is connected or audible.
 
 Opting into `viewport=true` emits this ordinary GTKGS event (no subscription
 call is needed):

@@ -179,6 +179,8 @@ sys.exit(status)
         self.assertEqual("rebar3", rebar["command"])
         self.assertEqual(["--after-upgrade", "post install script.sh",
                           "--after-remove", str(self.desktop / "erm-cli-cleanup"),
+                          "--depends", "gst-libav", "--depends", "gst-plugins-good",
+                          "--depends", "gst-plugins-base",
                           "--depends", "i3lock", "--depends", "xorg-xprop", *args], fpm["argv"])
 
     def test_erm_package_cleanup_hook_is_added_for_all_native_targets(self):
@@ -189,9 +191,38 @@ sys.exit(status)
                 args = ["-t", target, "--name=erm-user", "payload"]
                 result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                media = (["--depends", "gst-libav", "--depends", "gst-plugins-good",
+                          "--depends", "gst-plugins-base"] if target == "pacman" else [])
                 self.assertEqual(["--after-remove", str(self.desktop / "erm-cli-cleanup"),
+                                  *media,
                                   "--depends", "i3lock", "--depends", xprop, *args],
                                  self.records()[-1]["argv"])
+
+    def test_arch_media_dependencies_preserve_existing_version_constraints(self):
+        env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
+        args = ["-t", "pacman", "-n", "erm-user", "--after-remove", "cleanup",
+                "--depends", "xorg-xprop", "--depends", "i3lock",
+                "-d", "gst-plugins-base >= 1.24", "--depends=gst-plugins-good>=1.24",
+                "--depends", "gst-libav=1.24", "payload"]
+        result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(args, self.records()[-1]["argv"])
+
+    def test_missing_arch_media_dependency_is_inserted_before_payload_separator(self):
+        env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
+        args = ["--output-type=pacman", "--name=erm-user", "--after-remove", "cleanup",
+                "--depends", "xorg-xprop", "--depends", "i3lock",
+                "--depends=gst-plugins-base", "-d", "gst-plugins-good", "--", "payload with spaces"]
+        result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["--depends", "gst-libav", *args], self.records()[-1]["argv"])
+
+    def test_arch_media_dependencies_do_not_leak_to_other_packages(self):
+        env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
+        args = ["-t", "pacman", "--name", "another-app", "payload"]
+        result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(args, self.records()[-1]["argv"])
 
     def test_existing_locker_and_display_dependencies_are_preserved_once(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))

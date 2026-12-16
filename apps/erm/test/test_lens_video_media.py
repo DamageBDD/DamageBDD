@@ -3,6 +3,8 @@ import hashlib
 import importlib.util
 import io
 import os
+import array
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -68,6 +70,7 @@ class VideoCacheTests(unittest.TestCase):
     def setUpClass(cls):
         cls.fixtures = tempfile.TemporaryDirectory()
         cls.data = {}
+        cls.audio_data = {}
         for mime, extension, codec in (("video/mp4", "mp4", "libx264"),
                                         ("video/webm", "webm", "libvpx")):
             path = Path(cls.fixtures.name) / ("clip." + extension)
@@ -76,6 +79,14 @@ class VideoCacheTests(unittest.TestCase):
                 "-c:v", codec, "-threads", "1", "-metadata", "comment=private metadata",
                 "-y", str(path)], check=True, timeout=15)
             cls.data[mime] = path.read_bytes()
+            audio_path = Path(cls.fixtures.name) / ("audio-clip." + extension)
+            subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=64x96:r=10:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v", codec, "-threads", "1", "-c:a",
+                "aac" if mime == "video/mp4" else "libopus", "-shortest",
+                "-y", str(audio_path)], check=True, timeout=15)
+            cls.audio_data[mime] = audio_path.read_bytes()
 
     @classmethod
     def tearDownClass(cls): cls.fixtures.cleanup()
@@ -109,6 +120,28 @@ class VideoCacheTests(unittest.TestCase):
         self.assertEqual(".webm", result.suffix)
         media.inspect_video(result, "video/webm", 180)
         self.assertNotIn(b"private metadata", result.read_bytes())
+
+    def test_audio_survives_remux_and_cache_hit(self):
+        # A video-only fixture cannot catch accidental audio removal. Decode
+        # the resulting local files and measure real non-silent PCM samples.
+        for mime in ("video/mp4", "video/webm"):
+            with self.subTest(mime=mime), \
+                 patch.object(media, "fetch", return_value=self.audio_data[mime]) as fetch:
+                first = self.cached(mime)
+                second = self.cached(mime)
+                self.assertEqual(first, second)
+                self.assertEqual(1, fetch.call_count)
+                decoded = subprocess.run([shutil.which("ffmpeg"), "-nostdin",
+                    "-hide_banner", "-loglevel", "error", "-i", str(second),
+                    "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+                    "-f", "s16le", "pipe:1"],
+                    capture_output=True, check=True, timeout=5)
+                samples = array.array("h", decoded.stdout)
+                if os.sys.byteorder != "little":
+                    samples.byteswap()
+                self.assertGreater(len(samples), 16000)
+                rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+                self.assertGreater(rms, 100, "cached clip must contain audible PCM")
 
     def test_duration_enforced_on_download(self):
         with patch.object(media, "fetch", return_value=self.data["video/mp4"]), \
@@ -201,7 +234,7 @@ m.inspect_video(pathlib.Path(sys.argv[2]), 'video/mp4', 180)
     def test_cli_video_flow_under_process_budgets(self):
         # Exercise the same argument parsing, limits and output envelope as
         # Erlang's port. Only the HTTPS transport is replaced with local bytes.
-        source = Path(self.fixtures.name) / "clip.webm"
+        source = Path(self.fixtures.name) / "audio-clip.webm"
         script = """import importlib.util, pathlib, sys
 s = importlib.util.spec_from_file_location('media', sys.argv[1])
 m = importlib.util.module_from_spec(s); s.loader.exec_module(m)

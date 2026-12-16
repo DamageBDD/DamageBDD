@@ -24,7 +24,9 @@ main() ->
     sys:replace_state(Ui, fun(S) ->
         ok = gtkgs:config(lens_window, [{width, Width}, {height, Height}]),
         ok = file:write_file(filename:join(os:getenv("LENS_CAPTURE_DIR"), "play-control.txt"),
-                            integer_to_binary(gtkgs:read(lens_play, native_id))), S
+                            integer_to_binary(gtkgs:read(lens_play, native_id))),
+        ok = file:write_file(filename:join(os:getenv("LENS_CAPTURE_DIR"), "sound-control.txt"),
+                            integer_to_binary(gtkgs:read(lens_sound, native_id))), S
     end),
     io:format("LENS_READY~n"),
     commands(Ui).
@@ -34,6 +36,13 @@ commands(Ui) ->
         eof -> halt();
         "quit\n" -> halt();
         "status\n" -> io:format("LENS_STATUS ~p~n", [erm_lens_ui:status()]), commands(Ui);
+        "audio_status\n" ->
+            Report = erm_lens_ui:audio_status(),
+            {ok, Json} = erm_lens_codec:encode(Report#{state := atom_to_binary(maps:get(state, Report))}),
+            Path = filename:join(os:getenv("LENS_CAPTURE_DIR"), "audio-status.json"),
+            ok = file:write_file(Path ++ ".new", Json),
+            ok = file:rename(Path ++ ".new", Path),
+            commands(Ui);
         "pause\n" ->
             sys:replace_state(Ui, fun(S) -> erm_lens_ui:action(video_pause, S) end),
             io:format("LENS_OK~n"), commands(Ui);

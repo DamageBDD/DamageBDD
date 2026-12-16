@@ -46,6 +46,17 @@ old_backend_uses_text_controls_test() ->
     {button, lens_sound, Sound} = lists:keyfind(lens_sound, 2, Nodes),
     ?assertEqual("Unmute", proplists:get_value(label, Sound)).
 
+audio_diagnostics_without_native_support_test() ->
+    {ok, S} = erm_lens_ui:init(#{show_on_start => false}),
+    erlang:cancel_timer(maps:get(timer, S)),
+    ?assertMatch({reply, #{state := no_video}, _},
+        erm_lens_ui:handle_call(audio_status, self(), S)),
+    %% A stale/older native backend must not be queried for an unsupported
+    %% property. No GTK server exists in this test.
+    S1 = S#{active_video := 1, photos := #{1 => #{video => make_ref()}}},
+    ?assertMatch({reply, #{state := unsupported_backend}, _},
+        erm_lens_ui:handle_call(audio_status, self(), S1)).
+
 flatten_nodes(Trees) -> lists:append([flatten_node(T) || T <- Trees]).
 flatten_node({Type, Name, Options, Children}) -> [{Type, Name, Options} | flatten_nodes(Children)];
 flatten_node({Type, Name, Options}) -> [{Type, Name, Options}].

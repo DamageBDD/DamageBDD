@@ -43,6 +43,7 @@ init(Opts) ->
         libshumate => fake,
         pointer_events => true,
         lens_layout => true,
+        video_audio => true,
         dialogs => deterministic
     },
     {ok, #state{test_mode = TestMode}, Capabilities}.
@@ -282,6 +283,10 @@ read_prop(allocated_height, _Object, Props) ->
     {ok, maps:get(allocated_height, Props, maps:get(min_height, Props, 0))};
 read_prop(allocated_width, _Object, Props) ->
     {ok, maps:get(allocated_width, Props, maps:get(min_width, Props, 0))};
+read_prop(video_audio, #{type := video}, Props) ->
+    {ok, maps:get(audio_report, Props, #{available => false, prepared => false,
+        has_audio => false, muted => maps:get(muted, Props, true), volume => undefined,
+        playing => false, backend => undefined, error => undefined})};
 read_prop(Key, _Object, Props) ->
     case maps:find(Key, Props) of
         {ok, Value} -> {ok, Value};

@@ -66,6 +66,7 @@ typedef struct {
   GtkMediaStream *video_stream;
   gboolean video_playing;
   gboolean video_muted;
+  double video_volume;
   gboolean video_loop;
   gboolean video_sync;
   gboolean video_error_reported;
@@ -803,6 +804,22 @@ static void gn4_video_emit_state(Gn4Widget *entry, const char *changed) {
   gn4_event_send(entry, &event);
 }
 
+static void gn4_on_video_volume(GObject *object, GParamSpec *pspec, gpointer data) {
+  Gn4Widget *entry = data;
+  (void)pspec;
+  if (entry->destroying) return;
+  double volume = gtk_media_stream_get_volume(GTK_MEDIA_STREAM(object));
+  /* GTK media controls can set volume=0 when muted. Keep the last positive
+   * gain so that removing mute can restore sound instead of retaining zero. */
+  if (volume > 0) entry->video_volume = volume;
+}
+
+static void gn4_video_restore_volume(Gn4Widget *entry) {
+  if (entry->video_stream && gtk_media_stream_get_volume(entry->video_stream) == 0)
+    gtk_media_stream_set_volume(entry->video_stream,
+        entry->video_volume > 0 ? entry->video_volume : 1.0);
+}
+
 static void gn4_on_video_muted(GObject *object, GParamSpec *pspec, gpointer data) {
   Gn4Widget *entry = data;
   (void)pspec;
@@ -810,6 +827,7 @@ static void gn4_on_video_muted(GObject *object, GParamSpec *pspec, gpointer data
   gboolean muted = gtk_media_stream_get_muted(GTK_MEDIA_STREAM(object));
   if (muted == entry->video_muted) return;
   entry->video_muted = muted;
+  if (!muted) gn4_video_restore_volume(entry);
   gn4_video_emit_state(entry, "muted");
 }
 
@@ -842,6 +860,39 @@ static void gn4_encode_viewport(ei_x_buff *buffer, double fraction, gboolean map
   ei_x_encode_double(buffer, fraction);
   ei_x_encode_atom(buffer, "mapped");
   ei_x_encode_atom(buffer, mapped ? "true" : "false");
+}
+
+/* Actual decoder state for diagnosis. has_audio is meaningful only once the
+ * stream is prepared; these properties cannot prove an OS output is audible. */
+static void gn4_encode_video_audio(ei_x_buff *buffer, Gn4Widget *entry) {
+  GtkMediaStream *stream = entry->video_stream;
+  const GError *error = stream ? gtk_media_stream_get_error(stream) : NULL;
+  ei_x_encode_map_header(buffer, 8);
+  ei_x_encode_atom(buffer, "available");
+  ei_x_encode_atom(buffer, stream ? "true" : "false");
+  ei_x_encode_atom(buffer, "prepared");
+  ei_x_encode_atom(buffer, stream && gtk_media_stream_is_prepared(stream) ? "true" : "false");
+  ei_x_encode_atom(buffer, "has_audio");
+  ei_x_encode_atom(buffer, stream && gtk_media_stream_has_audio(stream) ? "true" : "false");
+  ei_x_encode_atom(buffer, "muted");
+  ei_x_encode_atom(buffer, (stream ? gtk_media_stream_get_muted(stream) : entry->video_muted)
+                  ? "true" : "false");
+  ei_x_encode_atom(buffer, "volume");
+  if (stream) ei_x_encode_double(buffer, gtk_media_stream_get_volume(stream));
+  else ei_x_encode_atom(buffer, "undefined");
+  ei_x_encode_atom(buffer, "playing");
+  ei_x_encode_atom(buffer, stream && gtk_media_stream_get_playing(stream) ? "true" : "false");
+  ei_x_encode_atom(buffer, "backend");
+  if (stream) {
+    const char *backend = G_OBJECT_TYPE_NAME(stream);
+    ei_x_encode_binary(buffer, backend, strlen(backend));
+  } else ei_x_encode_atom(buffer, "undefined");
+  ei_x_encode_atom(buffer, "error");
+  if (error) {
+    char *message = g_utf8_make_valid(error->message, MIN(strlen(error->message), 512));
+    ei_x_encode_binary(buffer, message, strlen(message));
+    g_free(message);
+  } else ei_x_encode_atom(buffer, "undefined");
 }
 
 static void gn4_video_error(Gn4Widget *entry) {
@@ -903,10 +954,12 @@ static void gn4_video_file(Gn4Widget *entry, const char *filename) {
   GtkMediaStream *stream = gtk_video_get_media_stream(GTK_VIDEO(entry->widget));
   if (stream) {
     entry->video_stream = g_object_ref(stream);
+    gtk_media_stream_set_volume(stream, entry->video_volume);
     gtk_media_stream_set_muted(stream, entry->video_muted);
     gtk_media_stream_set_loop(stream, entry->video_loop);
     g_signal_connect(stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), entry);
     g_signal_connect(stream, "notify::muted", G_CALLBACK(gn4_on_video_muted), entry);
+    g_signal_connect(stream, "notify::volume", G_CALLBACK(gn4_on_video_volume), entry);
   }
 }
 
@@ -1558,6 +1611,7 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if ((entry->viewport_events || GTK_IS_VIDEO(widget)) && !entry->viewport_timer)
     entry->viewport_timer = g_timeout_add(100, gn4_viewport_tick, entry);
   if (GTK_IS_VIDEO(widget)) {
+    gboolean unmuting = opts->has_muted && entry->video_muted && !opts->muted;
     if (opts->has_muted) entry->video_muted = opts->muted;
     if (opts->has_loop) entry->video_loop = opts->loop;
     gtk_video_set_autoplay(GTK_VIDEO(widget), FALSE);
@@ -1565,6 +1619,7 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
     if (opts->text) gn4_video_file(entry, opts->text);
     if (entry->video_stream) {
       gtk_media_stream_set_muted(entry->video_stream, entry->video_muted);
+      if (unmuting) gn4_video_restore_volume(entry);
       gtk_media_stream_set_loop(entry->video_stream, entry->video_loop);
     }
     if (opts->has_playing) {
@@ -2039,6 +2094,7 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
   entry->suppress_events = TRUE;
   entry->destroying = FALSE;
   entry->video_muted = TRUE;
+  entry->video_volume = 1.0;
 
   g_hash_table_insert(st->widgets, GINT_TO_POINTER((gint)id), entry);
   if (!gn4_attach_widget(st, entry)) {
@@ -2262,6 +2318,18 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
     ei_x_encode_atom(&reply, "ok");
     ei_x_encode_map_header(&reply, 2);
     gn4_encode_viewport(&reply, fraction, mapped);
+    ei_reg_send(&st->ec, st->dist_fd, st->peer_regname, reply.buff, reply.index);
+    ei_x_free(&reply);
+  } else if (strcmp(key, "video_audio") == 0 && GTK_IS_VIDEO(widget)) {
+    ei_x_buff reply;
+    ei_x_new_with_version(&reply);
+    ei_x_encode_tuple_header(&reply, 4);
+    ei_x_encode_atom(&reply, "gtknode4");
+    ei_x_encode_atom(&reply, "reply");
+    ei_x_encode_ref(&reply, (erlang_ref *)ref);
+    ei_x_encode_tuple_header(&reply, 2);
+    ei_x_encode_atom(&reply, "ok");
+    gn4_encode_video_audio(&reply, entry);
     ei_reg_send(&st->ec, st->dist_fd, st->peer_regname, reply.buff, reply.index);
     ei_x_free(&reply);
   } else if (strcmp(key, "playing") == 0 && GTK_IS_VIDEO(widget)) {
@@ -2842,7 +2910,9 @@ gboolean gn4_send_hello(Gn4State *st) {
   ei_x_encode_tuple_header(&hello, 2);
   ei_x_encode_atom(&hello, st->register_name);
   ei_x_encode_atom(&hello, st->node_name);
-  ei_x_encode_map_header(&hello, 11);
+  ei_x_encode_map_header(&hello, 12);
+  ei_x_encode_atom(&hello, "video_audio");
+  ei_x_encode_atom(&hello, "true");
   ei_x_encode_atom(&hello, "lens_layout");
   ei_x_encode_atom(&hello, "true");
   ei_x_encode_atom(&hello, "chat_ui");

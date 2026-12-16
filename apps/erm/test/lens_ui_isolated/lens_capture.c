@@ -16,6 +16,22 @@ static gboolean capture(gpointer data) {
     unlink(input); g_free(button_id);
   }
   g_free(input);
+  char *volume_request = g_build_filename(dir, "volume.request", NULL);
+  char *volume_text = NULL;
+  if (g_file_get_contents(volume_request, &volume_text, NULL, NULL)) {
+    double volume = g_ascii_strtod(volume_text, NULL);
+    if (volume >= 0.0 && volume <= 1.0) {
+      GHashTableIter volume_iter; gpointer volume_value;
+      g_hash_table_iter_init(&volume_iter, st->widgets);
+      while (g_hash_table_iter_next(&volume_iter, NULL, &volume_value)) {
+        Gn4Widget *entry = volume_value;
+        if (entry->video_stream && gtk_media_stream_get_playing(entry->video_stream))
+          gtk_media_stream_set_volume(entry->video_stream, volume);
+      }
+    }
+    unlink(volume_request); g_free(volume_text);
+  }
+  g_free(volume_request);
   char *request = g_build_filename(dir, "capture.request", NULL);
   char *stem = NULL;
   if (!g_file_get_contents(request, &stem, NULL, NULL)) {
@@ -38,7 +54,7 @@ static gboolean capture(gpointer data) {
   char *tsv = g_strconcat(base, ".tsv", NULL);
   FILE *out = fopen(tsv, "w");
   if (out) {
-    fprintf(out, "id\tparent\ttype\tclass\tx\ty\twidth\theight\tmapped\tmin_width\tmin_height\tmedia_prepared\tmedia_playing\tmedia_error\n");
+    fprintf(out, "id\tparent\ttype\tclass\tx\ty\twidth\theight\tmapped\tmin_width\tmin_height\tmedia_prepared\tmedia_playing\tmedia_error\tmedia_has_audio\tmedia_muted\tmedia_volume\n");
     g_hash_table_iter_init(&iter, st->widgets);
     while (g_hash_table_iter_next(&iter, NULL, &value)) {
       Gn4Widget *entry = value;
@@ -51,13 +67,16 @@ static gboolean capture(gpointer data) {
       gtk_widget_measure(entry->widget, GTK_ORIENTATION_HORIZONTAL, -1, &minw, NULL, NULL, NULL);
       gtk_widget_measure(entry->widget, GTK_ORIENTATION_VERTICAL,
                          MAX(minw, (int)bounds.size.width), &minh, NULL, NULL, NULL);
-      fprintf(out, "%ld\t%ld\t%s\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d\t%d\t%d\t%d\n",
+      fprintf(out, "%ld\t%ld\t%s\t%s\t%.1f\t%.1f\t%.1f\t%.1f\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%.3f\n",
               entry->id, entry->parent_id, entry->type, joined,
               bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
               mapped, minw, minh,
               entry->video_stream && gtk_media_stream_is_prepared(entry->video_stream),
               entry->video_stream && gtk_media_stream_get_playing(entry->video_stream),
-              entry->video_stream && gtk_media_stream_get_error(entry->video_stream) != NULL);
+              entry->video_stream && gtk_media_stream_get_error(entry->video_stream) != NULL,
+              entry->video_stream && gtk_media_stream_has_audio(entry->video_stream),
+              entry->video_stream && gtk_media_stream_get_muted(entry->video_stream),
+              entry->video_stream ? gtk_media_stream_get_volume(entry->video_stream) : 0.0);
       g_strfreev(classes); g_free(joined);
     }
     fclose(out);

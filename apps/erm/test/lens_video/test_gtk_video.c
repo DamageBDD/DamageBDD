@@ -69,9 +69,95 @@ static void install_stream(Gn4Widget *entry) {
   gtk_video_set_media_stream(GTK_VIDEO(entry->widget), entry->video_stream);
   g_signal_connect(entry->video_stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), entry);
   g_signal_connect(entry->video_stream, "notify::muted", G_CALLBACK(gn4_on_video_muted), entry);
+  g_signal_connect(entry->video_stream, "notify::volume", G_CALLBACK(gn4_on_video_volume), entry);
 }
+
+typedef struct {
+  gboolean available, prepared, has_audio, muted, playing, volume_defined;
+  double volume;
+  char backend[128], error[1600];
+} AudioState;
+
+static gboolean decode_audio_bool(ei_x_buff *buffer, int *index, const char *key) {
+  char atom[64];
+  assert(!ei_decode_atom(buffer->buff, index, atom) && !strcmp(atom, key));
+  assert(!ei_decode_atom(buffer->buff, index, atom));
+  assert(!strcmp(atom, "true") || !strcmp(atom, "false"));
+  return !strcmp(atom, "true");
+}
+
+static void decode_audio_text(ei_x_buff *buffer, int *index, const char *key,
+                              char *result, int capacity) {
+  char atom[64]; int type, size;
+  assert(!ei_decode_atom(buffer->buff, index, atom) && !strcmp(atom, key));
+  assert(!ei_get_type(buffer->buff, index, &type, &size));
+  if (type == ERL_BINARY_EXT) {
+    long length;
+    assert(size < capacity);
+    assert(!ei_decode_binary(buffer->buff, index, result, &length));
+    result[length] = '\0';
+  } else {
+    assert(!ei_decode_atom(buffer->buff, index, atom) && !strcmp(atom, "undefined"));
+    result[0] = '\0';
+  }
+}
+
+static AudioState audio_state(Gn4Widget *entry) {
+  ei_x_buff buffer; int index = 0, arity, type, size; char atom[64];
+  AudioState audio = {0};
+  ei_x_new(&buffer);
+  gn4_encode_video_audio(&buffer, entry);
+  assert(!ei_decode_map_header(buffer.buff, &index, &arity) && arity == 8);
+  audio.available = decode_audio_bool(&buffer, &index, "available");
+  audio.prepared = decode_audio_bool(&buffer, &index, "prepared");
+  audio.has_audio = decode_audio_bool(&buffer, &index, "has_audio");
+  audio.muted = decode_audio_bool(&buffer, &index, "muted");
+  assert(!ei_decode_atom(buffer.buff, &index, atom) && !strcmp(atom, "volume"));
+  assert(!ei_get_type(buffer.buff, &index, &type, &size));
+  if (type == NEW_FLOAT_EXT || type == ERL_FLOAT_EXT) {
+    assert(!ei_decode_double(buffer.buff, &index, &audio.volume));
+    audio.volume_defined = TRUE;
+  } else assert(!ei_decode_atom(buffer.buff, &index, atom) && !strcmp(atom, "undefined"));
+  audio.playing = decode_audio_bool(&buffer, &index, "playing");
+  decode_audio_text(&buffer, &index, "backend", audio.backend, sizeof(audio.backend));
+  decode_audio_text(&buffer, &index, "error", audio.error, sizeof(audio.error));
+  assert(index == buffer.index);
+  ei_x_free(&buffer);
+  return audio;
+}
+
+static void test_audio_diagnostics(void) {
+  Gn4Widget entry = {.video_muted = TRUE};
+  AudioState audio = audio_state(&entry);
+  assert(!audio.available && !audio.prepared && !audio.has_audio && audio.muted);
+  assert(!audio.volume_defined && !audio.playing && !audio.backend[0] && !audio.error[0]);
+
+  entry.video_stream = g_object_new(lens_test_stream_get_type(), NULL);
+  gtk_media_stream_set_muted(entry.video_stream, FALSE);
+  gtk_media_stream_set_volume(entry.video_stream, 0.25);
+  audio = audio_state(&entry);
+  assert(audio.available && audio.prepared && audio.has_audio && !audio.muted);
+  assert(audio.volume_defined && audio.volume == 0.25);
+  assert(!strcmp(audio.backend, "LensTestStream") && !audio.error[0]);
+  /* Diagnostics report the stream, not the still-muted cached intent. */
+  assert(entry.video_muted);
+  gtk_media_stream_set_volume(entry.video_stream, 0.0);
+  assert(audio_state(&entry).volume == 0.0);
+  gtk_media_stream_stream_unprepared(entry.video_stream);
+  audio = audio_state(&entry);
+  assert(audio.available && !audio.prepared && !audio.has_audio);
+  gtk_media_stream_stream_prepared(entry.video_stream, FALSE, TRUE, FALSE, 1000000);
+  audio = audio_state(&entry);
+  assert(audio.prepared && !audio.has_audio); /* Prepared silent source. */
+  gtk_media_stream_error(entry.video_stream, g_quark_from_static_string("lens-audio"), 1,
+                         "test audio decoder error");
+  assert(!strcmp(audio_state(&entry).error, "test audio decoder error"));
+  g_object_unref(entry.video_stream);
+}
+
 int main(void) {
   gtk_init();
+  test_audio_diagnostics();
   Gn4State st = {0};
   st.app = gtk_application_new("org.erm.LensVideoTest", G_APPLICATION_NON_UNIQUE);
   assert(g_application_register(G_APPLICATION(st.app), NULL, NULL));
@@ -131,6 +217,32 @@ int main(void) {
   assert(gn4_apply_options(b, &mute_opts));
   assert(!b->video_muted && video_states == 4);
   settle(); assert(video_states == 4); /* No delayed config notifications. */
+  /* GTK's muted controls can leave gain at zero. Explicit unmute restores
+   * the most recent positive gain, and preserves an already-positive gain. */
+  gtk_media_stream_set_volume(b->video_stream, 0.35);
+  assert(b->video_volume == 0.35);
+  mute_opts.muted = TRUE;
+  assert(gn4_apply_options(b, &mute_opts));
+  gtk_media_stream_set_volume(b->video_stream, 0.0);
+  assert(b->video_volume == 0.35);
+  mute_opts.muted = FALSE;
+  assert(gn4_apply_options(b, &mute_opts));
+  assert(gtk_media_stream_get_volume(b->video_stream) == 0.35);
+  gtk_media_stream_set_volume(b->video_stream, 0.2);
+  assert(gn4_apply_options(b, &mute_opts));
+  assert(gtk_media_stream_get_volume(b->video_stream) == 0.2);
+  gtk_media_stream_set_volume(b->video_stream, 0.0);
+  assert(!b->video_muted);
+  assert(gn4_apply_options(b, &mute_opts)); /* Already unmuted: reconciliation. */
+  assert(gtk_media_stream_get_volume(b->video_stream) == 0.0);
+  assert(gn4_apply_options(b, &opts)); /* Unrelated playback is not unmute. */
+  assert(gtk_media_stream_get_volume(b->video_stream) == 0.0);
+  mute_opts.muted = TRUE;
+  assert(gn4_apply_options(b, &mute_opts));
+  mute_opts.muted = FALSE;
+  assert(gn4_apply_options(b, &mute_opts)); /* Actual mute -> unmute action. */
+  assert(gtk_media_stream_get_volume(b->video_stream) == 0.2);
+  settle(); assert(video_states == 4);
   GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll->widget));
   gtk_adjustment_set_value(adjustment, gtk_adjustment_get_upper(adjustment)); settle();
   assert(gn4_viewport_fraction(a, &mapped) < 0.2);

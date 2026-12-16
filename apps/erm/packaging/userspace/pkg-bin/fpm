@@ -18,12 +18,18 @@ after_install=
 after_upgrade=no
 after_remove=no
 dependencies=' '
+remember_dependency() {
+    # Keep the original argument for FPM, but compare package names rather
+    # than constraints so an operator's existing version pin is preserved.
+    dependency_name=${1%%[[:space:]\<\>\=\~\!]*}
+    dependencies="$dependencies$dependency_name "
+}
 value_for=
 for argument do
     if [ -n "$value_for" ]; then
         case "$value_for" in
             target) target=$argument ;;
-            depends) dependencies="$dependencies$argument " ;;
+            depends) remember_dependency "$argument" ;;
             package_name) package_name=$argument ;;
             after_install) after_install=$argument ;;
         esac
@@ -33,7 +39,7 @@ for argument do
     case "$argument" in
         --) break ;;
         -d|--depends) value_for=depends ;;
-        --depends=*) dependencies="$dependencies${argument#*=} " ;;
+        --depends=*) remember_dependency "${argument#*=}" ;;
         -t|--output-type) value_for=target ;;
         --output-type=*) target=${argument#*=} ;;
         -n|--name) value_for=package_name ;;
@@ -70,6 +76,20 @@ if [ "$package_name" = erm-user ]; then
             esac
         done
     fi
+fi
+
+# GTK's library dependencies do not include its complete playback runtime.
+# Lens needs the base elements, audio sink/demux plugins and AAC decoder on
+# Arch; the ffmpeg command used to prepare clips does not supply GTK codecs.
+# Keep the user's PipeWire/PulseAudio server choice outside this dependency
+# list. Prepend options because FPM stops parsing at the payload operand.
+if [ "$package_name" = erm-user ] && [ "$target" = pacman ]; then
+    for dependency in gst-plugins-base gst-plugins-good gst-libav; do
+        case "$dependencies" in
+            *" $dependency "*) ;;
+            *) set -- --depends "$dependency" "$@" ;;
+        esac
+    done
 fi
 
 if [ "$package_name" = erm-user ] && [ "$after_remove" = no ]; then
