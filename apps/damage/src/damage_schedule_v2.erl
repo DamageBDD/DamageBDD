@@ -1541,7 +1541,18 @@ apply_timer_effects(Effects, State) ->
 
 durable_operation(#{owner := Owner, operation_id := Id} = Op) ->
     ok = store({operation, Owner, Id}, Op),
-    dets:sync(?TABLE).
+    ok = dets:sync(?TABLE),
+    %% Startup recovery calls this again if the node stopped after journalling
+    %% the rejection and before removing its draft.
+    case Op of
+        #{kind := create, stage := create_schedule, status := failed,
+          error := Error, schedule_id := ScheduleId}
+            when Error =:= <<"insufficient_ae_fee_balance">>;
+                 Error =:= <<"ae_fee_balance_unavailable">> ->
+            ok = delete({draft, Owner, ScheduleId}),
+            dets:sync(?TABLE);
+        _ -> ok
+    end.
 
 all_operations() ->
     dets:foldl(fun

@@ -151,7 +151,7 @@ prepare_user_call(Owner, Func, Args) ->
     case contract_address() of
         {ok, Contract} ->
             safe_eval(fun() ->
-                damage_ae:contract_call_prepare_tx(
+                damage_ae:contract_call_prepare_with_fee_budget(
                     #{public_key => to_bin(Owner)}, Contract, contract_source(), Func, Args
                 )
             end);
@@ -174,7 +174,7 @@ prepare_allowance(Owner0, RequestedAmount0) ->
                 end,
             case
                 safe_eval(fun() ->
-                    damage_ae:contract_call_prepare_tx(
+                    damage_ae:contract_call_prepare_with_fee_budget(
                         #{public_key => Owner}, token_contract(), token_source(), Func, Args
                     )
                 end)
@@ -206,7 +206,9 @@ approve_allowance(Owner0, RequestedAmount0) ->
                         {"create_allowance", [to_s(Contract), integer_to_list(RequestedAmount)]}
                 end,
             safe_eval(fun() ->
-                damage_ae:contract_call(Owner, token_contract(), token_source(), Func, Args)
+                damage_ae:contract_call_with_fee_budget(
+                    Owner, token_contract(), token_source(), Func, Args
+                )
             end);
         Error ->
             Error
@@ -235,7 +237,9 @@ call_user(Owner0, Func, Args) ->
             case contract_address() of
                 {ok, Contract} ->
                     safe_eval(fun() ->
-                        damage_ae:contract_call(Owner, Contract, contract_source(), Func, Args)
+                        damage_ae:contract_call_with_fee_budget(
+                            Owner, Contract, contract_source(), Func, Args
+                        )
                     end);
                 Error ->
                     Error

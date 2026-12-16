@@ -81,6 +81,8 @@
     contract_call/4,
     contract_call/5,
     contract_call/6,
+    contract_call_with_fee_budget/5,
+    contract_call_prepare_with_fee_budget/5,
     contract_call_dry/5,
     contract_query/4,
     contract_query/5,
@@ -793,20 +795,18 @@ handle_call(
             {reply, {error, {signature_required, AeAccount, Reason}}, State0}
     end;
 handle_call(
-    {contract_call, Contract, ContractSource, Func, Args},
+    {Method, Contract, ContractSource, Func, Args},
     _From,
     #{public_key := AeAccount} = State0
-) ->
+) when Method =:= contract_call; Method =:= contract_call_with_fee_budget ->
     case ensure_wallet_signing_key(AeAccount, State0) of
         {ok, PrivateKey, State} ->
             KeyPair = #{public_key => AeAccount, private_key => PrivateKey},
-            Result = contract_call(
-                KeyPair,
-                Contract,
-                ContractSource,
-                Func,
-                Args
-            ),
+            Result = case Method of
+                contract_call -> contract_call(KeyPair, Contract, ContractSource, Func, Args);
+                contract_call_with_fee_budget ->
+                    contract_call_with_fee_budget(KeyPair, Contract, ContractSource, Func, Args)
+            end,
             {reply, Result, State};
         {error, Reason} ->
             ?LOG_WARNING(
@@ -1967,21 +1967,21 @@ signed_tx_hash_bin(SignedTxBin) when is_binary(SignedTxBin) ->
             end
     end.
 
-get_ae_balance(AeAccount) when is_binary(AeAccount) ->
-    get_ae_balance(binary_to_list(AeAccount));
 get_ae_balance(AeAccount) ->
+    case account_response(AeAccount) of
+        {ok, #{json := Json}} when is_map(Json) -> Json;
+        {ok, Response} -> {error, {unexpected_ae_balance_response, Response}};
+        Error -> Error
+    end.
+
+account_response(AeAccount) when is_binary(AeAccount) ->
+    account_response(binary_to_list(AeAccount));
+account_response(AeAccount) ->
     Timeout = env_pos_int(ae_node_pool_request_timeout_ms, 30000),
     Path = "v3/accounts/" ++ AeAccount,
     case current_ae_session() of
         {ok, Session} ->
-            case damage_ae_node_pool:get_json(Session, Path, Timeout) of
-                {ok, #{json := Json}} when is_map(Json) ->
-                    Json;
-                {ok, Response} ->
-                    {error, {unexpected_ae_balance_response, Response}};
-                Error ->
-                    Error
-            end;
+            damage_ae_node_pool:get_json(Session, Path, Timeout);
         Error ->
             Error
     end.
@@ -2050,16 +2050,16 @@ clamp_contract_gas_limit(WantedGas, StaticFeeGas0) ->
     erlang:min(erlang:max(1, WantedGas), AvailableExecutionGas).
 
 build_contract_tx(Tag, BuildFun, GasLimit0, GasPrice) ->
-    build_contract_tx(Tag, BuildFun, GasLimit0, min_fee(), GasPrice, 0).
+    build_contract_tx(Tag, BuildFun, GasLimit0, min_fee(), GasPrice * fee_multiplier(), 0).
 
-build_contract_tx(Tag, BuildFun, GasLimit0, Fee0, GasPrice, Iteration) ->
+build_contract_tx(Tag, BuildFun, GasLimit0, Fee0, FeePrice, Iteration) ->
     case BuildFun(GasLimit0, Fee0) of
         {ok, Tx0} ->
             TxBin0 = tx_bin(Tx0),
             StaticFeeGas = damage_ae_gas:tx_fee_gas(Tag, TxBin0),
             GasLimit = clamp_contract_gas_limit(GasLimit0, StaticFeeGas),
             FeeGas = damage_ae_gas:contract_tx_fee_gas(Tag, TxBin0, GasLimit),
-            Fee = tx_fee_from_gas(FeeGas, GasPrice),
+            Fee = damage_ae_gas:gas_to_fee(FeeGas, FeePrice),
             case GasLimit =:= GasLimit0 andalso Fee =:= Fee0 of
                 true ->
                     {ok, #{
@@ -2070,7 +2070,7 @@ build_contract_tx(Tag, BuildFun, GasLimit0, Fee0, GasPrice, Iteration) ->
                         gas_limit => GasLimit
                     }};
                 false when Iteration < ?MAX_FEE_ITERATIONS ->
-                    build_contract_tx(Tag, BuildFun, GasLimit, Fee, GasPrice, Iteration + 1);
+                    build_contract_tx(Tag, BuildFun, GasLimit, Fee, FeePrice, Iteration + 1);
                 false ->
                     case BuildFun(GasLimit, Fee) of
                         {ok, Tx} ->
@@ -3050,37 +3050,101 @@ tracked_type("error") -> error;
 tracked_type(<<"error">>) -> error;
 tracked_type(Value) -> Value.
 
-contract_call_prepare_tx(
-    #{public_key := AeAccount}, ContractId, ContractSource, Func, Args
-) ->
+contract_call_prepare_tx(Caller, ContractId, Source, Func, Args) ->
+    case prepare_direct_call(Caller, ContractId, Source, Func, Args, configured_fee) of
+        {ok, Tx} -> Tx;
+        Error -> Error
+    end.
+
+%% Schedule calls transfer zero native AE. The locked DAMAGE is separate.
+contract_call_prepare_with_fee_budget(Caller, ContractId, Source, Func, Args) ->
+    prepare_direct_call(Caller, ContractId, Source, Func, Args, caller_balance).
+
+prepare_direct_call(#{public_key := Account}, ContractId, Source, Func, Args, FeePolicy) ->
     with_ae_session(fun() ->
-        Amount = 0,
         GasPrice = gas_price(),
-        {ok, AACI} = vanillae:prepare_contract(ContractSource),
-        BuildNonceFun = fun(Nonce, GasLimit, Fee) ->
+        {ok, AACI} = vanillae:prepare_contract(Source),
+        Build = fun(Nonce, GasLimit, Fee) ->
             vanillae:contract_call(
-                AeAccount, Nonce, GasLimit, GasPrice, Fee, Amount, AACI, ContractId, Func, Args
+                Account, Nonce, GasLimit, GasPrice, Fee, 0, AACI, ContractId, Func, Args
             )
         end,
-        case
-            build_account_contract_tx(
-                contract_call_tx,
-                AeAccount,
-                BuildNonceFun,
-                contract_call_gas_limit(),
-                GasPrice
-            )
-        of
-            {ok, #{tx := ContractCall, fee := Fee, fee_gas := FeeGas, gas_limit := GasLimit}} ->
+        case build_account_contract_tx(
+            contract_call_tx, Account, Build, contract_call_gas_limit(), GasPrice
+        ) of
+            {ok, #{tx := Tx, fee := Fee, fee_gas := FeeGas, gas_limit := Gas}}
+                when FeePolicy =:= configured_fee ->
                 ?LOG_DEBUG(
                     "Prepared contract call gas_limit=~p fee_gas=~p fee=~p gas_price=~p",
-                    [GasLimit, FeeGas, Fee, GasPrice]
+                    [Gas, FeeGas, Fee, GasPrice]
                 ),
-                ContractCall;
+                {ok, Tx};
+            {ok, Info} ->
+                budgeted_call_tx(Account, Info, Build, GasPrice);
             Error ->
                 Error
         end
     end).
+
+budgeted_call_tx(Account, Info, Build, GasPrice) ->
+    case account_response(Account) of
+        {ok, #{status := 200, json := Json}} when is_map(Json) ->
+            case tracked_field(balance, Json) of
+                Balance when is_integer(Balance), Balance >= 0 ->
+                    fit_call_fee(Info, Build, GasPrice, Balance);
+                _ -> {error, ae_fee_balance_unavailable}
+            end;
+        _ -> {error, ae_fee_balance_unavailable}
+    end.
+
+fit_call_fee(#{tx := Tx, fee := Fee, fee_gas := FeeGas, gas_limit := Gas, nonce := Nonce},
+             Build, GasPrice, Balance) ->
+    Required = Fee + Gas * GasPrice,
+    case Required =< Balance of
+        true -> {ok, Tx};
+        false when Fee > FeeGas * GasPrice ->
+            %% Trim only the static fee premium. Its width may change in RLP,
+            %% so rebuild at the same nonce, execution limit and gas-price bid.
+            Rebuild = fun(Limit, NewFee) -> Build(Nonce, Limit, NewFee) end,
+            case build_contract_tx(contract_call_tx, Rebuild, Gas, FeeGas * GasPrice, GasPrice, 0) of
+                {ok, #{fee := NewFee, gas_limit := NewGas, tx := AffordableTx}}
+                    when NewFee + NewGas * GasPrice =< Balance ->
+                    ?LOG_INFO(
+                        "Schedule call fee reduced preferred_fee=~p fee=~p gas_price=~p gas_limit=~p",
+                        [Fee, NewFee, GasPrice, NewGas]
+                    ),
+                    {ok, AffordableTx};
+                {ok, #{fee := NewFee, gas_limit := NewGas}} ->
+                    insufficient_fee_balance(Balance, NewFee + NewGas * GasPrice);
+                Error -> Error
+            end;
+        false -> insufficient_fee_balance(Balance, Required)
+    end.
+
+insufficient_fee_balance(Balance, Required) ->
+    {error, {insufficient_ae_fee_balance, #{
+        balance => Balance, required => Required, shortfall => Required - Balance
+    }}}.
+
+contract_call_with_fee_budget(#{public_key := Account, private_key := PrivateKey} = Caller,
+                              ContractId, Source, Func, Args) ->
+    %% A budget rejection is definitive only before the first POST. Keep the
+    %% account lock through observation and submit at most once per invocation.
+    with_account_nonce_locks([Account], fun() ->
+        with_ae_session(fun() ->
+            case contract_call_prepare_with_fee_budget(Caller, ContractId, Source, Func, Args) of
+                {ok, Tx} ->
+                    Signed = sign_transaction_base58(PrivateKey, Tx),
+                    wait_posted_tx(post_tx_detailed(Signed), false);
+                Error -> Error
+            end
+        end)
+    end);
+contract_call_with_fee_budget(Account, ContractId, Source, Func, Args)
+    when is_binary(Account); is_list(Account) ->
+    gen_server:call(get_wallet_proc(Account),
+        {contract_call_with_fee_budget, ContractId, Source, Func, Args}, ?AE_TIMEOUT).
+
 payfor_tx(SignedTx) ->
     contract_call_payfor_tx(SignedTx).
 contract_call_payfor_tx(

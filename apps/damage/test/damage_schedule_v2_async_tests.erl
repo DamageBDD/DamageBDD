@@ -81,6 +81,50 @@ relative_window_and_legacy_json_preview_test() ->
         ?assertEqual(86400, maps:get(budget_horizon_end, Window) - maps:get(start_at, Window))
     end).
 
+initial_fee_shortfall_releases_only_the_rejected_draft_test() ->
+    fixture(fun() ->
+        Spec = spec(),
+        {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, Spec),
+        {Worker, ScheduleId} = await_backend(),
+        Budget = #{balance => 3, required => 5, shortfall => 2},
+        Worker ! {fixture_reply, {error, {insufficient_ae_fee_balance, Budget#{raw => secret}}}},
+        ?assertMatch(#{error := <<"insufficient_ae_fee_balance">>, fee_budget := Budget},
+            await_status(Id, failed, 100)),
+        {ok, #{fee_budget := PublicBudget}} = damage_schedule_v2:operation(?OWNER, Id),
+        ?assertEqual(Budget, PublicBudget),
+        Key = {draft, ?OWNER, ScheduleId},
+        ?assertEqual([], dets:lookup(?TABLE, Key)),
+        ?assertEqual(0, meck:num_calls(damage_schedule_v2_contract, approve_allowance, 2)),
+        %% Simulate a stop between journalling the failure and deleting the draft.
+        ok = dets:insert(?TABLE, {Key, #{owner => ?OWNER, id => ScheduleId}}),
+        ok = gen_server:stop(damage_schedule_v2),
+        {ok, Pid} = damage_schedule_v2:start_link(), unlink(Pid),
+        ?assertEqual([], dets:lookup(?TABLE, Key)),
+        ?assertMatch({ok, #{operation_id := Id, status := failed}},
+            damage_schedule_v2:create(?OWNER, Spec)),
+        ?assertEqual(1, meck:num_calls(damage_schedule_v2_contract, create_schedule, 2)),
+        {ok, #{operation_id := Retry}} = damage_schedule_v2:create(?OWNER,
+            Spec#{request_id => <<"after-top-up">>}),
+        {RetryWorker, _} = await_backend(),
+        RetryWorker ! {fixture_reply, {ok, #{return_type => ok}}},
+        _ = await_status(Retry, complete, 100)
+    end).
+
+fee_check_after_confirmed_create_preserves_draft_test() ->
+    fixture(fun() ->
+        ok = meck:expect(damage_schedule_v2_contract, approve_allowance,
+            fun(_, _) -> {error, ae_fee_balance_unavailable} end),
+        {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, spec()),
+        {Worker, ScheduleId} = await_backend(),
+        Worker ! {fixture_reply, {ok, #{return_type => ok}}},
+        ?assertMatch(#{stage := approve_allowance, error := <<"ae_fee_balance_unavailable">>},
+            await_status(Id, reconciliation_required, 100)),
+        ?assertMatch([_], dets:lookup(?TABLE, {draft, ?OWNER, ScheduleId})),
+        ?assertEqual(0, meck:num_calls(damage_schedule_v2_contract, fund_schedule, 3)),
+        ?assertEqual({error, schedule_operation_in_progress},
+            damage_schedule_v2:create(?OWNER, (spec())#{request_id => <<"retry">>}))
+    end).
+
 confirmation_timeout_does_not_approve_or_fund_test() ->
     fixture(fun() ->
         {ok, #{operation_id := Id}} = damage_schedule_v2:create(?OWNER, spec()),

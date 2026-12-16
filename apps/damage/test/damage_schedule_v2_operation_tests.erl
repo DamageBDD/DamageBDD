@@ -39,6 +39,21 @@ recovery_never_retries_writes_test_() ->
         damage_schedule_v2_operation:recover(op(Stage))))
         || Stage <- [ensuring_vault, create_schedule, approve_allowance, fund_schedule]].
 
+only_a_local_initial_create_fee_error_is_terminal_test() ->
+    Budget = #{balance => 2, required => 3, shortfall => 1},
+    Error = {insufficient_ae_fee_balance, Budget},
+    Create = (op(create_schedule))#{kind => create},
+    ?assertMatch(#{status := failed},
+        damage_schedule_v2_operation:failure(Create, ae_fee_balance_unavailable)),
+    Cases = [{Create#{stage => fund_schedule}, Error},
+             {Create#{kind => submit_tx}, Error},
+             {Create, {create_schedule_failed, Error}},
+             {Create, {error, Error}}],
+    lists:foreach(fun({Op, Reason}) ->
+        ?assertMatch(#{status := reconciliation_required},
+            damage_schedule_v2_operation:failure(Op, Reason))
+    end, Cases).
+
 public_metadata_is_redacted_test() ->
     Public = damage_schedule_v2_operation:public((op(fund_schedule))#{
         request_hash => <<"hash">>, private_key => <<"SECRET">>, signed_tx => <<"tx_secret">>,
