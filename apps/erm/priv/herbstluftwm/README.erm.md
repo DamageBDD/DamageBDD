@@ -91,6 +91,95 @@ list_keybinds` if a key still opens `/tmp/tmux-UID/default`. Updating this packa
 does not rewrite personal scripts or redirect an already-open terminal. The
 ERM session entry loads these packaged helpers at the next graphical login.
 
+## Panel, tray and world clock
+
+The packaged ERM session starts one GTK3 panel process on its own X display after
+the WM reports readiness. It follows monitor changes and creates one dock per
+monitor. The primary monitor hosts the tray. Restarting the ERM user service
+leaves the panel running. A WM reload replaces it. Use a fresh ERM login after
+upgrading from the old panel if an existing stalonetray still owns the X tray.
+
+| Control | Action |
+| --- | --- |
+| ERM mark | Open the terminal, available ERM commands and session menu. Rofi adds the application picker. |
+| Workspaces | Select a tag on that monitor. Mint marks the current workspace, blue marks workspaces on another monitor and purple marks urgent ones. Narrow displays use a menu. |
+| Window title | Open the window picker when rofi is available. Hover for the full title. |
+| Activity strip or Super+Ctrl+I | Inspect processor load, memory, network, storage and uptime. The strip contracts on narrow outputs. |
+| Clock | Hover for a scrollable world clock. Click or press Super+Ctrl+T to keep it open and type a city, region, abbreviation or offset such as `UTC+05:30`. Escape or an outside click closes the view. |
+| Tray | Click for the application's primary action. Middle click, right click and scrolling use the actions supplied by the application. Arrows page through crowded trays. |
+
+The shortcuts follow the configured primary modifier. The clock uses local time
+and the installed IANA time zone database, including seasonal changes and
+fractional offsets. A sun marks 06:00–17:59 local civil time. The list includes
+all available identifiers and aliases. Wide displays also show up to two pinned
+clocks beside the local time. All time and activity data is local.
+
+Put preferences in `${XDG_CONFIG_HOME:-$HOME/.config}/herbstluftwm/local.sh`
+and run `herbstclient reload`. The default position is the top. For example,
+
+```sh
+ERM_PANEL_EDGE=bottom
+ERM_PANEL_HEIGHT=40
+ERM_PANEL_ZONES=Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York
+```
+
+| Variable | Default | Options |
+| --- | --- | --- |
+| `ERM_PANEL` | `auto` | Use the GTK panel. Missing dependencies trigger a best-effort dzen2 fallback. Set `off` for an external panel or `legacy` for the bundled dzen2 script and optional stalonetray. |
+| `ERM_PANEL_EDGE` | `top` | `top` or `bottom` for the GTK panel. |
+| `ERM_PANEL_HEIGHT` | `38` | 34–80 logical pixels. Surface defaults to 48 and PinePhone to 54. |
+| `ERM_PANEL_ZONES` | Sydney, Kolkata, London, New York | Comma-separated IANA identifiers, up to six visible pins when space permits. Empty disables pins. Invalid names are skipped. |
+
+Each dock publishes EWMH window type, sticky, above, skip-pager and skip-taskbar
+hints and both strut properties in root pixels. Leave `auto_detect_panels` on.
+No additional `hc pad` command is needed. One `herbstclient --idle` connection
+feeds all bars. The process closes its own listener and tray clients detach on
+reload. Existing XEmbed selection owners retain control. The tray also hosts
+`org.kde.StatusNotifierItem` over the session bus, joining the existing watcher or
+providing one, and uses libdbusmenu for AppIndicator menus. Desktop notifications
+remain with the notification daemon. Legacy X11 balloon messages are unsupported.
+
+A worker samples Linux counters about once a second and keeps 60 readings in
+memory. Processor graphs span 0–100%. Each pair of throughput series shares a
+scale based on the recent peak. Network rates prefer active physical interfaces,
+with virtual interfaces as a fallback. Storage shows root volume capacity and
+whole-device throughput. An em dash marks unavailable data, including the first
+sample for a rate. Missing temperature and battery sensors are omitted.
+
+### Installation and checks
+
+The native `erm-user` packages declare the dependencies. For source or tar
+installations use Python 3.9 or newer with GTK3, PyGObject, Pycairo, libX11,
+libdbusmenu-gtk3, tzdata and a D-Bus session. On Arch Linux install the
+additional desktop packages with
+
+```sh
+sudo pacman -S --needed gtk3 python-gobject python-cairo libdbusmenu-gtk3 tzdata
+```
+
+From the repository root, run `apps/erm/test/panel_isolated/run.sh`. Integration
+tests use a private Xvfb display and D-Bus session. They require xauth,
+xvfb-run, dbus-run-session, xprop, xwininfo and libXtst. The work-area test also
+needs herbstluftwm. Never set `ERM_PANEL_TEST_SESSION` on your working display.
+
+For a foreground run on an otherwise unpanelled X11 session, run
+
+```sh
+GDK_BACKEND=x11 /usr/bin/python3 -B apps/erm/priv/herbstluftwm/panel/main.py --edge top
+```
+
+On another EWMH X11 window manager, append `--standalone` to use the display's
+monitor geometry without HLWM tags or hooks. There is no automatic startup on
+other desktops. The panel requires X11 and has no native Wayland mode.
+
+Check a running ERM session with
+
+```sh
+herbstclient get_attr panels.count
+herbstclient list_padding 0
+xprop -name 'ERM Panel' _NET_WM_WINDOW_TYPE _NET_WM_STRUT_PARTIAL
+```
+
 ## Switching users, restarting ERM and ending the session
 
 | Shortcut | Action |

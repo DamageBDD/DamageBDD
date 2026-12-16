@@ -1,0 +1,89 @@
+/* A flat dock remains legible on uncomposited X11. */
+.erm, .erm label, .erm button, .erm treeview, .erm entry {
+  font-family: "Noto Sans", "DejaVu Sans", sans-serif;
+  font-size: 13px;
+  font-feature-settings: "tnum";
+  color: #e8eef6;
+  text-shadow: none;
+}
+.erm.dock {
+  background: #11171f;
+  border: none;
+  box-shadow: inset 0 -1px #303b4b;
+}
+.erm.dock.bottom { box-shadow: inset 0 1px #303b4b; }
+.erm .strip { padding: 0 7px; }
+.erm button {
+  padding: 0 7px;
+  min-width: 0;
+  min-height: 0;
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+  background: transparent;
+  outline-color: #81ebc4;
+  outline-offset: -2px;
+  transition: background-color 100ms ease;
+}
+.erm button:hover, .erm button:checked { background: #233142; }
+.erm button:active { background: #304157; }
+.erm .brand label { font-weight: 800; letter-spacing: 1px; }
+.erm .tag { margin: 5px 0; min-width: 22px; padding: 0 3px; border-radius: 6px; }
+.erm .tag label { font-size: 12px; color: #93a3b8; font-weight: 600; }
+.erm .tag.occupied { background: #232f3e; }
+.erm .tag.occupied:hover { background: #34465c; }
+.erm .tag.occupied label { color: #edf3ff; }
+.erm .tag.remote label { color: #80c8ef; }
+.erm .tag.remote { box-shadow: inset 0 -2px #5287ae; }
+.erm .tag.current { background: #81ebc4; }
+.erm .tag.current:hover { background: #acffde; }
+.erm .tag.current label { font-weight: 800; color: #0e2925; }
+.erm .tag.visible { background: #233d3c; box-shadow: inset 0 -2px #81ebc4; }
+.erm .tag.visible label { color: #96eed4; }
+.erm .tag.urgent, .erm .attention { background: #744ea4; }
+.erm .tag.urgent label { color: white; }
+.erm .window-title { color: #bac7d7; }
+.erm .kicker { color: #a6b7cb; font-size: 11px; font-weight: 700; letter-spacing: .5px; }
+.erm .strong { font-weight: 600; }
+.erm .subtle { color: #aebed0; font-size: 12px; }
+.erm .mint, .erm .accent { color: #81ebc4; font-weight: 600; }
+.erm .iris { color: #c2b3ff; font-weight: 600; }
+.erm .sky { color: #8acdff; font-weight: 600; }
+.erm .amber { color: #ffcb7f; font-weight: 600; }
+.erm .low { color: #ff967f; font-weight: 700; }
+.erm .time { font-size: 15px; font-weight: 700; }
+.erm .heading { font-size: 17px; font-weight: 700; }
+.erm .tray-icon { padding: 0 5px; }
+.erm .tray-scroll { padding: 0 5px; min-width: 8px; }
+.erm .tray-scroll label { font-size: 18px; }
+.erm .divider { background: #324153; min-width: 1px; }
+.erm scrolledwindow, .erm viewport { background-color: transparent; border: none; }
+.erm.flyout, .erm.menu {
+  background: #151d28;
+  border: 1px solid #354458;
+  border-radius: 10px;
+}
+.erm .sheet { padding: 16px; }
+.erm .inset { padding: 10px 12px; background: #202b3a; border-radius: 8px; }
+.erm entry {
+  box-shadow: none;
+  border: 1px solid #41536b;
+  border-radius: 7px;
+  background: #101720;
+  min-height: 32px;
+  padding: 0 8px;
+  caret-color: #81ebc4;
+}
+.erm entry:focus { border-color: #81ebc4; }
+.erm entry image, .erm entry entry { color: #b1c2d5; }
+.erm treeview { background: #151d28; font-size: 12px; }
+.erm treeview:hover { background: #213146; }
+.erm treeview:selected { background: #2c4259; }
+.erm scrollbar, .erm scrollbar trough { background: #151d28; }
+.erm scrollbar slider { background: #516882; border-radius: 4px; min-width: 5px; }
+.erm.menu { padding: 6px; }
+.erm.menu menuitem { padding: 7px 14px; border-radius: 5px; }
+.erm.menu menuitem:hover { background: #304157; }
+.erm.menu separator { margin: 4px; background: #334357; }
+.erm.menu menuitem label { font-weight: 500; letter-spacing: 0; }
+.erm.square { border-radius: 0; }

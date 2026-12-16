@@ -45,6 +45,10 @@ main([Release0, Source0]) ->
              "window-index", "x11-env"]),
         required(filename:join([Herbst, "lib", "common.sh"])),
         lists:foreach(fun(Name) ->
+            required(filename:join([Herbst, "panel", Name])) end,
+            ["main.py", "desktop.py", "widgets.py", "world.py", "activity.py",
+             "metrics.py", "xembed.py", "sni.py", "panel.css"]),
+        lists:foreach(fun(Name) ->
             required(filename:join([Herbst, "conf.d", Name ++ ".sh"])) end,
             ["00-platform", "10-environment", "20-behaviour", "30-theme", "40-tags",
              "50-keybindings", "60-rules", "70-monitors", "80-session", "90-services"]),

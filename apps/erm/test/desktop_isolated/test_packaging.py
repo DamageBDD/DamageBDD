@@ -15,6 +15,8 @@ ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
                       "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env")
+PANEL_ASSETS = ("main.py", "desktop.py", "widgets.py", "world.py", "activity.py",
+                "metrics.py", "xembed.py", "sni.py", "panel.css")
 
 
 class LauncherTests(unittest.TestCase):
@@ -252,6 +254,8 @@ class StagingTests(unittest.TestCase):
                 self.assertEqual(mode, 0o755 if path.is_dir() or mode & 0o111 else 0o644)
         for name in ("desktop_clean.boot", "desktop_clean.script"):
             self.assertEqual((self.release / "releases/0.1.0" / name).stat().st_mode & 0o777, 0o644)
+        for name in PANEL_ASSETS:
+            self.assertEqual((self.herbst / "panel" / name).stat().st_mode & 0o777, 0o644, name)
 
     def test_internal_relative_symlink_is_retained(self):
         link = self.release / "lib/current-erm"
@@ -416,6 +420,20 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("70-monitors.sh", p.stderr)
         self.assertFalse((self.release / "bin/erm-desktop").exists())
+
+    def test_panel_assets_must_be_bundled(self):
+        for name in PANEL_ASSETS:
+            with self.subTest(asset=name):
+                path = self.herbst / "panel" / name
+                backup = path.with_suffix(".bak")
+                path.rename(backup)
+                try:
+                    p = self.stage()
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(str(path), p.stderr)
+                    self.assertFalse((self.release / "bin/erm-desktop").exists())
+                finally:
+                    backup.rename(path)
 
     def test_every_nested_tmux_config_must_be_bundled(self):
         for name in ("outer.conf", "inner.conf", "common.conf", "configs/default.yml"):
