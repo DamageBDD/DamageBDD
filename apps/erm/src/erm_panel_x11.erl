@@ -44,7 +44,13 @@ call(Req) -> gen_server:call(?MODULE,Req,4000).
 
 init([]) ->
     process_flag(trap_exit,true),
-    C = erm_panel_x11_wire:open(),
+    try erm_panel_x11_wire:open() of
+        C -> init_display(C)
+    catch
+        error:{x11_setup_failed,_}=Reason -> {error,Reason}
+    end.
+
+init_display(C) ->
     #{root:=Root,screen:=Screen} = C,
     Atoms = atoms(C, integer_to_binary(Screen)),
     {Instance,S} = allocate(#state{c=C,root=Root,atoms=Atoms}),
@@ -81,11 +87,12 @@ handle_call(subscribe,{Pid,_},S=#state{subscribers=Subs}) ->
 handle_call(screen,_,S) -> {reply,screen_size(S),S};
 handle_call(buttons,_,S) -> {reply,S#state.xi =/= undefined,S};
 handle_call(pointer,_,S=#state{c=C,root=Root}) ->
-    <<_:128,X:16/signed,Y:16/signed,_:32,Mask:16,_/binary>> = ask(C,query_pointer,0,<<Root:32>>),
+    <<_:128,X:16/signed-native,Y:16/signed-native,_:32,Mask:16/native,_/binary>> =
+        ask(C,query_pointer,0,<<Root:32/native>>),
     {reply,{X,Y,Mask},S};
 handle_call({find,Instance},_,S=#state{c=C,root=Root}) ->
-    <<_:256,Children/binary>> = ask(C,query_tree,0,<<Root:32>>),
-    Xids = lists:reverse([Id || <<Id:32>> <= Children]),
+    <<_:256,Children/binary>> = ask(C,query_tree,0,<<Root:32/native>>),
+    Xids = lists:reverse([Id || <<Id:32/native>> <= Children]),
     {reply,find_instance(C,Xids,Instance),S};
 handle_call({place,Id,Rect,Mode},_,S=#state{c=C,windows=Windows}) ->
     case valid_rect(Rect) andalso valid_id(Id,S) of
@@ -168,11 +175,11 @@ terminate(_,S=#state{c=C}) ->
 barrier(C) -> _ = ask(C,get_input_focus,0,<<>>), ok.
 
 get_focus(C) ->
-    <<1,Revert,_:48,Id:32,_/binary>> = ask(C,get_input_focus,0,<<>>),
+    <<1,Revert,_:48,Id:32/native,_/binary>> = ask(C,get_input_focus,0,<<>>),
     {Id,Revert}.
 
 set_focus(C,Id,Revert) ->
-    send(C,set_input_focus,Revert,<<Id:32,0:32>>),
+    send(C,set_input_focus,Revert,<<Id:32/native,0:32>>),
     barrier(C).
 
 valid_rect({X,Y,W,H}) ->
@@ -194,18 +201,20 @@ find_instance(C,[Id|More],Instance) ->
     end.
 
 screen_size(#state{c=C,root=Root}) ->
-    <<_:128,W:16,H:16,_/binary>> = geometry(C,Root),
+    <<_:128,W:16/native,H:16/native,_/binary>> = geometry(C,Root),
     {W,H}.
 
-geometry(C,Id) -> ask(C,get_geometry,0,<<Id:32>>).
-property(C,Id,Key,Type,Limit) -> ask(C,get_property,0,<<Id:32,Key:32,Type:32,0:32,Limit:32>>).
+geometry(C,Id) -> ask(C,get_geometry,0,<<Id:32/native>>).
+property(C,Id,Key,Type,Limit) ->
+    ask(C,get_property,0,<<Id:32/native,Key:32/native,Type:32/native,0:32,Limit:32/native>>).
 
 prop(C,Id,Key,Type,Values) ->
-    Data = << <<N:32>> || N <- Values >>,
-    send(C,change_property,0,<<Id:32,Key:32,Type:32,32,0:24,(length(Values)):32,Data/binary>>).
+    Data = << <<N:32/native>> || N <- Values >>,
+    send(C,change_property,0,<<Id:32/native,Key:32/native,Type:32/native,32,0:24,
+                               (length(Values)):32/native,Data/binary>>).
 
 configure(C,Id,{X,Y,W,H}) ->
-    send(C,configure_window,0,<<Id:32,15:16,0:16,X:32,Y:32,W:32,H:32>>).
+    send(C,configure_window,0,<<Id:32/native,15:16/native,0:16,X:32/native,Y:32/native,W:32/native,H:32/native>>).
 
 %% Combine a burst of ConfigureNotify events into one check of the live
 %% geometry. Never apply root coordinates inside a WM's decoration frame.
@@ -215,9 +224,10 @@ check_dock(Id,Attempt,S=#state{windows=Wins,c=C,root=Root,checking=Checks}) ->
     case maps:find(Id,Wins) of
         {ok,{Rect,Mode}} when Mode =/= overlay, Attempt < 3 ->
             case geometry(C,Id) of
-                <<_:96,X:16/signed,Y:16/signed,W:16,H:16,_/binary>> when {X,Y,W,H} =/= Rect ->
-                    case ask(C,query_tree,0,<<Id:32>>) of
-                        <<_:96,Root:32,_/binary>> ->
+                <<_:96,X:16/signed-native,Y:16/signed-native,W:16/native,H:16/native,_/binary>>
+                  when {X,Y,W,H} =/= Rect ->
+                    case ask(C,query_tree,0,<<Id:32/native>>) of
+                        <<_:96,Root:32/native,_/binary>> ->
                             configure(C,Id,Rect),
                             erlang:send_after(100 bsl Attempt,self(),{check_dock,Id,Attempt+1}),
                             S;
@@ -228,25 +238,25 @@ check_dock(Id,Attempt,S=#state{windows=Wins,c=C,root=Root,checking=Checks}) ->
         _ -> Done
     end.
 
-select(C,Id,Mask) -> send(C,change_window_attributes,0,<<Id:32,2048:32,Mask:32>>).
+select(C,Id,Mask) -> send(C,change_window_attributes,0,<<Id:32/native,2048:32/native,Mask:32/native>>).
 
 %% Unlike the exclusive core ButtonPress mask, XI2 permits GTK and ERM
 %% to receive the same clicks. Subscribe only on ERM's panel and flyouts.
 xinput(C) ->
-    case ask(C,query_extension,0,<<15:16,0:16,"XInputExtension",0>>) of
+    case ask(C,query_extension,0,<<15:16/native,0:16,"XInputExtension",0>>) of
         <<_:64,1,Op,_/binary>> ->
-            case ask(C,Op,47,<<2:16,0:16>>) of
-                <<_:64,2:16,_/binary>> -> Op;
+            case ask(C,Op,47,<<2:16/native,0:16>>) of
+                <<_:64,2:16/native,_/binary>> -> Op;
                 _ -> undefined
             end;
         _ -> undefined
     end.
 
 buttons(_,_,undefined) -> ok;
-buttons(C,Id,Xi) -> send(C,Xi,46,<<Id:32,1:16,0:16,1:16,1:16,16,0:24>>).
+buttons(C,Id,Xi) -> send(C,Xi,46,<<Id:32/native,1:16/native,0:16,1:16/native,1:16/native,16,0:24>>).
 
 place(#state{c=C,atoms=A},Id,Rect,overlay) ->
-    send(C,change_window_attributes,0,<<Id:32,512:32,1:32>>),
+    send(C,change_window_attributes,0,<<Id:32/native,512:32/native,1:32/native>>),
     Motif = maps:get(motif,A),
     prop(C,Id,Motif,Motif,[2,0,0,0,0]),
     configure(C,Id,Rect);
@@ -274,10 +284,11 @@ allocate(S=#state{c=#{base:=Base,mask:=Mask},next=N}) when N =< Mask ->
     {Base bor N,S#state{next=N+1}}.
 
 hidden(C,Id,Root) ->
-    send(C,create_window,0,<<Id:32,Root:32,0:32,1:16,1:16,0:16,1:16,0:32,2048:32,(?PROPERTY):32>>).
+    send(C,create_window,0,<<Id:32/native,Root:32/native,0:32,1:16/native,1:16/native,
+                             0:16,1:16/native,0:32,2048:32/native,(?PROPERTY):32/native>>).
 
 owner(C,Sel) ->
-    <<_:64,Id:32,_/binary>> = ask(C,get_selection_owner,0,<<Sel:32>>),
+    <<_:64,Id:32/native,_/binary>> = ask(C,get_selection_owner,0,<<Sel:32/native>>),
     Id.
 
 %% A WM reload may launch a replacement before the previous VM has
@@ -296,7 +307,7 @@ claim(C,Id,Sel,Time) ->
     try
         case owner(C,Sel) of
             0 ->
-                send(C,set_selection_owner,0,<<Id:32,Sel:32,Time:32>>),
+                send(C,set_selection_owner,0,<<Id:32/native,Sel:32/native,Time:32/native>>),
                 owner(C,Sel) =:= Id;
             _ -> false
         end
@@ -317,7 +328,7 @@ try_tray(S=#state{c=C,atoms=A,root=Root}) ->
             %% Use the same server timestamp for SetSelectionOwner and
             %% the ICCCM MANAGER announcement, before any grabbing.
             Time = receive
-                {x11_event,_,<<28,_:24,Id:32,_:32,T:32,_/binary>>} -> T
+                {x11_event,_,<<28,_:24,Id:32/native,_:32,T:32/native,_/binary>>} -> T
             after 500 -> 0
             end,
             case claim(C,Id,Sel,Time) of
@@ -332,12 +343,13 @@ try_tray(S=#state{c=C,atoms=A,root=Root}) ->
 retry(S) -> erlang:send_after(3000,self(),try_tray), S.
 
 message(C,Dest,Mask,Atom,[A,B,X,Y,Z]) ->
-    send(C,send_event,0,<<Dest:32,Mask:32,33,32,0:16,Dest:32,Atom:32,A:32,B:32,X:32,Y:32,Z:32>>).
+    send(C,send_event,0,<<Dest:32/native,Mask:32/native,33,32,0:16,Dest:32/native,
+                          Atom:32/native,A:32/native,B:32/native,X:32/native,Y:32/native,Z:32/native>>).
 
-destroy(C,Id) -> send(C,destroy_window,0,<<Id:32>>).
-map(C,Id,true) -> send(C,map_window,0,<<Id:32>>);
-map(C,Id,false) -> send(C,unmap_window,0,<<Id:32>>).
-reparent(C,Id,Parent) -> send(C,reparent_window,0,<<Id:32,Parent:32,0:32>>).
+destroy(C,Id) -> send(C,destroy_window,0,<<Id:32/native>>).
+map(C,Id,true) -> send(C,map_window,0,<<Id:32/native>>);
+map(C,Id,false) -> send(C,unmap_window,0,<<Id:32/native>>).
+reparent(C,Id,Parent) -> send(C,reparent_window,0,<<Id:32/native,Parent:32/native,0:32>>).
 
 %% XEmbed manager. Each foreign plug gets a dedicated native child frame
 %% with its visual and colormap, and an independently controlled mapping.
@@ -401,7 +413,7 @@ layout(S=#state{tray={_,{X,Y,W,H},Size,Offset},c=C,icons=Icons}) ->
 
 info(#state{c=C,atoms=#{info:=Atom}},Id) ->
     case property(C,Id,Atom,Atom,2) of
-        <<1,32,_:48,Atom:32,0:32,2:32,_:96,_Version:32,Flags:32>> -> (Flags band 1) =:= 1;
+        <<1,32,_:48,Atom:32/native,0:32,2:32/native,_:96,_Version:32/native,Flags:32/native>> -> (Flags band 1) =:= 1;
         _ -> invalid
     end.
 
@@ -418,25 +430,27 @@ embed(S=#state{owner=Owner,icons=Icons,windows=Wins,atoms=A,c=C},Id,Time) ->
     end.
 
 add_icon(S=#state{c=C,atoms=A,icons=Icons},Id,Visible,Time) ->
-    case {geometry(C,Id),ask(C,get_window_attributes,0,<<Id:32>>)} of
-        {<<1,Depth,_/binary>>,<<_:64,Visual:32,1:16,_:112,Colormap:32,_/binary>>} ->
+    case {geometry(C,Id),ask(C,get_window_attributes,0,<<Id:32/native>>)} of
+        {<<1,Depth,_/binary>>,<<_:64,Visual:32/native,1:16/native,_:112,Colormap:32/native,_/binary>>} ->
             {Frame,Next} = allocate(S),
             Parent = parent(S),
             %% CWBackPixel | CWBorderPixel | CWEventMask | CWColormap.
-            send(C,create_window,Depth,<<Frame:32,Parent:32,0:32,1:16,1:16,0:16,1:16,Visual:32,
-                             10250:32,(?BACKGROUND):32,0:32,(?SUBSTRUCTURE):32,Colormap:32>>),
-            send(C,change_save_set,0,<<Id:32>>), % save-set before reparenting
+            send(C,create_window,Depth,
+                 <<Frame:32/native,Parent:32/native,0:32,1:16/native,1:16/native,
+                   0:16,1:16/native,Visual:32/native,10250:32/native,(?BACKGROUND):32/native,
+                   0:32,(?SUBSTRUCTURE):32/native,Colormap:32/native>>),
+            send(C,change_save_set,0,<<Id:32/native>>), % save-set before reparenting
             select(C,Id,?PROPERTY),
             map(C,Id,false),
             reparent(C,Id,Frame),
-            case ask(C,query_tree,0,<<Id:32>>) of
-                <<_:96,Frame:32,_/binary>> ->
+            case ask(C,query_tree,0,<<Id:32/native>>) of
+                <<_:96,Frame:32/native,_/binary>> ->
                     message(C,Id,0,maps:get(xembed,A),[Time,0,0,Frame,0]),
                     message(C,Id,0,maps:get(xembed,A),[Time,1,0,0,0]),
                     Slot = #slot{icon=Id,frame=Frame,visible=Visible},
                     changed(Next,Icons++[Slot]);
                 _ ->
-                    send(C,change_save_set,1,<<Id:32>>), destroy(C,Frame), Next
+                    send(C,change_save_set,1,<<Id:32/native>>), destroy(C,Frame), Next
             end;
         _ -> S
     end.
@@ -444,7 +458,7 @@ add_icon(S=#state{c=C,atoms=A,icons=Icons},Id,Visible,Time) ->
 forget(S=#state{c=C,icons=Icons},Id) ->
     case lists:keytake(Id,#slot.icon,Icons) of
         {value,#slot{frame=Frame},Rest} ->
-            send(C,change_save_set,1,<<Id:32>>),
+            send(C,change_save_set,1,<<Id:32/native>>),
             destroy(C,Frame),
             changed(S,Rest);
         false -> S
@@ -453,31 +467,33 @@ forget(S=#state{c=C,icons=Icons},Id) ->
 release(S=#state{c=C,root=Root,owner=Owner,icons=Icons}) ->
     lists:foreach(fun(#slot{icon=Id,frame=Frame}) ->
         %% The client may already have moved to a replacement manager.
-        case ask(C,query_tree,0,<<Id:32>>) of
-            <<_:96,Frame:32,_/binary>> ->
+        case ask(C,query_tree,0,<<Id:32/native>>) of
+            <<_:96,Frame:32/native,_/binary>> ->
                 %% ParentRelative cannot cross depths (e.g. an ARGB plug
                 %% returning to a 24-bit root). Give it a concrete pixel.
                 select(C,Id,0), map(C,Id,false),
-                send(C,change_window_attributes,0,<<Id:32,2:32,(?BACKGROUND):32>>),
+                send(C,change_window_attributes,0,<<Id:32/native,2:32/native,(?BACKGROUND):32/native>>),
                 reparent(C,Id,Root);
             _ -> ok
         end,
-        send(C,change_save_set,1,<<Id:32>>), destroy(C,Frame)
+        send(C,change_save_set,1,<<Id:32/native>>), destroy(C,Frame)
     end,Icons),
     case Owner of 0 -> ok; _ -> destroy(C,Owner) end,
     S#state{owner=0,icons=[]}.
 
-event(<<35,Xi,_:48,4:16,_:48,Button:32,_:32,Id:32,_:32,
-        X:16/signed,_:16,Y:16/signed,_/binary>>,S=#state{xi=Xi,windows=Wins})
+%% XI2 root coordinates are signed FP1616 values. Decode the entire word
+%% before dropping the fractional bits, including for negative positions.
+event(<<35,Xi,_:48,4:16/native,_:48,Button:32/native,_:32,Id:32/native,_:32,
+        X:32/signed-native,Y:32/signed-native,_/binary>>,S=#state{xi=Xi,windows=Wins})
   when Button >= 1, Button =< 7, is_map_key(Id,Wins) ->
-    notify(S,{panel_button,Id,Button,X,Y}), S;
-event(<<Code,32,_:16,Owner:32,Opcode:32,Time:32,0:32,Id:32,_/binary>>,
+    notify(S,{panel_button,Id,Button,X bsr 16,Y bsr 16}), S;
+event(<<Code,32,_:16,Owner:32/native,Opcode:32/native,Time:32/native,0:32,Id:32/native,_/binary>>,
       S=#state{atoms=#{opcode:=Opcode},owner=Owner}) when Code band 127 =:= 33, Owner =/= 0 ->
     embed(S,Id,Time);
-event(<<29,_:56,Owner:32,Sel:32,_/binary>>,S=#state{owner=Owner,atoms=#{selection:=Sel}}) ->
+event(<<29,_:56,Owner:32/native,Sel:32/native,_/binary>>,S=#state{owner=Owner,atoms=#{selection:=Sel}}) ->
     notify(S,{panel_xembed,0}),
     retry(release(S));
-event(<<28,_:24,Id:32,Info:32,_/binary>>,S=#state{icons=Icons,atoms=#{info:=Info}}) ->
+event(<<28,_:24,Id:32/native,Info:32/native,_/binary>>,S=#state{icons=Icons,atoms=#{info:=Info}}) ->
     case lists:keyfind(Id,#slot.icon,Icons) of
         false -> S;
         Slot ->
@@ -487,14 +503,14 @@ event(<<28,_:24,Id:32,Info:32,_/binary>>,S=#state{icons=Icons,atoms=#{info:=Info
                 Flag -> changed(S,lists:keyreplace(Id,#slot.icon,Icons,Slot#slot{visible=Flag}))
             end
     end;
-event(<<17,_:56,Id:32,_/binary>>,S=#state{windows=Wins,previous=Prev}) ->
+event(<<17,_:56,Id:32/native,_/binary>>,S=#state{windows=Wins,previous=Prev}) ->
     forget(S#state{windows=maps:remove(Id,Wins),previous=maps:remove(Id,Prev)},Id);
-event(<<21,_:56,Id:32,Parent:32,_/binary>>,S=#state{icons=Icons}) ->
+event(<<21,_:56,Id:32/native,Parent:32/native,_/binary>>,S=#state{icons=Icons}) ->
     case lists:keyfind(Id,#slot.icon,Icons) of
         #slot{frame=Frame} when Frame =/= Parent -> forget(S,Id);
         _ -> S
     end;
-event(<<22,_:56,Id:32,_:32,X:16/signed,Y:16/signed,W:16,H:16,_/binary>>,
+event(<<22,_:56,Id:32/native,_:32,X:16/signed-native,Y:16/signed-native,W:16/native,H:16/native,_/binary>>,
       S=#state{windows=Wins,checking=Checks}) ->
     case maps:find(Id,Wins) of
         {ok,{Rect,Mode}} when Mode =/= overlay, {X,Y,W,H} =/= Rect, not is_map_key(Id,Checks) ->
@@ -502,12 +518,12 @@ event(<<22,_:56,Id:32,_:32,X:16/signed,Y:16/signed,W:16,H:16,_/binary>>,
             S#state{checking=Checks#{Id=>true}};
         _ -> S
     end;
-event(<<Type,_:56,Id:32,_/binary>>,S=#state{icons=Icons}) when Type =:= 20; Type =:= 23 ->
+event(<<Type,_:56,Id:32/native,_/binary>>,S=#state{icons=Icons}) when Type =:= 20; Type =:= 23 ->
     case lists:keymember(Id,#slot.icon,Icons) of
         true -> layout(S);
         false -> S
     end;
-event(<<19,_:56,Id:32,_/binary>>,S=#state{windows=Wins}) ->
+event(<<19,_:56,Id:32/native,_/binary>>,S=#state{windows=Wins}) ->
     %% GTK can rewrite hints during its first map.
     case maps:find(Id,Wins) of
         {ok,{Rect,Mode}} -> place(S,Id,Rect,Mode);

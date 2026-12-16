@@ -138,6 +138,13 @@ erm_panel:show(activity).
 erm_panel:stop().
 ```
 
+If X11 refuses a connection, `erm_panel:start()` returns
+`{error,{x11_setup_failed,Reason}}` with the server's diagnostic.
+Older builds reported every refusal as `x11_authorization_failed`. If
+the server reports `Prohibited client endianess`, update the panel's
+X11 modules together. The panel now uses native byte order, so you can
+leave the X server's byte-order restriction and Xauthority file in place.
+
 ### Controls
 
 | Control | Action |
@@ -199,12 +206,14 @@ apps/erm/test/panel_otp/run.escript
 ```
 
 For XEmbed, D-Bus and native multi-monitor tests, use a private session.
-The tests claim tray selections and bus names. The following command
-uses a disposable Xvfb display and a private D-Bus session.
+The tests claim tray selections and bus names. This command runs both
+standalone and shared starts on a disposable Xvfb display that rejects
+byte-swapped clients, with a private D-Bus session.
 
 ```sh
 ERM_PANEL_TEST_SESSION=1 ERM_PANEL_TEST_GTK="$PWD/apps/erm/priv/bin/gtknode4" \
-  dbus-run-session -- xvfb-run -a apps/erm/test/panel_otp/run.escript
+  dbus-run-session -- xvfb-run -a -s '-screen 0 1440x900x24 -byteswappedclients' \
+  apps/erm/test/panel_otp/run.escript
 ```
 
 ## Switching users, restarting ERM and ending the session

@@ -1,11 +1,11 @@
 %%% Small X11 core-protocol transport for the panel. Only local X displays
-%%% are supported. Use wire byte order B so Erlang bit syntax is consistent
-%%% across both little- and big-endian machines. The server swaps as needed.
+%%% are supported. Use the host byte order throughout the X11 connection.
+%%% Xorg can refuse swapped clients before checking their credentials.
 -module(erm_panel_x11_wire).
 
 -export([open/0,close/1,send/4,ask/4,intern/2]).
 -ifdef(TEST).
--export([display/1,cookie/3]).
+-export([display/1,cookie/3,setup_request/2]).
 -endif.
 
 -define(TIMEOUT, 1500).
@@ -19,21 +19,29 @@ open() ->
     {Name,Secret} = auth(Number),
     Socket = connect(Transport, Number),
     try
-        ok = gen_tcp:send(Socket, [<<$B,0,11:16,0:16,(byte_size(Name)):16,
-                                    (byte_size(Secret)):16,0:16>>,
-                                   padded(Name),padded(Secret)]),
+        ok = gen_tcp:send(Socket, setup_request(Name,Secret)),
         case recv(Socket, 8) of
-            <<1,_,11:16,_:16,N:16>> ->
+            <<1,_,11:16/native,_:16,N:16/native>> when N > 0 ->
                 Info = setup(recv(Socket, N*4), Screen),
                 Owner = self(),
                 Reader = spawn_link(fun() -> read_packets(Socket, Owner) end),
                 Info#{socket=>Socket, reader=>Reader, seq=>atomics:new(1, [])};
-            _ -> error(x11_authorization_failed)
+            %% SetupFailed has a one-byte reason length. Read just the
+            %% diagnostic, never include the request or auth data in errors.
+            <<0,Len,_:32,Words:16/native>> when Len > 0, Len =< Words*4 ->
+                error({x11_setup_failed,recv(Socket,Len)});
+            <<2,_/binary>> -> error(x11_authentication_required);
+            _ -> error(invalid_x11_setup_reply)
         end
     catch C:R:Stack ->
         gen_tcp:close(Socket),
         erlang:raise(C,R,Stack)
     end.
+
+setup_request(Name,Secret) ->
+    Order = case erlang:system_info(endian) of little -> $l; big -> $B end,
+    [<<Order,0,11:16/native,0:16,(byte_size(Name)):16/native,
+       (byte_size(Secret)):16/native,0:16>>, padded(Name),padded(Secret)].
 
 close(#{socket:=Socket}) -> gen_tcp:close(Socket).
 
@@ -108,7 +116,7 @@ cookie(_,_,_) -> error(invalid_xauthority).
 
 padded(B) -> [B, <<0:(((-byte_size(B)) band 3)*8)>>].
 
-setup(<<_:32,Base:32,Mask:32,_:32,Vendor:16,_:16,Roots,Formats,_:80,Data/binary>>, N)
+setup(<<_:32,Base:32/native,Mask:32/native,_:32,Vendor:16/native,_:16,Roots,Formats,_:80,Data/binary>>, N)
   when N < Roots ->
     Skip = ((Vendor + 3) band -4) + Formats*8,
     <<_:Skip/binary,Root/binary>> = Data,
@@ -116,14 +124,14 @@ setup(<<_:32,Base:32,Mask:32,_:32,Vendor:16,_:16,Roots,Formats,_:80,Data/binary>
     #{root=>Id,visual=>Visual,base=>Base,mask=>Mask,screen=>N};
 setup(_,_) -> error(no_such_x11_screen).
 
-root(<<Id:32,_:224,Visual:32,_:24,Depths,Data/binary>>, N) ->
+root(<<Id:32/native,_:224,Visual:32/native,_:24,Depths,Data/binary>>, N) ->
     case N of
         0 -> {Id,Visual};
         _ -> root(skip_depths(Data,Depths),N-1)
     end.
 
 skip_depths(Bin,0) -> Bin;
-skip_depths(<<_:16,Count:16,_:32,_:(Count*24)/binary,Tail/binary>>, N) ->
+skip_depths(<<_:16,Count:16/native,_:32,_:(Count*24)/binary,Tail/binary>>, N) ->
     skip_depths(Tail,N-1).
 
 recv(S,N) ->
@@ -134,7 +142,7 @@ recv(S,N) ->
 
 read_packets(Socket,Owner) ->
     case gen_tcp:recv(Socket,32) of
-        {ok,<<Code,_,Seq:16,N:32,_/binary>>=Header} ->
+        {ok,<<Code,_,Seq:16/native,N:32/native,_/binary>>=Header} ->
             %% Only replies and GenericEvents can have a payload.
             Packet = case Code band 127 of
                 Type when Type =:= 1; Type =:= 35 ->
@@ -184,7 +192,7 @@ opcode(N) when is_integer(N) -> N.
 send(#{socket:=Socket,seq:=Seq}, Request, Arg, Body) ->
     Opcode = opcode(Request),
     Words = 1 + byte_size(Body) div 4,
-    ok = gen_tcp:send(Socket, <<Opcode,Arg,Words:16,Body/binary>>),
+    ok = gen_tcp:send(Socket, <<Opcode,Arg,Words:16/native,Body/binary>>),
     atomics:add_get(Seq,1,1) band 16#ffff.
 
 ask(#{socket:=Socket}=C, Opcode, Arg, Body) ->
@@ -198,6 +206,6 @@ ask(#{socket:=Socket}=C, Opcode, Arg, Body) ->
 
 intern(C,Name) ->
     Size = byte_size(Name),
-    Body = iolist_to_binary([<<Size:16,0:16>>,padded(Name)]),
-    <<_:64,Id:32,_/binary>> = ask(C,intern_atom,0,Body),
+    Body = iolist_to_binary([<<Size:16/native,0:16>>,padded(Name)]),
+    <<_:64,Id:32/native,_/binary>> = ask(C,intern_atom,0,Body),
     Id.

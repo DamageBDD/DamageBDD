@@ -16,6 +16,8 @@ smoke(Path) ->
     unlink(Sup),
     Ref = monitor(process,Sup),
     try
+        {ok,#{start:={gtknode4_sup,start_link,[Gtk]}}} =
+            supervisor:get_childspec(Sup,gtknode4_sup),
         await(fun(#{docks:=Ds}) -> Ds=/=[] end),
         {W,H} = erm_panel_x11:screen(),
         %% Reconfigure from one output to two and back, without restarting.
@@ -46,7 +48,7 @@ smoke(Path) ->
         timer:sleep(120),
         C = erm_panel_x11_wire:open(),
         try
-            <<_:128,Width:16,_/binary>> = erm_panel_x11_wire:ask(C,get_geometry,0,<<Bar:32>>),
+            <<_:128,Width:16/native,_/binary>> = erm_panel_x11_wire:ask(C,get_geometry,0,<<Bar:32/native>>),
             ?assertEqual(W,Width)
         after erm_panel_x11_wire:close(C) end,
         erm_panel ! {panel_items,[Item]},
@@ -55,10 +57,28 @@ smoke(Path) ->
         erm_panel ! {panel_hook,reload},
         receive {'DOWN',Ref,process,Sup,shutdown} -> ok after 7000 -> error(shutdown_timeout) end,
         ?assertEqual(stopped,erm_panel:status()),
-        ?assertEqual(undefined,whereis(erm_panel_x11))
+        ?assertEqual(undefined,whereis(erm_panel_x11)),
+        shared_start(Gtk)
     after
         case is_process_alive(Sup) of true -> gen_server:stop(Sup); false -> ok end,
         application:unset_env(erm,gtknode4_cnode_executable)
+    end.
+
+%% Exercise the same entry point as a user at the erm_user shell. The
+%% panel must outlive its starter, and leave the existing GTK stack up.
+shared_start(Gtk) ->
+    {ok,Renderer} = gtknode4_sup:start_link(Gtk),
+    unlink(Renderer),
+    try
+        {ok,Panel} = erm_panel:start(),
+        await(fun(#{docks:=Ds}) -> Ds=/=[] end),
+        ?assertEqual({ok,Panel},erm_panel:start()),
+        Ref = monitor(process,erm_panel_sup),
+        ok = erm_panel:stop(),
+        receive {'DOWN',Ref,process,_,shutdown} -> ok after 7000 -> error(shutdown_timeout) end,
+        ?assert(is_process_alive(Renderer))
+    after
+        gen_server:stop(Renderer)
     end.
 
 await(Check) -> await(Check,100).

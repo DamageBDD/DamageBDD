@@ -35,11 +35,25 @@ start() ->
     case {whereis(?MODULE),whereis(gtkgs)} of
         {Pid,_} when is_pid(Pid) -> {ok,Pid};
         {_,undefined} -> {error,gtkgs_not_running};
-        _ ->
-            case erm_panel_sup:start_link(shared) of
-                {ok,Sup} -> unlink(Sup), {ok,whereis(?MODULE)};
-                Error -> Error
-            end
+        _ -> start_shared()
+    end.
+
+%% A failed supervisor start can also deliver an EXIT over the initial
+%% link. Keep that link off the interactive caller, even during startup.
+start_shared() ->
+    {Pid,Ref} = spawn_monitor(fun() ->
+        process_flag(trap_exit,true),
+        Result = case erm_panel_sup:start_link(shared) of
+            {ok,Sup} -> unlink(Sup), {ok,whereis(?MODULE)};
+            {error,{shutdown,{failed_to_start_child,erm_panel_x11,Reason}}} ->
+                {error,Reason};
+            Error -> Error
+        end,
+        exit({panel_start,Result})
+    end),
+    receive
+        {'DOWN',Ref,process,Pid,{panel_start,Reply}} -> Reply;
+        {'DOWN',Ref,process,Pid,Why} -> {error,Why}
     end.
 
 stop() ->
