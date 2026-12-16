@@ -113,6 +113,8 @@ button.dj-button, button.dj-pill {
     box-shadow: none;
 }
 button.dj-pill { background: transparent; font-size: 12px; }
+button.dj-icon-button { padding: 0; }
+button.dj-previous { background: transparent; }
 button.dj-auto-on { background: #25392c; border-color: #507255; color: #cee4c4; }
 button.dj-primary { background: #bbd9aa; color: #19231a; border-color: #bbd9aa; }
 button.dj-button:hover, button.dj-pill:hover { background: #3b4741; }

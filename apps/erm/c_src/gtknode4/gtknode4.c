@@ -92,6 +92,7 @@ typedef struct {
   char *title;
   char *tooltip;
   char *accessible_label;
+  char *accessible_description;
   char *icon_name;
   char *placeholder;
   char *orientation;
@@ -192,6 +193,8 @@ typedef struct {
   double max;
   gboolean has_step;
   double step;
+  gboolean has_icon_size;
+  double icon_size;
   gboolean has_width;
   int width;
   gboolean has_height;
@@ -300,6 +303,7 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->title);
   g_free(opts->tooltip);
   g_free(opts->accessible_label);
+  g_free(opts->accessible_description);
   g_free(opts->icon_name);
   g_free(opts->placeholder);
   g_free(opts->orientation);
@@ -443,6 +447,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("title", title)
     GN4_STRING_OPTION("tooltip", tooltip)
     GN4_STRING_OPTION("accessible_label", accessible_label)
+    GN4_STRING_OPTION("accessible_description", accessible_description)
     GN4_STRING_OPTION("icon_name", icon_name)
     GN4_STRING_OPTION("placeholder", placeholder)
     GN4_STRING_OPTION("orientation", orientation)
@@ -534,6 +539,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_NUMBER_OPTION("min", has_min, min)
     GN4_NUMBER_OPTION("max", has_max, max)
     GN4_NUMBER_OPTION("step", has_step, step)
+    GN4_NUMBER_OPTION("icon_size", has_icon_size, icon_size)
     GN4_NUMBER_OPTION("width", has_width, width)
     GN4_NUMBER_OPTION("height", has_height, height)
     GN4_NUMBER_OPTION("min_width", has_min_width, min_width)
@@ -564,6 +570,9 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
       opts->orbit_pulse < 0 || opts->orbit_pulse > 1))
     return FALSE;
   if (opts->has_scroll_y && (!isfinite(opts->scroll_y) || opts->scroll_y < 0))
+    return FALSE;
+  if (opts->has_icon_size && (!isfinite(opts->icon_size) || opts->icon_size < 1 ||
+      opts->icon_size > 256 || floor(opts->icon_size) != opts->icon_size))
     return FALSE;
   const char *policies[] = {opts->hscroll, opts->vscroll};
   for (guint p = 0; p < G_N_ELEMENTS(policies); p++) {
@@ -1477,7 +1486,13 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   /* Validate markup and chat option target types before mutating widgets.
    * pango_parse_markup does not permit HTML links, scripts or resources. */
-  if ((opts->icon_name && !GTK_IS_BUTTON(target)) ||
+  if ((opts->icon_name && (!GTK_IS_BUTTON(target) || !opts->icon_name[0] ||
+       !g_utf8_validate(opts->icon_name, -1, NULL))) ||
+      (opts->has_icon_size && (!GTK_IS_BUTTON(target) ||
+       !isfinite(opts->icon_size) || opts->icon_size < 1 || opts->icon_size > 256 ||
+       floor(opts->icon_size) != opts->icon_size ||
+       (!opts->icon_name && (opts->label ||
+        !GTK_IS_IMAGE(gtk_button_get_child(GTK_BUTTON(target))))))) ||
       (opts->has_max_width && (!G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_clamp_get_type()) ||
        opts->max_width < 1 || opts->max_width > 16384)) ||
       (opts->has_lens_shortcuts && !GTK_IS_WINDOW(widget)) ||
@@ -1522,9 +1537,6 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if (opts->has_change_events)
     entry->change_events = opts->change_events;
 
-  if (opts->accessible_label)
-    gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
-                                   opts->accessible_label, -1);
   if ((opts->has_playing || opts->has_orbit_scene || opts->has_orbit_pulse || opts->has_orbit_bpm) &&
       G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_orbit_get_type())) {
     Gn4Orbit *orbit = (Gn4Orbit *)widget;
@@ -1599,8 +1611,12 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
       gtk_label_set_attributes(GTK_LABEL(target), NULL);
     }
   }
-  if (opts->icon_name)
+  if (opts->icon_name &&
+      g_strcmp0(gtk_button_get_icon_name(GTK_BUTTON(target)), opts->icon_name) != 0)
     gtk_button_set_icon_name(GTK_BUTTON(target), opts->icon_name);
+  if (opts->has_icon_size)
+    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(target))),
+                             (int)opts->icon_size);
   if (opts->text) {
     if (GTK_IS_LABEL(target)) {
       gtk_label_set_text(GTK_LABEL(target), opts->text);
@@ -1686,6 +1702,14 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
     gtk_window_set_modal(GTK_WINDOW(widget), opts->modal);
   if (opts->tooltip)
     gtk_widget_set_tooltip_text(widget, opts->tooltip);
+  /* Apply explicit accessibility properties after updating the button
+   * content and tooltip so the action name and hint follow the icon. */
+  if (opts->accessible_label)
+    gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                                   opts->accessible_label, -1);
+  if (opts->accessible_description)
+    gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION,
+                                   opts->accessible_description, -1);
   if (opts->placeholder && GTK_IS_ENTRY(target))
     gtk_entry_set_placeholder_text(GTK_ENTRY(target), opts->placeholder);
   if (opts->has_editable) {
@@ -2210,6 +2234,12 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
   GtkWidget *target = entry->signal_widget ? entry->signal_widget : widget;
   if (strcmp(key, "icon_name") == 0 && GTK_IS_BUTTON(target)) {
     gn4_send_reply_ok_binary(st, ref, gtk_button_get_icon_name(GTK_BUTTON(target)));
+  } else if (strcmp(key, "icon_size") == 0 && GTK_IS_BUTTON(target) &&
+             GTK_IS_IMAGE(gtk_button_get_child(GTK_BUTTON(target)))) {
+    gn4_send_reply_ok_long(st, ref, gtk_image_get_pixel_size(
+        GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(target)))));
+  } else if (strcmp(key, "tooltip") == 0) {
+    gn4_send_reply_ok_binary(st, ref, gtk_widget_get_tooltip_text(widget));
   } else if (strcmp(key, "max_width") == 0 &&
              G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_clamp_get_type())) {
     gn4_send_reply_ok_long(st, ref, ((Gn4Clamp *)widget)->max_width);

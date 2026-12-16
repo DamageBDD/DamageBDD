@@ -48,8 +48,12 @@ release(N) ->
         false -> Base
     end,
     ReleaseId = id(N+100),
+    Title = case enabled({updated_track,N}) of
+        true -> <<"Track ",Num/binary," updated">>;
+        false -> <<"Track ",Num/binary>>
+    end,
     Track = Rights#{id => id(N), album => Album, release_id => ReleaseId,
-                  title => <<"Track ",Num/binary>>, track_number => 1,
+                  title => Title, track_number => 1,
                   archive_url => Zip, media_kind => full},
     Rights#{id => ReleaseId, title => Album, display_title => Album, tracks => [Track],
           downloads => [#{format => zip,url => Zip}]}.

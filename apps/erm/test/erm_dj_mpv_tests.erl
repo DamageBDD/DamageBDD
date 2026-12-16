@@ -27,8 +27,7 @@ cancelled_dj_command_does_not_start_player_test() ->
 unix_fixture_test_() ->
     Path="/tmp/ecdj-mpv-probe-"++integer_to_list(erlang:unique_integer([positive,monotonic]))++".sock",
     case gen_tcp:listen(0,[{ifaddr,{local,Path}},binary,{active,false}]) of
-        {ok,L}->gen_tcp:close(L),file:delete(Path),[fun cached_audio_ipc/0, fun legacy_and_failure_ipc/0,
-            fun stage_playlist_ipc/0, fun playlist_ownership_ipc/0, fun playlist_advance_ipc/0];
+        {ok,L}->gen_tcp:close(L),file:delete(Path),[fun cached_audio_ipc/0, fun legacy_and_failure_ipc/0];
         {error,eperm}->io:format("ECDJ IPC fixture unavailable: Unix sockets denied by host.~n",[]),[];
         {error,eacces}->io:format("ECDJ IPC fixture unavailable: Unix sockets denied by host.~n",[]),[]
     end.
@@ -155,7 +154,7 @@ status_replies(Socket, LastPath, Overrides, Acc) ->
         _ -> status_replies(Socket, LastPath, Overrides, Next)
     end.
 
-stage_playlist_ipc() ->
+stage_playlist_ipc_test() ->
     Current = #{<<"id">> => 41, <<"current">> => true},
     File = <<"/cache/track.flac">>,
     Next = #{<<"id">> => 43, <<"filename">> => File},
@@ -163,7 +162,7 @@ stage_playlist_ipc() ->
     Prefetch = [<<"set_property">>, <<"prefetch-playlist">>, true],
     {ok, Base} = erm_mpv_proc:cached_audio_command(File, <<"flac">>),
     Append = Base#{<<"flags">> => <<"append">>},
-    Stage = fun(Path) -> erm_mpv_proc:direct_mpv_call(stage_file, [41, File, <<"flac">>], Path) end,
+    Stage = fun(Sock) -> erm_mpv_proc:playlist_socket_call(stage_file, [41, Append], Sock) end,
     ?assertEqual({{ok, {ok, 43}}, [Query, Append, Prefetch]},
         playlist_fixture(Stage, [[Current], #{<<"playlist_entry_id">> => 43}, null])),
     ?assertEqual({{ok, {ok, 43}}, [Query, Append, Query, Prefetch]},
@@ -175,13 +174,13 @@ stage_playlist_ipc() ->
     ?assertEqual({error, invalid_cached_audio},
         erm_mpv_proc:direct_mpv_call(stage_file, [41, <<"../bad.flac">>, <<"flac">>], "/no/socket")).
 
-playlist_ownership_ipc() ->
+playlist_ownership_ipc_test() ->
     Current = #{<<"id">> => 61, <<"current">> => true},
     Foreign = #{<<"id">> => 77},
     Query = [<<"get_property">>, <<"playlist">>],
     File = <<"/tmp/owned.ogg">>,
     Owned = #{<<"id">> => 63, <<"filename">> => File},
-    Discard = fun(Path) -> erm_mpv_proc:direct_mpv_call(discard_next, [63, File], Path) end,
+    Discard = fun(Sock) -> erm_mpv_proc:playlist_socket_call(discard_next, [63, File], Sock) end,
     ?assertEqual({{ok, ok}, [Query, [<<"playlist-remove">>, 2]]},
         playlist_fixture(Discard, [[Current, Foreign, Owned], null])),
     ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Current, Foreign]])),
@@ -189,11 +188,11 @@ playlist_ownership_ipc() ->
     ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Owned#{<<"current">> => true}]])),
     ?assertEqual({{ok, ok}, [Query]}, playlist_fixture(Discard, [[Current, Owned#{<<"filename">> => <<"/other">>}]])).
 
-playlist_advance_ipc() ->
+playlist_advance_ipc_test() ->
     Current = #{<<"id">> => 41, <<"current">> => true},
     Next = #{<<"id">> => 43},
     Query = [<<"get_property">>, <<"playlist">>],
-    Advance = fun(Path) -> erm_mpv_proc:direct_mpv_call(advance_next, [41, 43], Path) end,
+    Advance = fun(Sock) -> erm_mpv_proc:playlist_socket_call(advance_next, [41, 43], Sock) end,
     {Result, [Query, [<<"expand-properties">>, <<"set">>, Guard, <<"1">>]]} =
         playlist_fixture(Advance, [[Current, Next], null]),
     ?assertEqual({ok, ok}, Result),
@@ -203,17 +202,49 @@ playlist_advance_ipc() ->
     ?assertEqual({{error, playback_changed}, [Query]},
         playlist_fixture(Advance, [[Current, #{<<"id">> => 42}, Next]])).
 
+playlist_advance_eof_race_test() ->
+    Current = #{<<"id">> => 41, <<"current">> => true},
+    Next = #{<<"id">> => 43},
+    Query = [<<"get_property">>, <<"playlist">>],
+    Advance = fun(Sock) -> erm_mpv_proc:playlist_socket_call(advance_next, [41, 43], Sock) end,
+    %% EOF changed the current entry after the snapshot but before the guarded
+    %% selection. The command fails harmlessly; confirm its successor without
+    %% dispatching a second skip that could restart or skip that recording.
+    Replies = [#{<<"error">> => <<"success">>, <<"data">> => [Current, Next]},
+               #{<<"error">> => <<"property not found">>},
+               #{<<"error">> => <<"success">>, <<"data">> =>
+                   [maps:remove(<<"current">>, Current), Next#{<<"current">> => true}]}],
+    {Result, Requests} = with_socket_replies(Advance, Replies, tcp),
+    ?assertEqual({ok, ok}, Result),
+    [Query, Guarded, Query] = [maps:get(<<"command">>, R) || R <- Requests],
+    ?assertMatch([<<"expand-properties">>, <<"set">>, _, <<"1">>], Guarded).
+
+playlist_advance_foreign_race_test() ->
+    Current = #{<<"id">> => 41, <<"current">> => true},
+    Next = #{<<"id">> => 43},
+    Advance = fun(Sock) -> erm_mpv_proc:playlist_socket_call(advance_next, [41, 43], Sock) end,
+    Replies = [#{<<"error">> => <<"success">>, <<"data">> => [Current, Next]},
+               #{<<"error">> => <<"property not found">>},
+               #{<<"error">> => <<"success">>, <<"data">> =>
+                   [#{<<"id">> => 99, <<"current">> => true}]}],
+    {Result, Requests} = with_socket_replies(Advance, Replies, tcp),
+    ?assertEqual({error, playback_changed}, Result),
+    ?assertEqual(3, length(Requests)).
+
 playlist_fixture(Fun, Data) ->
-    {Result, Requests} = with_socket_replies(Fun, [#{<<"error">> => <<"success">>, <<"data">> => D} || D <- Data]),
+    {Result, Requests} = with_socket_replies(Fun,
+        [#{<<"error">> => <<"success">>, <<"data">> => D} || D <- Data], tcp),
     {Result, [maps:get(<<"command">>, R) || R <- Requests]}.
 
 with_socket(Fun, Error) ->
     {Result, [Request]} = with_socket_replies(Fun, [#{<<"error">> => Error}]),
     {Result, Request}.
 
-with_socket_replies(Fun, Replies) ->
+with_socket_replies(Fun, Replies) -> with_socket_replies(Fun, Replies, local).
+with_socket_replies(Fun, Replies, Transport) ->
     Path=filename:join("/tmp","ecdj-mpv-test-"++integer_to_list(erlang:unique_integer([positive,monotonic]))++".sock"),
-    {ok,Listen}=gen_tcp:listen(0,[{ifaddr,{local,Path}},binary,{active,false},{packet,line}]),
+    Address=case Transport of local -> {ifaddr,{local,Path}}; tcp -> {ip,{127,0,0,1}} end,
+    {ok,Listen}=gen_tcp:listen(0,[Address,binary,{active,false},{packet,line}]),
     Parent=self(),Ref=make_ref(),
     {Worker,Monitor}=spawn_monitor(fun()->
         {ok,Socket}=gen_tcp:accept(Listen,2000),
@@ -226,14 +257,22 @@ with_socket_replies(Fun, Replies) ->
         end, Replies),
         Parent!{Ref,Requests},gen_tcp:close(Socket)
     end),
+    Target=case Transport of
+        local -> Path;
+        tcp ->
+            {ok,Port}=inet:port(Listen),
+            {ok,Client}=gen_tcp:connect({127,0,0,1},Port,[binary,{active,false}],1000),
+            Client
+    end,
     try
-        Result=Fun(Path),
+        Result=Fun(Target),
         receive
             {Ref,Requests}->{Result,Requests};
             {'DOWN',Monitor,process,Worker,Reason}->error({fixture_failed,Reason})
         after 3000->error(fixture_timeout)
         end
     after
+        case Transport of tcp -> gen_tcp:close(Target); local -> ok end,
         gen_tcp:close(Listen),file:delete(Path),exit(Worker,kill),erlang:demonitor(Monitor,[flush])
     end.
 

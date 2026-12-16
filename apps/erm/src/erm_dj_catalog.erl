@@ -5,14 +5,14 @@
 -behaviour(gen_server).
 -export([child_spec/0, start/0, start_link/0, start_link/1, index/0, pause/0, refresh/0, release/1,
          status/0, candidates/0, cached_ids/0, cached_track/1, has_track/1, authorize/1,
-         acquire_stream/1, release_stream/1, prepare/2, set_queue/1, set_queue/2,
+         acquire_stream/1, release_stream/1, prepare/2, set_queue/1, set_queue/2, set_queue/3,
          scores/1, music_root/0, export_starter/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -define(DB, erm_dj_catalog_db).
 -define(FLOOR, -(1 bsl 60)).
 -record(st, {opts, provider, ipfs, media, dir, tracks, dirty, pages = [],
              releases = 0, indexed = 0, skipped = 0, pages_done = 0, cid = undefined,
-             crawling = true, quota, cache = #{}, protected = #{}, journal = [], leases = #{},
+             crawling = true, quota, cache = #{}, protected = #{}, reservations = #{}, journal = [], leases = #{},
              waiting = [], active = undefined, jobs = #{}, last = #{},
              retry_at = #{}, min_free, available = undefined,
              starter = #{}, starter_audio = #{}, car_export = #{state=>idle},
@@ -96,10 +96,15 @@ prepare(Id,Score) when is_binary(Id), is_integer(Score) ->
     catch exit:{noproc,_} -> {error,catalog_disabled}; exit:_ -> {error,catalog_stopped} end;
 prepare(_,_) -> {error,invalid_recommendation}.
 set_queue(Ids) -> set_queue(session,Ids).
-set_queue(Owner,Ids) when (Owner =:= session orelse Owner =:= manual),
-                          is_list(Ids), length(Ids) =< 101 ->
-    case call({protect,Owner,Ids}) of {error,catalog_disabled} -> ok; R -> R end;
-set_queue(_,_) -> {error,invalid_queue}.
+set_queue(Owner,Ids) -> set_queue(Owner,Ids,[]).
+%% Ready audio must remain immutable while MPV or a stream is using it.
+%% An incoming selection only reserves admission space: its stale/corrupt
+%% cached copy can be repaired before it becomes a ready playback entry.
+set_queue(Owner,Ids,Preparing) when (Owner =:= session orelse Owner =:= manual),
+                          is_list(Ids), length(Ids) =< 101,
+                          is_list(Preparing), length(Preparing) =< 101 ->
+    case call({protect,Owner,Ids,Preparing}) of {error,catalog_disabled} -> ok; R -> R end;
+set_queue(_,_,_) -> {error,invalid_queue}.
 scores(M) when is_map(M) -> gen_server:cast(?MODULE,{scores,M}).
 call(M) ->
     try gen_server:call(?MODULE,M,10000)
@@ -252,21 +257,28 @@ handle_call(candidates,_,S) ->
     end,[],S#st.tracks),
     {reply,{ok,Rows},S};
 handle_call({has_track,Id},_,S) -> {reply,ets:member(S#st.tracks,Id),S};
-handle_call({protect,Owner,Ids},_,S) ->
-    Filtered=lists:usort([I || I<-Ids, is_binary(I),
-                               ets:member(S#st.tracks,I) orelse maps:is_key(I,S#st.cache)]),
-    M=(S#st.protected)#{Owner=>Filtered},
+handle_call({protect,Owner,Ids,Preparing},_,S) ->
+    M=(S#st.protected)#{Owner=>queue_ids(Ids,S)},
+    Reservations=(S#st.reservations)#{Owner=>queue_ids(Preparing,S)},
     case M =:= S#st.protected of
-        false -> save({protected,M}), self() ! dispatch;
+        false -> save({protected,M});
         true -> ok
     end,
-    {reply,ok,S#st{protected=M}};
+    case M =/= S#st.protected orelse Reservations =/= S#st.reservations of
+        true -> self() ! dispatch;
+        false -> ok
+    end,
+    {reply,ok,S#st{protected=M,reservations=Reservations}};
 handle_call({prepare,Id,Score},From,S) ->
     case ets:member(S#st.tracks,Id) of
         true -> enqueue(Id,Score,From,S);
         false -> {reply,{error,unknown_catalog_track},S}
     end;
 handle_call(_,_,S) -> {reply,{error,bad_request},S}.
+
+queue_ids(Ids,S) ->
+    lists:usort([I || I<-Ids, is_binary(I),
+                     ets:member(S#st.tracks,I) orelse maps:is_key(I,S#st.cache)]).
 
 handle_cast({scores,M},S) ->
     C=maps:map(fun(Id,E) ->
@@ -478,8 +490,8 @@ finished(verify,ok,S=#st{active=#{id:=Id}}) ->
         false -> finish_audio({error,metadata_changed},S)
     end;
 finished(verify,_,S=#st{active=#{id:=Id}}) ->
-    %% A corrupt file stays protected until its queue releases it. A later
-    %% idle cleanup removes the broken copy before the next acquisition.
+    %% Never replace a copy already handed to a player/stream. A reservation
+    %% for an incoming selection can repair its copy within this acquisition.
     Entry=(maps:get(Id,S#st.cache))#{version=>invalid},
     save({{cache,Id},Entry}), retry_cached(S#st{cache=(S#st.cache)#{Id=>Entry}});
 finished(download,{ok,Bin,Free,Source},S) when is_binary(Bin),byte_size(Bin)>0 ->
@@ -621,7 +633,7 @@ next_request(S=#st{waiting=[{Id,Score,From}|More]}) ->
             end
     end.
 retry_cached(S=#st{active=#{id:=Id}}) ->
-    case maps:is_key(Id,locks(S)) of
+    case maps:is_key(Id,playback_locks(S)) of
         true -> finish_audio({error,protected_cache_changed},S);
         false -> download(S)
     end.
@@ -699,7 +711,7 @@ admit(Bin,Free,S=#st{active=#{id:=Id,descriptor:=D}}) ->
 admission_plan(Id,C,Charge,Score,S) ->
     %% Locks can change during a download. Replacing an active copy must
     %% satisfy the same last-moment protection check as evicting another ID.
-    case maps:is_key(Id,S#st.cache) andalso maps:is_key(Id,locks(S)) of
+    case maps:is_key(Id,S#st.cache) andalso maps:is_key(Id,playback_locks(S)) of
         true -> {error,protected_cache_changed};
         false -> plan(C,Charge,Score,S)
     end.
@@ -734,8 +746,12 @@ commit_audio(D,Bin,Charge,Victims,S) ->
 plan(C,Bytes,Score,S) ->
     erm_dj_ipfs:plan(C,locks(S),Bytes,Score,S#st.quota).
 locks(S) ->
+    maps:merge(playback_locks(S),
+        maps:from_keys(lists:append(maps:values(S#st.reservations)) ++
+                       [I || {I,_,_}<-S#st.waiting],true)).
+playback_locks(S) ->
     maps:from_keys(lists:append(maps:values(S#st.protected)) ++
-                  [I || {_,I}<-maps:values(S#st.leases)] ++ [I || {I,_,_}<-S#st.waiting],true).
+                  [I || {_,I}<-maps:values(S#st.leases)],true).
 journal(Ids,S) -> save({journal,Ids}), S#st{journal=Ids}.
 remove_all([],_,_,_,_) -> ok;
 remove_all([Id|More],Dir,O,M,IP) ->

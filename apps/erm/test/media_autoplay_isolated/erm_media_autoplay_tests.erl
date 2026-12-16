@@ -52,6 +52,68 @@ mpv_started_during_scan_is_preserved_test() ->
                      get(autoplay_events))
     end).
 
+idle_player_owned_by_dj_does_not_start_default_playlist_test() ->
+    Track = #track{id = 1, path = "/music/local.flac"},
+    %% Enabled covers both an EOF download and a deliberately paused DJ set.
+    with_dj([#{enabled => true, busy => false}], fun() ->
+        with_state([Track], [], [idle()], fun(Path) ->
+            ?assertMatch({reply, ok, _}, invoke(Path)),
+            ?assertEqual([], get(autoplay_events)),
+            ?assertNot(filelib:is_regular(Path))
+        end)
+    end).
+
+initial_dj_selection_does_not_start_default_playlist_test() ->
+    with_dj([#{enabled => false, busy => true}], fun() ->
+        with_state([], [], [idle()], fun(Path) ->
+            ?assertMatch({reply, ok, _}, invoke(Path)),
+            ?assertEqual([], get(autoplay_events)),
+            ?assertNot(filelib:is_regular(Path))
+        end)
+    end).
+
+dj_started_during_scan_keeps_its_pending_selection_test() ->
+    Track = #track{id = 1, path = "/music/local.flac"},
+    with_dj([#{enabled => false, busy => false}, #{enabled => true, busy => true}], fun() ->
+        with_state([], [Track], [idle()], fun(Path) ->
+            ?assertMatch({reply, ok, _}, invoke(Path)),
+            ?assertEqual([status, scan, status], get(autoplay_events))
+        end)
+    end).
+
+inactive_dj_allows_default_playlist_test() ->
+    Track = #track{id = 1, path = "/music/local.flac"},
+    with_dj([#{enabled => false, busy => false}], fun() ->
+        with_state([Track], [], [idle()], fun(Path) ->
+            ?assertMatch({reply, ok, _}, invoke(Path)),
+            ?assertEqual([status, status, {load, Path}], get(autoplay_events))
+        end)
+    end).
+
+uncertain_dj_owner_defers_default_playlist_test() ->
+    with_dj([{error, busy}], fun() ->
+        with_state([], [], [idle()], fun(Path) ->
+            ?assertMatch({reply, {error, dj_status_unavailable}, _}, invoke(Path)),
+            ?assertEqual([], get(autoplay_events))
+        end)
+    end).
+
+with_dj(Statuses, Fun) ->
+    {Pid, Monitor} = spawn_monitor(fun() -> dj_status_loop(Statuses) end),
+    true = register(erm_dj_session, Pid),
+    try Fun()
+    after
+        unregister(erm_dj_session), exit(Pid, kill),
+        receive {'DOWN', Monitor, process, Pid, _} -> ok after 1000 -> error(dj_fixture_timeout) end
+    end.
+
+dj_status_loop([Status | Rest] = Statuses) ->
+    receive
+        {'$gen_call', From, status} ->
+            gen_server:reply(From, Status),
+            dj_status_loop(case Rest of [] -> Statuses; _ -> Rest end)
+    end.
+
 idle() -> #{idle_active => true}.
 playing() -> #{path => <<"/music/current.flac">>, idle_active => false}.
 invoke(Path) ->

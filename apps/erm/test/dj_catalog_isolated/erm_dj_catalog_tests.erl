@@ -104,6 +104,107 @@ http_progress_is_scoped_to_the_active_download_test() ->
         ?assertEqual(undefined,maps:get(active_fetch,?CATALOG:status()))
     end).
 
+incoming_selection_repairs_corrupt_cache_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1), Other=?F:id(2),
+        {ok,Old}=?CATALOG:prepare(Id,50),
+        ok=file:write_file(maps:get(local_path,Old),<<"damaged cached audio">>),
+        ok=?CATALOG:set_queue(session,[],[Id]),
+        {ok,Ready}=?CATALOG:prepare(Id,50),
+        ?assertEqual(ok,erm_dj_media:verify_track(Ready)),
+        ?assertEqual(2,?F:count({fetch,Id})),
+        ?assertEqual(1,?F:count({drop,Id})),
+        %% Keep the repaired copy reserved until the session adopts it.
+        ?assertEqual({error,quota_exceeded},?CATALOG:prepare(Other,90)),
+        ?assertEqual(ok,erm_dj_media:verify_track(Ready)),
+        ok=?CATALOG:set_queue(session,[Id],[]),
+        ?assertEqual({error,quota_exceeded},?CATALOG:prepare(Other,90)),
+        ok=?CATALOG:set_queue(session,[]),
+        ?assertMatch({ok,#{id:=Other}},?CATALOG:prepare(Other,90))
+    end).
+
+incoming_selection_repairs_stale_catalog_revision_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1),
+        {ok,Old}=?CATALOG:prepare(Id,50),
+        ok=?CATALOG:set_queue(session,[],[Id]),
+        await(fun()->maps:get(crawl_state,?CATALOG:status())=:=complete end),
+        ?F:toggle({updated_track,1},true),
+        ok=?CATALOG:refresh(),
+        await(fun()->
+            {ok,Rows}=?CATALOG:candidates(),
+            lists:any(fun(T)->maps:get(id,T)=:=Id andalso
+                             maps:get(title,T)=:= <<"Track 1 updated">> end,Rows)
+        end),
+        ?assertEqual({error,metadata_changed},?CATALOG:authorize(Old)),
+        {ok,Ready}=?CATALOG:prepare(Id,50),
+        ?assertMatch(#{id:=Id,title:= <<"Track 1 updated">>},Ready),
+        ?assertEqual(ok,erm_dj_media:verify_track(Ready)),
+        ?assertEqual(2,?F:count({fetch,Id})),
+        ?assertEqual(1,?F:count({drop,Id}))
+    end).
+
+incoming_selection_preserves_active_playback_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1),
+        {ok,Old}=?CATALOG:prepare(Id,50),
+        ok=?CATALOG:set_queue(manual,[Id]),
+        ok=?CATALOG:set_queue(session,[],[Id]),
+        Broken = <<"damaged active audio">>,
+        ok=file:write_file(maps:get(local_path,Old),Broken),
+        ?assertEqual({error,protected_cache_changed},?CATALOG:prepare(Id,50)),
+        ?assertEqual({ok,Broken},file:read_file(maps:get(local_path,Old))),
+        ?assertEqual(1,?F:count({fetch,Id})),
+        ?assertEqual(0,?F:count({drop,Id})),
+        ok=?CATALOG:set_queue(manual,[]),
+        {ok,Ready}=?CATALOG:prepare(Id,50),
+        ?assertEqual(ok,erm_dj_media:verify_track(Ready))
+    end).
+
+incoming_selection_preserves_stream_lease_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1),
+        {ok,Old}=?CATALOG:prepare(Id,50),
+        {ok,Lease}=?CATALOG:acquire_stream(Old),
+        ok=?CATALOG:set_queue(session,[],[Id]),
+        ok=file:write_file(maps:get(local_path,Old),<<"damaged streamed audio">>),
+        ?assertEqual({error,protected_cache_changed},?CATALOG:prepare(Id,50)),
+        ?assertEqual(1,?F:count({fetch,Id})),
+        ?assertEqual(0,?F:count({drop,Id})),
+        ok=?CATALOG:release_stream(Lease),
+        {ok,Ready}=?CATALOG:prepare(Id,50),
+        ?assertEqual(ok,erm_dj_media:verify_track(Ready))
+    end).
+
+cache_repair_rechecks_playback_protection_before_commit_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1), Parent=self(),
+        {ok,Old}=?CATALOG:prepare(Id,50),
+        Broken = <<"damaged pending audio">>,
+        ok=file:write_file(maps:get(local_path,Old),Broken),
+        ok=?CATALOG:set_queue(session,[],[Id]),
+        ?F:toggle(hold_fetch,true),
+        spawn(fun()->Parent!{repair,?CATALOG:prepare(Id,50)} end),
+        await(fun()->?F:count({fetch,Id})=:=2 end),
+        ok=?CATALOG:set_queue(manual,[Id]),
+        ?F:toggle(hold_fetch,false),
+        receive {repair,Result}->?assertEqual({error,protected_cache_changed},Result)
+        after 3000->error(repair_timeout) end,
+        ?assertEqual(0,?F:count({drop,Id})),
+        ?assertEqual({ok,Broken},file:read_file(maps:get(local_path,Old)))
+    end).
+
+preparation_reservations_expire_on_catalog_restart_test() ->
+    with_catalog(1, fun(Opts) ->
+        indexed(), Id=?F:id(1), Other=?F:id(2),
+        ok=?CATALOG:set_queue(session,[],[Id]),
+        {ok,_}=?CATALOG:prepare(Id,50),
+        stop_catalog(normal),
+        start_catalog(Opts#{autostart=>false}),
+        ?assertMatch({ok,#{id:=Other}},?CATALOG:prepare(Other,90)),
+        ?assertEqual([Other],?CATALOG:cached_ids())
+    end).
+
 rank_and_queue_protect_ready_audio_test() ->
     with_catalog(2, fun(_Opts) ->
         indexed(),

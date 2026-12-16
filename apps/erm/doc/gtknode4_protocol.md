@@ -99,6 +99,17 @@ sets the natural width used when GTK lays out a flow box. Labels can still wrap
 on narrow screens and fill available space on wide screens. Rebuild gtknode4
 to use this hint. Older nodes ignore it and may stack panels sooner.
 
+A `button` accepts `icon_name` for a themed GTK icon, including symbolic names
+such as `media-playback-start-symbolic`. It replaces the visible text label.
+Optional `icon_size` sets the image size in pixels (integer, 1 through 256);
+it requires an icon on that button. A later `label` replaces the icon with text.
+`tooltip` is the pointer/keyboard hint. Set `accessible_label` to the action name
+and `accessible_description` to its explanation; these update GTK accessibility
+properties independently of the visible content. Update these alongside the
+icon when an action changes, such as Play becoming Pause. Native reads support
+`icon_name`, `icon_size`, `label` and `tooltip`. Rebuild and restart gtknode4 before
+using icon buttons; older binaries ignore these icon options.
+
 An `entry` can opt into live updates with `{change_events, true}`. Native user
 edits emit `changed` (canonical gtkgs `change`) with the current text. Updates
 made through config do not emit this event. The option is false by default;
@@ -197,7 +208,8 @@ Canonical keys include:
 
 ```text
 title, label, text, items, add, clear, enabled, shown, focus,
-size, width, height, min_size, tooltip, orientation,
+size, width, height, min_size, tooltip, accessible_label, accessible_description,
+icon_name, icon_size, orientation,
 expand, proportion, border, border_sides, align, selection,
 source_id, latitude, longitude, zoom_level, show_zoom_buttons
 ```

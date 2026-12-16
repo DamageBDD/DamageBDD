@@ -99,7 +99,7 @@ listening_session()->
         receive {mpv_command,F,_}->error({unexpected_startup_command,F});
                 {dj_action,F,_,_}->error({unexpected_startup_action,F})
         after 30->ok end,
-        ?assertEqual("Voice settings",gtkgs:read(dj_voice_settings,label)),
+        ?assertEqual("Voice settings",gtkgs:read(dj_voice_settings,accessible_label)),
         send(Player,dj_voice_settings),
         receive opened_voice_settings -> ok after 1000 -> error(settings_not_opened) end,
         send(Player,play_button),expect_action(toggle,[]),
@@ -123,7 +123,7 @@ listening_session()->
                 source_url=><<"https://example.org/release">>,
                 license=>#{id=><<"CC BY 4.0">>,url=><<"https://creativecommons.org/licenses/by/4.0/">>}}}),
         Player!refresh_playlist,
-        await(fun()->gtkgs:read(dj_mic_button,label)=:="Cancel" end),
+        await(fun()->gtkgs:read(dj_mic_button,accessible_label)=:="Cancel music request" end),
         ?assertEqual("Moonlight",gtkgs:read(now_playing,text)),
         ?assertEqual("Alice",gtkgs:read(dj_artist,text)),
         ?assertEqual(90,gtkgs:read(dj_now,orbit_bpm)),
@@ -144,7 +144,7 @@ listening_session()->
         receive {mpv_command,F2,_}->error({view_changed_playback,F2}) after 20->ok end,
         Player!{mpv,status,#{pause=>false,idle_active=>false,path=><<"/song.flac">>,
             time_pos=>61,duration=>120,volume=>37}},
-        await(fun()->gtkgs:read(play_button,label)=:="Pause" end),
+        await(fun()->gtkgs:read(play_button,accessible_label)=:="Pause" end),
         ?assertEqual("1:01",lists:flatten(gtkgs:read(elapsed_label,text))),
         ?assertEqual(37,gtkgs:read(volume_scale,value))
     after
@@ -153,6 +153,65 @@ listening_session()->
         ets:delete(dj_ui_widgets),
         lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_status,dj_ui_block])
     end.
+icon_controls_and_history_test_() -> {timeout,10,fun icon_controls_and_history/0}.
+icon_controls_and_history() ->
+    ets:new(dj_ui_widgets,[named_table,public,set]),
+    persistent_term:put(dj_ui_owner,self()),
+    persistent_term:put(dj_ui_block,false),
+    persistent_term:put(dj_ui_status,#{phase=>idle,enabled=>false,can_previous=>false}),
+    application:unset_env(erm,erm_mpv_layout),
+    Workers=[begin P=spawn(fun wait/0),true=register(N,P),P end
+             || N <- [gtkgs,gtknode4,erm_mpv_proc]],
+    {ok,Player}=erm_mpv:start_link(),
+    try
+        await(fun()->gtkgs:read(play_button,accessible_label)=:="Play" end),
+        lists:foreach(fun({Button,Icon,Label})->assert_icon(Button,Icon,Label) end,
+            [{dj_voice_settings,"preferences-system-symbolic","Voice settings"},
+             {dj_auto_button,"media-playlist-repeat-symbolic","Enable automatic DJ"},
+             {dj_scene_prev,"pan-start-symbolic","Previous visualization"},
+             {dj_scene_next,"pan-end-symbolic","Next visualization"},
+             {dj_mic_button,"audio-input-microphone-symbolic","Talk"},
+             {previous_button,"media-skip-backward-symbolic","Previous track"},
+             {play_button,"media-playback-start-symbolic","Play"},
+             {next_button,"media-skip-forward-symbolic","Next track"},
+             {dj_request_button,"go-next-symbolic","Send music request"}]),
+        ?assertEqual(false,gtkgs:read(previous_button,enable)),
+        ?assert(gtkgs:read(previous_button,min_width)<gtkgs:read(next_button,min_width)),
+        ?assert(gtkgs:read(previous_button,min_height)<gtkgs:read(play_button,min_height)),
+        Playing=#{pause=>false,idle_active=>false,path=><<"/music/current.flac">>},
+        Player!{mpv,status,Playing},
+        await(fun()->gtkgs:read(play_button,accessible_label)=:="Pause" end),
+        assert_icon(play_button,"media-playback-pause-symbolic","Pause"),
+        Player!{mpv,status,Playing#{pause=>true}},
+        await(fun()->gtkgs:read(play_button,accessible_label)=:="Play" end),
+        assert_icon(play_button,"media-playback-start-symbolic","Play"),
+        lists:foreach(fun(Phase)->
+            persistent_term:put(dj_ui_status,#{phase=>Phase,enabled=>true,can_previous=>true}),
+            Player!refresh_playlist,
+            await(fun()->gtkgs:read(dj_mic_button,accessible_label)=:="Cancel music request" end),
+            assert_icon(dj_mic_button,"process-stop-symbolic","Cancel music request")
+        end,[listening,transcribing]),
+        await(fun()->gtkgs:read(previous_button,enable)=:=true end),
+        assert_icon(dj_auto_button,"media-playlist-repeat-symbolic","Disable automatic DJ"),
+        send(Player,previous_button),expect_action(previous,[]),
+        persistent_term:put(dj_ui_status,#{phase=>idle,enabled=>false,can_previous=>false}),
+        Player!refresh_playlist,
+        await(fun()->gtkgs:read(previous_button,enable)=:=false end),
+        assert_icon(dj_mic_button,"audio-input-microphone-symbolic","Talk"),
+        assert_icon(dj_auto_button,"media-playlist-repeat-symbolic","Enable automatic DJ"),
+        receive {mpv_command,F,_}->error({history_bypassed_dj_session,F}) after 20->ok end
+    after
+        gen_server:stop(Player),stop_workers(Workers),ets:delete(dj_ui_widgets),
+        lists:foreach(fun persistent_term:erase/1,[dj_ui_owner,dj_ui_block,dj_ui_status])
+    end.
+
+assert_icon(Button, Icon, Label) ->
+    ?assertEqual(Icon,gtkgs:read(Button,icon_name)),
+    ?assertEqual(Label,gtkgs:read(Button,accessible_label)),
+    ?assert(lists:member(gtkgs:read(Button,label),[undefined,[],<<>>])),
+    ?assert(string:find(gtkgs:read(Button,tooltip),Label)=/=nomatch),
+    ?assert(length(gtkgs:read(Button,accessible_description))>0).
+
 next_during_submission_test_() -> {timeout,10,fun next_during_submission/0}.
 next_during_submission() ->
     ets:new(dj_ui_widgets,[named_table,public,set]),
@@ -172,10 +231,15 @@ next_during_submission() ->
         _=erm_mpv:status(),
         Request!release,
         Next=expect_action(next,[]),
-        %% A newer request replaces the queued skip while the first skip is submitting.
-        send(Player,next_button),send(Player,dj_request_button),
+        %% Previous also waits asynchronously and repeated taps coalesce.
+        send(Player,previous_button),send(Player,previous_button),
         _=erm_mpv:status(),
         Next!release,
+        Previous=expect_action(previous,[]),
+        %% A newer request replaces queued navigation while Previous is submitting.
+        send(Player,next_button),send(Player,dj_request_button),
+        _=erm_mpv:status(),
+        Previous!release,
         Latest=receive {dj_action,F,Args,P}->?assertEqual({request,[<<"jazz">>]},{F,Args}),P
                after 1000->error(latest_request_lost) end,
         %% Closing drops queued work even if the view reopens before the RPC returns.
@@ -284,7 +348,7 @@ playing_art_and_metadata() ->
         end,[{1280,horizontal,horizontal},{800,horizontal,vertical},{320,vertical,vertical}]),
         Slow!{cover_reply,{ok,<<"stale.jpg">>}},
         Send(Current#{pause=>true}),
-        await(fun()->gtkgs:read(play_button,label)=:="Play" end),
+        await(fun()->gtkgs:read(play_button,accessible_label)=:="Play" end),
         ?assertNot(has_class(play_button,<<"dj-playing">>)),
         ?assertEqual(false,gtkgs:read(dj_now,playing)),
         ?assertEqual(<<"/fixture/second.jpg">>,widget_text(dj_cover,file)),
@@ -297,7 +361,7 @@ playing_art_and_metadata() ->
         ?assertEqual(<<>>,widget_text(dj_cover,file)),
         Missing!{cover_reply,none},
         Send(#{idle_active=>true,pause=>true}),
-        await(fun()->gtkgs:read(play_button,label)=:="Play" end),
+        await(fun()->gtkgs:read(play_button,accessible_label)=:="Play" end),
         ?assertEqual(nomatch,binary:match(widget_text(dj_album,text),<<"Second Album">>)),
         ?assertEqual(false,gtkgs:read(dj_format,show))
     after

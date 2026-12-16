@@ -1,10 +1,11 @@
 -module(erm_dj_session).
--export([status/0,request/1,listen/0,toggle/0,next/0,enable/1]).
+-export([status/0,request/1,listen/0,toggle/0,next/0,previous/0,enable/1]).
 status()->persistent_term:get(dj_ui_status,#{phase=>idle,enabled=>false}).
 request(T)->action(request,[T]).
 listen()->action(listen,[]).
 toggle()->action(toggle,[]).
 next()->action(next,[]).
+previous()->action(previous,[]).
 enable(B)->action(enable,[B]).
 action(F,A)->
     persistent_term:get(dj_ui_owner)!{dj_action,F,A,self()},

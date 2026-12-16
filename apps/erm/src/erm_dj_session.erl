@@ -3,7 +3,7 @@
 -module(erm_dj_session).
 -behaviour(gen_server).
 -export([start/0,start_link/0,start_link/1,child_spec/0,status/0,request/1,
-         listen/0,cancel_listen/0,toggle/0,next/0,enable/1,permit/1]).
+         listen/0,cancel_listen/0,toggle/0,next/0,previous/0,enable/1,permit/1]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 
 child_spec()->#{id=>?MODULE,start=>{?MODULE,start_link,[]},restart=>permanent,
@@ -36,6 +36,7 @@ listen()->call_started(listen).
 cancel_listen()->call(cancel_listen).
 toggle()->call_started(toggle).
 next()->call_started(next).
+previous()->call_started(previous).
 enable(B) when is_boolean(B)->call_started({enable,B});
 enable(_)->{error,invalid_enabled}.
 permit(Ref)->case whereis(?MODULE) of
@@ -54,19 +55,30 @@ init(_)->{stop,invalid_dj_session_options}.
 initial(O)->#{opts=>O,enabled=>false,phase=>idle,
     message=><<"Ask for an artist, genre or tempo.">>,context=>#{},current=>undefined,
     queue=>[],prefetch=>undefined,preparing=>undefined,leased=>undefined,
-    warm=>#{},staged=>undefined,staging=>undefined,stage_error=>undefined,ranked=>false,
+    warm=>#{},staged=>undefined,staging=>undefined,retired=>#{},stage_error=>undefined,ranked=>false,
     rejected=>[],prefetch_error=>undefined,want_next=>false,pending_start=>undefined,skip_pending=>undefined,
-    recent=>[],last_request=><<>>,last_error=>undefined,job=>undefined,planner=>undefined,stage=>idle,
+    recent=>[],unavailable=>[],history=>[],navigation=>undefined,
+    last_request=><<>>,last_error=>undefined,job=>undefined,planner=>undefined,stage=>idle,
     socket=>undefined,entry=>undefined,ended=>#{},paused=>false,manual_pause=>false,eof_pending=>false}.
 
 handle_call(status,_,S)->{reply,public(S),S};
 handle_call({permit,Ref},_,S)->
     Allowed=case S of
         #{job:=#{ref:=Ref,kind:=K}} when K=:=play;K=:=control;K=:=skip -> true;
+        #{staging:=#{ref:=Ref,retiring:=true}} -> false;
         #{staging:=#{ref:=Ref}} -> true;
         _ -> false
     end,
     {reply,Allowed,S};
+handle_call({before_prepare,Ref},From,S=#{job:=#{ref:=Ref,kind:=prepare}=Job}) ->
+    case maps:get(staging,S) of
+        #{retiring:=true,timed_out:=true}->{reply,{error,staging_cleanup_timeout},S};
+        #{retiring:=true}->{noreply,S#{job=>Job#{retire_waiter=>From}}};
+        _->{reply,{ok,maps:get(retired,S)},S}
+    end;
+handle_call({release_retired,Ref,Checked},_,S=#{job:=#{ref:=Ref,kind:=prepare}}) ->
+    Released=release_retired(Checked,S),sync_protection(Released),
+    {reply,ok,Released};
 handle_call({request,Text},_,S)->
     case text(Text) of
         {ok,T}->{reply,ok,plan(T,cancel_job(S))};
@@ -90,6 +102,9 @@ handle_call({enable,true},_,S=#{entry:=Entry,current:=Current}) when Entry=/=und
     {reply,ok,lookahead(maybe_eof(set_phase(playback_phase(S),<<"Auto DJ is on.">>,S#{enabled=>true})))};
 handle_call({enable,true},_,S)->{reply,ok,choose(cancel_job(S))};
 handle_call(next,_,S)->{reply,ok,request_next(S)};
+handle_call(previous,_,S=#{navigation:=#{kind:=previous}})->{reply,ok,S};
+handle_call(previous,_,S=#{history:=[]})->{reply,{error,no_previous_track},S};
+handle_call(previous,_,S)->{reply,ok,request_previous(S)};
 handle_call(toggle,_,S=#{job:=#{kind:=K}}) when K=:=plan;K=:=match;K=:=prepare;K=:=play->
     {reply,ok,control(pause,clear_queue(cancel_job(S)))};
 handle_call(toggle,_,S)->{reply,ok,control(toggle,cancel_job(S))};
@@ -136,6 +151,9 @@ handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=K}}) when K=:=match; K=:
     {noreply,request_failed(timeout,S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=voice}})->
     {noreply,voice_error(timeout,cancel_job(S))};
+handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref,kind:=prepare,pid:=Pid},stage:=fetching})->
+    exit(Pid,kill),
+    {noreply,complete_job({fetch_error,timeout},S)};
 handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref}})->
     {noreply,failed(timeout,cancel_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon,kind:=voice}})->
@@ -151,6 +169,11 @@ handle_info({ahead_result,Slot,Ref,Result,Pid},S) when is_pid(Pid),(Slot=:=stagi
             discard_stale(Slot,Result,S),S
     end,
     Pid!{received,Ref},{noreply,Next};
+handle_info({ahead_timeout,staging,Ref},S=#{staging:=#{ref:=Ref,retiring:=true}=Worker})->
+    %% The IPC call can still return a newly appended ID. Keep its lease and
+    %% correlate that late result, but do not hold the new request forever.
+    TimedOut=S#{staging=>Worker#{timed_out=>true}},
+    {noreply,reply_retire_waiter({error,staging_cleanup_timeout},TimedOut)};
 handle_info({ahead_timeout,Slot,Ref},S) when Slot=:=staging;Slot=:=prefetch ->
     case maps:get(Slot,S) of
         #{ref:=Ref}=Worker ->
@@ -159,6 +182,8 @@ handle_info({ahead_timeout,Slot,Ref},S) when Slot=:=staging;Slot=:=prefetch ->
     end;
 handle_info({accounting_error,Id,Reason},S=#{entry:=Id})->
     {noreply,S#{last_error=>{play_accounting,Reason}}};
+handle_info({retired_checked,Checked},S)->
+    Released=release_retired(Checked,S),sync_protection(Released),{noreply,Released};
 handle_info({stopped,Anchor},S=#{entry:=Anchor,pending_start:=undefined})->
     {noreply,stopped(S)};
 handle_info({skip_timeout,Id},S=#{skip_pending:=Id})->
@@ -175,7 +200,8 @@ handle_info({tcp_error,Socket,_},S=#{socket:=Socket})->
 handle_info({dj_mpv_event,E},S)->{noreply,event(E,S)};
 handle_info(_,S)->{noreply,S}.
 terminate(_,S)->
-    _=clear_queue((cancel_job(S))#{leased=>undefined}),close_observer(S),ok.
+    _=clear_queue((cancel_job(S))#{enabled=>false,leased=>undefined,retired=>#{},staging=>undefined}),
+    close_observer(S),ok.
 code_change(_,S,_)->
     %% Retire a pre-upgrade one-shot download; its result carried no prepared row.
     Upgraded=case maps:get(prefetch,S,undefined) of
@@ -204,10 +230,10 @@ choose(C,S0)->
         {undefined,[]} -> maps:with([source],C);
         _ -> maps:get(context,S)
     end,
-    M=module(match_module,erm_dj_match,S),Recent=maps:get(recent,S),
+    M=module(match_module,erm_dj_match,S),Recent=maps:get(recent,S)++maps:get(unavailable,S),
     Stage=case C of #{source:=ektoplazm}->catalog; _->scanning end,
     launch(match,fun(Ref,Parent) ->
-        Result=recommend(M,C,Recent,max(8,prefetch_limit(S)+1),fun(P)->Parent!{match_phase,Ref,P} end),
+        Result=recommend(M,C,Recent,selection_limit(S),fun(P)->Parent!{match_phase,Ref,P} end),
         {selection,C,Result}
     end,
         match_stage(Stage,S#{context=>Continue,enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false}),
@@ -226,14 +252,11 @@ accept(voice,{ok,T},S)->case text(T) of {ok,Text}->plan(Text,S);_->voice_error(n
 accept(voice,{error,cancelled},S)->idle_after_cancel(S);
 accept(voice,{error,R},S)->voice_error(R,S);
 accept(voice,_,S)->voice_error(voice_failed,S);
-accept(match,{selection,C,{ok,[T|Rest]=Rows}},S) when is_map(T)->
-    Queue=case prefetch_limit(S) of
-        0 -> case lists:any(fun remote/1,Rows) of
-            true -> lists:sublist(Rest,bounded(queue_depth,maps:get(opts,S),3,1,8)-1);
-            false -> []
-        end;
-        Limit -> fresh(Rest,[maps:get(id,T)],Limit)
-    end,
+accept(match,{selection,C,{ok,[T|Rest]}},S) when is_map(T)->
+    %% Ranking is cheap; downloading is not. Keep the bounded ranked backlog
+    %% even with a small/disabled prefetch window, so one unavailable release
+    %% does not discard the remaining matches and strand Next at the same file.
+    Queue=fresh(Rest,[maps:get(id,T)],selection_limit(S)-1),
     prepare_next(T,S#{context=>C,queue=>Queue});
 accept(match,{selection,_,{ok,[]}},S)->request_failed(no_matching_music,S);
 accept(match,{selection,C,{error,{no_matching_tracks,_}=R}},S=#{context:=Mix}) when C=/=Mix ->
@@ -249,18 +272,23 @@ accept(match,{selection,_,{error,R}},S)->request_failed(R,S);
 accept(match,{error,R},S)->request_failed(R,S);
 accept(match,_,S)->request_failed(invalid_recommendation,S);
 accept(prepare,{ok,T},S)->
-    case connect_observer(S) of
+    Prepared=S#{preparing=>T},sync_protection(Prepared),
+    case connect_observer(Prepared) of
         {ok,S1}->play(T,S1);
-        {error,R,S1}->failed({player_events,R},S1)
+        {error,R,S1}->preparation_failed({player_events,R},S1)
     end;
+accept(prepare,{fetch_error,R},S=#{navigation:=#{kind:=previous}})->
+    previous_failed({catalog_fetch,R},reject_preparing(S));
 accept(prepare,{fetch_error,R},S=#{queue:=[Next|Rest]})->
-    prepare_next(Next,S#{queue=>Rest,last_error=>R});
-accept(prepare,{fetch_error,R},S)->failed({catalog_fetch,R},S);
-accept(prepare,{{error,R},_},S)->failed(R,S);
-accept(prepare,_,S)->failed(player_unavailable,S);
+    prepare_next(Next,(reject_preparing(S))#{queue=>Rest,last_error=>R});
+accept(prepare,{fetch_error,R},S)->failed({catalog_fetch,R},reject_preparing(S));
+accept(prepare,{setup_error,R},S)->preparation_failed(R,S);
+accept(prepare,{{error,R},_},S)->preparation_failed(R,S);
+accept(prepare,_,S)->preparation_failed(player_unavailable,S);
 accept(play,{ok,T,Entry},S)->
     Id=maps:get(id,T),Recent=lists:sublist([Id|lists:delete(Id,maps:get(recent,S))],40),
-    Loaded=S#{current=>T,entry=>Entry,recent=>Recent,leased=>T,preparing=>undefined,
+    Loaded=(remember_played(T,S))#{current=>T,entry=>Entry,recent=>Recent,leased=>T,preparing=>undefined,retired=>#{},
+              pending_start=>undefined,skip_pending=>undefined,want_next=>false,
               paused=>false,manual_pause=>false,eof_pending=>false,last_error=>undefined,ranked=>false,rejected=>[],prefetch_error=>undefined},
     sync_protection(Loaded),
     S1=set_phase(playing,<<"Playing your mix.">>,Loaded),
@@ -291,6 +319,61 @@ request_next(S=#{want_next:=manual})->S;
 request_next(S=#{skip_pending:=Id}) when Id=/=undefined->S;
 request_next(S)->demand(manual,cancel_job(S)).
 
+request_previous(S0=#{history:=[Previous|Rest]}) ->
+    %% A request in progress may already have removed its candidate from the
+    %% queue. Preserve it behind the recording being left, but commit history
+    %% only once MPV confirms that the previous recording actually started.
+    Upcoming=upcoming(S0),Current=maps:get(current,S0),
+    NextQueue=case Current of
+        #{id:=_}->fresh([history_track(Current)|Upcoming],[],selection_limit(S0));
+        _->Upcoming
+    end,
+    S=hold_queue(cancel_job(S0)),
+    Navigation=#{kind=>previous,target=>maps:get(id,Previous),history=>Rest,
+                 next_queue=>NextQueue,resume_queue=>Upcoming,enabled=>maps:get(enabled,S0)},
+    prepare_next(Previous,S#{queue=>[],navigation=>Navigation,enabled=>true,
+                            last_error=>undefined,manual_pause=>false,eof_pending=>false}).
+
+upcoming(#{navigation:=#{kind:=previous,resume_queue:=Queue}})->Queue;
+upcoming(S)->
+    Queue=maps:get(queue,S),
+    case maps:get(preparing,S) of
+        #{id:=_}=Preparing->fresh([history_track(Preparing)|Queue],[],selection_limit(S));
+        _->Queue
+    end.
+
+remember_played(#{id:=Id},S=#{navigation:=#{kind:=previous,target:=Id,history:=History,next_queue:=Queue}})->
+    S#{history=>History,queue=>Queue,navigation=>undefined};
+remember_played(#{id:=Id},S=#{current:=#{id:=OldId}=Old,history:=History}) when Id=/=OldId ->
+    S#{history=>lists:sublist([history_track(Old)|History],40),navigation=>undefined};
+remember_played(_,S)->S#{navigation=>undefined}.
+
+%% A historic managed path is only a hint. Preparing it must revalidate its
+%% catalog revision and cache contents before it becomes a playback lease.
+history_track(#{source:=ektoplazm_catalog}=T)->maps:remove(media,T);
+history_track(T)->T.
+
+reject_preparing(S=#{preparing:=#{id:=Id}})->reject_candidate(Id,S);
+reject_preparing(S)->S.
+
+%% Retain failed choices across an exhausted batch. A later explicit Next
+%% can try untried matches instead of restarting the same eight downloads.
+%% Matching may still reuse these IDs when the catalog has no fresh choices.
+reject_candidate(Id,S)->
+    S#{unavailable=>lists:sublist([Id|lists:delete(Id,maps:get(unavailable,S))],128)}.
+
+previous_failed(Reason,S=#{navigation:=#{resume_queue:=Queue,enabled:=Enabled}})->
+    Next=S#{queue=>remaining_queue(Queue,S),navigation=>undefined,preparing=>undefined,
+            enabled=>Enabled,last_error=>Reason},
+    sync_protection(Next),
+    maybe_eof(lookahead(set_phase(error,error_message(Reason),Next))).
+
+preparation_failed(Reason,S=#{navigation:=#{kind:=previous}})->previous_failed(Reason,S);
+preparation_failed(Reason,S)->failed(Reason,S).
+
+remaining_queue([#{id:=Id}|Rest],#{current:=#{id:=Id}})->Rest;
+remaining_queue(Queue,_)->Queue.
+
 %% Keep a head download alive if EOF or Next arrives midway through it.
 %% Its result becomes foreground playback; it never starts a second download.
 demand(eof,S=#{enabled:=true,entry:=Entry,staged:=undefined}) when Entry=/=undefined ->
@@ -315,15 +398,18 @@ fulfill(S=#{staged:=#{entry:=Id},entry:=Anchor,want_next:=Why}) ->
         end
     end,S#{want_next=>false,manual_pause=>false,eof_pending=>false},12000),
     mark_skip(Next);
-fulfill(S=#{staging:=Staging}) when is_map(Staging)->S;
+fulfill(S=#{staging:=#{track:=Track}})->
+    working(loading_player,track_message(<<"Loading the next track">>,Track),S);
 fulfill(S=#{queue:=[#{id:=Id}|Rest],warm:=Warm}) when is_map_key(Id,Warm) ->
     Prepared=maps:get(Id,Warm),Why=maps:get(want_next,S),
     Foreground=S#{queue=>Rest,warm=>maps:remove(Id,Warm),staged=>undefined,stage_error=>undefined,
                   want_next=>false,preparing=>Prepared,manual_pause=>false,eof_pending=>false},
     sync_protection(Foreground),
     advanced(Why,accept(prepare,{ok,Prepared},Foreground));
-fulfill(S=#{prefetch:=#{kind:=ranking}})->S;
-fulfill(S=#{queue:=[#{id:=Id}|_],prefetch:=#{track:=#{id:=Id}}})->S;
+fulfill(S=#{prefetch:=#{kind:=ranking}})->
+    working(matching,<<"Finding the next track…"/utf8>>,S);
+fulfill(S=#{queue:=[#{id:=Id}|_],prefetch:=#{track:=#{id:=Id}=Track}})->
+    working(fetching,track_message(<<"Preparing the next track">>,Track),S);
 fulfill(S)->
     Why=maps:get(want_next,S),
     Anchor=case Why of manual->maps:get(entry,S);eof->undefined end,
@@ -340,20 +426,31 @@ advance(S=#{queue:=[Next|Rest]}) ->
 advance(S) -> choose(S).
 
 prepare_next(T,S0) ->
-    S=S0#{preparing=>T},
+    S=S0#{preparing=>history_track(T)},
     sync_protection(S),
     Player=module(player_module,erm_mpv_proc,S),
     Matcher=module(match_module,erm_dj_match,S),
     {Stage,Message,Timeout}=case remote(T) of
         true->{fetching,track_message(<<"Preparing Ektoplazm audio">>,T),240000};
-        false->{preparing,track_message(<<"Preparing playback">>,T),12000}
+        false->{preparing,track_message(<<"Preparing playback">>,T),30000}
     end,
     launch(prepare,fun(Ref,Parent) ->
-        case prepare_track(T,Matcher) of
-            {ok,Prepared}->Parent!{player_start,Ref},{Player:ensure_started(),Prepared};
-            {error,Reason}->{fetch_error,Reason}
+        case prepare_after_retirement(Player,Parent,Ref) of
+            ok->case prepare_track(T,Matcher) of
+                {ok,Prepared}->Parent!{player_start,Ref},{Player:ensure_started(),Prepared};
+                {error,Reason}->{fetch_error,Reason}
+            end;
+            {error,Reason}->{setup_error,Reason}
         end
     end,working(Stage,Message,S),Timeout).
+
+prepare_after_retirement(Player,Parent,Ref) ->
+    case gen_server:call(Parent,{before_prepare,Ref},20000) of
+        {ok,Retired}->
+            Checked=check_retired(Player,Retired),
+            gen_server:call(Parent,{release_retired,Ref,Checked},5000);
+        Error->Error
+    end.
 
 prepare_track(#{source:=ektoplazm_catalog}=T,Matcher) -> Matcher:prepare(T);
 prepare_track(T,_) -> {ok,T}.
@@ -361,6 +458,8 @@ prepare_track(T,_) -> {ok,T}.
 prefetch_limit(#{opts:=O}) ->
     Legacy=bounded(queue_depth,O,3,1,8)-1,
     bounded(prefetch_limit,O,Legacy,0,8).
+
+selection_limit(S)->max(8,prefetch_limit(S)+1).
 
 %% The queue preserves recommendation order. Only its head can be appended
 %% to MPV. Further entries may download serially while that append is pending.
@@ -413,7 +512,7 @@ fill_window(Limit,S=#{queue:=Queue,warm:=Warm,ranked:=Ranked}) ->
             start_ahead(prefetch,preparing,T,fun(_)->prepare_track(T,M) end,240000,S);
         [] when length(Queue)<Limit,not Ranked ->
             C=maps:get(context,S),
-            Recent=maps:get(recent,S)++[maps:get(id,T) || T<-Queue]++maps:get(rejected,S),
+            Recent=maps:get(recent,S)++[maps:get(id,T) || T<-Queue]++maps:get(rejected,S)++maps:get(unavailable,S),
             start_ahead(prefetch,ranking,undefined,fun(_)->recommend(M,C,Recent,max(8,Limit+1),fun(_)->ok end) end,
                         bounded(match_timeout_ms,maps:get(opts,S),120000,1000,300000),S#{ranked=>true});
         [] -> S
@@ -461,14 +560,30 @@ ahead_result(#{kind:=ranking},{ok,Rows},S=#{queue:=Q,current:=#{id:=Current}}) w
     Next=S#{queue=>Q++Added,ranked=>Added=:=[]},lookahead(Next);
 ahead_result(#{kind:=ranking},_,S)->lookahead(S);
 ahead_result(#{kind:=preparing,track:=#{id:=Id}},{ok,#{id:=Id}=Prepared},S=#{warm:=Warm}) ->
-    lookahead(S#{warm=>Warm#{Id=>Prepared}});
+    Ready=S#{warm=>Warm#{Id=>Prepared}},
+    %% The prepared file is about to be handed to MPV. Promote the reservation
+    %% even when the prefetch window is full and fill_window starts no worker.
+    sync_protection(Ready),lookahead(Ready);
 ahead_result(#{kind:=preparing,track:=#{id:=Id}},Failure,S=#{queue:=Q,rejected:=Bad}) ->
     Rejected=[Id|Bad],
     Queue=case length(Rejected)>=max(2,prefetch_limit(S)) andalso maps:get(want_next,S)=:=false of
         true->Q;
         false->[T || T<-Q,maps:get(id,T)=/=Id]
     end,
-    Next=S#{queue=>Queue,rejected=>Rejected,prefetch_error=>failure_reason(Failure)},sync_protection(Next),lookahead(Next);
+    Next=(reject_candidate(Id,S))#{queue=>Queue,rejected=>Rejected,prefetch_error=>failure_reason(Failure)},
+    sync_protection(Next),lookahead(Next);
+ahead_result(#{kind:=staging,retiring:=true},{ok,T,Id},S=#{pending_start:=Started})->
+    Retired=retire_stage(Id,T,S),
+    Next=case Started of
+        {Id,loaded}->adopt_retired(Id,Retired);
+        {Id,opening}->Retired;
+        undefined->Retired;
+        _->foreign_start(Retired)
+    end,
+    sync_protection(Next),reply_retire_waiter({ok,maps:get(retired,Next)},Next);
+ahead_result(#{kind:=staging,retiring:=true},_,S=#{pending_start:=undefined})->
+    sync_protection(S),reply_retire_waiter({ok,maps:get(retired,S)},S);
+ahead_result(#{kind:=staging,retiring:=true},_,S)->foreign_start(S);
 ahead_result(#{kind:=staging},{ok,T,Id},S=#{pending_start:=Started}) ->
     Next=S#{staged=>#{entry=>Id,track=>T}},
     case Started of
@@ -514,7 +629,7 @@ adopt_stage(S=#{entry:=Old,staged:=#{entry:=Id,track:=T},queue:=[_|Rest],warm:=W
     TrackId=maps:get(id,T),
     Recent=lists:sublist([TrackId|lists:delete(TrackId,maps:get(recent,S))],40),
     discard(Old,maps:get(current,S),S),
-    Next=S#{current=>T,entry=>Id,leased=>T,queue=>Rest,staged=>undefined,
+    Next=(remember_played(T,S))#{current=>T,entry=>Id,leased=>T,queue=>Rest,staged=>undefined,retired=>#{},
             warm=>maps:remove(TrackId,Warm),ranked=>false,rejected=>[],prefetch_error=>undefined,stage_error=>undefined,
             pending_start=>undefined,skip_pending=>undefined,want_next=>false,manual_pause=>false,paused=>false,eof_pending=>false,
             recent=>Recent,last_error=>undefined},
@@ -525,7 +640,18 @@ adopt_stage(S=#{entry:=Old,staged:=#{entry:=Id,track:=T},queue:=[_|Rest],warm:=W
         _->lookahead(set_phase(playing,<<"Playing your mix.">>,Next))
     end.
 
-foreign_start(S)->failed(playback_changed,(cancel_job(S))#{entry=>undefined,leased=>undefined}).
+adopt_retired(Id,S=#{retired:=Retired}) ->
+    %% An owned append can start just before a new selection removes it.
+    %% Reflect the audio MPV really opened without cancelling that selection
+    %% or replacing the history/forward queue captured by Previous.
+    #{track:=T}=maps:get(Id,Retired),Navigation=maps:get(navigation,S),
+    Progress=maps:with([phase,stage,message],S),
+    Adopted=adopt_stage(S#{staged=>#{entry=>Id,track=>T},
+                          queue=>[T|maps:get(queue,S)],navigation=>undefined}),
+    Next=(maps:merge(Adopted,Progress))#{navigation=>Navigation},
+    sync_protection(Next),Next.
+
+foreign_start(S)->failed(playback_changed,(cancel_job(S))#{entry=>undefined,leased=>undefined,retired=>#{}}).
 
 discard_stale(staging,{ok,T,Id},S)->discard(Id,T,S);
 discard_stale(_,_,_)->ok.
@@ -537,6 +663,57 @@ discard_next(Player,Id,Path) ->
     try Player:command(discard_next,[Id,Path],3000)
     catch _:_ -> ok
     end.
+
+retire_stage(Id,T,S) ->
+    Token=make_ref(),Entry=#{track=>T,token=>Token,protected=>true},
+    Retired=(maps:get(retired,S))#{Id=>Entry},
+    Player=module(player_module,erm_mpv_proc,S),Parent=self(),
+    %% Most canceled appends are still queued. Confirm their removal and
+    %% release the cache pin even if the new intent/selection later fails.
+    spawn(fun()->Parent!{retired_checked,check_retired(Player,#{Id=>Entry})} end),
+    S#{retired=>Retired}.
+
+check_retired(Player,Retired) ->
+    [begin
+        _=discard_next(Player,Id,Path),
+        Check=try Player:command(get_property,[<<"playlist">>],3000) of
+            {ok,Rows} when is_list(Rows)->
+                Active=[maps:get(<<"id">>,Row,undefined) || Row<-Rows,is_map(Row),
+                        maps:get(<<"current">>,Row,false) orelse maps:get(<<"playing">>,Row,false)],
+                case [Row || #{<<"id">>:=RowId}=Row<-Rows,RowId=:=Id] of
+                    []->absent;
+                    [_|_]->case lists:member(Id,Active) of true->{active,Active};false->retained end
+                end;
+            _->retained
+        catch _:_ ->retained end,
+        {Id,Token,Check}
+    end || {Id,#{token:=Token,track:=#{path:=Path},protected:=true}}<-maps:to_list(Retired)].
+
+release_retired(Checked,S) ->
+    lists:foldl(fun
+        ({Id,Token,Result},Acc=#{retired:=Retired})->
+            case maps:get(Id,Retired,undefined) of
+                #{token:=Token}=Entry when Result=:=absent ->
+                    Acc#{retired=>Retired#{Id=>Entry#{protected=>false}}};
+                #{token:=Token} ->
+                    case Result of
+                        {active,Active}->
+                            %% The owned successor is now MPV's current row.
+                            %% Its old anchor no longer needs a playback pin,
+                            %% even if file-loaded is still in the observer's mailbox.
+                            case lists:member(maps:get(entry,Acc),Active) of
+                                true->Acc;
+                                false->Acc#{leased=>undefined}
+                            end;
+                        _->Acc
+                    end;
+                _->Acc
+            end
+    end,S,Checked).
+
+reply_retire_waiter(Reply,S=#{job:=#{retire_waiter:=From}=Job})->
+    gen_server:reply(From,Reply),S#{job=>maps:remove(retire_waiter,Job)};
+reply_retire_waiter(_,S)->S.
 
 cancel_ahead(Slot,S)->
     case maps:get(Slot,S) of
@@ -552,10 +729,23 @@ cancel_ahead(Slot,S)->
 clear_queue(S) -> hold_queue(S#{queue=>[]}).
 
 hold_queue(S) ->
-    case maps:get(staged,S) of #{entry:=Id,track:=T}->discard(Id,T,S);undefined->ok end,
-    Clean=(cancel_ahead(staging,cancel_ahead(prefetch,S)))#{staged=>undefined,warm=>#{},
+    S1=case maps:get(staged,S) of
+        #{entry:=Id,track:=T}->
+            %% This owned append may already have won the EOF race. Keep its
+            %% identity and file protected until the replacement is confirmed.
+            case maps:get(enabled,S) of
+                true->retire_stage(Id,T,S);
+                false->discard(Id,T,S),S
+            end;
+        undefined->S
+    end,
+    Staging=case maps:get(staging,S1) of
+        Worker when is_map(Worker)->Worker#{retiring=>true};
+        undefined->undefined
+    end,
+    Clean=(cancel_ahead(prefetch,S1))#{staged=>undefined,staging=>Staging,warm=>#{},
         ranked=>false,rejected=>[],prefetch_error=>undefined,stage_error=>undefined,preparing=>undefined,
-        pending_start=>undefined,skip_pending=>undefined,want_next=>false},
+        skip_pending=>undefined,want_next=>false,navigation=>undefined},
     sync_protection(Clean),
     Clean.
 
@@ -570,8 +760,16 @@ sync_protection(S,New) ->
                 #{kind:=preparing,track:=T}->[T];
                 _->[]
             end,
-            Rows=[maps:get(leased,S),maps:get(preparing,S)|maps:values(maps:get(warm,S))]++Active++New,
-            erm_dj_catalog:set_queue([Id || #{source:=ektoplazm_catalog,id:=Id} <- Rows])
+            Preparing=maps:get(preparing,S),
+            Ready=case Preparing of #{media:=_}->[Preparing];_->[] end,
+            Reserved=case Preparing of #{media:=_}->[];_->[Preparing] end,
+            Retired=[T || #{track:=T,protected:=true}<-maps:values(maps:get(retired,S))],
+            Retiring=case maps:get(staging,S) of #{retiring:=true,track:=T1}->[T1];_->[] end,
+            Protected=[maps:get(leased,S)|Ready++maps:values(maps:get(warm,S))++Retired++Retiring],
+            Pending=Reserved++Active++New,
+            erm_dj_catalog:set_queue(session,
+                [Id || #{source:=ektoplazm_catalog,id:=Id} <- Protected],
+                [Id || #{source:=ektoplazm_catalog,id:=Id} <- Pending])
     end.
 
 remote(#{source:=ektoplazm_catalog}) -> true;
@@ -643,7 +841,7 @@ control_reply({ok,_},A,S)->{ok,A,S};
 control_reply({error,_}=E,_,_)->E;
 control_reply(_,_,_)->{error,player_unavailable}.
 accept_control(choose,_,S)->choose(S);
-accept_control(stop,_,S)->set_phase(idle,<<"Stopped.">>,clear_queue(S#{enabled=>false,entry=>undefined,leased=>undefined,paused=>false}));
+accept_control(stop,_,S)->set_phase(idle,<<"Stopped.">>,clear_queue(S#{enabled=>false,entry=>undefined,leased=>undefined,paused=>false,retired=>#{}}));
 accept_control(pause,_,S)->set_phase(paused,<<"Paused.">>,S#{paused=>true,manual_pause=>true});
 accept_control(play,_,S)->set_phase(playing,<<"Playing.">>,S#{paused=>false,manual_pause=>false});
 accept_control({volume,_},_,S)->set_phase(playback_phase(S),<<"Volume updated.">>,S).
@@ -671,9 +869,13 @@ connect_observer(S)->
 close_observer(#{socket:=undefined})->ok;
 close_observer(#{socket:=Socket})->gen_tcp:close(Socket).
 observer_lost(S)->
-    failed(player_disconnected,(cancel_job(S))#{socket=>undefined,entry=>undefined,leased=>undefined,ended=>#{}}).
+    failed(player_disconnected,(cancel_job(S))#{socket=>undefined,entry=>undefined,leased=>undefined,ended=>#{},retired=>#{}}).
 event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},S=#{entry:=Id})->S;
 event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},S=#{staged:=#{entry:=Id}})->
+    S#{pending_start=>{Id,opening}};
+event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},
+      S=#{retired:=Retired,job:=#{kind:=K}})
+  when is_map_key(Id,Retired),(K=:=plan orelse K=:=match orelse K=:=prepare orelse K=:=play)->
     S#{pending_start=>{Id,opening}};
 event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},S=#{staging:=Worker}) when is_map(Worker)->
     S#{pending_start=>{Id,opening}};
@@ -683,6 +885,9 @@ event(#{<<"event">>:=<<"start-file">>},S=#{enabled:=true,entry:=Entry}) when Ent
 %% on this same ordered observer stream.
 event(#{<<"event">>:=<<"file-loaded">>},S=#{pending_start:={Id,opening},staged:=#{entry:=Id}})->
     adopt_stage(S);
+event(#{<<"event">>:=<<"file-loaded">>},S=#{pending_start:={Id,opening},retired:=Retired})
+  when is_map_key(Id,Retired)->
+    adopt_retired(Id,S);
 event(#{<<"event">>:=<<"file-loaded">>},S=#{pending_start:={Id,opening}})->
     S#{pending_start=>{Id,loaded}};
 event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id},S=#{pending_start:={Id,opening}})->
@@ -728,16 +933,26 @@ event(#{<<"event">>:=<<"property-change">>,<<"name">>:=<<"pause">>,<<"data">>:=B
 event(_,S)->S.
 
 stopped(S)->set_phase(idle,<<"Playback stopped. Auto DJ is off.">>,
-    clear_queue((cancel_job(S))#{entry=>undefined,leased=>undefined,enabled=>false})).
+    clear_queue((cancel_job(S))#{entry=>undefined,leased=>undefined,enabled=>false,retired=>#{}})).
 
 %% --keep-open=yes pauses at the last sample instead of emitting end-file.
 %% Confirm both the entry identity and eof-reached through the MPV owner before
 %% advancing; an arbitrary idle/paused status is never an autoplay signal.
-maybe_eof(S=#{enabled:=true,manual_pause:=false,eof_pending:=true,job:=undefined,entry:=Id})
-  when Id=/=undefined->
+maybe_eof(S=#{enabled:=true,manual_pause:=false,job:=undefined,entry:=Id,want_next:=false})
+  when Id=/=undefined ->
+    %% end-file can arrive while a voice or control worker is busy. Its exact
+    %% entry ID is already authenticated by the observer; after the worker
+    %% completes there may no longer be a current MPV row to probe.
+    case maps:find(Id,maps:get(ended,S)) of
+        {ok,#{<<"reason">>:=<<"eof">>}} when map_get(staged,S)=:=undefined->demand(eof,S);
+        _->probe_pending_eof(S)
+    end;
+maybe_eof(S)->S.
+
+probe_pending_eof(S=#{eof_pending:=true,entry:=Id}) ->
     Player=module(player_module,erm_mpv_proc,S),
     launch(eof_probe,fun(_,_) -> owned_eof(Player,Id,3000) end,S,10000);
-maybe_eof(S)->S.
+probe_pending_eof(S)->S.
 
 owned_eof(Player,Id,Timeout)->
     case Player:command(get_property,[<<"playlist">>],Timeout) of
@@ -794,10 +1009,11 @@ complete_job(Result,S=#{job:=#{kind:=Kind}=Job})->
     Next=accept(Kind,Result,finish_job(S)),
     %% Matching and preparation may hand off to another worker. Confirmation
     %% of playback finishes the skip even if that entry immediately emits EOF.
-    case Job of
+    Continued=case Job of
         #{manual_skip:=true} when Kind=:=match; Kind=:=prepare -> mark_skip(Next);
         _ -> Next
-    end.
+    end,
+    maybe_eof(Continued).
 
 finish_job(S=#{job:=undefined})->S;
 finish_job(S=#{job:=J})->
@@ -826,6 +1042,8 @@ match_stage(catalog,S)->working(catalog,<<"Checking the Ektoplazm catalog…"/ut
 match_stage(matching,S)->working(matching,<<"Ranking matching tracks…"/utf8>>,S).
 %% A failed recording never replaced the playing mix. Keep its queue and Auto state.
 voice_error(R,S)->maybe_eof(set_phase(error,error_message(R),S#{last_error=>R})).
+failed(R,S=#{navigation:=#{resume_queue:=Queue}})->
+    request_failed(R,S#{queue=>remaining_queue(Queue,S),navigation=>undefined});
 failed(R,S)->request_failed(R,S#{queue=>[]}).
 request_failed(R,S)->set_phase(error,error_message(R),hold_queue((cancel_job(S))#{enabled=>false,last_error=>R})).
 error_message({empty_library,#{request:=#{source:=ektoplazm}}})->
@@ -912,9 +1130,36 @@ error_message({catalog_fetch,insufficient_free_space})->
     <<"The playback disk has too little free space for this recording.">>;
 error_message({catalog_fetch,{ipfs_rpc,_}})->
     <<"The DJ could not reach Kubo to prepare the recording. Check the configured IPFS API.">>;
+error_message({catalog_fetch,{http_status,Status}}) when is_integer(Status)->
+    unicode:characters_to_binary(io_lib:format(
+        "The recording download returned HTTP ~B. Try Next or check the catalog source.",[Status]));
+error_message({catalog_fetch,timeout})->
+    <<"The recording download timed out. Try Next or check the catalog connection.">>;
+error_message({catalog_fetch,{connect,_}})->
+    <<"Could not connect to the recording download server. Check the catalog connection.">>;
+error_message({catalog_fetch,{transport,_}})->
+    <<"The recording download connection failed. Check the catalog connection and try Next.">>;
+error_message({catalog_fetch,archive_track_not_found})->
+    <<"The selected track was not found in the downloaded album. Try Next.">>;
+error_message({catalog_fetch,ambiguous_archive_track})->
+    <<"The downloaded album has ambiguous track names. Try Next or check the catalog entry.">>;
+error_message({catalog_fetch,audio_too_large})->
+    <<"This recording exceeds the configured audio size limit. Try Next or raise that limit.">>;
+error_message({catalog_fetch,archive_too_large})->
+    <<"This album exceeds the configured archive size limit. Try Next or raise that limit.">>;
+error_message({catalog_fetch,body_too_large})->
+    <<"The recording download exceeds the configured download size limit. Try Next or raise that limit.">>;
+error_message({catalog_fetch,size_limit_exceeded})->
+    <<"The recording download exceeds the configured download size limit. Try Next or raise that limit.">>;
+error_message({catalog_fetch,protected_cache_changed})->
+    <<"The cached recording changed while it was in use. Try Next after that recording finishes.">>;
+error_message({catalog_fetch,{cleanup_pending,_}})->
+    <<"The audio cache has unfinished cleanup. Check catalog status, then try Next again.">>;
 error_message({catalog_fetch,_})-><<"The catalog audio could not be prepared. Check DJ catalog status for the download or quota error.">>;
 error_message(player_unavailable)-><<"MPV is unavailable. Check the player service and try Play again.">>;
 error_message(playback_not_confirmed)-><<"MPV did not confirm the selected track. Check player status.">>;
+error_message(staging_cleanup_timeout)->
+    <<"MPV did not finish updating the next-track queue. Check player status, then try again.">>;
 error_message(player_disconnected)-><<"Player disconnected. Press play to reconnect.">>;
 error_message(playback_changed)-><<"Playback changed outside the DJ. Auto DJ is off.">>;
 error_message({player_events,_})-><<"Could not connect to the player. Please try again.">>;
@@ -966,7 +1211,7 @@ library_message(Kind,D)->
             "No tracks match. ~p audio tracks available; ~p have genre tags and ~p have BPM tags.",
             [maps:get(audio_tracks,D,0),maps:get(genre_tagged,D,0),maps:get(bpm_tagged,D,0)]))
     end.
-idle_after_cancel(S)->set_phase(playback_phase(S),<<"Voice request cancelled.">>,S).
+idle_after_cancel(S)->maybe_eof(set_phase(playback_phase(S),<<"Voice request cancelled.">>,S)).
 playback_phase(#{paused:=true})->paused;
 playback_phase(#{current:=T}) when is_map(T)->playing;
 playback_phase(_)->idle.
@@ -984,6 +1229,7 @@ public(S)->
       preparing=>Preparing,message=>maps:get(message,S),enabled=>maps:get(enabled,S),
       active=>maps:get(enabled,S),busy=>maps:get(job,S)=/=undefined orelse maps:get(want_next,S)=/=false orelse maps:get(skip_pending,S)=/=undefined,
       prefetch=>ahead_status(S),
+      can_previous=>maps:get(history,S)=/=[],
       current=>maps:get(current,S),context=>maps:get(context,S),
       queue=>[maps:with([id,title,artist,tags,score,source],T) || T<-maps:get(queue,S)],
       last_request=>maps:get(last_request,S),last_error=>maps:get(last_error,S),

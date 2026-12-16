@@ -28,6 +28,79 @@ catalog_to_autonomous_playback_test() ->
         ok=erm_dj:rate(Goa,2)
     end).
 
+corrupt_next_track_is_repaired_without_interrupting_current_test_() ->
+    [{lists:concat(["repair cached next with prefetch_limit ",Limit]),
+      fun()->repair_cached_next(Limit) end} || Limit<-[0,1]].
+
+repair_cached_next(Limit) ->
+    with_catalog(fun(_) ->
+        {ok,[#{id:=First},#{id:=Second}|_]}=
+            erm_dj_match:recommend(#{source=>ektoplazm},[],3),
+        {ok,_}=erm_dj_catalog:prepare(First,90),
+        {ok,Old}=erm_dj_catalog:prepare(Second,80),
+        ok=file:write_file(maps:get(local_path,Old),<<"damaged next-track audio">>),
+        ?F:toggle(hold_fetch,true),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>Limit}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        ?assertMatch(#{current:=#{id:=First}},erm_dj_session:status()),
+        case Limit of
+            0 -> ok;
+            _ -> until(fun()->?F:count({fetch,Second})=:=2 end)
+        end,
+        ok=erm_dj_session:next(),
+        until(fun()->?F:count({fetch,Second})=:=2 end),
+        %% Next promotes the existing preparation; repeated clicks neither
+        %% abandon it nor stop the old recording while repair is in flight.
+        ok=erm_dj_session:next(),
+        ?assertMatch(#{current:=#{id:=First}},erm_dj_session:status()),
+        ?assertEqual(1,ets:lookup_element(dj_playback_fixture,count,2)),
+        ?F:toggle(hold_fetch,false),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=Second}}->true; _->false end end),
+        ?assertEqual(2,?F:count({fetch,Second})),
+        ?assertEqual(2,ets:lookup_element(dj_playback_fixture,count,2)),
+        ?assertEqual(ok,erm_dj_media:verify_track(Old))
+    end).
+
+staged_prefetch_promotes_reservation_to_playback_protection_test() ->
+    with_catalog(fun(_) ->
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>1}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->case erm_dj_session:status() of
+            #{prefetch:=#{ready:=1,staged:=#{id:=_}}}->true; _->false end end),
+        #{prefetch:=#{staged:=#{id:=Next}}}=erm_dj_session:status(),
+        {ok,T}=erm_dj_catalog:cached_track(Next),
+        %% Another caller must not replace bytes already handed to MPV, even
+        %% when this is the last/full prefetch slot and no later fetch starts.
+        Broken = <<"damaged staged audio">>,
+        ok=file:write_file(maps:get(local_path,T),Broken),
+        ?assertEqual({error,protected_cache_changed},erm_dj_catalog:prepare(Next,90)),
+        ?assertEqual({ok,Broken},file:read_file(maps:get(local_path,T))),
+        ?assertEqual(1,?F:count({fetch,Next})),
+        ?assertEqual(0,?F:count({drop,Next}))
+    end).
+
+previous_releases_discarded_successor_with_a_two_track_quota_test() ->
+    Quota=2*erm_dj_ipfs:charge(byte_size(?F:audio())),
+    with_catalog(#{quota_bytes=>Quota},fun(_) ->
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>1}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,prefetch:=#{staged:=#{id:=_}}}->true; _->false end end),
+        #{current:=#{id:=First},queue:=[#{id:=Second},#{id:=Third}|_]}=erm_dj_session:status(),
+        ok=erm_dj_session:next(),
+        until(fun()->case erm_dj_session:status() of
+            #{current:=#{id:=Second},prefetch:=#{staged:=#{id:=Third}}}->true; _->false end end),
+        ?assertEqual(lists:sort([Second,Third]),lists:sort(erm_dj_catalog:cached_ids())),
+        ok=erm_dj_session:previous(),
+        until(fun()->case erm_dj_session:status() of
+            #{phase:=playing,current:=#{id:=First}}->true; _->false end end),
+        ?assertEqual(2,?F:count({fetch,First})),
+        ?assertEqual(lists:sort([First,Second]),lists:sort(erm_dj_catalog:cached_ids())),
+        ?assertMatch(#{charged_bytes:=Quota,quota_bytes:=Quota},erm_dj_catalog:status())
+    end).
+
 zero_prefetch_keeps_future_tracks_metadata_only_test() ->
     with_catalog(fun(_) ->
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>0}),

@@ -42,7 +42,8 @@
 ]).
 
 -ifdef(TEST).
--export([direct_mpv_call/3, cached_audio_command/2, encode_mpv_named_command/2, socket_status/2]).
+-export([direct_mpv_call/3, cached_audio_command/2, encode_mpv_named_command/2,
+         socket_status/2, playlist_socket_call/3]).
 -endif.
 
 -define(DEFAULT_IPC_PATH, "/tmp/mpv.sock").
@@ -700,30 +701,13 @@ direct_mpv_call(load_cached_audio, [File, Format], Path) ->
 direct_mpv_call(stage_file, [Current, File, Format], Path) when is_integer(Current) ->
     case staged_audio_command(File, Format) of
         {ok, Command} ->
-            with_playlist(Path, fun(Sock, Playlist) ->
-                case lists:reverse(Playlist) of
-                    [#{<<"id">> := Current, <<"current">> := true} | _] ->
-                        append_audio(Sock, Current, Command);
-                    _ -> {error, playback_changed}
-                end
-            end);
+            with_playlist(Path, stage_file, [Current, Command]);
         Error -> Error
     end;
 direct_mpv_call(discard_next, [Id, File], Path) when is_integer(Id), (is_binary(File) orelse is_list(File)) ->
-    with_playlist(Path, fun(Sock, Playlist) ->
-        discard_entry(Sock, Id, unicode:characters_to_binary(File), Playlist)
-    end);
+    with_playlist(Path, discard_next, [Id, File]);
 direct_mpv_call(advance_next, [Current, Next], Path) when is_integer(Current), is_integer(Next), Current =/= Next ->
-    with_playlist(Path, fun(Sock, Playlist) ->
-        case {entry_position(Current, Playlist, 0), entry_position(Next, Playlist, 0)} of
-            {_, {_, #{<<"current">> := true}}} -> {ok, ok};
-            {{Index, #{<<"current">> := true}}, {NextIndex, _}} when NextIndex =:= Index + 1 ->
-                %% An explicit index also selects the right track if EOF occurs
-                %% just after this snapshot. playlist-next could skip it twice.
-                select_adjacent(Sock, Current, Index, Next, NextIndex);
-            _ -> {error, playback_changed}
-        end
-    end);
+    with_playlist(Path, advance_next, [Current, Next]);
 direct_mpv_call(load_file, [File], Path) ->
     send_mpv_command(Path, [<<"loadfile">>, File, <<"replace">>]);
 direct_mpv_call(load_list, [File], Path) ->
@@ -766,9 +750,35 @@ direct_mpv_call(_Function, _Args, _Path) ->
 
 %% The snapshot and mutation share a connection. Playlist IDs belong to a
 %% single mpv process and can be reused after a player restart.
-with_playlist(Path, Fun) ->
+with_playlist(Path, Operation, Args) ->
     with_ipc_socket(normalize_path(Path), fun(Sock) ->
-        read_playlist(Sock, fun(Playlist) -> Fun(Sock, Playlist) end)
+        playlist_socket_call(Operation, Args, Sock)
+    end).
+
+%% Keep the playlist protocol independent of the socket address family, so
+%% transition races can also be tested on hosts which disallow Unix listeners.
+playlist_socket_call(stage_file, [Current, Command], Sock) ->
+    read_playlist(Sock, fun(Playlist) ->
+        case lists:reverse(Playlist) of
+            [#{<<"id">> := Current, <<"current">> := true} | _] ->
+                append_audio(Sock, Current, Command);
+            _ -> {error, playback_changed}
+        end
+    end);
+playlist_socket_call(discard_next, [Id, File], Sock) ->
+    read_playlist(Sock, fun(Playlist) ->
+        discard_entry(Sock, Id, unicode:characters_to_binary(File), Playlist)
+    end);
+playlist_socket_call(advance_next, [Current, Next], Sock) ->
+    read_playlist(Sock, fun(Playlist) ->
+        case {entry_position(Current, Playlist, 0), entry_position(Next, Playlist, 0)} of
+            {_, {_, #{<<"current">> := true}}} -> {ok, ok};
+            {{Index, #{<<"current">> := true}}, {NextIndex, _}} when NextIndex =:= Index + 1 ->
+                %% An explicit index also selects the right track if EOF occurs
+                %% just after this snapshot. playlist-next could skip it twice.
+                select_adjacent(Sock, Current, Index, Next, NextIndex);
+            _ -> {error, playback_changed}
+        end
     end).
 
 read_playlist(Sock, Fun) ->

@@ -400,6 +400,8 @@ handle_info({gtkgs, play_button, click, _Data, _Args}, State = #state{layout = l
     {noreply, dj_action(toggle, [], State)};
 handle_info({gtkgs, next_button, click, _Data, _Args}, State = #state{layout = listening}) ->
     {noreply, dj_action(next, [], State)};
+handle_info({gtkgs, previous_button, click, _Data, _Args}, State = #state{layout = listening}) ->
+    {noreply, dj_action(previous, [], State)};
 %% Transport controls.
 handle_info({gtkgs, previous_button, click, _Data, _Args}, State) ->
     %% Peek first and only advance playlist state after MPV confirms the load.
@@ -692,13 +694,19 @@ builtin_listening_tree() ->
                                         [{text, "ERM / LISTEN"}, {align, start},
                                          {hexpand, true}, {class, "dj-wordmark"}]},
                                     {button, dj_voice_settings,
-                                        [{label, "Voice settings"}, {min_height, 44},
-                                         {tooltip, "Configure Whisper and wake words"},
-                                         {class, "dj-pill"}]},
+                                        [{icon_name, "preferences-system-symbolic"}, {icon_size, 20},
+                                         {min_width, 44}, {min_height, 44},
+                                         {accessible_label, "Voice settings"},
+                                         {accessible_description, "Configure Whisper and wake words."},
+                                         {tooltip, "Voice settings — Configure Whisper and wake words"},
+                                         {class, "dj-pill dj-icon-button"}]},
                                     {button, dj_auto_button,
-                                        [{label, "Auto · Off"}, {min_height, 44},
-                                         {tooltip, "Let the DJ keep choosing music"},
-                                         {class, "dj-pill"}]}
+                                        [{icon_name, "media-playlist-repeat-symbolic"}, {icon_size, 20},
+                                         {min_width, 44}, {min_height, 44},
+                                         {accessible_label, "Enable automatic DJ"},
+                                         {accessible_description, "Automatic DJ is off. Let the DJ keep choosing music."},
+                                         {tooltip, "Enable automatic DJ — Keep choosing music"},
+                                         {class, "dj-pill dj-icon-button"}]}
                                 ]},
                             {frame, dj_now,
                                 [{orient, vertical}, {spacing, 14}, {orbit_field, true}, {orbit_scene, 0},
@@ -754,15 +762,19 @@ builtin_listening_tree() ->
                                                 [{orient, horizontal}, {align, center}, {class, "dj-scenes"}],
                                                 [
                                                     {button, dj_scene_prev,
-                                                        [{label, "‹"}, {min_width, 44}, {min_height, 44},
+                                                        [{icon_name, "pan-start-symbolic"}, {icon_size, 18},
+                                                         {min_width, 44}, {min_height, 44},
                                                          {accessible_label, "Previous visualization"},
+                                                         {accessible_description, "Show the previous visualization style."},
                                                          {tooltip, "Previous visualization"}, {class, "dj-scene-button"}]},
                                                     {label, dj_scene_name,
                                                         [{text, "Orbit"}, {width_chars, 6}, {align, center},
                                                          {class, "dj-scene-name"}]},
                                                     {button, dj_scene_next,
-                                                        [{label, "›"}, {min_width, 44}, {min_height, 44},
+                                                        [{icon_name, "pan-end-symbolic"}, {icon_size, 18},
+                                                         {min_width, 44}, {min_height, 44},
                                                          {accessible_label, "Next visualization"},
+                                                         {accessible_description, "Show the next visualization style."},
                                                          {tooltip, "Next visualization"}, {class, "dj-scene-button"}]}
                                                 ]}
                                         ]}
@@ -773,6 +785,7 @@ builtin_listening_tree() ->
                                     {scale, seek_scale,
                                         [{orient, horizontal}, {min, 0}, {max, 1000}, {step, 1},
                                          {value, 0}, {draw_value, false}, {min_height, 32}, {hexpand, true},
+                                         {accessible_label, "Playback position"},
                                          {tooltip, "Playback position"}, {class, "dj-scale"}]},
                                     {frame, dj_times,
                                         [{orient, horizontal}],
@@ -787,18 +800,36 @@ builtin_listening_tree() ->
                                 [{orient, vertical}, {spacing, 10}, {class, "dj-controls"}],
                                 [
                                     {frame, dj_transport,
-                                        [{orient, horizontal}, {align, center}, {spacing, 12}, {class, "dj-transport"}],
+                                        [{orient, horizontal}, {align, center}, {spacing, 10}, {class, "dj-transport"}],
                                         [
                                             {button, dj_mic_button,
-                                                [{label, "Talk"}, {min_width, 66}, {min_height, 50},
-                                                 {tooltip, "Record one music request. Tap again to cancel."},
-                                                 {class, "dj-button dj-mic"}]},
+                                                [{icon_name, "audio-input-microphone-symbolic"}, {icon_size, 22},
+                                                 {min_width, 50}, {min_height, 50}, {valign, center},
+                                                 {accessible_label, "Talk"},
+                                                 {accessible_description, "Record one music request. Activate again to cancel."},
+                                                 {tooltip, "Talk — Record one music request"},
+                                                 {class, "dj-button dj-icon-button dj-mic"}]},
+                                            {button, previous_button,
+                                                [{icon_name, "media-skip-backward-symbolic"}, {icon_size, 18},
+                                                 {min_width, 40}, {min_height, 40}, {valign, center}, {enable, false},
+                                                 {accessible_label, "Previous track"},
+                                                 {accessible_description, "No previous track in this listening session yet."},
+                                                 {tooltip, "Previous track — No playback history yet"},
+                                                 {class, "dj-button dj-icon-button dj-previous"}]},
                                             {button, play_button,
-                                                [{label, "Play"}, {min_width, 88}, {min_height, 50},
-                                                 {tooltip, "Play or pause"}, {class, "dj-button dj-primary"}]},
+                                                [{icon_name, "media-playback-start-symbolic"}, {icon_size, 26},
+                                                 {min_width, 58}, {min_height, 54}, {valign, center},
+                                                 {accessible_label, "Play"},
+                                                 {accessible_description, "Start or resume music playback."},
+                                                 {tooltip, "Play — Start or resume music"},
+                                                 {class, "dj-button dj-icon-button dj-primary"}]},
                                             {button, next_button,
-                                                [{label, "Next"}, {min_width, 66}, {min_height, 50},
-                                                 {tooltip, "Choose the next matching track"}, {class, "dj-button"}]}
+                                                [{icon_name, "media-skip-forward-symbolic"}, {icon_size, 22},
+                                                 {min_width, 50}, {min_height, 50}, {valign, center},
+                                                 {accessible_label, "Next track"},
+                                                 {accessible_description, "Choose the next matching track."},
+                                                 {tooltip, "Next track — Choose the next matching track"},
+                                                 {class, "dj-button dj-icon-button"}]}
                                         ]},
                                     {frame, dj_request,
                                         [{orient, horizontal}, {spacing, 8}, {hexpand, true}, {class, "dj-request"}],
@@ -806,10 +837,14 @@ builtin_listening_tree() ->
                                             {entry, dj_request_entry,
                                                 [{text, ""}, {placeholder, "Ask for an artist, style or BPM"},
                                                  {width_chars, 1}, {min_height, 44}, {hexpand, true},
+                                                 {accessible_label, "Music request"},
                                                  {tooltip, "Type a music request and press Enter"}, {class, "dj-entry"}]},
                                             {button, dj_request_button,
-                                                [{label, "Go"}, {min_width, 48}, {min_height, 44},
-                                                 {tooltip, "Send music request"}, {class, "dj-button"}]}
+                                                [{icon_name, "go-next-symbolic"}, {icon_size, 20},
+                                                 {min_width, 44}, {min_height, 44},
+                                                 {accessible_label, "Send music request"},
+                                                 {accessible_description, "Find music matching the typed request."},
+                                                 {tooltip, "Send music request"}, {class, "dj-button dj-icon-button"}]}
                                         ]},
                                     {frame, dj_volume,
                                         [{orient, horizontal}, {spacing, 10}, {class, "dj-volume"}],
@@ -818,6 +853,7 @@ builtin_listening_tree() ->
                                             {scale, volume_scale,
                                                 [{orient, horizontal}, {min, 0}, {max, 100}, {step, 1},
                                                  {value, 50}, {draw_value, false}, {min_height, 36}, {hexpand, true},
+                                                 {accessible_label, "Playback volume"},
                                                  {tooltip, "Playback volume"}, {class, "dj-scale dj-volume-scale"}]},
                                             {label, volume_value,
                                                 [{text, "50%"}, {width_chars, 4}, {class, "dj-time"}]}
@@ -1625,6 +1661,8 @@ builtin_listening_css() ->
         "    box-shadow: none;\n"
         "}\n"
         "button.dj-pill { background: transparent; font-size: 12px; }\n"
+        "button.dj-icon-button { padding: 0; }\n"
+        "button.dj-previous { background: transparent; }\n"
         "button.dj-auto-on { background: #25392c; border-color: #507255; color: #cee4c4; }\n"
         "button.dj-primary { background: #bbd9aa; color: #19231a; border-color: #bbd9aa; }\n"
         "button.dj-button:hover, button.dj-pill:hover { background: #3b4741; }\n"
@@ -1854,10 +1892,10 @@ dj_action(_, _, State) when State#state.show_requested =:= false;
     State;
 dj_action(Function, Args, State = #state{dj_action = Job, listening_view = View})
   when Job =/= undefined ->
-    %% Keep one skip across a slow submission. A newer explicit DJ command
+    %% Keep one navigation action across a slow submission. A newer DJ command
     %% supersedes it. The pending action belongs to this visible view.
     case maps:get(pending_action, View, undefined) of
-        undefined when Function =/= next -> State;
+        undefined when Function =/= next, Function =/= previous -> State;
         {Function, Args} -> State;
         _ ->
             update_status("Waiting for the DJ to accept your command…"),
@@ -1876,6 +1914,7 @@ dj_action(Function, Args, State) ->
         request -> update_status("Finding your music…");
         listen -> update_status("Opening the microphone…");
         next -> update_status("Choosing the next song…");
+        previous -> update_status("Returning to the previous song…");
         _ -> ok
     end,
     State#state{dj_action = {Pid, Ref, Token}, dj_poll = undefined, dj_notice = undefined}.
@@ -1897,6 +1936,7 @@ dj_action_error(Reason, State) ->
         erm_not_started -> "Start the ERM user service to use the DJ.";
         busy -> "The DJ session is busy. Send the request again when it is ready.";
         request_too_long -> "Please keep your request under 2,000 bytes.";
+        no_previous_track -> "No previous track in this listening session yet.";
         _ -> "Could not reach the DJ session. Check the ERM user service and try again."
     end,
     case State#state.layout of listening -> update_status(Message); _ -> ok end,
@@ -1960,10 +2000,22 @@ refresh_dj_labels(Status, State) ->
             end;
         Notice -> update_status(Notice)
     end,
-    _ = ui_config(dj_auto_button, [
-        {label, case Enabled of true -> "Auto · On"; false -> "Auto · Off" end},
-        {classes, case Enabled of true -> "dj-pill dj-auto-on"; false -> "dj-pill" end}
-    ]),
+    {AutoLabel, AutoHint, AutoClasses} = case Enabled of
+        true -> {"Disable automatic DJ", "Automatic DJ is on. Stop choosing new tracks automatically.",
+                 "dj-pill dj-icon-button dj-auto-on"};
+        false -> {"Enable automatic DJ", "Automatic DJ is off. Let the DJ keep choosing music.",
+                  "dj-pill dj-icon-button"}
+    end,
+    _ = ui_config(dj_auto_button, [{classes, AutoClasses} |
+        icon_options("media-playlist-repeat-symbolic", 20, AutoLabel, AutoHint)]),
+    CanPrevious = maps:get(can_previous, Status, false) =:= true,
+    PreviousHint = case CanPrevious of
+        true -> "Replay the previous track from this listening session.";
+        false -> "No previous track in this listening session yet."
+    end,
+    _ = ui_config(previous_button, [{enable, CanPrevious},
+        {tooltip, "Previous track — " ++ PreviousHint},
+        {accessible_description, PreviousHint}]),
     %% MPV remains authoritative for play/pause. DJ phase only supplements its
     %% status while capturing or selecting; a failed request can leave music on.
     Fallback = case {State#state.playback_state, Phase} of
@@ -2184,17 +2236,23 @@ signal_format(T) ->
 %% Change classes only at state boundaries to preserve native transitions.
 render_mic(S = #state{dj_status = DJ, listening_view = View}) ->
     Level = maps:get(mic_level, DJ, 0.0),
-    {Label, Classes} = case maps:get(phase,DJ,idle) of
-        listening when is_number(Level), Level >= 0.65 -> {"Cancel","dj-button dj-mic dj-listening dj-level-high"};
-        listening when is_number(Level), Level >= 0.25 -> {"Cancel","dj-button dj-mic dj-listening dj-level-mid"};
-        listening -> {"Cancel","dj-button dj-mic dj-listening"};
-        transcribing -> {"Cancel","dj-button dj-mic dj-processing"};
-        _ -> {"Talk","dj-button dj-mic"}
+    {Cancel, Classes} = case maps:get(phase,DJ,idle) of
+        listening when is_number(Level), Level >= 0.65 -> {true,"dj-button dj-icon-button dj-mic dj-listening dj-level-high"};
+        listening when is_number(Level), Level >= 0.25 -> {true,"dj-button dj-icon-button dj-mic dj-listening dj-level-mid"};
+        listening -> {true,"dj-button dj-icon-button dj-mic dj-listening"};
+        transcribing -> {true,"dj-button dj-icon-button dj-mic dj-processing"};
+        _ -> {false,"dj-button dj-icon-button dj-mic"}
     end,
     case maps:get(mic,View,undefined) of
         Classes -> S;
         _ ->
-            _ = ui_config(dj_mic_button,[{label,Label},{classes,Classes}]),
+            {Icon, Label, Hint} = case Cancel of
+                true -> {"process-stop-symbolic", "Cancel music request",
+                         "Cancel the current voice recording or transcription."};
+                false -> {"audio-input-microphone-symbolic", "Talk",
+                          "Record one music request. Activate again to cancel."}
+            end,
+            _ = ui_config(dj_mic_button,[{classes,Classes} | icon_options(Icon,22,Label,Hint)]),
             S#state{listening_view=View#{mic=>Classes}}
     end.
 
@@ -2203,11 +2261,20 @@ render_play(S = #state{playback_state = Playback, listening_view = View}) ->
     case maps:get(playing,View,undefined) of
         Playing -> S;
         _ ->
-            Classes = case Playing of true -> "dj-button dj-primary dj-playing"; false -> "dj-button dj-primary" end,
-            _ = ui_config(play_button,[{classes,Classes}]),
+            {Icon, Label, Hint, Classes} = case Playing of
+                true -> {"media-playback-pause-symbolic", "Pause", "Pause music playback.",
+                         "dj-button dj-icon-button dj-primary dj-playing"};
+                false -> {"media-playback-start-symbolic", "Play", "Start or resume music playback.",
+                          "dj-button dj-icon-button dj-primary"}
+            end,
+            _ = ui_config(play_button,[{classes,Classes} | icon_options(Icon,26,Label,Hint)]),
             _ = ui_config(dj_now,[{playing,Playing}]),
             S#state{listening_view=View#{playing=>Playing}}
     end.
+
+icon_options(Icon, Size, Label, Hint) ->
+    [{icon_name, Icon}, {icon_size, Size}, {accessible_label, Label},
+     {accessible_description, Hint}, {tooltip, Label ++ " — " ++ Hint}].
 
 resize_listening(S = #state{layout=listening,show_requested=true,window=W,listening_view=View})
   when W =/= undefined ->
@@ -2994,7 +3061,10 @@ update_playback_status(Status, State) ->
         {_, false} -> "Pause";
         _ -> "Play"
     end,
-    _ = ui_config(play_button, [{label, PlayLabel}, {tooltip, PlayLabel}]),
+    _ = case State#state.layout of
+        listening -> ok; %% render_play updates the icon and accessibility together.
+        _ -> ui_config(play_button, [{label, PlayLabel}, {tooltip, PlayLabel}])
+    end,
     Volume = map_value([volume, "volume", <<"volume">>], Status, undefined),
     case Volume of
         V when is_number(V) ->

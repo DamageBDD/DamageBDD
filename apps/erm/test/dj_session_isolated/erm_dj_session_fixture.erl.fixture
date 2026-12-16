@@ -40,6 +40,7 @@ prepare(#{id:=Id}=T)->
     await_barrier({hold,Id},{preparing,Id,self()},continue_prepare),
     case get({fail,Id}) of
         true->{error,quota_exhausted};
+        {error,Reason}->{error,Reason};
         _->case get({delay,Id}) of undefined->ok;Ms->timer:sleep(Ms) end,
             {ok,T#{path=><<"/music/",Id/binary,".mp3">>}}
     end.

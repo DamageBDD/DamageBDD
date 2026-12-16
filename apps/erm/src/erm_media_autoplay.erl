@@ -75,6 +75,19 @@ code_change(_OldVsn, S, _Extra) -> {ok, S}.
 %%%===================================================================
 
 do_play_default(S = #st{retry_ms = RetryMs}) ->
+    %% An idle player can still belong to a DJ selection or an EOF download.
+    %% A delayed startup retry must not install the ordinary local playlist
+    %% while that selection is preparing its next recording.
+    case dj_activity() of
+        active ->
+            {ok, S};
+        idle ->
+            do_play_default_idle(S);
+        {error, Reason} ->
+            schedule_retry(Reason, RetryMs, S)
+    end.
+
+do_play_default_idle(S = #st{retry_ms = RetryMs}) ->
     case ensure_playlist() of
         ok ->
             case mpv_status() of
@@ -168,6 +181,8 @@ start_tracks(Tracks, Mode, PlaylistFile, S = #st{retry_ms = RetryMs}) ->
                     _ = sync_playlist_from_status(Status),
                     ?LOG_INFO("MPV became active before load; kept existing playback", []),
                     {ok, S};
+                {preserved_by_dj, active} ->
+                    {ok, S};
                 {error, Reason} ->
                     schedule_retry({mpv_autoplay_failed, Reason}, RetryMs, S)
             end;
@@ -185,15 +200,40 @@ load_playlist_if_idle(PlaylistFile) ->
                 true ->
                     {preserved, Status};
                 false ->
-                    case mpv_command(load_list, [PlaylistFile]) of
-                        ok -> ok;
-                        {ok, _} -> ok;
-                        {error, _Reason} = Error -> Error;
-                        Other -> {error, {unexpected_mpv_load_reply, Other}}
+                    %% The scan can finish after a user starts a DJ request.
+                    %% Keep this check in the autoplay worker: a callback from
+                    %% the player owner could block a DJ worker's permit call.
+                    case dj_activity() of
+                        active ->
+                            {preserved_by_dj, active};
+                        idle ->
+                            case mpv_command(load_list, [PlaylistFile]) of
+                                ok -> ok;
+                                {ok, _} -> ok;
+                                {error, _Reason} = Error -> Error;
+                                Other -> {error, {unexpected_mpv_load_reply, Other}}
+                            end;
+                        {error, _Reason} = Error ->
+                            Error
                     end
             end;
         {error, Reason} ->
             {error, {mpv_status_unavailable_before_load, Reason}}
+    end.
+
+dj_activity() ->
+    case whereis(erm_dj_session) of
+        undefined -> idle;
+        Pid ->
+            try gen_server:call(Pid, status, 1000) of
+                #{enabled := Enabled, busy := Busy}
+                  when is_boolean(Enabled), is_boolean(Busy) ->
+                    case Enabled orelse Busy of true -> active; false -> idle end;
+                _ -> {error, dj_status_unavailable}
+            catch
+                exit:{noproc, _} -> idle;
+                exit:_ -> {error, dj_status_unavailable}
+            end
     end.
 
 schedule_retry(Reason, RetryMs, S) ->

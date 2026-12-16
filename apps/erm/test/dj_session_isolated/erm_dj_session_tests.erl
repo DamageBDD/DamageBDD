@@ -5,15 +5,20 @@ session_test_()->
     {foreach,fun setup/0,fun cleanup/1,[
         fun idle_start/0,fun requested_music/0,fun owned_eof_advances/0,
         fun repeated_next_finishes_the_same_selection/0,fun failed_download_uses_next_slot/0,fun canceled_fetch_never_plays/0,
+        fun failed_download_uses_ranked_backlog/0,fun failed_selection_is_bounded/0,
+        fun next_after_failed_batch_tries_fresh_candidates/0,fun fetch_timeout_uses_next_candidate/0,
+        fun previous_returns_to_played_track/0,fun previous_does_not_consume_history_on_failure/0,
+        fun previous_cancels_pending_next/0,fun no_previous_keeps_current_request/0,
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
         fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_failure_keeps_the_mix/0,fun voice_cancel/0,fun microphone_levels/0,
+        fun eof_during_cancelled_voice_advances/0,fun eof_during_failed_voice_advances/0,
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
         fun keep_open_eof_advances/0,fun skip_during_keep_open_pause/0,fun skip_from_paused/0,
         fun external_pause_during_selection_completion/0,fun pause_probe_timeout/0,fun superseded_pause_probe/0,fun manual_pause_holds_eof/0,fun false_eof_ignored/0,fun selection_resumes_paused_player/0,
         fun missing_metadata_explained/0,fun unmatched_ektoplazm_filters/0,fun unavailable_probe_explained/0,fun stale_scan_progress_ignored/0,
-        fun model_progress_and_failure/0,fun catalog_stage_and_fetch_title/0,fun source_and_quota_errors/0,
+        fun model_progress_and_failure/0,fun catalog_stage_and_fetch_title/0,fun source_and_quota_errors/0,fun prepare_errors_explained/0,
         fun cache_mismatch_not_reported_as_scan_failure/0,fun failed_probe_explained/0,fun unavailable_empty_library_explained/0
     ]}.
 setup() ->
@@ -70,8 +75,12 @@ prefetch_test_() ->
      with_options(#{prefetch_limit=>1}, fun paused_mix_holds_staged_track/0),
      with_options(#{prefetch_limit=>1}, fun failed_staged_open/0),
      with_options(#{prefetch_limit=>1}, fun native_transition_during_append/0),
+     with_options(#{prefetch_limit=>1}, fun new_request_during_retiring_append/0),
+     with_options(#{prefetch_limit=>1}, fun previous_during_retired_start/0),
+     with_options(#{prefetch_limit=>1}, fun failed_previous_after_retired_start/0),
      with_options(#{prefetch_limit=>1}, fun cancel_inflight_append/0),
      with_options(#{prefetch_limit=>1}, fun external_next_uses_stage/0),
+     with_options(#{prefetch_limit=>1}, fun previous_after_native_transition/0),
      with_options(#{prefetch_limit=>1}, fun external_stop_discards_stage/0),
      with_options(#{prefetch_limit=>1}, fun respect_foreign_playlist/0)].
 
@@ -237,6 +246,53 @@ native_transition_during_append() ->
     wait(fun() -> count({started,<<"two">>}) =:= 1 end),
     ?assertEqual(1,count(plays)).
 
+new_request_during_retiring_append() ->
+    {Id,Worker}=append_in_progress(),
+    ok=erm_dj_session:request(<<"slow ambient">>),
+    ?assertMatch(#{staging:=#{retiring:=true}},sys:get_state(erm_dj_session)),
+    %% MPV's append happened, but the session has not received its ID yet.
+    %% The observer must wait for that exact ID instead of cancelling the
+    %% user's replacement request as an unrelated playback change.
+    ok=erm_dj_session_fixture:promote(Id,<<"eof">>),sync(),
+    ?assertMatch(#{enabled:=true,busy:=true},erm_dj_session:status()),
+    Worker!continue_stage,
+    wait(fun()->current_id()=:=<<"three">> end),wait_idle(),
+    ?assertMatch(#{phase:=playing,last_error:=undefined,enabled:=true},erm_dj_session:status()),
+    ?assertEqual(2,count(plays)).
+
+previous_during_retired_start() ->
+    Worker=retired_start_during_previous(),
+    ?assertMatch(#{current:=#{id:=<<"three">>},busy:=true,stage:=fetching},erm_dj_session:status()),
+    Worker!continue_prepare,wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"one">>},can_previous:=false,last_error:=undefined},erm_dj_session:status()),
+    ?assertEqual(2,count(plays)).
+
+failed_previous_after_retired_start() ->
+    Worker=retired_start_during_previous(),
+    erm_dj_session_fixture:set({fail,<<"one">>},{error,{http_status,404}}),
+    Worker!continue_prepare,wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"three">>},can_previous:=true,enabled:=true,
+                   last_error:={catalog_fetch,{http_status,404}},queue:=[#{id:=<<"four">>}]},
+                 erm_dj_session:status()),
+    ?assertEqual(1,count(plays)).
+
+retired_start_during_previous() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>,<<"four">>]),
+    ok=erm_dj_session:next(),wait_idle(),wait_ready(1),
+    ok=erm_dj_session_fixture:promote(staged(<<"two">>),<<"eof">>),
+    wait(fun()->current_id()=:=<<"two">> end),wait_ready(1),
+    Old=count(entry),Id=staged(<<"three">>),hold_track(<<"one">>),
+    %% The native playlist moves first; observer packets are delivered after
+    %% the UI's Previous call to reproduce the connection-order race.
+    erm_dj_session_fixture:set(rows,[case R of
+        #{<<"id">>:=Id}->R#{<<"current">>=>true};
+        _->maps:remove(<<"current">>,R)
+    end || R<-count(rows)]),
+    erm_dj_session_fixture:set(entry,Id),
+    ok=erm_dj_session:previous(),Worker=preparing(<<"one">>),
+    ended(Old,<<"eof">>),started(Id),event(#{<<"event">>=><<"file-loaded">>}),sync(),
+    Worker.
+
 cancel_inflight_append() ->
     {_,Worker} = append_in_progress(),
     ok = erm_dj_session:enable(false),
@@ -314,6 +370,110 @@ failed_download_uses_next_slot()->
     ok=erm_dj_session:next(),wait_idle(),
     ?assertMatch(#{current:=#{id:=<<"two">>}},erm_dj_session:status()),
     ?assertEqual(1,count(plays)).
+
+failed_download_uses_ranked_backlog()->
+    catalog_rows(),
+    lists:foreach(fun(Id)->erm_dj_session_fixture:set({fail,Id},{error,{http_status,404}}) end,
+                  [<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertMatch(#{phase:=playing,current:=#{id:=<<"four">>}},erm_dj_session:status()),
+    ?assertEqual(1,count(recommend_calls)),
+    ?assertEqual(1,count(plays)).
+
+failed_selection_is_bounded()->
+    Ids=[integer_to_binary(N)||N<-lists:seq(1,40)],
+    Rows=[#{id=>Id,source=>ektoplazm_catalog,score=>1}||Id<-Ids],
+    %% Even a backend ignoring the requested result limit cannot cause an
+    %% unbounded series of album downloads or wrap around to a failed row.
+    erm_dj_session_fixture:set(missing,{rows,Rows}),
+    lists:foreach(fun(Id)->erm_dj_session_fixture:set({fail,Id},true) end,Ids),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertMatch(#{phase:=error,last_error:={catalog_fetch,quota_exhausted}},erm_dj_session:status()),
+    lists:foreach(fun(Id)->?assertEqual(1,count({prepare,Id})) end,lists:sublist(Ids,8)),
+    lists:foreach(fun(Id)->?assertEqual(undefined,count({prepare,Id})) end,lists:nthtail(8,Ids)),
+    ?assertEqual(1,count(recommend_calls)),?assertEqual(0,count(plays)).
+
+fetch_timeout_uses_next_candidate()->
+    catalog_rows(),hold_track(<<"one">>),
+    ok=erm_dj_session:next(),Worker=preparing(<<"one">>),
+    #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
+    whereis(erm_dj_session)!{job_timeout,Ref},wait_idle(),
+    ?assertNot(is_process_alive(Worker)),
+    ?assertEqual(<<"two">>,current_id()),?assertEqual(1,count(plays)).
+
+next_after_failed_batch_tries_fresh_candidates()->
+    Ids=[integer_to_binary(N)||N<-lists:seq(1,12)],ranked(Ids),
+    lists:foreach(fun(Id)->erm_dj_session_fixture:set({fail,Id},true) end,lists:sublist(Ids,8)),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertMatch(#{phase:=error},erm_dj_session:status()),
+    ?assertEqual(undefined,count({prepare,<<"9">>})),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertEqual(<<"9">>,current_id()),
+    lists:foreach(fun(Id)->?assertEqual(1,count({prepare,Id})) end,lists:sublist(Ids,8)),
+    ?assertEqual(2,count(recommend_calls)),?assertEqual(1,count(plays)).
+
+previous_returns_to_played_track()->
+    play(),?assertMatch(#{can_previous:=false},erm_dj_session:status()),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertEqual(<<"b">>,current_id()),?assertMatch(#{can_previous:=true},erm_dj_session:status()),
+    ok=erm_dj_session:previous(),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"a">>},can_previous:=false,queue:=[#{id:=<<"b">>}]},
+                 erm_dj_session:status()),
+    ok=erm_dj_session:next(),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"b">>},can_previous:=true},erm_dj_session:status()),
+    ?assertEqual(4,count(plays)).
+
+previous_does_not_consume_history_on_failure()->
+    catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
+    ok=erm_dj_session:next(),wait_idle(),hold_track(<<"one">>),
+    erm_dj_session_fixture:set({fail,<<"one">>},{error,{http_status,404}}),
+    ok=erm_dj_session:previous(),Worker=preparing(<<"one">>),
+    #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
+    ok=erm_dj_session:previous(),ok=erm_dj_session:previous(),
+    ?assertMatch(#{job:=#{ref:=Ref}},sys:get_state(erm_dj_session)),
+    ?assertEqual(<<"two">>,current_id()),?assertEqual(2,count(plays)),
+    Worker!continue_prepare,wait_idle(),
+    ?assertMatch(#{enabled:=true,current:=#{id:=<<"two">>},can_previous:=true,
+                   last_error:={catalog_fetch,{http_status,404}}},erm_dj_session:status()),
+    erm_dj_session_fixture:set({fail,<<"one">>},false),
+    erm_dj_session_fixture:set({hold,<<"one">>},undefined),
+    ok=erm_dj_session:previous(),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"one">>},can_previous:=false},erm_dj_session:status()),
+    ?assertEqual(3,count(plays)).
+
+previous_cancels_pending_next()->
+    catalog_rows(),ok=erm_dj_session:next(),wait_idle(),
+    ok=erm_dj_session:next(),wait_idle(),hold_track(<<"three">>),
+    ok=erm_dj_session:next(),Worker=preparing(<<"three">>),
+    ok=erm_dj_session:previous(),wait_idle(),
+    ?assertNot(is_process_alive(Worker)),
+    ?assertMatch(#{current:=#{id:=<<"one">>},queue:=[#{id:=<<"two">>},#{id:=<<"three">>}|_]},
+                 erm_dj_session:status()),
+    erm_dj_session_fixture:set({hold,<<"three">>},undefined),
+    ok=erm_dj_session:next(),wait_idle(),?assertEqual(<<"two">>,current_id()),
+    ok=erm_dj_session:next(),wait_idle(),?assertEqual(<<"three">>,current_id()),
+    ?assertEqual(5,count(plays)).
+
+no_previous_keeps_current_request()->
+    catalog_rows(),hold_track(<<"one">>),
+    ok=erm_dj_session:next(),Worker=preparing(<<"one">>),
+    #{job:=#{ref:=Ref}}=sys:get_state(erm_dj_session),
+    ?assertEqual({error,no_previous_track},erm_dj_session:previous()),
+    ?assertMatch(#{job:=#{ref:=Ref}},sys:get_state(erm_dj_session)),
+    Worker!continue_prepare,wait_idle(),?assertEqual(<<"one">>,current_id()).
+
+previous_after_native_transition()->
+    ranked([<<"one">>,<<"two">>,<<"three">>,<<"four">>]),
+    ok=erm_dj_session:next(),wait_idle(),wait_ready(1),
+    ok=erm_dj_session_fixture:promote(staged(<<"two">>),<<"eof">>),
+    wait(fun()->current_id()=:=<<"two">> end),wait_ready(1),
+    ok=erm_dj_session:previous(),wait_idle(),
+    ?assertMatch(#{current:=#{id:=<<"one">>},can_previous:=false},erm_dj_session:status()),
+    wait_ready(1),ok=erm_dj_session:next(),
+    wait(fun()->current_id()=:=<<"two">> end),wait_ready(1),
+    ?assertEqual(2,count(plays)),
+    ?assertMatch(#{can_previous:=true},erm_dj_session:status()).
+
 canceled_fetch_never_plays()->
     catalog_rows(),erm_dj_session_fixture:set({delay,<<"one">>},250),
     ok=erm_dj_session:next(),wait(fun()->count({prepare,<<"one">>})=:=1 end),
@@ -438,10 +598,26 @@ source_and_quota_errors()->
     ok=erm_dj_session:next(),wait_idle(),
     ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),<<"Ektoplazm">>)),
     catalog_rows(),
-    lists:foreach(fun(Id)->erm_dj_session_fixture:set({fail,Id},true) end,[<<"one">>,<<"two">>,<<"three">>]),
+    lists:foreach(fun(Id)->erm_dj_session_fixture:set({fail,Id},true) end,[<<"one">>,<<"two">>,<<"three">>,<<"four">>]),
     ok=erm_dj_session:next(),wait_idle(),
     S=erm_dj_session:status(),?assertMatch(#{last_error:={catalog_fetch,quota_exhausted}},S),
     ?assertNotEqual(nomatch,binary:match(maps:get(message,S),<<"quota">>)).
+
+prepare_errors_explained()->
+    lists:foreach(fun({Reason,Hint})->
+        Rows=[#{id=><<"failure">>,source=>ektoplazm_catalog,score=>1}],
+        erm_dj_session_fixture:set(missing,{rows,Rows}),
+        erm_dj_session_fixture:set({fail,<<"failure">>},{error,Reason}),
+        ok=erm_dj_session:next(),wait_idle(),
+        #{last_error:={catalog_fetch,Reason},message:=Message}=erm_dj_session:status(),
+        ?assertNotEqual(nomatch,binary:match(Message,Hint))
+    end,[{{http_status,404},<<"HTTP 404">>},
+          {archive_track_not_found,<<"not found in the downloaded album">>},
+          {protected_cache_changed,<<"changed while it was in use">>},
+          {timeout,<<"timed out">>},
+          {size_limit_exceeded,<<"download size limit">>},
+          {{transport,closed},<<"connection failed">>},
+          {archive_too_large,<<"archive size limit">>}]).
 playback_error_no_loop()->
     play(),ended(count(entry),<<"error">>),sync(),
     ?assertEqual(false,maps:get(active,erm_dj_session:status())),?assertEqual(1,count(plays)).
@@ -462,6 +638,21 @@ voice_cancel()->
     erm_dj_session_fixture:set(voice_delay,1000),ok=erm_dj_session:listen(),
     wait(fun()->count(captures)=:=1 end),ok=erm_dj_session:cancel_listen(),
     timer:sleep(20),?assertEqual(0,count(plays)),?assertEqual(false,maps:get(busy,erm_dj_session:status())).
+
+eof_during_cancelled_voice_advances()->
+    play(),erm_dj_session_fixture:set(voice_delay,4000),
+    ok=erm_dj_session:listen(),wait(fun()->count(captures)=:=1 end),
+    ended(count(entry),<<"eof">>),sync(),
+    ?assertEqual(1,count(plays)),
+    ok=erm_dj_session:cancel_listen(),wait_idle(),
+    ?assertEqual(<<"b">>,current_id()),?assertEqual(2,count(plays)).
+
+eof_during_failed_voice_advances()->
+    play(),erm_dj_session_fixture:set(voice_delay,50),
+    erm_dj_session_fixture:set(voice_failure,no_speech),
+    ok=erm_dj_session:listen(),wait(fun()->count(captures)=:=1 end),
+    ended(count(entry),<<"eof">>),wait_idle(),
+    ?assertEqual(<<"b">>,current_id()),?assertEqual(2,count(plays)).
 microphone_levels()->
     true=register(erm_mpv,self()),
     try
