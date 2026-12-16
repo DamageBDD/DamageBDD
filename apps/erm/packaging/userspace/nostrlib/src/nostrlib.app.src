@@ -1,0 +1,7 @@
+{application, nostrlib, [
+    {description, "Nosternity Schnorr verifier for ERM Lens"},
+    {vsn, "0.1.0"},
+    {applications, [kernel, stdlib, crypto]},
+    {registered, []},
+    {modules, []}
+]}.

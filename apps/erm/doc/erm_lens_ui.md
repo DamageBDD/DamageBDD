@@ -111,30 +111,27 @@ signature-verifier availability. Signature validation remains mandatory;
 the interface never bypasses it to fill an empty screen. Relay availability
 and author-hosted media availability still determine live content.
 
-The userspace build now includes `nostrlib` as a loaded library in the selected
-release, preserving an existing version pin. Release checks require its
-`nostrlib_schnorr.beam`, the `verify/3` export, boot code path and preload entry.
-This does not start a second Nostr client or relay. The dependency must already
-be resolvable by the parent checkout; the ERM-only source archive does not
-contain that parent dependency configuration.
+Both standalone releases include `{nostrlib, load}`. The umbrella already
+owns the verifier at `apps/nosternity/src/nostrlib_schnorr.erl`. Compiling
+Nosternity alone leaves the `nostrlib` application missing from relx.
+The userspace build exposes this source through a relative link in
+`apps/erm/packaging/userspace/nostrlib/src` and a small OTP application
+descriptor. Only the verifier ships from this library. The desktop does
+not start Nosternity, Damage or ECAI.
 
-If the package build reports that `nostrlib` cannot be resolved, inspect
-`rebar3 tree` and the checkout's existing dependencies first. If no local app
-or dependency provides it, add this entry to the root `rebar.config`'s
-existing `deps` list (Rebar 3.14 or later):
+An existing `nostrlib` project application, checkout or declared dependency
+takes precedence. Keep its pin. The bundled source needs no dependency
+download or lockfile change. Preserve Git symlinks when copying the tree.
+For the bundled build, check the link from the DamageBDD root and rebuild.
 
-```erlang
-{nostrlib, {git_subdir,
-    "https://github.com/erlang-punch/nostr.git",
-    {ref, "6b4040a861e917d23eef3a46d8996ae5a1da625b"},
-    "apps/nostrlib"}}
+```sh
+test -f apps/erm/packaging/userspace/nostrlib/src/nostrlib_schnorr.erl
+apps/erm/packaging/userspace/build.sh pkg --target arch --arch x86_64
 ```
 
-This is a pinned upstream implementation of the API Lens already uses.
-Preserve an existing project fork or pin instead of adding a competing
-definition. Recompile and rebuild the userspace package; retain the resulting
-dependency lock entry. The full dependency resolution could not be exercised
-without the parent checkout.
+Release verification requires exactly one `nostrlib_schnorr.beam`, the
+`verify/3` export, a boot code path and a preload entry. Removing the
+release goal would leave Lens unable to verify incoming events.
 
 After rebuilding and reinstalling, check the actual service:
 

@@ -87,12 +87,12 @@ VerifierGoal = fun
         {nostrlib, Vsn, load, Included};
     (Goal) -> error({invalid_lens_verifier_release_goal, Goal})
 end,
+IsVerifier = fun
+    (nostrlib) -> true;
+    (Entry) when is_tuple(Entry), tuple_size(Entry) > 0 -> element(1, Entry) =:= nostrlib;
+    (_) -> false
+end,
 VerifierGoals = fun(Goals) ->
-    IsVerifier = fun
-        (nostrlib) -> true;
-        (Goal) when is_tuple(Goal), tuple_size(Goal) > 0 -> element(1, Goal) =:= nostrlib;
-        (_) -> false
-    end,
     case [G || G <- Goals, IsVerifier(G)] of
         [] -> Goals ++ [{nostrlib, load}];
         [_] -> [case IsVerifier(G) of true -> VerifierGoal(G); false -> G end || G <- Goals];
@@ -115,5 +115,28 @@ ScopedProfiles = [
 ],
 Scoped = [Entry || Entry = {Key, _} <- Parent,
                   Key =/= relx, Key =/= pkg, Key =/= profiles],
+%% A relx goal names an OTP application. In this umbrella the verifier
+%% source belongs to Nosternity, which also depends on Damage and ECAI.
+%% Expose only that source as a library in the two desktop builds. Keep
+%% existing project apps, checkouts and explicit dependencies authoritative.
+Active = case Selected of
+    erm_user -> [default, prod, erm_user];
+    erm_pkg -> [default, prod, erm_user, erm_pkg]
+end,
+Configs = [Parent | [Opts || {Profile,Opts} <- Profiles, lists:member(Profile,Active)]],
+Declared = lists:any(fun(Opts) ->
+    lists:any(IsVerifier, proplists:get_value(deps,Opts,[]))
+end, Configs),
+AppDirs = proplists:get_value(project_app_dirs,Parent,["apps/*","lib/*","."]),
+Existing = lists:any(fun(Dir) ->
+    filelib:wildcard(filename:join([Dir,"src","nostrlib.app.src"])) =/= []
+end, ["_checkouts/nostrlib" | AppDirs]),
+Library = "apps/erm/packaging/userspace/nostrlib",
+Desktop = case not Declared andalso not Existing andalso
+               filelib:is_regular(filename:join([Library,"src","nostrlib_schnorr.erl"])) of
+    true -> lists:keystore(project_app_dirs,1,Scoped,
+                           {project_app_dirs,AppDirs ++ [Library]});
+    false -> Scoped
+end,
 true = os:putenv("ERM_USERSPACE_CONFIG_READY", "1"),
-[{profiles, ScopedProfiles} | Scoped].
+[{profiles, ScopedProfiles} | Desktop].

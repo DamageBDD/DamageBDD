@@ -61,11 +61,48 @@ main([Source, Rebar, Temporary, Plugin]) ->
         {ok, Original} = file:read_file(Parent),
         check(parent_unchanged, true, true),
         plugin_checks(Plugin,Raw,Packaged,Fixture),
+        lens_checks(Adapter,Source),
         io:format("Rebar profile checks passed (~p).~n",[get(check_count)])
     catch
         C:R:S -> io:format(standard_error,"Release profile test failed: ~p:~p~n~p~n",[C,R,S]),halt(1)
     end;
 main(_) -> halt(64).
+
+%% Exercise the actual tracked link and app descriptor in a throwaway
+%% umbrella. A release goal on its own cannot make relx discover an app.
+lens_checks(Adapter,Source) ->
+    Library = "apps/erm/packaging/userspace/nostrlib",
+    Erl = filename:join([Library,"src","nostrlib_schnorr.erl"]),
+    {ok,Link} = file:read_link(filename:join(Source,Erl)),
+    ok = filelib:ensure_dir(Erl),
+    ok = file:make_symlink(Link,Erl),
+    Local = "apps/nosternity/src/nostrlib_schnorr.erl",
+    ok = filelib:ensure_dir(Local),
+    ok = file:write_file(Local,<<"-module(nostrlib_schnorr).\n">>),
+    check(verifier_source_link,true,filelib:is_regular(Erl)),
+    {ok,[{application,nostrlib,Spec}]} = file:consult(
+        filename:join([Source,Library,"src","nostrlib.app.src"])),
+    check(verifier_dependencies,[kernel,stdlib,crypto],proplists:get_value(applications,Spec)),
+    check(verifier_no_service,undefined,proplists:get_value(mod,Spec)),
+    Write = fun(Deps) ->
+        ok = file:write_file("rebar.config",io_lib:format("~p.~n~p.~n",[
+            {project_app_dirs,["apps/*"]},
+            {profiles,[{erm_user,[{relx,[{release,{erm_user,"1"},[erm_user]}]}]},
+                       {erm_pkg,[{deps,Deps},{relx,[{release,{'erm-user',"1"},[erm_user]}]}]}]}]))
+    end,
+    Dirs = fun(Name) ->
+        true = os:putenv("ERM_USERSPACE_RELEASE",Name),
+        proplists:get_value(project_app_dirs,rebar_config:consult_file(Adapter))
+    end,
+    Write([]),
+    check(verifier_release_provider,["apps/*",Library],Dirs("erm_user")),
+    check(verifier_package_provider,["apps/*",Library],Dirs("erm-user")),
+    Write([{nostrlib,"1.0.0"}]),
+    check(verifier_package_pin,["apps/*"],Dirs("erm-user")),
+    check(verifier_inactive_profile,["apps/*",Library],Dirs("erm_user")),
+    ok = filelib:ensure_dir("apps/nostrlib/src/nostrlib.app.src"),
+    ok = file:write_file("apps/nostrlib/src/nostrlib.app.src",<<>>),
+    check(verifier_umbrella_provider,["apps/*"],Dirs("erm_user")).
 
 state(Adapter,Name,Profiles) ->
     true = os:putenv("ERM_USERSPACE_RELEASE",Name),
