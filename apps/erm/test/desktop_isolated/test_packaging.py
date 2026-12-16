@@ -9,6 +9,8 @@ import unittest
 
 APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
+SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
+                "erm_shop_cln", "erm_shop_rest", "erm_shop_qr")
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
@@ -204,12 +206,15 @@ class StagingTests(unittest.TestCase):
             (self.release / name).chmod(0o755)
         self.herbst = self.release / "lib/erm-0.1.0/priv/herbstluftwm"
         shutil.copytree(APP / "priv/herbstluftwm", self.herbst)
+        shutil.copytree(APP / "priv/shop", self.release / "lib/erm-0.1.0/priv/shop")
+        shutil.copytree(APP / "priv/applications", self.release / "lib/erm-0.1.0/priv/applications")
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
                         dirs_exist_ok=True)
         shutil.copy2(APP / "priv/bin/erm_tmux_server",
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
         for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
                      "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
+                     *SHOP_MODULES,
                      "erm_cli", "erm_cli_server", "erm_cli_apps"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
@@ -452,8 +457,23 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("erm_mpv_service.beam", p.stderr)
 
-    def test_all_cli_modules_must_be_staged(self):
-        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps"):
+    def test_shop_desktop_entry_launches_the_bundled_cli_app(self):
+        path = self.release / "lib/erm-0.1.0/priv/applications/erm-shop.desktop"
+        self.assertIn("Exec=erm shop", path.read_text().splitlines())
+        path.unlink()
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("erm-shop.desktop", p.stderr)
+
+    def test_shop_product_illustrations_are_staged(self):
+        path = self.release / "lib/erm-0.1.0/priv/shop/mug.svg"
+        path.unlink()
+        p = self.stage()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("mug.svg", p.stderr)
+
+    def test_all_cli_and_shop_modules_must_be_staged(self):
+        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES):
             with self.subTest(module=module):
                 beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
                 beam.unlink()

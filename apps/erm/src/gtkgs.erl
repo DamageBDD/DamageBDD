@@ -1570,6 +1570,10 @@ native_option({show, Bool}, Acc) when is_boolean(Bool) -> maps:put(shown, Bool, 
 native_option({setfocus, Bool}, Acc) when is_boolean(Bool) -> maps:put(focus, Bool, Acc);
 native_option({editable, Bool}, Acc) when is_boolean(Bool) -> maps:put(editable, Bool, Acc);
 native_option({editable, Value}, _Acc) -> error({invalid_editable, Value});
+%% Bound natural label width without imposing a fixed pixel layout.
+native_option({max_width_chars, N}, Acc) when is_integer(N), N >= 1, N =< 4096 ->
+    maps:put(max_width_chars, N, Acc);
+native_option({max_width_chars, V}, _) -> error({invalid_max_width_chars, V});
 %% Opt-in native live-entry notifications and responsive FlowBox limits.
 native_option({change_events, Bool}, Acc) when is_boolean(Bool) ->
     maps:put(change_events, Bool, Acc);

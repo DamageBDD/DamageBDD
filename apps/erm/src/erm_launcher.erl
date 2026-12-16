@@ -49,6 +49,11 @@ get_apps() ->
             label => "Games"
         },
         #{
+            module => erm_shop,
+            icon => create_bitmap("Shop"),
+            label => "ERM Shop"
+        },
+        #{
             module => erm_chat,
             icon => create_bitmap("ECAI Chat"),
             label => "ECAI Chat"
@@ -219,14 +224,7 @@ add_apps_to_grid(Apps, Panel, GridSizer) ->
     ).
 
 add_favorites_to_row(Favorites, Panel, Sizer) ->
-    lists:foreach(
-        fun(#{module := _Module, label := Label, icon := Icon} = _App) ->
-            Button = wxBitmapButton:new(Panel, -1, Icon),
-            wxSizer:add(Sizer, Button, []),
-            wxButton:setToolTip(Button, Label)
-        end,
-        Favorites
-    ).
+    add_apps_to_grid(Favorites, Panel, Sizer).
 
 filter_apps(Query, Apps) ->
     lists:filter(

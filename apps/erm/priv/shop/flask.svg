@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="158" viewBox="0 0 300 158">
+  <defs>
+    <radialGradient id="shade">
+      <stop stop-color="#515B29" stop-opacity=".47"/>
+      <stop offset="1" stop-color="#697343" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="amber">
+      <stop stop-color="#D7700B"/>
+      <stop offset=".1" stop-color="#F49710"/>
+      <stop offset=".24" stop-color="#FFCA40"/>
+      <stop offset=".54" stop-color="#FFAF13"/>
+      <stop offset=".89" stop-color="#DA620B"/>
+      <stop offset="1" stop-color="#F09015"/>
+    </linearGradient>
+    <linearGradient id="plastic">
+      <stop stop-color="#101E30"/>
+      <stop offset=".22" stop-color="#394F70"/>
+      <stop offset=".75" stop-color="#101D37"/>
+      <stop offset="1" stop-color="#2A425D"/>
+    </linearGradient>
+    <linearGradient id="steel">
+      <stop stop-color="#5C6D7C"/>
+      <stop offset=".2" stop-color="#F8F7F3"/>
+      <stop offset=".67" stop-color="#838F9A"/>
+      <stop offset=".96" stop-color="#D3DBDF"/>
+    </linearGradient>
+  </defs>
+  <path fill="#E3EDCB" d="M0 0H300V158H0Z"/>
+  <ellipse fill="url(#shade)" cx="149" cy="134" rx="55" ry="10"/>
+  <ellipse fill="url(#shade)" cx="142" cy="134" rx="32" ry="5"/>
+  <g transform="translate(150 75) rotate(9)">
+    <path fill="none" stroke="#182642" stroke-width="7" d="M-10-45V-51C-10-65 10-65 10-51V-45"/>
+    <path fill="none" stroke="#637597" stroke-width="1.5" stroke-linecap="round" d="M-12-53Q-10-63 0-63"/>
+    <path fill="url(#steel)" d="M-22-37H22V-21H-22Z"/>
+    <path fill="url(#plastic)" d="M-24-32V-43Q-24-48-19-48Q0-51 19-48Q24-48 24-43V-32Q0-28-24-32Z"/>
+    <ellipse fill="#324965" cx="0" cy="-47" rx="22" ry="2.5"/>
+    <path fill="#0E1C31" d="M-24-36Q0-33 24-36V-32Q0-28-24-32Z"/>
+    <path fill="none" stroke="#677899" stroke-width="1.2" stroke-linecap="round" d="M-20-43V-39M-16-43V-39M-12-42V-38M-8-42V-38M-4-42V-38M0-42V-38"/>
+    <path fill="url(#amber)" d="M-22-29Q0-26 22-29Q22-24 26-21Q30-17 30-11V53Q30 59 24 61Q0 65-24 61Q-30 60-30 53V-11Q-30-17-26-21Q-22-24-22-29Z"/>
+    <path fill="#A64205" opacity=".45" d="M-30 51Q-30 58-23 58Q0 62 24 58Q30 58 30 52Q30 59 24 61Q0 65-24 61Q-30 60-30 51Z"/>
+    <path fill="none" stroke="#FFE487" stroke-width="2" stroke-linecap="round" d="M-17-24Q-22-19-22-14M-22-8V35"/>
+    <path fill="#FFFCEF" d="M0-4L-16 19H-4L-10 39L14 12H2L13-4Z"/>
+  </g>
+</svg>

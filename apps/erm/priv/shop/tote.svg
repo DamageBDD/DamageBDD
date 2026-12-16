@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="158" viewBox="0 0 300 158">
+  <defs>
+    <radialGradient id="shade">
+      <stop stop-color="#215845" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#295B40" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cotton" x2=".98" y2=".11">
+      <stop stop-color="#D3B78D"/>
+      <stop offset=".07" stop-color="#F7E8C9"/>
+      <stop offset=".21" stop-color="#F7EACD"/>
+      <stop offset=".52" stop-color="#FFF5D8"/>
+      <stop offset=".91" stop-color="#F4DFB6"/>
+      <stop offset="1" stop-color="#DDC399"/>
+    </linearGradient>
+    <linearGradient id="webbing">
+      <stop stop-color="#2849B6"/>
+      <stop offset=".5" stop-color="#416CF0"/>
+      <stop offset="1" stop-color="#18378E"/>
+    </linearGradient>
+  </defs>
+  <path fill="#D1EEE1" d="M0 0H300V158H0Z"/>
+  <ellipse cx="154" cy="136" rx="70" ry="12" fill="url(#shade)"/>
+  <ellipse cx="147" cy="134" rx="52" ry="8" fill="url(#shade)"/>
+  <path d="M119 55C118 4 166 3 166 51" stroke="#172E88" stroke-width="8" fill="none"/>
+  <path fill="#AA8054" d="M100 53Q148 42 190 47L201 52L188 65Z"/>
+  <path fill="#CBA474" d="M98 53L108 51L114 136L101 130L103 123L99 80L101 75Z"/>
+  <path fill="#A57C4D" d="M103 60L109 121L102 130L114 135L110 54Z"/>
+  <path fill="url(#cotton)" d="M106 53Q150 56 202 51L199 77L200 86L195 119L196 131Q169 139 112 136L114 126L109 107L110 94Z"/>
+  <path fill="#BFA070" opacity=".5" d="M112 136L128 134L115 132L117 126L111 109L114 126ZM196 131L190 124L194 114L199 82L200 86L195 119Z"/>
+  <path d="M99 62L107 61Q150 63 201 59M115 134Q150 136 195 129" fill="none" stroke="#937853" stroke-width=".7" stroke-dasharray="2 1.5"/>
+  <path d="M132 58L131 53M180 56L180 53" fill="none" stroke="#B69668" stroke-width="9"/>
+  <path d="M131 55C126 5 178 4 178 52" fill="none" stroke="url(#webbing)" stroke-width="9"/>
+  <path d="M128 51C125 9 163 4 172 32" fill="none" stroke="#729AFF" stroke-width="1"/>
+  <path fill="#2B4BD2" d="M126.5 54L135.5 54L136 68H127ZM173.5 53L182.5 52L182 67H173Z"/>
+  <path stroke="#8DA8F5" stroke-width=".7" fill="none" d="M128 56H134L128.5 66H134.5L128 56ZM175 55L181 54L174.5 65H180.5L175 55Z"/>
+  <g transform="translate(154 97) rotate(-2)">
+    <circle r="23" fill="#2A4BCF"/>
+    <path fill="#FFF2CC" d="M1-17L-11 1H-2L-6 17L12-5H3L11-17Z"/>
+  </g>
+</svg>

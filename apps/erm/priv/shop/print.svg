@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="158" viewBox="0 0 300 158">
+  <defs>
+    <radialGradient id="shade">
+      <stop stop-color="#85444F" stop-opacity=".46"/>
+      <stop offset="1" stop-color="#85444F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="paper" x2=".55" y2=".95">
+      <stop stop-color="#FFFFFE"/>
+      <stop offset="1" stop-color="#FFF5DF"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".05" y2="1">
+      <stop stop-color="#14308C"/>
+      <stop offset=".62" stop-color="#2D52E8"/>
+      <stop offset="1" stop-color="#EB937B"/>
+    </linearGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#FFD353"/>
+      <stop offset="1" stop-color="#F5781E"/>
+    </linearGradient>
+  </defs>
+  <path fill="#F5DCE1" d="M0 0H300V158H0Z"/>
+  <ellipse cx="152" cy="136" rx="70" ry="10" fill="url(#shade)"/>
+  <g transform="translate(150 78) rotate(8) skewX(3)">
+    <path fill="#693542" opacity=".18" d="M-42-52H52V58H-42Z"/>
+    <path fill="#BE9394" d="M-47-53H47V57H-47Z"/>
+    <path fill="url(#paper)" d="M-47-55H47V55H-47Z"/>
+    <path fill="url(#sky)" d="M-41-49H41V47H-41Z"/>
+    <g fill="#FFF9DA">
+      <path d="M-26-41Q-26-36-22-36Q-26-36-26-31Q-26-36-30-36Q-26-36-26-41ZM28-29Q28-26 31-26Q28-26 28-22Q28-26 25-26Q28-26 28-29Z"/>
+      <circle cx="14" cy="-41" r="1"/>
+      <circle cx="21" cy="-34" r=".65"/>
+      <circle cx="-17" cy="-30" r=".8"/>
+      <circle cx="-32" cy="-20" r="1"/>
+      <circle cx="35" cy="-10" r="1"/>
+    </g>
+    <circle r="26" cy="6" fill="url(#sun)"/>
+    <path fill="#F66630" d="M-41 5L-20-5L11 13L41-1V47H-41Z"/>
+    <path fill="#9A3656" d="M-41 12L-20 7L5 15L31 4L41 8V47H-41Z"/>
+    <path fill="#1B369E" d="M-41 8L0 20L41 6V47H-41Z"/>
+    <path fill="#101E50" d="M-41 14L-11 25L41 13V47H-41Z"/>
+    <path stroke="#3E65C9" stroke-width=".8" d="M-41 23L32 47M-41 35L-3 47M-41 44L-30 47M41 20L-41 44M41 29L-15 47M41 39L15 47"/>
+    <path fill="#FFAD33" d="M-3 21L5 19L-4 26L14 29L0 33L20 37L-30 47L-5 38L-22 33L-4 29L-12 27Z"/>
+    <path fill="#FFF7D1" d="M0-32L-16-7H-4L-10 14L15-14H2L14-32Z"/>
+  </g>
+</svg>

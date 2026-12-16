@@ -201,6 +201,8 @@ typedef struct {
   int margin;
   gboolean has_width_chars;
   int width_chars;
+  gboolean has_max_width_chars;
+  int max_width_chars;
   gboolean has_min_children;
   int min_children;
   gboolean has_max_children;
@@ -529,6 +531,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_NUMBER_OPTION("spacing", has_spacing, spacing)
     GN4_NUMBER_OPTION("margin", has_margin, margin)
     GN4_NUMBER_OPTION("width_chars", has_width_chars, width_chars)
+    GN4_NUMBER_OPTION("max_width_chars", has_max_width_chars, max_width_chars)
     GN4_NUMBER_OPTION("min_children", has_min_children, min_children)
     GN4_NUMBER_OPTION("max_children", has_max_children, max_children)
     GN4_NUMBER_OPTION("selected_index", has_selected_index, selected_index)
@@ -1429,6 +1432,8 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   /* Validate markup and chat option target types before mutating widgets.
    * pango_parse_markup does not permit HTML links, scripts or resources. */
   if ((opts->has_selectable && !GTK_IS_LABEL(target)) ||
+      (opts->has_max_width_chars && (!GTK_IS_LABEL(target) ||
+       opts->max_width_chars < 1 || opts->max_width_chars > 4096)) ||
       (opts->has_change_events && !GTK_IS_ENTRY(target)) ||
       (opts->has_submit_on_enter && !GTK_IS_TEXT_VIEW(target)) ||
       (opts->has_chat_shortcuts && !GTK_IS_WINDOW(widget)) ||
@@ -1702,6 +1707,8 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
       gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(target),
           opts->wrap ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
   }
+  if (opts->has_max_width_chars)
+    gtk_label_set_max_width_chars(GTK_LABEL(target), opts->max_width_chars);
   if (opts->has_width_chars) {
     if (GTK_IS_LABEL(target))
       gtk_label_set_width_chars(GTK_LABEL(target), opts->width_chars);

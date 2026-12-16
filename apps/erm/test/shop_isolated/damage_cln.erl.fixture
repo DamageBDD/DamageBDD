@@ -1,0 +1,49 @@
+%% Installed only into a temporary EUnit code path by run.sh.
+%% Simulate a lost response to every create, so UI tests exercise label recovery.
+-module(damage_cln).
+-export([init/0, config/0, set/2, getinfo/0, list_invoices_by_label/1,
+         create_invoice/4, decode_invoice/1, value/1]).
+
+config() ->
+    #{mode => live, network => regtest, merchant => <<"ERM Supply">>,
+      pickup => <<"Collect from the studio counter">>,
+      products => erm_shop_model:products(), included_tax_bps => 1000}.
+
+init() ->
+    ets:new(?MODULE,[public, named_table]),
+    set(network,<<"regtest">>), set(creates,0), set(state,unpaid), set(row,undefined),
+    set(age,0),set(delay,0).
+
+set(K,V) -> true = ets:insert(?MODULE,{K,V}), ok.
+value(K) -> ets:lookup_element(?MODULE,K,2).
+node_id() -> <<"02",(binary:copy(<<"ab">>,32))/binary>>.
+getinfo() -> #{network => value(network),id => node_id()}.
+
+create_invoice(Amount,Memo,Expiry,Label) ->
+    ets:update_counter(?MODULE,creates,1),
+    At = erlang:system_time(second) - value(age),
+    Bolt = <<"lnbcrt",(integer_to_binary(Amount div 100))/binary,"n1",
+             (binary:copy(<<"qpzry9x8gf2tvdw0s3jn54khce6mua7l">>,9))/binary>>,
+    Hash = binary:encode_hex(crypto:hash(sha256,Label),lowercase),
+    set(row,#{label => Label, amount_msat => Amount, description => Memo,
+              created_at => At, expiry => Expiry, expires_at => At+Expiry,
+              bolt11 => Bolt, payment_hash => Hash}),
+    timer:sleep(value(delay)),
+    {error, timeout}.
+
+list_invoices_by_label(Label) ->
+    case {value(state),value(row)} of
+        {offline,_} -> {error,unavailable};
+        {Status,#{label := Label,amount_msat := A} = R} ->
+            Row = case Status of
+                {paid,Delta} -> R#{status => <<"paid">>, paid_at => erlang:system_time(second),
+                                   payment_preimage => <<"must stay private">>,amount_received_msat => A+Delta};
+                _ -> R#{status => atom_to_binary(Status)}
+            end,
+            #{invoices => [Row]};
+        _ -> #{invoices => []}
+    end.
+
+decode_invoice(Bolt) ->
+    #{bolt11 := Bolt} = R = value(row),
+    R#{type => <<"bolt11 invoice">>,valid => true,payee => node_id(),currency => <<"bcrt">>}.

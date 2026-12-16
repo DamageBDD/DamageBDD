@@ -94,6 +94,11 @@ children. Selection is disabled on the wrapping container so focus belongs to
 the actual buttons and fields inside each tile. Older native nodes which omit
 `flow_box` from capabilities must be rebuilt before opening ERM Games.
 
+A wrapped `label` accepts `{max_width_chars, N}` (1 through 4096). This
+sets the natural width used when GTK lays out a flow box. Labels can still wrap
+on narrow screens and fill available space on wide screens. Rebuild gtknode4
+to use this hint. Older nodes ignore it and may stack panels sooner.
+
 An `entry` can opt into live updates with `{change_events, true}`. Native user
 edits emit `changed` (canonical gtkgs `change`) with the current text. Updates
 made through config do not emit this event. The option is false by default;

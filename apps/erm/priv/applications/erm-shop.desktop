@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Shop
+Comment=Browse products, check out with Lightning and view receipts
+Exec=erm shop
+TryExec=erm
+Icon=package-x-generic
+Terminal=false
+Categories=Office;Finance;
+Keywords=Shop;Shopping;Lightning;Bitcoin;Orders;Receipts;
+StartupWMClass=erm_shop

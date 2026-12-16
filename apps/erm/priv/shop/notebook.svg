@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="158" viewBox="0 0 300 158">
+  <defs>
+    <radialGradient id="shade">
+      <stop stop-color="#4A4C89" stop-opacity=".44"/>
+      <stop offset="1" stop-color="#4A4C89" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cover" x1="0" x2="1" y2="0">
+      <stop stop-color="#E6921A"/>
+      <stop offset=".045" stop-color="#FFCA57"/>
+      <stop offset=".09" stop-color="#ED971C"/>
+      <stop offset=".12" stop-color="#FFD050"/>
+      <stop offset="1" stop-color="#FFAD16"/>
+    </linearGradient>
+    <linearGradient id="pages">
+      <stop stop-color="#B3783B"/>
+      <stop offset=".08" stop-color="#F6D4A1"/>
+      <stop offset=".17" stop-color="#FFFAE7"/>
+      <stop offset="1" stop-color="#F4DEBC"/>
+    </linearGradient>
+    <pattern id="squares" patternUnits="userSpaceOnUse" width="8" height="8">
+      <path d="M0 8V0H8" fill="none" stroke="#BD590C" stroke-width=".7" opacity=".5"/>
+    </pattern>
+  </defs>
+  <path fill="#DFE2FF" d="M0 0H300V158H0Z"/>
+  <ellipse cx="153" cy="132" rx="67" ry="11" fill="url(#shade)"/>
+  <g transform="translate(149 78) scale(.93) rotate(-12) skewX(-7)">
+    <rect x="-41" y="-46" width="82" height="104" rx="5" fill="#B66415"/>
+    <path fill="url(#pages)" d="M-40 33H39V49Q39 55 32 55H-34Q-40 54-40 50Z"/>
+    <path stroke="#BC8452" opacity=".45" d="M-33 48H29M-31 52H22M4 50H35"/>
+    <path fill="#2648B8" d="M-19 50H-12L-18 68L-21 64L-25 68Z"/>
+    <path fill="#122759" d="M-19 50H-12L-13 54H-20Z"/>
+    <rect x="-42" y="-56" width="84" height="102" rx="5" fill="#BA6310"/>
+    <rect x="-42" y="-58" width="84" height="102" rx="5" fill="url(#cover)"/>
+    <path fill="url(#squares)" d="M-32-58H36Q42-58 42-52V38Q42 44 36 44H-32Z"/>
+    <path d="M-37-57H36Q40-57 41-54" stroke="#FFE492" stroke-width="1.5" fill="none"/>
+    <path fill="#31304A" opacity=".18" d="M25-58H32V44H25Z"/>
+    <path fill="#142338" d="M24-58Q24-59 25-59H29Q30-59 30-58V56Q30 58 29 58H25Q24 58 24 56Z"/>
+    <path stroke="#425275" stroke-width="1.3" d="M25-57V42"/>
+    <path stroke="#415072" stroke-width="2" d="M24 44H30"/>
+    <path fill="#15253A" d="M-5-30L-21-7H-9L-15 13L9-14H-3L8-30Z"/>
+    <path fill="none" stroke="#A64D0F" stroke-width=".9" d="M-33-57V43"/>
+  </g>
+</svg>
