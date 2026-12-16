@@ -31,6 +31,7 @@
     encrypt_secret/2,
     decrypt_secret/2,
     encrypt_store/2,
+    encrypt_insert_new/2,
     encrypt_store/3,
     retrieve_decrypt/1,
     retrieve_decrypt/2,
@@ -975,6 +976,20 @@ encrypt_store({Name, Secret}) ->
 encrypt_store(Name, Secret) ->
     #{public_key := _AeAccount, private_key := PrivateKey} = secrets:node_keypair(),
     store_secret(Name, encrypt_secret(Secret, PrivateKey)).
+
+%% Only for fresh node-global records, e.g. a new random NWC client.
+%% Even unreadable and tombstoned rows must win a race with a new session.
+encrypt_insert_new(Name, Secret) ->
+    #{private_key := Private} = secrets:node_keypair(),
+    case open_secrets_dets() of
+        {ok, Tab} ->
+            case dets:insert_new(Tab, {Name, encrypt_secret(Secret, Private)}) of
+                true -> dets:sync(Tab);
+                false -> {error, key_exists};
+                Error -> Error
+            end;
+        Error -> Error
+    end.
 
 %% Account/scope isolated storage.  New user-derived secrets must use this API.
 encrypt_store(Scope, Name, Secret) ->

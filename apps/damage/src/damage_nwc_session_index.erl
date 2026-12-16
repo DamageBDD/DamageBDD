@@ -7,6 +7,7 @@
 -export([
     put/3,
     put/4,
+    insert_new/4,
     get/1,
     delete/1,
     mark_revoked/1,
@@ -33,6 +34,19 @@ put(ClientPubHex0, Owner0, LedgerCt0, Meta0) ->
         meta => Meta
     }),
     ok = secrets:encrypt_store(Key, Value).
+
+%% Separate path to preserve all existing records, including unreadable ones.
+insert_new(Client, Owner, Ct, Meta) ->
+    Record = #{client_pubkey => Client, owner => Owner, ledger_ct => Ct,
+               meta => normalize_meta(Meta)},
+    case secrets:encrypt_insert_new(secret_key(Client), term_to_binary(Record)) of
+        ok ->
+            case get(Client) of
+                {ok, Record} -> ok;
+                _ -> {error, session_readback_failed}
+            end;
+        Error -> Error
+    end.
 
 -spec get(binary() | list()) -> {ok, map()} | {error, not_found}.
 get(ClientPubHex0) ->

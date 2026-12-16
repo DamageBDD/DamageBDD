@@ -10,6 +10,7 @@
 -export([from_json/2, to_json/2, allowed_methods/2, is_authorized/2]).
 -export([trails/0]).
 -export([resolve_user_ledger_ct/1, l402_mint_readiness/0, with_l402_mint_ready/3]).
+-export([l402_staged_mint_check/0]).
 -export([ledger_src_path/0]).
 -export([ledger_call_user_dry/4]).
 -export([ledger_call_user/4]).
@@ -123,9 +124,15 @@ is_authorized(Req, #{action := mint} = State) ->
 is_authorized(Req, State) ->
     damage_http:is_authorized(Req, State).
 
+with_l402_mint_ready(Req, #{nwc_l402_order := _} = State, _) ->
+    %% Invalid proof returning via the generic authentication error callback.
+    %% Do not create a second invoice.
+    mint_gate_reply(401, #{error => <<"INVALID_MINT_AUTHORIZATION">>}, Req, State);
 with_l402_mint_ready(Req, #{nwc_mint_json := Json} = State, Continue) ->
-    case l402_mint_readiness(Json) of
+    case l402_mint_plan(Json) of
         ok -> Continue(Req, State);
+        {ok, Order} ->
+            Continue(Req#{nwc_l402_order => Order}, State#{nwc_l402_order => Order});
         {error, Body} -> mint_gate_reply(503, Body, Req, State)
     end;
 with_l402_mint_ready(Req, State, Continue) ->
@@ -150,9 +157,30 @@ mint_gate_reply(Status, Body, Req, State) ->
 %% Free, read-only checks for the account a Lightning payer will actually use.
 %% Pre-provisioning is required for paid minting. An authenticated owner's
 %% explicitly configured bootstrap and signing-intent flows are independent.
-l402_mint_readiness() -> l402_mint_readiness(#{}).
+l402_mint_readiness() ->
+    case l402_mint_plan(#{}) of
+        {ok, _} -> ok;
+        Other -> Other
+    end.
 
-l402_mint_readiness(Json) ->
+%% Operator console only. No HTTP route, no activation, no L402 order.
+l402_staged_mint_check() ->
+    damage_nwc_l402_new:staged_check(fun new_wallet_params/1).
+
+l402_mint_plan(Json) ->
+    case application:get_env(damage, nwc_l402_new_wallets) of
+        undefined -> legacy_l402_mint_readiness(Json);
+        {ok, Pins} ->
+            case damage_nwc_l402_new:prepare(Pins, Json, fun new_wallet_params/1) of
+                {ok, _} = Ready -> Ready;
+                {error, Why} -> mint_readiness_error(server_signed, Why)
+            end
+    end.
+
+new_wallet_params(Json) ->
+    {nwc_wallet_pubhex(), sanitize_nwc_relays(mint_relays(Json))}.
+
+legacy_l402_mint_readiness(Json) ->
     Mode = ledger_mode(),
     Result = damage_nwc_registry_safety:call(fun() -> l402_mint_prerequisites(Mode, Json) end),
     case Result of
@@ -246,13 +274,34 @@ relay_query(Relays0) ->
         ],
         "&"
     ).
+
+%% An authenticated new-wallet order has no route into legacy provisioning.
+from_json_mint(Req, #{nwc_l402_order := _, nwc_mint_json := Json} = State) ->
+    case damage_nwc_l402_new:redeem(State, Json, fun new_wallet_params/1) of
+        {ok, #{wallet_pubkey := Pub, relays := Relays, secret_hex := Secret} = Data} ->
+            URI = build_nwc_uri(Pub, relay_query(Relays), Secret),
+            Headers = #{<<"content-type">> => <<"application/json">>,
+                        <<"cache-control">> => <<"no-store">>},
+            Body = mint_usable_body(Data#{nwc_uri => URI, intents => []}),
+            {stop, cowboy_req:reply(200, Headers, jsx:encode(Body), Req), State};
+        {error, Why} ->
+            {error, Body} = mint_readiness_error(server_signed, Why),
+            mint_gate_reply(503, Body, Req, State)
+    end;
 from_json_mint(Req, #{nwc_mint_json := Json} = State) ->
     mint_session(Json, Req, maps:remove(nwc_mint_json, State));
 from_json_mint(Req0, State = #{action := mint}) ->
     {ok, Raw, Req} = cowboy_req:read_body(Req0),
     mint_session(jsx:decode(Raw, [return_maps]), Req, State).
 
-mint_session(Json, Req, State) ->
+mint_session(Json, Req, #{auth_type := l402} = State) ->
+    case application:get_env(damage, nwc_l402_new_wallets) of
+        undefined -> legacy_mint_session(Json, Req, State);
+        _ -> mint_gate_reply(503, #{error => <<"MISSING_MINT_PREFLIGHT">>}, Req, State)
+    end;
+mint_session(Json, Req, State) -> legacy_mint_session(Json, Req, State).
+
+legacy_mint_session(Json, Req, State) ->
 
     Owner = to_bin(maps:get(public_key, State)),
     Relays = mint_relays(Json),

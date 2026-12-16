@@ -21,6 +21,7 @@
 
 -export([start_link/0, child_spec/0]).
 -export([verify_authorization/2, challenge/3, challenge_with_body/4, parse_authorization/1]).
+-export([subscription_ready/0]).
 -export([get_meta/1, get_damage_available/1, consume_damage/2]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
@@ -65,6 +66,10 @@ init([]) ->
         end,
     {ok, #state{subscribed = Subscribed}}.
 
+handle_call(subscription_ready, _From, S) ->
+    Ready = S#state.subscribed andalso
+        lists:all(fun(T) -> ets:info(T, owner) =:= self() end, [?TAB, ?TAB_HASH, ?TAB_INV]),
+    {reply, Ready, S};
 handle_call({get_meta, MacB64}, _From, S) ->
     Reply =
         case ets:lookup(?TAB, MacB64) of
@@ -115,6 +120,9 @@ code_change(_Old, S, _Extra) -> {ok, S}.
 %%% -------------------------------------------------------------------
 %%% Public API wrappers
 %%% -------------------------------------------------------------------
+
+subscription_ready() ->
+    gen_server:call(?MODULE, subscription_ready, 3000).
 
 get_meta(MacB64) ->
     gen_server:call(?MODULE, {get_meta, MacB64}).
@@ -180,7 +188,7 @@ challenge_with_body(Req0, Scope, AmountMsat, BodyBin) ->
 
 issue_challenge(Req0, Scope, AmountMsat, BodyBin, MacB64, Uses, Bolt11, PaymentHashHex, ExpiresAt) ->
     ensure_tabs(),
-    Meta = #{
+    Base = #{
         scope => Scope,
         amount_msat => AmountMsat,
         macaroon => MacB64,
@@ -196,6 +204,12 @@ issue_challenge(Req0, Scope, AmountMsat, BodyBin, MacB64, Uses, Bolt11, PaymentH
         damage_available => 0
     },
 
+    %% Only the preflight in damage_nwc_http sets this private request field.
+    Meta = case Req0 of
+        #{nwc_l402_order := Order} when Scope =:= <<"/mint">> ->
+            Base#{nwc_l402_order => Order, uses_left => 1};
+        _ -> Base
+    end,
     ets:insert(?TAB, {MacB64, Meta}),
     ets:insert(?TAB_HASH, {PaymentHashHex, MacB64}),
     ets:insert(?TAB_INV, {Bolt11, MacB64}),
@@ -403,8 +417,14 @@ to_int(_) ->
 %%% Token verification (now includes "paid" and uses_left)
 %%% -------------------------------------------------------------------
 
-verify_token(MacB64, PreimageHex, _Req) ->
+verify_token(MacB64, PreimageHex, Req) ->
     case ets:lookup(?TAB, MacB64) of
+        [{_, #{nwc_l402_order := Order} = Meta0}] ->
+            %% An isolated mint proof works once, only for the original order.
+            %% Compare before consumption, including when called on another route.
+            verify_new_mint(Req, Order, MacB64, PreimageHex, Meta0);
+        [_] when is_map_key(nwc_l402_order, Req) ->
+            {error, wrong_mint_order};
         [{_, Meta0}] ->
             case is_expired(Meta0) of
                 true ->
@@ -434,6 +454,25 @@ verify_token(MacB64, PreimageHex, _Req) ->
         [] ->
             {error, unknown}
     end.
+
+verify_new_mint(#{nwc_l402_order := Order}, Order, Mac, Pre,
+                #{scope := <<"/mint">>, uses_left := 1, paid := true,
+                  paid_msat := Paid, amount_msat := Due, payment_hash_hex := Hash} = Meta)
+        when is_binary(Order), byte_size(Order) =:= 32,
+             is_integer(Paid), is_integer(Due), Paid >= Due, Due > 0 ->
+    case not is_expired(Meta) andalso proof_ok(Hash, Pre) of
+        true ->
+            %% Atomic compare-and-swap even for simultaneous redemptions.
+            New = Meta#{uses_left => 0},
+            Match = [{{Mac, '$1'}, [{'=:=', '$1', {const, Meta}}],
+                      [{{Mac, {const, New}}}]}],
+            case ets:select_replace(?TAB, Match) of
+                1 -> damage_metrics:l402_redeemed(), {ok, New};
+                0 -> {error, exhausted}
+            end;
+        false -> {error, invalid}
+    end;
+verify_new_mint(_, _, _, _, _) -> {error, wrong_mint_order}.
 
 is_expired(#{expires_at := ExpiresAt}) ->
     erlang:system_time(second) > ExpiresAt.
