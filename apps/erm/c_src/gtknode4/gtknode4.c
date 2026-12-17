@@ -2815,7 +2815,9 @@ gboolean gn4_poll_erlang(Gn4State *st) {
   descriptor.fd = st->dist_fd;
   descriptor.events = POLLIN;
   descriptor.revents = 0;
-  result = poll(&descriptor, 1, 0);
+  /* Wait for commands between GTK turns. Chained widget operations can
+   * proceed as soon as the next request arrives, including during a click. */
+  result = poll(&descriptor, 1, 5);
   if (result == 0)
     return TRUE;
   if (result < 0) {
@@ -3010,7 +3012,6 @@ gboolean gn4_main_loop(Gn4State *st) {
       break;
     if (!gn4_poll_erlang(st))
       return FALSE;
-    g_usleep(5000);
   }
   return TRUE;
 }

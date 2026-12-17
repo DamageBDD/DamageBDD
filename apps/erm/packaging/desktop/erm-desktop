@@ -87,6 +87,16 @@ else
     unset ERM_SESSION_DESKTOP_PATH
 fi
 export PATH
+if [ "$role" = panel ] && [ "${ERM_PANEL_MANAGED:-0}" = 1 ]; then
+    # Read literal values for this display, including explicitly empty lists.
+    for key in PLATFORM ERM_PANEL_EDGE ERM_PANEL_HEIGHT ERM_PANEL_PRIMARY ERM_PANEL_ZONES; do
+        if value=$(timeout 3s herbstclient getenv "ERM_PANEL_CONFIG_${key#ERM_PANEL_}" 2>/dev/null); then
+            export "$key=$value"
+        else
+            unset "$key"
+        fi
+    done
+fi
 ulimit -c 0
 ERL_CRASH_DUMP=/dev/null
 export ERL_CRASH_DUMP

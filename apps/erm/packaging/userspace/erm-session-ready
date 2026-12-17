@@ -100,6 +100,13 @@ case "${1:-}" in
     --library) ;;
     --login) erm_report_check erm_login_ready ;;
     --display) erm_report_check erm_display_ready ;;
+    --panel)
+        # Conventional graphical logins and standalone panels keep their owner.
+        [ "${ERM_MANAGED_SESSION:-}" = 1 ] || exit 1
+        erm_report_check erm_session_is_ready || exit 1
+        # An older WM config has its own launcher and does not publish this value.
+        policy=$(timeout 3s herbstclient getenv ERM_PANEL_CONFIG_POLICY) || exit 1
+        [ "$policy" != off ] ;;
     '') erm_report_check erm_session_is_ready ;;
     *) exit 64 ;;
 esac

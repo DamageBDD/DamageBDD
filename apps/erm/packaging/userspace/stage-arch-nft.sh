@@ -50,6 +50,7 @@ pkgver=$(field pkgver)
 for path in "opt/erm-user/erts-$erts/bin/beam.smp" \
             opt/erm-user/bin/erm-user opt/erm-user/bin/erm-desktop opt/erm-user/bin/erm-setup \
             opt/erm-user/share/erm-user/systemd/user/erm-user.service \
+            opt/erm-user/share/erm-user/systemd/user/erm-panel.service \
             opt/erm-user/share/erm-desktop/erm_greeter; do
     member "$path" >/dev/null || fail "missing desktop payload: $path"
 done

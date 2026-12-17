@@ -57,6 +57,7 @@ class SetupTests(unittest.TestCase):
             "releases/0.1.0/start.boot": "fixture runtime boot\n",
             "lib/erm-0.1.0/ebin/erm.app": "fixture application\n",
             "share/erm-user/systemd/user/erm-user.service": "[Unit]\\nDescription=Fixture\\n",
+            "share/erm-user/systemd/user/erm-panel.service": "[Unit]\nDescription=Panel fixture\n",
             "share/erm-user/erm-autostart.desktop": "[Desktop Entry]\\nName=ERM\\n",
             "share/erm-user/erm-herbstluftwm.desktop": "[Desktop Entry]\\nName=ERM (herbstluftwm)\\n",
         }
@@ -108,6 +109,7 @@ class SetupTests(unittest.TestCase):
     def test_install_enables_graphical_user_unit_and_desktop_entries(self):
         self.install()
         for name in ["opt/erm-user/bin/erm-setup", "usr/lib/systemd/user/erm-user.service",
+                     "usr/lib/systemd/user/erm-panel.service",
                      "usr/lib/systemd/user/erm-session.target", "etc/xdg/autostart/erm-autostart.desktop",
                      "usr/share/xsessions/erm-herbstluftwm.desktop", "etc/erm/greeter.config",
                      "etc/greetd/erm.toml", "usr/lib/systemd/system/erm-greetd-switch.service",

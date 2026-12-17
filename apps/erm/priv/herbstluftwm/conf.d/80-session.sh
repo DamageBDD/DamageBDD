@@ -8,7 +8,15 @@ if exists xset; then
     fi
 fi
 exists xsetroot && xsetroot -cursor_name left_ptr
-# A single panel VM owns the tray and docks on all monitors.
+# The authenticated runtime starts its companion at login and on every ERM
+# restart. Reload the companion after publishing any changed WM settings.
+if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    if [[ ${panel_reload:-0} == 1 ]] && systemctl --user is-active --quiet erm-user.service; then
+        systemctl --user --no-block restart erm-panel.service
+    fi
+    return 0
+fi
+# A standalone WM has no ERM service dependency.
 hc emit_hook quit_panel
 if [[ ${ERM_PANEL:-auto} != off ]]; then
     (

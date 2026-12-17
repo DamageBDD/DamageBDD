@@ -48,8 +48,10 @@ smoke(Path) ->
         #{overlay:=activity} = erm_panel:status(),
         Item = #{id=><<"test">>,icon=><<"audio-volume-high-symbolic">>,
                  pixmap=>undefined,attention=>false,title=><<"Sound">>},
-        erm_panel ! {panel_items,[Item#{id=>integer_to_binary(I)} || I <- lists:seq(1,15)]},
+        Items = [Item#{id=>integer_to_binary(I)} || I <- lists:seq(1,15)],
+        erm_panel ! {panel_items,Items},
         #{status_notifiers:=15} = erm_panel:status(),
+        tray_updates_keep_buttons(Items),
         %% Allow GTK a frame to negotiate the natural width of the title
         %% and the full tray, then check the actual dock on the server.
         timer:sleep(120),
@@ -95,6 +97,22 @@ await(Check,N) ->
         true -> ok;
         false -> timer:sleep(50),await(Check,N-1)
     end.
+
+tray_updates_keep_buttons(Items) ->
+    await_tray(),
+    erm_panel ! {gtkgs,0,click,next_tray,[]},
+    #{bars:=[#{page:=1,tray_buttons:=Buttons}]} = sys:get_state(erm_panel),
+    [First|_] = Buttons,
+    {activate,Key} = gtkgs:read(First,data),
+    [erm_panel ! {panel_items,[I#{title=>integer_to_binary(N),attention=>true} || I <- Items]}
+        || N <- lists:seq(1,50)],
+    await_tray(),
+    #{bars:=[#{page:=1,tray_buttons:=Buttons}]} = sys:get_state(erm_panel),
+    ?assertEqual({activate,Key},gtkgs:read(First,data)),
+    ?assertMatch(#{tooltip:=<<"50">>},gtkgs:read(First,options)).
+
+await_tray() ->
+    await(fun(_) -> not maps:is_key(tray_pending,sys:get_state(erm_panel)) end).
 
 tag_refs() ->
     #{bars:=Bars} = sys:get_state(erm_panel),

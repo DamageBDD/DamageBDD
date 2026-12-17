@@ -109,6 +109,7 @@ check_command_link() {
 }
 for name in erm erm-shell; do check_command_link "$name"; done
 for name in releases/start_erl.data share/erm-user/systemd/user/erm-user.service \
+    share/erm-user/systemd/user/erm-panel.service \
     share/erm-user/erm-autostart.desktop share/erm-user/erm-herbstluftwm.desktop \
     share/erm-desktop/erm-greetd-switch.service share/erm-desktop/check-switch-vt.py share/erm-desktop/greetd-switch.toml \
     share/erm-desktop/greetd.toml share/erm-desktop/greetd-erm.conf \
@@ -261,6 +262,7 @@ install_config() {
 install_file 0755 "$share/erm_greeter" "$prefix/usr/lib/erm-greeter/bin/erm_greeter"
 install_file 0755 "$share/erm_session" "$prefix/usr/lib/erm-session/bin/erm_session"
 install_file 0644 "$user_share/systemd/user/erm-user.service" "$prefix/usr/lib/systemd/user/erm-user.service"
+install_file 0644 "$user_share/systemd/user/erm-panel.service" "$prefix/usr/lib/systemd/user/erm-panel.service"
 install_file 0644 "$share/erm-greetd-switch.service" "$prefix/usr/lib/systemd/system/erm-greetd-switch.service"
 install_file 0644 "$share/erm-session.target" "$prefix/usr/lib/systemd/user/erm-session.target"
 install_file 0644 "$share/erm-greeter.sysusers" "$prefix/usr/lib/sysusers.d/erm-greeter.conf"

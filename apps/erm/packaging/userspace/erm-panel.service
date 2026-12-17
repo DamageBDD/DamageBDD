@@ -1,0 +1,18 @@
+[Unit]
+Description=ERM herbstluftwm panel
+PartOf=erm-user.service
+Requisite=erm-user.service
+After=erm-user.service
+
+[Service]
+Type=simple
+ExecCondition=/opt/erm-user/bin/erm-session-ready --panel
+Environment=ERM_PANEL_MANAGED=1
+ExecStart=/opt/erm-user/bin/erm-desktop panel
+WorkingDirectory=%h
+UMask=0077
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group

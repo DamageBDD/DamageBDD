@@ -25,6 +25,11 @@ if name == "xdpyinfo":
     allowed = json.loads((root / "probe.json").read_text())
     sys.exit(0 if [os.environ.get("DISPLAY"), os.environ.get("XAUTHORITY")] == allowed else 1)
 if name == "herbstclient":
+    if args == ["getenv", "ERM_PANEL_CONFIG_POLICY"]:
+        policy = root / "panel-policy"
+        if not policy.exists(): sys.exit(1)
+        print(policy.read_text())
+        sys.exit(0)
     print((root / "ready-token").read_text())
     sys.exit(0)
 if name == "loginctl":
@@ -241,6 +246,13 @@ class InstalledSessionTests(unittest.TestCase):
 
     def test_service_and_desktop_entries_have_login_scoped_activation(self):
         unit = (PACKAGE / "erm-user.service").read_text()
+        panel = (PACKAGE / "erm-panel.service").read_text()
+        self.assertIn("Wants=erm-panel.service", unit)
+        self.assertIn("PartOf=erm-user.service", panel)
+        self.assertIn("After=erm-user.service", panel)
+        self.assertIn("Requisite=erm-user.service", panel)
+        self.assertIn("ExecCondition=/opt/erm-user/bin/erm-session-ready --panel", panel)
+        self.assertIn("ExecStart=/opt/erm-user/bin/erm-desktop panel", panel)
         self.assertIn("ExecCondition=/opt/erm-user/bin/erm-session-ready", unit)
         self.assertIn("WantedBy=graphical-session.target", unit)
         self.assertNotIn("default.target", unit)
@@ -249,6 +261,18 @@ class InstalledSessionTests(unittest.TestCase):
         self.assertNotIn("X-systemd-skip", entry)
         self.assertIn("Exec=/opt/erm-user/bin/erm-desktop xsession",
                       (PACKAGE / "erm-herbstluftwm.desktop").read_text())
+
+    def test_panel_service_requires_its_live_wm_and_enabled_policy(self):
+        env = dict(self.env, ERM_MANAGED_SESSION="1", ERM_HLWM_SESSION_TOKEN="current-token", **self.owner())
+        (self.root / "ready-token").write_text("current-token")
+        for policy, ready in [(None, False), ("off", False), ("auto", True)]:
+            with self.subTest(policy=policy):
+                if policy is not None:
+                    (self.root / "panel-policy").write_text(policy)
+                self.assertEqual(self.run_script("erm-session-ready", ("--panel",), env).returncode == 0, ready)
+        for mismatch in [dict(ERM_MANAGED_SESSION="0"), dict(ERM_HLWM_SESSION_TOKEN="old"),
+                         dict(ERM_SESSION_OWNER_START="0"), dict(DISPLAY="")]:
+            self.assertNotEqual(self.run_script("erm-session-ready", ("--panel",), {**env, **mismatch}).returncode, 0)
 
     def test_xsession_launch_adopts_display_without_tty_broker_or_xorg_executable(self):
         for part in ("releases/0.1.0", "erts-test/bin", "lib/erm-0.1.0/ebin"):

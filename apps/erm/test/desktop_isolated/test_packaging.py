@@ -56,6 +56,23 @@ class LauncherTests(unittest.TestCase):
                                    "ERM_DM_XORG_EXECUTABLE": str(self.root / "bin/Xorg"),
                                    "ERM_TEST_OWNER_LOG": str(self.root / "owner.log"), **env})
 
+    def test_panel_restart_reads_current_wm_settings_as_data(self):
+        tools = self.root / 'erts-1.2.3/bin'
+        client = tools / 'herbstclient'
+        client.write_text('#!/bin/sh\n[ "$1" = getenv ] || exit 1\n'
+                          'case "$2" in ERM_PANEL_CONFIG_HEIGHT) cat "$HOME/height";; '
+                          'ERM_PANEL_CONFIG_ZONES) echo "Europe/London, City With Spaces";; '
+                          '*) exit 1;; esac\n')
+        client.chmod(0o755)
+        (tools / 'erlexec').write_text('#!/bin/sh\nprintf "%s\\n" "$ERM_PANEL_HEIGHT" '
+                                      '"$ERM_PANEL_ZONES" "${ERM_PANEL_EDGE-unset}"\n')
+        for height in ('45', '60'):
+            (self.root / 'height').write_text(height)
+            result = self.run_launcher('panel', HOME=str(self.root), ERM_PANEL_MANAGED='1',
+                                       ERM_PANEL_HEIGHT='stale', ERM_PANEL_EDGE='bottom')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [height, 'Europe/London, City With Spaces', 'unset'])
+
     def test_greeter_uses_private_home_clean_boot_and_fixed_entry(self):
         p = self.run_launcher("greeter", ERL_FLAGS="-name damage@localhost",
                               ERL_AFLAGS="-eval hostile", ERL_ZFLAGS="-setcookie shared")
@@ -363,6 +380,8 @@ class StagingTests(unittest.TestCase):
             self.assertTrue((self.release / "share/erm-user" / name).is_file(), name)
         unit = (self.release / "share/erm-user/systemd/user/erm-user.service").read_text()
         self.assertIn("ExecCondition=/opt/erm-user/bin/erm-session-ready", unit)
+        self.assertEqual((self.release / "share/erm-user/systemd/user/erm-panel.service").read_bytes(),
+                         (APP / "packaging/userspace/erm-panel.service").read_bytes())
         self.assertTrue(os.access(self.release / "share/erm-desktop/postinst.d/40-erm-setup.sh", os.X_OK))
         self.assertTrue(os.access(self.release / "postinst.d/40-erm-setup.sh", os.X_OK))
         self.assertEqual((self.release / "postinst.d/40-erm-setup.sh").read_bytes(),

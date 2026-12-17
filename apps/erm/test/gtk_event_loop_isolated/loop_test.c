@@ -10,17 +10,19 @@ typedef struct {
   Gn4State state;
   int peer;
   unsigned dispatches;
-  gboolean wait_for_tick;
-  gboolean acknowledged;
+  unsigned ticks_left;
 } Test;
 
 static gboolean busy_source(gpointer data) {
   Test *test = data;
   char reply[4];
   test->dispatches++;
-  if (test->wait_for_tick && recv(test->peer, reply, 4, MSG_DONTWAIT) == 4) {
+  if (test->ticks_left && recv(test->peer, reply, 4, MSG_DONTWAIT) == 4) {
     assert(memcmp(reply, "\0\0\0\0", 4) == 0);
-    test->acknowledged = TRUE;
+    if (--test->ticks_left) {
+      assert(write(test->peer, reply, sizeof(reply)) == sizeof(reply));
+      return G_SOURCE_CONTINUE;
+    }
     test->state.running = FALSE;
     return G_SOURCE_REMOVE;
   }
@@ -41,11 +43,13 @@ int main(int argc, char **argv) {
   test.peer = sockets[1];
 
   if (!strcmp(argv[1], "main")) {
-    test.wait_for_tick = TRUE;
+    /* Simulate the sequential round trips used to build widgets. Sleeping
+     * for 5 ms after each reply would exceed the existing four-second limit. */
+    test.ticks_left = 1024;
     g_idle_add(busy_source, &test);
     assert(write(test.peer, "\0\0\0\0", 4) == 4);
     gn4_main_loop(&test.state);
-    assert(test.dispatches > 0 && test.acknowledged);
+    assert(test.dispatches > 0 && test.ticks_left == 0);
   } else if (!strcmp(argv[1], "sync")) {
     guint source = g_idle_add(busy_source, &test);
     assert(ei_x_new(&command) == 0);

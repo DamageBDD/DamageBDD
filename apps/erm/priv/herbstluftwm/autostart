@@ -36,6 +36,10 @@ if [[ ${ERM_HLWM_FIX_AUTH:-1} == 1 ]]; then
 fi
 exists herbstclient || { printf '%s\n' 'herbstclient is required' >&2; exit 1; }
 if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    panel_reload=0
+    if [[ $(hc get_attr my_erm_session_ready 2>/dev/null) == "$ERM_HLWM_SESSION_TOKEN" ]]; then
+        panel_reload=1
+    fi
     hc silent new_attr string my_erm_session_ready || true
     hc set_attr my_erm_session_ready '' || exit 1
 fi
@@ -84,6 +88,15 @@ fi
 # so no hook can be missed; the per-login token prevents stale readiness.
 # Reloads update WM settings but never launch a second ERM instance here.
 if [[ ${ERM_MANAGED_SESSION:-0} == 1 ]]; then
+    # Publish the panel policy and local overrides before waking the session
+    # host. Its first erm-user.service start pulls in erm-panel.service.
+    hc setenv ERM_PANEL_CONFIG_POLICY "${ERM_PANEL:-auto}" || exit 1
+    hc setenv ERM_PANEL_CONFIG_PRIMARY "${terminal_primary:-0}" || exit 1
+    for key in PLATFORM ERM_PANEL_EDGE ERM_PANEL_HEIGHT ERM_PANEL_ZONES; do
+        published="ERM_PANEL_CONFIG_${key#ERM_PANEL_}"
+        if [[ -v $key ]]; then hc setenv "$published" "${!key}" || exit 1
+        else hc unsetenv "$published" || true; fi
+    done
     hc set_attr my_erm_session_ready "$ERM_HLWM_SESSION_TOKEN" || exit 1
     hc emit_hook erm_session_ready "$ERM_HLWM_SESSION_TOKEN"
 fi

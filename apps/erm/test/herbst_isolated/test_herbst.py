@@ -99,6 +99,8 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\\n')
 if sys.argv[1:2] == ['list_monitors']:
     print('0: 1920x1080+0+0 with tag "1"')
+if sys.argv[1:] == ['get_attr', 'my_erm_session_ready']:
+    print(os.environ.get('ERM_TEST_PRIOR_TOKEN', ''))
 clients = json.loads(os.environ.get('ERM_TEST_CLIENTS', '{}'))
 if sys.argv[1:2] == ['foreach']:
     for wid in clients:
@@ -363,6 +365,34 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         rows = self.commands()
         self.assertEqual(rows.count(['set_attr', 'my_erm_session_ready', 'login-token-1']), 2)
         self.assertFalse(any(row[:1] == ['spawn'] for row in rows))
+
+    def test_panel_settings_and_owner_follow_managed_login_and_reload(self):
+        shutil.copyfile(ASSETS / 'conf.d/80-session.sh', self.config / 'conf.d/80-session.sh')
+        self.write_program(self.bin / 'systemctl', '''
+import json, os, sys
+with open(os.environ['ERM_TEST_LOG'], 'a') as f:
+    f.write(json.dumps(['systemctl', *sys.argv[1:]]) + '\\n')
+''')
+        local = self.home / '.config/herbstluftwm/local.sh'
+        local.parent.mkdir(parents=True)
+        local.write_text('ERM_PANEL=off\nERM_PANEL_HEIGHT=52\n')
+        self.assertEqual(self.run_autostart().returncode, 0)
+        rows = self.commands()
+        ready = rows.index(['set_attr', 'my_erm_session_ready', 'login-token-1'])
+        self.assertLess(rows.index(['setenv', 'ERM_PANEL_CONFIG_POLICY', 'off']), ready)
+        self.assertLess(rows.index(['setenv', 'ERM_PANEL_CONFIG_HEIGHT', '52']), ready)
+        self.assertFalse(any(row[0] == 'systemctl' for row in rows))
+
+        local.unlink()
+        self.log.unlink()
+        self.env.update(ERM_TEST_PRIOR_TOKEN='login-token-1', ERM_PANEL_CONFIG_POLICY='off',
+                        ERM_PANEL_CONFIG_HEIGHT='52')
+        self.assertEqual(self.run_autostart().returncode, 0)
+        rows = self.commands()
+        self.assertIn(['setenv', 'ERM_PANEL_CONFIG_POLICY', 'auto'], rows)
+        self.assertIn(['unsetenv', 'ERM_PANEL_CONFIG_HEIGHT'], rows)
+        self.assertIn(['systemctl', '--user', '--no-block', 'restart', 'erm-panel.service'], rows)
+        self.assertNotIn(['emit_hook', 'quit_panel'], rows)
 
     def test_user_overrides_preserved_and_loaded(self):
         config = self.home / '.config' / 'herbstluftwm'

@@ -2,6 +2,7 @@
 Description=ERM userspace desktop runtime
 Documentation=https://damagebdd.com
 PartOf=graphical-session.target
+Wants=erm-panel.service
 After=graphical-session-pre.target
 
 [Service]

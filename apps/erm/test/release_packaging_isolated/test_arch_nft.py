@@ -21,6 +21,7 @@ MEMBERS = {
     "opt/erm-user/bin/erm-desktop": "desktop",
     "opt/erm-user/bin/erm-setup": "setup",
     "opt/erm-user/share/erm-user/systemd/user/erm-user.service": "service",
+    "opt/erm-user/share/erm-user/systemd/user/erm-panel.service": "service",
     "opt/erm-user/share/erm-desktop/erm_greeter": "greeter",
     "opt/erm-user/lib/erm-2.1/priv/erm_greetd_auth": "auth",
 }

@@ -239,27 +239,56 @@ page(Cap,Len,Count,Requested) ->
     {Index,Pages,Start,Sni,Skip,X}.
 
 tray(#{primary:=false}=B,_,_,_) -> B;
-tray(#{tray:=T,xid:=Id,slots:=Slots,capacity:=Cap,clock_width:=CW,
-       rect:={X,_,W,H}}=B,Items,Count,Page) ->
+tray(#{capacity:=Cap,icons:=Old}=B,Items,Count,Page) ->
     {Index,Pages,Start,Sni,Skip,N} = page(Cap,length(Items),Count,Page),
     Visible = lists:sublist(Items,Start+1,Sni),
+    Layout = {Index,Pages,[Id || #{id:=Id} <- Visible],Skip,N},
+    case icon_sources(Visible) =:= icon_sources(Old) of
+        true -> ok;
+        false -> ok = gtkgs:set_stylesheet(erm_panel_tray,erm_panel_icons:css(Visible))
+    end,
+    case B of
+        #{tray_layout:=Layout,tray_buttons:=Buttons} ->
+            %% Preserve the pressed widget when its title, image or status changes.
+            [update_icon(Ref,Pos,Before,After) ||
+                {Pos,{Ref,Before,After}} <- lists:enumerate(lists:zip3(Buttons,Old,Visible))],
+            B#{icons=>Visible};
+        _ ->
+            rebuild_tray(B#{tray_layout=>Layout},Visible,Index,Pages,Skip,N)
+    end.
+
+rebuild_tray(#{tray:=T,xid:=Id,slots:=Slots,clock_width:=CW,rect:={X,_,W,H}}=B,
+             Visible,Index,Pages,Skip,N) ->
     [gtkgs:destroy(R) || R <- Slots],
-    ok = gtkgs:set_stylesheet(erm_panel_tray,erm_panel_icons:css(Visible)),
     More = case Pages>1 of
         false -> [];
         true -> [slot(T,"›",next_tray,"ep_more",["Next tray page  ",integer_to_list(Index+1),
                   " / ",integer_to_list(Pages)])]
     end,
-    Buttons = [slot(T,erm_panel_icons:label(Item),{activate,Key},
-                    ["ep_icon",integer_to_list(Num),case Attention of true -> " ep_attention"; false -> "" end],
-                    Title) || {Num,#{id:=Key,title:=Title,attention:=Attention}=Item} <- lists:enumerate(Visible)],
+    Buttons = [widget(button,T,[{data,{activate,Key}},{width,?SLOT}|icon_options(Num,Item)])
+               || {Num,#{id:=Key}=Item} <- lists:enumerate(Visible)],
     Pad = case N of
         0 -> [];
         _ -> [widget(frame,T,[{width,N*?SLOT}])]
     end,
     Left = W-CW-N*?SLOT,
     ok = erm_panel_x11:tray(Id,{Left,0,N*?SLOT,H},?SLOT,Skip),
-    B#{page=>Index,icons=>Visible,slots=>More++Buttons++Pad,icon_x=>X+Left-Sni*?SLOT}.
+    B#{page=>Index,icons=>Visible,tray_buttons=>Buttons,slots=>More++Buttons++Pad,
+       icon_x=>X+Left-length(Visible)*?SLOT}.
+
+icon_sources(Items) -> [maps:with([icon,pixmap],Item) || Item <- Items].
+
+icon_options(Pos,#{title:=Title,attention:=Attention}=Item) ->
+    Suffix = case Attention of true -> " ep_attention"; false -> "" end,
+    Class = bin(["ep_slot ep_icon",integer_to_list(Pos),Suffix]),
+    [{label,erm_panel_icons:label(Item)},{classes,Class},{tooltip,Title},{accessible_label,Title}].
+
+update_icon(_,_,Item,Item) -> ok;
+update_icon(Ref,Pos,Before,After) ->
+    case icon_options(Pos,After) -- icon_options(Pos,Before) of
+        [] -> ok;
+        Changes -> set(Ref,Changes)
+    end.
 
 slot(Parent,Text,Action,Class,Title) ->
     B = button(Parent,Text,Action,bin(["ep_slot ",Class]),Title),

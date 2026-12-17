@@ -166,9 +166,12 @@ handle_info({panel_hook,Hook},S) when Hook=:=quit; Hook=:=reload -> {stop,normal
 handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity ->
     {noreply,toggle(Kind,focused(S),S)};
 handle_info({panel_items,Items},#{items:=Items}=S) -> {noreply,S};
-handle_info({panel_items,Items},S) -> {noreply,tray(S#{items=>Items},0)};
+handle_info({panel_items,Items},S) -> {noreply,schedule_tray(S#{items=>Items})};
 handle_info({panel_xembed,N},#{count:=N}=S) -> {noreply,S};
-handle_info({panel_xembed,N},S) -> {noreply,tray(S#{count=>N},0)};
+handle_info({panel_xembed,N},S) -> {noreply,schedule_tray(S#{count=>N})};
+handle_info(refresh_tray,S) ->
+    Page = case primary(S) of none -> 0; Bar -> maps:get(page,Bar) end,
+    {noreply,tray(maps:remove(tray_pending,S),Page)};
 handle_info({panel_menu,Key,[_|_]=Rows},#{items:=Items}=S) ->
     case lists:any(fun(#{id:=K}) -> Key=:=K end,Items) of
         true -> {noreply,open({sni,Key,Rows},primary(S),true,S)};
@@ -250,6 +253,13 @@ teardown(#{bars:=Bars}=S) ->
     erm_panel_x11:detach(),
     [gtkgs:destroy(Win) || #{win:=Win} <- Bars],
     Reset#{bars=>[]}.
+
+%% A burst of notifier changes needs a single paint. Input already in the
+%% mailbox can run before the next frame, even with animated tray icons.
+schedule_tray(#{tray_pending:=true}=S) -> S;
+schedule_tray(S) ->
+    erlang:send_after(16,self(),refresh_tray),
+    S#{tray_pending=>true}.
 
 tray(#{bars:=Bars,items:=Items,count:=N}=S,Page) ->
     S#{bars=>[erm_panel_view:tray(B,Items,N,Page) || B <- Bars]}.

@@ -29,8 +29,7 @@ command(Args) ->
     end.
 
 run(Path, Args, Timeout) ->
-    try open_port({spawn_executable, Path},
-                  [binary, exit_status, stderr_to_stdout, {args, Args}]) of
+    try client_port(Path, Args, [stderr_to_stdout]) of
         Port -> collect(Port, <<>>, erlang:monotonic_time(millisecond) + Timeout)
     catch error:_ -> error end.
 
@@ -42,7 +41,9 @@ collect(Port, Bytes, Deadline) ->
         {Port, {data, _}} -> erm_dm_ops:stop_port(Port), error;
         {Port, {exit_status, 0}} -> {ok, Bytes};
         {Port, {exit_status, _}} -> error;
-        {'EXIT', Port, _} -> error
+        {'EXIT', Port, _} -> error;
+        stop_panel_command -> erm_dm_ops:stop_port(Port), exit(cancelled);
+        {panel_command_owner_down, _, process, _, _} -> erm_dm_ops:stop_port(Port), exit(cancelled)
     after max(0, Left) -> erm_dm_ops:stop_port(Port), error
     end.
 
@@ -64,9 +65,13 @@ handle_call(subscribe, {Pid, _}, S = #state{subscribers = Subs, desktop = Deskto
 handle_call(_, _, S) -> {reply, error, S}.
 
 handle_cast({use, Index, Name}, S) ->
-    {noreply, schedule(S#state{select = select_args(Index, Name)}, 0)};
+    {noreply, select_tag(select_args(Index, Name), S)};
 handle_cast(_, S) -> {noreply, S}.
 
+%% Before a live code load a click could be stored directly as argv, waiting
+%% behind an in-flight desktop read. Dispatch it through the new path.
+handle_info(Message, S = #state{select = Args}) when is_list(Args) ->
+    handle_info(Message, select_tag(Args, S#state{select = undefined}));
 handle_info(listen, S = #state{listener = undefined}) ->
     Owner = self(),
     Listener = spawn_monitor(fun() -> listen(Owner) end),
@@ -90,25 +95,22 @@ handle_info(repair, S) ->
     {noreply, schedule(S, ?BACKGROUND_MS)};
 handle_info({timeout, Timer, refresh}, S = #state{pending = {Timer, _}}) ->
     handle_info(refresh, S);
-handle_info(refresh, S = #state{worker = undefined, select = Selection, command = Command}) ->
-    Worker = spawn_monitor(fun() ->
-        case Selection of undefined -> ok; Args -> Command(Args) end,
-        exit({desktop, snapshot(Command)})
-    end),
-    {noreply, S#state{worker = Worker, pending = false, select = undefined}};
+handle_info(refresh, S = #state{worker = undefined, select = undefined, command = Command}) ->
+    Worker = command_worker(fun() -> exit({desktop, snapshot(Command)}) end),
+    {noreply, S#state{worker = Worker, pending = false}};
+handle_info({'DOWN', Ref, process, Pid, _}, S = #state{select = {Pid, Ref, Next}}) ->
+    Idle = S#state{select = undefined},
+    case Next of
+        undefined -> {noreply, schedule(Idle, 0)};
+        Args -> {noreply, select_tag(Args, Idle)}
+    end;
+handle_info({'DOWN', Ref, process, Pid, _}, S = #state{worker = {Pid, Ref, stale}}) ->
+    {noreply, schedule(S#state{worker = undefined, pending = false}, 0)};
 handle_info({'DOWN', Ref, process, Pid, Reason}, S = #state{worker = {Pid, Ref}}) ->
-    Idle = S#state{worker = undefined, pending = false},
-    %% Don't paint the old selection after the user has requested a new
-    %% one. Ordinary title traffic must still allow snapshots to publish.
-    case S#state.select of
-        undefined ->
-            Next = publish(Reason, Idle),
-            case S#state.pending of
-                false -> {noreply, Next};
-                true -> {noreply, schedule(Next, ?FRAME_MS)};
-                Delay -> {noreply, schedule(Next, Delay)}
-            end;
-        _ -> handle_info(refresh, Idle)
+    Next = publish(Reason, S#state{worker = undefined, pending = false}),
+    case S#state.pending of
+        false -> {noreply, Next};
+        Delay -> {noreply, schedule(Next, Delay)}
     end;
 handle_info({'DOWN', Ref, process, Pid, _}, S = #state{subscribers = Subs}) ->
     case maps:get(Pid, Subs, undefined) of
@@ -117,13 +119,43 @@ handle_info({'DOWN', Ref, process, Pid, _}, S = #state{subscribers = Subs}) ->
     end;
 handle_info(_, S) -> {noreply, S}.
 
-terminate(_, #state{listener = {Pid, Ref}}) ->
-    Pid ! stop,
-    receive {'DOWN', Ref, process, Pid, _} -> ok after 4500 -> ok end;
-terminate(_, _) -> ok.
+terminate(_, #state{listener = Listener, worker = Reader, select = Selection}) ->
+    %% Signal every port owner first, then wait within one shutdown budget.
+    Children = [{element(1,Task), element(2,Task), Stop} || {Task,Stop} <-
+                [{Listener,stop},{Reader,stop_panel_command},{Selection,stop_panel_command}],
+                is_tuple(Task)],
+    lists:foreach(fun({Pid,_,Stop}) -> Pid ! Stop end, Children),
+    Deadline = erlang:monotonic_time(millisecond) + 4500,
+    lists:foreach(fun({Child,Ref,_}) ->
+        receive {'DOWN',Ref,process,Child,_} -> ok
+        after max(0,Deadline-erlang:monotonic_time(millisecond)) -> ok end
+    end, Children).
 
-%% Coalesce monitor and tag hooks for one frame. A click takes priority
-%% over a queued background update. Ignore old timeouts using their refs.
+command_worker(Fun) ->
+    Owner = self(),
+    spawn_monitor(fun() ->
+        monitor(process, Owner, [{tag, panel_command_owner_down}]),
+        case is_process_alive(Owner) of true -> Fun(); false -> ok end
+    end).
+
+%% Send the user's action even if a desktop read is blocked. Serialize
+%% commands so a slow earlier selection cannot undo the most recent click.
+select_tag(Args, S = #state{select = {Pid, Ref, _}}) ->
+    S#state{select = {Pid, Ref, Args}};
+select_tag(Args, S = #state{command = Command, worker = Worker, pending = Pending}) ->
+    {Pid, Ref} = command_worker(fun() -> Command(Args) end),
+    case Pending of {Timer, _} -> erlang:cancel_timer(Timer); _ -> ok end,
+    Previous = case Worker of
+        {Reader, Monitor} ->
+            Reader ! stop_panel_command,
+            {Reader, Monitor, stale};
+        _ -> Worker
+    end,
+    S#state{select = {Pid, Ref, undefined}, worker = Previous, pending = false}.
+
+%% Selection completion requests a fresh snapshot. Discard superseded
+%% timers and coalesce subsequent monitor and tag hooks for one frame.
+schedule(S = #state{select = {_, _, _}}, _) -> S;
 schedule(S = #state{worker = undefined, pending = false}, Delay) ->
     S#state{pending = {erlang:start_timer(Delay, self(), refresh), Delay}};
 schedule(S = #state{pending = {Timer, Wait}}, Delay) when Delay < Wait ->
@@ -173,17 +205,20 @@ shared(Owner, Source) ->
 
 idle(Owner, Path, Args) ->
     monitor(process, Owner),
+    Port = client_port(Path, Args, []),
+    Identity = erm_dm_ops:port_identity(Port),
+    erlang:send_after(?REPAIR_MS, self(), check_owner),
+    try idle_loop(Owner, Port, <<>>)
+    after erm_dm_ops:stop_port(Port, Identity) end.
+
+client_port(Path, Args, Options) ->
     %% On Linux, cover abrupt VM death as well. setpriv execs in-place, so
     %% the port and the PID identity below still belong to herbstclient.
     {Exec, Argv} = case os:find_executable("setpriv") of
         false -> {Path, Args};
         Guard -> {Guard, ["--pdeathsig", "KILL", "--", Path | Args]}
     end,
-    Port = open_port({spawn_executable, Exec}, [binary, exit_status, {args, Argv}]),
-    Identity = erm_dm_ops:port_identity(Port),
-    erlang:send_after(?REPAIR_MS, self(), check_owner),
-    try idle_loop(Owner, Port, <<>>)
-    after erm_dm_ops:stop_port(Port, Identity) end.
+    open_port({spawn_executable, Exec}, [binary, exit_status, {args, Argv} | Options]).
 
 idle_loop(Owner, Port, Buffer) ->
     receive

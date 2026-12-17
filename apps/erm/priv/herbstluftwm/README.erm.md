@@ -93,24 +93,27 @@ ERM session entry loads these packaged helpers at the next graphical login.
 
 ## Panel, tray and world clock
 
-ERM starts a supervised Erlang panel on each X display when herbstluftwm
-starts. One VM drives all of the monitor bars. It runs separately from the
-ERM user service, so restarting that service leaves the docks in place.
-The primary monitor hosts the tray. The panel uses ERM's existing GTKGS
-and GTK4 native node. It adds no Python, GTK3, shell sampler or native code.
+In an ERM-managed herbstluftwm login, `erm-user.service` starts
+`erm-panel.service` for the active display. Restarting ERM starts a fresh
+panel, including when the previous panel was stopped. One panel VM draws
+all monitor bars with GTKGS and hosts the tray on the primary monitor.
 
 ### Start in the current session
 
-With the updated userspace release installed, run this from a terminal on
-the desktop. The hook retires an earlier panel on this display.
+After upgrading a running managed desktop, reload the user units and the WM
+configuration. The WM publishes your panel preferences and starts the new panel
+for the running ERM service.
 
 ```sh
-herbstclient emit_hook quit_panel
-/opt/erm-user/bin/erm-desktop panel &
+systemctl --user daemon-reload
+herbstclient reload
 ```
 
-For a source build run these commands at the DamageBDD root. This starts the
-new code directly, including when the installed release is still an older build.
+To inspect or restart just the packaged panel, use
+`systemctl --user status erm-panel.service` or
+`systemctl --user restart erm-panel.service`.
+
+For a standalone source-build session, run these commands at the DamageBDD root.
 
 ```sh
 make -C apps/erm/c_src/gtknode4
@@ -121,8 +124,7 @@ erl +S 2:2 +A 1 -pa _build/default/lib/erm/ebin -detached -s erm_panel main
 
 Use `-noshell` in place of `-detached` for foreground diagnostics.
 The launch uses your current `DISPLAY`, `XAUTHORITY` and session bus.
-Use `herbstclient emit_hook quit_panel` to stop it. After installing the new
-release, `herbstclient reload` starts the configured version automatically.
+Use `herbstclient emit_hook quit_panel` to stop the standalone panel.
 A separate X11 tray manager such as stalonetray retains its selection until
 it exits. ERM waits for the selection to become available.
 
@@ -230,8 +232,8 @@ and move to the other ERM login. If a user already has a parked session,
 their open applications. In the terminal menu, press **S** to switch or
 the displayed account number to select a specific session.
 
-**Restart ERM** requests a restart of
-`erm-user.service` and leaves the desktop open. **Quit session** confirms
+**Restart ERM** restarts `erm-user.service` and its managed panel while
+the desktop stays open. **Quit session** confirms
 logout: herbstluftwm exits and the ERM session host cleans up the graphical
 login, closes its remaining graphical applications and returns to the display
 manager. Save work first; managed tmux workspaces also end on logout. Escape

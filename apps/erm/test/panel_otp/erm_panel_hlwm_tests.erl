@@ -61,7 +61,7 @@ shared_events_test() ->
     Test = self(),
     Client = fun(Args) ->
         Test ! {query, self(), Args},
-        receive {reply, Result} -> Result after 1000 -> error end
+        receive {reply, Result} -> Result after 3000 -> error end
     end,
     true = register(hlwm_events, self()),
     try
@@ -89,9 +89,10 @@ shared_events_test() ->
         query(erm_panel_hlwm:select_args(0, <<"one">>)) ! {reply, {ok, <<>>}},
         Old = query(["list_monitors"]),
         ok = erm_panel_hlwm:use(0, <<"two">>),
-        _ = sys:get_state(Server), % Ensure the selection has reached the server.
+        %% The WM must receive the click while its old read is still blocked.
+        UseTwo = query(erm_panel_hlwm:select_args(0, <<"two">>)),
         reply_desktop(Old, <<"0: 640x480+0+0">>),
-        query(erm_panel_hlwm:select_args(0, <<"two">>)) ! {reply, {ok, <<>>}},
+        UseTwo ! {reply, {ok, <<>>}},
         ?assertEqual({0, 0, 1024, 768}, desktop(query(["list_monitors"]), <<"0: 1024x768+0+0">>)),
         %% A failed update must leave the last layout intact.
         ok = erm_panel_hlwm:use(0, <<",">>),
@@ -146,6 +147,45 @@ idle_owner_death_test() ->
         after 3500 -> error(orphan_listener) end,
         ?assertNot(erm_dm_ops:process_alive(Identity))
     after exit(Owner, kill) end.
+
+%% Both a foreground selection and a background read own a real OS
+%% process. Check orderly restart and the case where terminate/2 cannot run.
+command_owner_shutdown_test_() ->
+    [{lists:flatten(io_lib:format("~p worker on ~p shutdown", [Role, Stop])),
+      fun() -> worker_shutdown(Role, Stop) end} ||
+        Role <- [selection, snapshot], Stop <- [normal, kill]].
+
+worker_shutdown(Role, Stop) ->
+    Test = self(),
+    Sleep = os:find_executable("sleep"),
+    Command = fun(Args) ->
+        Selection = hd(Args) =:= "and",
+        case Selection =:= (Role =:= selection) of
+            true ->
+                Test ! {started, self()},
+                erm_panel_hlwm:run(Sleep, ["30"], 30000);
+            false -> error
+        end
+    end,
+    true = register(hlwm_events, Test),
+    try
+        {ok, Server} = gen_server:start_link({local,erm_panel_hlwm}, erm_panel_hlwm, Command, []),
+        unlink(Server),
+        try
+            receive {'$gen_call',From,{subscribe,_}} -> gen_server:reply(From,ok)
+            after 1000 -> error(no_subscription) end,
+            case Role of selection -> erm_panel_hlwm:use(0, <<"one">>); snapshot -> ok end,
+            Worker = receive {started, Pid} -> Pid after 1000 -> error(no_worker) end,
+            Ref = monitor(process, Worker),
+            Identity = await_child(Worker, 100),
+            ?assert(erm_dm_ops:process_alive(Identity)),
+            case Stop of normal -> gen_server:stop(Server); kill -> exit(Server,kill) end,
+            receive {'DOWN',Ref,process,Worker,_} -> ok after 2500 -> error(orphan_command) end,
+            ?assertNot(erm_dm_ops:process_alive(Identity))
+        after
+            exit(Server,kill)
+        end
+    after unregister(hlwm_events) end.
 
 await_child(_, 0) -> error(no_idle_child);
 await_child(Pid, N) ->
