@@ -7,19 +7,16 @@ and **ERM Chat**. It connects to your ECAI service and account.
 
 ## Build and open
 
-Apply the patch from the root of your DamageBDD/ERM repository:
+From the root of the DamageBDD checkout, build both the ECAI service and ERM.
 
 ```sh
-git apply --check ~/Downloads/erm-ecai-chat.patch
-git apply ~/Downloads/erm-ecai-chat.patch
-make -C apps/erm/c_src/gtknode4
+rebar3 compile
 rebar3 as erm compile
 ```
 
-The `make` target installs the rebuilt executable into
-`apps/erm/priv/bin/gtknode4`. Both Erlang code and the native node must be rebuilt:
-the client requires the new `chat_ui => 2` capability and reports
-`{gtknode4_rebuild_required, chat_ui}` for a stale native executable.
+Deploy the updated ECAI service and assets alongside the ERM user release.
+An existing GTK node with `chat_ui => 2` is sufficient. For an older node, run
+`make -C apps/erm/c_src/gtknode4` and restart the GTK session.
 
 For a separate ERM development shell, keep using the existing profile:
 
@@ -44,11 +41,9 @@ You can also select **ECAI Chat** in the existing ERM launcher or the tray's
 In an existing desktop user service, rebuild/redeploy the user release through
 your normal packaging flow, then open its shell and call `erm_chat:show/0`.
 
-The GTK stack must be enabled in your existing ERM configuration. The client
-reuses `erm_sup:start_gtknode4/0` and waits for readiness; it does not start a
-second native node. If you rebuild while a desktop GTK session is already
-running, restart that GTK session or the ERM user service once before opening
-chat. Restarting the shared GTK session also closes its other windows.
+All chat windows share one GTK node. Opening a window can start GTK on
+demand through `erm_sup:start_gtknode4_on_demand/0` in a desktop session.
+Restarting the shared GTK session also closes its other windows.
 
 ## Connection settings
 
@@ -92,6 +87,9 @@ The client does not add an insecure TLS bypass or a direct Ollama fallback.
 | Control | Behavior |
 | --- | --- |
 | New chat / Ctrl+N | Opens a local empty draft. ECAI creates a durable conversation on first send. |
+| New window | Opens an independent blank chat. Also available as **New ECAI Chat window** in the tray. |
+| ↗ Open in new window | Opens the saved conversation in a second window. Use Refresh history to see later turns from another window. |
+| Indexed / Direct | Chooses the retrieval mode for new messages in this window. |
 | Enter | Sends the composer text. |
 | Shift+Enter | Inserts a newline. |
 | Ctrl+L | Focuses the composer. |
@@ -101,7 +99,9 @@ The client does not add an insecure TLS bypass or a direct Ollama fallback.
 | Pin / Unpin | Updates the server's pinned flag. |
 | Delete | A second click confirms deletion of the selected conversation. |
 | ECAI / personality button | Opens the personality and project selectors. |
-| Copy / Copy code | Copies the actual message or code text to the desktop clipboard. |
+| Copy text / Copy Markdown | Copies the displayed reply as text or the entire original reply with Markdown. |
+| Copy code | Copies a code block with its original whitespace. |
+| Review in terminal… | Opens a local review prompt for a supported shell snippet. |
 | Load earlier messages | Expands the transcript by another 100 messages. |
 | Sidebar button | Hides or shows the sidebar for narrower windows. |
 
@@ -123,6 +123,39 @@ inline code, and fenced code blocks. Code blocks have horizontal scrolling and
 preserve the code text when copied. Links are displayed as readable text plus
 their URL. Tables, embedded images, and clickable links are outside this native
 Markdown subset. All model-produced markup is escaped before Pango rendering.
+
+### Windows and retrieval
+
+New windows inherit the current connection, in-memory credentials and retrieval
+mode. Each owns its draft, selection, request workers and history view. Opening
+a saved conversation performs a read. It never sends the original prompt again.
+Closing the primary window hides it for the launcher. Closing an additional
+window releases its local state. **Disconnect** affects only that window.
+
+Choose **Direct** to chat with the account's configured model when no knowledge
+index is loaded. Set `indexes => none` in the ERM `chat` settings to start in
+Direct mode. Indexed uses your configured list of IDs or all authorised indexes.
+The choice is captured on Send, even while creating a new conversation.
+Direct includes recent turns from the current conversation and the selected
+personality and project instructions. It skips knowledge lookup and searches of
+other chats. Account authentication, saved history and compute charges still
+apply. A failed indexed request never starts a second, paid Direct request.
+
+### Local command review
+
+ERM offers review only on assistant replies. Use complete fenced blocks marked
+`sh`, `bash` or `shell`, or lines explicitly prefixed with `$ ` in plain text,
+console blocks or unlabelled fences. Mixed console transcripts, incomplete
+fences, truncated replies, control characters and non-ASCII snippets remain
+copyable. Preview is limited to 4096 bytes and 20 estimated display rows.
+
+**Review in terminal…** opens a fresh `st` or `xterm` on the local X display.
+The reviewer uses Bash. Read every line, including redirects and substitutions.
+Press Enter to cancel or type **RUN** and press Enter to execute the displayed
+script in your home directory as your desktop user. The script can change
+files, use the network and access your account's data. The confirmation prompt
+is not a sandbox. Output stays in the terminal. The browser and HTTP API have
+no command execution action.
 
 ## Reply and recovery semantics
 
@@ -146,8 +179,8 @@ After **Stop waiting** or an uncertain send failure:
 4. **Try in new chat** copies the prompt into a new, unsent draft. Review it and
    decide whether to send it. The original conversation is kept.
 
-The API has no request correlation or idempotency key, and other clients can
-interleave messages. Recovery is intentionally conservative: only an exact new
+Other clients can interleave messages. A billing idempotency key cannot pair
+saved messages after a lost response. Only an exact new
 user/assistant pair after the saved sequence baseline resolves a lost response.
 A direct successful POST supplies its own explicit paired messages and is
 accepted even when another client's messages interleave.
@@ -168,6 +201,7 @@ rather than keeping invalid widget handles alive.
 
 | Method | Route | Purpose |
 | --- | --- | --- |
+| GET | `/ecai/chat` | Check `retrieval.direct_chat` before sending a Direct prompt |
 | GET | `/ecai/conversations?limit=100` | History list |
 | POST | `/ecai/conversations` | Create |
 | GET | `/ecai/conversations/:id` | Metadata and saved messages |
@@ -178,11 +212,10 @@ rather than keeping invalid widget handles alive.
 | GET | `/ecai/conversations/personalities` | Owned personalities |
 | GET | `/ecai/projects` | Project list |
 
-The API source checked for this implementation is the saved ECAI snapshot from
-5 November 2026, specifically `ecai_conversation_http.erl` and
-`ecai_conversation_store.erl`. The former defines the authenticated contract;
-the older `ecai-chat.js` in that archive uses a different interface and was not
-used to infer these routes. No ECAI server code is modified by this patch.
+Direct sends `"indexes": "none"` and requires matching `selection.mode` and
+`retrieval.selection.mode` values of `"none"` with `retrieval.count` equal to
+zero. A missing capability stops the prompt before submission. An unconfirmed
+reply requires checking saved history before resending.
 
 ## Modules and native changes
 
@@ -191,6 +224,7 @@ used to infer these routes. No ECAI server code is modified by this patch.
   is running; closing the window does not restart it.
 - `erm_chat_api`: bounded HTTP/JSON client using the existing Gun/JSX dependencies.
 - `erm_chat_markdown`: bounded pure Erlang Markdown parsing and safe Pango text.
+- `erm_chat_terminal` detects reviewable snippets and launches the local confirmation prompt.
 - `priv/chat/chat.css`: scoped dark GTK stylesheet.
 - `gtknode4_chat.h`: opt-in keyboard, IME, clipboard, selection, secret-entry and
   scrolling support. The native node advertises `chat_ui => 2`.
@@ -199,6 +233,10 @@ Public lifecycle and automation calls:
 
 ```erlang
 erm_chat:show().
+{ok, Pid} = erm_chat:new_window().
+erm_chat:open(Pid, ConversationId).
+erm_chat:status(Pid).
+erm_chat:stop(Pid).
 erm_chat:hide().
 erm_chat:new().
 erm_chat:open(ConversationId).
@@ -210,14 +248,20 @@ erm_chat:configure(#{base_url => NewUrl, token => NewToken}).
 erm_chat:stop().
 ```
 
-`status/0` reports counts, the selected conversation identifier, and whether
+`erm_chat:open_in_new_window/0` opens the primary window's saved chat.
+`erm_chat:start(#{new_window => true, indexes => none})` opens a separate
+window using configured credentials. `erm_chat:send(Pid, Text)` targets that
+specific window. The original zero-argument calls target the primary window.
+
+`status/0` reports mode, counts, the selected conversation identifier, and whether
 credentials are configured. It does not expose tokens, prompts, drafts, or
 message content. The controller and HTTP workers use sensitive process flags
 and the controller redacts its formatted state.
 
 ## Tests
 
-Run the isolated Erlang UI/Markdown suite without booting Damage or a model:
+The isolated UI, Markdown and terminal tests use Bash and util-linux `script`
+for a local pseudoterminal. They require no live model or graphical session.
 
 ```sh
 apps/erm/test/chat_isolated/run.sh
@@ -264,7 +308,7 @@ on the sidebar. **Use bearer token** opens the original Connection panel for
 servers without the account auth route.
 
 The password field is masked and cleared on submit, failure and dismissal. The
-bearer token stays in the current ERM process only; it is never put in a widget,
+bearer token stays in memory in ERM. It is never put in a widget,
 configuration file or diagnostic output. `ECAI_API_TOKEN` remains supported
 for externally managed sessions. The login HTTP transport allows HTTPS, or
 plaintext HTTP only for loopback, and rejects URL-embedded credentials and

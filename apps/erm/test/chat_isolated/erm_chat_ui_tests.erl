@@ -1,12 +1,14 @@
 -module(erm_chat_ui_tests).
+-export([init/1]).
 -include_lib("eunit/include/eunit.hrl").
 -define(TOKEN, <<"erm-chat-ui-private-test-token">>).
 
 missing_token_opens_native_login_and_fetches_bearer_test_() -> {timeout, 15, fun() -> with_backend(2, fun() ->
     {ok, _} = erm_chat:start(maps:put(token, <<>>, options())),
     await_status(fun(#{login_modal := Open, credentials_configured := C}) -> Open andalso not C end),
-    ?assertMatch(#{modal := true, transient_for_class := <<"erm-chat">>},
+    ?assertMatch(#{modal := true, transient_for_class := <<"erm_chat">>},
                  maps:with([modal, transient_for_class], props(named(erm_chat_login_window)))),
+    ?assertEqual(<<"erm-chat erm_chat">>, prop(erm_chat_window, class)),
     type_text(erm_chat_login_email, <<"user@example.com">>),
     type_text(erm_chat_login_password, <<"private-login-password">>),
     key(erm_chat_login_password, 'Return', <<>>),
@@ -80,8 +82,120 @@ native_structure_and_actions_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
     ?assert(lists:member(<<"<b>Hello</b>">>, markup_values())),
     click_label(<<"Copy code">>),
     await(fun() -> prop(erm_chat_window, clipboard_text) =:= <<"ok.\n">> end),
+    click_label(<<"Copy text">>),
+    await(fun() -> prop(erm_chat_window, clipboard_text) =:= <<"Hello\nok.\n">> end),
+    click_label(<<"Copy Markdown">>),
+    await(fun() -> prop(erm_chat_window, clipboard_text) =:= ReplyText end),
     key(erm_chat_window, new_chat, <<>>),
     await_status(fun(#{active := A, message_count := N}) -> A =:= new_chat andalso N =:= 0 end)
+end) end}.
+
+%% Exercise the same dynamic child path used by the desktop supervisor.
+init(chat_test) -> {ok, {#{strategy => one_for_one}, []}}.
+
+supervised_windows_have_independent_lifetimes_test_() -> {timeout, 15, fun() ->
+    with_backend(2, fun() ->
+        {ok, Sup} = supervisor:start_link({local, erm_sup}, ?MODULE, chat_test),
+        unlink(Sup),
+        try
+            {ok, Primary} = erm_chat:start(options()), answer_bootstrap(),
+            {ok, Primary} = erm_chat:start(options()),
+            {ok, Extra} = erm_chat:start((options())#{new_window => true, indexes => none}),
+            answer_bootstrap(),
+            {ok, Third} = erm_chat:new_window(), answer_bootstrap(),
+            ?assertMatch(#{mode := direct}, erm_chat:status(Extra)),
+            ?assertMatch(#{mode := indexed}, erm_chat:status(Third)),
+            ?assertEqual(3, length(supervisor:which_children(Sup))),
+            ok = erm_chat:stop(Extra),
+            await(fun() -> length(supervisor:which_children(Sup)) =:= 2 end),
+            ?assert(is_process_alive(Third)),
+            ?assertEqual(Primary, whereis(erm_chat))
+        after gen_server:stop(Sup) end
+    end)
+end}.
+
+window_isolation_and_close_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    Primary = whereis(erm_chat),
+    ?assertEqual({error, unsaved_conversation}, erm_chat:open_in_new_window()),
+    type_text(erm_chat_composer, <<"private unsent draft">>),
+    Main = named(erm_chat_window),
+    {ok, Secondary} = erm_chat:new_window(),
+    answer_bootstrap(),
+    await(fun() -> maps:get(requests, erm_chat:status(Secondary)) =:= 0 end),
+    ?assertEqual(Primary, whereis(erm_chat)),
+    ?assertMatch(#{active := new_chat, credentials_configured := true}, erm_chat:status(Secondary)),
+    [Other] = [I || {I, #{type := window}} <- maps:to_list(objects()), I =/= Main],
+    ?assertNotEqual(maps:get(class, props(Main)), maps:get(class, props(Other))),
+    ?assertEqual(1, length([T || T <- text_values(), T =:= <<"private unsent draft">>])),
+    ok = erm_chat:open(Secondary, <<"b">>),
+    answer(api_call(get), history(<<"b">>, [])),
+    await(fun() -> maps:get(requests, erm_chat:status(Secondary)) =:= 0 end),
+    {ok, _} = erm_chat:send(Secondary, <<"pending in second window">>),
+    Request = api_call(send),
+    ?assertMatch(#{active := new_chat, pending := 0}, erm_chat:status()),
+    M = monitor(process, Secondary), W = monitor(process, worker(Request)),
+    ok = gtknode4:call({inject, Other, hidden, #{}}),
+    await_down(M), await_down(W),
+    ?assertEqual(<<"private unsent draft">>, text(erm_chat_composer)),
+    {ok, Sheets} = gtknode4:call(test_stylesheets),
+    ?assertEqual([<<"erm_chat">>], maps:keys(Sheets))
+end) end}.
+
+popout_fetches_history_without_replaying_messages_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    Messages = messages(<<"a">>, <<"old question">>, <<"old answer">>),
+    open_loaded(<<"a">>, Messages),
+    click_label(<<"Direct">>),
+    await_status(fun(#{mode := Mode}) -> Mode =:= direct end),
+    type_text(erm_chat_composer, <<"draft">>),
+    {ok, Pid} = erm_chat:open_in_new_window(),
+    answer_bootstrap(),
+    Get = api_call(get), ?assertEqual([<<"a">>], args(Get)),
+    answer(Get, history(<<"a">>, Messages)),
+    await(fun() -> maps:get(requests, erm_chat:status(Pid)) =:= 0 end),
+    ?assertMatch(#{active := <<"a">>, mode := direct, message_count := 2}, erm_chat:status(Pid)),
+    ?assertEqual(none, unexpected_call(send_direct)),
+    ?assertEqual(none, unexpected_call(send)),
+    ok = erm_chat:stop(),
+    ?assertEqual(<<>>, text(erm_chat_composer)),
+    ?assert(lists:member(<<"old answer">>, markup_values())),
+    {ok, Sheets} = gtknode4:call(test_stylesheets), ?assertEqual(1, maps:size(Sheets)),
+    ok = erm_chat:stop(Pid),
+    ?assertEqual(#{}, objects())
+end) end}.
+
+mode_is_captured_at_submit_and_keeps_selected_indexes_test_() -> {timeout, 15, fun() ->
+    with_backend(2, fun() ->
+        {ok, _} = erm_chat:start((options())#{indexes => [<<"docs">>]}),
+        answer_bootstrap(), await_idle(),
+        click_label(<<"Direct">>),
+        await_status(fun(#{mode := Mode}) -> Mode =:= direct end),
+        {ok, _} = erm_chat:send(<<"first">>),
+        Create = api_call(create),
+        click_label(<<"Indexed">>),
+        await_status(fun(#{mode := Mode}) -> Mode =:= indexed end),
+        answer(Create, {ok, #{<<"conversation">> => conversation(<<"a">>, <<>>)}}),
+        Send = api_call(send_direct), ?assertEqual([<<"a">>, <<"first">>], args(Send)),
+        answer(Send, reply(<<"a">>, <<"first">>, <<"answer">>)),
+        answer(api_call(list), list_reply()), await_idle(),
+        {ok, _} = erm_chat:send(<<"next">>),
+        Selected = api_call(send_selected),
+        ?assertEqual([[<<"docs">>], <<"a">>, <<"next">>], args(Selected)),
+        answer(Selected, {error, #{uncertain => false, message => <<"Try Direct">>}}),
+        await_idle(),
+        ?assertEqual(<<"next">>, text(erm_chat_composer)),
+        ?assertEqual(none, unexpected_call(send_direct))
+    end)
+end}.
+
+review_offered_only_for_complete_assistant_commands_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    Code = <<"~~~bash\npwd\n~~~\n">>,
+    open_loaded(<<"a">>, [message(<<"a">>, 1, <<"user">>, Code),
+                         message(<<"a">>, 2, <<"system">>, Code),
+                         message(<<"a">>, 3, <<"assistant">>, <<"~~~sh\nwhoami">>),
+                         message(<<"a">>, 4, <<"assistant">>, <<"~~~python\nprint(1)\n~~~">>),
+                         message(<<"a">>, 5, <<"assistant">>, Code)]),
+    ?assertEqual(1, length([P || #{type := button, props := P} <- maps:values(objects()),
+                          maps:get(label, P, undefined) =:= <<"Review in terminal…"/utf8>>]))
 end) end}.
 
 switching_during_send_keeps_reply_in_origin_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
@@ -258,11 +372,14 @@ end) end}.
 
 with_ui(Fun) -> with_backend(2, fun() ->
     {ok, _} = erm_chat:start(options()),
-    answer(api_call(list), list_reply()),
-    answer(api_call(personalities), {ok, #{<<"items">> => [#{<<"ref">> => <<"default">>, <<"name">> => <<"ECAI">>}]}}),
-    answer(api_call(projects), {ok, #{<<"projects">> => []}}),
+    answer_bootstrap(),
     await_idle(), Fun()
 end).
+
+answer_bootstrap() ->
+    answer(api_call(list), list_reply()),
+    answer(api_call(personalities), {ok, #{<<"items">> => [#{<<"ref">> => <<"default">>, <<"name">> => <<"ECAI">>}]}}),
+    answer(api_call(projects), {ok, #{<<"projects">> => []}}).
 
 with_backend(Capability, Fun) ->
     flush_api_calls(),
@@ -340,6 +457,10 @@ props(Id) -> #{props := Props} = maps:get(Id, objects()), Props.
 prop(Name, Key) -> maps:get(Key, props(named(Name)), undefined).
 text(Name) -> prop(Name, text).
 inject(Name, Event, Payload) -> ok = gtknode4:call({inject, named(Name), Event, Payload}).
+%% GTK's secret entry emits activate with redacted text. A fake keypress
+%% would replace the actual password with the empty event payload.
+key(erm_chat_login_password = Name, 'Return', <<>>) ->
+    inject(Name, activate, #{key => 'Return', text => <<>>});
 key(Name, Key, Text) -> inject(Name, keypress, #{key => Key, text => Text}).
 type_text(Name, Text) -> inject(Name, change, #{text => Text}).
 click_label(Label) ->

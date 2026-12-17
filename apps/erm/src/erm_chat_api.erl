@@ -93,13 +93,14 @@ send(Cfg, Id, Text0) ->
                     <<>> -> fail(invalid_message, <<"Write a message first.">>, false);
                     _ ->
                         Body0 = #{<<"message">> => Text},
-                        Body = case maps:get(indexes, C) of
-                            all -> Body0;
-                            Ids -> Body0#{<<"indexes">> => Ids}
+                        {Body, Shape} = case maps:get(indexes, C) of
+                            all -> {Body0, reply};
+                            none -> {Body0#{<<"indexes">> => <<"none">>}, direct_reply};
+                            Ids -> {Body0#{<<"indexes">> => Ids}, reply}
                         end,
                         with_id(Id, fun(Encoded, ValidId) ->
                             request(C, <<"POST">>, <<"/ecai/conversations/", Encoded/binary,
-                                                      "/messages">>, Body, {reply, ValidId})
+                                                      "/messages">>, Body, {Shape, ValidId})
                         end)
                 end
         catch _:_ -> fail(invalid_message, <<"The message must contain valid UTF-8 text.">>, false)
@@ -209,7 +210,20 @@ attribute_value(K0, V) ->
         K when K =:= <<"title">>; K =:= <<"project_id">>; K =:= <<"personality_ref">> -> utf8(V)
     end.
 
-request(C, Method, Path, Body0, Shape) ->
+request(C, Method, Path, Body, Shape) ->
+    Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout_ms, C),
+    case Shape of
+        {direct_reply, _} ->
+            %% Older servers may ignore the new scope. Require an affirmative
+            %% capability before sending any prompt, using the same deadline.
+            case request(C, <<"GET">>, <<"/ecai/chat">>, undefined, direct_support, Deadline) of
+                {ok, _} -> request(C, Method, Path, Body, Shape, Deadline);
+                Error -> Error
+            end;
+        _ -> request(C, Method, Path, Body, Shape, Deadline)
+    end.
+
+request(C, Method, Path, Body0, Shape, Deadline) ->
     Sensitive = process_flag(sensitive, true),
     %% Search is read-only despite POST. A failed modifying call may have reached
     %% the server; callers must reload history instead of automatically resending.
@@ -220,8 +234,10 @@ request(C, Method, Path, Body0, Shape) ->
             true ->
                 {ok, _} = application:ensure_all_started(ssl),
                 {ok, _} = application:ensure_all_started(gun),
-                Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout_ms, C),
-                perform(C, Method, Path, Body, Shape, Write, Deadline);
+                case remaining(Deadline) of
+                    0 -> timeout(false);
+                    _ -> perform(C, Method, Path, Body, Shape, Write, Deadline)
+                end;
             false -> fail(request_too_large, <<"This request exceeds ECAI's 64 KiB limit.">>, false)
         end
     catch _:_ -> fail(client_unavailable, <<"The ECAI HTTP client could not complete this request.">>, Write)
@@ -252,6 +268,7 @@ perform(C, Method, Path, Body, Shape, Write, Deadline) ->
                         Token = maps:get(token, C),
                         AuthHeaders = case Shape of
                             login -> [];
+                            direct_support -> [];
                             _ -> [{<<"authorization">>, <<"Bearer ", Token/binary>>}]
                         end,
                         Headers = AuthHeaders ++ [{<<"accept">>, <<"application/json">>},
@@ -329,6 +346,10 @@ valid_headers(H, Max) ->
 
 decode(Status, Bytes, Shape, Write) when Status >= 200, Status < 300 ->
     try jsx:decode(Bytes, [return_maps]) of
+        #{<<"retrieval">> := #{<<"direct_chat">> := true}} = Data when Shape =:= direct_support ->
+            {ok, Data};
+        _ when Shape =:= direct_support ->
+            fail(unsupported, <<"This server does not advertise Direct chat. Update the ECAI server to chat without indexes.">>, false, Status);
         #{<<"access_token">> := _} = Data when Shape =:= login ->
             case valid_shape(login, Data) of
                 true -> {ok, #{<<"access_token">> => maps:get(<<"access_token">>, Data)}};
@@ -337,6 +358,8 @@ decode(Status, Bytes, Shape, Write) when Status >= 200, Status < 300 ->
         #{<<"ok">> := true} = Data ->
             case valid_shape(Shape, Data) of
                 true -> {ok, Data};
+                false when element(1, Shape) =:= direct_reply ->
+                    fail(invalid_response, <<"Could not verify the Direct reply. Check saved history and server support before resending.">>, Write, Status);
                 false -> fail(invalid_response, <<"ECAI returned an incomplete conversation response.">>, Write, Status)
             end;
         _ -> fail(invalid_response, <<"ECAI returned an unexpected conversation response.">>, Write, Status)
@@ -344,10 +367,39 @@ decode(Status, Bytes, Shape, Write) when Status >= 200, Status < 300 ->
     end;
 decode(401, _Bytes, login, _Write) ->
     fail(unauthorized, <<"Incorrect credentials or an expired account. Try signing in again.">>, false, 401);
-decode(Status, _Bytes, _Shape, Write) ->
+decode(Status, Bytes, {Shape, _}, _) when Shape =:= reply; Shape =:= direct_reply ->
     %% Server bodies and transport reasons can contain secrets or user input.
-    %% Display fixed status messages instead of reflecting untrusted strings.
-    Uncertain = Write andalso Status >= 500,
+    %% Only recognize public error codes. Never display the body or details.
+    Code = try jsx:decode(Bytes, [return_maps]) of
+        #{<<"error">> := Value} -> Value;
+        _ -> undefined
+    catch _:_ -> undefined end,
+    reply_error(Status, Shape, Code);
+decode(Status, _Bytes, _Shape, Write) ->
+    http_error(Status, Write andalso Status >= 500).
+
+%% The conversation endpoint saves the user message before calling compute.
+%% Refresh history even for a billing/conflict response. Never retry the POST.
+reply_error(400, direct_reply, <<"invalid_index_selection">>) ->
+    fail(rejected, <<"This server rejected Direct mode. Check that it supports chat without indexes.">>, false, 400);
+reply_error(400, reply, <<"invalid_index_selection">>) ->
+    fail(rejected, <<"Check your selected indexes or choose Direct to chat without indexes.">>, false, 400);
+reply_error(401, _, <<"authenticated_account_required">>) ->
+    http_error(401, true);
+reply_error(413, _, <<"message_too_large">>) ->
+    %% The server applies the same size limit to the generated assistant turn.
+    fail(request_too_large, <<"The message or reply was too large to save. Check history before resending.">>, true, 413);
+reply_error(503, reply, Code) when Code =:= <<"knowledge_unavailable">>;
+                                  Code =:= <<"funded_indexes_unavailable">> ->
+    fail(server, <<"Knowledge indexes are unavailable. Check history, then choose Direct to chat without indexes.">>, true, 503);
+reply_error(502, _, Code) when Code =:= <<"compute_failed">>; Code =:= <<"account_provider_failed">> ->
+    fail(server, <<"The model request failed. Check your provider, billing and history before resending.">>, true, 502);
+reply_error(503, _, Code) when Code =:= <<"compute_unavailable">>; Code =:= <<"node_compute_unavailable">> ->
+    fail(server, <<"Model compute is unavailable. Check your compute settings and saved history.">>, true, 503);
+reply_error(Status, _, _) ->
+    http_error(Status, Status >= 500 orelse Status =:= 402 orelse Status =:= 409).
+
+http_error(Status, Uncertain) ->
     {Kind, Message} = case Status of
         400 -> {rejected, <<"ECAI rejected this message or conversation setting.">>};
         401 -> {unauthorized, <<"The ECAI token is missing, invalid, or expired.">>};
@@ -374,6 +426,9 @@ valid_shape(conversation, #{<<"conversation">> := C}) -> record(C, conversation)
 valid_shape(conversation_messages, #{<<"conversation">> := C, <<"messages">> := M}) ->
     record(C, conversation) andalso records(M, message)
         andalso conversation_messages(M, maps:get(<<"id">>, C), 0);
+valid_shape(direct_reply, #{<<"selection">> := Selection,
+                            <<"retrieval">> := #{<<"selection">> := Selection, <<"count">> := 0}} = P) ->
+    direct_selection(Selection) andalso valid_shape(reply, P);
 valid_shape(reply, #{<<"reply">> := Reply, <<"conversation">> := C,
                      <<"user_message">> := U, <<"assistant_message">> := A}) ->
     text(Reply) andalso record(C, conversation) andalso record(U, message) andalso record(A, message)
@@ -390,6 +445,10 @@ valid_shape(items, #{<<"items">> := L}) -> records(L, personality);
 valid_shape(projects, #{<<"projects">> := L}) -> records(L, project);
 valid_shape(deleted, _) -> true;
 valid_shape(_, _) -> false.
+
+direct_selection(#{<<"mode">> := <<"none">>} = Selection) ->
+    maps:get(<<"indexes">>, Selection, []) =:= [];
+direct_selection(_) -> false.
 
 records(L, Type) when is_list(L) -> lists:all(fun(R) -> record(R, Type) end, L);
 records(_, _) -> false.
@@ -448,6 +507,8 @@ nullable(<<>>) -> undefined;
 nullable(V) -> utf8(V).
 indexes(all) -> all;
 indexes(<<"all">>) -> all;
+indexes(none) -> none;
+indexes(<<"none">>) -> none;
 indexes(L) when is_list(L), length(L) =< 128 ->
     true = lists:all(fun(I) -> is_binary(I) andalso byte_size(I) > 0 andalso byte_size(I) =< 128 end, L),
     lists:usort(L).

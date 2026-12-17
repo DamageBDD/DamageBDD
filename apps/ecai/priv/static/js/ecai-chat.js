@@ -7,6 +7,7 @@ const conversations = "/ecai/conversations";
 const limit = 16 * 1024;
 let tokenManager, logout, session, ready = false, busy = false, checkingOrigin = false;
 let conversationId, attachment, operation = new AbortController();
+let directSupported = false;
 const managed = () => session?.mode === "custodial";
 
 function node(tag, text, className) {
@@ -36,6 +37,7 @@ function controls() {
   $("send").disabled = !ready || busy || (!prompt.value.trim() && !attachment);
   prompt.readOnly = busy && $("pending").hidden;
   $("attach").disabled = $("removeFile").disabled = busy;
+  $("knowledgeMode").disabled = busy;
   $("historyButton").disabled = busy;
   $("historyButton").hidden = !persistent || !managed() || !ready;
   $("signIn").hidden = !!session;
@@ -81,6 +83,7 @@ function reset() {
   $("messages").replaceChildren();
   $("pending").hidden = true;
   prompt.value = "";
+  $("composer").elements.indexes.value = "all";
   clearFile();
   notice();
   showThread(false);
@@ -115,6 +118,10 @@ function report(error) {
     return;
   }
   const reason = error.result?.error;
+  if (reason === "knowledge_unavailable" || reason === "funded_indexes_unavailable") {
+    return notice("Knowledge indexes are unavailable. Check history, then choose No index to ask the model directly.");
+  }
+  if (reason === "invalid_index_selection") return notice("This node could not use the selected knowledge mode. Check your node version.");
   if (reason === "insufficient_damage") return notice("Your DAMAGE balance is too low. Check your account in the dashboard.");
   if (error.status === 402) return notice("Payment was not confirmed. Check your DAMAGE balance in the dashboard.");
   if (error.status === 403) return notice("This account cannot use that chat. Check your access in the dashboard.");
@@ -149,6 +156,7 @@ async function identityChanged() {
   if (next === session) return;
   if (session) reset();
   session = next;
+  directSupported = false;
   $("computeNote").textContent = "Node compute uses DAMAGE.";
   ready = !session;
   controls();
@@ -228,20 +236,57 @@ async function startAuth() {
   }
 }
 
+function copyButton(label, text) {
+  const button = node("button", label);
+  button.type = "button";
+  button.setAttribute("aria-live", "polite");
+  let timer;
+  button.addEventListener("click", async () => {
+    clearTimeout(timer);
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+      timer = setTimeout(() => { button.textContent = label; }, 2000);
+    } catch {
+      // Clipboard permissions vary by browser. Offer exactly the original
+      // plain text for manual copy, including indentation and Markdown.
+      if (!button.isConnected) return;
+      const field = node("textarea", null, "manual-copy");
+      field.readOnly = true;
+      field.value = text;
+      field.setAttribute("aria-label", "Selected text for manual copy");
+      button.parentElement.after(field);
+      button.textContent = "Copy selected text";
+      field.addEventListener("blur", () => { field.remove(); button.textContent = label; }, {once: true});
+      field.focus();
+      field.select();
+    }
+  });
+  return button;
+}
+
+function codeBlock(language, text) {
+  const block = node("figure", null, "code-block");
+  block.dir = "ltr";
+  const caption = node("figcaption", language || "Code");
+  caption.append(copyButton("Copy code", text));
+  const pre = node("pre");
+  pre.append(node("code", text));
+  block.append(caption, pre);
+  return block;
+}
+
 // A small subset of Markdown, with text nodes for all untrusted content.
 function formatReply(container, text) {
-  let code;
-  for (const line of text.split("\n")) {
-    if (line.startsWith("```")) {
-      if (code) code = null;
-      else {
-        const pre = node("pre");
-        code = node("code");
-        pre.append(code);
-        container.append(pre);
-      }
-    } else if (code) {
-      code.append(line + "\n");
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = /^ {0,3}(`{3,}|~{3,})\s*([\w+.#-]{0,32})/.exec(line);
+    if (fence) {
+      const start = ++i;
+      const end = new RegExp("^ {0,3}" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+      while (i < lines.length && !end.test(lines[i])) i++;
+      container.append(codeBlock(fence[2], lines.slice(start, i).join("\n")));
     } else {
       let offset = 0;
       for (const match of line.matchAll(/\*\*([^*]+)\*\*|`([^`]+)`/g)) {
@@ -267,15 +312,10 @@ function addMessage(role, content, retrieval) {
     text.dir = "auto";
     formatReply(text, content);
     const tools = node("div", null, "answer-tools");
-    const copy = node("button", "Copy");
-    copy.type = "button";
-    copy.addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(content); copy.textContent = "Copied"; }
-      catch { copy.textContent = "Select the text to copy"; }
-      setTimeout(() => { copy.textContent = "Copy"; }, 2000);
-    });
-    tools.append(copy);
-    if (Number.isInteger(retrieval?.count) && retrieval.count > 0) {
+    tools.append(copyButton("Copy", content));
+    if (retrieval?.selection?.mode === "none") {
+      tools.append("No index");
+    } else if (Number.isInteger(retrieval?.count) && retrieval.count > 0) {
       tools.append(`${retrieval.count} knowledge source${retrieval.count === 1 ? "" : "s"}`);
     }
     if (retrieval?.partial) tools.append("Partial retrieval");
@@ -299,11 +339,23 @@ async function send(event) {
 
   const message = attachment ? `${draft}\n\nFile: ${attachment.name}\n${attachment.text}`.trim() : draft;
   if (new TextEncoder().encode(message).length > limit) return notice("Message and file must fit within 16 KiB of UTF-8 text.");
+  const direct = $("noIndex").checked;
+  const body = direct ? {message, indexes: "none"} : {message};
   const {signal} = operation;
   busy = true;
   notice();
   controls();
   try {
+    // Verify support before creating a conversation or starting paid work.
+    if (direct && !directSupported) {
+      const health = await request("/ecai/chat", {signal});
+      if (signal.aborted) return;
+      if (health.retrieval?.direct_chat !== true) {
+        notice("This node does not support No index mode. Your message was not sent.");
+        return;
+      }
+      directSupported = true;
+    }
     const key = crypto.randomUUID();
     if (persistent && !conversationId) {
       const created = await request(conversations, {body: {personality_ref: "default"}, signal});
@@ -319,11 +371,17 @@ async function send(event) {
     $("thread").scrollTop = $("thread").scrollHeight;
 
     const response = persistent
-      ? await request(`${conversations}/${conversationId}/messages`, {body: {message}, key, signal})
-      : await request("/ecai/chat", {body: {message, session_id: key}, key, signal});
+      ? await request(`${conversations}/${conversationId}/messages`, {body, key, signal})
+      : await request("/ecai/chat", {body: {...body, session_id: key}, key, signal});
     if (signal.aborted) return;
+    if (direct && (response.selection?.mode !== "none" || response.retrieval?.count !== 0 ||
+        response.retrieval.selection?.mode !== "none" || response.selection.indexes?.length ||
+        response.retrieval.selection.indexes?.length)) {
+      notice("The node did not confirm No index mode. Check your account before resending.");
+      return;
+    }
     if (typeof response.reply !== "string" || !response.reply.trim()) throw new Error("Empty reply");
-    const turn = addMessage("assistant", response.reply, response.retrieval);
+    const turn = addMessage("assistant", response.reply, direct ? {selection: response.selection} : response.retrieval);
     turn.scrollIntoView({block: "nearest"});
   } catch (error) {
     // The server can save the prompt and meter an attempt before returning an
@@ -351,7 +409,7 @@ async function openThread(id) {
     if (response.conversation?.id !== id || !Array.isArray(response.messages)) throw new Error("Invalid history");
     reset();
     conversationId = id;
-    for (const {role, content} of response.messages) addMessage(role, content);
+    for (const {role, content, meta} of response.messages) addMessage(role, content, {selection: meta?.retrieval_selection});
     showThread(response.messages.length > 0);
     $("thread").scrollTop = $("thread").scrollHeight;
   } catch (error) {
@@ -423,6 +481,11 @@ $("newChat").addEventListener("click", () => {
   reset();
   if (pending) notice("The previous request may still finish and incur a charge.");
   prompt.focus();
+});
+$("newWindow").addEventListener("click", event => {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  window.open("/chat", "_blank", "popup,noopener,noreferrer,width=1000,height=800");
 });
 $("historyButton").addEventListener("click", history);
 $("closeHistory").addEventListener("click", () => $("historyDialog").close());

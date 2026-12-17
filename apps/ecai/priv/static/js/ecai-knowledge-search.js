@@ -45,11 +45,14 @@ export function normalizeIndexCatalog(data) {
   return [...entries.values()];
 }
 
-export function initKnowledgeIndexSelection({ root, request, authEpoch, isActive, onChange, showError, timeoutMs, ids = {} }) {
+export function initKnowledgeIndexSelection({ root, request, authEpoch, isActive, onChange, showError, timeoutMs, ids = {}, directChat = false }) {
   const $ = (id) => root.getElementById(ids[id] || id);
   const panel = $("searchIndexes"), choices = $("searchIndexChoices"), caption = $("searchIndexSummary");
   const message = $("searchIndexStatus"), all = $("searchIndexAll"), none = $("searchIndexNone"), refresh = $("searchIndexRefresh");
   let selection = null, entries = [], attempted = false, loaded = false, pending = null, generation = 0, disposed = false, locked = false;
+  // Only conversation requests can opt into generation without retrieval.
+  // Knowledge Search keeps its empty selection and pauses when no sources are selected.
+  const direct = () => directChat && selection?.length === 0;
   const listeners = [], rows = new Map();
   const listen = (target, type, fn) => { if (target) { target.addEventListener(type, fn); listeners.push(() => target.removeEventListener(type, fn)); } };
   const el = (tag, cls, value) => {
@@ -60,7 +63,7 @@ export function initKnowledgeIndexSelection({ root, request, authEpoch, isActive
   const statusText = (state) => ({ready: "Ready", not_ready: "Not ready", unavailable: "Unavailable",
     limited: "Limited", timeout: "Timed out", unknown: "Not checked", removed: "No longer listed"})[state] || "Not checked";
   function summarize() {
-    if (caption) caption.textContent = selection === null ? "All indexes" : `${selection.length} selected`;
+    if (caption) caption.textContent = direct() ? "Direct · no index" : selection === null ? "All indexes" : `${selection.length} selected`;
     if (all) all.setAttribute("aria-pressed", String(selection === null));
     if (none) none.setAttribute("aria-pressed", String(selection?.length === 0));
     for (const [id, {input, row}] of rows) {
@@ -144,12 +147,15 @@ export function initKnowledgeIndexSelection({ root, request, authEpoch, isActive
   listen(none, "click", () => choose([]));
   render();
   return {
-    key: () => JSON.stringify(selection), body: () => searchIndexSelectionBody(selection),
+    key: () => JSON.stringify(selection), body: () => direct() ? {indexes: "none"} : searchIndexSelectionBody(selection),
     isEmpty: () => selection?.length === 0,
-    label: () => selection === null ? "all indexes" : `${selection.length} selected index${selection.length === 1 ? "" : "es"}`,
+    label: () => direct() ? "direct chat without index retrieval" : selection === null ? "all indexes" : `${selection.length} selected index${selection.length === 1 ? "" : "es"}`,
     ensure: () => { void load(); },
     accepts(data) {
       // Mixed frontend/backend deployments must not silently ignore a filter.
+      if (direct()) return data?.selection?.mode === "none" && !data.selection.indexes?.length &&
+        data.retrieval?.count === 0 && data.retrieval.selection?.mode === "none" &&
+        !data.retrieval.selection.indexes?.length;
       return selection === null || (data?.selection?.mode === "selected" &&
         Array.isArray(data.selection.indexes) && JSON.stringify([...data.selection.indexes].sort()) === JSON.stringify(selection));
     },

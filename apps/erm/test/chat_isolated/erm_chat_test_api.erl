@@ -5,6 +5,8 @@
 list(_) -> request(list, []).
 create(_, Attributes) -> request(create, [Attributes]).
 get(_, Id) -> request(get, [Id]).
+send(#{indexes := none}, Id, Text) -> request(send_direct, [Id, Text]);
+send(#{indexes := Indexes}, Id, Text) when is_list(Indexes) -> request(send_selected, [Indexes, Id, Text]);
 send(_, Id, Text) -> request(send, [Id, Text]).
 update(_, Id, Attributes) -> request(update, [Id, Attributes]).
 delete(_, Id) -> request(delete, [Id]).

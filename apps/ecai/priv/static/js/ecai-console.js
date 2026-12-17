@@ -14,7 +14,7 @@ import {mountAgentWorkspace} from "/ecai/agent-assets/js/agent-workspace.js";
 import {mountBddRouting} from "/ecai/agent-assets/js/bdd-routing.js";
 import {initLlmSettings} from "/static/js/ecai-llm-settings.js?v=llm-settings-v1";
 import "/static/js/ecai-console-settings.js?v=sidebar-settings-v1";
-import {initKnowledgeSearch, initKnowledgeIndexSelection} from "/static/js/ecai-knowledge-search.js?v=knowledge-v2";
+import {initKnowledgeSearch, initKnowledgeIndexSelection} from "/static/js/ecai-knowledge-search.js?v=knowledge-v2-direct-chat-v1";
 import {initIndexSamples} from "/static/js/ecai-index-samples.js?v=samples-v1";
 import {initModelInternals} from "/static/js/ecai-model-internals.js?v=model-internals-v1";
 import {initPersonalities} from "/static/js/ecai-personalities.js?v=personalities-v1";
@@ -743,7 +743,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     marketMaker?.accessChanged();
     if (tokenChanged) {
       chatIndexChooser.reset();
-      chatScopeCapabilityEpoch = -1;
+      chatCapabilities = null;
+      put("chatRetrievalStatus", "All indexes");
       resetChat();
       if (state.view === "chat") void task(refreshChatWorkspace);
     }
@@ -1103,10 +1104,11 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   });
   const knowledgeSearch = initKnowledgeSearch({ request, showError, authEpoch: () => state.authEpoch });
   const chatIndexChooser = initKnowledgeIndexSelection({
-    root: document, request, showError, authEpoch: () => state.authEpoch, timeoutMs: 12000,
+    root: document, request, showError, authEpoch: () => state.authEpoch, timeoutMs: 12000, directChat: true,
     isActive: () => state.view === "chat" && document.visibilityState !== "hidden",
     onChange: () => {
-      put("chatRetrievalStatus", `Scope: ${chatIndexChooser.label()} · applies to the next reply`);
+      put("chatRetrievalStatus", `Next reply · ${chatIndexChooser.label()}`);
+      $("chatRetrievalStatus").dataset.partial = "false";
     },
     ids: {
       searchIndexes: "chatIndexes", searchIndexChoices: "chatIndexChoices",
@@ -1115,16 +1117,23 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       searchIndexRefresh: "chatIndexRefresh"
     }
   });
-  let chatScopeCapabilityEpoch = -1;
+  let chatCapabilities = null;
   async function assertChatScopedBackend() {
     // Do not submit an explicit index selection to old backends that might
     // silently drop it and search all indexes instead.
-    if (chatScopeCapabilityEpoch === state.authEpoch) return;
+    const epoch = state.authEpoch;
+    const capability = chatIndexChooser.isEmpty() ? "direct_chat" : "index_selection";
+    if (chatCapabilities?.epoch === epoch && chatCapabilities.retrieval[capability] === true) return;
     const data = await request("/ecai/chat", {ignoreAuth: true});
-    if (data?.retrieval?.index_selection !== true) {
-      throw new Error("Conversation index selection requires the updated ECAI backend. No message was sent.");
+    if (epoch !== state.authEpoch) return;
+    if (data?.retrieval?.[capability] !== true) {
+      const feature = capability === "direct_chat" ? "direct chat" : "index selection";
+      throw new Error(`This node does not support ${feature}. No message was sent.`);
     }
-    chatScopeCapabilityEpoch = state.authEpoch;
+    if (!state.authenticated && data.inference?.authentication_required === true) {
+      throw new Error("Sign in to chat with this node. No message was sent.");
+    }
+    chatCapabilities = {epoch, retrieval: data.retrieval};
   }
 
   initIndexSamples({
@@ -1188,8 +1197,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     $("chatMessages").replaceChildren();
     const welcome = element("div", "chat-welcome");
     const copy = state.authenticated
-      ? (state.chatFilterProjectId ? `Start a conversation in ${chatProjectName(state.chatFilterProjectId)}.` : "Ask a question about your indexed knowledge.")
-      : "Ask a question in a temporary guest session. Sign in to save and search conversation history.";
+      ? (state.chatFilterProjectId ? `Start a conversation in ${chatProjectName(state.chatFilterProjectId)}.` : "Choose Direct to ask the model without an index.")
+      : "Sign in to chat and save searchable conversation history.";
     welcome.append(element("div", "welcome-icon", "e·"), element("h2", "", "A new conversation"), element("p", "", copy));
     $("chatMessages").append(welcome);
     put("chatStatus", "Ready");
@@ -1355,8 +1364,27 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const area = $("chatMessages");
     area.querySelector(".chat-welcome")?.remove();
     const wrapper = element("div", `chat-turn ${role === "user" ? "from-user" : "from-agent"}` + (options.pending ? " is-pending" : ""));
-    wrapper.append(element("div", "chat-turn-meta", role === "user" ? "You" : "ECAI"),
-      element("div", `chat-bubble ${role === "user" ? "from-user" : "from-agent"}`, String(content ?? "")));
+    const meta = element("div", "chat-turn-meta", role === "user" ? "You" : "ECAI");
+    const bubble = element("div", `chat-bubble ${role === "user" ? "from-user" : "from-agent"}`, String(content ?? ""));
+    if (role === "agent" && !options.pending) {
+      const copy = element("button", "text-button", "Copy");
+      copy.type = "button";
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(bubble.textContent);
+          copy.textContent = "Copied";
+        } catch {
+          const range = document.createRange();
+          range.selectNodeContents(bubble);
+          window.getSelection().removeAllRanges();
+          window.getSelection().addRange(range);
+          copy.textContent = "Selected for copying";
+        }
+        setTimeout(() => { copy.textContent = "Copy"; }, 2000);
+      });
+      meta.append(" · ", copy);
+    }
+    wrapper.append(meta, bubble);
     area.append(wrapper); area.scrollTop = area.scrollHeight;
     return wrapper;
   }
@@ -1365,7 +1393,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     area.replaceChildren();
     if (!messages.length) {
       const welcome = element("div", "chat-welcome");
-      welcome.append(element("div", "welcome-icon", "e·"), element("h2", "", "A new conversation"), element("p", "", "Ask a question about your indexed knowledge."));
+      welcome.append(element("div", "welcome-icon", "e·"), element("h2", "", "A new conversation"), element("p", "", "Use your knowledge indexes or choose Direct to chat without an index."));
       area.append(welcome);
       return;
     }
@@ -1647,6 +1675,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const message = $("chatPrompt").value.trim();
     if (!message && !state.chatAttachments.length) return;
     const indexSelection = chatIndexChooser.body();
+    const direct = indexSelection.indexes === "none";
     const selectionKey = chatIndexChooser.key();
     const outgoing = chatOutbound(message);
     if (new TextEncoder().encode(outgoing).length > 16384) {
@@ -1659,7 +1688,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       renderChatThreadControls();
       try { await assertChatScopedBackend(); }
       catch (error) {
-        put("chatStatus", showError(error));
+        if (current()) put("chatStatus", showError(error));
         state.chatBusy = false; chatIndexChooser.lock(false); renderChatThreadControls();
         return;
       }
@@ -1673,7 +1702,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     sizeChatPrompt();
     addChatMessage(message || `[${state.chatAttachments.length} attached text file(s)]`, "user");
     state.chatBusy = true; renderChatThreadControls(); chatIndexChooser.lock(true);
-    put("chatStatus", state.authenticated ? "Searching selected knowledge context…" : "Retrieving a reply…");
+    put("chatStatus", direct ? "Asking the model directly…" : "Searching selected knowledge context…");
     const pending = addChatMessage("Working on your reply…", "agent", {pending:true});
     try {
       let response;
@@ -1691,7 +1720,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       if (!current()) return;
       if (selectionKey !== chatIndexChooser.key() ||
           !chatIndexChooser.accepts(response)) {
-        throw new Error("The backend did not confirm the selected indexes; check conversation history before retrying.");
+        throw new Error(`The node did not confirm ${direct ? "direct chat" : "the selected indexes"}. Check conversation history before retrying.`);
       }
       pending.remove();
       addChatMessage(response.reply ?? "Empty response", "agent");
@@ -1701,7 +1730,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
         const stateText = retrieval.partial ? " · partial backend coverage" : "";
         const selected = retrieval.selection?.mode === "selected"
           ? `${(retrieval.selection.indexes || []).length} selected` : "all indexes";
-        const summary = `${count} knowledge source${count === 1 ? "" : "s"} · ${selected}${stateText}`;
+        const summary = direct ? "Direct · no index retrieval" : `${count} knowledge source${count === 1 ? "" : "s"} · ${selected}${stateText}`;
         $("chatRetrievalStatus").textContent = summary;
         $("chatRetrievalStatus").dataset.partial = String(Boolean(retrieval.partial));
         chatIndexChooser.observe(retrieval.backends);

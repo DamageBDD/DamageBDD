@@ -17,6 +17,8 @@ CHATS = "/ecai/conversations"
 THREAD = CHATS + "/" + "a" * 32
 TURNS = THREAD + "/messages"
 REPLY = 'Answer 1 <img src=x onerror="window.injected=true">'
+CODE = 'example() ->\n    <<"<em>text</em>">>.'
+CODE_REPLY = f"Example\n```erlang\n{CODE}\n```\n\n```text\nSecond snippet\n```"
 
 
 def chat_html(history=True):
@@ -38,6 +40,7 @@ class ChatBackend(Backend):
                            personality_ref="default", project_id=None)
         self.messages = []
         self.turns = []
+        self.direct_available = True
         self.release = asyncio.Event()
 
     async def route(self, route):
@@ -52,6 +55,9 @@ class ChatBackend(Backend):
             return await route.fulfill(body="", content_type="text/css")
         if path.startswith("/static/") and path.endswith(".svg"):
             return await route.fulfill(path=APP / "priv" / path.lstrip("/"), content_type="image/svg+xml")
+        if path == "/ecai/chat" and req.method == "GET":
+            self.requests.append((req.method, path))
+            return await route.fulfill(json=dict(status="ok", retrieval=dict(direct_chat=self.direct_available)))
         if not (path.startswith(CHATS) or path == "/ecai/compute/connectors"
                 or (path == "/ecai/chat" and req.method == "POST")):
             return await super().route(route)
@@ -69,7 +75,9 @@ class ChatBackend(Backend):
             first = len(self.turns) == 1
             if first:
                 await self.release.wait()
+            selection = dict(mode=body.get("indexes", "all"), indexes=[])
             return await route.fulfill(json=dict(status="ok", reply="Old answer" if first else "New answer",
+                                                 selection=selection, retrieval=dict(selection=selection, count=0),
                                                  session_id=body["session_id"]))
         if path == CHATS and req.method == "GET":
             return await route.fulfill(json=dict(ok=True, conversations=[self.thread] if self.messages else []))
@@ -78,24 +86,29 @@ class ChatBackend(Backend):
         if path == THREAD and req.method == "GET":
             return await route.fulfill(json=dict(ok=True, conversation=self.thread, messages=self.messages))
         if path == TURNS and req.method == "POST":
-            msg = req.post_data_json["message"]
-            self.turns.append((msg, req.headers.get("idempotency-key")))
+            body = req.post_data_json
+            msg = body["message"]
+            self.turns.append((body, req.headers.get("idempotency-key")))
             n = len(self.turns)
             self.messages.append(dict(role="user", content=msg))
             if n == 1:
                 await self.release.wait()
             if msg == "Payment test":
                 return await route.fulfill(status=402, json=dict(ok=False, error="insufficient_damage"))
-            reply = REPLY if n == 1 else f"Answer {n}"
-            self.messages.append(dict(role="assistant", content=reply))
-            return await route.fulfill(json=dict(ok=True, conversation=self.thread, reply=reply,
-                                                 retrieval=dict(count=2, partial=False)))
+            if msg == "Missing confirmation":
+                return await route.fulfill(json=dict(ok=True, reply="Unconfirmed answer"))
+            selection = dict(mode=body.get("indexes", "all"))
+            reply = CODE_REPLY if msg == "Show code" else REPLY if n == 1 else f"Answer {n}"
+            self.messages.append(dict(role="assistant", content=reply, meta=dict(retrieval_selection=selection)))
+            count = 0 if selection["mode"] == "none" else 2
+            return await route.fulfill(json=dict(ok=True, conversation=self.thread, reply=reply, selection=selection,
+                                                 retrieval=dict(count=count, partial=False, selection=selection)))
         return await route.fulfill(status=404, json=dict(error="unexpected_mock_route"))
 
 
 async def check_composer(page):
     assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    for selector in ("#prompt", "#send"):
+    for selector in ("#prompt", "#send", "#newWindow", "#knowledgeMode"):
         await expect(page.locator(selector)).to_be_in_viewport(ratio=0.99)
 
 
@@ -149,6 +162,7 @@ async def exercise(browser):
     async with page.expect_request(ORIGIN + TURNS):
         await prompt.press("Enter")
     await expect(send).to_be_disabled()
+    await expect(page.locator("#noIndex")).to_be_disabled()
     await send.evaluate("button => button.click()")
     await page.keyboard.press("Enter")
     backend.release.set()
@@ -161,7 +175,7 @@ async def exercise(browser):
     await page.keyboard.insert_text("please")
     await send.click()
     await expect(messages).to_contain_text("Answer 2")
-    assert [msg for msg, _ in backend.turns] == [draft, "Follow up\nplease"]
+    assert [body for body, _ in backend.turns] == [dict(message=draft), dict(message="Follow up\nplease")]
     keys = [key for _, key in backend.turns]
     assert all(keys) and len(set(keys)) == len(keys)
     assert backend.count(CHATS, "POST") == 1
@@ -231,6 +245,7 @@ async def exercise_single_turn(browser):
         backend.release.set()
     assert (await (await late.value).json())["reply"] == "Old answer"
     await expect(prompt).to_have_value("Next question")
+    await page.locator("#noIndex").check()
     await send.click()
     await expect(messages).to_contain_text("New answer")
     await expect(messages).not_to_contain_text("Old answer")
@@ -238,8 +253,61 @@ async def exercise_single_turn(browser):
     assert key1 and key2 and key1 != key2
     assert first["session_id"] != second["session_id"]
     assert "Summarise" in first["message"] and "note.txt" in first["message"] and "Test data" in first["message"]
-    assert second["message"] == "Next question"
+    assert second["message"] == "Next question" and second["indexes"] == "none"
     assert not any(path.startswith(CHATS) for _, path in backend.requests)
+    assert not errors, errors
+    await context.close()
+
+
+async def exercise_direct(browser):
+    backend = ChatBackend()
+    backend.release.set()
+    context, page, errors = await mount(browser, backend, signed_in=True)
+    await page.goto(ORIGIN + "/")
+    await page.set_viewport_size(dict(width=320, height=640))
+    await expect(page.locator("#historyButton")).to_be_visible()
+    await check_composer(page)
+    prompt, send = page.locator("#prompt"), page.locator("#send")
+    await page.locator("#noIndex").check()
+    await prompt.fill("Show code")
+    async with context.expect_page() as popup:
+        await page.locator("#newWindow").click()
+    other = await popup.value
+    await other.wait_for_url(ORIGIN + "/chat")
+    await expect(other.locator("#prompt")).to_have_value("")
+    await expect(other.locator("#noIndex")).not_to_be_checked()
+    assert await other.evaluate("window.opener === null")
+    await other.close()
+    await expect(prompt).to_have_value("Show code")
+
+    backend.direct_available = False
+    await send.click()
+    await expect(page.locator("#notice")).to_contain_text("No index")
+    assert not backend.turns and backend.count(CHATS, "POST") == 0
+    backend.direct_available = True
+    await send.click()
+    await expect(page.locator(".answer-tools")).to_contain_text("No index")
+    assert backend.turns[0][0] == dict(message="Show code", indexes="none")
+    await expect(page.locator("pre code").first).to_have_text(CODE)
+    await expect(page.locator("pre em")).to_have_count(0)
+    await page.evaluate("""Object.defineProperty(navigator, 'clipboard',
+        {configurable:true, value:{writeText: async text => { window.copied = text; }}})""")
+    copies = page.get_by_role("button", name="Copy code", exact=True)
+    await expect(copies).to_have_count(2)
+    await copies.first.click()
+    assert await page.evaluate("window.copied") == CODE
+    await page.get_by_role("button", name="Copy", exact=True).click()
+    assert await page.evaluate("window.copied") == CODE_REPLY
+    await page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined})")
+    await copies.last.click()
+    await expect(page.locator(".manual-copy")).to_have_value("Second snippet")
+    await prompt.fill("Missing confirmation")
+    await send.click()
+    await expect(page.locator("#notice")).to_contain_text("did not confirm")
+    await expect(page.locator("#messages")).not_to_contain_text("Unconfirmed answer")
+    assert len(backend.turns) == 2 and backend.count("/ecai/chat", "POST") == 0
+    await page.locator("#newChat").click()
+    await expect(page.locator("#noIndex")).not_to_be_checked()
     assert not errors, errors
     await context.close()
 
@@ -250,9 +318,10 @@ async def main():
         try:
             await exercise(browser)
             await exercise_single_turn(browser)
+            await exercise_direct(browser)
         finally:
             await browser.close()
-    print("PASS simple chat · sign-in, turns, billing errors, history, mobile, sign-out, files and late single-turn replies")
+    print("PASS simple chat · sign-in, turns, billing, history, mobile, files, new window, no index and clipboard")
 
 
 if __name__ == "__main__":

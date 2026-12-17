@@ -44,11 +44,20 @@ attachments and credentials stay on the original page. See [browser authenticati
 - Enter sends, Shift+Enter adds a line and a starter fills the editor. One UTF-8
   text attachment is included in the message. The combined limit is 16 KiB.
   The node and the selected provider receive that text when the message is sent.
+- **New window** opens a fresh chat in a separate tab or window. Drafts and
+  attachments stay in the original page. **Copy** copies a complete reply.
+  **Copy code** copies a single code block. Command execution is local to ERM.
+- **Indexed** searches authorised knowledge sources. **No index** asks the
+  model directly. In the dashboard, expand the knowledge index selector and
+  choose **Direct · no index**. Direct skips knowledge retrieval and searches
+  across other conversations. It retains the account provider, metering and
+  authentication. No request is automatically retried in another mode.
 - With history enabled, the first message creates a conversation. Further turns
   use its ID at `/ecai/conversations/:id/messages`. History opens recent
   account conversations, including those created in the console. The server
-  supplies saved project and personality context. Retrieval uses the default
-  scope across authorised indexes. To select specific indexes, use the console.
+  supplies saved project and personality context. Direct still uses the current
+  thread and saves new messages to private history. To select specific indexes,
+  use the console. Each new standalone chat starts in Indexed mode.
   The old browser vault and stored passphrases are left untouched. They are
   not imported into account history.
 - If history is disabled, each send uses `/ecai/chat` with an independent session.
@@ -60,6 +69,16 @@ attachments and credentials stay on the original page. See [browser authenticati
   clears the view and ignores late results. It cannot cancel a server-side
   charge. A reply error never triggers automatic resubmission.
 
+## Direct API requests
+
+Both authenticated POST routes accept `{"message":"Hello","indexes":"none"}`.
+Omitting `indexes` keeps the existing indexed default. An array, including
+`[]`, remains an explicit index selection. Knowledge Search is unchanged.
+Before submitting a Direct prompt, clients check that `GET /ecai/chat`
+advertises `retrieval.direct_chat` as true. A Direct reply reports `"none"`
+in both `selection.mode` and `retrieval.selection.mode`, and zero in
+`retrieval.count`. Check history and billing before resending an unconfirmed turn.
+
 ## Check the release
 
 From a full checkout with the shared DamageBDD assets, run the following checks.
@@ -68,8 +87,10 @@ browser executable if it is outside PATH.
 
 ```sh
 rebar3 eunit --module=ecai_simple_chat_tests
+rebar3 eunit --module=ecai_direct_chat_tests
 node --check apps/ecai/priv/static/js/ecai-chat.js
 python3 apps/ecai/test/test_simple_chat_browser.py
+python3 apps/ecai/test/test_conversation_indexes_browser.py
 ```
 
 After deployment, confirm that the first command returns the standalone

@@ -250,13 +250,15 @@ delete_action(_, _Principal, Req) ->
 send_persistent_message(Principal, ConversationId, Message, Indexes, Req) ->
     %% Fail closed for unknown/unowned funded IDs before durable append.
     Authorization = case Indexes of
+        none -> {ok, none};
         all -> {ok, all};
         _ -> ecai_knowledge:authorize_indexes(Principal, Indexes)
     end,
     case Authorization of
         {ok, Canonical} ->
             ContextLimit = application:get_env(ecai, conversation_history_context_messages, 12),
-            case ecai_conversation_store:context(Principal, ConversationId, Message, ContextLimit) of
+            RelatedQuery = case Canonical of none -> none; _ -> Message end,
+            case ecai_conversation_store:context(Principal, ConversationId, RelatedQuery, ContextLimit) of
                 {error, Reason} -> {error, Reason, Req};
                 {ok, Context} ->
                     PersonalityRef = maps:get(personality_ref, Context, <<"default">>),
@@ -407,6 +409,8 @@ valid_message(#{<<"message">> := Message} = Data) when
         true ->
             Input = maps:get(<<"indexes">>, Data, all),
             case Input of
+                <<"none">> -> {ok, Message, none};
+                all -> {ok, Message, all};
                 <<"all">> -> {ok, Message, all};
                 _ -> case ecai_knowledge:validate_indexes(Input) of
                     {ok, Canonical} -> {ok, Message, Canonical};
@@ -487,6 +491,7 @@ reply_error(Reason0, Req, State) ->
     reply_json(status(Reason), #{ok => false, error => reason_binary(Reason)}, Req, State).
 
 public_reason({chat_failed, Why}) when Why =:= authenticated_account_required;
+        Why =:= knowledge_unavailable; Why =:= funded_indexes_unavailable;
         Why =:= insufficient_damage; Why =:= idempotency_conflict;
         Why =:= billing_unavailable; Why =:= compute_unavailable;
         Why =:= node_compute_unavailable; Why =:= account_provider_failed;

@@ -95,6 +95,10 @@ append_exchange(Owner, ConversationId, Question0, Answer0, Meta) when is_map(Met
 search(Owner, Query, ProjectId, Limit) ->
     call({search, owner(Owner), normalize_query(Query), project_id(ProjectId), clamp_limit(Limit)}).
 
+%% A direct chat still uses the current thread and project preferences.
+%% Only the atom from the handler disables related-conversation retrieval.
+context(Owner, ConversationId, none, Limit) ->
+    call({context, owner(Owner), id(ConversationId), none, clamp_context_limit(Limit)});
 context(Owner, ConversationId, Query, Limit) ->
     call({context, owner(Owner), id(ConversationId), normalize_query(Query), clamp_context_limit(Limit)}).
 
@@ -525,8 +529,12 @@ context0(Owner, ConversationId, Query, Limit, State) ->
         {ok, Conversation} ->
             Current = recent_messages(Owner, ConversationId, Limit, State),
             ProjectId = maps:get(project_id, Conversation, undefined),
-            Related0 = search0(Owner, Query, ProjectId, Limit, State),
-            Related = related_messages(Owner, ConversationId, Related0, Limit, State),
+            Related = case Query of
+                none -> [];
+                _ ->
+                    Results = search0(Owner, Query, ProjectId, Limit, State),
+                    related_messages(Owner, ConversationId, Results, Limit, State)
+            end,
             Instructions = project_instructions(Owner, ProjectId, State),
             {ok, #{
                 recent => [history_record(M) || M <- Current],

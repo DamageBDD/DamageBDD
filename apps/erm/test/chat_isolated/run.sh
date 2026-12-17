@@ -18,9 +18,11 @@ erlc -Werror -pa "$runtime/ebin" -I "$app/include" -o "$runtime/ebin" \
     "$app/src/erm_log.erl" "$app/src/gtknode4.erl" "$app/src/gtknode4_fake.erl" \
     "$app/src/gtknode4_sup.erl" "$app/src/gtkgs.erl" "$app/src/gtkgs_motion.erl" \
     "$app/src/erm_chat.erl" "$app/src/erm_chat_api.erl" "$app/src/erm_chat_markdown.erl" \
+    "$app/src/erm_chat_terminal.erl" \
     "$here/erm_chat_test_api.erl" "$here/erm_chat_test_backend.erl" \
-    "$here/erm_chat_ui_tests.erl" "$here/erm_chat_markdown_tests.erl"
+    "$here/erm_chat_ui_tests.erl" "$here/erm_chat_markdown_tests.erl" \
+    "$here/erm_chat_terminal_tests.erl"
 erl +S 2:2 -noshell -pa "$runtime/ebin" -eval '
-case eunit:test([erm_chat_ui_tests, erm_chat_markdown_tests], [verbose]) of
+case eunit:test([erm_chat_ui_tests, erm_chat_markdown_tests, erm_chat_terminal_tests], [verbose]) of
     ok -> halt(0); _ -> halt(1)
 end.'

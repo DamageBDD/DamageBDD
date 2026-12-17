@@ -92,6 +92,7 @@ get_reply(SessionID, UserID, UserMessage, Options) when is_map(Options) ->
         false -> ?DEFAULT_TIMEOUT
     end,
     Check = case Indexes of
+        none -> {ok, none};
         all -> {ok, all};
         _ -> ecai_knowledge:validate_indexes(Indexes)
     end,
@@ -251,6 +252,24 @@ terminate(Reason, _State) ->
 code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
+%% Direct chat uses only the authorized thread, in message order. Branch before
+%% tokenization, curve mapping, nearest-neighbour search and source retrieval.
+infer_reply(SessionID, Owner, Query, History, Instructions, _SelfStore,
+            PersonalityPrompt, none, IncludeMeta, #{compute_owner := Owner} = Compute,
+            #state{system_prompt = Configured} = State) when is_binary(Owner), Owner =/= <<>> ->
+    System = personality_system_prompt(direct_system_prompt(Configured), PersonalityPrompt),
+    Messages = direct_messages(SessionID, System, History, Instructions, normalize_text(Query)),
+    case account_model(Owner, chat_messages, Messages, #{}, Compute) of
+        {ok, Reply, ComputeMeta} when IncludeMeta ->
+            Meta = #{selection => #{mode => none, indexes => []}, count => 0,
+                     backends => [], partial => false, compute => ComputeMeta},
+            {reply, {ok, Reply, Meta}, State};
+        {ok, Reply, _} -> {reply, {ok, Reply}, State};
+        {error, _} = Error -> {reply, Error, State}
+    end;
+infer_reply(_, _, _, _, _, _, _, none, _, _, State) ->
+    %% Never fall through to the legacy, unmetered local model.
+    {reply, {error, authenticated_account_required}, State};
 infer_reply(SessionID, UserID, Query0, History0, ProjectInstructions0,
             SelfStore, PersonalityPrompt, Indexes, IncludeMeta, Compute,
     State = #state{
@@ -401,6 +420,29 @@ euclidean_dist_sq({X1, Y1}, {X2, Y2}) ->
 %% Prompt building
 %%====================================================================
 
+direct_system_prompt(Configured) ->
+    case Configured =:= default_system_prompt() of
+        true ->
+            <<"You are an ECAI assistant for DamageBDD. Answer the user's question directly. ",
+              "Be concise and accurate. State uncertainty when appropriate. ",
+              "If asked for BDD or Gherkin, output valid Gherkin only.">>;
+        false -> Configured
+    end.
+
+direct_messages(SessionID, System, History, Instructions, Query) ->
+    %% Preserve role boundaries. Project preferences are user-authored and
+    %% must never be promoted into the system or personality instructions.
+    Previous = [#{<<"role">> => Role, <<"content">> => Content}
+        || #{conversation_id := Id, role := Role, content := Content} <- History,
+           Id =:= SessionID, Content =/= <<>>,
+           Role =:= <<"user">> orelse Role =:= <<"assistant">>],
+    Current = case Instructions of
+        <<>> -> Query;
+        _ -> <<"Project preferences:\n", Instructions/binary, "\n\n", Query/binary>>
+    end,
+    [#{<<"role">> => <<"system">>, <<"content">> => System} | Previous]
+        ++ [#{<<"role">> => <<"user">>, <<"content">> => Current}].
+
 build_rag_prompt_full(SessionID, UserID, Query, Context, ProjectInstructions) ->
     Sources =
         lists:flatten(
@@ -493,21 +535,23 @@ default_system_prompt() ->
 call_model(Host, Port, Model, SystemPrompt, Prompt, Compute) ->
     case maps:find(compute_owner, Compute) of
         {ok, Owner} ->
-            Opts = maps:merge(maps:with([idempotency_key], Compute),
-                #{system => SystemPrompt, timeout => 45000, queue_timeout_ms => 5000,
-                  cluster_attempts => 1, max_output_tokens => 4096,
-                  max_response_bytes => 1048576}),
-            try ecai_compute:execute(Owner, text, chat, Prompt, Opts) of
-                {ok, Text, Meta} -> {ok, Text, maps:with([billing, compute_scope], Meta)};
-                {error, Why} -> {error, Why};
-                _ -> {error, compute_unavailable}
-            catch _:_ -> {error, compute_unavailable} end;
+            account_model(Owner, text, Prompt, #{system => SystemPrompt}, Compute);
         error ->
             case call_model(Host, Port, Model, SystemPrompt, Prompt) of
                 {ok, Text} -> {ok, Text, #{}};
                 Error -> Error
             end
     end.
+
+account_model(Owner, Kind, Payload, Extra, Compute) ->
+    Opts = maps:merge(maps:with([idempotency_key], Compute),
+        Extra#{timeout => 45000, queue_timeout_ms => 5000, cluster_attempts => 1,
+               max_output_tokens => 4096, max_response_bytes => 1048576}),
+    try ecai_compute:execute(Owner, Kind, chat, Payload, Opts) of
+        {ok, Text, Meta} -> {ok, Text, maps:with([billing, compute_scope], Meta)};
+        {error, Why} -> {error, Why};
+        _ -> {error, compute_unavailable}
+    catch _:_ -> {error, compute_unavailable} end.
 
 %% Explicit node-admin opt-in. Account personality/project instructions remain
 %% system context; the browser cannot choose a provider or credentials.

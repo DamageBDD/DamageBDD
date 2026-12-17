@@ -558,11 +558,12 @@
         </section>
 
         <section class="view" data-panel="chat" aria-labelledby="chatTitle" hidden>
-          <div class="page-intro"><div class="eyebrow">CONVERSATION</div><h1 id="chatTitle">Speak to the knowledge layer</h1><p>Signed-in conversations are durable, searchable through the private ECAI term index and can be grouped into projects. Guest chat remains an isolated session. Replies depend on the configured backend and are not cryptographic proofs.</p></div>
+          <div class="page-intro"><div class="eyebrow">CONVERSATION</div><h1 id="chatTitle">Chat with ECAI</h1><p>Use knowledge indexes or ask the model directly. Signed-in conversations remain searchable in your private history in either mode.</p></div>
           <div class="chat-workspace chat-workspace--integrated" id="chatWorkspace">
             <aside class="chat-history-panel" id="chatHistoryPanel" aria-label="Conversation history">
               <div class="chat-history-actions">
                 <button type="button" class="button button-primary chat-new-button" id="newChatBtn">＋ New chat</button>
+                <a class="button button-outline button-sm" href="/dashboard#chat" target="_blank" rel="noopener noreferrer">↗ New window</a>
                 <button type="button" class="chat-search-button" id="chatSearchBtn"><span aria-hidden="true">⌕</span><span>Search chats</span><kbd>⌘K</kbd></button>
               </div>
               <div class="chat-history-auth" id="chatHistoryAuth">Sign in or connect a wallet to save account-scoped history, search messages and use projects.</div>
@@ -596,26 +597,26 @@
                 <p id="chatPersonalityStatus" class="chat-personality-status" role="status" aria-live="polite">Guest conversations use ECAI default.</p>
               </div>
               <details id="chatIndexes" class="knowledge-indexes chat-indexes" aria-label="Conversation knowledge sources">
-                <summary><span>Knowledge indexes for this conversation</span><span id="chatIndexSummary" class="knowledge-index-summary">All indexes</span></summary>
+                <summary><span>Direct chat or knowledge indexes</span><span id="chatIndexSummary" class="knowledge-index-summary">All indexes</span></summary>
                 <div class="knowledge-index-body">
-                  <p class="context-hint">Choose which sources the model can retrieve. Conversation history is separate. Funded indexes are restricted to your account.</p>
+                  <p class="context-hint">Choose Direct to ask the model without searching indexes. Your conversation history still applies.</p>
                   <div class="knowledge-index-toolbar" role="group" aria-label="Conversation index selection">
                     <button type="button" class="button button-outline button-sm" id="chatIndexAll" aria-pressed="true">All indexes</button>
-                    <button type="button" class="button button-outline button-sm" id="chatIndexNone" aria-pressed="false">Clear selection</button>
+                    <button type="button" class="button button-outline button-sm" id="chatIndexNone" aria-pressed="false">Direct · no index</button>
                     <button type="button" class="button button-outline button-sm" id="chatIndexRefresh">Refresh list</button>
                   </div>
                   <p id="chatIndexStatus" class="context-hint" role="status" aria-live="polite">Expand to load the indexes available to this account.</p>
                   <div id="chatIndexChoices" class="knowledge-index-choices" aria-busy="false"></div>
                 </div>
               </details>
-              <div class="chat-messages" id="chatMessages" aria-live="polite"><div class="chat-welcome"><div class="welcome-icon">e·</div><h2>Ask a question</h2><p>Guest messages use a temporary session. Sign in to keep searchable conversation history.</p></div></div>
+              <div class="chat-messages" id="chatMessages" aria-live="polite"><div class="chat-welcome"><div class="welcome-icon">e·</div><h2>Ask a question</h2><p>Sign in to chat and save searchable conversation history.</p></div></div>
               <form id="chatForm" class="composer chat-composer">
                 <input id="chatFileInput" type="file" hidden multiple accept=".txt,.md,.markdown,.org,.json,.jsonl,.csv,.tsv,.yaml,.yml,.html,.xml,.log,text/plain,text/markdown,text/csv,application/json">
                 <input id="chatVoiceFile" type="file" hidden accept="audio/webm,audio/ogg,audio/mp4,audio/wav,audio/*">
                 <div class="chat-composer-shell">
                   <div id="chatAttachmentList" class="chat-attachment-list" hidden></div>
                   <label class="sr-only" for="chatPrompt">Your message</label>
-                  <textarea id="chatPrompt" rows="2" maxlength="16384" placeholder="Ask anything about your knowledge…"></textarea>
+                  <textarea id="chatPrompt" rows="2" maxlength="16384" placeholder="Ask ECAI…"></textarea>
                   <div class="chat-composer-bottom">
                     <div class="chat-composer-tools">
                       <button type="button" class="button button-outline button-sm" id="chatAttachBtn" aria-label="Attach a text file">＋ Attach</button>
@@ -1388,7 +1389,7 @@ systemctl status ecai-bitcoin-l2</pre><p class="btc-l2-muted">Experimental compa
   <script type="module" src="/static/js/ecai-compute-settings.js?v=compute-only-v1&aws-setup=automatic-aws-v1"></script>
   <script type="module" src="/static/js/ecai-keys.js"></script>
   <script type="module" src="/static/js/ecai-index-mint-settings.js?v=index-mint-settings-v1"></script>
-  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2&account-compute=account-compute-v3&bitcoin-l2=bitcoin-l2-v2&stellar=stellar-v1"></script>
+  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2-direct-v1&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2&account-compute=account-compute-v3&bitcoin-l2=bitcoin-l2-v2&stellar=stellar-v1"></script>
   <script type="module" src="/static/js/ecai-flight-routing.js?v=flight-v3"></script>
 </body>
 </html>

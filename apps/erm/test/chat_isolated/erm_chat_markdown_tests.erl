@@ -11,6 +11,10 @@ block_structure_test() ->
     ?assertMatch(#{kind := quote, text := <<"First\nSecond">>}, Quote),
     ?assertEqual(#{kind => rule, text => <<>>}, Rule).
 
+plain_text_keeps_literal_markup_entities_and_code_test() ->
+    Blocks = erm_chat_markdown:blocks(<<"# **Hello**\n\n<b> &lt; 'x' \"y\"\n\n~~~sh\necho '<b>&amp;'\n~~~">>),
+    ?assertEqual(<<"Hello\n<b> &lt; 'x' \"y\"\necho '<b>&amp;'\n">>, erm_chat_markdown:plain(Blocks)).
+
 code_preserves_original_text_test() ->
     [Code] = erm_chat_markdown:blocks(<<"```erlang\r\nfoo() -> <<\"<b>&\">>.\r\n  indented\r\n```\r\n">>),
     ?assertEqual(#{kind => code, lang => <<"erlang">>,
@@ -19,6 +23,7 @@ code_preserves_original_text_test() ->
 
 unterminated_fence_test() ->
     [Code] = erm_chat_markdown:blocks(<<"~~~python\nprint('hello')\nlast line">>),
+    ?assertEqual(false, maps:get(closed, Code)),
     ?assertEqual(<<"print('hello')\nlast line">>, maps:get(text, Code)),
     ?assertEqual(<<"python">>, maps:get(lang, Code)).
 

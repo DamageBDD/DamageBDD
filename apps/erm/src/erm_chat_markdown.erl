@@ -5,7 +5,7 @@
 %%%-------------------------------------------------------------------
 -module(erm_chat_markdown).
 
--export([blocks/1, inline/1]).
+-export([blocks/1, inline/1, plain/1]).
 
 -define(MAX_BYTES, 1048576).
 -define(MAX_BLOCKS, 300).
@@ -18,9 +18,31 @@ blocks(Input) ->
     {Text, InputTruncated} = bounded_text(Input),
     {Blocks, BlockTruncated} = parse_lines(lines(Text), [], 0),
     case InputTruncated orelse BlockTruncated of
-        true -> lists:sublist(Blocks, ?MAX_BLOCKS - 1) ++ [prose(paragraph, ?TRUNCATED)];
+        true ->
+            %% A cut-off prompt line can still look like a valid shell command.
+            [B#{closed => false} || B <- lists:sublist(Blocks, ?MAX_BLOCKS - 1)]
+                ++ [prose(paragraph, ?TRUNCATED)];
         false -> Blocks
     end.
+
+%% Copy the same bounded text the user sees. Strip only our own formatting
+%% before decoding entities, so literal tags in model output remain literal.
+-spec plain([map()]) -> binary().
+plain(Blocks) ->
+    iolist_to_binary(lists:join(<<"\n">>, [plain_block(B) || B <- Blocks])).
+
+plain_block(#{kind := code, text := Text}) -> Text;
+plain_block(#{kind := rule}) -> <<"---">>;
+plain_block(#{kind := list_item, marker := Marker, markup := Markup}) ->
+    [Marker, <<"  ">>, plain_markup(Markup)];
+plain_block(#{markup := Markup}) -> plain_markup(Markup).
+
+plain_markup(Markup) ->
+    Raw = binary:replace(Markup, [<<"<b>">>, <<"</b>">>, <<"<i>">>, <<"</i>">>,
+                                 <<"<tt>">>, <<"</tt>">>], <<>>, [global]),
+    lists:foldl(fun({Entity, Char}, Text) -> binary:replace(Text, Entity, Char, [global]) end,
+                Raw, [{<<"&lt;">>, <<"<">>}, {<<"&gt;">>, <<">">>}, {<<"&quot;">>, <<"\"">>},
+                      {<<"&apos;">>, <<"'">>}, {<<"&amp;">>, <<"&">>}]).
 
 -spec inline(unicode:chardata() | term()) -> binary().
 inline(Input) ->
@@ -104,8 +126,8 @@ parse_lines([Line | Rest], Acc, Count) ->
     case classify(Text) of
         blank -> parse_lines(Rest, Acc, Count);
         {fence, Char, Size, Info} ->
-            {Code, Tail} = code_lines(Rest, Char, Size, []),
-            Block = #{kind => code, text => Code, lang => language(Info)},
+            {Code, Tail, Fence} = code_lines(Rest, Char, Size, []),
+            Block = Fence#{kind => code, text => Code, lang => language(Info)},
             parse_lines(Tail, [Block | Acc], Count + 1);
         {heading, Level, Content} ->
             parse_lines(Rest, [(prose(heading, Content))#{level => Level} | Acc], Count + 1);
@@ -142,12 +164,12 @@ code_lines([Line | Rest], Char, Size, Acc) ->
     case fence(line_text(Line)) of
         {fence, Char, CloseSize, Info} when CloseSize >= Size ->
             case trim(Info) of
-                <<>> -> {iolist_to_binary(lists:reverse(Acc)), Rest};
+                <<>> -> {iolist_to_binary(lists:reverse(Acc)), Rest, #{}};
                 _ -> code_lines(Rest, Char, Size, [tuple_to_list(Line) | Acc])
             end;
         _ -> code_lines(Rest, Char, Size, [tuple_to_list(Line) | Acc])
     end;
-code_lines([], _, _, Acc) -> {iolist_to_binary(lists:reverse(Acc)), []}.
+code_lines([], _, _, Acc) -> {iolist_to_binary(lists:reverse(Acc)), [], #{closed => false}}.
 
 classify(Text) ->
     case trim(Text) of

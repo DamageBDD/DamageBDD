@@ -75,6 +75,7 @@ do_init(Opts) ->
     Menu0 = proplists:get_value(menu, Opts, [
         {submenu, {apps, "Apps"}, [
             {open_ecai_chat, "ECAI Chat"},
+            {new_ecai_chat_window, "New ECAI Chat window"},
             {{app_start, erm}, "Start ERM"},
             {{app_stop, erm}, "Stop ERM"},
             {{app_start, damage}, "Start Damage"},
@@ -174,6 +175,7 @@ create_popup() ->
 default_menu() ->
     [
         {open_ecai_chat, "ECAI Chat"},
+        {new_ecai_chat_window, "New ECAI Chat window"},
         {open_dashboard, "Open Dashboard"},
         sep,
         {quit, "Quit"}
@@ -199,9 +201,13 @@ build_menu_items(Menu, [{IdTerm, Label} | Rest]) ->
     wxMenu:append(Menu, Id, Label, ""),
     build_menu_items(Menu, Rest).
 
-dispatch_menu(open_ecai_chat, _S) ->
+dispatch_menu(Action, _S) when Action =:= open_ecai_chat; Action =:= new_ecai_chat_window ->
     _ = spawn(fun() ->
-        case erm_chat:show() of
+        Result = case Action of
+            open_ecai_chat -> erm_chat:show();
+            new_ecai_chat_window -> erm_chat:new_window()
+        end,
+        case Result of
             ok -> ok;
             {ok, _} -> ok;
             _ -> ?LOG_WARNING("ECAI Chat could not open; check the GTK session", [])

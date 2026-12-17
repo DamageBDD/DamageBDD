@@ -83,6 +83,68 @@ message_exact_contract_and_unicode_test() ->
         ?assertEqual(#{<<"message">> => Text, <<"indexes">> => []}, request_json(Request))
     end).
 
+indexed_requests_keep_the_existing_contract_test() ->
+    lists:foreach(fun({Mode, Body}) ->
+        with_server(json(200, reply()), fun(Config, Ref) ->
+            {ok, _} = erm_chat_api:send(Config#{indexes => Mode}, <<"c_1">>, <<"hello">>),
+            ?assertEqual(Body, request_json(received(Ref)))
+        end)
+    end, [{all, #{<<"message">> => <<"hello">>}},
+          {[<<"shared">>, <<"shared">>], #{<<"message">> => <<"hello">>, <<"indexes">> => [<<"shared">>]}}]).
+
+direct_mode_checks_support_and_sends_explicit_scope_test() ->
+    lists:foreach(fun(Mode) ->
+        with_server([direct_support(), json(200, direct_reply())], fun(Config, Ref) ->
+            {ok, C} = erm_chat_api:config(Config#{indexes => Mode}),
+            ?assertEqual(none, maps:get(indexes, C)),
+            ?assertMatch({ok, #{<<"reply">> := <<"Hello">>}}, erm_chat_api:send(C, <<"c_1">>, <<"hello">>)),
+            Check = received(Ref),
+            ?assertMatch(<<"GET /ecai/chat HTTP/1.1\r\n", _/binary>>, Check),
+            ?assertEqual(nomatch, binary:match(Check, <<"authorization:">>)),
+            ?assertEqual(nomatch, binary:match(Check, <<"hello">>)),
+            Request = received(Ref),
+            ?assertMatch(<<"POST /ecai/conversations/c_1/messages HTTP/1.1\r\n", _/binary>>, Request),
+            ?assertNotEqual(nomatch, binary:match(Request, <<"authorization: Bearer fixture-token\r\n">>)),
+            ?assertEqual(#{<<"message">> => <<"hello">>, <<"indexes">> => <<"none">>}, request_json(Request))
+        end)
+    end, [none, <<"none">>]).
+
+direct_mode_withholds_prompt_from_old_servers_test() ->
+    lists:foreach(fun(Health) ->
+        with_server([json(200, Health), json(200, direct_reply())], fun(Config, Ref) ->
+            ?assertMatch({error, #{kind := unsupported, uncertain := false}},
+                erm_chat_api:send(Config#{indexes => none}, <<"c_1">>, <<"private prompt">>)),
+            ?assertMatch(<<"GET /ecai/chat HTTP/1.1\r\n", _/binary>>, received(Ref)),
+            receive {Ref, _} -> ?assert(false) after 20 -> ok end
+        end)
+    end, [#{status => <<"ok">>}, #{retrieval => #{direct_chat => false}},
+          #{retrieval => #{direct_chat => <<"true">>}}]).
+
+direct_mode_requires_confirmation_without_retry_test() ->
+    Invalid = [reply(), (reply())#{selection => #{mode => <<"all">>}},
+               maps:remove(retrieval, direct_reply()),
+               (reply())#{selection => #{mode => <<"none">>, indexes => [<<"shared">>]}},
+               (direct_reply())#{retrieval := #{count => 1}},
+               (direct_reply())#{retrieval := #{selection => #{mode => <<"selected">>}}},
+               (direct_reply())#{reply := <<"not the saved reply">>}],
+    lists:foreach(fun(BadReply) ->
+        with_server([direct_support(), json(200, BadReply), json(200, reply())], fun(Config, Ref) ->
+            ?assertMatch({error, #{kind := invalid_response, uncertain := true}},
+                erm_chat_api:send(Config#{indexes => none}, <<"c_1">>, <<"hello">>)),
+            _ = received(Ref), _ = received(Ref),
+            receive {Ref, _} -> ?assert(false) after 20 -> ok end
+        end)
+    end, Invalid).
+
+direct_mode_failure_does_not_suggest_switching_to_direct_test() ->
+    Failure = json(503, #{ok => false, error => <<"knowledge_unavailable">>}),
+    with_server([direct_support(), Failure], fun(Config, Ref) ->
+        {error, E} = erm_chat_api:send(Config#{indexes => none}, <<"c_1">>, <<"hello">>),
+        ?assertMatch(#{status := 503, uncertain := true}, E),
+        ?assertEqual(nomatch, binary:match(maps:get(message, E), <<"Direct">>)),
+        _ = received(Ref), _ = received(Ref)
+    end).
+
 message_validation_before_network_test() ->
     Config = #{token => <<"fixture-token">>},
     ?assertMatch({error, #{kind := message_too_large, uncertain := false}},
@@ -142,6 +204,26 @@ error_statuses_are_sanitized_test() ->
                      erm_chat_api:send(Config, <<"c_1">>, <<"hello">>)),
         _ = received(Ref)
     end).
+
+chat_failures_are_actionable_and_sanitized_test() ->
+    lists:foreach(fun({Status, Code, Hint, Uncertain}) ->
+        Response = json(Status, #{ok => false, error => Code, reason => <<"private detail">>}),
+        with_server(Response, fun(Config, Ref) ->
+            {error, E} = erm_chat_api:send(Config, <<"c_1">>, <<"hello">>),
+            ?assertMatch(#{status := Status, uncertain := Uncertain}, E),
+            ?assertNotEqual(nomatch, binary:match(maps:get(message, E), Hint)),
+            ?assertEqual(nomatch, binary:match(term_to_binary(E), <<"private detail">>)),
+            _ = received(Ref)
+        end)
+    end, [{503, <<"knowledge_unavailable">>, <<"Direct">>, true},
+          {503, <<"funded_indexes_unavailable">>, <<"Direct">>, true},
+          {400, <<"invalid_index_selection">>, <<"Direct">>, false},
+          {503, <<"node_compute_unavailable">>, <<"compute">>, true},
+          {502, <<"compute_failed">>, <<"billing">>, true},
+          {401, <<"authenticated_account_required">>, <<"token">>, true},
+          {413, <<"message_too_large">>, <<"history">>, true},
+          {402, <<"insufficient_damage">>, <<"payment">>, true},
+          {409, <<"account_compute_busy">>, <<"Refresh">>, true}]).
 
 redirect_is_not_followed_test() ->
     Response = <<"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://should-never-be-contacted.invalid/\r\nContent-Length: 0\r\n\r\n">>,
@@ -254,6 +336,10 @@ owner_exit_closes_connection_test() ->
       end).
 
 conversation() -> #{id => <<"c_1">>, title => <<"New chat">>, personality_ref => <<"default">>}.
+direct_support() -> json(200, #{status => <<"ok">>, retrieval => #{direct_chat => true}}).
+direct_reply() ->
+    Selection = #{mode => <<"none">>, indexes => []},
+    (reply())#{selection => Selection, retrieval => #{selection => Selection, count => 0}}.
 reply() -> #{ok => true, reply => <<"Hello">>, conversation => conversation(),
              user_message => message(1, <<"user">>, <<"hello">>),
              assistant_message => message(2, <<"assistant">>, <<"Hello">>)}.
@@ -265,22 +351,26 @@ json(Status, Value) ->
     iolist_to_binary([<<"HTTP/1.1 ">>, integer_to_binary(Status), <<" Fixture\r\nContent-Type: application/json\r\nContent-Length: ">>,
                      integer_to_binary(byte_size(Body)), <<"\r\nConnection: close\r\n\r\n">>, Body]).
 
-with_server(Response, Fun) ->
+with_server(Response, Fun) when not is_list(Response) ->
+    with_server([Response], Fun);
+with_server(Responses, Fun) ->
     {ok, Listen} = gen_tcp:listen(0, [binary, {ip, {127, 0, 0, 1}}, {active, false}, {reuseaddr, true}]),
     {ok, {_, Port}} = inet:sockname(Listen),
     Owner = self(), Ref = make_ref(),
     {Pid, Mon} = spawn_monitor(fun() ->
-        case gen_tcp:accept(Listen, 3000) of
-            {ok, Socket} ->
-                Request = read_request(Socket, <<>>),
-                Owner ! {Ref, Request},
-                case is_function(Response, 1) of
-                    true -> Response(Socket);
-                    false -> gen_tcp:send(Socket, Response)
-                end,
-                gen_tcp:close(Socket);
-            _ -> ok
-        end
+        lists:foreach(fun(Response) ->
+            case gen_tcp:accept(Listen, 3000) of
+                {ok, Socket} ->
+                    Request = read_request(Socket, <<>>),
+                    Owner ! {Ref, Request},
+                    case is_function(Response, 1) of
+                        true -> Response(Socket);
+                        false -> gen_tcp:send(Socket, Response)
+                    end,
+                    gen_tcp:close(Socket);
+                _ -> ok
+            end
+        end, Responses)
     end),
     Config = #{base_url => <<"http://127.0.0.1:", (integer_to_binary(Port))/binary>>,
                token => <<"fixture-token">>, timeout_ms => 2000},

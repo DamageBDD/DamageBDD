@@ -130,7 +130,7 @@ to_json(Req, State = #{action := chat}) ->
             status => <<"ok">>,
             service => <<"ecai_chat">>,
             endpoint => <<"/ecai/chat">>,
-            retrieval => #{index_selection => true, matching => bool_prefix,
+            retrieval => #{index_selection => true, direct_chat => true, matching => bool_prefix,
                            scope => authenticated_account},
             inference => #{authentication_required => true, default_compute => node,
                            metering => damage}
@@ -172,16 +172,13 @@ handle_chat_json(Raw, Req, State) ->
                         State
                     );
                 _ ->
-                    Selection = case maps:find(<<"indexes">>, Json) of
-                        error -> all;
-                        {ok, <<"all">>} -> all;
-                        {ok, Value} -> Value
-                    end,
-                    case ecai_knowledge:authorize_indexes(UserID, Selection) of
+                    case authorize_chat_indexes(UserID, maps:get(<<"indexes">>, Json, <<"all">>)) of
                         {ok, Canonical} ->
                             Key = cowboy_req:header(<<"idempotency-key">>, Req, undefined),
                             Resp = ask_ecai(SessionID, UserID, Message, Canonical, Key),
                             reply_json(chat_status(Resp), Resp, Req, State);
+                        {error, funded_indexes_unavailable} ->
+                            reply_json(503, #{status => <<"error">>, error => <<"funded_indexes_unavailable">>}, Req, State);
                         {error, _} ->
                             reply_json(400, #{status => <<"error">>, error => <<"invalid_index_selection">>}, Req, State)
                     end
@@ -202,6 +199,12 @@ handle_chat_json(Raw, Req, State) ->
                 State
             )
     end.
+
+%% Direct generation is an explicit chat mode. It never discovers a catalog.
+authorize_chat_indexes(_, <<"none">>) -> {ok, none};
+authorize_chat_indexes(Owner, <<"all">>) -> ecai_knowledge:authorize_indexes(Owner, all);
+authorize_chat_indexes(Owner, IDs) when is_list(IDs) -> ecai_knowledge:authorize_indexes(Owner, IDs);
+authorize_chat_indexes(_, _) -> {error, invalid_index_selection}.
 
 authenticated_owner(State) ->
     try damage_auth:authenticated_account(State) of
@@ -231,6 +234,8 @@ ask_ecai(SessionID, UserID, Message, Indexes, Key) ->
             #{status => <<"ok">>, reply => to_bin(Reply), session_id => SessionID,
               user_id => UserID, retrieval => SearchMeta,
               selection => maps:get(selection, SearchMeta, #{})};
+        {ok, _} when Indexes =:= none ->
+            #{status => <<"error">>, error => <<"compute_unavailable">>};
         {ok, Reply} when is_binary(Reply) ->
             #{
                 status => <<"ok">>,
@@ -273,6 +278,7 @@ ask_ecai(SessionID, UserID, Message, Indexes, Key) ->
     end.
 
 public_compute_error(Why) when Why =:= insufficient_damage;
+        Why =:= knowledge_unavailable; Why =:= funded_indexes_unavailable;
         Why =:= authenticated_account_required; Why =:= idempotency_conflict;
         Why =:= billing_unavailable; Why =:= compute_unavailable;
         Why =:= node_compute_unavailable; Why =:= account_provider_failed;

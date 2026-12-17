@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="/ecai/auth-assets/css/auth.css">
   <link rel="stylesheet" href="/static/css/ecai-auth.css?v=auth-colours-v1">
   <link rel="stylesheet" href="/api/themes/css?app=ecai">
-  <link rel="stylesheet" href="/static/css/ecai-chat.css?v=simple-1">
+  <link rel="stylesheet" href="/static/css/ecai-chat.css?v=simple-2">
 </head>
 <body>
   <div id="simpleChat" {{^has_chat_history}}data-single-turn{{/has_chat_history}}>
@@ -26,11 +26,15 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
           <span>New chat</span>
         </button>
+        <a id="newWindow" href="/chat" target="_blank" rel="noopener noreferrer" title="New window" aria-label="New window">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="13" height="13" rx="2"/><path d="M5 8H4a1 1 0 0 0-1 1v10a2 2 0 0 0 2 2h10a1 1 0 0 0 1-1v-1M11.5 9.5h6M14.5 6.5v6"/></svg>
+          <span>New window</span>
+        </a>
         <button id="historyButton" type="button" aria-label="Recent chats" title="Recent chats" aria-haspopup="dialog" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.4 10A9 9 0 1 1 5 18M12 7.5V12l3 2"/></svg>
           <span>History</span>
         </button>
-        <a href="/dashboard#chat" title="Open the full dashboard" aria-label="Dashboard">
+        <a id="dashboardLink" href="/dashboard#chat" title="Open the full dashboard" aria-label="Dashboard">
           <span>Dashboard</span>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg>
           <svg class="grid-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>
@@ -72,6 +76,16 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>
               ECAI LLM
             </span>
+            <fieldset id="knowledgeMode" aria-label="Knowledge lookup">
+              <label title="Search your ECAI knowledge indexes">
+                <input type="radio" name="indexes" value="all" checked>
+                <span>Indexed</span>
+              </label>
+              <label title="Ask the LLM directly without searching knowledge indexes">
+                <input type="radio" name="indexes" value="none" id="noIndex">
+                <span>No index</span>
+              </label>
+            </fieldset>
             <button type="submit" id="send" title="Send message" aria-label="Send message" disabled>
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7"/></svg>
             </button>
@@ -117,6 +131,6 @@
   </div>
   <template id="authTemplate">{{{browser_auth_modal}}}</template>
   <script src="/ecai/auth-assets/js/micromodal.min.js"></script>
-  <script type="module" src="/static/js/ecai-chat.js?v=simple-1"></script>
+  <script type="module" src="/static/js/ecai-chat.js?v=simple-2"></script>
 </body>
 </html>

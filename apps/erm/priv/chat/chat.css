@@ -7,7 +7,8 @@ window.erm-chat { background: #212121; color: #ececec; font-family: "Inter", "No
 .erm-chat button:hover { background: #353535; }
 .erm-chat button:focus-visible, .erm-chat entry:focus { outline: 2px solid #83c8b6; outline-offset: 1px; }
 .erm-chat button:disabled { opacity: 0.38; }
-.erm-chat .chat-new { background: #292929; margin-bottom: 18px; font-weight: 600; }
+.erm-chat .chat-new { background: #292929; font-weight: 600; }
+.erm-chat .chat-new-window { color: #c3d6d1; margin: 2px 0 10px; font-size: 13px; }
 .erm-chat entry { background: #2b2b2b; color: #ececec; border: 1px solid #404040; border-radius: 9px; padding: 8px 10px; box-shadow: none; caret-color: #ffffff; }
 .erm-chat .chat-search { margin-bottom: 20px; font-size: 12px; }
 .erm-chat .chat-section { color: #8d8d8d; font-size: 10px; font-weight: 600; padding: 8px 10px; }
@@ -38,7 +39,8 @@ window.erm-chat { background: #212121; color: #ececec; font-family: "Inter", "No
 .erm-chat .chat-code-header { background: #292929; padding: 4px 10px; border-radius: 10px 10px 0 0; }
 .erm-chat .chat-code-text, .erm-chat .chat-code-text text { background: #161616; color: #dedede; font-family: "JetBrains Mono", "Noto Sans Mono", monospace; font-size: 13px; }
 .erm-chat .chat-code-text { padding: 16px; }
-.erm-chat .chat-copy { color: #999999; font-size: 11px; padding: 4px 8px; }
+.erm-chat .chat-copy, .erm-chat .chat-terminal { color: #b7b7b7; font-size: 12px; padding: 4px 8px; }
+.erm-chat .chat-terminal { color: #b2d7ca; }
 .erm-chat .chat-thinking { color: #b0cfc5; padding: 12px 26px; }
 .erm-chat .chat-welcome { margin: 70px 24px 40px; }
 .erm-chat .chat-welcome-title { font-size: 30px; font-weight: 600; padding-bottom: 10px; }
@@ -48,6 +50,9 @@ window.erm-chat { background: #212121; color: #ececec; font-family: "Inter", "No
 .erm-chat .chat-composer, .erm-chat .chat-composer text { background: #303030; color: #f1f1f1; caret-color: #ffffff; font-size: 15px; }
 .erm-chat .chat-composer { padding: 10px; }
 .erm-chat .chat-composer-controls { padding: 4px 3px; }
+.erm-chat .chat-modes { background: #212121; padding: 3px; border-radius: 14px; }
+.erm-chat .chat-mode { color: #c4c4c4; font-size: 12px; padding: 4px 10px; border-radius: 12px; }
+.erm-chat .chat-mode:disabled { opacity: 1; background: #b2d7ca; color: #15221d; font-weight: 600; }
 .erm-chat .chat-hint { color: #a0a0a0; font-size: 10px; padding-left: 10px; }
 .erm-chat .chat-send { background: #ededed; color: #171717; font-weight: 700; border-radius: 18px; padding: 8px 14px; }
 .erm-chat .chat-send:hover { background: #ffffff; }
