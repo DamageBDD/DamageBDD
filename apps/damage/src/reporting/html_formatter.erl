@@ -8,187 +8,126 @@
 
 -export([format/3]).
 
-get_keyword(then_keyword) -> "Then";
-get_keyword(when_keyword) -> "When";
-get_keyword(and_keyword) -> "And";
-get_keyword(given_keyword) -> "Given";
-get_keyword(KeyWord) when is_binary(KeyWord) -> binary_to_list(KeyWord).
+%% Keep the fragment readable by table-based viewers. Version 2 cells contain
+%% literal text, so the viewer need not guess whether quotes belong to a step.
+format(Config, feature, {Name, Line, Tags, Description}) ->
+    write_file(Config, row(["Feature", Name, tags(Tags), Line, Description]));
+format(Config, scenario, {Name, Line, Tags}) ->
+    write_file(Config, row(["Scenario", Name, tags(Tags), Line, <<>>]));
+format(Config, error, {Line, Message}) ->
+    write_file(Config, row(["Error", Message, <<>>, Line, fail]));
+format(Config, step, {Keyword, Line, Statement, Args, Context, Status}) ->
+    {Result, Diagnostic} =
+        case Status of
+            {fail, Reason} ->
+                {fail, [
+                    "\n<tr class='failure'><td colspan='5'><strong>Failure:</strong><pre>",
+                    escape(redact(Context, Reason)),
+                    "</pre></td></tr>"
+                ]};
+            _ ->
+                {Status, []}
+        end,
+    %% Append the step and its failure together so another write cannot split them.
+    Step = row([keyword(Keyword), statement(Statement), arguments(Args, Context), Line, Result]),
+    write_file(Config, [Step, Diagnostic]);
+format(Config, print, {_Keyword, _Line, _Statement, Args, Context, _Status}) ->
+    write_file(Config, row([redact(Context, Args)]));
+format(Config, stdout, Output) ->
+    write_file(Config, ["<code class='stdout'>", escape(Output), "</code>"]);
+format(Config, stderr, Output) ->
+    write_file(Config, ["<code class='stderr'>", escape(Output), "</code>"]);
+format(Config, summary, #{
+    report_dir := ReportDir, run_id := RunId, feature_hash := FeatureHash, public_key := Address
+} = Summary) ->
+    CostHits = maps:get(cost_hits, Summary, maps:get(cost, Summary, maps:get(spend, Summary, 0))),
+    Result = maps:get(result, Summary, maps:get(result_status, Summary, undefined)),
+    write_file(Config, [
+        "<h2>Summary</h2><br>",
+        field("Feature", FeatureHash),
+        field("Report", ReportDir),
+        field("Context", maps:get(context_ipfs_url, Summary, undefined)),
+        field("RunId", RunId),
+        "<br>",
+        field("Address", Address),
+        field("Run status", maps:get(status, Summary, undefined)),
+        field("Run result", Result),
+        field("Cost DAMAGE", maps:get(cost_damage, Summary, undefined)),
+        field("Cost hits", CostHits),
+        field("Cost BTC", maps:get(cost_btc, Summary, undefined)),
+        field("Cost sats", maps:get(cost_sats, Summary, undefined)),
+        field("Cost AE", maps:get(cost_ae, Summary, undefined)),
+        field("tx_hash", maps:get(tx_hash, Summary, undefined))
+    ]).
 
-write_file(#{output := Output}, FormatStr, Args) ->
-  [_, PidStr, _] =  string:split(pid_to_list(self()), ".", all),
-  OutputFile =
-    damage_utils:render(
-      Output,
-      [{process_id, list_to_binary(PidStr)}, {node_id, atom_to_binary(node())}]
+write_file(#{output := Output}, Fragment) ->
+    [_, PidStr, _] = string:split(pid_to_list(self()), ".", all),
+    OutputFile = damage_utils:render(
+        Output, [{process_id, list_to_binary(PidStr)}, {node_id, atom_to_binary(node())}]
     ),
-  ok =
-    file:write_file(
-      OutputFile,
-      lists:flatten(damage_utils:strf(FormatStr ++ "\n", Args)),
-      [append]
-    ).
+    ok = file:write_file(OutputFile, [Fragment, "\n"], [append]).
 
+row(Cells) ->
+    ["<tr data-report=\"2\">", [["<td>", escape(Cell), "</td>"] || Cell <- Cells], "</tr>"].
 
-%% Stream raw docker output chunks
-format(#{output := _} = Config, stdout, Bin) when is_binary(Bin); is_list(Bin) ->
-  ok = write_file(Config, "<code class='stdout'> ~s</code>", [Bin]);
-format(#{output := _} = Config, stderr, Bin) when is_binary(Bin); is_list(Bin) ->
-  ok = write_file(Config, "<code class='stderr'> ~s</code>", [Bin]);
-format(Config, error, {LineNo, Message}) ->
-  ok =
-    write_file(
-      Config,
-      "<tr>\n<td>\nStatus\n</td>\n <td>Fail</td> <td>LineNo: ~p</td> <td>Message:~p</td></tr>",
-      [LineNo, Message]
-    );
+field(Label, undefined) -> field(Label, "unknown");
+field(Label, Value) -> [Label, ": ", escape(Value), "<br>"].
 
-format(Config, feature, {FeatureName, LineNo, Tags, Description}) ->
-  ok =
-    write_file(
-      Config,
-      "<tr>\n<td>\nFeature\n</td>\n <td>~s</td> <td>tags: ~p</td> <td>~p</td> <td>~p</td></tr>",
-      [
-        FeatureName,
-        damage_utils:binarystr_join([X || {_Line, X} <- Tags], <<",">>),
-        LineNo,
-        Description
-      ]
-    );
+keyword(then_keyword) -> "Then";
+keyword(when_keyword) -> "When";
+keyword(and_keyword) -> "And";
+keyword(given_keyword) -> "Given";
+keyword(but_keyword) -> "But";
+keyword(Keyword) -> Keyword.
 
-format(Config, scenario, {ScenarioName, LineNo, Tags}) ->
-  ok =
-    write_file(
-      Config,
-      "<tr><td>Scenario</td> <td>~s</td> <td>tags: [~p]</td> <td>~p </td> <td>~p</td></tr>",
-      [
-        ScenarioName,
-        damage_utils:binarystr_join([X || {_Line, X} <- Tags], <<",">>),
-        LineNo,
-        ""
-      ]
-    );
+tags(Tags) when is_list(Tags) ->
+    lists:join(", ", [tag(T) || T <- Tags]);
+tags(_) ->
+    <<>>.
 
-format(Config, step, {Keyword, LineNo, StepStatement, Args, _Context, Status}) ->
-  StatusText = html_status(Status),
-  ok =
-    write_file(
-      Config,
-      "<tr><td>~s</td><td>~p</td><td>~p</td><td>~p</td><td>~s</td></tr>",
-      [
-        get_keyword(Keyword),
-        binary_to_list(StepStatement),
-        Args,
-        LineNo,
-        StatusText
-      ]
-    ),
-  format_failure_html(Config, Status);
+tag({_Line, Tag}) -> Tag;
+tag(Tag) -> Tag.
 
-format(
-  Config,
-  print,
-  {_Keyword, _LineNo, _StepStatement, Args, _Context, _Status}
-) ->
-  ok = write_file(Config, "<tr><td>~s</td></tr>", [format_args(Args)]);
+statement([First | _] = Tokens) when is_list(First); is_binary(First) ->
+    lists:join(" ", Tokens);
+statement(Text) ->
+    Text.
 
-format(
-  Config,
-  summary,
-  #{
-    report_dir := ReportDir,
-    run_id := RunId,
-    feature_hash := FeatureHash,
-    public_key := Address
-  } = Summary
-) ->
-  CostHits = maps:get(cost_hits, Summary, maps:get(cost, Summary, maps:get(spend, Summary, 0))),
-  CostDamage = maps:get(cost_damage, Summary, undefined),
-  CostBtc = maps:get(cost_btc, Summary, undefined),
-  CostSats = maps:get(cost_sats, Summary, undefined),
-  CostAe = maps:get(cost_ae, Summary, undefined),
-  TxHash = summary_value(maps:get(tx_hash, Summary, undefined)),
-  RunStatus = summary_value(maps:get(status, Summary, undefined)),
-  RunResult = summary_value(
-    maps:get(result, Summary, maps:get(result_status, Summary, undefined))
-  ),
-    ContextIpfsUrl = summary_value(maps:get(context_ipfs_url, Summary, undefined)),
-  ok = write_file(
-         Config,
-         "<h2>Summary</h2><br>Feature: ~s<br>Report: ~s<br>Context: ~s<br>RunId: ~s<br><br>Address: ~s"
-         "<br>Run status: ~s<br>Run result: ~s"
-         "<br>Cost DAMAGE: ~p<br>Cost hits: ~p<br>Cost BTC: ~p<br>Cost sats: ~p<br>Cost AE: ~p"
-         "<br>tx_hash: ~s<br>",
-         [
-           FeatureHash, ReportDir, ContextIpfsUrl, RunId, Address,
-           RunStatus, RunResult,
-           CostDamage, CostHits, CostBtc, CostSats, CostAe, TxHash
-         ]).
+%% The runner passes normalized Gherkin data tables as lists of binary cells.
+%% Flattening those as ordinary chardata would lose row and column boundaries.
+arguments([[Cell | _] | _] = Rows, Context) when is_binary(Cell) ->
+    Lines = [["| ", lists:join(" | ", Row), " |"] || Row <- Rows],
+    redact(Context, lists:join("\n", Lines));
+arguments(Args, _Context) ->
+    Args.
 
-summary_value(undefined) -> "unknown";
-summary_value(Value) when is_binary(Value) -> binary_to_list(Value);
-summary_value(Value) when is_list(Value) -> Value;
-summary_value(Value) when is_atom(Value) -> atom_to_list(Value);
-summary_value(Value) when is_integer(Value) -> integer_to_list(Value);
-summary_value(Value) when is_float(Value) ->
-  lists:flatten(io_lib:format("~p", [Value]));
-summary_value(Value) -> lists:flatten(io_lib:format("~p", [Value])).
+%% Print and failure events bypass the normal step body/argument redaction.
+redact(Context, Value) ->
+    try damage_context:redact_text(Context, text(Value))
+    catch
+        %% A missing context store must never expose the original diagnostic.
+        _:_ -> <<"XX-REDACTED-XX">>
+    end.
 
+text(undefined) -> <<>>;
+text(Value) when is_atom(Value) -> atom_to_binary(Value, utf8);
+text(Value) when is_integer(Value) -> integer_to_binary(Value);
+text(Value) when is_binary(Value); is_list(Value) ->
+    %% A malformed log chunk or a non-text list must not abort a run.
+    try unicode:characters_to_binary(Value) of
+        Utf8 when is_binary(Utf8) -> Utf8;
+        _ -> term_text(Value)
+    catch
+        error:badarg -> term_text(Value)
+    end;
+text(Value) -> term_text(Value).
 
-html_status({fail, _Reason}) ->
-  "fail";
-html_status(Status) when is_atom(Status) ->
-  atom_to_list(Status);
-html_status(Status) when is_binary(Status) ->
-  binary_to_list(Status);
-html_status(Status) when is_list(Status) ->
-  Status;
-html_status(Status) ->
-  lists:flatten(io_lib:format("~p", [Status])).
+term_text(Value) ->
+    unicode:characters_to_binary(io_lib:format("~0tp", [Value])).
 
-format_failure_html(Config, {fail, Reason}) ->
-  Escaped = html_escape(reason_text(Reason)),
-  write_file(
-    Config,
-    "<tr class='failure'><td colspan='5'>"
-    "<strong>Failure:</strong>"
-    "<pre style='white-space:pre-wrap; margin:0.5em 0 0 0'>~s</pre>"
-    "</td></tr>",
-    [Escaped]
-  );
-format_failure_html(_Config, _Status) ->
-  ok.
-
-reason_text(Bin) when is_binary(Bin) ->
-  unicode:characters_to_list(Bin);
-reason_text(List) when is_list(List) ->
-  unicode:characters_to_list(List);
-reason_text(Atom) when is_atom(Atom) ->
-  atom_to_list(Atom);
-reason_text(Value) ->
-  lists:flatten(io_lib:format("~p", [Value])).
-
-html_escape(Text) ->
-  lists:flatten([html_escape_char(C) || C <- Text]).
-
-html_escape_char($&) -> "&amp;";
-html_escape_char($<) -> "&lt;";
-html_escape_char($>) -> "&gt;";
-html_escape_char($") -> "&quot;";
-html_escape_char($') -> "&#39;";
-html_escape_char(C) -> [C].
-
-format_args([]) -> <<"\n">>;
-format_args({fail, Reason}) ->
-  unicode:characters_to_binary([
-    <<"Fail:<br><pre style='white-space:pre-wrap'>">>,
-    html_escape(reason_text(Reason)),
-    <<"</pre>">>
-  ]);
-
-format_args(Args) when is_list(Args); is_binary(Args) ->
-  Data =
-    damage_utils:binarystr_join(
-      [<<"<p>", A/binary, "</p>">> || A <- string:split(Args, "\n", all)],
-      <<"<br>">>
-    ),
-  <<"    \"\"\"<br>", Data/binary, "<br>    \"\"\"">>.
+escape(Value) ->
+    B1 = binary:replace(text(Value), <<"&">>, <<"&amp;">>, [global]),
+    B2 = binary:replace(B1, <<"<">>, <<"&lt;">>, [global]),
+    B3 = binary:replace(B2, <<">">>, <<"&gt;">>, [global]),
+    B4 = binary:replace(B3, <<"\"">>, <<"&quot;">>, [global]),
+    binary:replace(B4, <<"'">>, <<"&#39;">>, [global]).

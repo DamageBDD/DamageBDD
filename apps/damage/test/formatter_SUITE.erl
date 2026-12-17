@@ -88,7 +88,8 @@ html_formatter_test(Config0) ->
     ok =
         test_file_contains_expected_data(
             Output,
-            "<tr><td>Then</td><td>the json at path $.status must be ok</td><td><<>></td><td>13</td><td>fail</td></tr>"
+            "<tr data-report=\"2\"><td>Then</td><td>the json at path $.status must be ok</td>"
+            "<td></td><td>13</td><td>fail</td></tr>"
         ).
 
 test_file_contains_expected_data(File, Expected) ->
