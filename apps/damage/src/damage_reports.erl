@@ -141,37 +141,34 @@ list_reports(Hash) ->
     Dir0 = ls(get_reports_dir(Hash)),
     lists:sort(fun(A, B) -> A =< B end, Dir0).
 
-build_report_li(DamageApi, Hash, File) ->
-    bbmustache:render(
-        <<"<li><a href=\"{{api_url}}/reports/{{hash}}/{{file}}\">{{file}}</a></li>">>,
-        damage_utils:normalize_context([
-            {api_url, DamageApi},
-            {hash, Hash},
-            {file, File}
-        ])
-    ).
+report_url(Hash) ->
+    <<"/reports/", (uri_string:quote(Hash))/binary, "/">>.
 
 render_reports_index(Hash) ->
-    {ok, DamageApi} = application:get_env(damage, api_url),
-    ReportList0 = list_reports(Hash),
-    Items =
-        [
-            binary_to_list(build_report_li(DamageApi, Hash, X))
-         || X <- ReportList0
-        ],
-    ReportList = list_to_binary(string:join(Items, "\n")),
-    damage_utils:load_template("report.mustache", #{reports_list => ReportList, hash => Hash}).
+    Url = report_url(Hash),
+    %% Only the list markup is trusted. Names are single path segments from IPFS.
+    Items = [
+        [<<"<li><a href=\"">>, html_escape(<<Url/binary, (uri_string:quote(Name))/binary>>),
+            <<"\">">>, html_escape(Name), <<"</a></li>">>]
+        || Name <- list_reports(Hash), Name =/= <<".">>, Name =/= <<"..">>
+    ],
+    damage_utils:load_template("report.mustache", #{
+        reports_list => iolist_to_binary(Items), hash => Hash, report_url => Url
+    }).
 
 full_reports_path(PathList) ->
     filename:join(["reports", PathList]).
 
 render_report_html(Hash, PathList) ->
     FullPath = full_reports_path(PathList),
-    HtmlFrag = cat(Hash, FullPath),
+    %% Expand embedded logs before Mustache escapes the entire untrusted fragment.
+    %% Older immutable reports can contain literal HTML in step text and output.
+    HtmlFrag = ecai_log_decode:expand(Hash, FullPath, cat(Hash, FullPath)),
     damage_utils:load_template(
         "report_html.mustache",
         #{
             hash => Hash,
+            report_url => report_url(Hash),
             path => list_to_binary(PathList),
             report_fragment => HtmlFrag
         }
@@ -194,10 +191,7 @@ route_report_file(Hash, Req, State, PathBin) ->
     FullPath = full_reports_path(PathList),
     case filename:extension(PathList) of
         ".html" ->
-            %% Expand inside the HTML fragment too (if it contains ECAI refs)
-            Html0 = render_report_html(Hash, PathList),
-            Html = ecai_log_decode:expand(Hash, FullPath, iolist_to_binary(Html0)),
-            {Html, Req, State};
+            {render_report_html(Hash, PathList), Req, State};
         ".txt" ->
             Txt0 = cat(Hash, FullPath),
             Txt = ecai_log_decode:expand(Hash, FullPath, Txt0),
