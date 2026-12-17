@@ -7,6 +7,7 @@ the original hostname. This closes the usual DNS-rebinding/second-lookup gap.
 """
 from __future__ import annotations
 import argparse
+import errno
 import hashlib
 import http.client
 import io
@@ -332,6 +333,37 @@ def inspect_video(path: Path, mime: str, max_seconds: int) -> None:
             raise ValueError("invalid_video") from exc
 
 
+def preflight_video(path: Path, mime: str) -> None:
+    """Decode a bounded opening sample before a clip enters the ready queue.
+
+    Probe metadata and stream-copy remuxing can succeed for corrupt payloads.
+    Decode at most three video frames and eight optional audio frames, within
+    one second of media time and a four-second wall deadline. Framehash output
+    proves a video frame was produced without retaining decoded pixels/PCM.
+    This is an opening sample, not a guarantee about the rest of the clip or
+    GTK's installed decoder; the native player still reports preparation/errors.
+    """
+    with tempfile.TemporaryFile() as output:
+        command = [video_tool("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error",
+                   "-xerror", "-threads", "1", "-filter_threads", "1",
+                   "-err_detect", "explode"] + video_input(path, mime) + [
+            "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-threads", "1",
+            "-frames:v", "3", "-frames:a", "8", "-t", "1",
+            "-f", "framehash", "pipe:1"]
+        try:
+            result = subprocess.run(command, stdout=output, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, timeout=4, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("video_decode_timeout") from exc
+        if result.returncode != 0 or output.tell() > 16384:
+            raise ValueError("video_decode_failed")
+        output.seek(0)
+        # Output stream zero is the explicitly mapped first video stream.
+        # Empty/metadata-only success is not evidence that frames decode.
+        if not any(re.match(rb"^0\s*,", line) for line in output.read(16385).splitlines()):
+            raise ValueError("video_decode_failed")
+
+
 def cached_video(url: str, root: Path, sha256: str, hosts: list[str], mime: str,
                  max_bytes: int = MAX_VIDEO_BYTES,
                  max_seconds: int = MAX_VIDEO_SECONDS) -> Path:
@@ -364,11 +396,15 @@ def cached_video(url: str, root: Path, sha256: str, hosts: list[str], mime: str,
                 valid = 8 < st.st_size <= max_bytes and video_header(stream.read(12), mime)
             if valid:
                 inspect_video(target, mime, max_seconds)
+                preflight_video(target, mime)
                 os.utime(target, None, follow_symlinks=False)
                 trim_cache(root, target)
                 return target
-        except ValueError:
-            pass
+        except ValueError as exc:
+            # Slow decoding or a missing tool does not prove cached bytes are
+            # corrupt. Refetching repeats work without repairing local tools.
+            if str(exc) in ("video_decode_timeout", "ffmpeg_unavailable", "ffprobe_unavailable"):
+                raise
         target.unlink(missing_ok=True)
     data = fetch(url, hosts, video_mime=mime, max_bytes=max_bytes)
     if len(data) > max_bytes:
@@ -403,6 +439,7 @@ def cached_video(url: str, root: Path, sha256: str, hosts: list[str], mime: str,
         if not 8 < output_path.stat().st_size <= max_bytes:
             raise ValueError("video_too_large")
         inspect_video(output_path, mime, max_seconds)
+        preflight_video(output_path, mime)
         os.replace(output_path, target)
         output_path = None
         trim_cache(root, target)
@@ -424,7 +461,8 @@ PUBLIC_ERRORS = frozenset({
     "invalid_video_limit", "unsupported_video_type", "ffprobe_unavailable",
     "ffmpeg_unavailable", "invalid_video", "video_duration_limit",
     "unsupported_video_codec", "video_remux_failed", "video_too_large",
-    "truncated_video_body",
+    "video_decode_failed", "video_decode_timeout",
+    "truncated_video_body", "local_storage_unavailable",
 })
 
 
@@ -436,6 +474,10 @@ def public_error(exc: Exception) -> str:
         return message
     if re.fullmatch(r"(?:image|video)_http_status_[1-5][0-9]{2}", message):
         return message
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EACCES, errno.EROFS):
+        # A local cache/directory failure applies to all clips. Let the UI
+        # pause retries instead of quarantining each remote video in turn.
+        return "local_storage_unavailable"
     if isinstance(exc, (TimeoutError, socket.timeout, subprocess.TimeoutExpired)):
         return "image_deadline"
     if Image is not None and isinstance(exc, (Image.DecompressionBombError, Image.DecompressionBombWarning)):

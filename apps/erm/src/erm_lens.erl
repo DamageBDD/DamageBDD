@@ -48,6 +48,7 @@ defaults() ->
         feed_mode => shorts,
         autoplay => true,
         muted_video => true,
+        video_prepare_timeout_ms => 10000,
         preload_ahead => 2,
         max_video_seconds => 180,
         max_video_bytes => 33554432,

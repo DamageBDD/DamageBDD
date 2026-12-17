@@ -70,3 +70,27 @@ In containers that prohibit Unix sockets, `--tcp` uses an authenticated
 loopback PulseAudio endpoint with an ephemeral private cookie, plus the
 isolated TCP Xvfb transport described above. All test servers are stopped
 on completion or failure.
+
+## Unplayable clip transitions
+
+```sh
+python3 apps/erm/test/lens_ui_isolated/run_failures.py --out /tmp/erm-lens-failures
+```
+
+This uses the same native requirements as the rendering check. It presents
+real corrupt local files to GTK while keeping feed and download-service
+responses isolated. This deliberately exercises decoder failure after the
+media worker boundary; it does not bypass validation in production.
+
+The four cases cover two consecutive corrupt clips before a valid video,
+the same transition with playback paused and sound enabled, an offscreen
+preload failure while preserving the user's controls, and an entirely
+unplayable sample. Failed cards must leave the actual rows/widgets, refresh
+must respect the failure quarantine, and scrolling must select the next
+prepared clip with at most one native player active. An all-failed sample
+must settle without a retry loop. Native mute/volume preferences must survive,
+and each state must fit a 360-pixel window. Unique URLs keep each fixture independent.
+
+`failure-results.json` contains the UI selections and native playback counts.
+Each scene also writes snapshots and widget allocations. The optional
+`--tcp` transport has the same isolated-container restriction as above.

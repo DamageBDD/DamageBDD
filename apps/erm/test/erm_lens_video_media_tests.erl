@@ -5,6 +5,22 @@
 video() -> #{type => video, url => <<"https://example.com/clip.mp4">>, mime => <<"video/mp4">>}.
 image() -> #{url => <<"https://example.com/image.png">>}.
 state() -> #{config => #{}, active => #{}, queue => queue:new()}.
+
+helper_failure_codes_stay_machine_readable_test() ->
+    lists:foreach(fun(Code) ->
+        {ok, Data} = erm_lens_codec:encode(#{<<"error">> => Code}),
+        ?assertEqual({error, Code}, erm_lens_media:decoder_reply(1, Data))
+    end, [<<"ffmpeg_unavailable">>, <<"ffprobe_unavailable">>,
+          <<"video_decode_failed">>, <<"video_decode_timeout">>, <<"video_http_status_404">>,
+          <<"local_storage_unavailable">>]).
+
+unknown_helper_failure_details_are_redacted_test() ->
+    lists:foreach(fun(Code) ->
+        {ok, Data} = erm_lens_codec:encode(#{<<"error">> => Code}),
+        ?assertEqual({error, <<"media_decoder_failed">>}, erm_lens_media:decoder_reply(1, Data))
+    end, [<<"https://example.com/clip?secret=hidden">>, <<"video_http_status_999">>,
+          <<"video_http_status_404 /private/cache/file">>]).
+
 busy() -> (state())#{active := maps:from_list([
     {make_ref(), #{key => {0, N, 1}, to => self(), type => video}}
     || N <- lists:seq(1, 3)])}.

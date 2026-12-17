@@ -24,6 +24,7 @@ normalize(C0) ->
                 {max_store_bytes, 262144, 268435456},
                 {page_size, 1, 12},
                 {preload_ahead, 0, 4},
+                {video_prepare_timeout_ms, 1000, 60000},
                 {max_video_seconds, 1, 600},
                 {max_video_bytes, 1048576, 134217728},
                 {relay_backoff_ms, 1000, 3600000},

@@ -500,10 +500,41 @@ is not measured. Changes are coalesced at 100 ms; movement below 0.5 percentage
 points is suppressed, while reaching zero is always reported. Lens chooses the
 most-visible eligible card, handles explicit pause and configures playback.
 A stream or codec failure emits `video_error` once per loaded file, with arguments
-`[#{message => <<"bounded GTK error message">>}]`, and pauses playback. This allows
+`[#{source => Source, reason => media_decode_failed,
+    message => <<"bounded GTK error message">>}]`, and pauses playback. This allows
 the UI to explain a missing codec or invalid media instead of showing a silent
-black frame.
+black frame. `reason=media_backend_unavailable` identifies GTK's built-in
+`GtkNoMediaFile` fallback (no usable media backend, including `GTK_MEDIA=none`).
+Clients should stop loading and report this local installation problem without
+quarantining video URLs. Individual codec and file failures remain
+`media_decode_failed`; classification never depends on translated error text.
+Decoder preparation and failure do not emit user-pause `video_state` events.
 `gtkgs:read(Video, viewport)` returns the same map directly.
+
+The optional `video_preflight => true` capability adds decoder readiness:
+
+```erlang
+{gtkgs, Ref, video_prepared, Data,
+ [#{source => Source, has_video => true, has_audio => false,
+    duration_us => 6000000}]}.
+```
+
+This event is emitted once after the current `GtkMediaStream` has prepared,
+including for paused, off-screen preloads. Assigning a file successfully does
+not establish decoder readiness. Preparation neither plays nor unmutes media.
+`has_video=false` identifies an unusable video stream; missing audio alone is
+valid for a silent clip. Duration is the backend's microsecond value and may be
+zero when unknown. A stream already reporting an error does not emit readiness.
+
+`gtkgs:read(Video, video_source)` returns the source token, incremented whenever
+the file is replaced or cleared. After assigning a file, clients record this
+token and accept only `video_prepared`/`video_error` events with a matching token,
+as well as their own widget and rendering-generation checks. This rejects
+queued events from an earlier file on the same widget. Callbacks are detached
+from replaced streams; destruction stops the timer and disconnects callbacks.
+Preparation that completes during configuration is reported by the next native
+tick after configuration finishes. Older backends omit this capability and
+the source field; clients must not expect readiness events from them.
 
 Scrolled containers support numeric `scroll_y` configuration and reads for
 `scroll_y`, `scroll_max` and `viewport_height`, in logical pixels. Values are

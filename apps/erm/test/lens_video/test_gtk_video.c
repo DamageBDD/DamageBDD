@@ -7,9 +7,13 @@
 #undef main
 #undef ei_reg_send
 
-static unsigned events, video_errors, video_states;
+static unsigned events, video_errors, video_states, prepared_events;
 static char last_changed[64];
 static gboolean last_playing, last_muted;
+static long last_source;
+static char last_error_reason[64];
+static gboolean last_has_video, last_has_audio;
+static long long last_duration;
 int lens_test_send(ei_cnode *ec, int fd, char *name, char *buf, int len) {
   (void)ec; (void)fd; (void)name; (void)len;
   int index = 0, version, arity; char atom[64]; long id; unsigned long long sequence;
@@ -20,7 +24,26 @@ int lens_test_send(ei_cnode *ec, int fd, char *name, char *buf, int len) {
   assert(!ei_decode_ulonglong(buf, &index, &sequence));
   assert(!ei_decode_long(buf, &index, &id));
   assert(!ei_decode_atom(buf, &index, atom));
-  if (!strcmp(atom, "video_error")) video_errors++;
+  if (!strcmp(atom, "video_error")) {
+    video_errors++;
+    assert(!ei_decode_map_header(buf, &index, &arity) && arity == 3);
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "source"));
+    assert(!ei_decode_long(buf, &index, &last_source));
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "reason"));
+    assert(!ei_decode_atom(buf, &index, last_error_reason));
+  }
+  if (!strcmp(atom, "video_prepared")) {
+    prepared_events++;
+    assert(!ei_decode_map_header(buf, &index, &arity) && arity == 4);
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "source"));
+    assert(!ei_decode_long(buf, &index, &last_source));
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "has_video"));
+    assert(!ei_decode_atom(buf, &index, atom)); last_has_video = !strcmp(atom, "true");
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "has_audio"));
+    assert(!ei_decode_atom(buf, &index, atom)); last_has_audio = !strcmp(atom, "true");
+    assert(!ei_decode_atom(buf, &index, atom) && !strcmp(atom, "duration_us"));
+    assert(!ei_decode_longlong(buf, &index, &last_duration));
+  }
   if (!strcmp(atom, "video_state")) {
     video_states++;
     assert(!ei_decode_map_header(buf, &index, &arity) && arity == 3);
@@ -155,9 +178,102 @@ static void test_audio_diagnostics(void) {
   g_object_unref(entry.video_stream);
 }
 
-int main(void) {
+static void test_prepared_lifecycle(void) {
+  Gn4State st = {0};
+  Gn4Widget entry = {.id = 99, .state = &st, .video_source = 1,
+                    .video_muted = TRUE, .video_volume = 0.4};
+  entry.widget = gtk_video_new();
+  g_object_ref_sink(entry.widget);
+  entry.video_stream = g_object_new(lens_test_stream_get_type(), NULL);
+  gtk_video_set_media_stream(GTK_VIDEO(entry.widget), entry.video_stream);
+  gtk_media_stream_stream_unprepared(entry.video_stream);
+  gtk_media_stream_set_muted(entry.video_stream, TRUE);
+  gtk_media_stream_set_volume(entry.video_stream, 0.4);
+  g_signal_connect(entry.video_stream, "notify::prepared", G_CALLBACK(gn4_on_video_prepared), &entry);
+  gn4_video_prepared(&entry);
+  assert(prepared_events == 0);
+  entry.suppress_events = TRUE;
+  gtk_media_stream_stream_prepared(entry.video_stream, FALSE, TRUE, FALSE, 2000000);
+  assert(prepared_events == 0 && !entry.video_prepared_reported);
+  entry.suppress_events = FALSE;
+  gn4_video_prepared(&entry); /* Tick fallback after synchronous config. */
+  gn4_video_prepared(&entry);
+  assert(prepared_events == 1 && last_source == 1 && last_has_video && !last_has_audio);
+  assert(last_duration == 2000000 && !gtk_media_stream_get_playing(entry.video_stream));
+  assert(gtk_media_stream_get_muted(entry.video_stream));
+  assert(gtk_media_stream_get_volume(entry.video_stream) == 0.4);
+
+  GtkMediaStream *old = g_object_ref(entry.video_stream);
+  gn4_video_file(&entry, "");
+  assert(!entry.video_stream && entry.video_source == 2 && !entry.video_prepared_reported);
+  gtk_media_stream_stream_unprepared(old);
+  gtk_media_stream_stream_prepared(old, TRUE, TRUE, FALSE, 3000000);
+  gn4_on_video_prepared(G_OBJECT(old), NULL, &entry);
+  assert(prepared_events == 1); /* Replaced source cannot report readiness. */
+
+  entry.video_stream = g_object_new(lens_test_stream_get_type(), NULL);
+  gtk_video_set_media_stream(GTK_VIDEO(entry.widget), entry.video_stream);
+  entry.video_source = 3;
+  gtk_media_stream_stream_unprepared(entry.video_stream);
+  g_signal_connect(entry.video_stream, "notify::prepared", G_CALLBACK(gn4_on_video_prepared), &entry);
+  gtk_media_stream_stream_prepared(entry.video_stream, TRUE, FALSE, FALSE, 4000000);
+  assert(prepared_events == 2 && last_source == 3 && !last_has_video && last_has_audio);
+  gtk_media_stream_play(entry.video_stream);
+  entry.video_playing = TRUE;
+  g_signal_connect(entry.video_stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), &entry);
+  entry.video_prepared_reported = FALSE;
+  gtk_media_stream_error(entry.video_stream, g_quark_from_static_string("lens-ready"), 1,
+                         "test prepare failure");
+  gn4_video_prepared(&entry);
+  assert(prepared_events == 2); /* A prepared stream with an error is not ready. */
+  gn4_video_error(&entry); gn4_video_error(&entry);
+  assert(video_errors == 1 && last_source == 3);
+  assert(!strcmp(last_error_reason, "media_decode_failed"));
+  assert(!video_states); /* Decoder stopping is not a user-pause action. */
+  entry.video_error_reported = FALSE;
+  entry.destroying = TRUE;
+  gn4_video_error(&entry); gn4_video_prepared(&entry);
+  assert(video_errors == 1 && prepared_events == 2);
+  gn4_video_file(&entry, "");
+  g_object_unref(old);
+  g_object_unref(entry.widget);
+  events = video_errors = video_states = prepared_events = 0;
+}
+
+/* Run this mode in a fresh process with GTK_MEDIA=none and a real valid clip.
+ * A dummy backend is a local setup failure, not a reason to reject every URL. */
+static void test_backend_unavailable(const char *filename) {
+  Gn4State st = {0};
+  Gn4Widget entry = {.id = 99, .state = &st,
+                    .video_muted = TRUE, .video_volume = 0.4};
+  entry.widget = gtk_video_new();
+  g_object_ref_sink(entry.widget);
+  GtkWidget *window = gtk_window_new();
+  gtk_window_set_child(GTK_WINDOW(window), entry.widget);
+  gn4_video_file(&entry, filename);
+  assert(entry.video_stream);
+  assert(!strcmp(G_OBJECT_TYPE_NAME(entry.video_stream), "GtkNoMediaFile"));
+  gtk_window_present(GTK_WINDOW(window));
+  settle();
+  gn4_video_error(&entry); gn4_video_error(&entry);
+  gn4_video_prepared(&entry);
+  assert(video_errors == 1 && last_source == entry.video_source);
+  assert(!strcmp(last_error_reason, "media_backend_unavailable"));
+  assert(!prepared_events && !video_states && !entry.video_playing);
+  gn4_video_file(&entry, "");
+  gtk_window_destroy(GTK_WINDOW(window));
+  g_object_unref(entry.widget);
+  puts("GTK Lens: real missing backend reports local failure once without readiness or pause intent");
+}
+
+int main(int argc, char **argv) {
   gtk_init();
+  if (argc == 3 && !strcmp(argv[1], "--backend-unavailable")) {
+    test_backend_unavailable(argv[2]);
+    return 0;
+  }
   test_audio_diagnostics();
+  test_prepared_lifecycle();
   Gn4State st = {0};
   st.app = gtk_application_new("org.erm.LensVideoTest", G_APPLICATION_NON_UNIQUE);
   assert(g_application_register(G_APPLICATION(st.app), NULL, NULL));

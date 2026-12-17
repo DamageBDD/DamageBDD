@@ -9,7 +9,7 @@
 -module(erm_lens_ui).
 
 -ifdef(TEST).
--export([compact_term/1, render/1, action/2, lens_tree/1]).
+-export([compact_term/1, render/1, action/2, lens_tree/1, check_video_timeouts/1, refresh_tail/2]).
 -endif.
 -behaviour(gen_server).
 
@@ -65,6 +65,10 @@ init(C) ->
         rendered_end => 0,
         playback_paused => not maps:get(autoplay, C, true),
         video_muted => maps:get(muted_video, C, true),
+        playability_failures => erm_lens_playability:new(),
+        skipped_videos => 0,
+        playback_blocked => undefined,
+        pending_video => undefined,
         generation => 0,
         revision => -1,
         job => undefined,
@@ -144,9 +148,18 @@ handle_info({gtkgs, Ref, viewport, {video, Gen, Id}, View}, S = #{generation := 
     {noreply, viewport(Ref, Id, View, S)};
 handle_info({gtkgs, Ref, video_error, {video, Gen, Id}, [Error]}, S = #{generation := Gen}) ->
     case maps:get(Id, maps:get(photos, S), undefined) of
-        #{video := Ref} -> {noreply, media_result(Id, 1, {error, Error}, S)};
+        #{video := Ref} = Photo ->
+            case current_video_source(Error, Photo) of
+                true ->
+                    Reason = case Error of #{reason := Why} -> Why; _ -> native_video_error end,
+                    {noreply, failed_video(Id, Reason, S)};
+                false -> {noreply, S}
+            end;
         _ -> {noreply, S}
     end;
+handle_info({gtkgs, Ref, video_prepared, {video, Gen, Id}, [Info]}, S = #{generation := Gen})
+  when is_map(Info) ->
+    {noreply, video_prepared(Ref, Id, Info, S)};
 handle_info({gtkgs, Ref, video_state, {video, Gen, Id}, [State]}, S = #{generation := Gen})
   when is_map(State) ->
     {noreply, native_video_state(Ref, Id, State, S)};
@@ -260,7 +273,12 @@ code_change(_, S, _) ->
         blocks => maps:get(blocks, S, []),
         rendered_end => maps:get(rendered_end, S, 0),
         playback_paused => maps:get(playback_paused, S, false),
-        video_muted => maps:get(video_muted, S, true)
+        video_muted => maps:get(video_muted, S, true),
+        playability_failures => maps:get(playability_failures, S, erm_lens_playability:new()),
+        skipped_videos => maps:get(skipped_videos, S, 0),
+        playback_blocked => maps:get(playback_blocked, S, undefined),
+        playback_error => maps:get(playback_error, S, undefined),
+        pending_video => maps:get(pending_video, S, undefined)
     }}.
 
 %%%===================================================================
@@ -315,15 +333,17 @@ update(S) ->
         _Shown ->
             Info = gen_server:call(erm_lens_feed, status, 1000),
             SyncStatus = gen_server:call(erm_lens_sync, status, 1000),
-            SInfo = S#{feed_info => Info, relay_info => SyncStatus},
+            SPruned = prune_playability(S),
+            SInfo = SPruned#{feed_info => Info, relay_info => SyncStatus},
             update_summary(SInfo),
             update_empty(SInfo),
             Revision = {maps:get(epoch, Info, undefined), maps:get(revision, Info)},
-            S1 = case Revision =/= maps:get(revision, S) of
+            S1 = case Revision =/= maps:get(revision, S) orelse
+                    maps:get(playability_failures, SPruned) =/= maps:get(playability_failures, S, #{}) of
                 true -> refresh_tail(Revision, SInfo);
                 false -> SInfo
             end,
-            maybe_extend(resize_media(S1))
+            maybe_extend(check_video_timeouts(reconcile_video(resize_media(S1))))
     end.
 
 build(S) ->
@@ -503,6 +523,7 @@ widget_profile() ->
                         widgets => Widgets,
                         lens_layout => maps:get(lens_layout, Caps, false),
                         video_audio => maps:get(video_audio, Caps, false),
+                        video_preflight => maps:get(video_preflight, Caps, false),
                         picture => lists:member(picture, Widgets),
                         video => lists:member(video, Widgets),
                         scrolled => lists:member(scrolled_box, Widgets),
@@ -609,6 +630,10 @@ status_snapshot(S) ->
         playback_paused => maps:get(playback_paused, S, false),
         video_muted => maps:get(video_muted, S, true),
         rendered_videos => length(maps:get(video_order, S, [])),
+        skipped_videos => maps:get(skipped_videos, S, 0),
+        playback_blocked => maps:get(playback_blocked, S, undefined),
+        playback_error => maps:get(playback_error, S, undefined),
+        playability => erm_lens_playability:summary(maps:get(playability_failures, S, #{}), now_ms()),
         operation =>
             case maps:get(job, S, undefined) of
                 undefined -> idle;
@@ -743,7 +768,7 @@ render(S) ->
                 false -> gen_server:call(erm_lens_feed, {snapshot, maps:get(mode, S)}, 1000)
             end,
         true = is_list(Rows),
-        render_rows(Rows, S)
+        render_rows(playable_rows(Rows, S), S)
     catch
         _:_ -> message(<<"Feed unavailable; the previous page is preserved.">>, S)
     end.
@@ -759,7 +784,7 @@ render_rows(Rows, S) ->
     try
         Photos = make_cards(Visible, PageRoot, Gen, S),
         EmptyRefs = case Visible of
-            [] -> empty_card(PageRoot, S);
+            [] -> empty_card(PageRoot, S#{rows := Rows});
             _ -> #{}
         end,
         ok = expect_ok(gtkgs:config(PageRoot, [{map, true}]), map_page),
@@ -769,7 +794,8 @@ render_rows(Rows, S) ->
         reset_scroll(S),
         S1 = S#{rows := Rows, page := Page, generation := Gen,
             cards := [PageRoot], photos := Photos, snapshot_loaded := true, empty_refs => EmptyRefs,
-            active_video => undefined, video_order => video_ids(Visible), viewports => #{},
+            active_video => undefined, pending_video => first_video(Visible),
+            video_order => video_ids(Visible), viewports => #{},
             blocks => [#{root => PageRoot, ids => [maps:get(id, P) || P <- Visible], start => Start}],
             rendered_end => Start + length(Visible)},
         request_images(Photos, Gen, maps:get(config, S)),
@@ -797,8 +823,7 @@ page_size(S) ->
     end.
 
 empty_card(Parent, S) ->
-    {Heading, Copy} = erm_lens_theme:empty(maps:get(mode, S), maps:get(feed_info, S, #{}),
-                                         maps:get(relay_info, S, #{})),
+    {Heading, Copy} = empty_text(S),
     Box = new(frame, Parent, [{orient, vertical}, {spacing, 16}, {margin, 4},
         {min_height, 330}, {hexpand, true}, {vexpand, false}, {class, 'lens-empty'}]),
     new(label, Box, [{text, "◉"}, {class, 'lens-empty-mark'}, {margin, 12}]),
@@ -813,7 +838,10 @@ empty_card(Parent, S) ->
 empty_actions(S) ->
     Health = maps:get(health, maps:get(feed_info, S, #{}), #{}),
     case maps:get(state, Health, ready) of
-        ready -> [{"Refresh feed", refresh}, {"Explore Popular", popular}];
+        ready -> case maps:get(skipped_videos, S, 0) > 0 of
+            true -> [{"Refresh", refresh}, {"Retry skipped videos", retry_skipped}];
+            false -> [{"Refresh feed", refresh}, {"Explore Popular", popular}]
+        end;
         _ -> [{"Feed details", diagnostics}, {"Try again", refresh}]
     end.
 
@@ -845,7 +873,10 @@ card(P, Parent, Gen, S) ->
             end,
             Detail = new(label, Card, [{text, Text}, {wrap, true}, {class, 'lens-muted'}]),
             #{video => Ref, detail => Detail, index => 1, image => Video#{type => video},
-              ready => false, requested => false, loaded => false, playing => false};
+              ready => false, requested => false, loaded => false, playing => false,
+              preflight => ui_capability(video_preflight, S), native_ready => false,
+              prepare_timeout => erm_lens_config:integer(video_prepare_timeout_ms,
+                  maps:get(config, S), 10000, 1000, 60000)};
         [] ->
             Image = hd(maps:get(images, P)),
             Pic = case ui_capability(picture, S) of
@@ -895,7 +926,14 @@ viewport(Ref, Id, View, S) ->
             Views = (maps:get(viewports, S, #{}))#{Id => View},
             Active = erm_lens_viewport:select(maps:get(video_order, S, []), Views,
                                              maps:get(active_video, S, undefined)),
-            Next = maybe_extend(reconcile_video(S#{viewports => Views, active_video => Active})),
+            %% Geometry events can briefly leave no card selected between two
+            %% viewports. Keep that preload horizon near the last visible card.
+            Pending = case Active of
+                undefined -> maps:get(pending_video, S, undefined);
+                _ -> Active
+            end,
+            Next = maybe_extend(reconcile_video(S#{viewports => Views, active_video => Active,
+                pending_video => Pending})),
             case Active =/= maps:get(active_video, S, undefined) of
                 true -> update_navigation(Next);
                 false -> ok
@@ -908,22 +946,13 @@ media_result(Id, Index, Result, S) ->
     Photos = maps:get(photos, S),
     case maps:get(Id, Photos, undefined) of
         #{video := Video, detail := Label, index := Index} = Photo when Video =/= undefined ->
-            P1 = case Result of
+            case Result of
                 {ok, Path} ->
-                    ReadyText = case maps:get(playing, Photo, false) of
-                        true -> "Playing";
-                        false -> "Ready to play"
-                    end,
-                    safe(fun() -> gtkgs:config(Label, [{text, ReadyText}]) end),
-                    Photo#{ready => true, path => Path, requested => false};
-                {error, Why} ->
-                    safe(fun() -> gtkgs:config(Label,
-                        [{text, "Video unavailable. Try another post or refresh."}, {tooltip, compact_term(Why)}]) end),
-                    safe(fun() -> gtkgs:config(Video, [{playing, false}, {file, <<>>}]) end),
-                    Photo#{ready => false, loaded => false, playing => false,
-                           error => Why, requested => false}
-            end,
-            reconcile_video(S#{photos := Photos#{Id := P1}});
+                    safe(fun() -> gtkgs:config(Label, [{text, "Checking playback…"}]) end),
+                    P1 = Photo#{ready => true, path => Path, requested => false},
+                    reconcile_video(S#{photos := Photos#{Id := P1}});
+                {error, Why} -> failed_video(Id, Why, S)
+            end;
         #{picture := Pic, detail := Label, index := Index, image := Image} ->
             case Result of
                 {ok, Path} ->
@@ -937,16 +966,45 @@ media_result(Id, Index, Result, S) ->
         _ -> S
     end.
 
+current_video_source(Info, Photo) ->
+    case maps:get(preflight, Photo, false) of
+        false -> true;
+        true -> is_map(Info) andalso maps:get(source, Info, undefined) =:=
+            maps:get(native_source, Photo, not_loaded)
+    end.
+
+video_prepared(Ref, Id, Info, S) ->
+    case maps:get(Id, maps:get(photos, S), undefined) of
+        #{video := Ref, loaded := true} = Photo ->
+            case current_video_source(Info, Photo) of
+                false -> S;
+                true -> case maps:get(has_video, Info, false) of
+                    true ->
+                        P1 = Photo#{native_ready => true, prepare_started => undefined},
+                        safe(fun() -> gtkgs:config(maps:get(detail, Photo), [{text, "Ready to play"}]) end),
+                        reconcile_video(S#{photos := (maps:get(photos, S))#{Id := P1}});
+                    false -> failed_video(Id, invalid_video, S)
+                end
+            end;
+        _ -> S
+    end.
+
 reconcile_video(S) ->
     Active = maps:get(active_video, S, undefined),
+    Anchor = case Active of undefined -> maps:get(pending_video, S, undefined); _ -> Active end,
     C = maps:get(config, S),
     Ahead = erm_lens_config:integer(preload_ahead, C, 2, 0, 5),
-    Wanted = erm_lens_viewport:preload(maps:get(video_order, S, []), Active, Ahead),
+    Wanted = case maps:get(playback_blocked, S, undefined) of
+        undefined -> erm_lens_viewport:preload(maps:get(video_order, S, []), Anchor, Ahead);
+        _ -> []
+    end,
     Gen = maps:get(generation, S),
-    erm_lens_media:retain_videos(self(), [{Gen, Id, 1} || Id <- Wanted]),
+    Photos = maps:get(photos, S),
+    erm_lens_media:retain_videos(self(), [{Gen, Id, maps:get(index, maps:get(Id, Photos), 1)} || Id <- Wanted,
+                                        maps:is_key(Id, Photos)]),
     Allowed = maps:get(window, S, undefined) =/= undefined andalso
         maps:get(want_visible, S, false) andalso not maps:get(closed, S, false) andalso
-        not maps:get(playback_paused, S, false),
+        not maps:get(playback_paused, S, false) andalso maps:get(playback_blocked, S, undefined) =:= undefined,
     %% Pause before loading or starting another card, independent of map order.
     Paused = maps:map(fun(Id, P) ->
         case P of
@@ -963,11 +1021,12 @@ reconcile_video(S) ->
                 end;
             _ -> P
         end
-    end, maps:get(photos, S)),
+    end, Photos),
     Prepared = maps:map(fun(Id, P) -> prepare_video(Id, P, Wanted, Active, Gen) end, Paused),
     Final = case maps:get(Active, Prepared, undefined) of
         #{video := V, loaded := true} = P when V =/= undefined ->
-            Desired = erm_lens_viewport:playing(Active, Active, true, Allowed),
+            Ready = not maps:get(preflight, P, false) orelse maps:get(native_ready, P, false),
+            Desired = erm_lens_viewport:playing(Active, Active, Ready, Allowed),
             case maps:get(playing, P, false) =:= Desired of
                 true -> Prepared;
                 false ->
@@ -976,7 +1035,7 @@ reconcile_video(S) ->
                             DetailText = case Desired of true -> "Playing"; false -> "Paused" end,
                             safe(fun() -> gtkgs:config(maps:get(detail, P), [{text, DetailText}]) end),
                             Prepared#{Active := P#{playing => Desired}};
-                        _ -> Prepared
+                        _ -> Prepared#{Active := P#{load_failed => true}}
                     end
             end;
         _ -> Prepared
@@ -987,28 +1046,36 @@ prepare_video(Id, #{video := V} = P, Wanted, Active, Gen) when V =/= undefined -
     case {lists:member(Id, Wanted), maps:get(ready, P, false), maps:get(loaded, P, false)} of
         {false, _, true} ->
             safe(fun() -> gtkgs:config(V, [{playing, false}, {file, <<>>}]) end),
-            P#{loaded => false, playing => false};
+            P#{loaded => false, playing => false, native_ready => false,
+               native_source => undefined, prepare_started => undefined, requested => false};
+        {false, _, _} -> P#{requested => false};
         {true, true, false} ->
             Path = maps:get(path, P),
             case filelib:is_regular(Path) of
                 true ->
                     case ui_config(V, [{file, Path}]) of
-                        ok -> P#{loaded => true};
-                        _ -> P
+                        ok ->
+                            Source = case maps:get(preflight, P, false) of
+                                true -> safe_native_read(V, video_source);
+                                false -> undefined
+                            end,
+                            P#{loaded => true, native_ready => false, native_source => Source,
+                               prepare_started => now_ms()};
+                        _ -> P#{load_failed => true}
                     end;
                 false ->
-                    %% The bounded disk cache may evict a video while its card
-                    %% remains in the scroll history. Revalidate through the
-                    %% media worker before sending a path back to GTK.
+                    %% Revalidate a bounded cache entry evicted while its card
+                    %% remained in scroll history. No remote URL reaches GTK.
                     prepare_video(Id, maps:remove(path, P#{ready => false, requested => false}),
                                   Wanted, Active, Gen)
             end;
         {true, false, _} ->
-            case maps:is_key(error, P) of
-                true -> P;
-                false ->
+            Now = now_ms(),
+            case Now >= maps:get(retry_after, P, Now) of
+                false -> P;
+                true ->
                     Priority = case Id =:= Active of true -> active; false -> preload end,
-                    erm_lens_media:request({Gen, Id, 1}, maps:get(image, P), self(), Priority),
+                    erm_lens_media:request({Gen, Id, maps:get(index, P, 1)}, maps:get(image, P), self(), Priority),
                     case maps:get(requested, P, false) of
                         false -> safe(fun() -> gtkgs:config(maps:get(detail, P),
                             [{text, "Loading video…"}]) end);
@@ -1019,6 +1086,153 @@ prepare_video(Id, #{video := V} = P, Wanted, Active, Gen) when V =/= undefined -
         _ -> P
     end;
 prepare_video(_, P, _, _, _) -> P.
+
+check_video_timeouts(S) ->
+    Now = now_ms(),
+    Expired = [{Id, maps:get(index, P, 1), maps:get(native_source, P, undefined),
+                case maps:get(load_failed, P, false) of true -> native_video_error; false -> video_prepare_timeout end}
+        || {Id, P = #{video := V}} <- maps:to_list(maps:get(photos, S)), V =/= undefined,
+           maps:get(load_failed, P, false) orelse
+           (maps:get(preflight, P, false) andalso maps:get(loaded, P, false) andalso
+            not maps:get(native_ready, P, false) andalso is_integer(maps:get(prepare_started, P, undefined))
+            andalso Now - maps:get(prepare_started, P) >= maps:get(prepare_timeout, P, 10000))],
+    lists:foldl(fun({Id, Index, Source, Reason}, Acc) ->
+        %% Rejecting a shared URL can move several cards to another candidate.
+        %% A timeout captured before that switch belongs only to its old source.
+        case maps:get(Id, maps:get(photos, Acc), undefined) of
+            #{index := Index} = Current ->
+                case maps:get(native_source, Current, undefined) =:= Source of
+                    true -> failed_video(Id, Reason, Acc);
+                    false -> Acc
+                end;
+            _ -> Acc
+        end
+    end, S, Expired).
+
+now_ms() -> erlang:monotonic_time(millisecond).
+
+prune_playability(S) ->
+    S#{playability_failures => erm_lens_playability:prune(maps:get(playability_failures, S, #{}), now_ms())}.
+
+playable_rows(Rows, S) ->
+    erm_lens_playability:filter(Rows, maps:get(playability_failures, S, #{}), now_ms()).
+
+first_video(Rows) ->
+    case video_ids(Rows) of [Id | _] -> Id; [] -> undefined end.
+
+empty_text(S) ->
+    Health = maps:get(state, maps:get(health, maps:get(feed_info, S, #{}), #{}), ready),
+    case Health =:= ready andalso maps:get(rows, S, []) =:= [] andalso maps:get(skipped_videos, S, 0) > 0 of
+        true -> {"No playable videos in this sample", "Unavailable clips were skipped. Refresh to find another sample; temporarily unavailable clips are retried later."};
+        false -> erm_lens_theme:empty(maps:get(mode, S), maps:get(feed_info, S, #{}), maps:get(relay_info, S, #{}))
+    end.
+
+failed_video(Id, Reason, S) ->
+    case maps:get(Id, maps:get(photos, S), undefined) of
+        #{video := V, image := Media} = Photo when V =/= undefined ->
+            case erm_lens_playability:classify(Reason) of
+                local_unavailable ->
+                    safe(fun() -> gtkgs:config(maps:get(detail, Photo),
+                        [{text, "Playback needs attention. Open Feed details, then refresh after repair."}]) end),
+                    reconcile_video(pause_videos(S#{playback_blocked => local_unavailable, playback_error => Reason,
+                        message => <<"Playback needs attention · open Feed details">>}));
+                busy ->
+                    S#{photos := (maps:get(photos, S))#{Id := Photo#{requested => false,
+                        retry_after => now_ms() + 2000}}};
+                _ ->
+                    Failures = erm_lens_playability:reject(Media, Reason, now_ms(), maps:get(playability_failures, S, #{})),
+                    apply_video_filter(S#{playability_failures => Failures,
+                        skipped_videos => maps:get(skipped_videos, S, 0) + 1})
+            end;
+        _ -> S
+    end.
+
+apply_video_filter(S) ->
+    OldRows = maps:get(rows, S),
+    Rows = playable_rows(OldRows, S),
+    ById = maps:from_list([{maps:get(id, P), P} || P <- Rows]),
+    Photos = maps:get(photos, S),
+    Removed = [Id || Id <- maps:keys(Photos), not maps:is_key(Id, ById)],
+    Active0 = maps:get(active_video, S, undefined),
+    OldOrder = maps:get(video_order, S, []),
+    BeforeActive = lists:takewhile(fun(Id) -> Id =/= Active0 end, [maps:get(id, P) || P <- OldRows]),
+    %% Compensate only removals above the current card. Removing the current
+    %% card naturally brings its successor into the same viewport position.
+    AboveHeight = lists:sum([case safe_native_read(maps:get(card, maps:get(Id, Photos)), allocated_height) of
+        H when is_number(H), H > 0 -> H + 16; _ -> 0 end || Id <- Removed,
+        Active0 =/= undefined, lists:member(Id, BeforeActive)]),
+    Scroll = safe_native_read(lens_scroll, scroll_y),
+    lists:foreach(fun(Id) -> destroy(maps:get(card, maps:get(Id, Photos))) end, Removed),
+    Kept = maps:fold(fun(Id, Photo, Acc) ->
+        case maps:find(Id, ById) of
+            error -> Acc;
+            {ok, Post} -> Acc#{Id => update_media_candidate(Photo, Post)}
+        end
+    end, #{}, Photos),
+    Blocks = lists:filtermap(fun(B) ->
+        Ids = [Id || Id <- maps:get(ids, B), maps:is_key(Id, Kept)],
+        case Ids of
+            [] -> destroy(maps:get(root, B)), false;
+            [First | _] -> {true, B#{ids := Ids, start := row_index(First, Rows)}}
+        end
+    end, maps:get(blocks, S, [])),
+    End0 = maps:get(rendered_end, S, 0),
+    DroppedBeforeEnd = length([P || P <- lists:sublist(OldRows, End0), not maps:is_key(maps:get(id, P), ById)]),
+    Order = [Id || Id <- OldOrder, maps:is_key(Id, Kept)],
+    Active = case maps:is_key(Active0, Kept) of true -> Active0; false -> undefined end,
+    Anchor0 = case Active0 of undefined -> maps:get(pending_video, S, undefined); _ -> Active0 end,
+    Pending = case lists:member(Anchor0, Order) of
+        true -> Anchor0;
+        false -> next_survivor(OldOrder, Anchor0, Order)
+    end,
+    S1 = S#{rows := Rows, photos := Kept, cards := [maps:get(root, B) || B <- Blocks], blocks := Blocks,
+        rendered_end => max(0, End0 - DroppedBeforeEnd), video_order => Order,
+        viewports => maps:without(Removed, maps:get(viewports, S, #{})), active_video => Active,
+        pending_video => case Active of undefined -> Pending; _ -> Active end},
+    case AboveHeight > 0 andalso is_number(Scroll) of
+        true -> safe(fun() -> gtkgs:config(lens_scroll, [{scroll_y, max(0, Scroll - AboveHeight)}]) end);
+        false -> ok
+    end,
+    S2 = case {Rows, map_size(Kept), maps:get(rendered_end, S1) < length(Rows)} of
+        {[], _, _} -> render_rows([], S1);
+        {_, 0, true} -> do_append_block(S1);
+        {_, 0, false} -> render_rows(Rows, S1#{page := max(0, (length(Rows) - 1) div page_size(S1))});
+        _ -> maybe_extend(S1)
+    end,
+    Pending2 = case maps:get(pending_video, S2, undefined) of
+        undefined -> case maps:get(video_order, S2, []) of [FirstId | _] -> FirstId; [] -> undefined end;
+        Existing -> Existing
+    end,
+    S3 = reconcile_video(S2#{pending_video => Pending2}),
+    update_navigation(S3),
+    S3.
+
+row_index(Id, Rows) -> length(lists:takewhile(fun(P) -> maps:get(id, P) =/= Id end, Rows)).
+
+next_survivor(Old, Current, Remaining) ->
+    case lists:dropwhile(fun(Id) -> Id =/= Current end, Old) of
+        [_ | After] -> case [Id || Id <- After, lists:member(Id, Remaining)] of
+            [Next | _] -> Next;
+            [] -> case Remaining of [] -> undefined; _ -> lists:last(Remaining) end
+        end;
+        _ -> case Remaining of [Next | _] -> Next; [] -> undefined end
+    end.
+
+update_media_candidate(#{video := V, image := Old} = Photo, #{videos := [New | _]} = Post) when V =/= undefined ->
+    %% A recovered earlier alternative must not restart the current source.
+    %% Switch only when the current media is no longer eligible.
+    CurrentEligible = lists:any(fun(M) ->
+        erm_lens_playability:key(Old) =:= erm_lens_playability:key(M)
+    end, maps:get(videos, Post)),
+    case CurrentEligible of
+        true -> Photo#{post := Post};
+        false ->
+            safe(fun() -> gtkgs:config(V, [{playing, false}, {file, <<>>}]) end),
+            maps:without([path, error, load_failed, retry_after], Photo#{post := Post, image := New#{type => video},
+                index := maps:get(index, Photo, 1) + 1, ready := false, loaded := false, playing := false,
+                requested := false, native_ready => false, native_source => undefined, prepare_started => undefined})
+    end;
+update_media_candidate(Photo, Post) -> Photo#{post := Post}.
 
 pause_videos(S) ->
     Photos = maps:map(fun(_, P) ->
@@ -1081,8 +1295,7 @@ update_summary(S) ->
 update_empty(S) ->
     case maps:get(empty_refs, S, #{}) of
         #{heading := H, copy := C} ->
-            {Heading, Copy} = erm_lens_theme:empty(maps:get(mode, S), maps:get(feed_info, S, #{}),
-                                                 maps:get(relay_info, S, #{})),
+            {Heading, Copy} = empty_text(S),
             safe(fun() -> gtkgs:config(H, [{text, Heading}]) end),
             safe(fun() -> gtkgs:config(C, [{text, Copy}]) end),
             Refs = maps:get(actions, maps:get(empty_refs, S), []),
@@ -1148,10 +1361,18 @@ native_video_state(Ref, Id, State, S) ->
 refresh_tail(Revision, S = #{rows := []}) ->
     render(S#{snapshot_loaded := false, revision := Revision});
 refresh_tail(Revision, S) ->
-    Fresh = gen_server:call(erm_lens_feed, {snapshot, maps:get(mode, S)}, 1000),
+    Fresh = playable_rows(gen_server:call(erm_lens_feed, {snapshot, maps:get(mode, S)}, 1000), S),
     Limit = erm_lens_config:integer(max_events, maps:get(config, S), 4000, 1, 20000),
-    Rows = erm_lens_viewport:merge(maps:get(rows, S), Fresh, Limit),
-    Next = S#{rows := Rows, revision := Revision},
+    FreshById = maps:from_list([{maps:get(id, P), P} || P <- Fresh]),
+    %% Keep display order and the current decoder, while restoring candidates
+    %% whose temporary quarantine expired even when the post itself survived.
+    Existing = [maps:get(maps:get(id, P), FreshById, P) || P <- maps:get(rows, S)],
+    Rows = erm_lens_viewport:merge(Existing, Fresh, Limit),
+    Photos = maps:map(fun(Id, P) -> case maps:find(Id, FreshById) of
+        {ok, Post} -> P#{post := Post};
+        error -> P
+    end end, maps:get(photos, S)),
+    Next = S#{rows := Rows, photos := Photos, revision := Revision},
     update_navigation(Next),
     Next.
 
@@ -1248,7 +1469,8 @@ fallback_image_text(Image) ->
     end.
 
 action_row(Parent, Actions) ->
-    Row = new(frame, Parent, [{orient, horizontal}, {spacing, 6}, {homogeneous, true}]),
+    %% Natural button widths keep the explicit retry label within narrow windows.
+    Row = new(frame, Parent, [{orient, horizontal}, {spacing, 6}, {homogeneous, false}]),
     [
         new(button, Row, [{label, L}, {data, A}, {min_height, 36}, {hexpand, true}, {vexpand, false}])
      || {L, A} <- Actions
@@ -1271,10 +1493,13 @@ action(video_mute, S) ->
         end
     end, maps:get(photos, S1)),
     S1;
+action(retry_skipped, S) ->
+    action(refresh, S#{playability_failures => erm_lens_playability:new(),
+        playback_error => undefined});
 action(refresh, S) ->
     erm_lens_sync:refresh(),
     change_view(#{page => 0, snapshot_loaded => false},
-        S#{message := <<>>});
+        S#{message := <<>>, playback_blocked => undefined, playback_error => undefined});
 action(next, S) ->
     Page = current_page(S),
     case (Page + 1) * page_size(S) < length(maps:get(rows, S)) of
@@ -1329,7 +1554,11 @@ action(diagnostics, S) ->
         label(fmt("Relay connections: ~p\n~ts", [map_size(Relay),
             compact_term(maps:map(fun(_, V) -> maps:get(state, V, unknown) end, Relay))])),
         label(audio_description(audio_snapshot(S))),
-        button(lens_details_refresh, "Refresh feed", refresh)
+        label(fmt("Skipped videos: ~p\nPlayback: ~ts\n~ts", [maps:get(skipped_videos, S, 0),
+            compact_term(maps:get(playback_error, S, maps:get(playback_blocked, S, undefined))),
+            compact_term(erm_lens_playability:summary(maps:get(playability_failures, S, #{}), now_ms()))])),
+        button(lens_details_refresh, "Refresh feed", refresh),
+        button(lens_details_retry, "Retry skipped videos", retry_skipped)
     ]),
     S;
 action(compose, S) ->

@@ -1,5 +1,6 @@
 """Offline video media tests; generated local clips, no relay/network access."""
 import hashlib
+import errno
 import importlib.util
 import io
 import os
@@ -63,6 +64,16 @@ class VideoHTTPTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "truncated_video_body"):
             self.response(headers={"Content-Length": "10"})
 
+    def test_storage_failures_have_a_private_systemic_code(self):
+        for code in (errno.ENOSPC, errno.EACCES, errno.EROFS):
+            with self.subTest(errno=code):
+                exc = OSError(code, "cache failure with private details", "/private/cache/clip.mp4")
+                self.assertEqual("local_storage_unavailable", media.public_error(exc))
+
+    def test_connection_failure_is_not_a_storage_failure(self):
+        exc = OSError(errno.ECONNRESET, "remote host with private URL token")
+        self.assertEqual("image_decode_or_io_failed", media.public_error(exc))
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
 class VideoCacheTests(unittest.TestCase):
@@ -87,6 +98,21 @@ class VideoCacheTests(unittest.TestCase):
                 "aac" if mime == "video/mp4" else "libopus", "-shortest",
                 "-y", str(audio_path)], check=True, timeout=15)
             cls.audio_data[mime] = audio_path.read_bytes()
+        # Preserve the MP4 index, timestamps, codec headers and NAL lengths,
+        # but damage H.264 slice payloads. Metadata probing and stream copying
+        # still succeed; actual decoding must reject it.
+        broken = bytearray(cls.data["video/mp4"])
+        mdat = broken.index(b"mdat")
+        end = mdat - 4 + int.from_bytes(broken[mdat - 4:mdat], "big")
+        pos = mdat + 4
+        while pos + 4 < end:
+            size = int.from_bytes(broken[pos:pos + 4], "big")
+            assert size > 0 and pos + 4 + size <= end
+            if broken[pos + 4] & 31 in (1, 5):
+                start = min(pos + 8, pos + 4 + size)
+                broken[start:pos + 4 + size] = b"\xff" * (pos + 4 + size - start)
+            pos += 4 + size
+        cls.corrupt_data = bytes(broken)
 
     @classmethod
     def tearDownClass(cls): cls.fixtures.cleanup()
@@ -173,6 +199,51 @@ class VideoCacheTests(unittest.TestCase):
             result = self.cached()
         fetch.assert_called_once()
         media.inspect_video(result, "video/mp4", 180)
+
+    def test_header_valid_corrupt_payload_does_not_enter_cache(self):
+        source = Path(self.temp.name) / "corrupt.mp4"
+        source.write_bytes(self.corrupt_data)
+        # Proves this is not the existing malformed-container rejection.
+        media.inspect_video(source, "video/mp4", 180)
+        with self.assertRaisesRegex(ValueError, "video_decode_failed"):
+            media.preflight_video(source, "video/mp4")
+        with patch.object(media, "fetch", return_value=self.corrupt_data), \
+             self.assertRaisesRegex(ValueError, "video_decode_failed"):
+            self.cached()
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_cache_hit_rechecks_actual_decoding(self):
+        with patch.object(media, "fetch", return_value=self.data["video/mp4"]) as fetch:
+            cached = self.cached()
+            cached.write_bytes(self.corrupt_data)
+            media.inspect_video(cached, "video/mp4", 180)
+            restored = self.cached()
+            self.assertEqual(2, fetch.call_count)
+        self.assertEqual(cached, restored)
+        media.preflight_video(restored, "video/mp4")
+
+    def test_cache_local_validation_failure_preserves_bytes_without_refetch(self):
+        with patch.object(media, "fetch", return_value=self.data["video/mp4"]):
+            cached = self.cached()
+        before = cached.read_bytes()
+        for validation, code in (("preflight_video", "video_decode_timeout"),
+                                 ("preflight_video", "ffmpeg_unavailable"),
+                                 ("inspect_video", "ffprobe_unavailable")):
+            with self.subTest(code=code), \
+                 patch.object(media, validation, side_effect=ValueError(code)), \
+                 patch.object(media, "fetch") as fetch, \
+                 self.assertRaisesRegex(ValueError, code):
+                self.cached()
+            fetch.assert_not_called()
+            self.assertEqual(before, cached.read_bytes())
+            self.assertEqual([cached], list(self.root.iterdir()))
+
+    def test_preflight_timeout_has_a_fixed_public_reason(self):
+        with patch.object(media.subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                ["ffmpeg", "/private/path?token=secret"], 4)), \
+             self.assertRaisesRegex(ValueError, "^video_decode_timeout$") as caught:
+            media.preflight_video(Path("unused.mp4"), "video/mp4")
+        self.assertEqual("video_decode_timeout", media.public_error(caught.exception))
 
     def test_hash_checked_before_remux(self):
         data = self.data["video/mp4"]

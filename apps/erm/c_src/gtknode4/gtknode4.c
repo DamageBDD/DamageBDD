@@ -70,6 +70,8 @@ typedef struct {
   gboolean video_loop;
   gboolean video_sync;
   gboolean video_error_reported;
+  gboolean video_prepared_reported;
+  long video_source;
   GtkEventController *chat_keys;
   GtkAdjustment *chat_adjustment;
   gboolean submit_on_enter;
@@ -834,7 +836,12 @@ static void gn4_on_video_muted(GObject *object, GParamSpec *pspec, gpointer data
 static void gn4_on_video_playing(GObject *object, GParamSpec *pspec, gpointer data) {
   Gn4Widget *entry = data;
   (void)pspec;
-  if (entry->destroying || entry->video_sync)
+  /* Decoder preparation/failure can change playing without a user action.
+   * Do not carry that pause into the next valid source in the feed. */
+  if (entry->destroying || entry->video_sync ||
+      object != G_OBJECT(entry->video_stream) ||
+      !gtk_media_stream_is_prepared(GTK_MEDIA_STREAM(object)) ||
+      gtk_media_stream_get_error(GTK_MEDIA_STREAM(object)))
     return;
   gboolean playing = gtk_media_stream_get_playing(GTK_MEDIA_STREAM(object));
   /* GObject can defer a nested notify until the current callback returns.
@@ -896,7 +903,8 @@ static void gn4_encode_video_audio(ei_x_buff *buffer, Gn4Widget *entry) {
 }
 
 static void gn4_video_error(Gn4Widget *entry) {
-  if (!entry->video_stream || entry->video_error_reported || entry->suppress_events)
+  if (!entry->video_stream || entry->video_error_reported || entry->suppress_events ||
+      entry->destroying)
     return;
   const GError *error = gtk_media_stream_get_error(entry->video_stream);
   if (!error)
@@ -906,11 +914,51 @@ static void gn4_video_error(Gn4Widget *entry) {
   gn4_video_set_playing(entry, FALSE);
   char *message = g_utf8_make_valid(error->message, MIN(strlen(error->message), 512));
   ei_x_buff event;
-  gn4_event_begin(entry, &event, "video_error", 1);
+  gn4_event_begin(entry, &event, "video_error", 3);
+  ei_x_encode_atom(&event, "source");
+  ei_x_encode_long(&event, entry->video_source);
+  ei_x_encode_atom(&event, "reason");
+  /* GTK's built-in 'none' implementation is also its missing-module fallback.
+   * It cannot decode any file. Do not infer this from translated error text or
+   * classify an individual unsupported codec as a missing media backend. */
+  ei_x_encode_atom(&event,
+      !strcmp(G_OBJECT_TYPE_NAME(entry->video_stream), "GtkNoMediaFile")
+          ? "media_backend_unavailable" : "media_decode_failed");
   ei_x_encode_atom(&event, "message");
   ei_x_encode_binary(&event, message, strlen(message));
   gn4_event_send(entry, &event);
   g_free(message);
+}
+
+/* Decoder preparation is separate from a successful local file assignment.
+ * Report once per source, including preloads, without playing or unmuting it.
+ * The timer retries when preparation completed synchronously during config,
+ * while suppress_events was set and the reply had not yet reached Erlang. */
+static void gn4_video_prepared(Gn4Widget *entry) {
+  GtkMediaStream *stream = entry->video_stream;
+  if (!stream || entry->video_prepared_reported || entry->video_error_reported ||
+      entry->suppress_events || entry->destroying ||
+      !gtk_media_stream_is_prepared(stream) || gtk_media_stream_get_error(stream))
+    return;
+  entry->video_prepared_reported = TRUE;
+  ei_x_buff event;
+  gn4_event_begin(entry, &event, "video_prepared", 4);
+  ei_x_encode_atom(&event, "source");
+  ei_x_encode_long(&event, entry->video_source);
+  ei_x_encode_atom(&event, "has_video");
+  ei_x_encode_atom(&event, gtk_media_stream_has_video(stream) ? "true" : "false");
+  ei_x_encode_atom(&event, "has_audio");
+  ei_x_encode_atom(&event, gtk_media_stream_has_audio(stream) ? "true" : "false");
+  ei_x_encode_atom(&event, "duration_us");
+  ei_x_encode_longlong(&event, gtk_media_stream_get_duration(stream));
+  gn4_event_send(entry, &event);
+}
+
+static void gn4_on_video_prepared(GObject *object, GParamSpec *pspec, gpointer data) {
+  Gn4Widget *entry = data;
+  (void)pspec;
+  if (object == G_OBJECT(entry->video_stream))
+    gn4_video_prepared(entry);
 }
 
 static gboolean gn4_viewport_tick(gpointer data) {
@@ -921,6 +969,7 @@ static gboolean gn4_viewport_tick(gpointer data) {
   double fraction = gn4_viewport_fraction(entry, &mapped);
   if (GTK_IS_VIDEO(entry->widget)) {
     gn4_video_error(entry);
+    gn4_video_prepared(entry);
     gn4_video_set_playing(entry, entry->video_playing && mapped && fraction > 0);
   }
   if (entry->viewport_events && !entry->suppress_events &&
@@ -945,12 +994,18 @@ static void gn4_on_video_unmap(GtkWidget *widget, gpointer data) {
 
 static void gn4_video_file(Gn4Widget *entry, const char *filename) {
   entry->video_error_reported = FALSE;
+  entry->video_prepared_reported = FALSE;
+  entry->video_source++;
   if (entry->video_stream) {
     g_signal_handlers_disconnect_by_data(entry->video_stream, entry);
     gn4_video_set_playing(entry, FALSE);
     g_clear_object(&entry->video_stream);
   }
-  gtk_video_set_filename(GTK_VIDEO(entry->widget), filename[0] ? filename : NULL);
+  /* Explicitly release the old decoder. set_filename(NULL) may be a no-op
+   * for a custom stream, and assigning the same filename may otherwise keep
+   * the previous stream (including its terminal error) alive. */
+  gtk_video_set_media_stream(GTK_VIDEO(entry->widget), NULL);
+  if (filename[0]) gtk_video_set_filename(GTK_VIDEO(entry->widget), filename);
   GtkMediaStream *stream = gtk_video_get_media_stream(GTK_VIDEO(entry->widget));
   if (stream) {
     entry->video_stream = g_object_ref(stream);
@@ -960,6 +1015,7 @@ static void gn4_video_file(Gn4Widget *entry, const char *filename) {
     g_signal_connect(stream, "notify::playing", G_CALLBACK(gn4_on_video_playing), entry);
     g_signal_connect(stream, "notify::muted", G_CALLBACK(gn4_on_video_muted), entry);
     g_signal_connect(stream, "notify::volume", G_CALLBACK(gn4_on_video_volume), entry);
+    g_signal_connect(stream, "notify::prepared", G_CALLBACK(gn4_on_video_prepared), entry);
   }
 }
 
@@ -2332,6 +2388,8 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
     gn4_encode_video_audio(&reply, entry);
     ei_reg_send(&st->ec, st->dist_fd, st->peer_regname, reply.buff, reply.index);
     ei_x_free(&reply);
+  } else if (strcmp(key, "video_source") == 0 && GTK_IS_VIDEO(widget)) {
+    gn4_send_reply_ok_long(st, ref, entry->video_source);
   } else if (strcmp(key, "playing") == 0 && GTK_IS_VIDEO(widget)) {
     gn4_send_reply_ok_bool(st, ref, entry->video_stream &&
         gtk_media_stream_get_playing(entry->video_stream));
@@ -2912,7 +2970,9 @@ gboolean gn4_send_hello(Gn4State *st) {
   ei_x_encode_tuple_header(&hello, 2);
   ei_x_encode_atom(&hello, st->register_name);
   ei_x_encode_atom(&hello, st->node_name);
-  ei_x_encode_map_header(&hello, 12);
+  ei_x_encode_map_header(&hello, 13);
+  ei_x_encode_atom(&hello, "video_preflight");
+  ei_x_encode_atom(&hello, "true");
   ei_x_encode_atom(&hello, "video_audio");
   ei_x_encode_atom(&hello, "true");
   ei_x_encode_atom(&hello, "lens_layout");

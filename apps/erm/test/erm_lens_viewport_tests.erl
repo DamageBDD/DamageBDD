@@ -50,7 +50,7 @@ cleanup(Pid) ->
 
 post(N) ->
     #{id=>N, author=>binary:copy(<<"a">>,64), caption=><<"Video">>, likes=>0,
-      comments=>0, reposts=>0, videos=>[#{type=>video,url=><<"https://example.com/a.mp4">>,
+      comments=>0, reposts=>0, videos=>[#{type=>video,url=>iolist_to_binary(["https://example.com/",integer_to_list(N),".mp4"]),
       mime=><<"video/mp4">>,sha256=><<>>}], images=>[]}.
 
 ui_video_transition() ->
@@ -93,8 +93,8 @@ ui_video_transition() ->
     {noreply,S8} = erm_lens_ui:handle_info({gtkgs,V2,viewport,{video,Gen,2},[view(1.0)]},S7),
     {noreply,S9} = erm_lens_ui:handle_info({gtkgs,V2,video_error,{video,Gen,2},
         [#{message=><<"No decoder installed">>}]},S8),
-    ?assertEqual(false,gtkgs:read(V2,playing)),
-    ?assertEqual(false,maps:get(ready,maps:get(2,maps:get(photos,S9)))),
+    ?assertNot(maps:is_key(2,maps:get(photos,S9))),
+    ?assertEqual([1,3,4],maps:get(video_order,S9)),
     ok = file:delete(Fixture),
     {noreply,S10} = erm_lens_ui:handle_info({gtkgs,V2,viewport,{video,Gen,2},[view(0.0)]},S9),
     {noreply,S11} = erm_lens_ui:handle_info({gtkgs,V1,viewport,{video,Gen,1},[view(1.0)]},S10),

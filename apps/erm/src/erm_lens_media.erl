@@ -247,11 +247,35 @@ decoder_reply(Status, Data) ->
         {0, {ok, #{<<"ok">> := File} = Reply}} when is_binary(File), map_size(Reply) =:= 1 ->
             {ok, File};
         {_, {ok, #{<<"error">> := Why} = Reply}} when is_binary(Why), map_size(Reply) =:= 1 ->
-            {error, erm_lens_diagnostics:summary(Why)};
+            {error, helper_error(Why)};
         {N, _} when N =/= 0 -> {error, {decoder_exit_status, N}};
         _ ->
             {error, invalid_decoder_response}
     end.
+
+%% Keep the helper's fixed machine-readable codes intact so missing local
+%% tools can stop preloading without incorrectly rejecting every remote clip.
+%% Never expose an arbitrary helper message, local path, URL or credential.
+helper_error(<<"video_http_status_", A, B, C>> = Why) when
+    A >= $1, A =< $5, B >= $0, B =< $9, C >= $0, C =< $9 -> Why;
+helper_error(<<"image_http_status_", A, B, C>> = Why) when
+    A >= $1, A =< $5, B >= $0, B =< $9, C >= $0, C =< $9 -> Why;
+helper_error(Why) ->
+    Codes = [
+        <<"invalid_url">>, <<"https_only_no_credentials">>, <<"image_host_not_allowed">>,
+        <<"invalid_host">>, <<"dns_empty">>, <<"non_public_image_address">>,
+        <<"encoded_body_not_supported">>, <<"image_too_large">>, <<"unsupported_media_type">>,
+        <<"invalid_image_hash">>, <<"image_hash_mismatch">>, <<"unsupported_image_format">>,
+        <<"image_dimensions_too_large">>, <<"unsafe_cache_directory">>, <<"cache_not_owned_by_user">>,
+        <<"unsafe_cache_entry">>, <<"truncated_image_body">>, <<"normalized_image_too_large">>,
+        <<"image_deadline">>, <<"invalid_video_limit">>, <<"unsupported_video_type">>,
+        <<"ffprobe_unavailable">>, <<"ffmpeg_unavailable">>, <<"invalid_video">>,
+        <<"video_duration_limit">>, <<"unsupported_video_codec">>, <<"video_remux_failed">>,
+        <<"video_too_large">>, <<"video_decode_failed">>, <<"video_decode_timeout">>,
+        <<"truncated_video_body">>, <<"decoder_memory_limit">>, <<"image_decode_or_io_failed">>,
+        <<"pillow_unavailable">>, <<"local_storage_unavailable">>
+    ],
+    case lists:member(Why, Codes) of true -> Why; false -> <<"media_decoder_failed">> end.
 
 validate_result({ok, File}, Image, C) ->
     Url = maps:get(url, Image),
