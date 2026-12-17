@@ -1,11 +1,17 @@
 <div class="pkg-header">
   <div>
     <h1>Arch Linux packages</h1>
-    <p id="pkg-scan">Read-only inventory from this node’s pacman cache</p>
+    <p id="pkg-scan">Inventory from this node’s pacman cache</p>
   </div>
-  <button class="workspace-button workspace-primary" id="pkg-sync" type="button">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><path d="M20 4v6h-6m6 0a8.5 8.5 0 1 0-2 8"/></svg>Refresh inventory
-  </button>
+  <div class="pkg-actions">
+    <button class="workspace-button" id="pkg-sync" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><path d="M20 4v6h-6m6 0a8.5 8.5 0 1 0-2 8"/></svg>Refresh inventory
+    </button>
+    <button class="workspace-button" id="pkg-upgrade" type="button" disabled>Upgrade system</button>
+    <button class="workspace-button workspace-primary" id="pkg-install" type="button" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg>Install package
+    </button>
+  </div>
 </div>
 <p id="pkg-notice" role="status"></p>
 <div id="pkg-data" hidden>
@@ -21,7 +27,7 @@
   <div class="pkg-columns">
     <section class="pkg-card" aria-label="Installed packages">
       <div class="pkg-search">
-        <input type="search" placeholder="Search packages" aria-label="Search packages" id="pkg-search" autocomplete="off">
+        <input type="search" placeholder="Search installed packages" aria-label="Search packages" id="pkg-search" autocomplete="off">
         <div role="group" aria-label="Filter installed packages" id="pkg-filters">
           <button type="button" data-filter="all" aria-pressed="true">All</button>
           <button type="button" data-filter="pending" aria-pressed="false">Pending</button>
@@ -29,6 +35,7 @@
           <button type="button" data-filter="failed" aria-pressed="false">Failed</button>
         </div>
       </div>
+      <button id="pkg-holds" class="workspace-button" type="button" hidden></button>
       <div id="pkg-list"></div>
       <div id="pkg-pager">
         <button type="button" id="pkg-prev" aria-label="Previous packages">‹</button>
@@ -47,6 +54,12 @@
           <button type="button" class="workspace-button" id="pkg-check">Check files</button>
         </div>
       </div>
+      <div class="pkg-actions pkg-choices">
+        <button class="workspace-button" id="pkg-hold" type="button">Hold</button>
+        <button class="workspace-button" id="pkg-reinstall" type="button">Reinstall</button>
+        <button class="workspace-button" id="pkg-remove" type="button">Uninstall</button>
+        <span id="pkg-policy"></span>
+      </div>
       <div class="pkg-chart-header">
         <h3>Dependency graph</h3>
         <button id="pkg-back" type="button" class="workspace-button" hidden>← Back</button>
@@ -59,3 +72,17 @@
     </section>
   </div>
 </div>
+<dialog id="pkg-dialog" aria-labelledby="pkg-title">
+  <header>
+    <h2 id="pkg-title" tabindex="-1"></h2>
+    <button type="button" id="pkg-close" aria-label="Close" class="workspace-button">×</button>
+  </header>
+  <div id="pkg-body"></div>
+  <footer>
+    <span id="pkg-feedback" role="status"></span>
+    <button type="button" id="pkg-cancel" class="workspace-button">Cancel</button>
+    <a id="pkg-open" class="workspace-button workspace-primary" hidden rel="noreferrer">Review in ERM
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M13 4h7v7m0-7L9 15M10 5H4v15h15v-6"/></svg>
+    </a>
+  </footer>
+</dialog>

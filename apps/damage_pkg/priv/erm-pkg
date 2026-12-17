@@ -1,0 +1,266 @@
+#!/usr/bin/python3 -I
+"""Read-only pacman planner and interactive *local* review of an untrusted draft.
+
+The VM calls only 'plan'. A desktop handler or an operator invokes 'review'.
+Never accept options, commands, executable paths or package files from a ticket.
+"""
+import base64
+import binascii
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+PACMAN = "/usr/bin/pacman"
+CONF = "/usr/bin/pacman-conf"
+SUDO = "/usr/bin/sudo"
+HOLDER = "/usr/local/libexec/erm-pkg-hold"
+ASKPASS = "/usr/local/libexec/erm-askpass"
+HOLDS = Path("/etc/pacman.d/erm-holds.conf")
+BOOT = Path("/proc/sys/kernel/random/boot_id")
+NAME = re.compile(r"[A-Za-z0-9_+@][A-Za-z0-9_+@.-]{0,254}")
+VERSION = re.compile(r"[A-Za-z0-9_+.@~:-]{1,255}")
+ACTIONS = {"install", "remove", "reinstall", "upgrade", "hold", "unhold"}
+TTL = 300
+URI = "erm-pkg://review/"
+
+
+class Refused(Exception):
+    pass
+
+
+def require(ok, code="invalid_request"):
+    if not ok:
+        raise Refused(code)
+
+
+def validate(action, name):
+    require(isinstance(action, str) and action in ACTIONS and isinstance(name, str))
+    require(name == "" if action == "upgrade" else NAME.fullmatch(name))
+
+
+def read(argv, empty=False):
+    proc = subprocess.run(argv, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=25, check=False)
+    if empty and proc.returncode == 1 and not proc.stdout and not proc.stderr:
+        return []
+    require(proc.returncode == 0, "plan_failed")
+    return proc.stdout.decode("ascii").splitlines()
+
+
+def managed():
+    try:
+        rows = HOLDS.read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        return []
+    require(rows and rows[0] == "# Managed by ERM", "invalid_holds")
+    names = []
+    for line in rows[1:]:
+        name = line.removeprefix("IgnorePkg = ")
+        require(line.startswith("IgnorePkg = ") and NAME.fullmatch(name), "invalid_holds")
+        names.append(name)
+    require(names == sorted(set(names)), "invalid_holds")
+    return names
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def state(expected_db=None):
+    db = Path(read([CONF, "DBPath"])[0])
+    require(db.is_absolute() and not os.path.lexists(db / "db.lck"), "database_locked")
+    if expected_db is not None:
+        require(db.resolve() == Path(expected_db).resolve(), "database_mismatch")
+    packages = {}
+    for row in read([PACMAN, "-Q"]):
+        n, v = row.split(" ")
+        require(NAME.fullmatch(n) and VERSION.fullmatch(v) and n not in packages, "invalid_pacman_data")
+        packages[n] = v
+    require(packages, "invalid_pacman_data")
+    holds = managed()
+    updates = sorted(read([PACMAN, "-Qu"], empty=True))
+    canonical = "".join(f"{n} {v}\n" for n, v in sorted(packages.items()))
+    canonical += "".join(f"+ {s}\n" for s in updates)
+    canonical += "".join(f"= {n}\n" for n in holds)
+    require(not os.path.lexists(db / "db.lck"), "database_locked")
+    return packages, holds, digest(canonical.encode("ascii"))
+
+
+def target(line):
+    n, v = line.split(" ")
+    require(NAME.fullmatch(n) and VERSION.fullmatch(v), "plan_failed")
+    return {"name": n, "version": v}
+
+
+def candidate(name):
+    for row in read([PACMAN, "-Sl"]):
+        repo, package, version, *_ = row.split()
+        if package == name:
+            require(NAME.fullmatch(repo) and VERSION.fullmatch(version), "not_available")
+            return repo, version
+    raise Refused("not_available")
+
+
+def preview(action, name, expected=None, expected_db=None):
+    validate(action, name)
+    packages, holds, fingerprint = state(expected_db)
+    require(expected is None or fingerprint == expected, "inventory_changed")
+    version = packages.get(name, "")
+    held = name in holds
+    warnings = []
+    new = ""
+    targets = []
+    ignored = read([CONF, "IgnorePkg"])
+    require(set(holds).issubset(ignored), "invalid_holds")
+    if action not in {"install", "upgrade", "unhold"}:
+        require(version, "not_installed")
+    if action in {"install", "remove", "reinstall", "hold"}:
+        require(not held, "held_package")
+    if action in {"install", "reinstall"}:
+        require(not any(fnmatch.fnmatchcase(name, pat) for pat in ignored), "held_package")
+        require(action != "install" or not version, "already_installed")
+        repo, new = candidate(name)
+        require(action != "reinstall" or version == new, "version_changed")
+        spec = f"{repo}/{name}"
+        opts = ["--needed"] if action == "install" else []
+        args = [PACMAN, "-S", *opts, "--", spec]
+        query = ["-Sp", *opts, "--print-format", "%n %v", "--", spec]
+        warnings.append(f"Source is {repo}. Uses cached sync databases. Keep the system fully upgraded.")
+    elif action == "remove":
+        args = [PACMAN, "-R", "--", name]
+        query = ["-Rp", "--print-format", "%n %v", "--", name]
+        warnings.append("Remove only the named package. Pacman checks dependent packages.")
+    elif action == "upgrade":
+        args = [PACMAN, "-Syu"]
+        query = ["-Sup", "--print-format", "%n %v"]
+        warnings.append("Cached estimate only. Pacman refreshes mirrors and asks you to confirm the final transaction.")
+        if ignored or read([CONF, "IgnoreGroup"]):
+            warnings.append("Ignored packages can cause incompatible partial upgrades. Review all exclusions first.")
+    else:
+        require(action != "unhold" or held, "not_held")
+        require(HOLDS.is_file(), "holds_not_enabled")
+        args = [HOLDER, action, name]
+        query = None
+        if action == "hold":
+            warnings.append("IgnorePkg skips this package on system upgrades. Partial upgrades can break Arch.")
+        else:
+            warnings.append("Remove only the ERM hold. Other pacman exclusions still apply.")
+    if query:
+        targets = [target(line) for line in read([PACMAN, *query])]
+        if action != "upgrade":
+            require(any(t["name"] == name and t["version"] == (new or version) for t in targets),
+                    "no_changes")
+        if action == "remove":
+            require(len(targets) == 1, "plan_failed")
+        require(not any(t["name"] in holds for t in targets), "held_package")
+    view = dict(action=action, name=name, version=version, candidate=new, held=held,
+                warnings=warnings, targets=targets)
+    # This binds a preview to this boot, current inventory and resolved transaction.
+    # It is deliberately NOT an authorization signature. Approval happens on the TTY.
+    boot = BOOT.read_text(encoding="ascii").strip()
+    database = read([CONF, "DBPath"])[0]
+    mark = digest(json.dumps([boot, database, fingerprint, args, view], sort_keys=True).encode())
+    return view, args, mark
+
+
+def plan(action, name, expected, expected_db=None):
+    view, _, mark = preview(action, name, expected, expected_db)
+    expires = int(time.time()) + TTL
+    data = json.dumps([1, action, name, expires, mark], separators=(",", ":")).encode()
+    return dict(view, expires_at=expires, ticket=base64.urlsafe_b64encode(data).decode().rstrip("="))
+
+
+def decode(ticket):
+    require(re.fullmatch("[a-zA-Z0-9_-]{32,2048}", ticket))
+    raw = base64.urlsafe_b64decode(ticket + "=" * (-len(ticket) % 4))
+    parsed = json.loads(raw)
+    require(isinstance(parsed, list) and len(parsed) == 5)
+    v, op, name, exp, mark = parsed
+    require(type(v) is int and v == 1 and type(exp) is int and isinstance(mark, str)
+            and re.fullmatch("[a-f0-9]{64}", mark))
+    validate(op, name)
+    require(0 < exp - int(time.time()) <= TTL, "expired")
+    return op, name, mark
+
+
+def confirm(view, args):
+    print("ERM Packages  |  Local transaction review on", socket.gethostname())
+    print("Requested action:", view["action"], view["name"] or "entire system")
+    if view["version"]:
+        print("Installed version:", view["version"])
+    for row in view["targets"]:
+        print("  ", row["name"], row["version"])
+    for warning in view["warnings"]:
+        print("! " + warning)
+    print("Local administrator command:", " ".join(args))
+    phrase = view["action"] + (" " + view["name"] if view["name"] else "")
+    return input(f"Type '{phrase}' to continue, or press Enter to cancel: ") == phrase
+
+
+def review(ticket):
+    require(os.geteuid() != 0, "run_as_desktop_user")
+    require(sys.stdin.isatty() and sys.stdout.isatty(), "interactive_terminal_required")
+    op, name, mark = decode(ticket)
+    if re.search(r"^NoNewPrivs:\s+1$", Path("/proc/self/status").read_text(), re.M):
+        raise Refused("Open an independent login terminal and run the review command there.")
+    view, args, current = preview(op, name)
+    require(current == mark, "wrong_node_or_stale_plan")
+    require(confirm(view, args), "cancelled")
+    # Recompute after operator review. Never silently change a target or a flag.
+    _, args, current = preview(op, name)
+    decode(ticket)
+    require(current == mark, "inventory_changed")
+    for executable in [SUDO, ASKPASS, args[0]]:
+        st = os.stat(executable)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
+                and os.access(executable, os.X_OK), "untrusted_helper")
+    env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "TERM", "DISPLAY", "XAUTHORITY",
+           "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG") if k in os.environ}
+    env.update(PATH="/usr/bin:/bin", SUDO_ASKPASS=ASKPASS)
+    # Inherit the physical terminal for pacman's own transaction confirmation.
+    # Never capture sudo output, disable dependency checks or pass --noconfirm.
+    result = subprocess.run([SUDO, "-A", "-k", "--", *args], env=env, cwd="/", check=False)
+    require(result.returncode == 0, "transaction_not_completed")
+    print("Command finished. Refresh the inventory and verify the result.")
+
+
+def main(argv):
+    machine = len(argv) == 6 and argv[1] == "plan"
+    desktop = len(argv) == 2 and argv[1].startswith(URI)
+    try:
+        if machine:
+            print(json.dumps(plan(*argv[2:])))
+        elif desktop:
+            review(argv[1][len(URI):])
+        elif len(argv) == 3 and argv[1] == "review":
+            review(argv[2])
+        else:
+            raise Refused("usage: erm-pkg review TICKET")
+        return 0
+    except (Refused, OSError, ValueError, IndexError, EOFError, subprocess.TimeoutExpired,
+            KeyboardInterrupt, binascii.Error, RecursionError) as exc:
+        code = str(exc) if isinstance(exc, Refused) else "plan_failed" if machine else "review_failed"
+        if machine:
+            print(json.dumps({"error": code}))
+        else:
+            print("ERM Packages:", code, file=sys.stderr)
+        return 1
+    finally:
+        if desktop and sys.stdin.isatty():
+            try:
+                input("Press Enter to close.")
+            except (EOFError, KeyboardInterrupt):
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

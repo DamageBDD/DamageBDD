@@ -18,6 +18,35 @@ packages_test() ->
         ready(<<"openssl">>),
         click(pkg_files),
         wait(fun() -> match(pkg_file_status,<<"Failed">>) end),
+        lists:foreach(fun({ButtonId,Action}) ->
+            click(ButtonId), draft(Action),
+            click(pkg_cancel), ready(<<"openssl">>)
+        end,[{pkg_reinstall,reinstall},{pkg_remove,remove},{pkg_hold,hold},{pkg_upgrade,upgrade}]),
+        click(held), ready(<<"zlib">>), click(pkg_hold), draft(unhold),
+        click(pkg_cancel), ready(<<"zlib">>),
+        select_data(pkg_rows,{select,<<"retired">>}),
+        wait(fun() -> maps:get(selected,sys:get_state(First)) =:= <<"retired">> end),
+        click(pkg_hold), draft(unhold),
+        #{plan := #{name := <<"retired">>,ref := OldRef}} = sys:get_state(First),
+        First ! {expire,OldRef},
+        wait(fun() -> match(pkg_message,<<"expired">>) end),
+        select_data(pkg_rows,{select,<<"zlib">>}), ready(<<"zlib">>),
+        click(updates), ready(<<"zlib">>),
+        click(pkg_find),
+        wait(fun() -> is_map(maps:get(catalog,sys:get_state(First))) end),
+        ok = gtkgs:config(ref(pkg_repo_query),{text,<<"ink">>}),
+        click(pkg_repo_search),
+        wait(fun() -> maps:get(items,maps:get(catalog,sys:get_state(First))) =/= [] end),
+        select_data(pkg_panel,{draft,install,<<"inkscape">>}),
+        draft(install),
+        %% Late timer events cannot close a newer review.
+        First ! {expire,OldRef},
+        draft(install),
+        ok = gtkgs:inject(ref(pkg_cancel),clicked,#{}),
+        wait(fun() -> maps:get(plan,sys:get_state(First)) =:= undefined end),
+        click(pkg_repo_close),ready(<<"zlib">>),
+        select_data(pkg_rows,{select,<<"openssl">>}),
+        ready(<<"openssl">>),
         [Button] = [R || R <- children(ref(pkg_panel)),gtkgs:read(R,data) =:= {jump,<<"glibc">>}],
         ok = gtkgs:inject(Button, clicked, #{}),
         ready(<<"glibc">>),
@@ -26,16 +55,34 @@ packages_test() ->
         ready(<<"python">>),
         click(updates),
         wait(fun() -> maps:get(view,sys:get_state(First)) =:= updates end),
+        application:set_env(erm,invalid_test_ticket,true),
+        click(pkg_upgrade),
+        wait(fun() -> match(pkg_message,<<"invalid_ticket">>) end),
         ok = erm_pkg_ui:close(),
         application:set_env(erm,pkg_damage_node,'missing@localhost'),
         ok = erm_pkg_ui:show(),
         wait(fun() -> match(pkg_message,<<"disconnected">>) end)
     after
+        application:unset_env(erm,invalid_test_ticket),
         application:unset_env(erm,pkg_damage_node),
         erm_pkg_ui:close(),
         gen_server:stop(Sup),
         unregister(damage_pkg)
     end.
+
+draft(A) ->
+    wait(fun() ->
+        case sys:get_state(erm_pkg_ui) of
+            #{job := idle, plan := #{action := A}} -> true;
+            _ -> false
+        end
+    end),
+    ?assertMatch(<<"/usr/local/bin/erm-pkg review ",_/binary>>,gtkgs:read(ref(pkg_command),text)),
+    ?assertEqual(false,gtkgs:read(ref(pkg_command),editable)).
+
+select_data(Parent,Data) ->
+    [Button] = [R || R <- children(ref(Parent)),gtkgs:read(R,data) =:= Data],
+    ok = gtkgs:inject(Button,clicked,#{}).
 
 children(R) -> [R|lists:append([children(C) || C <- gtkgs:read(R,children)])].
 click(Key) -> ok = gtkgs:inject(ref(Key),clicked,#{}).

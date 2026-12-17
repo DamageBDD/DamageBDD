@@ -1,0 +1,190 @@
+#!/usr/bin/python3 -I
+"""Manage literal IgnorePkg entries in one root-owned Arch drop-in."""
+from collections import Counter
+import fcntl
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+CONF = Path("/etc/pacman.conf")
+BACKUP = Path("/etc/pacman.conf.erm.bak")
+HOLDS = Path("/etc/pacman.d/erm-holds.conf")
+DB_LOCK = Path("/var/lib/pacman/db.lck")
+HEADER = b"# Managed by ERM\n"
+NAME = re.compile(r"[a-zA-Z0-9_+@][a-zA-Z0-9_+@.-]{0,254}")
+ENV = {"PATH": "/usr/bin", "LC_ALL": "C"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def trusted(path, directory=False):
+    info = path.lstat()
+    valid = stat.S_ISDIR(info.st_mode) if directory else (
+        stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 1048576)
+    require(valid and info.st_uid == os.geteuid() and not info.st_mode & 0o7022,
+            f"Unsafe ownership, type or permissions on {path}")
+    return info
+
+
+def read(path):
+    try:
+        trusted(path)
+    except FileNotFoundError:
+        return None
+    return path.read_bytes()
+
+
+def unlocked():
+    try:
+        DB_LOCK.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError("Pacman database locked")
+
+
+def atomic(path, data, info=None):
+    if data is None:
+        path.unlink()
+        return
+    if info is None:
+        try:
+            info = trusted(path)
+        except FileNotFoundError:
+            pass
+    fd, tmp = tempfile.mkstemp(prefix=".erm-pkg-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            if info:
+                os.fchown(fd, info.st_uid, info.st_gid)
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) if info else 0o644)
+            os.fsync(fd)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def command(*args):
+    p = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                       env=ENV, timeout=15, cwd="/")
+    require(p.returncode == 0 and not p.stderr, f"{args[0]} validation failed")
+    return p.stdout.splitlines()
+
+
+def effective():
+    rows = command("/usr/bin/pacman-conf", "--config", str(CONF),
+                   "DBPath", "RootDir", "IgnorePkg")
+    require(b"RootDir = /" in rows and
+            any(row in (b"DBPath = /var/lib/pacman/", b"DBPath = /var/lib/pacman") for row in rows),
+            "ERM holds require the default Arch root and database")
+    return Counter(row[12:].decode("ascii") for row in rows if row.startswith(b"IgnorePkg = "))
+
+
+def render(names):
+    return HEADER + b"".join(f"IgnorePkg = {n}\n".encode("ascii") for n in sorted(names))
+
+
+def parse(data):
+    if data is None:
+        return set()
+    names = {row.removeprefix("IgnorePkg = ") for row in data.decode("ascii").splitlines()[1:]}
+    require(all(NAME.fullmatch(n) for n in names) and data == render(names),
+            "Unexpected ERM hold file. Refusing to overwrite it")
+    return names
+
+
+def include(conf):
+    """Find exactly one [options] and leave unrelated bytes untouched."""
+    path = os.fsencode(HOLDS)
+    directive = b"Include = " + path
+    rows = conf.splitlines(keepends=True)
+    index, options, found = None, False, False
+    for i, row in enumerate(rows):
+        line = row.split(b"#", 1)[0].strip()
+        if line.startswith(b"["):
+            options = line == b"[options]"
+            if options:
+                require(index is None, "Duplicate [options]")
+                index = i
+        if path in line:
+            require(options and not found and line == directive, "Unexpected ERM Include")
+            found = True
+    require(index is not None, "Missing [options]")
+    if found:
+        return conf
+    ending = b"\r\n" if rows[index].endswith(b"\r\n") else b"\n"
+    if not rows[index].endswith(b"\n"):
+        rows[index] += ending
+    rows.insert(index + 1, directive + ending)
+    return b"".join(rows)
+
+
+def update(action, name):
+    unlocked()
+    conf, data = read(CONF), read(HOLDS)
+    require(conf and b"\0" not in conf, "Missing or invalid pacman.conf")
+    new_conf = include(conf)
+    names = parse(data)
+    current = effective()
+    before = names.copy() if new_conf == conf else set()
+    require(not (Counter(before) - current), "Inactive ERM hold configuration")
+    if action == "enable":
+        if new_conf != conf:
+            backup = read(BACKUP)
+            require(backup is None or backup == conf, "Different pacman.conf backup already exists")
+            if backup is None:
+                atomic(BACKUP, conf, trusted(CONF))
+    else:
+        require(new_conf == conf and data is not None, "Run erm-pkg-hold enable first")
+        if action == "hold":
+            require(command("/usr/bin/pacman", "-Qq", "--", name) == [name.encode("ascii")],
+                    "Package is not installed")
+            names.add(name)
+        else:
+            require(name in names, "No ERM hold for this package")
+            names.remove(name)
+    new_data = render(names)
+    changed = []
+    try:
+        for path, old, new in [(HOLDS, data, new_data), (CONF, conf, new_conf)]:
+            if old != new:
+                unlocked()
+                require(read(path) == old, "Concurrent pacman configuration change")
+                atomic(path, new)
+                changed.append((path, old, new))
+        require(effective() == current - Counter(before) + Counter(names),
+                "Unexpected effective IgnorePkg configuration")
+    except BaseException:
+        for path, old, new in reversed(changed):
+            require(read(path) == new, "Manual rollback needed after concurrent edit")
+            atomic(path, old)
+        raise
+
+
+def run(args):
+    require(args == ["enable"] or (len(args) == 2 and args[0] in ("hold", "unhold")
+            and NAME.fullmatch(args[1])), "Expected enable, hold NAME or unhold NAME")
+    trusted(CONF.parent, True)
+    trusted(HOLDS.parent, True)
+    fd = os.open(HOLDS.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        update(args[0], args[1] if len(args) == 2 else None)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        require(os.geteuid() == 0, "Root privileges required")
+        run(sys.argv[1:])
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"ERM holds failed: {exc}")

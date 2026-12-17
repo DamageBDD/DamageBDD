@@ -1,0 +1,109 @@
+#!/usr/bin/python3 -I
+"""Install ERM desktop review. Run as the desktop user from a trusted checkout."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+PIN = HERE.parents[1] / "priv/pinentry"
+PKG = HERE.parents[2] / "damage_pkg/priv"
+PROGRAM = b"pinentry-program /usr/local/libexec/erm-pinentry\n"
+
+
+def install(stage):
+    # Compile as the invoking user. Never run a Makefile as root.
+    with tempfile.TemporaryDirectory() as build:
+        for f in ("erm-pinentry.c", "Makefile"):
+            shutil.copyfile(PIN / f, Path(build) / f)
+        subprocess.run(["make", "-C", build], check=True)
+        sudo = [] if stage else ["/usr/bin/sudo", "--"]
+        prefix = (stage or Path("/")) / "usr/local"
+        for source, target, mode in (
+                (Path(build) / "erm-pinentry", "libexec/erm-pinentry", "755"),
+                (PKG / "erm-pkg-hold", "libexec/erm-pkg-hold", "755"),
+                (PKG / "erm-pkg", "bin/erm-pkg", "755"),
+                (HERE / "erm-pkg-review.desktop", "share/applications/erm-pkg-review.desktop", "644")):
+            subprocess.run([*sudo, "/usr/bin/install", "-Dm" + mode, source, prefix / target], check=True)
+        subprocess.run([*sudo, "/usr/bin/ln", "-sfnT", "erm-pinentry", prefix / "libexec/erm-askpass"],
+                       check=True)
+        if not stage and Path("/usr/bin/update-desktop-database").is_file():
+            subprocess.run([*sudo, "/usr/bin/update-desktop-database", prefix / "share/applications"],
+                           check=True)
+
+
+def configure_agent(home):
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = home.stat()
+    if directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+        raise ValueError("Check ownership and permissions of the GnuPG home")
+    path = home / "gpg-agent.conf"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                 info.st_uid != os.getuid() or info.st_mode & 0o022):
+        raise ValueError("Refusing to replace a linked, unowned or writable gpg-agent.conf")
+    old = path.read_bytes() if info else b""
+    lines = [line for line in old.splitlines(keepends=True)
+             if not re.match(rb"^\s*(?:--)?pinentry-program(?:[ \t=]|$)", line)]
+    new = b"".join(lines)
+    if new and not new.endswith(b"\n"):
+        new += b"\n"
+    new += PROGRAM
+    if new == old:
+        return
+    if info:
+        backup = home / "gpg-agent.conf.erm.bak"
+        # Never replace the user's existing backup.
+        with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(old)
+        print("Saved previous configuration in", backup)
+    with tempfile.NamedTemporaryFile(dir=home, delete=False) as f:
+        try:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+            if ((info and (not os.path.samestat(path.lstat(), info) or path.read_bytes() != old))
+                    or (not info and os.path.lexists(path))):
+                raise ValueError("gpg-agent.conf changed during setup")
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--holds", action="store_true", help="enable the managed pacman Include")
+    cli.add_argument("--gpg", action="store_true", help="update this user's gpg-agent.conf and reload")
+    cli.add_argument("--stage", type=Path, help="only stage files under this directory, without sudo")
+    args = cli.parse_args()
+    if args.stage and (args.holds or args.gpg or not args.stage.is_absolute() or args.stage.resolve() == Path("/")):
+        cli.error("use --stage with an absolute staging directory and no other flags")
+    if not args.stage and os.geteuid() == 0:
+        cli.error("run setup as your desktop user")
+    install(args.stage)
+    if args.stage:
+        return
+    if args.holds:
+        subprocess.run(["/usr/bin/sudo", "--", "/usr/local/libexec/erm-pkg-hold", "enable"], check=True)
+    if args.gpg:
+        configure_agent(Path(os.getenv("GNUPGHOME") or Path.home() / ".gnupg"))
+        subprocess.run(["/usr/bin/gpgconf", "--reload", "gpg-agent"], check=True)
+        subprocess.run(["/usr/bin/gpg-connect-agent", "updatestartuptty", "/bye"], check=True)
+    subprocess.run(["/usr/bin/xdg-mime", "default", "erm-pkg-review.desktop",
+                    "x-scheme-handler/erm-pkg"], check=True)
+    print("ERM package review installed. Refresh Packages to request a draft.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"Setup stopped. Check installed files and configuration backups. {exc}")

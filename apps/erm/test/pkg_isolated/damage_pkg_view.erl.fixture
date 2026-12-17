@@ -1,5 +1,5 @@
 -module(damage_pkg_view).
--export([overview/0, sync/0, detail/2, verify/2]).
+-export([overview/0, sync/0, detail/2, verify/2, search/2, plan/3]).
 
 overview() -> {error, not_synced}.
 sync() ->
@@ -10,9 +10,9 @@ sync() ->
                 {"pacman","7.1.0-1",""},{"glibc","2.42-1",""},{"perl","5.42-1",""},
                 {"erlang","29.0-1",""},{"libssh","0.12-1",""},{"sqlite","3.51-1",""}],
     Ps = [#{name => list_to_binary(N),version => list_to_binary(V), upgrade => list_to_binary(U),
-            affected => true, files => check(unchecked)} || {N,V,U} <- Versions],
+            affected => true, files => check(unchecked), held => N =:= "zlib"} || {N,V,U} <- Versions],
     {ok,#{snapshot => <<"db941dac58b0384de075">>,scanned_at => 1780192700,installed => length(Ps),
-        updates => 8,affected => length(Ps),database => check(unchecked),packages => Ps}}.
+        managed_holds => [<<"zlib">>,<<"retired">>], updates => 8,affected => length(Ps),database => check(unchecked),packages => Ps}}.
 
 detail(_,<<"openssl">> = N) ->
     {ok,#{name => N,provides => [<<"libcrypto.so=3-64">>,<<"libssl.so=3-64">>],
@@ -30,3 +30,22 @@ verify(_,{files,Name}) ->
 
 check(Status) ->
     #{status => Status,checked_at => case Status of unchecked -> 0; _ -> 1780192703 end,reason => <<>>}.
+
+search(_,<<"ink">>) ->
+    {ok,#{results => [#{name => <<"inkscape">>,version => <<"1.4.2-1">>,repo => <<"extra">>}],
+          truncated => false}}.
+
+plan(Id,A,N) ->
+    Ticket = case application:get_env(erm, invalid_test_ticket, false) of
+        true -> <<"invalid;review-12345678901234567890">>;
+        false -> <<"ZXJtLXBrZy12MS1sb2NhbC1yZXZpZXctZml4dHVyZS1vbmx5">>
+    end,
+    Rows = case A of
+        install -> [{<<"inkscape">>,<<"1.4.2-1">>},{<<"lib2geom">>,<<"1.4-1">>},
+                    {<<"libvisio">>,<<"0.1.8-1">>}];
+        _ -> []
+    end,
+    {ok,#{snapshot => Id,name => N,action => A,version => <<>>,candidate => <<"1.4.2-1">>,
+          warnings => [<<"Check the final dependency list in the terminal before approving.">>],
+          targets => [#{name => Name,version => Version} || {Name,Version} <- Rows],
+          ticket => Ticket, expires_at => erlang:system_time(second)+300}}.

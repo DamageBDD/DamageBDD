@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Package Review
+Comment=Review an Arch package transaction on this computer
+Terminal=true
+NoDisplay=true
+TryExec=/usr/local/bin/erm-pkg
+Exec=/usr/local/bin/erm-pkg %u
+MimeType=x-scheme-handler/erm-pkg;
+Categories=System;

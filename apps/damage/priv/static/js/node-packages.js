@@ -1,4 +1,4 @@
-// Local Arch inventory. Only refresh and read-only verification use POST.
+// Arch package drafts only. Installation and authentication stay on the node.
 const base = "/api/node_admin/packages";
 const pageSize = 10;
 const $ = id => document.getElementById("pkg-" + id);
@@ -25,6 +25,17 @@ const errors = {
   database_locked: "Pacman is busy. Try again after the transaction finishes.",
   pacman_missing: "Pacman is unavailable on this node.",
   upgrade_query_failed: "Cannot read upgrades. Check the node’s pacman sync databases.",
+  held_package: "Check pacman ignore rules and release the hold before continuing.",
+  holds_not_enabled: "Enable holds on the node with sudo /usr/local/libexec/erm-pkg-hold enable.",
+  database_mismatch: "Set damage_pkg dbpath to the DBPath reported by pacman-conf.",
+  invalid_holds: "Check the ERM hold file on the node.",
+  not_held: "This hold has already changed. Refresh inventory.",
+  not_available: "Package unavailable in the current repository cache.",
+  already_installed: "Already installed. Refresh the inventory.",
+  version_changed: "Reinstallation requires the same version. Review a full system upgrade.",
+  no_changes: "No changes to review.",
+  invalid_request: "Check the package name and try again.",
+  plan_failed: "Pacman could not prepare this transaction. Review dependencies and refresh inventory.",
   forbidden: "Node administrator access is required."
 };
 
@@ -38,8 +49,10 @@ async function request(url, body) {
   const result = await response.json().catch(() => null);
   if (!response.ok || !result || result.error) {
     const code = [401, 403].includes(response.status) ? "forbidden" : result?.error;
-    throw new Error(Object.hasOwn(errors, code) ? errors[code] :
+    const error = new Error(Object.hasOwn(errors, code) ? errors[code] :
       "Package request failed (" + (code || response.status) + "). Refresh inventory to retry.");
+    error.code = code;
+    throw error;
   }
   return result;
 }
@@ -123,6 +136,8 @@ function start() {
     $("version").replaceChildren(element("span", row.version));
     if (row.upgrade) $("version").append(element("strong", " → " + row.upgrade + " pending " + (row.upgrade_flags || []).join(" ")));
     else if (row.affected) $("version").append(" · Potentially affected");
+    $("hold").textContent = row.held ? "Unhold" : "Hold";
+    $("policy").textContent = row.held ? "Held by ERM" : row.excluded ? "Ignored by pacman" : "";
     checkStatus($("files"), row.files);
     $("provides").textContent = "";
     chart.replaceChildren(element("p", "Loading dependencies…"));
@@ -184,6 +199,7 @@ function start() {
       const name = element("span", p.name);
       name.append(element("small", p.version));
       if (p.upgrade) name.lastChild.append(element("strong", " → " + p.upgrade + " " + (p.upgrade_flags || []).join(" ")));
+      if (p.held) name.lastChild.append(element("strong", " · Held"));
       const status = p.files.status;
       const tag = element("span", {passed: "Passed", failed: "Failed"}[status] || "Unchecked");
       tag.dataset.status = status;
@@ -197,13 +213,185 @@ function start() {
     $("next").disabled = offset + pageSize >= matches.length;
   }
 
+  // A closed or replaced dialog cannot be repopulated by an older response.
+  const dialog = $("dialog"), body = $("body"), feedback = $("feedback"), open = $("open");
+  const labels = {install: "Install", remove: "Uninstall", reinstall: "Reinstall",
+                  hold: "Hold", unhold: "Unhold", upgrade: "Upgrade system"};
+  let generation = 0, deadline = 0, timer;
+  function reset() {
+    generation++;
+    clearTimeout(timer);
+    open.hidden = true;
+    open.removeAttribute("href");
+    body.replaceChildren();
+    feedback.classList.remove("pkg-tip");
+    feedback.textContent = "";
+  }
+  function close() {
+    if (dialog.open) dialog.close();
+    reset();
+  }
+  function begin(title) {
+    reset();
+    $("title").textContent = title;
+    if (!dialog.open) dialog.showModal();
+    $("title").focus();
+    return generation;
+  }
+  $("close").onclick = $("cancel").onclick = close;
+  dialog.oncancel = () => reset();
+  function problem(error, token) {
+    if (token !== generation) return;
+    if (["inventory_changed", "snapshot_changed", "not_synced", "forbidden"].includes(error.code)) {
+      clear(error.message);
+    } else {
+      feedback.textContent = error.message;
+    }
+  }
+  function item(name, version, control) {
+    const line = element("div", null, "pkg-item");
+    line.append(element("strong", name));
+    if (version) line.append(element("code", version));
+    if (control) line.append(control);
+    return line;
+  }
+
+  $("install").onclick = () => {
+    begin("Install a package");
+    const form = element("form"), input = element("input");
+    input.id = "pkg-query";
+    input.type = "search";
+    input.autocomplete = "off";
+    input.maxLength = 80;
+    input.placeholder = "Package name";
+    input.required = true;
+    input.setAttribute("aria-label", "Package name");
+    const submit = button("Search", null, "workspace-button");
+    submit.type = "submit";
+    form.append(input, submit);
+    const results = element("div", null, "pkg-items");
+    body.append(element("p", "Search the repositories in this node’s pacman cache."), form, results);
+    input.focus();
+    input.oninput = () => {
+      generation++;
+      results.replaceChildren();
+      feedback.textContent = "";
+    };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const q = input.value.trim();
+      if (!/^[A-Za-z0-9_+.@-]{2,80}$/.test(q)) {
+        feedback.textContent = "Enter 2 to 80 package name characters.";
+        return;
+      }
+      const token = ++generation;
+      results.replaceChildren();
+      feedback.textContent = "Searching…";
+      try {
+        const data = await request("/search?" + new URLSearchParams({q, snapshot: inventory.snapshot}));
+        if (token !== generation) return;
+        const installed = new Set(inventory.packages.map(p => p.name));
+        for (const row of data.results) {
+          const control = installed.has(row.name)
+            ? button("Installed", () => { close(); jump(row.name); }, "workspace-button")
+            : button("Install", () => plan("install", row.name), "workspace-button");
+          results.append(item(row.repo + "/" + row.name, row.version, control));
+        }
+        feedback.textContent = data.truncated ? "More matches available. Narrow your search." :
+          data.results.length ? "" : "No matching packages.";
+      } catch (error) {
+        problem(error, token);
+      }
+    };
+  };
+
+  $("holds").onclick = () => {
+    begin("Held packages");
+    const results = element("div", null, "pkg-items");
+    for (const name of inventory.managed_holds) {
+      results.append(item(name, null, button("Unhold", () => plan("unhold", name), "workspace-button")));
+    }
+    body.append(element("p", "These holds belong to ERM. Other pacman rules may still exclude a package."), results);
+  };
+  $("hold").onclick = () => plan(selected.held ? "unhold" : "hold", selected.name);
+  $("remove").onclick = () => plan("remove", selected.name);
+  $("reinstall").onclick = () => plan("reinstall", selected.name);
+  $("upgrade").onclick = () => plan("upgrade", "");
+
+  function validTime() {
+    if (Date.now() < deadline) return true;
+    reset();
+    feedback.textContent = "Plan expired. Close and request a new review.";
+    return false;
+  }
+  open.onclick = event => {
+    if (!validTime()) event.preventDefault();
+    else feedback.textContent = "Check the local prompt on the node.";
+  };
+
+  async function plan(action, name) {
+    const token = begin(labels[action] + (name ? " " + name : ""));
+    feedback.textContent = "Preparing plan…";
+    deadline = Date.now() + 300000;
+    const snapshot = inventory.snapshot;
+    try {
+      const draft = await request("/plan", {snapshot, action, name});
+      if (token !== generation) return;
+      if (!Number.isSafeInteger(draft.expires_at)) throw new Error("Invalid plan expiry.");
+      deadline = Math.min(deadline, draft.expires_at * 1000);
+      if (!validTime()) return;
+      const ticket = draft.ticket;
+      if (draft.action !== action || draft.snapshot !== snapshot || draft.name !== name ||
+          typeof ticket !== "string" || !/^[A-Za-z0-9_-]{32,2048}$/.test(ticket)) {
+        throw new Error("Invalid package plan. Close and try again.");
+      }
+      if (draft.targets.length) {
+        const targets = element("div", null, "pkg-items");
+        const installed = new Map(inventory.packages.map(p => [p.name, p.version]));
+        for (const target of draft.targets) {
+          const current = installed.get(target.name);
+          const version = current && target.version && target.version !== current
+            ? current + " → " + target.version : target.version;
+          targets.append(item(target.name, version));
+        }
+        body.append(element("strong", "Planned packages · " + draft.targets.length), targets);
+      }
+      if (action === "upgrade") body.append(element("p", "A full upgrade refreshes the repository databases. Review the final package list in pacman."));
+      for (const warning of draft.warnings) body.append(element("p", warning, "pkg-warning"));
+      body.append(element("p", "Review and confirm on the Arch node within five minutes. Enter credentials only in the local prompt. After the operation, refresh inventory and verify the result."));
+      const details = element("details"), line = element("div", null, "pkg-copy");
+      const command = "/usr/local/bin/erm-pkg review " + ticket;
+      const copy = button("Copy", async () => {
+        if (!validTime()) return;
+        try {
+          await navigator.clipboard.writeText(command);
+          copy.textContent = "Copied";
+        } catch {
+          copy.textContent = "Select and copy";
+        }
+      }, "workspace-button");
+      line.append(element("code", command), copy);
+      details.append(element("summary", "Review from the node’s terminal"), line);
+      body.append(details);
+      feedback.classList.add("pkg-tip");
+      feedback.textContent = "Awaiting local review";
+      open.href = "erm-pkg://review/" + ticket;
+      open.hidden = false;
+      timer = setTimeout(validTime, deadline - Date.now() + 10);
+    } catch (error) {
+      problem(error, token);
+    }
+  }
+
   function clear(message) {
+    close();
+    $("install").disabled = $("upgrade").disabled = true;
     inventory = selected = matches = null;
     history = [];
     detailRequest++;
     $("data").hidden = true;
     $("notice").textContent = message;
-    $("scan").textContent = "Read-only inventory from this node’s pacman cache";
+    $("scan").textContent = "Inventory from this node’s pacman cache";
     $("scan").removeAttribute("title");
     $("list").replaceChildren();
     chart.replaceChildren();
@@ -211,6 +399,8 @@ function start() {
 
   async function load(url = "", body) {
     if (busy) return;
+    close();
+    $("install").disabled = $("upgrade").disabled = true;
     busy = true;
     detailRequest++;
     $("notice").textContent = body?.check ? "Checking " + (body.name || "database") + "…" : "Reading package inventory…";
@@ -226,6 +416,9 @@ function start() {
       $("scan").textContent = "Pacman cache · Scanned " + when(data.scanned_at) + " · " + data.snapshot.slice(0, 10);
       for (const key of ["installed", "updates", "affected"]) $(key).textContent = data[key].toLocaleString();
       checkStatus($("database"), data.database);
+      $("install").disabled = $("upgrade").disabled = false;
+      $("holds").hidden = !data.managed_holds?.length;
+      $("holds").textContent = "Held by ERM · " + (data.managed_holds?.length || 0);
       $("data").hidden = false;
       if (body?.check === "files" && filter === "failed") setFilter("all");
       list(selected?.name);
@@ -254,6 +447,11 @@ function start() {
   $("next").onclick = () => changePage(pageSize);
   document.addEventListener("damage:panelchange", event => {
     if (event.detail?.id === panel.id) load();
+    else close();
+  });
+  window.addEventListener("pagehide", close);
+  window.addEventListener("auth:changed", () => {
+    if (dialog.open) close();
   });
   if (!panel.hidden) load();
 }

@@ -24,7 +24,7 @@ catalog() ->
         {"dj", "ECDJ music discovery", dj},
         {"games", "Native game library and launcher", games},
         {"shop", "Browse products, check out with Lightning and view receipts", shop},
-        {"packages", "Arch package inventory, dependencies and verification", packages},
+        {"packages", "Manage Arch packages, holds, upgrades and verification", packages},
         {"player", "MPV music player", player},
         {"maps", "Maps (requires libshumate)", maps},
         {"anatomy", "Anatomy viewer", anatomy},

@@ -83,6 +83,10 @@ if [ "$role" = session ] || [ "$role" = xsession ]; then
     # Restore this session path after erlexec has prepended its ERTS directory.
     ERM_SESSION_DESKTOP_PATH=$PATH
     export ERM_SESSION_DESKTOP_PATH
+    # Support sudo -A in interactive ERM sessions. Preserve the user's choice.
+    if [ -z "${SUDO_ASKPASS:-}" ] && [ -x /usr/local/libexec/erm-askpass ]; then
+        export SUDO_ASKPASS=/usr/local/libexec/erm-askpass
+    fi
 else
     unset ERM_SESSION_DESKTOP_PATH
 fi

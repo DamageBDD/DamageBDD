@@ -124,7 +124,7 @@ maybe_sysctl(Key, Val) ->
         Sysctl ->
             Cmd = io_lib:format("~s -w ~s=~s", [Sysctl, Key, Val]),
             Flat = lists:flatten(Cmd),
-            case exec:run(Flat, [sync, stdout, stderr]) of
+            case exec:run([Sysctl, "-w", Key ++ "=" ++ Val], [sync, stdout, stderr]) of
                 {ok, _} ->
                     ?LOG_INFO("sysctl set ~s=~s", [Key, Val]),
                     ok;

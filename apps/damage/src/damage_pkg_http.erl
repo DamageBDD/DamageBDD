@@ -11,6 +11,8 @@
 trails() ->
     [route("", overview, get, "Read the Arch package inventory"),
      route("/detail", detail, get, "Inspect a package and its direct dependency graph"),
+     route("/search", search, get, "Search the local repository cache"),
+     route("/plan", plan, post, "Preview a change for local desktop review"),
      route("/sync", sync, post, "Rescan the installed and cached pacman databases"),
      route("/verify", verify, post, "Check the database or one installed package")].
 
@@ -44,15 +46,28 @@ dispatch(<<"GET">>, detail, Req) ->
         {ok, Id, Name} -> respond(damage_pkg_view:detail(Id, Name), Req);
         error -> reply(400, #{error => invalid_request}, Req)
     end;
-dispatch(<<"POST">>, Action, Req) when Action =:= sync; Action =:= verify ->
+dispatch(<<"GET">>, search, Req) ->
+    case search_params(Req) of
+        {ok, Id, Text} -> respond(damage_pkg_view:search(Id, Text), Req);
+        error -> reply(400, #{error => invalid_request}, Req)
+    end;
+dispatch(<<"POST">>, Action, Req) when Action =:= sync; Action =:= verify; Action =:= plan ->
     case {cowboy_req:header(<<"x-damage-packages">>, Req),
           cowboy_req:header(<<"sec-fetch-site">>, Req, <<"same-origin">>)} of
         {<<"1">>, <<"same-origin">>} -> read_json(Action, Req);
         _ -> reply(403, #{error => same_origin_required}, Req)
     end;
 dispatch(_, Action, Req) ->
-    Allow = case Action of overview -> <<"GET">>; detail -> <<"GET">>; _ -> <<"POST">> end,
+    Allow = case Action of overview -> <<"GET">>; detail -> <<"GET">>; search -> <<"GET">>; _ -> <<"POST">> end,
     reply(405, #{error => method_not_allowed}, cowboy_req:set_resp_header(<<"allow">>, Allow, Req)).
+
+search_params(Req) ->
+    try lists:sort(cowboy_req:parse_qs(Req)) of
+        [{<<"q">>, Text}, {<<"snapshot">>, Id}]
+                when is_binary(Text), byte_size(Text) =< 80, is_binary(Id), byte_size(Id) =:= 64 ->
+            {ok, Id, Text};
+        _ -> error
+    catch _:_ -> error end.
 
 query(Req) ->
     try lists:sort(cowboy_req:parse_qs(Req)) of
@@ -74,6 +89,13 @@ read_json(Action, Req) ->
         _ -> reply(415, #{error => json_required}, Req)
     end.
 
+post(plan, #{<<"snapshot">> := Id, <<"action">> := Op, <<"name">> := N} = M)
+        when map_size(M) =:= 3, is_binary(Id), byte_size(Id) =:= 64,
+             is_binary(N), byte_size(N) =< 255, is_binary(Op) ->
+    case [A || A <- [install, remove, reinstall, upgrade, hold, unhold], atom_to_binary(A) =:= Op] of
+        [Action] -> damage_pkg_view:plan(Id, Action, N);
+        _ -> {error, invalid_request}
+    end;
 post(sync, M) when is_map(M), map_size(M) =:= 0 -> damage_pkg_view:sync();
 post(verify, #{<<"snapshot">> := Id, <<"check">> := <<"database">>} = M)
         when map_size(M) =:= 2, is_binary(Id), byte_size(Id) =:= 64 ->
@@ -89,6 +111,9 @@ respond({error, Reason}, Req) ->
     Status = case Reason of
         invalid_request -> 400;
         not_installed -> 404;
+        not_available -> 404;
+        R when R =:= held_package; R =:= not_held; R =:= version_changed;
+               R =:= already_installed; R =:= no_changes; R =:= holds_not_enabled -> 409;
         not_synced -> 409;
         inventory_changed -> 409;
         snapshot_changed -> 409;

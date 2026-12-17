@@ -1,5 +1,5 @@
 {application, damage_pkg, [
-    {description, "Read-only Arch package verification"},
+    {description, "Arch package verification and transaction previews"},
     {vsn, "0.1.0"},
     {modules, []},
     {registered, [damage_pkg_sup, damage_pkg]},

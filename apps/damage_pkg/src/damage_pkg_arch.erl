@@ -1,5 +1,5 @@
 -module(damage_pkg_arch).
--export([scan/0, check/1, check/2, parse_desc/1, upgrades/2]).
+-export([scan/0, check/1, check/2, parse_desc/1, upgrades/2, valid_name/1, repository/1, read_plan/3]).
 
 -ifndef(PACMAN).
 -define(PACMAN, "/usr/bin/pacman").
@@ -113,10 +113,39 @@ protect(F) ->
         error:_ -> {error, invalid_pacman_data}
     end.
 
-run(Args) ->
-    Port = open_port({spawn_executable, ?PACMAN}, [
+%% Query plain database rows rather than treating user text as a pacman regex.
+%% Keep the first match for duplicate names in repository priority order.
+repository(Q) ->
+    protect(fun() ->
+        unlocked(dbpath()),
+        {0, Data} = run(["-Sl"]),
+        Rows = lists:foldl(fun(Line, Acc) ->
+            [Repo, Name, Version | _] = binary:split(Line, <<" ">>, [global]),
+            case not maps:is_key(Name, Acc) andalso valid_name(Name)
+                andalso binary:match(string:lowercase(Name), Q) =/= nomatch of
+                true -> Acc#{Name => #{repo => Repo, name => Name, version => Version}};
+                false -> Acc
+            end
+        end, #{}, lines(Data)),
+        Names = lists:sort(maps:keys(Rows)),
+        Ordered = case maps:is_key(Q, Rows) of true -> [Q | lists:delete(Q, Names)]; false -> Names end,
+        unlocked(dbpath()),
+        {ok, #{results => [maps:get(N, Rows) || N <- lists:sublist(Ordered, 50)],
+               truncated => map_size(Rows) > 50}}
+    end).
+
+run(Args) -> read_port(?PACMAN, ["--dbpath", dbpath(), "--color", "never" | Args]).
+
+%% The only Python invocation exposed by the package service is a plan.
+read_plan(Action, Name, Hash) ->
+    Path = filename:join(code:priv_dir(damage_pkg), "erm-pkg"),
+    read_port("/usr/bin/python3", ["-I", Path, "plan", atom_to_list(Action),
+                                   binary_to_list(Name), binary_to_list(Hash), dbpath()]).
+
+read_port(Program, Args) ->
+    Port = open_port({spawn_executable, Program}, [
         binary, exit_status, use_stdio, stderr_to_stdout, hide,
-        {env, [{"LC_ALL", "C"}]}, {args, ["--dbpath", dbpath(), "--color", "never" | Args]}
+        {env, [{"LC_ALL", "C"}]}, {args, Args}
     ]),
     try collect(Port, erlang:monotonic_time(millisecond) + 30000, [], 0)
     after

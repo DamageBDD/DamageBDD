@@ -2,15 +2,45 @@
 # Standalone test using real pacman, a private DB and no network or root access.
 set -eu
 cd "$(dirname "$0")/../../.."
-pacman=$(command -v pacman)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export PKG_FIXTURE="$tmp"
-mkdir -p "$tmp/db/local" "$tmp/db/sync" "$tmp/repo"
+export ERL_CRASH_DUMP="$tmp/erl_crash.dump"
+mkdir -p "$tmp/db/local" "$tmp/db/sync" "$tmp/repo" "$tmp/damage_pkg/priv" "$tmp/damage_pkg/ebin"
 printf '9\n' > "$tmp/db/local/ALPM_DB_VERSION"
-printf '[options]\n[core]\nSigLevel = Never\n' > "$tmp/pacman.conf"
-printf '#!/bin/sh\nexec "%s" --config "%s/pacman.conf" "$@"\n' "$pacman" "$tmp" > "$tmp/pacman"
-chmod +x "$tmp/pacman"
+printf '# Managed by ERM\n' > "$tmp/holds.conf"
+printf '[options]\nDBPath = %s/db\nInclude = %s/holds.conf\n[core]\nSigLevel = Never\n' "$tmp" "$tmp" > "$tmp/pacman.conf"
+# Compile with a private app layout. Only the private copy of the planner
+# sees test paths. Its normal sanitized subprocess environment stays intact.
+python3 -I - <<'FIXTURE'
+import os
+from pathlib import Path
+import shlex
+import shutil
+root = Path(os.environ["PKG_FIXTURE"])
+data = Path("apps/damage_pkg/priv/erm-pkg").read_text()
+for tool in ("pacman", "pacman-conf"):
+    binary = shutil.which(tool)
+    if not binary:
+        raise SystemExit(f"Missing {tool}")
+    wrapper = root / tool
+    args = [str(Path(binary).absolute()), "--config", str(root / "pacman.conf")]
+    libs = shlex.quote(os.environ.get("LD_LIBRARY_PATH", ""))
+    wrapper.write_text(f'#!/bin/sh\nexport LD_LIBRARY_PATH={libs}\nexec {shlex.join(args)} "$@"\n')
+    wrapper.chmod(0o700)
+    original = f'"/usr/bin/{tool}"'
+    assert data.count(original) == 1
+    data = data.replace(original, repr(str(wrapper)))
+assert data.count('"/etc/pacman.d/erm-holds.conf"') == 1
+data = data.replace('"/etc/pacman.d/erm-holds.conf"', repr(str(root / "holds.conf")))
+(root / "damage_pkg/priv/erm-pkg").write_text(data)
+FIXTURE
+repo_desc() {
+    name_ver=$1
+    mkdir "$tmp/repo/$name_ver"
+    cat > "$tmp/repo/$name_ver/desc"
+    printf '%%FILENAME%%\n%s-x86_64.pkg.tar.zst\n\n%%CSIZE%%\n1024\n\n' "$name_ver" >> "$tmp/repo/$name_ver/desc"
+}
 for name in baseunit demo; do
     dir="$tmp/db/local/$name-1-1"
     mkdir "$dir"
@@ -24,19 +54,20 @@ for name in baseunit demo; do
         ver=2-1
     fi
     printf '%%FILES%%\nusr/bin/%s\n\n' "$file" > "$dir/files"
-    mkdir "$tmp/repo/$name-$ver"
-    sed "s/^1-1$/$ver/" "$dir/desc" > "$tmp/repo/$name-$ver/desc"
+    sed "s/^1-1$/$ver/" "$dir/desc" | repo_desc "$name-$ver"
 done
-tar czf "$tmp/db/sync/core.db" -C "$tmp/repo" baseunit-2-1 demo-1-1
-cp -R "$tmp/repo/baseunit-2-1" "$tmp/repo/baseunit-1-1"
-cp "$tmp/db/local/baseunit-1-1/desc" "$tmp/repo/baseunit-1-1/desc"
-tar czf "$tmp/current.db" -C "$tmp/repo" baseunit-1-1 demo-1-1
-cp apps/damage_pkg/src/damage_pkg.app.src "$tmp/damage_pkg.app"
-erlc -Werror +debug_info -I apps/damage/include -o "$tmp" -DPACMAN='"'"$tmp"'/pacman"' \
+printf '%%NAME%%\nextrafoo\n\n%%VERSION%%\n3-1\n\n%%ARCH%%\nx86_64\n\n' | repo_desc extrafoo-3-1
+tar czf "$tmp/db/sync/core.db" -C "$tmp/repo" baseunit-2-1 demo-1-1 extrafoo-3-1
+repo_desc baseunit-1-1 < "$tmp/db/local/baseunit-1-1/desc"
+tar czf "$tmp/current.db" -C "$tmp/repo" baseunit-1-1 demo-1-1 extrafoo-3-1
+ebin="$tmp/damage_pkg/ebin"
+cp apps/damage_pkg/src/damage_pkg.app.src "$ebin/damage_pkg.app"
+erlc -Werror +debug_info -I apps/damage/include -o "$ebin" \
+    -DPACMAN='"'"$tmp"'/pacman"' -DERM_HOLDS='"'"$tmp"'/holds.conf"' \
     apps/damage_pkg/src/*.erl apps/ecai/src/ecai_relation.erl apps/ecai/src/ecai_pkg_index.erl \
     apps/damage/src/steps_utils.erl apps/damage/src/steps_damage_pkg.erl \
     apps/damage_pkg/test/damage_pkg_tests.erl
-erl -noshell -pa "$tmp" -eval '
+erl -noshell -pa "$ebin" -eval '
     ok = eunit:test(damage_pkg_tests, [verbose]),
     Root = os:getenv("PKG_FIXTURE") ++ "/db",
     ok = application:load(damage_pkg),
@@ -65,6 +96,43 @@ erl -noshell -pa "$tmp" -eval '
     {error, snapshot_changed} = damage_pkg_view:verify(<<"old">>, database),
     {error, invalid_request} = damage_pkg_view:verify(Id, {install, <<"demo">>}),
     {error, not_installed} = damage_pkg_view:verify(Id, {files, <<"--help">>}),
+    {ok, #{results := [#{repo := <<"core">>, name := <<"extrafoo">>, version := <<"3-1">>}],
+           truncated := false}} = damage_pkg_view:search(Id, <<"EXtra">>),
+    {error, invalid_request} = damage_pkg_view:search(Id, <<".*">>),
+    {error, snapshot_changed} = damage_pkg_view:search(<<"old">>, <<"demo">>),
+    {error, snapshot_changed} = damage_pkg_view:plan(<<"old">>, install, <<"extrafoo">>),
+    {error, invalid_request} = damage_pkg_view:plan(Id, install, <<"--config">>),
+    {error, invalid_request} = damage_pkg_view:plan(Id, exec, <<"demo">>),
+    {error, invalid_request} = damage_pkg_view:plan(Id, upgrade, <<"demo">>),
+    {error, not_available} = damage_pkg_view:plan(Id, install, <<"unknown">>),
+    {error, already_installed} = damage_pkg_view:plan(Id, install, <<"demo">>),
+    {error, not_installed} = damage_pkg_view:plan(Id, hold, <<"extrafoo">>),
+    {ok, #{action := install, candidate := <<"3-1">>, snapshot := Id, ticket := Ticket,
+           targets := [#{name := <<"extrafoo">>, version := <<"3-1">>}]}} =
+        damage_pkg_view:plan(Id, install, <<"extrafoo">>),
+    true = byte_size(Ticket) >= 32,
+    {ok, #{targets := [#{name := <<"demo">>}]}} = damage_pkg_view:plan(Id, reinstall, <<"demo">>),
+    {error, version_changed} = damage_pkg_view:plan(Id, reinstall, <<"baseunit">>),
+    {ok, #{targets := [#{name := <<"demo">>}]}} = damage_pkg_view:plan(Id, remove, <<"demo">>),
+    {error, plan_failed} = damage_pkg_view:plan(Id, remove, <<"baseunit">>),
+    {ok, #{targets := [#{name := <<"baseunit">>, version := <<"2-1">>}]}} =
+        damage_pkg_view:plan(Id, upgrade, <<>>),
+    {ok, #{held := false}} = damage_pkg_view:plan(Id, hold, <<"baseunit">>),
+    {error, not_held} = damage_pkg_view:plan(Id, unhold, <<"baseunit">>),
+    Holds = os:getenv("PKG_FIXTURE") ++ "/holds.conf",
+    {ok, <<"# Managed by ERM\n">>} = file:read_file(Holds),
+    ok = file:write_file(Holds, <<"# Managed by ERM\nIgnorePkg = baseunit\n">>),
+    {error, inventory_changed} = damage_pkg_view:plan(Id, upgrade, <<>>),
+    {ok, #{snapshot := HeldId, managed_holds := [<<"baseunit">>],
+           packages := [#{name := <<"baseunit">>, held := true, excluded := true}, _]}} =
+        damage_pkg_view:sync(),
+    true = HeldId =/= Id,
+    {error, held_package} = damage_pkg_view:plan(HeldId, remove, <<"baseunit">>),
+    {ok, #{targets := []}} = damage_pkg_view:plan(HeldId, upgrade, <<>>),
+    {ok, #{held := true}} = damage_pkg_view:plan(HeldId, unhold, <<"baseunit">>),
+    ok = file:write_file(Holds, <<"# Managed by ERM\n">>),
+    {ok, #{snapshot := Id, managed_holds := []}} = damage_pkg_view:sync(),
+    io:format("Arch package action previews passed~n"),
     C1 = Run(C1, ["the Arch package", "demo", "is installed"]),
     C1 = Run(C1, ["the Arch package", "demo", "requires", "baseunit"]),
     C1 = Run(C1, ["the Arch package", "demo", "has no missing files"]),

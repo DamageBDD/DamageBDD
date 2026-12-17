@@ -91,8 +91,13 @@ refresh(Previous) ->
                     #{packages := Packages, graph := Existing} -> Existing;
                     _ -> ecai_pkg_index:build(Packages)
                 end,
+                Holds = damage_pkg_actions:holds(),
+                Identity = case Holds of
+                    [] -> {Packages, Updates};
+                    _ -> {Packages, Updates, Holds}
+                end,
                 Id = binary:encode_hex(crypto:hash(sha256,
-                    term_to_binary({Packages, Updates}, [deterministic]))),
+                    term_to_binary(Identity, [deterministic]))),
                 Summary = #{snapshot => Id, scanned_at => erlang:system_time(second),
                             installed => map_size(Packages), updates => map_size(Updates)},
                 Checks = case Previous of
@@ -101,8 +106,9 @@ refresh(Previous) ->
                 end,
                 Affected = maps:from_keys(ecai_pkg_index:affected(Graph, maps:keys(Updates)), true),
                 #{summary => Summary, packages => Packages, updates => Updates, graph => Graph,
-                  checks => Checks, affected => Affected}
+                  checks => Checks, affected => Affected, holds => Holds}
             catch
+                throw:invalid_holds -> {error, invalid_holds};
                 error:undef -> {error, ecai_unavailable};
                 error:_ -> {error, index_failed}
             end;
