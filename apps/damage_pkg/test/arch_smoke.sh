@@ -60,6 +60,28 @@ printf '%%NAME%%\nextrafoo\n\n%%VERSION%%\n3-1\n\n%%ARCH%%\nx86_64\n\n' | repo_d
 tar czf "$tmp/db/sync/core.db" -C "$tmp/repo" baseunit-2-1 demo-1-1 extrafoo-3-1
 repo_desc baseunit-1-1 < "$tmp/db/local/baseunit-1-1/desc"
 tar czf "$tmp/current.db" -C "$tmp/repo" baseunit-1-1 demo-1-1 extrafoo-3-1
+# A pacman-only IgnorePkg rule must not block an otherwise safe removal.
+# The read-only diagnostic includes blockers from stdout as well as stderr.
+helper="$tmp/damage_pkg/priv/erm-pkg"
+cp "$tmp/pacman.conf" "$tmp/plain.conf"
+sed '/^\[options\]$/a IgnorePkg = demo' "$tmp/plain.conf" > "$tmp/pacman.conf"
+python3 -I "$helper" diagnose remove demo > "$tmp/ok"
+grep -q '"name": "demo"' "$tmp/ok"
+if grep -q 'ticket' "$tmp/ok"; then exit 1; fi
+# HoldPkg is independent of IgnorePkg. Check exact and wildcard rules,
+# including a protected package with a real dependency blocker.
+for rule in demo 'dem*'; do
+    sed "/^\[options\]$/a HoldPkg = pacman glibc bitcoin-daemon $rule baseunit" \
+        "$tmp/plain.conf" > "$tmp/pacman.conf"
+    sed -i '/^\[options\]$/a IgnorePkg = demo' "$tmp/pacman.conf"
+    python3 -I "$helper" diagnose remove demo > "$tmp/protected"
+    grep -q 'HoldPkg protects demo' "$tmp/protected"
+    grep -q '"version": "1-1"' "$tmp/protected"
+done
+if python3 -I "$helper" diagnose remove baseunit > "$tmp/fail" 2>&1; then exit 1; fi
+grep -q 'pacman -Rp exit=1' "$tmp/fail"
+grep -q 'required by demo' "$tmp/fail"
+mv "$tmp/plain.conf" "$tmp/pacman.conf"
 ebin="$tmp/damage_pkg/ebin"
 cp apps/damage_pkg/src/damage_pkg.app.src "$ebin/damage_pkg.app"
 erlc -Werror +debug_info -I apps/damage/include -o "$ebin" \

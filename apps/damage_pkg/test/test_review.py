@@ -29,6 +29,7 @@ class Review(unittest.TestCase):
         m.BOOT.write_text("boot-1\n")
         self.ver = "1-1"
         self.db = str(root)
+        self.read_tool = m.read
         m.read = self.read
         self.stack = stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -94,6 +95,57 @@ class Review(unittest.TestCase):
                 self.assertEqual(env["SUDO_ASKPASS"], m.ASKPASS)
                 self.assertNotIn("PYTHONPATH", env)
                 self.assertNotIn("shell", self.run.call_args.kwargs)
+
+    def test_holdpkg_exact_prompt_only(self):
+        m = self.m
+        cmd = [m.PACMAN, "-Rp", "--print-format", "%n %v", "--", "demo"]
+        prompt = b":: HoldPkg was found in target list. Do you want to continue? [y/N] \n"
+        self.run.return_value = subprocess.CompletedProcess(cmd, 1, prompt, b"")
+        with self.assertRaises(m.HoldPkgPrompt):
+            self.read_tool(cmd)
+        self.assertEqual(self.run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        for argv, code, out, err in [(cmd, 1, prompt, b"error"), (cmd, 2, prompt, b""),
+                                      (cmd, 1, b"other\n" + prompt, b""),
+                                      ([m.PACMAN, "-Q"], 1, prompt, b"")]:
+            self.run.return_value = subprocess.CompletedProcess(argv, code, out, err)
+            with self.assertRaises(m.Refused) as failed:
+                self.read_tool(argv)
+            self.assertNotIsInstance(failed.exception, m.HoldPkgPrompt)
+
+    def test_holdpkg_review_stays_interactive(self):
+        m = self.m
+        rules = ["pacman"]
+        version = ["demo 1-1"]
+
+        def protected(cmd, empty=False):
+            if cmd[1] == "-Rp":
+                raise m.HoldPkgPrompt("plan_failed")
+            if cmd == [m.CONF, "HoldPkg"]:
+                return rules
+            if cmd == [m.PACMAN, "-Q", "--", "demo"]:
+                return version
+            return self.read(cmd, empty)
+
+        m.read = protected
+        with self.assertRaises(m.HoldPkgPrompt):
+            self.draft("remove", "demo")
+        rules.append("dem*")
+        ticket = self.draft("remove", "demo")
+        with self.assertRaisesRegex(m.Refused, "stale"):
+            m.review(self.ticket)  # issued before HoldPkg applied
+        version[0] = "demo 2-1"
+        with self.assertRaisesRegex(m.Refused, "inventory_changed"):
+            m.review(ticket)
+        version[0] = "demo 1-1"
+        self.prompt.return_value = ""
+        with self.assertRaisesRegex(m.Refused, "cancelled"):
+            m.review(ticket)
+        self.run.assert_not_called()
+        self.prompt.return_value = "remove demo"
+        m.review(ticket)
+        self.run.assert_called_once()
+        self.assertEqual(self.run.call_args.args[0], [m.SUDO, "-A", "-k", "--", m.PACMAN, "-R", "--", "demo"])
+        self.assertTrue({"input", "stdin"}.isdisjoint(self.run.call_args.kwargs))
 
     def test_refuse_untrusted_expired_or_wrong_boot(self):
         m = self.m

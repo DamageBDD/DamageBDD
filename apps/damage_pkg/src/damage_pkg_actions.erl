@@ -34,13 +34,41 @@ plan(Id, Action, Name, #{summary := #{snapshot := Id}, packages := P, updates :=
             try
                 Hash = fingerprint(P, U, H),
                 {Code, Data} = damage_pkg_arch:read_plan(Action, Name, Hash),
-                parse(Code, decode(Data), Id, Action, Name)
+                plan_result(Code, Data, Id, Action, Name)
             catch
-                throw:timeout -> {error, timeout};
-                _:_ -> {error, plan_failed}
+                throw:timeout -> failed(Action, Name, timeout, <<"planner timed out">>);
+                Class:Reason when is_atom(Reason) ->
+                    failed(Action, Name, plan_failed, io_lib:format("~p ~p", [Class,Reason]));
+                _:_ -> failed(Action, Name, plan_failed, <<"planner startup failed">>)
             end
     end;
 plan(_, _, _, _) -> {error, snapshot_changed}.
+
+%% Keep local diagnostics out of HTTP replies and remote UI results. Never
+%% dump the port buffer or exception values, which can contain review tickets.
+plan_result(Code, Data, Id, Action, Name) ->
+    try
+        Reply = decode(Data),
+        case parse(Code, Reply, Id, Action, Name) of
+            {error, plan_failed} ->
+                Detail = maps:get(<<"diagnostic">>, Reply, <<"unrecognised response">>),
+                failed(Action, Name, plan_failed, Detail);
+            Other -> Other
+        end
+    catch _:_ ->
+        failed(Action, Name, plan_failed,
+            io_lib:format("invalid planner reply exit=~p bytes=~p", [Code, byte_size(Data)]))
+    end.
+
+failed(Action, Name, Reason, Detail) ->
+    Meta = case logger:get_handler_config(application:get_env(erm, log_handler, erm_file)) of
+        {ok, _} -> #{domain => [erm, packages]};
+        _ -> #{}
+    end,
+    Line = re:replace(iolist_to_binary(Detail), <<"[^ -~]">>, <<" ">>, [global, {return,binary}]),
+    logger:warning("damage_pkg action=~p package=~s error=~p ~s",
+        [Action, Name, Reason, binary:part(Line, 0, min(800, byte_size(Line)))], Meta),
+    {error, Reason}.
 
 allowed(upgrade, <<>>) -> true;
 allowed(Op, N) ->

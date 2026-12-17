@@ -139,6 +139,7 @@ run(Args) -> read_port(?PACMAN, ["--dbpath", dbpath(), "--color", "never" | Args
 %% The only Python invocation exposed by the package service is a plan.
 read_plan(Action, Name, Hash) ->
     Path = filename:join(code:priv_dir(damage_pkg), "erm-pkg"),
+    filelib:is_regular(Path) orelse throw(planner_missing),
     read_port("/usr/bin/python3", ["-I", Path, "plan", atom_to_list(Action),
                                    binary_to_list(Name), binary_to_list(Hash), dbpath()]).
 

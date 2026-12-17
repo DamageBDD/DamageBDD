@@ -33,7 +33,28 @@ URI = "erm-pkg://review/"
 
 
 class Refused(Exception):
-    pass
+    def __init__(self, code, detail=""):
+        super().__init__(code)
+        self.detail = detail
+
+
+class HoldPkgPrompt(Refused):
+    """The read-only removal stopped at pacman's separate HoldPkg question."""
+
+
+def diagnostic(exc):
+    if isinstance(exc, Refused):
+        return exc.detail
+    if isinstance(exc, OSError):
+        return f"{type(exc).__name__} errno={exc.errno}"
+    return type(exc).__name__
+
+
+def clean(data):
+    # Keep untrusted tool output on one line. Drop URLs from config errors.
+    text = data[:2048].decode("ascii", "replace")
+    text = re.sub(r"\S+://\S+", "[url]", text)
+    return " ".join(re.sub(r"[^ -~]", " ", text).split())[:350]
 
 
 def require(ok, code="invalid_request"):
@@ -47,13 +68,34 @@ def validate(action, name):
 
 
 def read(argv, empty=False):
-    proc = subprocess.run(argv, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          timeout=25, check=False)
+    step = f"{Path(argv[0]).name} {argv[1]}"
+    try:
+        proc = subprocess.run(argv, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=25, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Refused("plan_failed", f"{step} {diagnostic(exc)}") from exc
     if empty and proc.returncode == 1 and not proc.stdout and not proc.stderr:
         return []
-    require(proc.returncode == 0, "plan_failed")
-    return proc.stdout.decode("ascii").splitlines()
+    if proc.returncode:
+        # In C locale pacman 7.x returns 1 at this prompt even for --print.
+        # Match the entire response. Never mask a dependency error or warning.
+        if (proc.returncode == 1 and not proc.stderr and len(argv) == 6
+                and argv[:5] == [PACMAN, "-Rp", "--print-format", "%n %v", "--"]
+                and proc.stdout.strip() == b":: HoldPkg was found in target list. Do you want to continue? [y/N]"):
+            raise HoldPkgPrompt("plan_failed", "pacman -Rp requires HoldPkg confirmation")
+        # Pacman reports dependency blockers on stdout. Never log an inventory,
+        # repository list, helper JSON, review ticket or privileged output.
+        blockers = b""
+        if argv[1] in ("-Rp", "-Sp", "-Sup"):
+            blockers = b" ".join(line for line in proc.stdout[:4096].splitlines()
+                                 if line.startswith(b":: "))
+        detail = f"{step} exit={proc.returncode} {clean(proc.stderr)} {clean(blockers)}"
+        raise Refused("plan_failed", detail.strip())
+    try:
+        return proc.stdout.decode("ascii").splitlines()
+    except UnicodeDecodeError as exc:
+        raise Refused("plan_failed", f"{step} unexpected byte at offset {exc.start}") from exc
 
 
 def managed():
@@ -155,7 +197,19 @@ def preview(action, name, expected=None, expected_db=None):
         else:
             warnings.append("Remove only the ERM hold. Other pacman exclusions still apply.")
     if query:
-        targets = [target(line) for line in read([PACMAN, *query])]
+        try:
+            rows = read([PACMAN, *query])
+        except HoldPkgPrompt:
+            if action != "remove" or not any(fnmatch.fnmatchcase(name, pattern)
+                                             for pattern in read([CONF, "HoldPkg"])):
+                raise
+            # No transaction was approved. Recheck the exact installed target.
+            # Include the warning in the draft hash and retain interactive -R.
+            rows = read([PACMAN, "-Q", "--", name])
+            require(rows == [f"{name} {version}"], "inventory_changed")
+            warnings.append(f"HoldPkg protects {name}. This preview shows the installed version. "
+                            "Pacman will ask you to confirm removal in the terminal.")
+        targets = [target(line) for line in rows]
         if action != "upgrade":
             require(any(t["name"] == name and t["version"] == (new or version) for t in targets),
                     "no_changes")
@@ -166,7 +220,10 @@ def preview(action, name, expected=None, expected_db=None):
                 warnings=warnings, targets=targets)
     # This binds a preview to this boot, current inventory and resolved transaction.
     # It is deliberately NOT an authorization signature. Approval happens on the TTY.
-    boot = BOOT.read_text(encoding="ascii").strip()
+    try:
+        boot = BOOT.read_text(encoding="ascii").strip()
+    except OSError as exc:
+        raise Refused("plan_failed", f"boot_id {diagnostic(exc)}") from exc
     database = read([CONF, "DBPath"])[0]
     mark = digest(json.dumps([boot, database, fingerprint, args, view], sort_keys=True).encode())
     return view, args, mark
@@ -235,22 +292,29 @@ def review(ticket):
 
 def main(argv):
     machine = len(argv) == 6 and argv[1] == "plan"
+    diagnose = len(argv) == 4 and argv[1] == "diagnose"
     desktop = len(argv) == 2 and argv[1].startswith(URI)
     try:
         if machine:
             print(json.dumps(plan(*argv[2:])))
+        elif diagnose:
+            view, _, _ = preview(argv[2], argv[3])
+            print(json.dumps(view, indent=2))
         elif desktop:
             review(argv[1][len(URI):])
         elif len(argv) == 3 and argv[1] == "review":
             review(argv[2])
         else:
-            raise Refused("usage: erm-pkg review TICKET")
+            raise Refused("usage: erm-pkg review TICKET | diagnose ACTION NAME")
         return 0
     except (Refused, OSError, ValueError, IndexError, EOFError, subprocess.TimeoutExpired,
             KeyboardInterrupt, binascii.Error, RecursionError) as exc:
         code = str(exc) if isinstance(exc, Refused) else "plan_failed" if machine else "review_failed"
         if machine:
-            print(json.dumps({"error": code}))
+            print(json.dumps({"error": code, "diagnostic": diagnostic(exc)}))
+        elif diagnose:
+            print("Preview failed:", str(exc) if isinstance(exc, Refused) else "plan_failed",
+                  diagnostic(exc), file=sys.stderr)
         else:
             print("ERM Packages:", code, file=sys.stderr)
         return 1
