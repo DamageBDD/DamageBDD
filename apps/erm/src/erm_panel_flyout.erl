@@ -72,9 +72,9 @@ follow(P,_,_) -> P.
 spec(clock,_) -> {"World clock",{right,490,566},[]};
 spec(activity,_) -> {"System activity",{activity,472,466},[]};
 spec(windows,#{monitor:=D}=Bar) ->
-    Rows = maps:get(windows,D,[]),
+    {Tag,Rows} = window_groups(D),
     #{width:=W,height:=H} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
-    {"Windows",{left,W,H},{Rows,Layout}};
+    {"Windows",{left,W,H},{Tag,Rows,Layout}};
 spec(menu,#{width:=W,index:=I}) ->
     Extra = case W<435 of
         true -> [{"System activity",{open,I,activity},true}];
@@ -132,7 +132,7 @@ close(#{win:=Win,xid:=X,kind:=Kind}) ->
 
 %% Only construct one page of buttons, even on desktops with hundreds of
 %% clients. Each target carries its XID, never a row number or a title.
-window_list(Sheet,P,{Rows,#{per:=Per}=Layout}) ->
+window_list(Sheet,P,{Tag,Rows,#{per:=Per}=Layout}) ->
     Body = scroll(Sheet),
     Empty = label(Body,"No open windows","ep_meta"),
     Footer = row(Sheet,"ep_win_footer"),
@@ -146,15 +146,28 @@ window_list(Sheet,P,{Rows,#{per:=Per}=Layout}) ->
     Num = label(Footer,"","ep_meta"),
     Next = button(Footer,"›",{turn,1},"ep_menu","Next page"),
     draw_page(P#{body=>Body,empty=>Empty,nav=>{Prev,Num,Next},per=>Per,
-                  layout=>Layout,grid=>none,window_rows=>[]},Rows,1).
+                  current_tag=>Tag,layout=>Layout,grid=>none,window_rows=>[]},Rows,1).
 
 turn(#{kind:=windows,win_page:=Page,entries:=Rows}=P,Delta) ->
     draw_page(P,Rows,Page+Delta);
 turn(P,_) -> P.
 
-windows(#{entries:=Rows}=P,Rows) -> P;
-windows(#{kind:=windows,win_page:=Page,placement:=Bar,edge:=Edge,rect:=Old,
-          win:=Win,xid:=Id,per:=OldPer}=P,Rows) ->
+window_groups(#{tags:=Tags}=D) ->
+    Tag = erm_panel_view:current_tag(Tags),
+    {Tag,erm_window_layout:group(Tag,maps:get(windows,D,[]))}.
+
+%% A preview on another monitor leaves keyboard focus where it was. Its
+%% own visible workspace determines which windows go above the divider.
+windows(#{kind:=windows,index:=I}=P,Ds) ->
+    case lists:search(fun(#{index:=Index}) -> Index =:= I end,Ds) of
+        {value,D} -> update_windows(P,window_groups(D));
+        false -> P
+    end;
+windows(P,_) -> P.
+
+update_windows(#{entries:=Rows,current_tag:=Tag}=P,{Tag,Rows}) -> P;
+update_windows(#{win_page:=Page,placement:=Bar,edge:=Edge,rect:=Old,current_tag:=Previous,
+                 win:=Win,xid:=Id,per:=OldPer}=P,{Tag,Rows}) ->
     #{width:=W,height:=H,per:=Per} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
     Rect = geometry(Bar,{left,W,H},Edge),
     case Rect of
@@ -163,9 +176,8 @@ windows(#{kind:=windows,win_page:=Page,placement:=Bar,edge:=Edge,rect:=Old,
             set(Win,[{width,W},{height,H}]),
             ok = erm_panel_x11:move_resize(Id,Rect)
     end,
-    First = (Page-1)*OldPer,
-    draw_page(P#{rect=>Rect,per=>Per,layout=>Layout},Rows,1+First div Per);
-windows(P,_) -> P.
+    First = case Tag of Previous -> (Page-1)*OldPer; _ -> 0 end,
+    draw_page(P#{rect=>Rect,per=>Per,layout=>Layout,current_tag=>Tag},Rows,1+First div Per).
 
 window_page(Rows,Per,Requested) ->
     Pages = max(1,(length(Rows)+Per-1) div Per),
@@ -183,30 +195,33 @@ draw_page(#{body:=Body,per:=Per,meta:=Meta,empty:=Empty,window_rows:=Old,
     set(Num,[{show,Pages>1},{label,bin(io_lib:format("  ~B / ~B  ",[Page,Pages]))}]),
     %% Retain the pressed widget when only a title changes. Never bind a
     %% different XID to a button that might still be under a mouse press.
-    Shape = maps:with([columns,rows],Layout),
+    Shape = maps:with([columns,rows,grouped],Layout),
     Same = [I || #{item:=#{id:=I}} <- Old] =:= [I || #{id:=I} <- Visible],
-    {NewGrid,Refs} = case Same andalso maps:get(shape,P,none) =:= Shape of
+    {NewGrid,Refs,Previous} = case Same andalso maps:get(shape,P,none) =:= Shape of
         true ->
-            {Grid,lists:zipwith(fun(R,I) -> paint_window(R,I,Layout) end,Old,Visible)};
+            {Grid,lists:zipwith(fun(R,I) -> paint_window(R,I,Layout) end,Old,Visible),
+             maps:get(divider,P,none)};
         false ->
             case Grid of
-                none -> [gtkgs:destroy(Ref) || #{row:=Ref} <- Old];
+                none -> [gtkgs:destroy(Ref) || #{row:=R,divider:=D} <- Old,Ref <- [R,D],Ref =/= none];
                 Box -> gtkgs:destroy(Box)
             end,
             {Root,Parents} = erm_window_layout:containers(Body,Layout),
-            {Root,[window_row(B,I,Layout) || {B,I} <- lists:zip(Parents,Visible,trim)]}
+            {Root,[window_row(B,I,Layout) || {B,I} <- lists:zip(Parents,Visible,trim)],none}
     end,
-    P#{window_rows=>Refs,entries=>Rows,win_page=>Page,grid=>NewGrid,shape=>Shape}.
+    Divider = erm_window_layout:show_divider(Visible,Refs,Previous),
+    P#{window_rows=>Refs,entries=>Rows,win_page=>Page,grid=>NewGrid,shape=>Shape,divider=>Divider}.
 
 window_row(Body,#{id:=Id}=Item,Layout) ->
     {Class,Name,Info} = Fields = window_fields(Item,Layout),
+    Divider = erm_window_layout:divider(Body,Layout),
     Row = row(Body,Class),
     Action = {jump,Id},
     Title = widget(button,Row,[{class,"ep_name"},{data,Action}|Name]),
     widget(button,Row,[{class,"ep_gap"},{hexpand,true},{data,Action},
                        {accessible_label,"Activate window"}]),
     Detail = widget(button,Row,[{class,"ep_detail"},{data,Action}|Info]),
-    #{row=>Row,name=>Title,detail=>Detail,item=>Item,fields=>Fields}.
+    #{row=>Row,divider=>Divider,name=>Title,detail=>Detail,item=>Item,fields=>Fields}.
 
 paint_window(#{row:=Row,name:=Title,detail:=Detail,fields:={Before,OldName,OldInfo}}=R,Item,Layout) ->
     {Class,Name,Info} = Fields = window_fields(Item,Layout),

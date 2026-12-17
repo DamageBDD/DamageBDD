@@ -65,6 +65,18 @@ wait "$menu_pid"
 test "$(cat "$HOME/selected")" = 1
 wait_for hc compare clients.focus.title = Beta
 
+# The provider can have another tag first. Arrow keys skip the separator
+# and Return still selects the original provider index.
+printf '%s\0meta\037\037detail\037Editor\037tag\037%s\n' \
+    Remote 2 Local 1 Another 1 > "$HOME/windows"
+"$HLWM_BIN/erm-menu" windows < "$HOME/windows" > "$HOME/selected" &
+menu_pid=$!
+wait_for hc compare clients.focus.class = erm_menu
+xdotool key --delay 55 Down Down Return
+wait "$menu_pid"
+test "$(cat "$HOME/selected")" = 0
+wait_for hc compare clients.focus.title = Beta
+
 "$HLWM_BIN/erm-menu" start
 wait_for ready
 owner=$(hc get_attr my_erm_menu)

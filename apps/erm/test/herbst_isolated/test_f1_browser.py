@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check ERM's F1 binding and browser routing without a desktop session."""
+"""Check ERM's tag-only F1 shortcut without a desktop session."""
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import os
@@ -18,7 +18,7 @@ loader.exec_module(index)
 
 
 class BrowserShortcutTests(unittest.TestCase):
-    def test_registered_binding_invokes_browser_lookup_on_desktop_and_touch(self):
+    def test_f1_uses_tag_on_desktop_and_touch(self):
         script = r'''
             hc() { if [[ $1 == keybind && $2 == F1 ]]; then printf '%s\0' "$@"; fi; }
             exists() { return 1; }
@@ -31,7 +31,7 @@ class BrowserShortcutTests(unittest.TestCase):
                 result = subprocess.run(['bash', '-c', script, 'f1-test', str(ASSETS)],
                                         env=env, check=True, capture_output=True, text=True)
                 self.assertEqual(result.stdout.split('\0')[:-1],
-                                 ['keybind', 'F1', 'spawn', str(INDEX), 'focus-browser', fallback])
+                                 ['keybind', 'F1', 'use', fallback])
 
     def test_primary_monitor_matches_geometry_and_falls_back_to_zero(self):
         monitors = ('0: 1920x1080+0+0 with tag "2" [FOCUS]\n'
@@ -51,53 +51,17 @@ class BrowserShortcutTests(unittest.TestCase):
                 }), patch.object(index, 'hc', return_value=layout):
                     self.assertEqual(index.primary_monitor(), expected)
 
-    def choose(self, windows, *, current='', visible='work', fallback='2', after_close=None):
-        states = [{'windows': windows, 'current': current}]
-        if after_close is not None:
-            states.append({'windows': after_close, 'current': ''})
-        def attr(*args):
-            return visible if args == ('get_attr', 'monitors.1.tag') else ''
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(index, 'runtime_dir', return_value=Path(tmp)), \
-                patch.object(index, 'primary_monitor', return_value='1'), \
-                patch.object(index, 'hc', side_effect=attr), \
-                patch.object(index, 'snapshot', side_effect=states) as snapshot, \
-                patch.object(index, 'show_tag_on_monitor') as show:
-            if after_close is not None:
-                show.side_effect = [RuntimeError('client closed'), None]
-            index.focus_browser(fallback)
-        self.assertEqual(snapshot.call_count, len(states))
-        self.assertEqual(show.call_count, len(states))
-        return show.call_args.args
-
-    def test_hidden_browser_found_without_tab_extension(self):
-        windows = [
-            {'id': '0x21', 'class': 'Zenity', 'tag': 'work', 'rank': 9},
-            {'id': '0x32', 'class': 'Floorp', 'tag': 'personal web', 'rank': 3},
-        ]
-        self.assertEqual(self.choose(windows, current='0x21'), ('1', '2', '0x32'))
-
-    def test_prefers_visible_primary_browser_then_browser_tag_then_mru(self):
-        windows = [
-            {'id': '0x1', 'class': 'Firefox', 'tag': 'work', 'rank': 1},
-            {'id': '0x2', 'class': 'Chromium', 'tag': '2', 'rank': 2},
-            {'id': '0x3', 'class': 'Brave-browser', 'tag': 'misc', 'rank': 3},
-            {'id': '0x4', 'class': 'Vivaldi', 'tag': 'dev', 'rank': 4},
-        ]
-        self.assertEqual(self.choose(windows)[2], '0x1')
-        self.assertEqual(self.choose(windows[1:])[2], '0x2')
-        self.assertEqual(self.choose(windows[2:])[2], '0x4')
-
-    def test_nonbrowser_dialog_leaves_touch_shortcut_as_web_tag(self):
-        windows = [{'id': '0xa', 'class': 'Zenity', 'title': 'Firefox',
-                    'tag': 'files', 'rank': 10}]
-        result = self.choose(windows, current='0xa', fallback='web')
-        self.assertEqual(result, ('1', 'web', None))
-
-    def test_closed_browser_is_replaced_from_fresh_window_list(self):
-        closed = {'id': '0x1', 'class': 'Chromium', 'tag': 'work', 'rank': 3}
-        other = {'id': '0x2', 'class': 'Floorp', 'tag': 'reading', 'rank': 2}
-        self.assertEqual(self.choose([closed, other], after_close=[other]), ('1', '2', '0x2'))
+    def test_legacy_binding_uses_only_the_tag(self):
+        for tag in ('2', 'web'):
+            with self.subTest(tag=tag), patch.object(index, 'primary_monitor', return_value='1'), \
+                    patch.object(index, 'snapshot') as snapshot, patch.object(index, 'hc') as wm:
+                self.assertEqual(index.focus_browser(tag), 0)
+                snapshot.assert_not_called()
+                wm.assert_called_once()
+                args = wm.call_args.args
+                self.assertEqual(args[args.index('focus_monitor')+1], '1')
+                self.assertEqual(args[args.index('use')+1], tag)
+                self.assertNotIn('jumpto', args)
 
     def test_visible_tag_swap_uses_live_client_tag_and_restores_native_setting(self):
         with patch.object(index, 'hc') as wm:

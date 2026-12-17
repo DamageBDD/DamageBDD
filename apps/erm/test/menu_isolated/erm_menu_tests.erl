@@ -72,6 +72,27 @@ title_first_test() ->
     ?assertEqual({ok,<<"0">>},selection(query(S,<<"editor work term1">>))),
     ?assertEqual({ok,<<"1">>},selection(query(S,<<"firefox web keyword example.org">>))).
 
+current_tag_first_test() ->
+    Tag = <<"dev  [東京]"/utf8>>,
+    Text = iolist_to_binary([["Report",0,"meta",31,Key,31,"detail",31,"Editor",31,"tag",31,T,"\n"]
+                             || {Key,T} <- [{"plan","web"},{"notes",Tag},{"notes","web"},{"plan",Tag}]]),
+    Rows = erm_menu:parse("windows",Text),
+    Grouped = erm_window_layout:group(Tag,Rows),
+    ?assertEqual([<<"1">>,<<"3">>,<<"0">>,<<"2">>],[V || #{value:=V} <- Grouped]),
+    Boundary = fun(S) -> erm_window_layout:boundary([I || {_,_,I} <- page(S)]) end,
+    S = new(Grouped,6,false),
+    ?assertEqual({1,4,4},info(S)),
+    ?assertEqual(3,Boundary(S)),
+    ?assertEqual({ok,<<"0">>},selection(move(move(S,next),next))),
+    Filtered = query(S,<<"plan">>),
+    ?assertEqual(2,Boundary(Filtered)),
+    ?assertEqual({ok,<<"3">>},selection(Filtered)),
+    ?assertEqual({ok,<<"0">>},selection(move(Filtered,next))),
+    ?assertEqual(none,Boundary(query(S,<<"missing">>))),
+    First = new(Grouped,2,false),
+    ?assertEqual(none,Boundary(First)),
+    ?assertEqual(none,Boundary(move(First,page_down))).
+
 accept_before_paint_test() ->
     {V,M} = fixture(),
     self() ! {gtkgs,input,keypress,query,['Return',<<"second">>]},

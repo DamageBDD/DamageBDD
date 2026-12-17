@@ -286,30 +286,11 @@ def show_tag_on_monitor(monitor, fallback_tag, window_id=None):
     hc(*command)
 
 
-def focus_browser(fallback_tag):
-    monitor = primary_monitor()
-    visible_tag = hc("get_attr", f"monitors.{monitor}.tag").rstrip("\n")
-    try:
-        state = read_json(runtime_dir() / "windows.json")
-    except (OSError, RuntimeError):
-        state = None
-    for attempt in range(2):
-        # Use the cache for focus history only. The daemon can be stopped or
-        # a browser can have opened, closed or moved since its last hook.
-        state = snapshot(state)
-        browsers = (w for w in state["windows"] if browser_class(w["class"], "firefox")
-                    or browser_class(w["class"], "chromium"))
-        browser = max(browsers, default=None, key=lambda w: (
-            w["tag"] == visible_tag, w["tag"] == fallback_tag,
-            w["id"] == state["current"], w["rank"]))
-        wid = browser["id"] if browser else None
-        try:
-            show_tag_on_monitor(monitor, fallback_tag, wid)
-            return 0
-        except RuntimeError as error:
-            if attempt or not wid or hc("try", "get_attr", f"clients.{wid}.winid").strip():
-                target = f"browser window {wid}" if wid else f"fallback tag {fallback_tag!r}"
-                raise RuntimeError(f"Could not show {target} on monitor {monitor}. Check monitor tag locks.") from error
+def focus_browser(tag):
+    # Compatibility for pre-existing local F1 bindings. A tag remembers
+    # its own selected client, including the last selected non-browser.
+    show_tag_on_monitor(primary_monitor(), tag)
+    return 0
 
 
 def match_browser_window(tab, browser, windows):
@@ -372,7 +353,7 @@ def restore_terminal_tags(primary_monitor, primary_tag, secondary_monitor, secon
     if any(m not in visible for m, _ in roles):
         raise RuntimeError("Terminal monitor disappeared during reload")
     # On ordinary reloads repair visible tags that have traded monitors.
-    # Leave hidden terminals available on F11/F12 while e.g. F1 shows a browser.
+    # Leave hidden terminals available on F11/F12 while e.g. F1 shows the web workspace.
     moves = [(m, tag) for m, tag in roles
              if visible[m] != tag and (changed or tag in visible.values())]
     if moves:
@@ -401,6 +382,7 @@ def entries_for(state, sessions, browser_only=False):
             app = clean(TERMINAL_ROLE_LABELS.get(terminal_workspace(w), w["class"]), 150)
             title = clean(w["title"], 1500)
             entries.append({"kind": "window", "id": w["id"],
+                            "tag": w["tag"],
                             "label": title if title.strip() else "Untitled",
                             "detail": f'{app}  [{clean(w["tag"], 100)}]',
                             "meta": clean(w["class"], 150) if app != w["class"] else "",
@@ -439,6 +421,9 @@ def menu_rows(entries):
         row += "\x1fdetail\x1f" + clean(entry["detail"], 1500)
         if entry["kind"] == "tab":
             row += "\x1fkind\x1ftab"
+        else:
+            # A tag may contain brackets or spaces. Keep it separate from the label.
+            row += "\x1ftag\x1f" + clean(entry["tag"])
         if entry.get("urgent"):
             row += "\x1furgent\x1ftrue"
         rows.append(row + "\n")
@@ -514,8 +499,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("daemon", help="Refresh the runtime cache from HLWM hooks")
-    focus = commands.add_parser("focus-browser", help="Show a browser's tag on the primary monitor")
-    focus.add_argument("fallback_tag")
+    focus = commands.add_parser("focus-browser", help="Show the web workspace on the primary monitor")
+    focus.add_argument("tag")
     term = commands.add_parser("focus-terminal-tag", help="Show a workspace on its role's monitor")
     term.add_argument("role", choices=("primary", "secondary"))
     term.add_argument("tag")
@@ -534,7 +519,7 @@ def main():
     if args.command == "daemon":
         return daemon()
     if args.command == "focus-browser":
-        return focus_browser(args.fallback_tag)
+        return focus_browser(args.tag)
     if args.command == "focus-terminal-tag":
         return focus_terminal_tag(args.role, args.tag, args.winid)
     if args.command == "restore-terminal-tags":

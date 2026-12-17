@@ -129,6 +129,21 @@ window_pages_test() ->
     ?assertEqual({3,3,[21,22,23,24]},Page(Rows,10,3)),
     ?assertEqual({1,1,[1,2]},Page([1,2],10,3)).
 
+window_groups_test() ->
+    Here = <<"dev  [2]">>,
+    ?assertEqual(Here,?V:current_tag([{$%,<<"web">>},{$+,Here}])),
+    ?assertEqual(Here,?V:current_tag([{$#,Here},{$-,<<"web">>}])),
+    A = #{title=><<"Report">>,app=><<"Editor">>,tag=><<"web">>},
+    B = A#{tag=>Here},
+    ?assertEqual([A,B],erm_window_layout:group(undefined,[A,B])),
+    ?assertEqual([A],erm_window_layout:group(Here,[A])),
+    ?assertEqual([B],erm_window_layout:group(Here,[B])),
+    Mixed = erm_window_layout:group(Here,[A,B]),
+    ?assertEqual([B#{on_tag=>true},A],Mixed),
+    #{height:=H} = erm_window_layout:plan(panel,{840,720},[A,B]),
+    #{height:=WithLine} = erm_window_layout:plan(panel,{840,720},Mixed),
+    ?assertEqual(H+11,WithLine).
+
 window_layout_test() ->
     Title = binary:copy(<<"Quarterly reports ">>,5),
     Row = #{title=>Title,app=><<"Editor">>,tag=><<"dev">>},

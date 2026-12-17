@@ -250,6 +250,7 @@ line(Mode,Text,Id) when Mode=:="windows"; Mode=:="tabs" ->
     end,
     IsTab = Mode =:= "tabs" orelse maps:get(<<"kind">>,Fields,undefined) =:= <<"tab">>,
     #{label=>Name,detail=>Detail,keywords=>maps:get(<<"meta">>,Fields,<<>>),
+      tag=>maps:get(<<"tag">>,Fields,undefined),
       urgent=>maps:get(<<"urgent">>,Fields,undefined) =:= <<"true">>,value=>Id,
       icon=>case IsTab of true -> <<"web-browser-symbolic">>; false -> <<"focus-windows-symbolic">> end}.
 

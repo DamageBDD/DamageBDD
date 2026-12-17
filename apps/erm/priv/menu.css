@@ -44,6 +44,7 @@ window.erm_menu {
 }
 .erm_menu .em_input placeholder { color: #9babb9; }
 .erm_menu .em_results { margin: 12px 0; }
+.erm_menu .ew_divider { min-height: 1px; margin: 5px 2px; background: #557684; }
 .erm_menu .em_row {
   min-height: 43px;
   margin: 2px 0;

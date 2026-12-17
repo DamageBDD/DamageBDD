@@ -1,7 +1,45 @@
 %% Window lists share a monitor budget, in pixels. The caller already has
 %% the local monitor bounds and has deducted the panel or floating margins.
 -module(erm_window_layout).
--export([plan/3, fields/2, containers/2]).
+-export([plan/3, preferred_height/2, fields/2, containers/2, group/2, divider/2, show_divider/3]).
+-ifdef(TEST).
+-export([boundary/1]).
+-endif.
+
+%% Partition the original rows, retaining their XIDs or provider indices.
+%% Only mark a mixed list. A tag with no windows needs no leading rule.
+group(Tag,Items) when is_binary(Tag), Tag =/= <<>> ->
+    case lists:partition(fun(#{tag:=T}) -> T =:= Tag; (_) -> false end,Items) of
+        {[],_} -> Items;
+        {_,[]} -> Items;
+        {Here,Rest} -> [I#{on_tag=>true} || I <- Here] ++ Rest
+    end;
+group(_,Items) -> Items.
+
+%% The divider belongs to the view. It never consumes a result, a keyboard
+%% stop or a page slot. Locate it again after filtering or turning a page.
+boundary(Items) -> boundary(Items,1).
+boundary([#{on_tag:=true}|Rest],N) -> boundary(Rest,N+1);
+boundary([_|_],N) when N > 1 -> N;
+boundary(_,_) -> none.
+
+divider(Parent,#{grouped:=true}) ->
+    {gtkgs_ref,_,_} = Ref = gtkgs:create(frame,Parent,[{class,"ew_divider"},{show,false}]),
+    Ref;
+divider(_,_) -> none.
+
+show_divider(Items,Slots,Old) ->
+    New = case boundary(Items) of
+        none -> none;
+        N -> maps:get(divider,lists:nth(N,Slots))
+    end,
+    case New =:= Old of
+        true -> ok;
+        false ->
+            case Old of none -> ok; _ -> ok = gtkgs:config(Old,{show,false}) end,
+            case New of none -> ok; _ -> ok = gtkgs:config(New,{show,true}) end
+    end,
+    New.
 
 %% Fixed header/footer, row pitch, horizontal padding and icon, title scale,
 %% extra line height, preferred single-column width. Match the GTKGS styles.
@@ -10,7 +48,23 @@ metrics(compact) -> {175,38,120,100,20,760};
 metrics(desktop) -> {175,47,120,100,20,760};
 metrics(touch)   -> {210,60,136,130,25,840}.
 
-plan(Style,{AvailableW,AvailableH},Items) ->
+%% One hairline and five pixels of breathing room on either side.
+divider_height([#{on_tag:=true}|_]) -> 11;
+divider_height(_) -> 0.
+
+preferred_height(Style,Items) ->
+    {Chrome,Pitch,_,_,_,_} = metrics(Style),
+    Chrome + length(Items)*Pitch + divider_height(Items).
+
+plan(Style,{W,H},Items) ->
+    Gap = divider_height(Items),
+    Layout = fit_area(Style,{W,H-Gap},Items),
+    case Gap of
+        0 -> Layout;
+        _ -> Layout#{height=>min(max(1,H),maps:get(height,Layout)+Gap),grouped=>true}
+    end.
+
+fit_area(Style,{AvailableW,AvailableH},Items) ->
     {Chrome,Pitch,Insets,Scale,_,_} = metrics(Style),
     W = max(1,AvailableW),
     H = max(1,AvailableH),

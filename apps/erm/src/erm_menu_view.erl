@@ -4,8 +4,12 @@
 -export([open/3, render/2, show/1, close/1, layout/3]).
 -import(erm_menu_model, [page/1,info/1]).
 
-open(Items, Opts, Instance) ->
-    {W,H} = monitor_size(Instance),
+open(Input, Opts, Instance) ->
+    {W,H,Tag} = monitor(Instance),
+    Items = case Opts of
+        #{layout:=windows} -> erm_window_layout:group(Tag,Input);
+        _ -> Input
+    end,
     #{width:=Width,height:=Height,style:=Style,per:=Per} = Layout = plan(W,H,Opts,Items),
     Model = erm_menu_model:new(Items,Per,maps:get(rank,Opts,true)),
     {ok,Css} = file:read_file(filename:join(priv(),"menu.css")),
@@ -58,23 +62,27 @@ priv() ->
 %% Install the placement rule before GTK maps the window. Appending a
 %% one-shot rule for this exact instance works even with stale WM rules.
 %% Reuse the geometry request so there is no extra process on startup.
-monitor_size(Instance) ->
-    Args = ["chain",",","rule","once","maxage=5","instance=" ++ binary_to_list(Instance),
-            "manage=on","floating=on","floatplacement=center","focus=on",",","monitor_rect"],
-    case erm_menu_exec:run("herbstclient",Args,500,128) of
+monitor(Instance) ->
+    Args = ["-n","chain",",","rule","once","maxage=5","instance=" ++ binary_to_list(Instance),
+            "manage=on","floating=on","floatplacement=center","focus=on",",","monitor_rect",
+            ",","echo","|",",","get_attr","monitors.focus.tag"],
+    case erm_menu_exec:run("herbstclient",Args,500,65536) of
         {ok,Output} ->
             try
-                [_,_,W,H] = string:lexemes(binary_to_list(Output)," \t\r\n"),
-                {list_to_integer(W),list_to_integer(H)}
-            catch _:_ -> {1024,768} end;
-        _ -> {1024,768}
+                %% Split just once. The tag may itself contain the delimiter.
+                [Rect,Tag] = binary:split(Output,<<"|\n">>),
+                [_,_,W,H] = string:lexemes(binary_to_list(Rect)," \t\r\n"),
+                {list_to_integer(W),list_to_integer(H),Tag}
+            catch _:_ -> {1024,768,undefined} end;
+        _ -> {1024,768,undefined}
     end.
 
 plan(W,H,#{layout:=windows}=Opts,Items) ->
     {_,_,Style} = layout(W,H,maps:get(touch,Opts,false)),
+    Preferred = erm_window_layout:preferred_height(desktop,Items),
     {Mode,Border,Css} = case Style of
         "em_touch" -> {touch,40,Style};
-        _ when length(Items)*47+175 > H-24 -> {compact,32,"em_desktop em_dense"};
+        _ when Preferred > H-24 -> {compact,32,"em_desktop em_dense"};
         _ -> {desktop,32,Style}
     end,
     Plan = erm_window_layout:plan(Mode,{W-Border,H-24},Items),
@@ -101,10 +109,11 @@ set(R,Opts) -> ok = gtkgs:config(R,Opts).
 %% Supply the final content at creation. There is no blank first paint
 %% or second pass through the renderer to populate a newly opened page.
 slot(P,Size,Layout,R) ->
+    Divider = erm_window_layout:divider(P,Layout),
     Row = box(P,horizontal,row_class(R)),
     Children = [{K,widget(button,Row,[{class,C}|Props])}
                 || {K,C,Props} <- fields(R,Size,Layout)],
-    #{row=>Row,children=>maps:from_list(Children),icon_size=>Size,last=>R}.
+    #{row=>Row,divider=>Divider,children=>maps:from_list(Children),icon_size=>Size,last=>R}.
 
 fields({Id,_,#{label:=Text,detail:=Meta}=Item},Size,#{width:=Width}=Layout) ->
     Action = {data,{choose,Id}},
@@ -154,7 +163,8 @@ render(#{slots:=Slots,count:=Count,empty:=Empty,accept:=Btn}=View, Model) ->
             end
     end,
     Padded = Page ++ lists:duplicate(length(Slots)-length(Page),none),
-    View#{slots=>lists:zipwith(fun(S,R) -> paint(S,R,View) end,Slots,Padded),info=>Info}.
+    Divider = erm_window_layout:show_divider([I || {_,_,I} <- Page],Slots,maps:get(divider,View,none)),
+    View#{slots=>lists:zipwith(fun(S,R) -> paint(S,R,View) end,Slots,Padded),info=>Info,divider=>Divider}.
 
 paint(#{last:=R} = Slot,R,_) -> Slot;
 paint(#{row:=Row} = Slot,none,_) ->

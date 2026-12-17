@@ -338,7 +338,7 @@ windows([RawId, Class, Instance, Tag, Name | Tail], Focus, Acc) ->
                 false ->
                     Label = case title(Name) of <<>> -> <<"Untitled">>; T -> T end,
                     Window = #{id => Id, title => Label, app => App,
-                               tag => title(Tag), focused => Id =:= Focus},
+                               tag => Tag, focused => Id =:= Focus},
                     windows(Tail, Focus, [Window | Acc])
             end;
         nomatch -> error

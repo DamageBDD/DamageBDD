@@ -11,8 +11,9 @@ else
     TERM2_TAG="3"
 fi
 
-# Original-style monitor/tag hotkeys, made safe for single-monitor devices.
-hc keybind F1  spawn "$HLWM_BIN/window-index" focus-browser "$F1_TAG"
+# Let HLWM restore the tag's selection. 70-monitors adds primary display
+# routing on multi-monitor desktops once the RandR layout is known.
+hc keybind F1 use "$F1_TAG"
 hc keybind F11 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" secondary "$F11_TAG" term0
 hc keybind F12 spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/focus-term.sh" primary "$F12_TAG" term1
 

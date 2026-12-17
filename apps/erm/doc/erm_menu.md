@@ -5,6 +5,12 @@ clipboard history and session actions. The Erlang model ranks matches and maps
 every visible row to its original value. Window and tab rows show the title
 first, followed by the app and workspace. Search also matches tab URLs.
 Duplicate titles remain independent.
+
+The window picker lists windows on the current tag first, then windows on
+other tags, followed by browser tabs. The panel uses the tag on the monitor
+under the pointer. A divider appears when a page shows both groups. It moves
+with search results and takes no keyboard stop. Each window appears once.
+
 The [HLWM controls](../priv/herbstluftwm/README.erm.md#erm-picker) work without
 Rofi, dmenu or the passmenu executable.
 

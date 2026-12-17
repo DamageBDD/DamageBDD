@@ -239,8 +239,7 @@ desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,
     case Old=:=New of
         true ->
             Updated = lists:zipwith(fun erm_panel_view:update/2,Bars,Ds),
-            Windows = maps:get(windows,hd(Ds),[]),
-            P = erm_panel_flyout:windows(maps:get(popup,S),Windows),
+            P = erm_panel_flyout:windows(maps:get(popup,S),Ds),
             S#{bars=>Updated,popup=>P};
         false ->
             Reset = teardown(S),

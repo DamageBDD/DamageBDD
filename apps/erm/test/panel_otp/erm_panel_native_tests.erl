@@ -34,6 +34,7 @@ smoke(Path) ->
         Right = Other#{focused=>true,title=><<"Terminal">>,tags=>[{$-,<<"1">>},{$#,<<"2">>}]},
         [erm_panel ! {panel_desktop,Ds} || _ <- lists:seq(1,4), Ds <- [[Left,Right],[D,Other]]],
         ?assertEqual(Refs,tag_refs()),
+        monitor_groups(D,Other),
         tag_switches(D#{rect=>{0,0,W,H}}),
         window_list(D#{rect=>{0,0,W,H}}),
         erm_panel ! {panel_desktop,[D#{rect=>{0,0,W,H},title=>binary:copy(<<"m">>,250),
@@ -137,6 +138,28 @@ tag_switches(D) ->
             ?assertEqual({use,0,<<"dev">>},gtkgs:read(First,data)),
             ?assertMatch(#{label:=<<"dev">>,tooltip:=<<"Workspace dev">>},gtkgs:read(First,options))
     end.
+
+monitor_groups(Left,Right) ->
+    Rows = [#{id=>Id,title=><<"Report">>,app=><<"Editor">>,tag=>T,focused=>Id=:=<<"0x1">>}
+            || {Id,T} <- [{<<"0x1">>,<<"1">>},{<<"0x2">>,<<"2">>},{<<"0x3">>,<<"1">>}]],
+    erm_panel ! {panel_desktop,[Left#{windows=>Rows},Right#{windows=>Rows}]},
+    erm_panel ! {gtkgs,0,click,{open,1,windows},[]},
+    Check = fun(Ids,N) ->
+        #{popup:=#{window_rows:=Widgets,divider:=Line}} = sys:get_state(erm_panel),
+        ?assertEqual([{jump,Id} || Id <- Ids],[gtkgs:read(B,data) || #{name:=B} <- Widgets]),
+        ?assertEqual(Line,maps:get(divider,lists:nth(N,Widgets))),
+        ?assertMatch(#{shown:=true},gtkgs:read(Line,options))
+    end,
+    Check([<<"0x2">>,<<"0x1">>,<<"0x3">>],2),
+    L = Left#{tags=>[{$-,<<"1">>},{$#,<<"2">>}]},
+    R = Right#{tags=>[{$+,<<"1">>},{$%,<<"2">>}]},
+    erm_panel ! {panel_desktop,[L#{windows=>Rows},R#{windows=>Rows}]},
+    Check([<<"0x1">>,<<"0x3">>,<<"0x2">>],3),
+    One = [hd(Rows)],
+    erm_panel ! {panel_desktop,[L#{windows=>One},R#{windows=>One}]},
+    #{popup:=#{divider:=none}} = sys:get_state(erm_panel),
+    erm_panel ! {gtkgs,0,click,close,[]},
+    #{overlay:=none} = erm_panel:status().
 
 window_list(#{rect:={_,_,W,H}}=D) ->
     All = [#{id=><<"0x",(integer_to_binary(I,16))/binary>>,

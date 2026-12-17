@@ -41,7 +41,7 @@ run `herbstclient reload`.
 
 The first reload with these roles shows both workspaces. Later reloads
 correct a visible workspace on the wrong monitor and leave hidden tags
-available on their shortcuts. F1 can show a browser on the primary and F12
+available on their shortcuts. F1 shows the web workspace and F12
 returns to dev. With a single monitor both shortcuts use that screen and
 keep the two workspaces on separate tags.
 
@@ -59,12 +59,10 @@ workspace launcher. Reloading the WM reapplies configuration and publishes the
 same token without recreating workspaces. The existing Python window index and browser bridge supply the window
 and tab snapshot. ERM renders the picker in GTKGS.
 
-F1 shows a browser's current tag on the RandR primary monitor and focuses
-the browser window. With several browsers open, it prefers one on the
-primary monitor's visible tag, then one on the browser shortcut's default
-tag, then the most recently focused browser. If there is no browser, F1
-opens tag `2` on desktop or `web` on touch. If the primary output cannot be
-matched to a WM monitor, F1 uses monitor `0`. A tag already visible on
+F1 switches directly to tag `2` on desktop or `web` on touch. The window
+manager keeps that tag's selected window, including a non-browser window.
+Repeated presses leave the selection in place. On multiple displays, F1
+uses the primary monitor resolved at reload. A tag already visible on
 another monitor swaps onto the primary when both monitors permit it.
 
 The ERM tmux worker publishes `ERM_TMUX_PATH`, `ERM_TMUX_OUTER_SOCKET` and the
@@ -163,7 +161,7 @@ the close button to dismiss a pinned dropdown.
 | Control | Action |
 | --- | --- |
 | ERM | Open applications, clipboard history, passwords, a terminal or session actions. |
-| Window count | See managed windows across all workspaces, with the focused window first. The list expands to fit the monitor, adding columns when needed. Click a row to switch, use the arrows for overflow or open the full picker to search windows and tabs. |
+| Window count | Windows on this monitor's current tag come first. A divider separates them from windows on other tags. Each window appears once. The list expands to fit the monitor, adding columns when needed. Click a row to switch, use the arrows for overflow or open the full picker to search windows and tabs. |
 | Workspace | Select a tag on its monitor. Mint indicates the current tag, blue another monitor and purple an urgent window. Small displays group tags in a menu. |
 | Window title | Hover for the full title. Click to search windows and browser tabs by title, app or workspace. |
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |

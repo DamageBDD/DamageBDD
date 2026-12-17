@@ -23,6 +23,17 @@ if (( MON_COUNT > 1 )) && exists python3; then
     fi
 fi
 
+# Route F1 to the primary without looking up or selecting any client.
+# Restore the user's swap setting even if a monitor's tag is locked.
+if (( MON_COUNT > 1 )); then
+    hc keybind F1 chain \
+        , try focus_monitor "$terminal_primary" \
+        , substitute OLD_SWAP settings.swap_monitors_to_get_tag chain \
+          : set swap_monitors_to_get_tag true \
+          : use "$F1_TAG" \
+          : set swap_monitors_to_get_tag OLD_SWAP
+fi
+
 # Match ERM's stable class (or a legacy terminal's named instance). On a
 # multi-monitor desktop the WM can present a new workspace on its own screen.
 term_tags=("$F11_TAG" "$F12_TAG" "$TERM2_TAG")

@@ -3,7 +3,7 @@
 -module(erm_panel_view).
 -export([style/2, open/3, update/2, metrics/2, clocks/3, tray/4, hit/3,
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
-         bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3]).
+         bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1]).
 -ifdef(TEST).
 -export([layout/1, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1]).
 -endif.
@@ -161,11 +161,16 @@ tag_mode(#{tag_budget:=Budget},Tags) ->
 tag_slots(_,[]) -> {[],[]};
 tag_slots(full,Tags) -> lists:unzip([{N,tag_class(M)} || {M,N} <- Tags]);
 tag_slots(compact,Tags) ->
-    Current = case lists:search(fun({M,_}) -> M =:= $# orelse M =:= $+ end,Tags) of
-        {value,{_,N}} -> clip(N,4);
-        false -> <<"Tags">>
+    Current = case current_tag(Tags) of
+        undefined -> <<"Tags">>;
+        N -> clip(N,4)
     end,
     {[{menu,bin([Current," ▾"])}],["ep_selected"]}.
+
+%% HLWM marks the local tag with + on an unfocused monitor.
+current_tag([]) -> undefined;
+current_tag([{M,N}|_]) when M =:= $#; M =:= $+ -> N;
+current_tag([_|Rest]) -> current_tag(Rest).
 
 tag_classes(Styles) ->
     iolist_to_binary(["ep_tags",[[" ",C,integer_to_list(N)] || {N,C} <- lists:enumerate(Styles)]]).
@@ -409,6 +414,7 @@ base_css() ->
 .ep .ep_sheet button.ep_menu { background-color: #1c2b3c; }
 .ep .ep_sheet button.ep_menu:hover { background-color: #30465f; }
 .ep .ep_win { background: #192737; margin: 2px 0; border-radius: 6px; border-left: 3px solid transparent; }
+.ep .ew_divider { min-height: 1px; margin: 5px 2px; background: #557684; }
 .ep .ep_win.ep_current { background: #19393c; border-left-color: #60e5c4; }
 .ep .ep_win:hover { background: #2b4158; }
 .ep .ep_win button { color: #e3ebfa; padding: 6px 8px; margin: 0; background: transparent; }

@@ -109,7 +109,10 @@ class MenuTests(unittest.TestCase):
                   "class": "Editor — β", "urgent": "true"}
         rows = index.entries_for({"windows": [window]}, [])
         self.assertEqual(index.menu_rows(rows),
-                         "Plan — part 1 — notes\0meta\x1f\x1fdetail\x1fEditor — β  [work]\x1furgent\x1ftrue\n")
+                         "Plan — part 1 — notes\0meta\x1f\x1fdetail\x1fEditor — β  [work]"
+                         "\x1ftag\x1fwork\x1furgent\x1ftrue\n")
+        window.update(tag="dev  [東京]")
+        self.assertIn("\x1ftag\x1fdev  [東京]\x1f", index.menu_rows(index.entries_for({"windows": [window]}, [])))
         window.update(title=" \n", tag="w\x00ork", **{"class": "Test\x1fApp"})
         row = index.entries_for({"windows": [window]}, [])[0]
         self.assertEqual((row["label"], row["detail"]), ("Untitled", "Test App  [w ork]"))
@@ -122,6 +125,7 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(rows[1]["label"], "Notes — β")
         self.assertEqual(rows[1]["detail"], "Firefox  [web · tab]  https://example.org")
         self.assertEqual(rows[1]["wm_id"], "0x1")
+        self.assertNotIn("\x1ftag\x1f", index.menu_rows(rows[1:]))
 
     def test_index_is_bound_to_original_snapshot_even_with_identical_labels(self):
         state = {"windows": [{"id": wid, "class": "Kitty", "title": "Project", "tag": "1"}
