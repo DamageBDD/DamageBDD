@@ -9,7 +9,10 @@
 -endif.
 
 open(Kind,Bar,Pin,S) ->
-    {Title,Size,Content} = spec(Kind,Bar),
+    {Title,Size,Content} = case Kind of
+        kdeconnect -> erm_panel_devices:spec(Bar,maps:get(kdeconnect,S));
+        _ -> spec(Kind,Bar)
+    end,
     Edge = maps:get(edge,maps:get(config,S)),
     Rect = geometry(Bar,Size,Edge),
     Win = erm_panel_view:window(Title,Rect,overlay),
@@ -23,6 +26,7 @@ open(Kind,Bar,Pin,S) ->
     View = case Kind of
         clock -> clock(Sheet,P,S);
         activity -> stats(Sheet,P);
+        kdeconnect -> erm_panel_devices:open(Sheet,P,maps:get(kdeconnect,S));
         windows ->
             %% Retain the anchor, not a stale copy of the desktop or tray.
             Pos = maps:with([rect,anchor],Bar),
@@ -80,7 +84,8 @@ spec(menu,#{width:=W,index:=I}) ->
         true -> [{"System activity",{open,I,activity},true}];
         false -> []
     end,
-    menu("ERM",left,Extra++apps());
+    Devices = [{"KDE Connect",{open,I,kdeconnect},true} || erm_panel_devices:width(W)=:=0],
+    menu("ERM",left,Extra++Devices++apps());
 spec(tags,#{monitor:=#{tags:=Tags,index:=I}}) ->
     menu("Workspaces",left,[{N,{use,I,N},true} || {_,N} <- Tags]);
 spec({sni,Key,Rows},_) ->

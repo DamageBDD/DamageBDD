@@ -59,8 +59,8 @@ for argument do
     esac
 done
 
-# Quick switching acknowledges the X11 keyboard/pointer grab through i3lock.
-# All native ERM packages use this package name on their respective distros.
+# Quick switching requires i3lock and the chooser requires the public portal
+# broker. The desktop supplies its own backend for FileChooser.
 if [ "$package_name" = erm-user ]; then
     case "$target" in
         deb) xprop_package=x11-utils ;;
@@ -69,7 +69,7 @@ if [ "$package_name" = erm-user ]; then
         *) xprop_package= ;;
     esac
     if [ -n "$xprop_package" ]; then
-        for dependency in "$xprop_package" i3lock; do
+        for dependency in "$xprop_package" i3lock xdg-desktop-portal; do
             case "$dependencies" in
                 *" $dependency "*) ;;
                 *) set -- --depends "$dependency" "$@" ;;

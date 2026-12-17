@@ -21,7 +21,10 @@ HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", 
                       "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env", "bin/erm-menu")
 MENU_MODULES = ("erm_menu", "erm_menu_session", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
                 "erm_window_layout", "erm_appmenu", "erm_clipmenu", "erm_passmenu",
+                "erm_panel_kdeconnect", "erm_panel_devices", "erm_panel_file",
                 "erm_panel_sup", "erm_panel_hlwm", "erm_panel_x11", "erm_panel_x11_wire")
+PORTAL_MODULES = ("erm_portal", "erm_portal_backend", "erm_portal_files", "erm_portal_dialog",
+                  "erm_portal_view", "erm_portal_x11", "erm_panel_dbus", "erm_panel_dbus_wire")
 
 
 class LauncherTests(unittest.TestCase):
@@ -150,6 +153,30 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(run("full").stdout.splitlines()[-1], "full")
         (self.root / "erts-1.2.3/bin/erlexec").write_text("#!/bin/sh\nexit 17\n")
         self.assertEqual(run().returncode, 17)
+
+    def test_portal_is_a_fixed_clean_vm_without_a_display_owner(self):
+        p = self.run_launcher("portal", ERL_FLAGS="-name hostile@localhost",
+                              ERL_AFLAGS="-eval hostile", ERL_ZFLAGS="-setcookie shared")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        args = p.stdout.splitlines()
+        self.assertEqual(args[:3], ["unset"] * 3)
+        self.assertEqual(args[3], os.environ["HOME"])
+        self.assertEqual(args[args.index("-boot") + 1], str(self.root / "releases/0.1.0/desktop_clean"))
+        self.assertEqual(args[-5:], ["-noshell", "-noinput", "-s", "erm_portal", "main"])
+        self.assertFalse((self.root / "owner.log").exists())
+        self.assertEqual(self.run_launcher("portal", "-eval").returncode, 64)
+
+    def test_erm_wm_publishes_portal_desktop_once_even_on_reload(self):
+        for desktop, expected in [("", "ERM:herbstluftwm"), ("herbstluftwm", "ERM:herbstluftwm"),
+                                  ("Example:Other", "ERM:Example:Other"), ("ERM", "ERM")]:
+            with self.subTest(desktop=desktop):
+                code = 'exists() { return 1; }; source "$1"; source "$1"; printenv XDG_CURRENT_DESKTOP'
+                result = subprocess.run(["bash", "-c", code, "test",
+                                         str(APP / "priv/herbstluftwm/conf.d/10-environment.sh")],
+                                        capture_output=True, text=True, check=True,
+                                        env=dict(os.environ, XDG_CURRENT_DESKTOP=desktop, PLATFORM="desktop",
+                                                 TOUCH_MODE="0"))
+                self.assertEqual(result.stdout.strip(), expected)
 
     def test_check_needs_no_graphical_runtime_and_creates_no_cookie_home(self):
         p = self.run_launcher("check", XDG_RUNTIME_DIR="")
@@ -280,6 +307,7 @@ class StagingTests(unittest.TestCase):
         self.herbst = self.release / "lib/erm-0.1.0/priv/herbstluftwm"
         shutil.copytree(APP / "priv/herbstluftwm", self.herbst)
         shutil.copy2(APP / "priv/menu.css", self.release / "lib/erm-0.1.0/priv/menu.css")
+        shutil.copy2(APP / "priv/portal.css", self.release / "lib/erm-0.1.0/priv/portal.css")
         shutil.copytree(APP / "priv/shop", self.release / "lib/erm-0.1.0/priv/shop")
         shutil.copytree(APP / "priv/applications", self.release / "lib/erm-0.1.0/priv/applications")
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
@@ -291,7 +319,7 @@ class StagingTests(unittest.TestCase):
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
         for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
                      "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
-                     *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES,
+                     *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *PORTAL_MODULES,
                      "erm_cli", "erm_cli_server", "erm_cli_apps"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
@@ -428,6 +456,10 @@ class StagingTests(unittest.TestCase):
         self.assertIn("kernel", cleaned)
         self.assertTrue(os.access(self.release / "bin/erm-desktop", os.X_OK))
         self.assertTrue((self.release / "share/erm-desktop/erm_session").is_file())
+        for name in ("erm.portal", "erm-portals.conf", "org.freedesktop.impl.portal.desktop.erm.service",
+                     "xdg-desktop-portal-erm.service"):
+            self.assertEqual((self.release / "share/erm-desktop" / name).read_bytes(),
+                             (PACKAGE / name).read_bytes())
         for name in ("erm", "erm-shell", "erm-setup", "erm-login-manager", "erm-session", "erm-session-ready",
                      "erm-session-menu", "erm-menu", "erm-shot"):
             self.assertTrue(os.access(self.release / "bin" / name, os.X_OK), name)
@@ -597,13 +629,19 @@ class StagingTests(unittest.TestCase):
         self.assertIn("mug.svg", p.stderr)
 
     def test_missing_picker_stylesheet_fails_staging(self):
-        (self.release / "lib/erm-0.1.0/priv/menu.css").unlink()
-        result = self.stage()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("menu.css", result.stderr)
+        for name in ("menu.css", "portal.css"):
+            with self.subTest(stylesheet=name):
+                style = self.release / "lib/erm-0.1.0/priv" / name
+                style.unlink()
+                try:
+                    result = self.stage()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(name, result.stderr)
+                finally:
+                    shutil.copy2(APP / "priv" / name, style)
 
-    def test_all_cli_shop_and_menu_modules_must_be_staged(self):
-        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES):
+    def test_all_cli_shop_menu_shot_and_portal_modules_must_be_staged(self):
+        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *PORTAL_MODULES):
             with self.subTest(module=module):
                 beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
                 beam.unlink()

@@ -66,7 +66,7 @@ status() ->
         undefined -> stopped;
         Pid -> gen_server:call(Pid,status)
     end.
-show(Kind) when Kind =:= clock; Kind =:= activity; Kind =:= menu; Kind =:= windows ->
+show(Kind) when Kind =:= kdeconnect; Kind =:= clock; Kind =:= activity; Kind =:= menu; Kind =:= windows ->
     gen_server:cast(?MODULE,{open,Kind}).
 
 start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
@@ -77,6 +77,7 @@ init([]) ->
     monitor(process,gtkgs:server()),
     ok = erm_panel_x11:subscribe(),
     ok = erm_panel_sni:subscribe(),
+    ok = erm_panel_kdeconnect:subscribe(),
     ok = erm_panel_hlwm:subscribe(),
     Opts = config(fun os:getenv/2),
     Db = erm_panel_clock:load(),
@@ -84,6 +85,7 @@ init([]) ->
     self() ! pointer,
     self() ! minute,
     {ok,times(#{config=>Opts,db=>Db,bars=>[],history=>[],items=>[],count=>0,
+                kdeconnect=>erm_panel_kdeconnect:empty(),
                 popup=>none,hover=>none,mask=>0,sampler=>Sampler,
                 xi=>erm_panel_x11:buttons()})}.
 
@@ -155,6 +157,7 @@ handle_call(status,_,#{bars:=Bars,history:=H,items:=Items,count:=N,popup:=P}=S) 
     {reply,#{docks=>[maps:with([index,rect,xid,primary],B) || B <- Bars],
              windows=>case Bars of [Bar|_] -> maps:get(window_count,Bar,0); [] -> 0 end,
              samples=>length(H),status_notifiers=>length(Items),xembed=>N,
+             kdeconnect=>maps:with([state,connected,available],maps:get(kdeconnect,S,#{})),
              painting=>maps:is_key(painter,S),repaint=>maps:get(repaint,S,false),
              overlay=>case P of none -> none; _ -> maps:get(kind,P) end},S};
 handle_call(_,_,S) -> {reply,{error,unsupported},S}.
@@ -164,8 +167,11 @@ handle_cast(_,S) -> {noreply,S}.
 
 handle_info({panel_desktop,Ds},S) -> {noreply,desktop(Ds,S)};
 handle_info({panel_hook,Hook},S) when Hook=:=quit; Hook=:=reload -> {stop,normal,S};
-handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity ->
+handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity; Kind=:=kdeconnect ->
     {noreply,toggle(Kind,focused(S),S)};
+handle_info({panel_kdeconnect,View},#{bars:=Bars,popup:=P}=S) ->
+    Updated = [erm_panel_devices:update(B,View) || B <- Bars],
+    {noreply,S#{kdeconnect=>View,bars=>Updated,popup=>erm_panel_devices:refresh(P,View)}};
 handle_info({panel_items,Items},#{items:=Items}=S) -> {noreply,S};
 handle_info({panel_items,Items},S) -> {noreply,schedule_tray(S#{items=>Items})};
 handle_info({panel_xembed,N},#{count:=N}=S) -> {noreply,S};
@@ -244,7 +250,8 @@ desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,
         false ->
             Reset = teardown(S),
             First = case lists:keymember(Pref,1,New) of true -> Pref; false -> element(1,hd(New)) end,
-            Built = [erm_panel_view:open(D,Config,I=:=First) || #{index:=I}=D <- Ds],
+            Built = [erm_panel_devices:update(erm_panel_view:open(D,Config,I=:=First),
+                                              maps:get(kdeconnect,S)) || #{index:=I}=D <- Ds],
             Ready = tray(Reset#{bars=>Built},0),
             Timed = [erm_panel_view:clocks(B,Local,Pins) || B <- maps:get(bars,Ready)],
             [erm_panel_view:show(B) || B <- Timed],
@@ -278,6 +285,19 @@ click({open,I,Kind},#{bars:=Bars}=S) ->
         _ -> S
     end;
 click(close,S) -> close(S);
+click({device_page,D},#{popup:=P}=S) -> S#{popup=>erm_panel_devices:turn(P,D)};
+click({kdeconnect,refresh},#{popup:=#{kind:=kdeconnect}}=S) ->
+    erm_panel_kdeconnect:action(refresh),S;
+click({kdeconnect,V,{_,Id}=Action},#{popup:=#{kind:=kdeconnect,visible_devices:=Rows},
+                                    kdeconnect:=#{version:=V}}=S) ->
+    case lists:any(fun(#{id:=I}) -> I=:=Id end,Rows) of
+        true ->
+            %% Release X focus before opening the desktop file chooser.
+            Next = case Action of {file,_} -> close(S); _ -> S end,
+            erm_panel_kdeconnect:action(V,Action),
+            Next;
+        false -> S
+    end;
 click({use,I,Name},S) -> erm_panel_hlwm:use(I,Name),close(S);
 click({turn,Delta},#{popup:=P}=S) ->
     S#{popup=>erm_panel_flyout:turn(P,Delta)};
@@ -360,7 +380,8 @@ hover(#{index:=I}=Bar,K,false,X,#{popup:=#{kind:=K,index:=I,pinned:=false}=P}=S)
     S#{popup=>erm_panel_flyout:follow(P,Bar,X),hover=>{over,{I,K}}};
 hover(Bar,Hit,false,X,#{popup:=Popup,hover:=H}=S) ->
     Key = case Hit of
-        K when K=:=menu; K=:=windows; K=:=activity; K=:=clock -> {maps:get(index,Bar),K};
+        K when K=:=menu; K=:=windows; K=:=activity; K=:=clock; K=:=kdeconnect ->
+            {maps:get(index,Bar),K};
         _ -> none
     end,
     case hover_action(Key,Popup,H,erlang:monotonic_time(millisecond)) of

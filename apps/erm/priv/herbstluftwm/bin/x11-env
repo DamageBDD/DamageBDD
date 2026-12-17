@@ -305,6 +305,8 @@ def shell_exports(env):
 
 def fingerprint(env):
     result = {key: env.get(key, '') for key in X_KEYS}
+    # xdg-desktop-portal reads the desktop preference only at startup.
+    result['XDG_CURRENT_DESKTOP'] = env.get('XDG_CURRENT_DESKTOP', '')
     result['DISPLAY'] = canonical_display(result['DISPLAY'])
     try:
         info = Path(env['XAUTHORITY']).stat()

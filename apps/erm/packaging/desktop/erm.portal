@@ -1,0 +1,4 @@
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.erm
+Interfaces=org.freedesktop.impl.portal.FileChooser;
+UseIn=ERM;

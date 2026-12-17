@@ -13,7 +13,7 @@ start_link(Mode) -> supervisor:start_link({local, ?MODULE}, ?MODULE, Mode).
 
 boot() -> start_link(renderer(erm_panel)).
 
-renderer(Role) when Role =:= erm_panel; Role =:= erm_menu ->
+renderer(Role) when Role =:= erm_panel; Role =:= erm_menu; Role =:= erm_portal ->
     %% Only the dedicated, initially undistributed VM may configure its
     %% own loopback C-node connection. Never change a running ERM's cookie.
     nonode@nohost = node(),
@@ -47,6 +47,6 @@ init(Mode) ->
     %% The dock must be torn down before the XEmbed manager or GTK exits.
     Ui = (child(erm_panel))#{significant => true, restart => transient},
     {ok, {Flags, [child(erm_panel_x11)] ++ Renderer ++
-          [child(erm_panel_hlwm), child(erm_panel_sni), Ui]}}.
+          [child(erm_panel_hlwm), child(erm_panel_sni), child(erm_panel_kdeconnect), Ui]}}.
 
 child(M) -> #{id => M, start => {M,start_link,[]}}.

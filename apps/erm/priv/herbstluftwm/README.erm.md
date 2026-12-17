@@ -140,6 +140,7 @@ erm_panel:status().
 erm_panel:show(windows).
 erm_panel:show(clock).
 erm_panel:show(activity).
+erm_panel:show(kdeconnect).
 erm_panel:stop().
 ```
 
@@ -166,12 +167,52 @@ the close button to dismiss a pinned dropdown.
 | Window title | Hover for the full title. Click to search windows and browser tabs by title, app or workspace. |
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |
 | World clock | Hover over the local time or a pinned city. Click or press Super+Ctrl+T to pin the clock and search by city, region, abbreviation or offset, including `UTC+05:30`. Scroll to browse installed time zones. |
+| KDE Connect | Hover for devices or click to pin. The first number counts connected devices and the second counts devices available to pair. |
 | Tray | Click to activate. StatusNotifier actions include right-click menus, middle-click and wheel input when supported. The arrow cycles through crowded pages. |
 
 The two shortcuts follow the configured primary modifier. From a terminal,
 `herbstclient emit_hook erm_panel clock` and `herbstclient emit_hook erm_panel activity`
 toggle the same views. The clock reads local IANA TZif files including aliases
 and seasonal changes. The sun indicates 06:00–17:59 local civil time.
+
+### KDE Connect
+
+The panel uses the logged-in user's `kdeconnectd` over the session bus. The
+bundled WM starts the daemon when installed. Use **Start** in the dropdown
+to request D-Bus activation. A dash means the service is unavailable.
+`KDE 2 · 1` means two reachable paired devices and one reachable unpaired
+device. Offline devices are excluded. On compact docks look for ⇄. Below
+360 pixels use the ERM menu. To open the same view from a terminal, run
+`herbstclient emit_hook erm_panel kdeconnect`.
+
+- **Refresh** asks the daemon to rediscover devices. One worker tracks all
+  monitors, listens for device changes and checks the service every 30 seconds.
+- **Pair** requests pairing. Compare the verification key with the other
+  device before accepting. Use **Manage** (when `kdeconnect-app` is installed)
+  for incoming requests, device settings, plugins and unpairing.
+- **Send clipboard** asks that device's clipboard plugin to send the current
+  clipboard once. ERM never reads the clipboard. Automatic sync remains a
+  separate KDE Connect preference. **Ping** asks the peer to show a ping.
+- **Send file…** opens the desktop portal. Select one readable local file
+  and press **Send**. Cancel sends nothing. The panel cancels an open chooser
+  if it sees the destination disconnect. Both send actions recheck pairing
+  and reachability before submitting the request. ERM never retries a send.
+- A highlighted warning on the badge means an action failed. Hover again
+  to see the reason. A submitted request does not confirm delivery. Check
+  KDE Connect for transfer progress and the receiving device for completion.
+
+Install `kdeconnect` and `xdg-desktop-portal`. The ERM session selects
+[ERM's GTKGS file chooser](../../doc/erm_portal.md) for portal requests.
+Type to filter, move with the arrows and press Enter to send the selected
+file. A mouse click selects a file and **Send** confirms it. Enable the
+clipboard and share plugins on the target device. Both actions work
+independently of the ERM share inbox.
+
+In a shell **in the panel VM**, `erm_panel_kdeconnect:status().` returns
+the cached devices, counts and current service state. Actions are asynchronous.
+Use a device ID from that view in `erm_panel_kdeconnect:action({ping, Id}).`
+The actions also include `refresh`, `{pair, Id}`, `{clipboard, Id}`, `{file, Id}`
+for the chooser and `{file, Id, AbsolutePath}` for an explicit local path.
 
 ### Preferences
 
@@ -187,6 +228,7 @@ ERM_PANEL_ZONES=Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York
 | Variable | Default | Options |
 | --- | --- | --- |
 | `ERM_PANEL` | `auto` | Set `off` to disable auto-start and the panel shortcuts. |
+| `ERM_KDECONNECT_INDICATOR` | `1` | Set `0` to skip launching the additional KDE tray indicator at login. The ERM widget and daemon stay active. |
 | `ERM_PANEL_EDGE` | `top` | `top` or `bottom`. |
 | `ERM_PANEL_HEIGHT` | `38` | 34–80 X root pixels. Surface defaults to 48 and PinePhone to 54. |
 | `ERM_PANEL_ZONES` | Sydney, Kolkata, London, New York | Up to six comma-separated IANA names. Wide bars show the first one or two. An empty value disables pins. |
@@ -218,7 +260,7 @@ apps/erm/test/panel_otp/run.escript
 ```
 
 For XEmbed, D-Bus and native multi-monitor tests, use a private session.
-The tests claim tray selections and bus names. This command runs both
+The tests claim tray selections and bus names including simulated KDE Connect and portal services. This command runs both
 standalone and shared starts on a disposable Xvfb display that rejects
 byte-swapped clients, with a private D-Bus session.
 

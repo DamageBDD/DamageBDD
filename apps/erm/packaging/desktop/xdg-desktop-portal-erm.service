@@ -1,0 +1,10 @@
+[Unit]
+Description=ERM file chooser portal
+PartOf=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.erm
+ExecStart=/opt/erm-user/bin/erm-desktop portal
+UMask=0077
+NoNewPrivileges=true

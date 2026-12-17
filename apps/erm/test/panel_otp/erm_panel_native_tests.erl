@@ -29,6 +29,7 @@ smoke(Path) ->
         #{docks:=[A,B]} = erm_panel:status(),
         ?assertNotEqual(maps:get(primary,A),maps:get(primary,B)),
         ?assertNotEqual(maps:get(xid,A),maps:get(xid,B)),
+        devices(),
         Refs = tag_refs(),
         Left = D#{focused=>false,title=><<>>,tags=>[{$+,<<"1">>},{$%,<<"2">>}]},
         Right = Other#{focused=>true,title=><<"Terminal">>,tags=>[{$-,<<"1">>},{$#,<<"2">>}]},
@@ -115,6 +116,27 @@ tray_updates_keep_buttons(Items) ->
 
 await_tray() ->
     await(fun(_) -> not maps:is_key(tray_pending,sys:get_state(erm_panel)) end).
+
+devices() ->
+    Rows = [#{id=>integer_to_binary(N),name=><<"Phone">>,status=>connected} || N <- lists:seq(1,12)],
+    View = #{state=>ready,connected=>12,available=>0,version=>make_ref(),devices=>Rows},
+    erm_panel ! {panel_kdeconnect,View},
+    #{kdeconnect:=#{connected:=12,available:=0}} = erm_panel:status(),
+    #{bars:=[_,_]=Bars} = sys:get_state(erm_panel),
+    [begin
+        ?assertEqual({open,I,kdeconnect},gtkgs:read(B,data)),
+        ?assertMatch(#{accessible_label:= <<"KDE Connect, 12 connected, 0 available to pair">>},
+                     gtkgs:read(B,options))
+     end || #{device_button:=B,index:=I} <- Bars],
+    ok = erm_panel:show(kdeconnect),
+    #{popup:=#{visible_devices:=[#{id:=<<"1">>}|_],device_per:=Per,win:=Win}} = sys:get_state(erm_panel),
+    erm_panel ! {gtkgs,0,click,{device_page,1},[]},
+    #{popup:=#{device_page:=2,visible_devices:=[#{id:=Next}|_]}} = sys:get_state(erm_panel),
+    ?assertEqual(integer_to_binary(Per+1),Next),
+    erm_panel ! {panel_kdeconnect,erm_panel_kdeconnect:empty()},
+    #{popup:=#{win:=Win,device_page:=1,visible_devices:=[]}} = sys:get_state(erm_panel),
+    erm_panel ! {gtkgs,0,click,close,[]},
+    #{overlay:=none} = erm_panel:status().
 
 tag_refs() ->
     #{bars:=Bars} = sys:get_state(erm_panel),

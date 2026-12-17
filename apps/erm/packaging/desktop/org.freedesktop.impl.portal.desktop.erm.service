@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.erm
+Exec=/opt/erm-user/bin/erm-desktop portal
+SystemdService=xdg-desktop-portal-erm.service

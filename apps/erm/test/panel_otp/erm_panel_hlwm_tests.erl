@@ -85,6 +85,7 @@ framing_test() ->
     ?assertEqual(refresh, erm_panel_hlwm:event(<<"tag_flags">>)),
     {[Hook], <<>>} = erm_panel_hlwm:frames(<<"panel\tclock", 0>>, <<"erm_">>),
     ?assertEqual(clock, erm_panel_hlwm:event(Hook)),
+    ?assertEqual(kdeconnect, erm_panel_hlwm:event(<<"erm_panel\tkdeconnect">>)),
     {[], drop} = erm_panel_hlwm:frames(binary:copy(<<"x">>, 65537), <<>>),
     ?assertEqual({[<<"monitor_removed">>], <<>>},
                  erm_panel_hlwm:frames(<<"quit_panel", 0, "monitor_removed", 0>>, drop)),

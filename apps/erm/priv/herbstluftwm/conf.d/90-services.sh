@@ -34,7 +34,7 @@ elif exists systemctl; then
 fi
 run_once kdeconnectd kdeconnectd
 # pgrep Linux comm names are limited to 15 bytes; use a per-display lock instead.
-if [[ -n $service_state ]] && exists kdeconnect-indicator && exists flock; then
+if [[ ${ERM_KDECONNECT_INDICATOR:-1} == 1 && -n $service_state ]] && exists kdeconnect-indicator && exists flock; then
     (flock -n 9 || exit 0; exec kdeconnect-indicator) \
         9>"$service_state/kdeconnect-indicator.lock" &
 fi

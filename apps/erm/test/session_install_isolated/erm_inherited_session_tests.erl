@@ -34,6 +34,8 @@ inherited_logout() -> with_case("ready", fun(External, XA) ->
     {ok, Sup} = erm_dm_sup:start_link(session_host),
     wait_running(80),
     ?assertMatch(#{xorg_owned := false, xorg_alive := false, wm_alive := true}, erm_dm_session_host:status()),
+    ?assertEqual("ERM:herbstluftwm", os:getenv("XDG_CURRENT_DESKTOP")),
+    ?assertEqual("herbstluftwm", os:getenv("XDG_SESSION_DESKTOP")),
     ?assertEqual(os:getpid(), os:getenv("ERM_SESSION_OWNER_PID")),
     ?assert(length(os:getenv("ERM_SESSION_OWNER_START")) > 0),
     ok = erm_dm_session_host:stop(),

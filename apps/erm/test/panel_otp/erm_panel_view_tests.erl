@@ -88,11 +88,13 @@ hover_regions_test() ->
     ?assertEqual(menu,Hit(400)),
     ?assertEqual(windows,Hit(476)),
     ?assertEqual(bar,Hit(540)),
-    ?assertEqual(bar,Hit(1251)),
-    ?assertEqual(activity,Hit(1252)),
-    ?assertEqual(activity,Hit(1745)),
-    ?assertEqual(clock,Hit(1746)),
-    ?assertEqual(clock,Hit(2041)),
+    ?assertEqual(bar,Hit(1151)),
+    ?assertEqual(activity,Hit(1152)),
+    ?assertEqual(activity,Hit(1645)),
+    ?assertEqual(clock,Hit(1646)),
+    ?assertEqual(clock,Hit(1941)),
+    ?assertEqual(kdeconnect,Hit(1942)),
+    ?assertEqual(kdeconnect,Hit(2041)),
     ?assertEqual(bar,Hit(2042)),
     ?assertEqual({icon,mail},Hit(2068)),
     ?assertEqual(bar,Hit(2094)),
@@ -100,7 +102,9 @@ hover_regions_test() ->
     Small = (?V:layout(360))#{rect=>{0,0,360,40},icons=>[]},
     ?assertEqual(menu,?V:hit(Small,35,12)),
     ?assertEqual(windows,?V:hit(Small,37,12)),
-    ?assertEqual(bar,?V:hit(Small,280,12)),
+    ?assertEqual(bar,?V:hit(Small,227,12)),
+    ?assertEqual(kdeconnect,?V:hit(Small,228,12)),
+    ?assertEqual(kdeconnect,?V:hit(Small,287,12)),
     ?assertEqual(clock,?V:hit(Small,288,12)).
 
 hover_transition_test() ->
@@ -113,7 +117,7 @@ hover_transition_test() ->
     ?assertEqual(none,Step(none,none,Wait,99)),
     ?assertEqual({over,Key},Step(Key,Popup,none,175)),
     [?assertEqual(preview,Step(Other,Popup,Step(Other,Popup,none,20),200))
-      || Other <- [{0,activity},{0,clock},{0,menu},{1,windows}]],
+      || Other <- [{0,kdeconnect},{0,activity},{0,clock},{0,menu},{1,windows}]],
     ?assertEqual(none,Step({0,activity},Popup#{pinned=>true},Wait,250)),
     Leave = Step(none,Popup,none,10),
     ?assertEqual(Leave,Step(none,Popup,Leave,80)),

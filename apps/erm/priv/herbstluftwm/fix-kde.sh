@@ -13,7 +13,6 @@ DEPS=(
   plasma-integration
   polkit-kde-agent
   xdg-desktop-portal
-  xdg-desktop-portal-kde
   #picom
 )
 
@@ -37,9 +36,6 @@ fi
 export QT_QPA_PLATFORMTHEME=qt5ct
 export QT_STYLE_OVERRIDE=kvantum
 export KDE_FULL_SESSION=false
-export XDG_CURRENT_DESKTOP=KDE
-export XDG_SESSION_DESKTOP=KDE
-export GTK_USE_PORTAL=0
 
 ### -------------------------------------------------
 ### 3. Start KDE services safely (idempotent)
@@ -57,9 +53,7 @@ pgrep -x polkit-kde-authentication-agent-1 >/dev/null || \
 # KDE daemon (fonts, icons, cursor, DPI)
 pgrep -x kded5 >/dev/null || kded5 &
 
-# Portals (Qt apps behave better)
-pgrep -x xdg-desktop-portal >/dev/null || /usr/lib/xdg-desktop-portal &
-pgrep -x xdg-desktop-portal-kde >/dev/null || /usr/lib/xdg-desktop-portal-kde &
+# Session D-Bus activates the desktop portals using the ERM preferences.
 
 # Compositor (if you already run one, this won’t duplicate)
 pgrep -x picom >/dev/null || picom &

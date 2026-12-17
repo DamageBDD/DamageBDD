@@ -440,7 +440,13 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(['set_attr', 'my_erm_session_ready', 'login-token-1'], self.commands())
 
+    def setup_terminal_lock(self):
+        self.env['XDG_RUNTIME_DIR'] = str(self.root)
+        for tool in ('flock', 'sha256sum', 'mkdir', 'chmod', 'sleep'):
+            (self.bin / tool).symlink_to(shutil.which(tool))
+
     def test_hotkey_attaches_exact_outer_socket(self):
+        self.setup_terminal_lock()
         endpoint = self.root / 'outer.sock'
         # Only the endpoint's filesystem identity is under test; command IPC
         # is exercised through the recorder below (no real tmux/server needed).
@@ -454,6 +460,7 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         self.assert_managed_attachment('st', endpoint, 'term1')
 
     def test_hotkey_uses_xterm_when_st_is_not_installed(self):
+        self.setup_terminal_lock()
         endpoint = self.root / 'outer.sock'
         os.mknod(endpoint, stat.S_IFSOCK | 0o600)
         self.env['ERM_TMUX_OUTER_SOCKET'] = str(endpoint)
@@ -513,6 +520,18 @@ if name == 'pgrep':
                                 env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_native_device_widget_can_run_without_the_extra_indicator(self):
+        for tool in ('kdeconnectd', 'kdeconnect-indicator'):
+            (self.bin / tool).symlink_to(self.bin / 'clipmenud')
+        (self.bin / 'flock').symlink_to(shutil.which('flock'))
+        self.env['ERM_KDECONNECT_INDICATOR'] = '0'
+        commands = self.service_commands()
+        self.assertIn(['kdeconnectd'], commands)
+        self.assertNotIn(['kdeconnect-indicator'], commands)
+        self.log.unlink()
+        del self.env['ERM_KDECONNECT_INDICATOR']
+        self.assertIn(['kdeconnect-indicator'], self.service_commands())
 
     def test_managed_clipboard_stays_in_login_scope(self):
         commands = self.service_commands()

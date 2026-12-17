@@ -1,6 +1,12 @@
 # X11/portal integration. Desktop keeps GPU rendering enabled.
 export GTK_USE_PORTAL=${GTK_USE_PORTAL:-1}
-export XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-KDE}
+# Route this session through erm-portals.conf and keep the existing desktop
+# names for application visibility and integration with other tools.
+export XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-herbstluftwm}
+case :$XDG_CURRENT_DESKTOP: in
+    *:ERM:*) ;;
+    *) XDG_CURRENT_DESKTOP=ERM:$XDG_CURRENT_DESKTOP ;;
+esac
 export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
 export QT_AUTO_SCREEN_SCALE_FACTOR=1 QT_ENABLE_HIGHDPI_SCALING=1
 case ${ERM_HLWM_SOFTWARE_QT:-$TOUCH_MODE} in

@@ -59,8 +59,9 @@ layout(W) ->
     Net = if W>=1110 -> 136; true -> 0 end,
     Brand = if W>=660 -> 76; true -> 36 end,
     Count = if W>=660 -> 64; true -> 48 end,
-    Budget = W-Clock-Capacity*?SLOT-Pins*148-Cpu-Ram-Net-Brand-Count-44,
-    #{width=>W,clock_width=>Clock,capacity=>Capacity,pins=>Pins,
+    DeviceWidth = erm_panel_devices:width(W),
+    Budget = W-DeviceWidth-Clock-Capacity*?SLOT-Pins*148-Cpu-Ram-Net-Brand-Count-44,
+    #{width=>W,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
       brand_width=>Brand,count_width=>Count,tag_budget=>Budget,
       cpu_width=>Cpu,ram_width=>Ram,net_width=>Net}.
 
@@ -87,12 +88,13 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     Mem = control(Root,I,activity,"","ep_ram",maps:get(ram_width,Layout),"Memory"),
     Net = control(Root,I,activity,"","ep_net",maps:get(net_width,Layout),"Network"),
     Pins = control(Root,I,clock,"","ep_away",0,"World clock"),
+    Device = erm_panel_devices:button(Root,I,maps:get(device_width,Layout)),
     Tray = row(Root,"ep_tray"),
     Clock = control(Root,I,clock,"","ep_clock",maps:get(clock_width,Layout),"Local time and world clock"),
     B = maps:merge(Window,Layout),
     update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,counter=>Counter,
               cpu=>Cpu,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
-              icons=>[],slots=>[],page=>0},D).
+              device_button=>Device,icons=>[],slots=>[],page=>0},D).
 
 %% Preview targets have fixed widths and no native tooltip obscuring the
 %% flyout. Both the GTK layout and the X11 hit test use these same widths.
@@ -334,11 +336,13 @@ page_width(_) -> 0.
 
 control_at(#{brand_width:=Brand,count_width:=Count,cpu_width:=Cpu,
              ram_width:=Ram,net_width:=Net}=Bar,X,Right) ->
-    StatsEnd = Right-maps:get(away_width,Bar,0),
+    Devices = Right-maps:get(device_width,Bar,0),
+    StatsEnd = Devices-maps:get(away_width,Bar,0),
     if
         X < Brand -> menu;
         X < Brand+Count -> windows;
         X >= Right -> bar;  % native tray or page arrow
+        X >= Devices -> kdeconnect;
         X >= StatsEnd -> clock;
         X >= StatsEnd-Cpu-Ram-Net -> activity;
         true -> bar
@@ -387,6 +391,12 @@ base_css() ->
 .ep .ep_tags button:hover { outline: 1px solid #8299ae; outline-offset: -1px; }
 .ep .ep_view scrollbar { opacity: 0; min-height: 0; }
 .ep button.ep_title { color: #afc4d8; font-weight: normal; }
+.ep button.ep_devices { font: bold 12px 'DejaVu Sans'; color: #77e6ce; margin: 4px 0;
+  padding: 0; background-color: #19373e; }
+.ep button.ep_devices:hover { background-color: #29505e; color: white; }
+.ep .ep_peer { padding: 5px 7px; margin-bottom: 4px; background-color: #182638; border-radius: 7px; }
+.ep .ep_peer button.ep_menu { background-color: #263b52; font-size: 12px; }
+.ep .ep_peer button.ep_menu:hover { color: #77e6ce; background-color: #34506e; }
 .ep button.ep_percent { color: #60e5c4; }
 .ep button.ep_ram { color: #c1adff; }
 .ep button.ep_net { color: #89cdff; }

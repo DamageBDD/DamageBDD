@@ -181,6 +181,7 @@ sys.exit(status)
                           "--after-remove", str(self.desktop / "erm-cli-cleanup"),
                           "--depends", "gst-libav", "--depends", "gst-plugins-good",
                           "--depends", "gst-plugins-base",
+                          "--depends", "xdg-desktop-portal",
                           "--depends", "i3lock", "--depends", "xorg-xprop", *args], fpm["argv"])
 
     def test_erm_package_cleanup_hook_is_added_for_all_native_targets(self):
@@ -194,7 +195,7 @@ sys.exit(status)
                 media = (["--depends", "gst-libav", "--depends", "gst-plugins-good",
                           "--depends", "gst-plugins-base"] if target == "pacman" else [])
                 self.assertEqual(["--after-remove", str(self.desktop / "erm-cli-cleanup"),
-                                  *media,
+                                  *media, "--depends", "xdg-desktop-portal",
                                   "--depends", "i3lock", "--depends", xprop, *args],
                                  self.records()[-1]["argv"])
 
@@ -202,6 +203,7 @@ sys.exit(status)
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["-t", "pacman", "-n", "erm-user", "--after-remove", "cleanup",
                 "--depends", "xorg-xprop", "--depends", "i3lock",
+                "--depends", "xdg-desktop-portal >= 1.18",
                 "-d", "gst-plugins-base >= 1.24", "--depends=gst-plugins-good>=1.24",
                 "--depends", "gst-libav=1.24", "payload"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
@@ -212,6 +214,7 @@ sys.exit(status)
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["--output-type=pacman", "--name=erm-user", "--after-remove", "cleanup",
                 "--depends", "xorg-xprop", "--depends", "i3lock",
+                "--depends", "xdg-desktop-portal",
                 "--depends=gst-plugins-base", "-d", "gst-plugins-good", "--", "payload with spaces"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -227,7 +230,7 @@ sys.exit(status)
     def test_existing_locker_and_display_dependencies_are_preserved_once(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["-t", "deb", "-n", "erm-user", "--depends", "i3lock", "--depends=x11-utils",
-                "--after-remove", "cleanup", "payload"]
+                "--depends=xdg-desktop-portal", "--after-remove", "cleanup", "payload"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(args, self.records()[-1]["argv"])
@@ -239,7 +242,8 @@ sys.exit(status)
             args = ["-t", "deb", "-n", "erm-user", *hook, "payload"]
             result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(["--depends", "i3lock", "--depends", "x11-utils", *args], self.records()[-1]["argv"])
+            self.assertEqual(["--depends", "xdg-desktop-portal", "--depends", "i3lock",
+                              "--depends", "x11-utils", *args], self.records()[-1]["argv"])
 
     def test_adapter_preserves_non_arch_commands_and_exit_status(self):
         env = self.env.copy()

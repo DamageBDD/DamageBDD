@@ -248,9 +248,15 @@ install_environment(S) ->
     end,
     Desktop = binary_to_list(maps:get(desktop, S#state.session)),
     Managed = maps:get(managed_autostart, S#state.session, false),
+    %% The host republishes its environment to D-Bus after WM startup. Keep
+    %% the same portal preference as ERM's herbstluftwm autostart.
+    Current = case Managed andalso not lists:member("ERM", string:lexemes(Desktop, ":")) of
+        true -> "ERM:" ++ Desktop;
+        false -> Desktop
+    end,
     Env = [{"DISPLAY", binary_to_list(S#state.display)},
            {"XAUTHORITY", binary_to_list(S#state.xauthority)},
-           {"XDG_SESSION_TYPE", "x11"}, {"XDG_CURRENT_DESKTOP", Desktop},
+           {"XDG_SESSION_TYPE", "x11"}, {"XDG_CURRENT_DESKTOP", Current},
            {"XDG_SESSION_DESKTOP", Desktop}, {"DESKTOP_SESSION", Desktop},
            {"ERM_SESSION_ID", binary_to_list(maps:get(id, S#state.session))},
            {"ERM_MANAGED_SESSION", case Managed of true -> "1"; false -> "0" end},

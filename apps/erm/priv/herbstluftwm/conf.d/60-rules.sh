@@ -26,8 +26,8 @@ hc rule class~'(Onboard|onboard)' floating=on sticky=on focus=off floatplacement
 hc rule class=erm_menu floating=on floatplacement=center focus=on
 hc rule class~'(Rofi|rofi|jgmenu|Jgmenu|Xfce4-appfinder|xfce4-appfinder)' floating=on floatplacement=center focus=on
 
-# KDE portal dialogs.
-hc rule class="xdg-desktop-portal-kde" floating=on floatplacement=center focus=on
+# ERM's file chooser and dialogs from other portal backends.
+hc rule class~'(erm_portal|xdg-desktop-portal-.*)' floating=on floatplacement=center focus=on
 
 # Common app placement.
 if [ "$TOUCH_MODE" = 1 ]; then

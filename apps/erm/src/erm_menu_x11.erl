@@ -1,8 +1,10 @@
 %% Window-local navigation on the existing Erlang X11 transport. GTK's entry
 %% handles editing, IME, Return and Escape. No global keyboard grab or poller.
 -module(erm_menu_x11).
--export([bind/2, event/2]).
+-export([bind/2, event/2, dialog/2, shortcuts/3, shortcut/2]).
 -import(erm_panel_x11_wire, [ask/4, send/4, intern/2]).
+-define(LOCKS,[0,2,16,18]).
+-define(MODIFIERS,(16#ff bxor (2 bor 16))).
 
 bind(C, Instance) ->
     {ok, Id} = erm_panel_x11:find_window(C,Instance),
@@ -31,41 +33,44 @@ dialog(C,Id) ->
     send(C,change_property,0,<<Id:32/native,Motif:32/native,Motif:32/native,
                                32,0:24,5:32/native,2:32/native,0:128>>).
 
-install(#{keycodes := {Min,Max}} = C, Id) ->
+install(C, Id) ->
     dialog(C,Id),
     %% FocusChangeMask, only on the picker's own top level.
     send(C,change_window_attributes,0,<<Id:32/native,2048:32/native,16#200000:32/native>>),
+    shortcuts(C,Id,#{{16#ff52,0} => previous, {16#ff54,0} => next,
+                     {16#ff55,0} => page_up, {16#ff56,0} => page_down,
+                     {16#ff09,0} => next, {16#ff09,1} => previous}).
+
+%% Share passive grabs with the file chooser, which has its own shortcuts
+%% and keeps keyboard focus changes separate from request cancellation.
+shortcuts(#{keycodes := {Min,Max}} = C, Id, Keys) ->
     <<1,Per,_:240,Data/binary>> = ask(C,get_keyboard_mapping,0,<<Min,(Max-Min+1),0:16>>),
-    Keys = #{16#ff52 => previous,16#ff54 => next,16#ff55 => page_up,
-             16#ff56 => page_down,16#ff09 => tab},
-    Bindings = maps:from_list([{Code,Dir} || Code <- lists:seq(Min,Max),
+    Shortcuts = maps:to_list(Keys),
+    Bindings = maps:from_list([{{Code,Mod},Dir} || Code <- lists:seq(Min,Max),
         <<Sym:32/native>> <- [binary:part(Data,4*(Code-Min)*Per,4)],
-        {ok,Dir} <- [maps:find(Sym,Keys)]]),
-    maps:foreach(fun(Code,Dir) ->
+        {{Key,Mod},Dir} <- Shortcuts, Key =:= Sym]),
+    maps:foreach(fun({Code,Mod},_) ->
         %% Include Caps Lock and Num Lock. Leave WM shortcuts untouched.
-        Modifiers = case Dir of tab -> [0,1]; _ -> [0] end,
         [send(C,grab_key,0,<<Id:32/native,(Mod bor Locks):16/native,Code,1,1,0:24>>)
-          || Mod <- Modifiers, Locks <- [0,2,16,18]]
+          || Locks <- ?LOCKS]
     end,Bindings),
     %% Core wheel events arrive as buttons 4 and 5. Leave normal button
     %% presses, scrollbar gestures and modified WM combinations to GTK/HLWM.
     [send(C,grab_button,0,<<Id:32/native,4:16/native,1,1,0:64,B,0,Locks:16/native>>)
-       || B <- [4,5], Locks <- [0,2,16,18]],
+       || B <- [4,5], Locks <- ?LOCKS],
     %% Barrier before GTK maps this window on its own X connection.
     <<1,_/binary>> = ask(C,get_input_focus,0,<<>>),
     C#{keys => Bindings}.
 
-%% Drop the passive grab immediately, even while an arrow is held.
-event(#{keys := Keys} = C, <<2,Code,_:16,Time:32/native,_:160,Mods:16/native,_:16>>) ->
-    send(C,ungrab_keyboard,0,<<Time:32/native>>),
-    case maps:get(Code,Keys,ignore) of
-        tab when Mods band 1 =/= 0 -> previous;
-        tab -> next;
-        Dir -> Dir
-    end;
-event(_, <<4,4,_/binary>>) -> previous;
-event(_, <<4,5,_/binary>>) -> next;
 %% Ignore crossing a child, temporary grabs, and ungrabs.
 event(_, <<10,Detail,_:48,0,_/binary>>) when Detail =/= 2 -> cancel;
 event(_, <<29,_/binary>>) -> cancel;
-event(_, _) -> ignore.
+event(C,Packet) -> shortcut(C,Packet).
+
+%% Drop the passive grab immediately, even while an arrow is held.
+shortcut(#{keys := Keys} = C, <<2,Code,_:16,Time:32/native,_:160,Mods:16/native,_:16>>) ->
+    send(C,ungrab_keyboard,0,<<Time:32/native>>),
+    maps:get({Code,Mods band ?MODIFIERS},Keys,ignore);
+shortcut(_, <<4,4,_/binary>>) -> previous;
+shortcut(_, <<4,5,_/binary>>) -> next;
+shortcut(_, _) -> ignore.

@@ -30,3 +30,16 @@ for name in erm erm-shell; do
         rm -- "$alias"
     fi
 done
+# A dangling portal descriptor could still be selected over another
+# backend. Remove only setup's links, never local replacements.
+for path in usr/lib/systemd/user/xdg-desktop-portal-erm.service \
+        usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service \
+        usr/share/xdg-desktop-portal/portals/erm.portal usr/share/xdg-desktop-portal/erm-portals.conf; do
+    parent=$prefix/${path%/*}
+    [ "$(realpath -m -- "$parent")" = "$parent" ] || continue
+    link=$prefix/$path
+    relative=$(realpath -ms --relative-to="$parent" "$prefix/opt/erm-user/share/erm-desktop/${path##*/}")
+    if [ -L "$link" ] && [ "$(readlink -- "$link")" = "$relative" ]; then
+        rm -- "$link"
+    fi
+done

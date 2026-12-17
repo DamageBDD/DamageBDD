@@ -77,6 +77,8 @@ class SetupTests(unittest.TestCase):
             "session-host.config": PACKAGE / "sysconfig/session-host.config",
         }
         for name in ["check-switch-vt.py", "erm-greetd-switch.service", "greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
+                     "erm.portal", "erm-portals.conf", "org.freedesktop.impl.portal.desktop.erm.service",
+                     "xdg-desktop-portal-erm.service",
                      "erm-greeter.tmpfiles", "erm_greeter", "erm_session", "install.sh"]:
             mappings[name] = PACKAGE / "desktop" / name
         for name, source in mappings.items():
@@ -121,6 +123,32 @@ class SetupTests(unittest.TestCase):
         self.assertTrue(all(c[0] == "systemctl" for c in self.calls()), self.calls())
         self.assertNotIn("default.target", json.dumps(self.calls()))
         self.assertNotIn("--now", json.dumps(self.calls()))
+
+    def test_portal_is_activated_on_demand_only_for_the_erm_file_chooser(self):
+        # No global or user override. Other desktops keep their own preferences.
+        override = self.root / "etc/xdg/xdg-desktop-portal/portals.conf"
+        override.parent.mkdir(parents=True)
+        override.write_text("[preferred]\ndefault=custom\n")
+        self.install()
+        self.assertEqual(override.read_text(), "[preferred]\ndefault=custom\n")
+        portal = self.root / "usr/share/xdg-desktop-portal"
+        self.assertFalse((portal / "portals.conf").exists())
+        self.assertEqual((portal / "erm-portals.conf").read_text().splitlines(),
+                         ["[preferred]", "default=*", "org.freedesktop.impl.portal.FileChooser=erm"])
+        service = "org.freedesktop.impl.portal.desktop.erm"
+        descriptor = (portal / "portals/erm.portal").read_text().splitlines()
+        self.assertIn("DBusName=" + service, descriptor)
+        self.assertIn("Interfaces=org.freedesktop.impl.portal.FileChooser;", descriptor)
+        self.assertIn("UseIn=ERM;", descriptor)
+        activation = (self.root / "usr/share/dbus-1/services" / (service + ".service")).read_text()
+        self.assertIn("Name=" + service, activation)
+        self.assertIn("Exec=/opt/erm-user/bin/erm-desktop portal", activation)
+        self.assertIn("SystemdService=xdg-desktop-portal-erm.service", activation)
+        unit = (self.root / "usr/lib/systemd/user/xdg-desktop-portal-erm.service").read_text()
+        self.assertIn("BusName=" + service, unit)
+        self.assertIn("ExecStart=/opt/erm-user/bin/erm-desktop portal", unit)
+        self.assertNotIn("[Install]", unit)
+        self.assertNotIn("xdg-desktop-portal", json.dumps(self.calls()))
 
     def test_secondary_greeter_waits_on_separate_vt_until_selected(self):
         self.install()
@@ -234,6 +262,20 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.root / "usr/bin/erm").is_symlink())
         self.assertEqual(os.readlink(shell), "/opt/operator/shell")
         self.assertEqual(self.cleanup_cli().returncode, 0)
+
+    def test_package_cleanup_removes_portal_links_but_keeps_replacements(self):
+        self.install()
+        conf = self.root / "usr/share/xdg-desktop-portal/erm-portals.conf"
+        conf.unlink()
+        conf.write_text("[preferred]\ndefault=custom\n")
+        shutil.rmtree(self.root / "opt/erm-user")
+        result = self.cleanup_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(conf.read_text(), "[preferred]\ndefault=custom\n")
+        for path in ("usr/lib/systemd/user/xdg-desktop-portal-erm.service",
+                     "usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service",
+                     "usr/share/xdg-desktop-portal/portals/erm.portal"):
+            self.assertFalse(os.path.lexists(self.root / path), path)
 
     def test_package_cleanup_keeps_replacement_regular_command(self):
         self.install()
