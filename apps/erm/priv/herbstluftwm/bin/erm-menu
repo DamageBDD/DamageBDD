@@ -2,8 +2,34 @@
 # Use the same release as this WM configuration, or the checkout's compiled
 # application. Leave stdin and stdout available for the line picker protocol.
 set -eu
+case ${1:-} in
+    start)
+        [[ $# == 1 ]] || exit 64
+        # A delayed VM from a previous reload cannot publish itself as ready.
+        epoch="starting-$$-$RANDOM"
+        menu=$(readlink -f -- "$0")
+        exec herbstclient chain , silent new_attr string my_erm_menu \
+            , set_attr my_erm_menu "$epoch" , emit_hook erm_menu stop \
+            , spawn env "ERM_MENU_EPOCH=$epoch" "ERM_MENU_BIN=${menu%/*}" "$menu" serve ;;
+    launch)
+        [[ $# == 2 ]] || exit 64
+        shift
+        case "$1" in apps|passmenu|clipmenu|windows|tabs) ;; *) exit 64 ;; esac
+        # Only WM actions are asynchronous. Keep normal CLI stdin, output,
+        # exit status and the caller's own environment intact.
+        pid=$(herbstclient -n get_attr my_erm_menu 2>/dev/null) || pid=
+        if [[ $pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null &&
+           herbstclient and , compare my_erm_menu = "$pid" , emit_hook erm_menu "$pid" "$1"; then
+            exit 0
+        fi
+        case "$1" in
+            windows) exec "$(dirname -- "$0")/window-index" menu ;;
+            tabs) exec "$(dirname -- "$0")/window-index" menu --browser-only ;;
+        esac ;;
+esac
 [[ $# == 1 ]] || exit 64
 case $1 in
+    serve) [[ -n ${ERM_MENU_EPOCH:-} ]] || exit 64 ;;
     apps|passmenu|passcopy|clipmenu|windows|tabs|session|dmenu|index) ;;
     *) exit 64 ;;
 esac

@@ -84,12 +84,12 @@ hc keybind "$Mod-Return" spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/ter
 # The WM spawns every menu (including the panel's actions) in this environment.
 # window-index retains its MRU snapshot and browser activation protocol.
 hc setenv ERM_MENU_TOUCH "$TOUCH_MODE"
-hc keybind XF86HomePage spawn "$HLWM_BIN/erm-menu" apps
-hc keybind "$Mod-Delete" spawn "$HLWM_BIN/erm-menu" apps
-hc keybind "$Mod-Escape" spawn "$HLWM_BIN/window-index" menu
-hc keybind "$Mod-Control-Escape" spawn "$HLWM_BIN/window-index" menu --browser-only
+hc keybind XF86HomePage spawn "$HLWM_BIN/erm-menu" launch apps
+hc keybind "$Mod-Delete" spawn "$HLWM_BIN/erm-menu" launch apps
+hc keybind "$Mod-Escape" spawn "$HLWM_BIN/erm-menu" launch windows
+hc keybind "$Mod-Control-Escape" spawn "$HLWM_BIN/erm-menu" launch tabs
 if [[ $TOUCH_MODE == 1 ]]; then
-    hc keybind XF86Launch5 spawn "$HLWM_BIN/erm-menu" apps
+    hc keybind XF86Launch5 spawn "$HLWM_BIN/erm-menu" launch apps
 fi
 if exists onboard; then
     hc keybind XF86Launch1 spawn "$HLWM_BIN/toggle-keyboard.sh"
@@ -183,7 +183,7 @@ hc keybind "$Mod-Page_Up" cycle -1
 hc keybind "$Mod-Page_Down" cycle +1
 
 # History restores a selection. The separate paste key still types the clipboard.
-hc keybind "$Mod-Control-v" spawn "$HLWM_BIN/erm-menu" clipmenu
+hc keybind "$Mod-Control-v" spawn "$HLWM_BIN/erm-menu" launch clipmenu
 
 if exists xclip && exists xdotool; then
     hc keybind "$Mod-Shift-v" spawn "$HLWM_BIN/paste-clipboard.sh"
@@ -196,7 +196,7 @@ hc keybind "$Mod-Shift-apostrophe" spawn dunstctl history
 hc keybind "$Mod-Control-Delete" spawn dunstctl close-all
 
 # Type the selected password into the previously focused window.
-hc keybind "$Mod-Shift-p" spawn "$HLWM_BIN/erm-menu" passmenu
+hc keybind "$Mod-Shift-p" spawn "$HLWM_BIN/erm-menu" launch passmenu
 
 # Audio
 hc keybind XF86AudioRaiseVolume spawn pactl set-sink-volume @DEFAULT_SINK@ +5%

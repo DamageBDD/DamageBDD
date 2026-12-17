@@ -14,12 +14,19 @@ status(Name, Args, Timeout) ->
         false -> {error, not_found};
         Path ->
             Redirect = "exec \"$@\" </dev/null >/dev/null 2>&1",
-            Env = [{"BASH_ENV",false},{"ENV",false}],
+            Env = [{"BASH_ENV",false},{"ENV",false}|child_env(Name)],
             case execute("/bin/sh", ["-c", Redirect, "erm-menu", Path | Args], Timeout, 0, Env) of
                 {ok, _} -> ok;
                 Error -> Error
             end
     end.
+
+%% Do not leak the desktop boot variables to launched apps or unset crash
+%% dump protection in the resident picker.
+child_env("gio") ->
+    [{Key,false} || Key <- ["ROOTDIR","BINDIR","EMU","PROGNAME","ERM_DESKTOP_RELEASE",
+                            "ERL_EPMD_ADDRESS","ERL_CRASH_DUMP"]];
+child_env(_) -> [].
 
 execute(Name, Args, Timeout, Limit, Env) ->
     case os:find_executable(Name) of

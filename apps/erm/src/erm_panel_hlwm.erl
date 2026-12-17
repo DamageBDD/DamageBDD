@@ -3,10 +3,10 @@
 -module(erm_panel_hlwm).
 -behaviour(gen_server).
 
--export([start_link/0, subscribe/0, use/2, getenv/1, command/1]).
+-export([start_link/0, subscribe/0, use/2, getenv/1, command/1, frames/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -ifdef(TEST).
--export([snapshot/1, select_args/2, frames/2, event/1, run/3, idle/3]).
+-export([snapshot/1, select_args/2, event/1, run/3, idle/3]).
 -endif.
 
 -record(state, {command, subscribers = #{}, desktop, listener, worker, pending = false, select}).

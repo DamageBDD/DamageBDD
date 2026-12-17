@@ -22,6 +22,7 @@ open(Items,Opts) ->
     Owner = self(),
     Ref = make_ref(),
     spawn(fun() ->
+        process_flag(sensitive,true),
         process_flag(trap_exit,true),
         Caller = monitor(process,Owner),
         Result = case claim() of
@@ -106,8 +107,8 @@ update(V,M,X,Watch,true) -> loop(V,M,X,Watch,true).
 finish(none,V,M,X,Watch,Dirty) -> loop(V,M,X,Watch,Dirty);
 finish({ok,_}=Result,_,_,_,_,_) -> Result.
 
-%% One short-lived, loopback-only renderer per invocation. No history file,
-%% existing Damage node, user service, remote shell or persistent menu daemon.
+%% The interactive CLI and the warm WM session both own a private renderer.
+%% Neither uses the panel or the main ERM runtime for input or history.
 main() ->
     process_flag(sensitive,true),
     ok = logger:set_primary_config(level,none),
@@ -118,23 +119,36 @@ main() ->
         restore_path(),
         {ok,Sup} = gtknode4_sup:start_link(Config#{gs=>#{event_log_limit=>0}}),
         unlink(Sup),
-        ok = gtknode4:await_ready(6000),
-        {Opts,Rows,Action} = source(Mode),
-        Result = pick(Rows,Opts#{touch=>os:getenv("ERM_MENU_TOUCH")=:="1"}),
-        gen_server:stop(Sup,shutdown,5000),
         case Mode of
-            "apps" ->
-                lists:foreach(fun os:unsetenv/1,["ROOTDIR","BINDIR","EMU","PROGNAME",
-                    "ERM_DESKTOP_RELEASE","ERL_EPMD_ADDRESS","ERL_CRASH_DUMP"]);
-            _ -> ok
-        end,
-        case Result of
-            {ok,Value} -> perform(Action,Value);
-            cancel -> 1;
-            {error,_} -> unavailable()
+            "serve" ->
+                ok = gtknode4:await_ready(6000),
+                try erm_menu_session:run(fun launch/2)
+                after gen_server:stop(Sup,shutdown,5000) end;
+            _ ->
+                %% Discover rows during the native renderer handshake.
+                Provider = source(Mode),
+                ok = gtknode4:await_ready(6000),
+                Result = select(Provider),
+                gen_server:stop(Sup,shutdown,5000),
+                complete(Result)
         end
     catch _:_ -> unavailable() end,
     halt(Exit).
+
+launch(Mode,Index) when Mode =:= "windows"; Mode =:= "tabs" ->
+    erm_menu_session:window_index(Mode,Index,fun(Data) ->
+        {_,Result} = select({input_options(Mode),parse(Mode,Data),print}),
+        Result
+    end);
+launch(Mode,_) ->
+    complete(select(source(Mode))).
+
+select({Opts,Rows,Action}) ->
+    {Action,pick(Rows,Opts#{touch=>os:getenv("ERM_MENU_TOUCH")=:="1"})}.
+
+complete({Action,{ok,Value}}) -> perform(Action,Value);
+complete({_,cancel}) -> 1;
+complete({_,{error,_}}) -> unavailable().
 
 restore_path() ->
     case os:getenv("ERM_MENU_DESKTOP_PATH") of
@@ -169,17 +183,18 @@ source("clipmenu") ->
 source("passmenu") -> passwords(type,<<"Type">>,erm_passmenu:target());
 source("passcopy") -> passwords(copy,<<"Copy">>,{ok,undefined});
 source(Mode) ->
-    Opts = case Mode of
+    ok = io:setopts(standard_io,[binary,{encoding,unicode}]),
+    {input_options(Mode),parse(Mode,read_input(<<>>)),print}.
+
+input_options(Mode) ->
+    case Mode of
         "windows" -> #{title=><<"Windows & tabs">>,rank=>false,action=><<"Switch">>,
                        empty=><<"No open windows or connected tabs">>};
         "tabs" -> #{title=><<"Browser tabs">>,rank=>false,action=><<"Switch">>,
                     empty=><<"No tabs connected. Check the ERM browser extension.">>};
         "session" -> #{title=><<"Session">>,rank=>false,action=><<"Choose">>};
         _ -> #{title=><<"Choose an item">>}
-    end,
-    ok = io:setopts(standard_io,[binary,{encoding,unicode}]),
-    Data = read_input(<<>>),
-    {Opts,parse(Mode,Data),print}.
+    end.
 
 passwords(How,Action,Target) ->
     Opts = #{title=><<"Passwords">>,action=>Action,

@@ -65,7 +65,7 @@ tool(Name) ->
     filename:join([Dir,"herbstluftwm","bin",Name]).
 
 apps() ->
-    Menus = [{Label,{spawn,[tool("erm-menu"),Mode]},true} ||
+    Menus = [{Label,{spawn,[tool("erm-menu"),"launch",Mode]},true} ||
         {Label,Mode} <- [{"Applications","apps"},{"Clipboard","clipmenu"},{"Passwords","passmenu"}]],
     Commands = case os:find_executable("erm") of
         false -> [];

@@ -27,27 +27,47 @@ picker() {
     xdotool key "$1"
     wait_for hc compare clients.focus.class = erm_menu
     hc compare clients.focus.floating = true
+    test "$(hc get_attr "clients.$beta.content_geometry")" = "$geometry"
+    if [[ -n ${owner:-} ]]; then
+        [[ $(hc get_attr clients.focus.instance) == "erm-menu-$owner-"* ]]
+    fi
 }
+ready() { [[ $(hc get_attr my_erm_menu) =~ ^[0-9]+$ ]]; }
+
 herbstluftwm -c /bin/true &
 wait_for hc version
 TOUCH_MODE=0 ERM_TERM_FONT=fixture
 source "$HLWM_BIN/../conf.d/40-tags.sh"
 source "$HLWM_BIN/../conf.d/50-keybindings.sh"
 source "$HLWM_BIN/../conf.d/60-rules.sh" || exit 1
+# Simulate stale rules and start with a tiled client. A delayed correction
+# would resize it and potentially send the first keys into the wrong client.
+hc unrule -F
+hc rule focus=on
+hc rule class=erm_menu floating=off focus=off
 xmessage -title Alpha Alpha &
 wait_for hc compare clients.focus.title = Alpha
 xmessage -title Beta Beta &
 wait_for hc compare clients.focus.title = Beta
+hc compare clients.focus.floating = false
+beta=$(hc get_attr clients.focus.winid)
+geometry=$(hc get_attr clients.focus.content_geometry)
 
 # Exercise server keycode lookup, passive grabs and the native Shift mask.
 printf '%s\n' zero one two three four five > "$HOME/rows"
 "$HLWM_BIN/erm-menu" index < "$HOME/rows" > "$HOME/selected" &
 menu_pid=$!
 wait_for hc compare clients.focus.class = erm_menu
+hc compare clients.focus.floating = true
+test "$(hc get_attr "clients.$beta.content_geometry")" = "$geometry"
 xdotool key --delay 55 Down Down Tab Shift+Tab Shift+Tab Return
 wait "$menu_pid"
 test "$(cat "$HOME/selected")" = 1
 wait_for hc compare clients.focus.title = Beta
+
+"$HLWM_BIN/erm-menu" start
+wait_for ready
+owner=$(hc get_attr my_erm_menu)
 
 # The actual MRU protocol contains a Unicode em dash and a NUL metadata separator.
 picker Super_L+Escape
@@ -61,6 +81,9 @@ wait_for hc compare clients.focus.title = Alpha
 mkdir -m 700 "$PASSWORD_STORE_DIR"
 touch "$PASSWORD_STORE_DIR/demo.gpg"
 picker Super_L+Shift_L+p
+before=$(hc get_attr clients.focus.winid)
+xdotool key Super_L+Shift_L+p
+test "$(hc get_attr clients.focus.winid)" = "$before"
 xdotool key Escape
 wait_for hc compare clients.focus.title = Alpha
 
@@ -73,6 +96,22 @@ picker Super_L+Control_L+v
 xdotool key Return
 restored() { xclip -selection clipboard -o > "$HOME/output" && cmp -s "$HOME/output" "$clip"; }
 wait_for restored
+wait_for hc compare clients.focus.title = Alpha
+
+# A reload retires the old process. Shortcuts still work without a listener.
+hc emit_hook reload
+wait_for hc compare my_erm_menu = off
+owner=
+picker Super_L+Escape
+xdotool key Escape
+wait_for hc compare clients.focus.title = Alpha
+"$HLWM_BIN/erm-menu" start
+wait_for ready
+owner=$(hc get_attr my_erm_menu)
+picker Super_L+Delete
+hc emit_hook reload
+wait_for hc compare my_erm_menu = off
+wait_for hc compare clients.focus.title = Alpha
 '''
 
 

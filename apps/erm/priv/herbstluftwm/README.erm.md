@@ -235,6 +235,11 @@ choose it. Escape, closing the window and switching focus cancel.
 | Super+Ctrl+V | Restore a history entry to CLIPBOARD |
 | Super+Shift+V | Type the current clipboard using the existing paste helper |
 
+HLWM keeps a dedicated GTKGS picker ready across shortcuts. Check
+`herbstclient get_attr my_erm_menu` for its PID. Set `ERM_MENU_WARM=0` in
+`local.sh` and reload for one-shot launches. Each window gets a single-use
+floating rule before it appears. Reloading also closes an open picker.
+
 Applications use GIO. Passwords require `pass` and `xdotool`. History
 uses the existing private clipmenud v6 cache and `xclip`, with a CopyQ
 fallback when no cache exists. See [the menu API and setup guide](../../doc/erm_menu.md)

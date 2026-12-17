@@ -11,6 +11,11 @@ if [[ ${ERM_HLWM_FIX_AUTH:-1} == 1 && -n $service_state ]]; then
         >>"$service_state/x11-env.log" 2>&1 &
 fi
 # Long-running integrations are optional. Window index owns its per-display lock.
+if [[ ${ERM_MENU_WARM:-1} == 1 && -x $HLWM_BIN/erm-menu ]]; then
+    "$HLWM_BIN/erm-menu" start || printf '%s\n' 'HLWM: ERM menu will start on demand.' >&2
+elif [[ ${ERM_MENU_WARM:-1} == 0 ]]; then
+    hc silent set_attr my_erm_menu off || true
+fi
 if exists python3 && [[ -x $HLWM_BIN/window-index ]]; then
     "$HLWM_BIN/window-index" daemon >/dev/null 2>&1 &
 fi

@@ -16,9 +16,9 @@ ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
                       "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env", "bin/erm-menu")
-MENU_MODULES = ("erm_menu", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
+MENU_MODULES = ("erm_menu", "erm_menu_session", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
                 "erm_appmenu", "erm_clipmenu", "erm_passmenu",
-                "erm_panel_sup", "erm_panel_x11", "erm_panel_x11_wire")
+                "erm_panel_sup", "erm_panel_hlwm", "erm_panel_x11", "erm_panel_x11_wire")
 
 
 class LauncherTests(unittest.TestCase):
@@ -100,7 +100,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(p.stdout.splitlines()[-4:], ["-run", "erm_desktop", "main", "session"])
 
     def test_standalone_menu_keeps_stdin_and_has_only_fixed_modes(self):
-        for mode in ("apps", "windows", "tabs", "session", "index", "dmenu", "passmenu", "passcopy", "clipmenu"):
+        for mode in ("apps", "windows", "tabs", "session", "index", "dmenu", "passmenu", "passcopy", "clipmenu", "serve"):
             with self.subTest(mode=mode):
                 result = self.run_launcher("menu", mode, ERL_FLAGS="-name hostile@localhost")
                 self.assertEqual(result.returncode, 0, result.stderr)

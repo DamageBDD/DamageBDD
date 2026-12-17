@@ -6,7 +6,7 @@ case "${1:-}" in
     menu)
         [ "$#" -eq 2 ] || exit 64
         case "$2" in
-            apps|passmenu|passcopy|clipmenu|windows|tabs|session|dmenu|index) role=menu ;;
+            apps|passmenu|passcopy|clipmenu|windows|tabs|session|dmenu|index|serve) role=menu ;;
             *) exit 64 ;;
         esac ;;
     switch-user)

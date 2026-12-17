@@ -277,7 +277,7 @@ click(close,S) -> close(S);
 click({use,I,Name},S) -> erm_panel_hlwm:use(I,Name),close(S);
 click({spawn,Args},S) ->
     spawn(fun() -> erm_panel_hlwm:command(["spawn"|Args]) end),close(S);
-click(windows,S) -> click({spawn,[erm_panel_flyout:tool("window-index"),"menu"]},S);
+click(windows,S) -> click({spawn,[erm_panel_flyout:tool("erm-menu"),"launch","windows"]},S);
 click(next_tray,S) -> tray(close(S),maps:get(page,primary(S))+1);
 click({activate,Id},S) ->
     {X,Y,_} = erm_panel_x11:pointer(),

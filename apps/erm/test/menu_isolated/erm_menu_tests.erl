@@ -93,3 +93,16 @@ output_limits_test() ->
     ?assertEqual({error,too_large},erm_menu_exec:run("printf",["abc"],1000,2)),
     ?assertEqual({error,not_found},erm_menu_exec:run("/nonexistent/erm-test",[],1000,10)),
     ?assertEqual({error,timeout},erm_menu_exec:run("sleep",["2"],10,4)).
+
+hook_routing_test() ->
+    Read = fun(Line) -> erm_menu_session:request(Line,<<"314">>) end,
+    ?assertEqual(stop,Read(<<"reload">>)),
+    ?assertEqual(stop,Read(<<"erm_menu\tstop">>)),
+    [ begin
+          Arg = list_to_binary(Mode),
+          ?assertEqual(Mode,Read(<<"erm_menu\t314\t",Arg/binary>>))
+      end || Mode <- ["windows","tabs","apps","passmenu","clipmenu"] ],
+    [?assertEqual(ignore,Read(Line)) || Line <- [
+        <<"erm_menu\t315\tapps">>, <<"erm_menu\t314\tpasscopy">>,
+        <<"erm_menu\t314\tpassmenu\tentry">>, <<"erm_menu\t314\tsession">>,
+        <<"focus_changed\t0x400\term_menu\t314\tapps">>, <<"reload\ttoo_long">>]].

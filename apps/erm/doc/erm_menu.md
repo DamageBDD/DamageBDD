@@ -25,8 +25,38 @@ through the normal installer. The build entry is
 `apps/erm/packaging/userspace/build.sh release`. The installed launcher is
 `/opt/erm-user/bin/erm-menu`. A checkout build does not update an installed
 release. Reload with `herbstclient reload` once the active WM theme points to
-the new files. The picker uses a private short-lived GTKGS runtime and can
-open even while the main ERM service is restarting.
+the new files. The picker can open while the main ERM service is restarting.
+
+## Shortcut startup and placement
+
+HLWM starts a private Erlang and GTKGS process at login and replaces it
+on reload. Applications, windows, browser tabs, passwords and clipboard
+history share its renderer. Each invocation creates fresh widgets and reads
+the current provider data. A repeated shortcut while a request is active
+is ignored. The session confirmation dialog and direct CLI commands still
+run independently. A shortcut also works while the renderer is starting
+or after it exits, using the one-shot launcher.
+
+Only fixed mode names and process identifiers travel over activation hooks.
+The existing window index keeps the original snapshot and passes its rows
+and the selected index through a private pipe. No search text, clipboard
+entries, window titles or password data are put on the hooks. GTKGS event
+history stays disabled. Set `ERM_MENU_WARM=0` in the HLWM `local.sh` and
+reload to start a new process on every invocation.
+
+The picker registers a single-use floating rule for its exact X11 instance
+before mapping. It also sets the dialog type and taskbar and pager hints.
+The WM retains focus management and decides how to draw its decorations.
+To verify that the loaded configuration points at the updated launcher,
+run the following after reload. The last command prints the renderer PID
+when ready.
+
+```sh
+herbstclient list_keybinds | grep 'erm-menu.*launch'
+herbstclient get_attr my_erm_menu
+```
+
+## Command line
 
 ```sh
 menu=/opt/erm-user/bin/erm-menu
@@ -128,3 +158,5 @@ ERM_MENU_TEST_X11=1 python3 -B apps/erm/test/herbst_isolated/test_menu_x11.py
 The last test needs the default-profile build, Xvfb, xvfb-run, xauth,
 herbstluftwm, xmessage, xdotool and xclip. It uses a disposable desktop,
 a temporary home, synthetic password names and a private clipboard cache.
+It checks tiled geometry with a conflicting rule, reuse across modes, focus
+restoration, navigation, repeat presses, reload and standalone fallback.

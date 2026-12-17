@@ -5,7 +5,7 @@
 -import(erm_menu_model, [page/1,info/1]).
 
 open(Items, Opts, Instance) ->
-    {W,H} = monitor_size(),
+    {W,H} = monitor_size(Instance),
     {Width,Size,Style} = layout(W,H,maps:get(touch,Opts,false)),
     Rows = min(Size,max(1,length(Items))),
     Height = case Style of "em_touch" -> 210 + 60*Rows; _ -> 175 + 47*Rows end,
@@ -56,8 +56,13 @@ priv() ->
         Path -> Path
     end.
 
-monitor_size() ->
-    case erm_menu_exec:run("herbstclient",["monitor_rect"],500,128) of
+%% Install the placement rule before GTK maps the window. Appending a
+%% one-shot rule for this exact instance works even with stale WM rules.
+%% Reuse the geometry request so there is no extra process on startup.
+monitor_size(Instance) ->
+    Args = ["chain",",","rule","once","maxage=5","instance=" ++ binary_to_list(Instance),
+            "manage=on","floating=on","floatplacement=center","focus=on",",","monitor_rect"],
+    case erm_menu_exec:run("herbstclient",Args,500,128) of
         {ok,Output} ->
             try
                 [_,_,W,H] = string:lexemes(binary_to_list(Output)," \t\r\n"),

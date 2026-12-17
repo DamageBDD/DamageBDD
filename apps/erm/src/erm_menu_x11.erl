@@ -15,10 +15,24 @@ bind(C, Instance) ->
         _ -> busy
     end.
 
-install(#{keycodes := {Min,Max}} = C, Id) ->
+%% Advertise a temporary chooser to other WMs and desktop switchers, even
+%% when herbstclient is unavailable. Set the hints on the unmapped window.
+dialog(C,Id) ->
+    Type = intern(C, <<"_NET_WM_WINDOW_TYPE">>),
+    Dialog = intern(C, <<"_NET_WM_WINDOW_TYPE_DIALOG">>),
+    State = intern(C, <<"_NET_WM_STATE">>),
+    SkipTask = intern(C, <<"_NET_WM_STATE_SKIP_TASKBAR">>),
+    SkipPager = intern(C, <<"_NET_WM_STATE_SKIP_PAGER">>),
+    send(C,change_property,0,<<Id:32/native,Type:32/native,4:32/native,32,0:24,
+                               1:32/native,Dialog:32/native>>),
+    send(C,change_property,0,<<Id:32/native,State:32/native,4:32/native,32,0:24,
+                               2:32/native,SkipTask:32/native,SkipPager:32/native>>),
     Motif = intern(C, <<"_MOTIF_WM_HINTS">>),
     send(C,change_property,0,<<Id:32/native,Motif:32/native,Motif:32/native,
-                               32,0:24,5:32/native,2:32/native,0:128>>),
+                               32,0:24,5:32/native,2:32/native,0:128>>).
+
+install(#{keycodes := {Min,Max}} = C, Id) ->
+    dialog(C,Id),
     %% FocusChangeMask, only on the picker's own top level.
     send(C,change_window_attributes,0,<<Id:32/native,2048:32/native,16#200000:32/native>>),
     <<1,Per,_:240,Data/binary>> = ask(C,get_keyboard_mapping,0,<<Min,(Max-Min+1),0:16>>),

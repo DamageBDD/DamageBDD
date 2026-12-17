@@ -1,6 +1,7 @@
 """Exercise the real HLWM bindings, menu launcher and MRU snapshot boundary."""
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import io
 import os
 from pathlib import Path
 import shutil
@@ -53,12 +54,15 @@ class MenuTests(unittest.TestCase):
                 rows = [row.split("\t") for row in result.stdout.splitlines()]
                 self.assertIn(["setenv", "ERM_MENU_TOUCH", touch], rows)
                 self.assertIn(["rule", "class=erm_menu", "floating=on", "floatplacement=center", "focus=on"], rows)
-                keys = {"Mod4-Delete": ["erm-menu", "apps"], "XF86HomePage": ["erm-menu", "apps"],
-                        "Mod4-Shift-p": ["erm-menu", "passmenu"], "Mod4-Control-v": ["erm-menu", "clipmenu"],
-                        "Mod4-Shift-v": ["paste-clipboard.sh"], "Mod4-Escape": ["window-index", "menu"],
-                        "Mod4-Control-Escape": ["window-index", "menu", "--browser-only"]}
+                keys = {"Mod4-Delete": ["erm-menu", "launch", "apps"],
+                        "XF86HomePage": ["erm-menu", "launch", "apps"],
+                        "Mod4-Shift-p": ["erm-menu", "launch", "passmenu"],
+                        "Mod4-Control-v": ["erm-menu", "launch", "clipmenu"],
+                        "Mod4-Shift-v": ["paste-clipboard.sh"],
+                        "Mod4-Escape": ["erm-menu", "launch", "windows"],
+                        "Mod4-Control-Escape": ["erm-menu", "launch", "tabs"]}
                 if touch == "1":
-                    keys["XF86Launch5"] = ["erm-menu", "apps"]
+                    keys["XF86Launch5"] = ["erm-menu", "launch", "apps"]
                 for key, (tool, *args) in keys.items():
                     self.assertEqual([row[2:] for row in rows if row[:2] == ["keybind", key]],
                                      [["spawn", str(BIN / tool), *args]])
@@ -113,6 +117,25 @@ class MenuTests(unittest.TestCase):
             run.return_value = SimpleNamespace(returncode=0, stdout="1\n")
             index.menu(SimpleNamespace(browser_only=False))
             self.assertEqual(run.call_args.args[0], [BIN / "erm-menu", "windows"])
+            hc.assert_called_once_with("jumpto", "0x2")
+
+    def test_private_pipe_keeps_same_window_snapshot_and_rejects_partial_frames(self):
+        state = {"windows": [{"id": wid, "class": "Kitty", "title": "Project β", "tag": "1"}
+                             for wid in ("0x1", "0x2")]}
+        data = index.menu_rows(index.entries_for(state, [])).encode("utf-8")
+        with patch.object(index, "runtime_dir"), patch.object(index, "get_windows", return_value=state), \
+                patch.object(index, "browser_sessions", return_value=[]), patch.object(index, "hc") as hc:
+            def select(reply):
+                output = io.BytesIO()
+                with patch.object(index.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(reply))), \
+                        patch.object(index.sys, "stdout", SimpleNamespace(buffer=output)):
+                    index.menu(SimpleNamespace(browser_only=False, picker_pipe=True))
+                self.assertEqual(output.getvalue(), len(data).to_bytes(4, "big") + data)
+            for reply in (b"", b"\x00\x01", (2).to_bytes(4, "big") + b"1",
+                          (1).to_bytes(4, "big") + b"-", (1).to_bytes(4, "big") + b"2"):
+                select(reply)
+                hc.assert_not_called()
+            select((1).to_bytes(4, "big") + b"1")
             hc.assert_called_once_with("jumpto", "0x2")
 
     def test_tab_search_metadata_and_post_selection_revalidation(self):

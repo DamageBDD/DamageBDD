@@ -465,14 +465,30 @@ def activate(entry, root):
 def menu(args):
     root = runtime_dir()
     entries = entries_for(get_windows(root), browser_sessions(root), args.browser_only)
-    result = subprocess.run([Path(__file__).resolve().with_name("erm-menu"),
-                             "tabs" if args.browser_only else "windows"],
-                            input=menu_rows(entries), encoding="utf-8", stdout=subprocess.PIPE)
-    if result.returncode == 1:
-        return 0
-    if result.returncode:
-        raise RuntimeError("Could not open the ERM picker")
-    selected = result.stdout.strip()
+    if getattr(args, "picker_pipe", False):
+        # Erlang port framing keeps titles (including NUL metadata) off WM hooks.
+        data = menu_rows(entries).encode("utf-8")
+        if len(data) > 32 * 1024 * 1024:
+            raise RuntimeError("Window index too large")
+        sys.stdout.buffer.write(len(data).to_bytes(4, "big") + data)
+        sys.stdout.buffer.flush()
+        header = sys.stdin.buffer.read(4)
+        length = int.from_bytes(header, "big")
+        if len(header) != 4 or not 1 <= length <= 9:
+            return 0
+        payload = sys.stdin.buffer.read(length)
+        if len(payload) != length or not payload.isdigit():
+            return 0
+        selected = payload.decode("ascii")
+    else:
+        result = subprocess.run([Path(__file__).resolve().with_name("erm-menu"),
+                                 "tabs" if args.browser_only else "windows"],
+                                input=menu_rows(entries), encoding="utf-8", stdout=subprocess.PIPE)
+        if result.returncode == 1:
+            return 0
+        if result.returncode:
+            raise RuntimeError("Could not open the ERM picker")
+        selected = result.stdout.strip()
     if not re.fullmatch(r"[0-9]{1,9}", selected):
         return 0
     index = int(selected)
@@ -499,6 +515,8 @@ def main():
         command = commands.add_parser(name)
         command.add_argument("--font", help=argparse.SUPPRESS)  # older user bindings
         command.add_argument("--browser-only", action="store_true")
+        if name == "menu":
+            command.add_argument("--picker-pipe", action="store_true", help=argparse.SUPPRESS)
     commands.add_parser("refresh", help="Request an asynchronous index refresh")
     args = parser.parse_args()
     if args.command == "daemon":
