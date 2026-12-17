@@ -344,6 +344,7 @@ damage_jabber_base_init([]) ->
                     type => worker,
                     modules => [damage_nwc_listener, damage_nwc_listener]
                 },
+                damage_operations:child_spec(),
                 damage_ipfs_sup:child_spec()
             ],
 

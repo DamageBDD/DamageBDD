@@ -223,16 +223,8 @@ l402_mint_listener_ready(Json) ->
     case damage_nwc_registry_safety:call(fun nwc_wallet_pubhex/0) of
         Wallet when is_binary(Wallet), byte_size(Wallet) =:= 64 ->
             case damage_nwc_registry_safety:call(fun damage_nwc_listener:state_summary/0) of
-                #{service_pubkey := Wallet, connected_relays := Connected} ->
-                    Issued = [Url || #{url := Url} <- sanitize_nwc_relays(mint_relays(Json))],
-                    case lists:any(fun
-                        (#{url := Url, subscribed := true, conn_pid := Pid}) when is_pid(Pid) ->
-                            is_process_alive(Pid) andalso lists:member(Url, Issued);
-                        (_) -> false
-                    end, Connected) of
-                        true -> ok;
-                        false -> {error, no_subscribed_mint_relay}
-                    end;
+                #{service_pubkey := Wallet} = Summary ->
+                    damage_nwc_relay_policy:check_mint(Summary, sanitize_nwc_relays(mint_relays(Json)));
                 _ -> {error, wallet_listener_unavailable}
             end;
         _ -> {error, wallet_identity_unavailable}
@@ -592,7 +584,7 @@ to_nonneg_int(_, Default) ->
 
 sanitize_nwc_relays(Relays0) ->
     Relays1 = damage_nostr:normalize_relays(Relays0),
-    Allowed = maps:from_list([{canonical_url(U), true} || U <- nwc_relay_allowlist()]),
+    Allowed = maps:from_list([{canonical_url(U), true} || U <- damage_nwc_relay_policy:allowlist()]),
     Relays2 =
         [
             R#{url => canonical_url(maps:get(url, R)), proxy => direct}
@@ -602,15 +594,6 @@ sanitize_nwc_relays(Relays0) ->
     %% Do not silently expand to the entire allowlist. The mint endpoint and
     %% listener must use the same explicitly configured NWC relay vector.
     take_unique_relays(5, Relays2).
-
-nwc_relay_allowlist() ->
-    [
-        <<"wss://nos.lol">>,
-        <<"wss://offchain.pub">>,
-        <<"wss://relay.primal.net">>,
-        <<"wss://relay.damus.io">>,
-        <<"wss://nostr-01.yakihonne.com">>
-    ].
 
 canonical_url(Url0) ->
     Url1 = to_bin(Url0),

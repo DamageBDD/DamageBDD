@@ -3,6 +3,10 @@
 
 %% API
 -export([start_link/0, get_prices/0]).
+-export([operations_snapshot/0]).
+-ifdef(TEST).
+-export([finish_refresh/4, snapshot/2]).
+-endif.
 
 -export([sats_to_damage/1]).
 -export([damage_to_sats_quote/2, execution_quote/2]).
@@ -16,6 +20,9 @@
 
 % 10 minutes in milliseconds
 -define(INTERVAL, 10 * 60 * 1000).
+-define(QUOTE_MAX_AGE, (2 * ?INTERVAL)).
+-define(OBSERVATIONS, price_feed_observations).
+-define(HISTORY_SIZE, 16).
 
 -record(state, {
     %% keep existing (BTC/AUD) if you still want it
@@ -54,7 +61,7 @@ damage_to_sats_quote(_Damage, _MaxAgeMs) ->
 execution_quote(Damage, MinSats) when
     is_integer(Damage), Damage >= 0, is_integer(MinSats), MinSats >= 0
 ->
-    MaxAgeMs = 2 * ?INTERVAL,
+    MaxAgeMs = ?QUOTE_MAX_AGE,
     Round = fun(Sats) -> max(MinSats, round(Sats)) end,
     case fresh_quote(Damage, MaxAgeMs, Round) of
         {ok, Quote} ->
@@ -149,21 +156,15 @@ init([]) ->
     {ok, #state{}}.
 
 handle_info(fetch, State) ->
-    NewState2 =
-        case fetch_coinstore_prices() of
-            {ok, #{btc_usdt := BTCUSDT, damage_usdt := DamageUSDT}} ->
-                State#state{
-                    btc_usdt = BTCUSDT,
-                    damage_usdt = DamageUSDT,
-                    updated_ms = erlang:system_time(millisecond)
-                };
-            {error, Reason2} ->
-                ?LOG_WARNING("Failed to fetch Coinstore prices: ~p", [Reason2]),
-                State
-        end,
-
+    Started = (observations(State))#{
+        last_attempt_ms => erlang:system_time(millisecond), refreshing => true
+    },
+    publish(Started),
+    Reply = try fetch_coinstore_prices() catch _:_ -> {error, fetch_failed} end,
+    {NewState, Finished} = finish_refresh(Reply, erlang:system_time(millisecond), State, Started),
+    publish(Finished),
     erlang:send_after(?INTERVAL, self(), fetch),
-    {noreply, NewState2};
+    {noreply, NewState};
 handle_info(_, State) ->
     {noreply, State}.
 
@@ -186,7 +187,77 @@ terminate(_Reason, _State) ->
     ok.
 
 code_change(_OldVsn, State, _Extra) ->
+    %% A hot upgrade can occur between fetches. Keep the known cache time,
+    %% leaving pre-upgrade attempts unknown rather than inventing a history.
+    case whereis(?MODULE) =:= self() of
+        true -> publish(observations(State));
+        false -> ok
+    end,
     {ok, State}.
+
+%% Keep the original server state layout. A single protected ETS row belongs
+%% to this feed process and disappears when it exits. Reads do not wait behind
+%% the exchange HTTP call and cannot cause a refresh, quote or invoice.
+operations_snapshot() ->
+    snapshot(observations(#state{}), erlang:system_time(millisecond)).
+
+observations(State) ->
+    try
+        Pid = whereis(?MODULE),
+        true = is_pid(Pid),
+        Tid = ets:whereis(?OBSERVATIONS),
+        Pid = ets:info(Tid, owner),
+        ets:lookup_element(Tid, latest, 2)
+    catch _:_ ->
+        Updated = cached_time(State),
+        #{price_updated_ms => Updated, last_success_ms => Updated,
+          last_failure_ms => null, last_attempt_ms => null, refreshing => false, history => []}
+    end.
+
+publish(Info) ->
+    %% Diagnostic storage must never interfere with pricing.
+    try
+        Table = case ets:whereis(?OBSERVATIONS) of
+            undefined -> ets:new(?OBSERVATIONS, [named_table, protected, set]);
+            Tid -> Tid
+        end,
+        case ets:info(Table, owner) =:= self() of
+            true -> ets:insert(Table, {latest, Info});
+            false -> ok
+        end
+    catch error:badarg -> ok
+    end.
+
+cached_time(#state{btc_usdt = B, damage_usdt = D, updated_ms = Time})
+  when is_float(B), B > 0, is_float(D), D > 0, is_integer(Time), Time > 0 -> Time;
+cached_time(_) -> null.
+
+finish_refresh(Reply, Now, State, Started) ->
+    {Next, Outcome, Stamp} = case Reply of
+        {ok, #{btc_usdt := B, damage_usdt := D}} when is_float(B), B > 0, is_float(D), D > 0 ->
+            {State#state{btc_usdt = B, damage_usdt = D, updated_ms = Now},
+             <<"success">>, last_success_ms};
+        {ok, #{btc_usdt := B, damage_usdt := D}} ->
+            %% Preserve the existing rejection of non-positive price pairs.
+            ?LOG_WARNING("Invalid Coinstore price pair"),
+            {State#state{btc_usdt = B, damage_usdt = D}, <<"failure">>, last_failure_ms};
+        _ ->
+            ?LOG_WARNING("Failed to fetch Coinstore prices"),
+            {State, <<"failure">>, last_failure_ms}
+    end,
+    Entry = #{started_ms => maps:get(last_attempt_ms, Started), finished_ms => Now, outcome => Outcome},
+    History = lists:sublist([Entry | maps:get(history, Started)], ?HISTORY_SIZE),
+    {Next, Started#{Stamp => Now, price_updated_ms => cached_time(Next),
+                    refreshing => false, history => History}}.
+
+snapshot(Info, Now) ->
+    {Status, Age} = case maps:get(price_updated_ms, Info) of
+        T when is_integer(T), Now >= T, Now - T =< ?QUOTE_MAX_AGE -> {<<"fresh">>, Now - T};
+        T when is_integer(T), Now >= T -> {<<"stale">>, Now - T};
+        _ -> {<<"unavailable">>, null}
+    end,
+    Info#{status => Status, price_age_ms => Age, interval_ms => ?INTERVAL,
+          max_age_ms => ?QUOTE_MAX_AGE}.
 
 -spec fetch_coinstore_prices() ->
     {ok, #{btc_usdt := float(), damage_usdt := float()}} | {error, term()}.

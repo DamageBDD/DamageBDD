@@ -226,7 +226,7 @@ issue_challenge(Req0, Scope, AmountMsat, BodyBin, MacB64, Uses, Bolt11, PaymentH
             BodyBin,
             Req0
         ),
-    damage_metrics:l402_challenged(),
+    damage_metrics:l402_challenged(maps:get(path, Req0, undefined)),
     {Req1, Meta}.
 
 %% Accept the facade's current map result and an explicitly wrapped success.

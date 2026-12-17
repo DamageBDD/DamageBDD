@@ -152,6 +152,26 @@
           <div id="node-context-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-context" hidden>
             {{{node_context_tab}}}
           </div>
+          <div id="node-operations-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-operations" hidden>
+            <div class="ops-heading">
+              <div>
+                <p class="workspace-eyebrow">OPERATOR SNAPSHOT</p>
+                <h1>Node operations</h1>
+              </div>
+              <div class="ops-actions">
+                <button type="button" class="workspace-button" id="ops-refresh">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true"><path d="M20 11A8 8 0 1 0 18 17M20 5v6h-6"/></svg>
+                  Refresh
+                </button>
+                <button type="button" class="workspace-button workspace-primary" id="ops-download" disabled>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+                  Download JSON
+                </button>
+              </div>
+            </div>
+            <p id="ops-status" role="status" aria-live="polite"></p>
+            <div id="ops-observations"></div>
+          </div>
           <div id="node-transactions-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-transactions" hidden>
             {{{node_transactions_tab}}}
           </div>
@@ -211,6 +231,8 @@
     <script type="module" src="/static/js/verification.js"></script>
     {{#authenticated}}<script type="module" src="/static/js/agent-dashboard.js?v=dashboard-agents-v1"></script>{{/authenticated}}
     {{#node_admin}}
+    <link rel="stylesheet" href="/static/css/node-operations.css">
+    <script type="module" src="/static/js/node-operations.js"></script>
     <link rel="stylesheet" href="/static/css/node-bunker.css?v=bunker-operator-flow-20261206">
     <script type="module" src="/static/js/node-bunker.js?v=bunker-operator-flow-20261206"></script>
     <script type="module" src="/static/js/node-wallet.js"></script>

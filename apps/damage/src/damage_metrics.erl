@@ -14,7 +14,8 @@
 -include_lib("kernel/include/logger.hrl").
 
 -export([init/0, update/2, observe_http/1, observe_step/3, observe_feature/2]).
--export([l402_challenged/0, l402_paid/1, l402_redeemed/0]).
+-export([l402_challenged/0, l402_challenged/1, l402_paid/1, l402_redeemed/0]).
+-export([operations_snapshot/0]).
 -export([fetch_metrics/1]).
 
 -ifdef(TEST).
@@ -22,6 +23,7 @@
 -endif.
 
 -define(DEFAULT_HTTP_TIMEOUT, 60000).
+-define(ROUTES, [execute_feature, nwc_mint, metrics, other]).
 
 init() ->
     %% Keep the existing account-scoped step gauges for dashboards. Adding
@@ -39,11 +41,14 @@ init() ->
         {labels, ["ae_account", "hash"]}]),
     declare_counter(damage_http_requests_total, [route, status],
         "Completed HTTP request streams by route group and wire status."),
+    declare_counter(damage_l402_challenges_by_route_total, [route],
+        "Issued L402 invoice challenges grouped by the HTTP request route."),
     lists:foreach(fun(Route) ->
+        prometheus_counter:inc(damage_l402_challenges_by_route_total, [Route], 0),
         lists:foreach(fun(Status) ->
             prometheus_counter:inc(damage_http_requests_total, [Route, Status], 0)
         end, ["200", "400", "402", "404", "500", "503"])
-    end, [execute_feature, nwc_mint, metrics, other]),
+    end, ?ROUTES),
     declare_counter(damage_feature_executions_total, [outcome],
         "Completed feature runner invocations through the HTTP execution API (dry runs excluded)."),
     lists:foreach(fun(Outcome) ->
@@ -142,7 +147,11 @@ observe_real(Config, Run, Observe) ->
     end.
 
 l402_challenged() ->
-    record(fun() -> prometheus_counter:inc(damage_l402_challenges_total) end).
+    l402_challenged(undefined).
+
+l402_challenged(Path) ->
+    record(fun() -> prometheus_counter:inc(damage_l402_challenges_total) end),
+    record(fun() -> prometheus_counter:inc(damage_l402_challenges_by_route_total, [route(Path)]) end).
 
 l402_paid(Msat) ->
     record(fun() ->
@@ -152,6 +161,43 @@ l402_paid(Msat) ->
 
 l402_redeemed() ->
     record(fun() -> prometheus_counter:inc(damage_l402_redemptions_total) end).
+
+%% Local reads only. Issuance and HTTP stream completion are distinct events.
+%% A sample during a request can differ even when both events are accounted for.
+operations_snapshot() ->
+    Counts = #{
+        challenges => counter(damage_l402_challenges_total, []),
+        payments => counter(damage_l402_payments_total, []),
+        received_msat => counter(damage_l402_received_msat_total, []),
+        redemptions => counter(damage_l402_redemptions_total, []),
+        routes => maps:from_list([{Route, route_counts(Route)} || Route <- ?ROUTES]),
+        runs => maps:from_list([{Outcome, counter(damage_feature_executions_total, [Outcome])}
+            || Outcome <- [ok, notok, error]]),
+        steps => maps:from_list([{Step, sample(prometheus_gauge, Step, ["all"])}
+            || Step <- [success, fail, error, notfound]])
+    },
+    Counts#{available => complete(Counts)}.
+
+route_counts(Route) ->
+    #{
+        challenges => counter(damage_l402_challenges_by_route_total, [Route]),
+        http_200 => counter(damage_http_requests_total, [Route, "200"]),
+        http_400 => counter(damage_http_requests_total, [Route, "400"]),
+        http_402 => counter(damage_http_requests_total, [Route, "402"]),
+        http_503 => counter(damage_http_requests_total, [Route, "503"])
+    }.
+
+counter(Name, Labels) -> sample(prometheus_counter, Name, Labels).
+
+sample(Module, Name, Labels) ->
+    try Module:value(Name, Labels) of
+        N when is_number(N), N >= 0, N == trunc(N) -> trunc(N);
+        _ -> null
+    catch _:_ -> null
+    end.
+
+complete(Values) when is_map(Values) -> lists:all(fun complete/1, maps:values(Values));
+complete(N) -> is_integer(N).
 
 %% Observability failures must not turn a settled payment or a completed run
 %% into a retryable operation. Startup declaration failures still surface.

@@ -166,14 +166,12 @@ check_ledger(#{owner := Owner, registry_ct := Parent, ledger_ct := Ct,
 live_listener(Wallet, Relays) ->
     true = is_binary(Wallet) andalso byte_size(Wallet) =:= 64,
     32 = byte_size(binary:decode_hex(Wallet)),
-    #{service_pubkey := Wallet, stopped := false, health_status := healthy,
-      connected_relays := Connected} = damage_nwc_listener:state_summary(),
-    Issued = [Url || #{url := Url} <- Relays],
-    need(lists:any(fun
-        (#{url := Url, subscribed := true, conn_pid := Pid}) when is_pid(Pid) ->
-            is_process_alive(Pid) andalso lists:member(Url, Issued);
-        (_) -> false
-    end, Connected), no_subscribed_mint_relay).
+    #{service_pubkey := Wallet, stopped := false, health_status := healthy} =
+        Summary = damage_nwc_listener:state_summary(),
+    case damage_nwc_relay_policy:check_mint(Summary, Relays) of
+        ok -> ok;
+        {error, Reason} -> throw({stop, Reason})
+    end.
 
 policy(Json) ->
     %% No client-directed ledger, owner, key, mode or unbounded limit.

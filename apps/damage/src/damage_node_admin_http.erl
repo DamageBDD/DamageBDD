@@ -16,6 +16,11 @@
 trails() ->
     [
         trails:trail(
+            "/api/node_admin/operations", damage_operations_http, #{},
+            #{get => #{tags => ?TRAILS_TAG, produces => ["application/json"],
+                        description => "Read local relay, L402 and price observations."}}
+        ),
+        trails:trail(
             "/api/node_admin/transactions",
             damage_node_admin_http,
             #{action => transactions},

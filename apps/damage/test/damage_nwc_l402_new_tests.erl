@@ -37,6 +37,7 @@ stage(Tab) ->
           {listener, hex(8), Fail(nwc_listener)},
           {health, degraded, Fail(nwc_listener)},
           {subscribed, false, {error, no_subscribed_mint_relay}},
+          {required, 2, {error, insufficient_subscribed_mint_relays}},
           {store_error, true, {error, new_wallet_index_unavailable}},
           {prior_policy, Sensitive, Fail(client_policy)},
           {totals, Sensitive, Fail(client_totals)},
@@ -92,7 +93,7 @@ exercise(Tab) ->
         no_invoice(#{}, 503),
         true = ets:delete(Tab, Key)
     end, [{owner, ak(8)}, {parent, ct(8)}, {ledger, ct(9)}, {default, ct(8)},
-          {admin, ak(7)}, {listener, hex(7)}, {subscribed, false},
+          {admin, ak(7)}, {listener, hex(7)}, {subscribed, false}, {required, 2},
           {funds, 0}, {prior_policy, {false, 1, 2, 0, 0}}, {store_error, true}]),
     no_invoice(#{body => <<"{\"max_single_sat\":0}">>}, 503),
     no_invoice(#{body => <<"{\"ledger_ct\":\"other\"}">>}, 503),
@@ -205,7 +206,7 @@ mocks(Tab) ->
     end),
     X(datestring, format, fun(_, _) -> {ok, "20261216000000"} end),
     X(price_feed, sats_to_damage, fun(_) -> 0 end),
-    X(damage_metrics, l402_challenged, fun() -> ok end),
+    X(damage_metrics, l402_challenged, fun(_) -> ok end),
     X(damage_metrics, l402_paid, fun(_) -> ok end),
     X(damage_metrics, l402_redeemed, fun() -> ok end),
     X(damage_nostr, normalize_relays, fun(_) -> [#{url => ?REL}] end),
@@ -213,6 +214,7 @@ mocks(Tab) ->
     X(nostrlib_schnorr, new_publickey, fun(S) -> {ok, G(client, crypto:hash(sha256, S))} end),
     X(damage_nwc_listener, state_summary, fun() ->
         #{service_pubkey => G(listener, hex(5)), stopped => false, health_status => G(health, healthy),
+          min_connected_relays => G(required, 1),
           connected_relays => [#{url => ?REL, subscribed => G(subscribed, true), conn_pid => self()}]}
     end),
     X(secrets, ready, fun() -> true end),
