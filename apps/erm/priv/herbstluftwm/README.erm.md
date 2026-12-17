@@ -12,6 +12,10 @@ The first is read before environment/theme selection; the second is read after
 the WM configuration, before unlocking. The package does not overwrite an
 existing configuration or automatically source an unrelated user `autostart`.
 
+On desktop, Surface and PinePhone, tiled and floating windows have no WM title
+bar or border. Tiled frames have no padding or gaps. To enable WM titles, add
+`hc attr theme.title_when always` to `local-post.sh` and run `herbstclient reload`.
+
 Run `herbstclient reload` or press Super+Shift+R to restore the configured
 rules for open windows. Put personal `hc rule` commands in `local-post.sh`.
 ERM loads these last, then applies the final rules to clients on every tag.

@@ -290,6 +290,24 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         self.assertTrue(any(row[:1] == ['st'] for row in rows))
         self.assertFalse(any(row[:1] == ['xterm'] for row in rows))
 
+    def test_frameless_defaults_on_each_platform(self):
+        for platform in ('desktop', 'surface', 'pinephone'):
+            with self.subTest(platform=platform):
+                self.log.unlink(missing_ok=True)
+                self.env['ERM_HLWM_PLATFORM'] = platform
+                result = self.run_autostart()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                values = {row[1]: row[2] for row in self.commands()
+                          if len(row) == 3 and row[0] in ('attr', 'set', 'set_attr')}
+                self.assertEqual(values['theme.title_when'], 'never')
+                self.assertEqual(values['show_frame_decorations'], 'none')
+                for key in ('frame_border_width', 'frame_gap', 'frame_padding', 'window_gap',
+                            'theme.border_width', 'theme.padding_left', 'theme.padding_right',
+                            'theme.padding_top', 'theme.padding_bottom'):
+                    self.assertEqual(values[key], '0', key)
+                for mode in ('tiling', 'floating'):
+                    self.assertEqual(values.get(f'theme.{mode}.border_width', values['theme.border_width']), '0')
+
     def test_named_terminal_rules_follow_shortcut_tags_on_each_platform(self):
         for platform, expected in [('desktop', ['4', '1', '3']),
                                    ('pinephone', ['code', 'main', 'term'])]:
