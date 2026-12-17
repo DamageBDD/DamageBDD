@@ -80,13 +80,14 @@ erm apps
 erm lens
 erm chat
 erm dj
+erm gym
 erm player
 erm shell
 ```
 
 `erm open APP` is equivalent to `erm APP`. Available apps are Lens, Chat, DJ,
-Games, Player, Maps, Anatomy, Voice and Node Unlock; `erm apps` lists their command names without
-requiring a running service. `erm status`, `erm logs`, `erm check`, `erm stop`
+Games, [Gym](../../doc/erm_gym.md), Shop, Player, Maps, Anatomy, Voice and Node Unlock.
+Use `erm apps` to list their command names even when the service is stopped. `erm status`, `erm logs`, `erm check`, `erm stop`
 and `erm credentials` expose the existing service helpers.
 
 `erm-shell` is an alias for `erm shell`; both accept `--reconnect`. Only one

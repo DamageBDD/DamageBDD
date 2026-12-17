@@ -103,7 +103,7 @@ apps() ->
         false -> [];
         Path -> [{Title,{spawn,[Path,Arg]},true} || {Title,Arg} <-
                  [{"ECAI Chat","chat"},{"Voice","voice"},{"Maps","maps"},
-                  {"Media","player"},{"ECDJ","dj"},{"Shop","shop"}]]
+                  {"Media","player"},{"ECDJ","dj"},{"Gym","gym"},{"Shop","shop"}]]
     end,
     Menus ++ [{"Terminal",{spawn,[tool("term.sh"),"--plain"]},true}] ++
         Commands ++ [{"Session…",{spawn,[tool("session-menu")]},true}].

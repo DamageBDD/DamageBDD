@@ -6,7 +6,7 @@
 -include_lib("wx/include/wx.hrl").
 -include_lib("kernel/include/logger.hrl").
 
--export([start/1, show/0, close/0]).
+-export([start/1, show/0, close/0, show_legacy/0, close_legacy/0]).
 -export([
     init/1, terminate/2, code_change/3, handle_call/3, handle_cast/2, handle_info/2, handle_event/2
 ]).
@@ -27,15 +27,19 @@
 -define(COLS, ["Exercise", "Sets", "Reps", "Load", "Result", "RPE"]).
 -define(DEFAULT_ROWS, 18).
 
+show() -> erm_gym:show().
+close() -> erm_gym:close().
+
+%% The old grid remains available for manual CSV/Org logging.
 start(Config) -> wx_object:start_link(?MODULE, Config, []).
 
-show() ->
+show_legacy() ->
     case gproc:lookup_local_name({?MODULE, workout}) of
         undefined -> start([]);
         Pid -> wx_object:call(Pid, show)
     end.
 
-close() ->
+close_legacy() ->
     case gproc:lookup_local_name({?MODULE, workout}) of
         undefined -> ok;
         Pid -> wx_object:call(Pid, close)

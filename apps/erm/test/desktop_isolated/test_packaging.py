@@ -9,6 +9,7 @@ import unittest
 
 APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
+GYM_MODULES = ("erm_gym", "erm_gym_ui", "erm_gym_session", "erm_gym_store", "erm_gym_program", "gymapp_gtkgs")
 SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
                 "erm_shop_catalogue", "erm_shop_catalogue_http", "erm_shop_off", "erm_shop_off_bulk", "erm_shop_estimate",
                 "erm_shop_woocommerce", "erm_shop_cln", "erm_shop_rest", "erm_shop_qr")
@@ -283,6 +284,9 @@ class StagingTests(unittest.TestCase):
         shutil.copytree(APP / "priv/applications", self.release / "lib/erm-0.1.0/priv/applications")
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
                         dirs_exist_ok=True)
+        shutil.copytree(APP / "priv/erm_gym", self.release / "lib/erm-0.1.0/priv/erm_gym")
+        for name in GYM_MODULES:
+            (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         shutil.copy2(APP / "priv/bin/erm_tmux_server",
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
         for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
@@ -536,6 +540,32 @@ class StagingTests(unittest.TestCase):
         p = self.stage()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("erm_mpv_service.beam", p.stderr)
+
+    def test_gym_desktop_assets_and_modules_are_required(self):
+        priv = self.release / "lib/erm-0.1.0/priv"
+        entry = priv / "applications/erm-gym.desktop"
+        self.assertIn("Exec=erm gym", entry.read_text().splitlines())
+        beams = [priv.parent / "ebin" / f"{name}.beam" for name in GYM_MODULES]
+        for path in (entry, priv / "erm_gym/gym.css", *beams):
+            with self.subTest(file=path.name):
+                content = path.read_bytes()
+                path.unlink()
+                try:
+                    result = self.stage()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(path.name, result.stderr)
+                    self.assertFalse((self.release / "bin/erm").exists())
+                finally:
+                    path.write_bytes(content)
+
+    def test_gym_workbook_importer_and_guide_are_staged(self):
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        share = self.release / "share/erm-user"
+        importer = share / "erm_gym_import.py"
+        self.assertEqual(importer.read_bytes(), (APP / "tools/erm_gym_import.py").read_bytes())
+        self.assertTrue(os.access(importer, os.X_OK))
+        self.assertEqual((share / "erm_gym.md").read_bytes(), (APP / "doc/erm_gym.md").read_bytes())
 
     def test_shop_desktop_entry_launches_the_bundled_cli_app(self):
         path = self.release / "lib/erm-0.1.0/priv/applications/erm-shop.desktop"

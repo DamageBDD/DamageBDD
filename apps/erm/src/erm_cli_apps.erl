@@ -23,6 +23,7 @@ catalog() ->
         {"chat", "ECAI conversations", chat},
         {"dj", "ECDJ music discovery", dj},
         {"games", "Native game library and launcher", games},
+        {"gym", "Follow a training plan and log sets solo or with a coach", gym},
         {"shop", "Browse products, check out with Lightning and view receipts", shop},
         {"packages", "Manage Arch packages, holds, upgrades and verification", packages},
         {"player", "MPV music player", player},
@@ -122,6 +123,7 @@ dispatch(lens, Call) -> Call(erm_lens, show, []);
 dispatch(chat, Call) -> Call(erm_chat, show, []);
 dispatch(dj, Call) -> Call(erm_dj, show, []);
 dispatch(games, Call) -> Call(erm_games, show, []);
+dispatch(gym, Call) -> Call(erm_gym, show, []);
 dispatch(shop, Call) -> Call(erm_shop, show, []);
 dispatch(packages, Call) -> Call(erm_pkg_ui, show, []);
 dispatch(maps, Call) -> Call(erm_maps, show, []);

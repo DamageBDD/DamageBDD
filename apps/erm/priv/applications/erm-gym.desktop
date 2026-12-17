@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Gym
+Comment=Follow a training plan and log sets solo or with a coach
+Exec=erm gym
+TryExec=erm
+Icon=appointment-new
+Terminal=false
+Categories=Utility;
+Keywords=GymApp;Workout;Exercise;Training;Sports;Fitness;Coach;Sets;Reps;
+StartupWMClass=erm_gym

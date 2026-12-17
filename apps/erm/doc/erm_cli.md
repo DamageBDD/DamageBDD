@@ -27,6 +27,7 @@ graphical autostart hook already starts the service.
 | `erm chat` | Open ECAI conversations |
 | `erm dj` | Open ECDJ controls |
 | `erm games` / `erm open games` | Open the native game library and launch settings |
+| `erm gym` / `erm open gym` | Open [Gym](erm_gym.md) for solo or trainer-led sessions |
 | `erm shop` / `erm open shop` | Open [Shop](erm_shop.md) for Lightning checkout and receipts |
 | `erm player` | Open MPV controls |
 | `erm maps` | Open Maps; requires the native libshumate capability |

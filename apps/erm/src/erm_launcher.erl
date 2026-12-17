@@ -49,6 +49,11 @@ get_apps() ->
             label => "Games"
         },
         #{
+            module => erm_gym,
+            icon => create_bitmap("Gym"),
+            label => "ERM Gym"
+        },
+        #{
             module => erm_shop,
             icon => create_bitmap("Shop"),
             label => "ERM Shop"
