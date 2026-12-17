@@ -8,13 +8,13 @@ main([]) ->
     Here = filename:dirname(filename:absname(escript:script_name())),
     Src = filename:join([Here,"..","..","src"]),
     Files = filelib:wildcard(filename:join(Src,"erm_panel*.erl")) ++
-            [filename:join(Src,F) || F <- ["erm_dm_ops.erl","hlwm_events.erl"]],
+            [filename:join(Src,F) || F <- ["erm_dm_ops.erl","hlwm_events.erl","gtkgs.erl"]],
     [build(F) || F <- Files],
     case os:getenv("ERM_PANEL_TEST_GTK") of
         false -> ok;
         _ ->
             [build(filename:join(Src,F)) || F <- [
-                "gtknode4_sup.erl","gtknode4.erl","gtknode4_port.erl","gtkgs.erl","erm_log.erl"]]
+                "gtknode4_sup.erl","gtknode4.erl","gtknode4_port.erl","erm_log.erl"]]
     end,
     Tests = [build(F) || F <- filelib:wildcard(filename:join(Here,"*_tests.erl"))],
     case os:getenv("ERM_PANEL_TEST_SESSION") of

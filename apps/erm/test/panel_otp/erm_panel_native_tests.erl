@@ -43,7 +43,7 @@ smoke(Path) ->
         erm_panel ! {gtkgs,0,change,search,[#{text=><<"Sydney">>}]},
         erm_panel ! {gtkgs,0,keypress,[],[escape]},
         #{overlay:=none} = erm_panel:status(),
-        await(fun(#{samples:=N}) -> N>=1 end),
+        sampler_backpressure(whereis(erm_panel)),
         erm_panel ! {panel_hook,activity},
         #{overlay:=activity} = erm_panel:status(),
         Item = #{id=><<"test">>,icon=><<"audio-volume-high-symbolic">>,
@@ -118,3 +118,25 @@ tag_switches(D) ->
             ?assertEqual({use,0,<<"dev">>},gtkgs:read(First,data)),
             ?assertMatch(#{label:=<<"dev">>,tooltip:=<<"Workspace dev">>},gtkgs:read(First,options))
     end.
+
+sampler_backpressure(Panel) ->
+    await(fun(#{samples:=N}) -> N>0 end),
+    #{sampler:=Old,history:=[M|_]} = sys:get_state(Panel),
+    %% Simulate loading the fix into a running VM with the original sender
+    %% and a backlog. Input behind the old readings must still reach GTK.
+    [Panel ! {sample,Old,M} || _ <- lists:seq(1,2205)],
+    Panel ! {gtkgs,0,click,{open,0,menu},[]},
+    ?assertMatch(#{overlay:=menu},gen_server:call(Panel,status,3000)),
+    Panel ! {gtkgs,0,click,close,[]},
+    await(fun(#{samples:=N,overlay:=K}) -> N>0 andalso K=:=none end),
+    #{sampler:=New,history:=Before} = sys:get_state(Panel),
+    ?assertNotEqual(Old,New),
+    %% Block the consumer for two sampling periods. Only one batch can be
+    %% outstanding, and the withheld readings must reach the graph later.
+    ok = sys:suspend(Panel),
+    try
+        timer:sleep(2200),
+        {messages,Queue} = process_info(Panel,messages),
+        ?assertEqual(1,length([ok || {samples,Pid,_} <- Queue,Pid=:=New]))
+    after ok = sys:resume(Panel) end,
+    await(fun(#{samples:=N}) -> N>=length(Before)+2 end).

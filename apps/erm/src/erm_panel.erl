@@ -1,4 +1,4 @@
-%% ERM desktop panel. The only process that mutates GTKGS widgets.
+%% ERM desktop panel. Owns all GTKGS widgets and handles their input.
 -module(erm_panel).
 -behaviour(gen_server).
 -export([main/0, start/0, stop/0, status/0, show/1, start_link/0]).
@@ -80,8 +80,7 @@ init([]) ->
     ok = erm_panel_hlwm:subscribe(),
     Opts = config(fun os:getenv/2),
     Db = erm_panel_clock:load(),
-    Parent = self(),
-    Sampler = spawn_link(fun() -> sample(Parent,erm_panel_metrics:new()) end),
+    Sampler = start_sampler(),
     self() ! pointer,
     self() ! minute,
     {ok,times(#{config=>Opts,db=>Db,bars=>[],history=>[],items=>[],count=>0,
@@ -103,12 +102,50 @@ number(Value,Low,High,Default) ->
         _ -> Default
     end.
 
-sample(Owner,State) ->
+%% Keep collecting at 1 Hz even if GTK is busy. At most one batch can be
+%% in the panel mailbox. Hold missed readings here for the minute graph.
+start_sampler() ->
+    Owner = self(),
+    spawn_link(fun() -> sample(Owner,erm_panel_metrics:new(),[],true) end).
+
+sample(Owner,State,Pending,Ready) ->
     Start = erlang:monotonic_time(millisecond),
     {M,New} = erm_panel_metrics:sample(State),
-    Owner ! {sample,self(),M},
     Wait = max(50,1000+Start-erlang:monotonic_time(millisecond)),
-    receive stop -> ok after Wait -> sample(Owner,New) end.
+    erlang:send_after(Wait,self(),tick),
+    sampling(Owner,New,[M|lists:sublist(Pending,59)],Ready).
+
+sampling(Owner,State,[_|_]=Batch,true) ->
+    Owner ! {samples,self(),Batch},
+    sampling(Owner,State,[],false);
+sampling(Owner,State,Pending,Ready) ->
+    receive
+        stop -> ok;
+        next -> sampling(Owner,State,Pending,true);
+        tick -> sample(Owner,State,Pending,Ready)
+    end.
+
+%% GTKGS routes events to the widget creator. Only pass explicit refs to
+%% the helper, never ownership. Collapse intervening paints to the latest
+%% history instead of replaying one synchronous GTK transaction per tick.
+paint(#{history:=[]}=S) -> S;
+paint(#{bars:=[]}=S) -> S;
+paint(#{painter:=_}=S) -> S#{repaint=>true};
+paint(#{bars:=Bars,history:=History,popup:=P}=S) ->
+    Targets = [maps:with([width,cpu,memory,net],B) || B <- Bars],
+    Activity = case P of #{kind:=activity} -> P; _ -> none end,
+    Pid = spawn_link(fun() ->
+        lists:foreach(fun(B) -> erm_panel_view:metrics(B,History) end,Targets),
+        erm_panel_flyout:activity(Activity,History)
+    end),
+    S#{painter=>Pid,repaint=>false}.
+
+%% Retire the writer before destroying its refs or removing the graph CSS.
+cancel_paint(#{painter:=Pid}=S) ->
+    exit(Pid,shutdown),
+    receive {'EXIT',Pid,_} -> ok end,
+    maps:without([painter,repaint],S);
+cancel_paint(S) -> S.
 
 times(#{db:=Db,config:=#{zones:=Ids}}=S) ->
     T = erlang:system_time(second),
@@ -117,6 +154,7 @@ times(#{db:=Db,config:=#{zones:=Ids}}=S) ->
 handle_call(status,_,#{bars:=Bars,history:=H,items:=Items,count:=N,popup:=P}=S) ->
     {reply,#{docks=>[maps:with([index,rect,xid,primary],B) || B <- Bars],
              samples=>length(H),status_notifiers=>length(Items),xembed=>N,
+             painting=>maps:is_key(painter,S),repaint=>maps:get(repaint,S,false),
              overlay=>case P of none -> none; _ -> maps:get(kind,P) end},S};
 handle_call(_,_,S) -> {reply,{error,unsupported},S}.
 
@@ -136,10 +174,23 @@ handle_info({panel_menu,Key,[_|_]=Rows},#{items:=Items}=S) ->
         true -> {noreply,open({sni,Key,Rows},primary(S),true,S)};
         false -> {noreply,S}
     end;
-handle_info({sample,Pid,M},#{sampler:=Pid,history:=Old,bars:=Bars,popup:=P}=S) ->
-    History = [M|lists:sublist(Old,59)],
-    [erm_panel_view:metrics(B,History) || B <- Bars],
-    {noreply,S#{history=>History,popup=>erm_panel_flyout:activity(P,History)}};
+%% A live code load leaves the old sampler in its local loop. Replace it
+%% once. Queued single samples from its PID are stale, but keep all input.
+handle_info({sample,Pid,_},#{sampler:=Pid}=S) ->
+    Pid ! stop,
+    {noreply,S#{sampler=>start_sampler(),history=>[]}};
+handle_info({samples,Pid,Batch},#{sampler:=Pid,history:=Old}=S) ->
+    Pid ! next,
+    {noreply,paint(S#{history=>lists:sublist(Batch++Old,60)})};
+handle_info({'EXIT',Pid,Reason},#{painter:=Pid,repaint:=Again}=S) ->
+    Next = maps:without([painter,repaint],S),
+    case Reason of
+        normal when Again -> {noreply,paint(Next)};
+        normal -> {noreply,Next};
+        _ ->
+            logger:warning("ERM panel metric update failed: ~P",[Reason,6]),
+            {noreply,Next}
+    end;
 handle_info(minute,S) ->
     #{bars:=Bars,popup:=P,local:=Local,pins:=Pins} = Next = times(S),
     erlang:send_after(60010-erlang:system_time(millisecond) rem 60000,self(),minute),
@@ -174,7 +225,7 @@ terminate(_,#{sampler:=Pid}=S) ->
 desktop([],S) ->
     {W,H} = erm_panel_x11:screen(),
     desktop([#{index=>0,rect=>{0,0,W,H},tags=>[],title=><<>>,focused=>true}],S);
-desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,history:=History,
+desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,
              local:=Local,pins:=Pins}=S0) ->
     Capacity = erm_panel_view:style(Ds,maps:get(styled_tags,S0,0)),
     S = S0#{styled_tags=>Capacity},
@@ -189,14 +240,13 @@ desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,history:=History,
             Ready = tray(Reset#{bars=>Built},0),
             [begin
                  erm_panel_view:clocks(B,Local,Pins),
-                 case History of [] -> ok; _ -> erm_panel_view:metrics(B,History) end,
                  erm_panel_view:show(B)
              end || B <- maps:get(bars,Ready)],
-            Ready
+            paint(Ready)
     end.
 
 teardown(#{bars:=Bars}=S) ->
-    Reset = close(S),
+    Reset = close(cancel_paint(S)),
     erm_panel_x11:detach(),
     [gtkgs:destroy(Win) || #{win:=Win} <- Bars],
     Reset#{bars=>[]}.
@@ -233,9 +283,11 @@ toggle(K,B,S) -> open(K,B,true,S).
 open(_,none,_,S) -> S;
 open(K,B,Pin,S) ->
     Next = close(S),
-    Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next)}.
+    Open = Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next)},
+    case K of activity -> paint(Open); _ -> Open end.
 
-close(#{popup:=P}=S) ->
+close(#{popup:=P}=S0) ->
+    S = case P of #{kind:=activity} -> cancel_paint(S0); _ -> S0 end,
     erm_panel_flyout:close(P),
     S#{popup=>none,hover=>blocked}.
 

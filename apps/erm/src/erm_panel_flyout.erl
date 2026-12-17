@@ -21,7 +21,7 @@ open(Kind,Bar,Pin,S) ->
     P = Win#{kind=>Kind,index=>maps:get(index,Bar),pinned=>false,meta=>Meta},
     View = case Kind of
         clock -> clock(Sheet,P,S);
-        activity -> stats(Sheet,P,S);
+        activity -> stats(Sheet,P);
         _ ->
             Menu = scroll(Sheet),
             [item(Menu,Choice) || Choice <- Content],
@@ -161,14 +161,14 @@ escape(T) ->
 sun(true) -> "<span foreground='#ffc766'>☀</span>";
 sun(false) -> "<span foreground='#b9abff'>☾</span>".
 
-stats(Sheet,P,S) ->
+stats(Sheet,P) ->
     List = scroll(Sheet),
     Cards = [{cpu,"Processor","ep_cpu"},{memory,"Memory","ep_memory"},
              {network,"Network","ep_network"},{disk,"Storage","ep_disk"}],
     Stack = element(3,maps:get(rect,P))<450,
     Refs = maps:from_list([{K,card(List,T,C,Stack)} || {K,T,C} <- Cards]),
     Footer = label(List,"","ep_meta"),
-    activity(P#{cards=>Refs,footer=>Footer},maps:get(history,S)).
+    P#{cards=>Refs,footer=>Footer}.
 
 card(List,Title,Class,Stack) ->
     Box = col(List,"ep_card"),
