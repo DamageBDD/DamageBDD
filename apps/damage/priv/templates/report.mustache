@@ -1,43 +1,34 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>DamageBDD Reports - {{hash}}</title>
-  <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico">
-
-  <!-- PureCSS + theme -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/purecss@3.0.0/build/pure-min.css">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/purecss@3.0.0/build/grids-responsive-min.css">
-  <link rel="stylesheet" type="text/css" href="/static/css/main.css?theme=semantic-v2" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Run artifacts · DamageBDD</title>
+  <link rel="icon" href="/static/img/favicon.ico">
+  <link rel="stylesheet" href="/static/css/report-viewer.css">
+  <script defer src="/static/js/report-viewer.js"></script>
 </head>
-<body>
-  <div id="content">
-    <!-- Topbar -->
-    <div class="topbar">
-      <div class="site-header">
-        <img class="logo" src="{{logo_image}}" alt="DamageBDD Logo" />
-        <div class="brand-text">
-          <div class="title">DamageBDD</div>
-          <div class="subtitle">BDD Run Reports and Artifacts</div>
-        </div>
-      </div>
+<body data-cid="{{hash}}" data-base="{{report_url}}">
+  <a class="skip" href="#results">Skip to artifacts</a>
+  <header>
+    <div class="wrap bar">
+      <nav aria-label="Breadcrumb">
+        <span class="brand"><img src="/static/img/logo.png" alt="">DamageBDD</span>
+        <span aria-current="page">Run artifacts</span>
+      </nav>
+      <div id="actions"></div>
     </div>
-    <!-- Reports Panel -->
-    <div id="reports-tab">
-      <h3>Run Report {{hash}}</h3>
-      <p>Browse DamageBDD run reports for run {{hash}} below:</p>
-      <div id="run-reports-panel">
-        <ul id="reports-list">
-          {{{reports_list}}}
-        </ul>
-      </div>
-    </div>
-
-    <footer>
-      <p id="node-public-key"></p>
-      <p id="node-version"></p>
-    </footer>
-  </div>
+  </header>
+  <main class="wrap">
+    <section id="identity">
+      <div id="type"></div>
+      <div class="heading"><h1>Run artifacts</h1><span id="outcome" hidden></span></div>
+      <div id="meta"></div>
+    </section>
+    <section id="results" aria-label="Run artifacts">
+      <ul id="files">{{{reports_list}}}</ul>
+    </section>
+  </main>
 </body>
 </html>

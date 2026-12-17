@@ -1,45 +1,40 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>DamageBDD Reports - {{hash}}</title>
-  <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico">
-
-  <!-- PureCSS + theme -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/purecss@3.0.0/build/pure-min.css">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/purecss@3.0.0/build/grids-responsive-min.css">
-  <link rel="stylesheet" type="text/css" href="/static/css/reports.css?theme=semantic-v2" />
-  <link rel="stylesheet" type="text/css" href="/static/css/main.css?theme=semantic-v2" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{path}} · Run report · DamageBDD</title>
+  <link rel="icon" href="/static/img/favicon.ico">
+  <link rel="stylesheet" href="/static/css/report-viewer.css">
+  <script defer src="/static/js/report-viewer.js"></script>
 </head>
-<body>
-  <div id="content">
-    <!-- Topbar -->
-    <div class="topbar">
-      <div class="site-header">
-        <img class="logo" src="/static/img/logo.png" alt="DamageBDD Logo" />
-        <div class="brand-text">
-          <div class="title">DamageBDD</div>
-          <div class="subtitle">BDD Run HTML Report</div>
-        </div>
-      </div>
+<body data-cid="{{hash}}" data-base="{{report_url}}" data-file="{{path}}">
+  <a class="skip" href="#results">Skip to results</a>
+  <header>
+    <div class="wrap bar">
+      <nav aria-label="Breadcrumb">
+        <span class="brand"><img src="/static/img/logo.png" alt="">DamageBDD</span>
+        <a aria-label="Run artifacts" href="{{report_url}}">Run artifacts</a>
+        <span aria-current="page">{{path}}</span>
+      </nav>
+      <div id="actions"></div>
     </div>
-    <table class="report-table">
-        <thead>
-          <tr>
-            <th>File</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-            {{{report_fragment}}}
-        </tbody>
-    </table>
-
-    <footer>
-      <p id="node-public-key"></p>
-      <p id="node-version"></p>
-    </footer>
-  </div>
+  </header>
+  <main class="wrap">
+    <section id="identity">
+      <div id="type"></div>
+      <div class="heading"><h1>Run report</h1><span id="outcome" hidden></span></div>
+      <p id="description" hidden></p>
+      <div id="meta"></div>
+    </section>
+    <div id="summary"></div>
+    <section id="results" aria-label="Report results"></section>
+    <!-- IPFS fragments from older runs can contain arbitrary markup. Keep them as text. -->
+    <details id="source" open>
+      <summary>Report source</summary>
+      <pre>{{report_fragment}}</pre>
+    </details>
+  </main>
 </body>
 </html>
