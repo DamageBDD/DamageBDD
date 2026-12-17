@@ -73,9 +73,16 @@ fi
 hc keybind "$Mod-q" close
 hc keybind "$Mod-Shift-Escape" spawn xkill
 
-# Screenshot
-if exists flameshot || exists maim; then
+# All native modes open the editor before anything is copied or saved.
+if [[ -x $HLWM_BIN/screenshot.sh ]] && shot_backend=$("$HLWM_BIN/screenshot.sh" --probe); then
+    if [[ -v ERM_SHOT_DIR ]]; then hc setenv ERM_SHOT_DIR "$ERM_SHOT_DIR"
+    else hc unsetenv ERM_SHOT_DIR; fi
     hc keybind "$Mod-Shift-c" spawn "$HLWM_BIN/screenshot.sh"
+    hc keybind Print spawn "$HLWM_BIN/screenshot.sh"
+    if [[ $shot_backend == erm ]]; then
+        hc keybind Mod1-Print spawn "$HLWM_BIN/screenshot.sh" window
+        hc keybind Shift-Print spawn "$HLWM_BIN/screenshot.sh" full
+    fi
 fi
 
 # Keep a plain terminal available while the ERM/tmux service is starting or

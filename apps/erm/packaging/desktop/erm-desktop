@@ -3,6 +3,9 @@
 set -eu
 case "${1:-}" in
     greeter|session|xsession|panel|check|check-release) [ "$#" -eq 1 ] || exit 64; role=$1 ;;
+    shot)
+        [ "$#" -eq 2 ] || exit 64
+        case "$2" in region|window|full) role=shot ;; *) exit 64 ;; esac ;;
     menu)
         [ "$#" -eq 2 ] || exit 64
         case "$2" in
@@ -17,7 +20,7 @@ case "${1:-}" in
         fi
         role=switch-user ;;
     switch-targets) [ "$#" -eq 1 ] || exit 64; role=switch-targets ;;
-    *) echo 'usage: erm-desktop {greeter|session|xsession|panel|menu MODE|check|check-release|switch-targets|switch-user [SESSION]}' >&2; exit 64 ;;
+    *) echo 'usage: erm-desktop {greeter|session|xsession|panel|menu MODE|shot MODE|check|check-release|switch-targets|switch-user [SESSION]}' >&2; exit 64 ;;
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
@@ -117,6 +120,11 @@ ulimit -c 0
 ERL_CRASH_DUMP=/dev/null
 export ERL_CRASH_DUMP
 case "$role" in
+    shot)
+        umask 077
+        exec "$BINDIR/erlexec" +S 2:2 +A 1 -boot "$rel/desktop_clean" \
+            -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
+            -mode interactive -pa "$root"/lib/*/ebin -noshell -noinput -s erm_shot main -extra "$2" ;;
     menu)
         exec "$BINDIR/erlexec" +S 2:2 +A 1 -boot "$rel/desktop_clean" \
             -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \

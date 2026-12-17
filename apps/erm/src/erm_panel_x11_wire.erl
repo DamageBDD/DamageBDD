@@ -117,18 +117,30 @@ cookie(_,_,_) -> error(invalid_xauthority).
 padded(B) -> [B, <<0:(((-byte_size(B)) band 3)*8)>>].
 
 setup(<<_:32,Base:32/native,Mask:32/native,_:32,Vendor:16/native,_:16,
-        Roots,Formats,_:32,Min,Max,_:32,Data/binary>>, N)
+        Roots,Formats,Order,_:24,Min,Max,_:32,Data/binary>>, N)
   when N < Roots ->
-    Skip = ((Vendor + 3) band -4) + Formats*8,
-    <<_:Skip/binary,Root/binary>> = Data,
-    {Id,Visual} = root(Root,N),
-    #{root=>Id,visual=>Visual,base=>Base,mask=>Mask,screen=>N,keycodes=>{Min,Max}};
+    Skip = (Vendor + 3) band -4,
+    <<_:Skip/binary,Fmts:(Formats*8)/binary,Root/binary>> = Data,
+    Info = root(Root,N),
+    %% ZPixmap byte order belongs to the server, unlike protocol fields.
+    Info#{base=>Base,mask=>Mask,screen=>N,keycodes=>{Min,Max},
+          image_order=>case Order of 0 -> little; 1 -> big end,
+          formats=>[{D,Bpp,Pad} || <<D,Bpp,Pad,_:40>> <= Fmts]};
 setup(_,_) -> error(no_such_x11_screen).
 
-root(<<Id:32/native,_:224,Visual:32/native,_:24,Depths,Data/binary>>, N) ->
+root(<<Id:32/native,_:224,Visual:32/native,_:16,Depth,Depths,Data/binary>>, N) ->
     case N of
-        0 -> {Id,Visual};
+        0 -> #{root=>Id,visual=>Visual,depth=>Depth,
+               root_format=>visual_format(Data,Depths,Visual)};
         _ -> root(skip_depths(Data,Depths),N-1)
+    end.
+
+visual_format(_,0,_) -> undefined;
+visual_format(<<_:16,Count:16/native,_:32,Entries:(Count*24)/binary,Tail/binary>>,N,Visual) ->
+    case [{Class,R,G,B} || <<Id:32/native,Class,_:24,R:32/native,G:32/native,
+                               B:32/native,_:32>> <= Entries, Id =:= Visual] of
+        [Format|_] -> Format;
+        [] -> visual_format(Tail,N-1,Visual)
     end.
 
 skip_depths(Bin,0) -> Bin;

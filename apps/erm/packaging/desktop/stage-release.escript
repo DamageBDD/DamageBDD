@@ -34,6 +34,7 @@ main([Release0, Source0]) ->
              "erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
              "erm_shop_catalogue", "erm_shop_catalogue_http", "erm_shop_off", "erm_shop_off_bulk", "erm_shop_estimate",
              "erm_shop_woocommerce", "erm_shop_cln", "erm_shop_rest", "erm_shop_qr",
+             "erm_shot", "erm_shot_x11", "erm_shot_export",
              "erm_cli", "erm_cli_server", "erm_cli_apps"]),
         required(filename:join([Priv, "applications", "erm-shop.desktop"])),
         required(filename:join([Priv,"shop","off-au.jsonl"])),
@@ -49,7 +50,7 @@ main([Release0, Source0]) ->
         lists:foreach(fun(Name) ->
             required_executable(filename:join([Herbst, "bin", Name])) end,
             ["display-layout", "erm-switch-lock", "session-menu", "term.sh", "focus-term.sh", "focus-tag.sh",
-             "window-index", "erm-menu", "x11-env"]),
+             "window-index", "erm-menu", "x11-env", "screenshot.sh"]),
         required(filename:join([Herbst, "lib", "common.sh"])),
         lists:foreach(fun(Name) ->
             required(filename:join([Herbst, "conf.d", Name ++ ".sh"])) end,
@@ -71,6 +72,8 @@ main([Release0, Source0]) ->
              filename:join([Release,"bin","erm-session-menu"]), 8#755),
         copy(filename:join([Herbst,"bin","erm-menu"]),
              filename:join([Release,"bin","erm-menu"]), 8#755),
+        copy(filename:join([Herbst,"bin","screenshot.sh"]),
+             filename:join([Release,"bin","erm-shot"]), 8#755),
         lists:foreach(fun(Name) -> copy(filename:join(Desktop, Name),
             filename:join([Release,"bin",Name]), 8#755) end,
             ["erm-setup", "erm-login-manager"]),
