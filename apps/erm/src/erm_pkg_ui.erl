@@ -39,6 +39,7 @@ close() ->
 
 init([]) ->
     process_flag(trap_exit, true),
+    _ = erm_log:ensure_handler(),
     Target = application:get_env(erm, pkg_damage_node, node()),
     S = #{target => Target, monitor => monitor(process, gtkgs:server()),
           job => idle, query => <<>>, search => none, view => installed, page => 0,
@@ -197,7 +198,7 @@ request_error(version_changed) -> "Reinstall requires the same version. Review a
 request_error(no_changes) -> "No package changes found in the local cache.";
 request_error(holds_not_enabled) -> "Run sudo /usr/local/libexec/erm-pkg-hold enable on the node first.";
 request_error(database_mismatch) -> "Set damage_pkg dbpath to the DBPath reported by pacman-conf.";
-request_error(plan_failed) -> "Pacman could not prepare this transaction. Check dependencies and refresh.";
+request_error(plan_failed) -> "Preview failed. Check the node logs for damage_pkg or run erm-pkg diagnose.";
 request_error(invalid_holds) -> "Check the ERM holds file on the selected machine.";
 request_error(invalid_request) -> "Use a package name with letters, numbers or _ + . @ -";
 request_error(database_locked) -> failure(database_locked);

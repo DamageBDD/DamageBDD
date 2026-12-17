@@ -94,9 +94,9 @@ handler_config(Path) ->
     #{
         level => Level,
         filter_default => stop,
-        filters => #{
-            erm_domain => {fun logger_filters:domain/2, {log, sub, ?ERM_LOG_DOMAIN}}
-        },
+        filters => [
+            {erm_domain, {fun logger_filters:domain/2, {log, sub, ?ERM_LOG_DOMAIN}}}
+        ],
         formatter => {logger_formatter, #{single_line => false}},
         config => #{
             type => file,

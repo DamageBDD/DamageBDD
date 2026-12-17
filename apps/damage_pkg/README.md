@@ -177,6 +177,41 @@ pacman.conf, check `pacman-conf`, then remove the empty managed file.
 Restore the previous GPG directive and reload the agent before uninstalling
 the frontend.
 
+### Removing a protected package
+
+Pacman's IgnorePkg excludes a package from upgrades. HoldPkg requests a
+separate confirmation for removal. An ERM-managed hold must still be
+released in ERM first. A separate HoldPkg rule stays in force.
+
+If pacman stops its read-only preview at the HoldPkg question, ERM checks
+the rule and the exact installed version before displaying a conditional
+preview. An unexpected reply or dependency error still stops the preview.
+The final local pacman command asks for confirmation interactively.
+Decline the question to keep the package.
+
+### Diagnosing a failed preview
+
+Run this in the checkout on the selected Arch host as the desktop user.
+The command reads the local databases and prints a preview or the failing
+step. It never approves a transaction, generates a ticket or invokes sudo.
+
+```sh
+python3 -I apps/damage_pkg/priv/erm-pkg diagnose remove flameshot
+LC_ALL=C pacman -Rp --print-format '%n %v' -- flameshot </dev/null
+```
+
+After rebuilding and deploying ERM, follow its file log and retry Uninstall.
+If the path is overridden, run `erm_log:log_file().` in the ERM shell.
+
+```sh
+tail -F "${XDG_STATE_HOME:-$HOME/.local/state}/erm/erm.log" | grep --line-buffered damage_pkg
+```
+
+For a remote package backend, inspect the OTP log on the selected host.
+A local diagnostic cannot reproduce a different service environment or a
+stale UI snapshot. The bundled planner lives in the damage_pkg application
+priv directory. The desktop copy in /usr/local/bin is separate.
+
 ### Node-admin HTTP endpoints
 
 All endpoints under `/api/node_admin/packages` require a node administrator.
