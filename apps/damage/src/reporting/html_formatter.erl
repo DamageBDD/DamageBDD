@@ -11,7 +11,7 @@
 %% Keep the fragment readable by table-based viewers. Version 2 cells contain
 %% literal text, so the viewer need not guess whether quotes belong to a step.
 format(Config, feature, {Name, Line, Tags, Description}) ->
-    write_file(Config, row(["Feature", Name, tags(Tags), Line, Description]));
+    write_file(Config, row(["Feature", Name, tags(Tags), Line, description(Description)]));
 format(Config, scenario, {Name, Line, Tags}) ->
     write_file(Config, row(["Scenario", Name, tags(Tags), Line, <<>>]));
 format(Config, error, {Line, Message}) ->
@@ -87,6 +87,13 @@ tags(_) ->
 
 tag({_Line, Tag}) -> Tag;
 tag(Tag) -> Tag.
+
+%% The parser supplies one binary per description line. Keep blank lines
+%% and let row/1 escape the complete text once. A charlist is a single string.
+description([First | _] = Lines) when is_binary(First); is_list(First) ->
+    lists:join(<<"\n">>, Lines);
+description(Text) ->
+    Text.
 
 statement([First | _] = Tokens) when is_list(First); is_binary(First) ->
     lists:join(" ", Tokens);

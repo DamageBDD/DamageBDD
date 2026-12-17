@@ -94,6 +94,9 @@ main { padding: 40px 0 56px; }
 .heading { margin: 9px 0; gap: 15px; flex-wrap: wrap; }
 h1 { font-size: clamp(1.8rem, 2.35vw, 2.28rem); font-weight: 680; letter-spacing: -.04em; line-height: 1.22; overflow-wrap: anywhere; }
 #description { color: var(--sub); white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; }
+#description.expandable { display: inline; }
+.description-toggle { color: var(--blue); gap: 4px; padding: 0 7px; min-height: 34px; }
+.description-toggle[aria-expanded="true"] .icon { transform: rotate(180deg); }
 .passed { --fg: var(--ok); --dot: var(--ok-dot); --tint: var(--ok-bg); }
 .failed { --fg: var(--bad); --dot: var(--bad-dot); --tint: var(--bad-bg); }
 .skipped { --fg: var(--skip); --dot: var(--skip-dot); --tint: var(--skip-bg); }
@@ -331,6 +334,8 @@ dialog > pre { max-height: 65vh; }
   .metric > span { font-size: .72rem; }
 }
 @media print {
+  #description-rest[hidden] { display: inline !important; }
+  .description-toggle { display: none; }
   .wrap { width: 100%; }
   body { background: white; }
   main { padding: 10px 0; }

@@ -82,6 +82,9 @@
   function combined(states) {
     const found = new Set(states);
     if (found.has('failed')) return 'failed';
+    // A preview and its execution can share one report. Dry steps do not
+    // contradict a pass. Keep skips and unknown results inconclusive.
+    if (found.size === 2 && found.has('dry') && found.has('passed')) return 'passed';
     return found.size === 1 ? states[0] : 'unknown';
   }
   function manifestStatus(m) {
@@ -104,6 +107,36 @@
       try { return JSON.parse(v); } catch { return v.slice(1, -1); }
     }
     return v;
+  }
+  // Old ~p feature cells are a binary or a list of binaries, one per line.
+  // Match the entire value, including pretty-printer whitespace. Do not
+  // interpret arbitrary Erlang terms or search for bytes inside prose.
+  function legacyDescription(value) {
+    const raw = value.trim();
+    if (!/^(?:\[\s*)?<</.test(raw)) return legacy(raw);
+    const list = raw.startsWith('[');
+    if (list && !raw.endsWith(']')) return raw;
+    const source = list ? raw.slice(1, -1).trim() : raw;
+    const item = /<<\s*(?:("(?:[^"\\]|\\.)*")(?:\/utf8)?\s*|(\d{1,3}(?:\s*,\s*\d{1,3})*)\s*)?>>\s*(,|$)\s*/y;
+    const lines = [];
+    const utf8 = new TextDecoder('utf-8', {fatal: true});
+    try {
+      while (item.lastIndex < source.length) {
+        const part = item.exec(source);
+        if (!part) return raw;
+        const [, quoted, numbers, comma] = part;
+        if (numbers) {
+          const bytes = numbers.split(',').map(Number);
+          if (bytes.some(n => n > 255)) return raw;
+          lines.push(utf8.decode(Uint8Array.from(bytes)));
+        } else {
+          lines.push(quoted ? JSON.parse(quoted) : '');
+        }
+        if (!comma) return lines.join('\n');
+        if (!list) return raw;
+      }
+    } catch { /* Preserve malformed strings and invalid UTF-8 as written. */ }
+    return raw;
   }
   const tags = value => [...new Set(value.split(/[,\s]+/).filter(Boolean))];
   function parseReport(raw) {
@@ -159,7 +192,7 @@
           if (keyword === 'Feature') {
             report.title = body.trim();
             report.tags = tags(list);
-            report.description = v2 ? result : legacy(result);
+            report.description = v2 ? result : legacyDescription(result);
             group = lastStep = null;
           } else begin(body.trim(), line, list);
         } else {
@@ -317,6 +350,27 @@
     if (s < 60) return +s.toFixed(2) + ' s';
     return Math.floor(s / 60) + ' min ' + Math.floor(s % 60) + ' s';
   }
+  function renderDescription(text) {
+    const p = byId('description');
+    if (!p.hidden) return; // Keep the user's choice when metadata arrives.
+    p.hidden = false;
+    p.textContent = text;
+    const firstBreak = text.indexOf('\n');
+    if (firstBreak <= 0 || text.split('\n', 4).length < 4) return;
+    const rest = el('span', '', text.slice(firstBreak));
+    rest.id = 'description-rest';
+    rest.hidden = true;
+    p.replaceChildren(text.slice(0, firstBreak), rest);
+    p.classList.add('expandable');
+    const toggle = button('Show full description', 'down', () => {
+      rest.hidden = !rest.hidden;
+      toggle.setAttribute('aria-expanded', String(!rest.hidden));
+      toggle.querySelector('span').textContent = rest.hidden ? 'Show full description' : 'Show less';
+    }, 'description-toggle');
+    toggle.setAttribute('aria-controls', rest.id);
+    toggle.setAttribute('aria-expanded', 'false');
+    p.after(toggle);
+  }
   function identity() {
     const m = manifest || {};
     const heading = document.querySelector('h1');
@@ -328,10 +382,7 @@
       el('strong', '', file ? (report.title || m.feature_title ? 'Feature' : 'Report') : 'Artifacts'));
     const tagList = report?.tags.length ? report.tags : (Array.isArray(m.tags) ? m.tags : []);
     for (const tag of tagList) if (typeof tag === 'string') type.append(el('span', 'tag', tag));
-    if (report?.description) {
-      byId('description').textContent = report.description;
-      byId('description').hidden = false;
-    }
+    if (report?.description) renderDescription(report.description);
     const status = manifestStatus(m);
     // A dry run can complete successfully without executing a single step.
     const overall = localStatus === 'dry' && status === 'passed' ? 'dry' :
@@ -379,21 +430,21 @@
     }
   }
 
-  // Segment size is a fraction of all recorded steps, including skipped ones.
+  // The pass rate and its ring exclude previews. All records remain visible.
   function metrics() {
     const card = byId('summary');
     if (!steps.length) return;
-    const n = steps.length;
+    const rated = steps.length - counts.dry;
     const ring = svgNode('svg', {viewBox: '0 0 48 48', class: 'ring', 'aria-hidden': 'true'});
     let offset = 0;
     for (const [state, count] of Object.entries(counts)) {
-      if (!count) continue;
-      const part = count / n * 100;
+      if (!count || (rated && state === 'dry')) continue;
+      const part = count / (rated || steps.length) * 100;
       ring.append(svgNode('circle', {cx: 24, cy: 24, r: 20, pathLength: 100, class: state,
         'stroke-dasharray': `${part} 100`, 'stroke-dashoffset': -offset}));
       offset += part;
     }
-    const percent = counts.passed * 100 / n;
+    const percent = rated ? counts.passed * 100 / rated : 0;
     const pct = percent > 99.9 && percent < 100 ? '>99.9' : percent > 0 && percent < 0.1 ? '<0.1' :
       +percent.toFixed(1);
     function metric(value, label, symbol, cls) {
@@ -405,11 +456,13 @@
       card.append(block);
       return block;
     }
-    const rate = metric(counts.passed + counts.failed ? pct + '%' : '—', 'Step pass rate', null, 'rate');
+    const caption = counts.dry && rated ? `${counts.passed} of ${rated} passed` : 'Step pass rate';
+    const rate = metric(counts.passed + counts.failed ? pct + '%' : '—', caption, null, 'rate');
     rate.prepend(ring);
-    rate.title = `${counts.passed} of ${n} recorded steps passed in ${file}`;
+    rate.title = rated ? `${counts.passed} of ${rated} steps passed in ${file}` +
+      (counts.dry ? ' (dry runs excluded)' : '') : 'Dry run only';
     metric(report.groups.filter(g => g.title).length, 'Scenarios', 'stack', '');
-    metric(n, 'Total steps', 'list', '');
+    metric(steps.length, 'Total steps', 'list', '');
     for (const key of Object.keys(labels)) {
       if (counts[key] || key === 'passed' || key === 'failed' || key === 'skipped') {
         metric(counts[key], labels[key], symbols[key], key);
@@ -475,6 +528,7 @@
     title.append(el('strong', '', group.title || (items.length ? 'Reported steps' : 'Run output')));
     for (const t of group.tags) title.append(el('span', 'tag', t));
     const stats = el('div', 'scenario-stats');
+    if (state === 'dry') stats.append(el('span', '', labels.dry));
     if (items.length) stats.append(el('span', '', items.length + (items.length === 1 ? ' step' : ' steps')));
     if (group.line) stats.append(el('span', 'line', 'L' + group.line));
     head.append(icon('right'), mark(state), title, stats);

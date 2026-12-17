@@ -120,6 +120,49 @@ def check(page):
     expect(page.locator('html')).to_have_attribute('data-theme', 'dark')
     fits(page)
 
+    # Historical ~p output wraps decimal UTF-8 bytes between quoted lines.
+    def with_description(value):
+        return LEGACY.replace('<td>[]</td>', f'<td>{value}</td>', 1)
+
+    old = ('[<<240,159,\n       167,170,32,76,52,48,50>>, <<"What this test does">>,\n'
+           ' <<>>, <<78,87,67,32,226,134,146,32,52,48,50>>, '
+           r'<<"Use \"wallet\", then <img src=/inert>"/utf8>>]')
+    expected = '🧪 L402\nWhat this test does\n\nNWC → 402\nUse "wallet", then <img src=/inert>'
+    fragment = with_description(old)
+    page.reload()
+    description = page.locator('#description')
+    assert description.inner_text() == '🧪 L402'
+    assert description.text_content() == expected
+    assert old in page.locator('#source pre').text_content()
+    expect(description.locator('img')).to_have_count(0)
+    toggle = page.locator('.description-toggle')
+    expect(toggle).to_have_attribute('aria-expanded', 'false')
+    toggle.press('Enter')
+    expect(toggle).to_have_attribute('aria-expanded', 'true')
+    assert description.inner_text() == expected
+    toggle.press('Space')
+    expect(toggle).to_have_attribute('aria-expanded', 'false')
+    page.emulate_media(media='print')
+    assert description.inner_text() == expected
+    expect(toggle).to_be_hidden()
+    page.emulate_media(media='screen')
+    page.locator('.export summary').click()
+    with page.expect_download() as result:
+        page.get_by_role('button', name='Report JSON').click()
+    assert json.loads(result.value.path().read_bytes())['description'] == expected
+
+    for raw, shown in [('<<65,66>>', 'AB'), ('[<<"One">>,<<"Two">>]', 'One\nTwo'),
+                       ('[<<256>>]', None), ('[<<255>>]', None), ('[<<65>>,bad]', None),
+                       ('literal <<65>>', None), ('[<<65>>,]', None)]:
+        fragment = with_description(raw)
+        page.reload()
+        assert description.text_content() == (shown if shown is not None else raw)
+        expect(toggle).to_have_count(0)
+    # Version 2 descriptions are always literal, even if they resemble old terms.
+    fragment = row('Feature', 'Literal', '', '1', '[<<65>>,<<"Two">>]')
+    page.reload()
+    assert description.text_content() == '[<<65>>,<<"Two">>]'
+
     # A single worker can have all passing steps in a failed run.
     page.set_viewport_size({'width': 320, 'height': 760})
     metadata = {'status': 'failed', 'run_id': 'worker-test', 'execution_time_hires': 1.25}
@@ -142,7 +185,27 @@ def check(page):
     page.locator('#search').fill('example payload')
     expect(page.locator('.output pre')).to_be_visible()
     fits(page)
+
+    # The same file may contain both the preview and the actual run.
+    fragment = (row('Scenario', 'Payment', '', '7', '') + fragment +
+                row('Scenario', 'Payment', '', '7', '') +
+                row('Given', 'Execute', '', '8', 'success'))
+    page.reload()
+    expect(outcome).to_have_attribute('data-run-status', 'passed')
+    expect(page.locator('#summary .rate strong')).to_have_text('100%')
+    expect(page.locator('#summary .rate span')).to_have_text('1 of 1 passed')
+    expect(page.locator('#summary .ring .dry')).to_have_count(0)
+    expect(page.locator('#summary .dry strong')).to_have_text('1')
+    expect(page.locator('.scenario-stats').first).to_contain_text('Dry run')
+    expect(page.locator('#notice')).to_have_count(0)
+    fits(page)
+    fragment += row('Then', 'Failed check', '', '9', 'fail')
+    page.reload()
+    expect(page.locator('#summary .rate strong')).to_have_text('50%')
+    expect(page.locator('#notice')).to_contain_text('different result')
     metadata = None
+    page.reload()
+    expect(outcome).to_have_attribute('data-run-status', 'failed')
     fragment = row('Then', 'Unexecuted', '', '9', 'dry') + row('And', 'New state', '', '10', 'other')
     page.reload()
     expect(page.locator('.step[data-status=dry]')).to_have_count(1)

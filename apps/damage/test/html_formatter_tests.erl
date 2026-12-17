@@ -25,6 +25,25 @@ readable_rows_test() ->
         Html
     ).
 
+feature_description_test() ->
+    Lines = [
+        <<"🧪 End-to-End BDD: L402 → NIP-47"/utf8>>,
+        <<>>,
+        <<"What this test does">>,
+        <<"Mint <NWC> & pay">>
+    ],
+    Html = render([
+        {feature, {<<"Payment">>, 1, [], Lines}},
+        {feature, {<<"Single">>, 2, [], "Café"}},
+        {feature, {<<"Empty">>, 3, [], []}}
+    ]),
+    contains(Html, <<
+        "<td>🧪 End-to-End BDD: L402 → NIP-47\n\n"/utf8,
+        "What this test does\nMint &lt;NWC&gt; &amp; pay</td>"
+    >>),
+    contains(Html, <<"<td>2</td><td>Café</td>"/utf8>>),
+    contains(Html, <<"<td>3</td><td></td>">>).
+
 diagnostics_test() ->
     Context = #{access_token => <<"private-value">>, internal => <<"never-publish">>},
     Rows = [[<<"name">>, <<"value">>], [<<"token">>, <<"private-value">>]],
