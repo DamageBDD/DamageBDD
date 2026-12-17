@@ -9,17 +9,51 @@ multihead_snapshot_test() ->
                    "3: 900x1600+1920+38 with tag \"3\" (name \"right\")\n">>};
         (["chain", ",", "tag_status", "0", ",", "echo", B,
           ",", "tag_status", "3", ",", "echo", B,
-          ",", "try", "get_attr", "clients.focus.title"]) ->
-            {ok, <<"\t#one two\t:dev\t!3\t.4\t-5\t", B/binary, "\n",
-                   "\t%one two\t+3\t", B/binary, "\n<x>\tA\nB  東京"/utf8>>}
+          ",", "foreach", "C", "clients.", "--filter-name=focus",
+          "get_attr", "clients.focus.winid", ",", "echo", B,
+          ",", "foreach", "C", "clients.", "--filter-name=0x[0-9a-fA-F]+",
+          "sprintf", "ROW", Format, "C", "C", "C", "C", "C", "echo", "ROW"]) ->
+            ?assertEqual(5, length(binary:matches(Format, B))),
+            {ok, fields(B, [<<"\t#one two\t:dev\t!3\t.4\t-5\t">>, <<"\t%one two\t+3\t">>, <<"0xa">>],
+                        [[<<"0x7">>, <<"Firefox">>, <<>>, <<"3">>, <<"Docs — Work"/utf8>>],
+                         [<<"0x8">>, <<"Erm_Panel">>, <<>>, <<"3">>, <<"ERM Panel">>],
+                         [<<"0x9">>, <<"erm_menu">>, <<>>, <<"3">>, <<"Windows">>],
+                         [<<"0xa">>, <<"Editor">>, <<>>, <<"one two">>, <<"<x>\tA\nB  東京"/utf8>>],
+                         [<<"0xb">>, <<"Rofi">>, <<>>, <<"3">>, <<"Search">>],
+                         [<<"0xc">>, <<>>, <<"term0">>, <<"4">>, <<>>]])}
     end,
+    Windows = [#{id => <<"0xa">>, title => <<"<x> A B 東京"/utf8>>, app => <<"Editor">>,
+                 tag => <<"one two">>, focused => true},
+               #{id => <<"0x7">>, title => <<"Docs — Work"/utf8>>, app => <<"Firefox">>,
+                 tag => <<"3">>, focused => false},
+               #{id => <<"0xc">>, title => <<"Untitled">>, app => <<"term0">>,
+                 tag => <<"4">>, focused => false}],
     ?assertEqual([#{index => 0, rect => {0, 0, 1920, 1080}, focused => true,
-                    title => <<"<x> A B 東京"/utf8>>,
+                    title => <<"<x> A B 東京"/utf8>>, windows => Windows,
                     tags => [{$#, <<"one two">>}, {$:, <<"dev">>}, {$!, <<"3">>},
                              {$., <<"4">>}, {$-, <<"5">>}]},
                   #{index => 3, rect => {1920, 38, 900, 1600}, focused => false,
-                    title => <<>>, tags => [{$%, <<"one two">>}, {$+, <<"3">>}]}],
+                    title => <<>>, windows => Windows,
+                    tags => [{$%, <<"one two">>}, {$+, <<"3">>}]}],
                  erm_panel_hlwm:snapshot(Command)).
+
+fields(B, Header, Windows) ->
+    iolist_to_binary([[[Part,B,"\n"] || Part <- Header],
+                      [[lists:join(B,Row),B,"\n"] || Row <- Windows]]).
+
+empty_and_invalid_clients_test() ->
+    Snapshot = fun(Rows) ->
+        erm_panel_hlwm:snapshot(fun
+            (["list_monitors"]) -> {ok, <<"0: 800x600+0+0">>};
+            (["chain", ",", "tag_status", "0", ",", "echo", B | _]) ->
+                {ok, fields(B, [<<"\t#one\t">>, <<>>], Rows)}
+        end)
+    end,
+    ?assertMatch([#{windows := [], title := <<>>}], Snapshot([])),
+    ?assertMatch([#{title := <<>>, windows := [#{focused := false}]}],
+                 Snapshot([[<<"0x123">>, <<"App">>, <<>>, <<"other">>, <<"Hidden tag">>]])),
+    ?assertEqual(error, Snapshot([[<<"0x123">>, <<"App">>]])),
+    ?assertEqual(error, Snapshot([[<<"0x123 title">>, <<"App">>, <<>>, <<"tag">>, <<"Title">>]])).
 
 discard_incomplete_snapshot_test() ->
     ?assertEqual(error, erm_panel_hlwm:snapshot(fun(_) -> error end)),
@@ -48,6 +82,7 @@ framing_test() ->
     {Lines, <<"erm_">>} = erm_panel_hlwm:frames(<<"reload", 0, "tag_changed\t3", 0, "erm_">>, A),
     ?assertEqual([background, refresh], lists:map(fun erm_panel_hlwm:event/1, Lines)),
     ?assertEqual(refresh, erm_panel_hlwm:event(<<"focus_changed\t0x42\tEditor">>)),
+    ?assertEqual(refresh, erm_panel_hlwm:event(<<"tag_flags">>)),
     {[Hook], <<>>} = erm_panel_hlwm:frames(<<"panel\tclock", 0>>, <<"erm_">>),
     ?assertEqual(clock, erm_panel_hlwm:event(Hook)),
     {[], drop} = erm_panel_hlwm:frames(binary:copy(<<"x">>, 65537), <<>>),
@@ -120,7 +155,7 @@ reply_desktop(Worker, Monitor) ->
     Worker ! {reply, {ok, Monitor}},
     receive
         {query, Worker, ["chain", ",", "tag_status", "0", ",", "echo", B | _]} ->
-            Worker ! {reply, {ok, <<"\t#one\t", B/binary, "Title">>}}
+            Worker ! {reply, {ok, fields(B, [<<"\t#one\t">>, <<>>], [])}}
     after 1000 -> error(no_tags) end.
 
 idle_exit_test() ->

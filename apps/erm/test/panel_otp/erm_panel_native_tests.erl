@@ -35,6 +35,7 @@ smoke(Path) ->
         [erm_panel ! {panel_desktop,Ds} || _ <- lists:seq(1,4), Ds <- [[Left,Right],[D,Other]]],
         ?assertEqual(Refs,tag_refs()),
         tag_switches(D#{rect=>{0,0,W,H}}),
+        window_list(D#{rect=>{0,0,W,H}}),
         erm_panel ! {panel_desktop,[D#{rect=>{0,0,W,H},title=>binary:copy(<<"m">>,250),
             tags=>[{$:,integer_to_binary(N)} || N <- lists:seq(1,9)]}]},
         #{docks:=[#{xid:=Bar}]} = erm_panel:status(),
@@ -136,6 +137,33 @@ tag_switches(D) ->
             ?assertEqual({use,0,<<"dev">>},gtkgs:read(First,data)),
             ?assertMatch(#{label:=<<"dev">>,tooltip:=<<"Workspace dev">>},gtkgs:read(First,options))
     end.
+
+window_list(D) ->
+    [First|Rest] = Rows = [#{id=><<"0x",(integer_to_binary(I,16))/binary>>,
+                             title=><<"Report">>,app=><<"Editor">>,tag=><<"dev">>,
+                             focused=>I=:=1} || I <- lists:seq(1,12)],
+    erm_panel ! {panel_desktop,[D#{windows=>Rows}]},
+    #{windows:=12} = erm_panel:status(),
+    #{bars:=[#{counter:=Counter}]} = sys:get_state(erm_panel),
+    ?assertMatch(#{label:=<<"▣ 12"/utf8>>},gtkgs:read(Counter,options)),
+    ok = erm_panel:show(windows),
+    #{popup:=#{window_rows:=[#{name:=Button}|_],per:=Per}} = sys:get_state(erm_panel),
+    ?assertEqual({jump,<<"0x1">>},gtkgs:read(Button,data)),
+    erm_panel ! {panel_desktop,[D#{windows=>[First#{title=><<"Draft">>}|Rest]}]},
+    #{popup:=#{window_rows:=[#{name:=Button}|_]}} = sys:get_state(erm_panel),
+    ?assertMatch(#{label:=<<"Draft">>},gtkgs:read(Button,options)),
+    erm_panel ! {gtkgs,0,click,{turn,1},[]},
+    #{popup:=#{win_page:=2,window_rows:=[#{name:=Next}|_]}} = sys:get_state(erm_panel),
+    ?assertEqual({jump,maps:get(id,lists:nth(Per+1,Rows))},gtkgs:read(Next,data)),
+    %% A queued click from the previous page must not change focus.
+    erm_panel ! {gtkgs,0,click,{jump,<<"0x1">>},[]},
+    #{overlay:=windows} = erm_panel:status(),
+    erm_panel ! {panel_desktop,[D#{windows=>[]}]},
+    #{windows:=0,overlay:=windows} = erm_panel:status(),
+    #{popup:=#{win_page:=1,window_rows:=[],empty:=Empty}} = sys:get_state(erm_panel),
+    ?assertMatch(#{shown:=true},gtkgs:read(Empty,options)),
+    erm_panel ! {gtkgs,0,click,close,[]},
+    #{overlay:=none} = erm_panel:status().
 
 sampler_backpressure(Panel) ->
     await(fun(#{samples:=N}) -> N>0 end),

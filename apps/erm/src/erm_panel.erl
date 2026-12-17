@@ -4,7 +4,7 @@
 -export([main/0, start/0, stop/0, status/0, show/1, start_link/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2]).
 -ifdef(TEST).
--export([config/1]).
+-export([config/1, hover_action/4]).
 -endif.
 
 %% Release entry point. Do not call main/0 in the user's running VM.
@@ -66,7 +66,7 @@ status() ->
         undefined -> stopped;
         Pid -> gen_server:call(Pid,status)
     end.
-show(Kind) when Kind =:= clock; Kind =:= activity; Kind =:= menu ->
+show(Kind) when Kind =:= clock; Kind =:= activity; Kind =:= menu; Kind =:= windows ->
     gen_server:cast(?MODULE,{open,Kind}).
 
 start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
@@ -153,6 +153,7 @@ times(#{db:=Db,config:=#{zones:=Ids}}=S) ->
 
 handle_call(status,_,#{bars:=Bars,history:=H,items:=Items,count:=N,popup:=P}=S) ->
     {reply,#{docks=>[maps:with([index,rect,xid,primary],B) || B <- Bars],
+             windows=>case Bars of [Bar|_] -> maps:get(window_count,Bar,0); [] -> 0 end,
              samples=>length(H),status_notifiers=>length(Items),xembed=>N,
              painting=>maps:is_key(painter,S),repaint=>maps:get(repaint,S,false),
              overlay=>case P of none -> none; _ -> maps:get(kind,P) end},S};
@@ -197,12 +198,13 @@ handle_info({'EXIT',Pid,Reason},#{painter:=Pid,repaint:=Again}=S) ->
 handle_info(minute,S) ->
     #{bars:=Bars,popup:=P,local:=Local,pins:=Pins} = Next = times(S),
     erlang:send_after(60010-erlang:system_time(millisecond) rem 60000,self(),minute),
-    [erm_panel_view:clocks(B,Local,Pins) || B <- Bars],
-    {noreply,Next#{popup=>erm_panel_flyout:tick(P,Next)}};
+    Timed = [erm_panel_view:clocks(B,Local,Pins) || B <- Bars],
+    {noreply,Next#{bars=>Timed,popup=>erm_panel_flyout:tick(P,Next)}};
 handle_info(pointer,S) ->
     {X,Y,Mask} = erm_panel_x11:pointer(),
     Next = pointer(X,Y,Mask,S),
-    erlang:send_after(case maps:get(popup,Next) of none -> 110; _ -> 50 end,self(),pointer),
+    Delay = case Next of #{popup:=none,hover:=none} -> 95; _ -> 45 end,
+    erlang:send_after(Delay,self(),pointer),
     {noreply,Next};
 handle_info({panel_button,Id,Button,_X,_Y},#{popup:=#{xid:=Id,pinned:=false}=P}=S)
   when Button=:=1 ->
@@ -235,17 +237,19 @@ desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,
     Old = [{I,R} || #{index:=I,monitor:=#{rect:=R}} <- Bars],
     New = [{I,R} || #{index:=I,rect:=R} <- Ds],
     case Old=:=New of
-        true -> S#{bars=>lists:zipwith(fun erm_panel_view:update/2,Bars,Ds)};
+        true ->
+            Updated = lists:zipwith(fun erm_panel_view:update/2,Bars,Ds),
+            Windows = maps:get(windows,hd(Ds),[]),
+            P = erm_panel_flyout:windows(maps:get(popup,S),Windows),
+            S#{bars=>Updated,popup=>P};
         false ->
             Reset = teardown(S),
             First = case lists:keymember(Pref,1,New) of true -> Pref; false -> element(1,hd(New)) end,
             Built = [erm_panel_view:open(D,Config,I=:=First) || #{index:=I}=D <- Ds],
             Ready = tray(Reset#{bars=>Built},0),
-            [begin
-                 erm_panel_view:clocks(B,Local,Pins),
-                 erm_panel_view:show(B)
-             end || B <- maps:get(bars,Ready)],
-            paint(Ready)
+            Timed = [erm_panel_view:clocks(B,Local,Pins) || B <- maps:get(bars,Ready)],
+            [erm_panel_view:show(B) || B <- Timed],
+            paint(Ready#{bars=>Timed})
     end.
 
 teardown(#{bars:=Bars}=S) ->
@@ -262,7 +266,8 @@ schedule_tray(S) ->
     S#{tray_pending=>true}.
 
 tray(#{bars:=Bars,items:=Items,count:=N}=S,Page) ->
-    S#{bars=>[erm_panel_view:tray(B,Items,N,Page) || B <- Bars]}.
+    Total = length(Items)+N,
+    S#{bars=>[erm_panel_view:tray(B#{tray_total=>Total},Items,N,Page) || B <- Bars]}.
 primary(#{bars:=Bars}) ->
     case [B || #{primary:=true}=B <- Bars] of [B] -> B; [] -> none end.
 focused(#{bars:=Bars}=S) ->
@@ -275,8 +280,14 @@ click({open,I,Kind},#{bars:=Bars}=S) ->
     end;
 click(close,S) -> close(S);
 click({use,I,Name},S) -> erm_panel_hlwm:use(I,Name),close(S);
-click({spawn,Args},S) ->
-    spawn(fun() -> erm_panel_hlwm:command(["spawn"|Args]) end),close(S);
+click({turn,Delta},#{popup:=P}=S) ->
+    S#{popup=>erm_panel_flyout:turn(P,Delta)};
+click({jump,Id},#{popup:=#{kind:=windows,window_rows:=Refs}}=S) ->
+    case lists:any(fun(#{item:=#{id:=X}}) -> X=:=Id end,Refs) of
+        true -> dispatch(["jumpto",Id],S);
+        false -> S
+    end;
+click({spawn,Args},S) -> dispatch(["spawn"|Args],S);
 click(windows,S) -> click({spawn,[erm_panel_flyout:tool("erm-menu"),"launch","windows"]},S);
 click(next_tray,S) -> tray(close(S),maps:get(page,primary(S))+1);
 click({activate,Id},S) ->
@@ -285,21 +296,37 @@ click({activate,Id},S) ->
 click({item,Key,Id},S) -> erm_panel_sni:click(Key,Id),close(S);
 click(_,S) -> S.
 
+%% Release any pinned overlay focus before asking HLWM to focus a client
+%% or starting a password picker that captures the current input target.
+dispatch(Args,S) ->
+    Closed = close(S),
+    spawn(fun() -> erm_panel_hlwm:command(Args) end),
+    Closed.
+
 toggle(K,#{index:=I},#{popup:=#{index:=I,kind:=K,pinned:=false}=P}=S) ->
     S#{popup=>erm_panel_flyout:pin(P)};
-toggle(K,#{index:=I},#{popup:=#{index:=I,kind:=K}}=S) -> close(S);
+toggle(K,#{index:=I},#{popup:=#{index:=I,kind:=K}}=S) ->
+    (close(S))#{hover=>{blocked,{I,K}}};
 toggle(K,B,S) -> open(K,B,true,S).
 
 open(_,none,_,S) -> S;
 open(K,B,Pin,S) ->
     Next = close(S),
-    Open = Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next)},
+    Open = Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next),hover=>none},
     case K of activity -> paint(Open); _ -> Open end.
 
 close(#{popup:=P}=S0) ->
     S = case P of #{kind:=activity} -> cancel_paint(S0); _ -> S0 end,
     erm_panel_flyout:close(P),
-    S#{popup=>none,hover=>blocked}.
+    %% Suppress a reopen only while the pointer is still on the trigger.
+    %% Escape from elsewhere must allow the very next hover, even if the
+    %% pointer returns before another poll.
+    Hold = case {P,maps:get(hover,S,none)} of
+        {none,_} -> blocked;
+        {_,{over,Key}} -> {blocked,Key};
+        _ -> none
+    end,
+    S#{popup=>none,hover=>Hold}.
 
 locate(X,Y,#{bars:=Bars}) ->
     case [{B,Hit} || B <- Bars,Hit <- [erm_panel_view:hit(B,X,Y)],Hit=/=outside] of
@@ -324,24 +351,32 @@ pointer(X,Y,Mask,#{mask:=Old,xi:=Xi,popup:=Popup}=S) ->
         {false,outside,Bits} when Bits=/=0 -> close(Next);
         {true,_,256} when not Xi -> Next#{popup=>erm_panel_flyout:pin(Popup)};
         {false,_,Bits} when not Xi, Bits>=512 -> press(if Bits>=1024 -> 3; true -> 2 end,X,Y,Next);
-        _ -> hover(Bar,Hit,Inside,Next)
+        _ -> hover(Bar,Hit,Inside,X,Next)
     end.
 
-hover(_,_,true,S) -> S#{hover=>none};
-hover(_,clock,_,#{hover:=blocked}=S) -> S;
-hover(#{index:=I}=B,clock,_,#{popup:=none,hover:=H}=S) ->
-    Now = erlang:monotonic_time(millisecond),
-    case H of
-        {I,Since} when Now-Since>=300 -> open(clock,B,false,S);
-        {I,_} -> S;
-        _ -> S#{hover=>{I,Now}}
-    end;
-hover(#{index:=I},clock,_,#{popup:=#{index:=I}}=S) -> S#{hover=>none};
-hover(_,_,false,#{popup:=#{pinned:=false},hover:=H}=S) ->
-    Now = erlang:monotonic_time(millisecond),
-    case H of
-        {leave,Since} when Now-Since>=200 -> close(S);
-        {leave,_} -> S;
-        _ -> S#{hover=>{leave,Now}}
-    end;
-hover(_,_,_,S) -> S#{hover=>none}.
+%% A single dwell timer serves all controls and monitors. The popup touches
+%% its trigger edge. A short grace period also covers diagonal pointer paths.
+hover(_,_,true,_,S) -> S#{hover=>none};
+hover(#{index:=I}=Bar,K,false,X,#{popup:=#{kind:=K,index:=I,pinned:=false}=P}=S) ->
+    S#{popup=>erm_panel_flyout:follow(P,Bar,X),hover=>{over,{I,K}}};
+hover(Bar,Hit,false,X,#{popup:=Popup,hover:=H}=S) ->
+    Key = case Hit of
+        K when K=:=menu; K=:=windows; K=:=activity; K=:=clock -> {maps:get(index,Bar),K};
+        _ -> none
+    end,
+    case hover_action(Key,Popup,H,erlang:monotonic_time(millisecond)) of
+        preview -> open(Hit,Bar#{anchor=>X},false,S);
+        dismiss -> (close(S))#{hover=>none};
+        State -> S#{hover=>State}
+    end.
+
+hover_action({I,K}=Key,#{index:=I,kind:=K},_,_) -> {over,Key};
+hover_action(_,#{pinned:=true},_,_) -> none;
+hover_action(none,none,_,_) -> none;
+hover_action(none,_,{leave,T},Now) when Now-T>=210 -> dismiss;
+hover_action(none,_,{leave,_}=Leaving,_) -> Leaving;
+hover_action(none,_,_,Now) -> {leave,Now};
+hover_action(Key,none,{blocked,Key}=Hold,_) -> Hold;
+hover_action(Key,_,{wait,Key,T},Now) when Now-T>=160 -> preview;
+hover_action(Key,_,{wait,Key,_}=Waiting,_) -> Waiting;
+hover_action(Key,_,_,Now) -> {wait,Key,Now}.

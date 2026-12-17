@@ -71,8 +71,8 @@ window_rows() {
         title=${title//[$'\t\r\n']/ }
         active=0
         [[ "$wid" == "$current" ]] && active=1
-        printf '%s\t%s\t%s\t[%s]  %s  —  %s\n' \
-            "$active" "$rank" "$wid" "$tag" "$class" "$title"
+        printf '%s\t%s\t%s\t%s  —  %s  [%s]\n' \
+            "$active" "$rank" "$wid" "${title:-Untitled}" "$class" "$tag"
     done < <(hc foreach C clients. --filter-name='0x[0-9a-fA-F]+' echo C)
 }
 

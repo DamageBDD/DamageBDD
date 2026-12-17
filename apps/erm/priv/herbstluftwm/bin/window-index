@@ -398,10 +398,13 @@ def entries_for(state, sessions, browser_only=False):
     entries = []
     if not browser_only:
         for w in windows:
-            app = TERMINAL_ROLE_LABELS.get(terminal_workspace(w), w["class"])
+            app = clean(TERMINAL_ROLE_LABELS.get(terminal_workspace(w), w["class"]), 150)
+            title = clean(w["title"], 1500)
             entries.append({"kind": "window", "id": w["id"],
-                            "label": f'[{clean(w["tag"], 100)}] {clean(app, 150)} — {clean(w["title"], 1500)}',
-                            "meta": "", "urgent": w.get("urgent") == "true"})
+                            "label": title if title.strip() else "Untitled",
+                            "detail": f'{app}  [{clean(w["tag"], 100)}]',
+                            "meta": clean(w["class"], 150) if app != w["class"] else "",
+                            "urgent": w.get("urgent") == "true"})
     tabs = []
     for session in sessions:
         for tab in session["tabs"][:MAX_TABS]:
@@ -412,10 +415,14 @@ def entries_for(state, sessions, browser_only=False):
                 continue
             browser = session.get("browser", "chromium")
             window = match_browser_window(tab, browser, windows)
-            tag = clean(window["tag"], 100) if window else "browser"
+            app = clean(window["class"] if window else browser, 150)
+            tag = clean(window["tag"], 100) + " · " if window else ""
+            title = clean(tab.get("title", ""), 1000)
+            address = clean(url, 1000)
             tabs.append({"kind": "tab", "session": session["session"], "id": tab["id"],
                          "window_id": tab["window_id"], "wm_id": window["id"] if window else None,
-                         "label": f'[{tag} · tab] {clean(tab.get("title", ""), 1000)} — {clean(url, 1000)}',
+                         "label": title if title.strip() else address,
+                         "detail": f'{app}  [{tag}tab]' + (f'  {address}' if title.strip() else ""),
                          "meta": clean(tab.get("text", "")),
                          "rank": tab.get("last_accessed", 0) if isinstance(tab.get("last_accessed", 0), (int, float)) else 0,
                          "urgent": False})
@@ -427,6 +434,11 @@ def menu_rows(entries):
     rows = []
     for entry in entries:
         row = clean(entry["label"], 3000) + "\0meta\x1f" + clean(entry.get("meta", ""))
+        # Keep the GTKGS columns independent. Titles and class names may
+        # themselves contain any number of em dashes.
+        row += "\x1fdetail\x1f" + clean(entry["detail"], 1500)
+        if entry["kind"] == "tab":
+            row += "\x1fkind\x1ftab"
         if entry.get("urgent"):
             row += "\x1furgent\x1ftrue"
         rows.append(row + "\n")

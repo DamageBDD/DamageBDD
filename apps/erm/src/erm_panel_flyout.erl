@@ -1,11 +1,11 @@
 %% A hover preview never takes keyboard focus. Click or use a WM hook to
 %% pin it. Only one overlay exists across all displays.
 -module(erm_panel_flyout).
--export([open/4, pin/1, close/1, search/3, tick/2, activity/2, tool/1]).
+-export([open/4, pin/1, close/1, search/3, tick/2, activity/2, tool/1, windows/2, turn/2, follow/3]).
 -import(erm_panel_view,[widget/3, row/2, col/2, label/3, button/5, set/2, bin/1,
                         clip/2, pct/1, rate/1, bytes/1]).
 -ifdef(TEST).
--export([geometry/3, zone_text/3]).
+-export([geometry/3, zone_text/3, window_page/3]).
 -endif.
 
 open(Kind,Bar,Pin,S) ->
@@ -22,6 +22,7 @@ open(Kind,Bar,Pin,S) ->
     View = case Kind of
         clock -> clock(Sheet,P,S);
         activity -> stats(Sheet,P);
+        windows -> window_list(Sheet,P,Content);
         _ ->
             Menu = scroll(Sheet),
             [item(Menu,Choice) || Choice <- Content],
@@ -30,19 +31,40 @@ open(Kind,Bar,Pin,S) ->
     erm_panel_view:show(View),
     case Pin of true -> pin(View); false -> View end.
 
-geometry(#{rect:={X,Y,W,H},monitor:=#{rect:={_,_,_,Height}}},{Side,PW,PH},Edge) ->
+geometry(#{rect:={X,Y,W,H},monitor:=#{rect:={_,_,_,Height}}}=Bar,{Side,PW,PH},Edge) ->
     Width = min(PW,W-8),
     Size = min(PH,Height-H-10),
-    Left = case Side of
+    Default = case Side of
         left -> X+4;
         right -> X+W-Width-4;
         activity -> X+max(4,W-Width-174)
     end,
+    %% Keep the preview directly reachable from the pointer, including
+    %% the world clocks when there is a full tray on a wide monitor.
+    Anchor = maps:get(anchor,Bar,Default+Width div 2),
+    Left = max(X+4,min(X+W-Width-4,Anchor-Width div 2)),
     Top = case Edge of top -> Y+H; bottom -> Y-Size end,
     {Left,Top,Width,Size}.
 
+%% A single preview can span several adjacent buttons. Moving from CPU
+%% to network (or city to local time) should still allow a straight path
+%% into the dropdown, without recreating it or resetting its scroll.
+follow(#{rect:={Left,Y,W,H},xid:=Id}=P,#{rect:={Start,_,Width,_}},X)
+  when X<Left; X>=Left+W ->
+    case max(Start+4,min(Start+Width-W-4,X-W div 2)) of
+        Left -> P;
+        New ->
+            Rect = {New,Y,W,H},
+            ok = erm_panel_x11:move_resize(Id,Rect),
+            P#{rect=>Rect}
+    end;
+follow(P,_,_) -> P.
+
 spec(clock,_) -> {"World clock",{right,490,566},[]};
 spec(activity,_) -> {"System activity",{activity,472,466},[]};
+spec(windows,#{monitor:=D}) ->
+    Rows = maps:get(windows,D,[]),
+    {"Windows",{left,528,101+36*min(10,max(1,length(Rows)))},Rows};
 spec(menu,#{width:=W,index:=I}) ->
     Extra = case W<435 of
         true -> [{"System activity",{open,I,activity},true}];
@@ -97,6 +119,83 @@ close(#{win:=Win,xid:=X,kind:=Kind}) ->
         activity -> gtkgs:remove_stylesheet(erm_panel_graph);
         _ -> ok
     end.
+
+%% Only construct one page of buttons, even on desktops with hundreds of
+%% clients. Each target carries its XID, never a row number or a title.
+window_list(Sheet,#{rect:={_,_,_,H}}=P,Rows) ->
+    Body = scroll(Sheet),
+    Empty = label(Body,"No open windows","ep_meta"),
+    Footer = row(Sheet,"ep_win_footer"),
+    Find = case element(3,maps:get(rect,P)) < 410 of
+        true -> "Search…";
+        false -> "Search windows and tabs"
+    end,
+    button(Footer,Find,windows,"ep_find","Open the full picker"),
+    widget(frame,Footer,[{hexpand,true}]),
+    Prev = button(Footer,"‹",{turn,-1},"ep_menu","Previous page"),
+    Num = label(Footer,"","ep_meta"),
+    Next = button(Footer,"›",{turn,1},"ep_menu","Next page"),
+    windows(P#{body=>Body,empty=>Empty,nav=>{Prev,Num,Next},per=>max(1,(H-101) div 36),
+               win_page=>1,window_rows=>[]},Rows).
+
+turn(#{kind:=windows,win_page:=Page,entries:=Rows}=P,Delta) ->
+    draw_page(P,Rows,Page+Delta);
+turn(P,_) -> P.
+
+windows(#{entries:=Rows}=P,Rows) -> P;
+windows(#{kind:=windows,win_page:=Page}=P,Rows) -> draw_page(P,Rows,Page);
+windows(P,_) -> P.
+
+window_page(Rows,Per,Requested) ->
+    Pages = max(1,(length(Rows)+Per-1) div Per),
+    Page = max(1,min(Pages,Requested)),
+    {Page,Pages,lists:sublist(Rows,1+(Page-1)*Per,Per)}.
+
+draw_page(#{body:=Body,per:=Per,meta:=Meta,empty:=Empty,window_rows:=Old,
+            nav:={Prev,Num,Next},rect:={_,_,W,_}}=P,Rows,Requested) ->
+    {Page,Pages,Visible} = window_page(Rows,Per,Requested),
+    N = length(Rows),
+    set(Meta,{label,bin([integer_to_list(N)," open"])}),
+    set(Empty,{show,Rows=:=[]}),
+    set(Prev,[{show,Pages>1},{enable,Page>1}]),
+    set(Next,[{show,Pages>1},{enable,Page<Pages}]),
+    set(Num,[{show,Pages>1},{label,bin(io_lib:format("  ~B / ~B  ",[Page,Pages]))}]),
+    %% Retain the pressed widget when only a title changes. Never bind a
+    %% different XID to a button that might still be under a mouse press.
+    Refs = case [I || #{item:=#{id:=I}} <- Old] =:= [I || #{id:=I} <- Visible] of
+        true -> lists:zipwith(fun(R,Item) -> paint_window(R,Item,W) end,Old,Visible);
+        false ->
+            [gtkgs:destroy(Ref) || #{row:=Ref} <- Old],
+            [window_row(Body,Item,W) || Item <- Visible]
+    end,
+    P#{window_rows=>Refs,entries=>Rows,win_page=>Page}.
+
+window_row(Body,#{id:=Id}=Item,W) ->
+    {Class,Name,Info} = window_fields(Item,W),
+    Row = row(Body,Class),
+    Action = {jump,Id},
+    Title = widget(button,Row,[{class,"ep_name"},{data,Action}|Name]),
+    widget(button,Row,[{class,"ep_gap"},{hexpand,true},{data,Action},
+                       {accessible_label,"Activate window"}]),
+    Detail = widget(button,Row,[{class,"ep_detail"},{data,Action}|Info]),
+    #{row=>Row,name=>Title,detail=>Detail,item=>Item}.
+
+paint_window(#{item:=Item}=R,Item,_) -> R;
+paint_window(#{row:=Row,name:=Title,detail:=Detail,item:=Old}=R,Item,W) ->
+    {Before,OldName,OldInfo} = window_fields(Old,W),
+    {Class,Name,Info} = window_fields(Item,W),
+    case Class of Before -> ok; _ -> set(Row,{classes,Class}) end,
+    case Name of OldName -> ok; _ -> set(Title,Name) end,
+    case Info of OldInfo -> ok; _ -> set(Detail,Info) end,
+    R#{item=>Item}.
+
+window_fields(#{title:=Title,app:=App,tag:=Tag,focused:=Focus},W) ->
+    Room = max(16,(W-84) div 9),
+    Info = bin([clip(App,max(4,Room div 4)),"  [",clip(Tag,min(10,Room div 5)),"]"]),
+    Class = case Focus of true -> "ep_win ep_current"; false -> "ep_win" end,
+    {Class,[{label,clip(Title,max(8,Room-string:length(Info)))},
+            {tooltip,Title},{accessible_label,Title}],
+           [{label,Info},{accessible_label,bin([App," on ",Tag])}]}.
 
 clock(Sheet,P,#{pins:=Pins}=S) ->
     Starred = col(Sheet,"ep_card"),

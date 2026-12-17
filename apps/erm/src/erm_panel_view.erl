@@ -57,9 +57,12 @@ layout(W) ->
     Cpu = if W>=1210 -> 176; W>=435 -> 88; true -> 0 end,
     Ram = if W>=1250 -> 182; W>=850 -> 96; true -> 0 end,
     Net = if W>=1110 -> 136; true -> 0 end,
-    Budget = W-Clock-Capacity*?SLOT-Pins*142-Cpu-Ram-Net-130,
+    Brand = if W>=660 -> 76; true -> 36 end,
+    Count = if W>=660 -> 64; true -> 48 end,
+    Budget = W-Clock-Capacity*?SLOT-Pins*148-Cpu-Ram-Net-Brand-Count-44,
     #{width=>W,clock_width=>Clock,capacity=>Capacity,pins=>Pins,
-      tag_budget=>Budget,cpu_width=>Cpu,net_width=>Net}.
+      brand_width=>Brand,count_width=>Count,tag_budget=>Budget,
+      cpu_width=>Cpu,ram_width=>Ram,net_width=>Net}.
 
 tag_width({_,N}) ->
     case string:length(N) of 1 -> ?MIN_TAG_WIDTH; Size -> 16+min(6,Size)*13 end.
@@ -71,7 +74,8 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     Layout = layout(W),
     Root = row(maps:get(win,Window),"ep_bar"),
     Mark = if W>=660 -> "≡  ERM"; true -> "≡" end,
-    button(Root,Mark,{open,I,menu},"ep_brand","ERM applications and session"),
+    control(Root,I,menu,Mark,"ep_brand",maps:get(brand_width,Layout),"ERM applications and session"),
+    Counter = control(Root,I,windows,"","ep_count",maps:get(count_width,Layout),"Open windows"),
     Tags = row(Root,"ep_tags"),
     %% Keep untrusted title length out of the dock's minimum width. The
     %% viewport can shrink while the tray and clock retain exact positions.
@@ -79,26 +83,35 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
         {hscroll,automatic},{vscroll,never},{class,"ep_view"},{show,W>=760}]),
     Title = button(Viewport,"",windows,"ep_title","Window picker"),
     case W<760 of true -> widget(frame,Root,[{hexpand,true}]); false -> ok end,
-    Cpu = button(Root,"",{open,I,activity},"ep_percent","System activity"),
-    Mem = button(Root,"",{open,I,activity},"ep_ram","Memory"),
-    Net = button(Root,"",{open,I,activity},"ep_net","Network"),
-    Pins = button(Root,"",{open,I,clock},"ep_away","World clock"),
+    Cpu = control(Root,I,activity,"","ep_percent",maps:get(cpu_width,Layout),"Processor"),
+    Mem = control(Root,I,activity,"","ep_ram",maps:get(ram_width,Layout),"Memory"),
+    Net = control(Root,I,activity,"","ep_net",maps:get(net_width,Layout),"Network"),
+    Pins = control(Root,I,clock,"","ep_away",0,"World clock"),
     Tray = row(Root,"ep_tray"),
-    %% A native tooltip here would cover the preview.
-    Clock = widget(button,Root,[{data,{open,I,clock}},{class,"ep_clock"},
-        {width,maps:get(clock_width,Layout)},{accessible_label,"Local time and world clock"}]),
-    set(Mem,{show,W>=850}),
-    set(Net,[{show,W>=1110},{width,maps:get(net_width,Layout)}]),
-    set(Cpu,[{show,W>=435},{width,maps:get(cpu_width,Layout)}]),
-    set(Pins,{show,false}),
+    Clock = control(Root,I,clock,"","ep_clock",maps:get(clock_width,Layout),"Local time and world clock"),
     B = maps:merge(Window,Layout),
-    update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,
+    update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,counter=>Counter,
               cpu=>Cpu,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
               icons=>[],slots=>[],page=>0},D).
+
+%% Preview targets have fixed widths and no native tooltip obscuring the
+%% flyout. Both the GTK layout and the X11 hit test use these same widths.
+control(Root,I,Kind,Text,Class,Width,Hint) ->
+    widget(button,Root,[{data,{open,I,Kind}},{class,"ep_control "++Class},
+        {label,bin(Text)},{show,Width>0},{width,Width},{accessible_label,Hint}]).
 
 update(#{monitor:=D,tag_slots:=_}=B,D) -> B;
 update(#{width:=W,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
     Next = update_tags(B,Tags),
+    N = length(maps:get(windows,D,[])),
+    case B of
+        #{window_count:=N} -> ok;
+        #{counter:=Counter} ->
+            Count = integer_to_list(N),
+            set(Counter,[{label,bin(["▣ ",Count])},
+                         {accessible_label,bin([Count," open windows"])}]);
+        _ -> ok
+    end,
     case B of
         #{monitor:=#{title:=Name}} -> ok;
         _ ->
@@ -106,7 +119,7 @@ update(#{width:=W,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
             set(Title,[{label,clip(Name,Limit)},{tooltip,Name},
                        {show,Limit>3 andalso Name=/= <<>>}])
     end,
-    Next#{monitor=>D}.
+    Next#{monitor=>D,window_count=>N}.
 
 %% Focus moves flip #/+ and %/- without changing their appearance. Keep
 %% each GTK button in its slot so neither the row nor the title collapses
@@ -185,22 +198,22 @@ tag_class($-) -> "ep_remote";
 tag_class($:) -> "ep_occupied";
 tag_class(_) -> "ep_empty".
 
-clocks(#{clock:=C,away:=A,pins:=N,clock_width:=CW},#{time:=T,date:=Date},Pins) ->
+clocks(#{clock:=C,away:=A,pins:=N,clock_width:=CW}=B,#{time:=T,date:=Date},Pins) ->
     Text = case CW of 72 -> T; _ -> [Date,"   ",T] end,
     set(C,{label,bin(Text)}),
     Away = [[clip(City,10)," ",Time] || #{city:=City,time:=Time} <- lists:sublist(Pins,N)],
-    set(A,[{show,Away=/=[]},{label,bin(lists:join("    ",Away))}]).
+    Width = 148*length(Away),
+    set(A,[{show,Away=/=[]},{width,Width},{label,bin(lists:join("    ",Away))}]),
+    B#{away_width=>Width}.
 
 metrics(#{width:=W,cpu:=C,memory:=M,net:=N},[Latest|_]=History) ->
-    #{cpu:=Cpu,memory:=Mem,rx:=Rx,tx:=Tx,battery:=Bat} = Latest,
+    #{cpu:=Cpu,memory:=Mem,rx:=Rx,battery:=Bat} = Latest,
     Graph = if W>=1210 -> ["  ",spark(History)]; true -> [] end,
     Power = if is_number(Bat), W>=1250 -> ["    BAT ",pct(Bat)]; true -> [] end,
-    if W>=435 -> set(C,[{label,bin(["CPU ",pct(Cpu),Graph])},
-                       {tooltip,bin(["Processor  ",pct(Cpu),"  ·  View system activity"])}]);
+    if W>=435 -> set(C,[{label,bin(["CPU ",pct(Cpu),Graph])}]);
        true -> ok end,
     if W>=850 -> set(M,{label,bin(["RAM ",pct(Mem),Power])}); true -> ok end,
-    if W>=1110 -> set(N,[{label,bin(["↓ ",rate(Rx)])},
-                         {tooltip,bin(["Down ",rate(Rx),"   Up ",rate(Tx)])}]); true -> ok end.
+    if W>=1110 -> set(N,[{label,bin(["↓ ",rate(Rx)])}]); true -> ok end.
 
 spark(H) ->
     [case V of
@@ -301,13 +314,31 @@ hit(#{rect:={X,_,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
         false -> outside;
         true when A>=X+W-C -> clock;
         true ->
-            Left = maps:get(icon_x,Bar,0),
+            Left = maps:get(icon_x,Bar,X+W-C),
             Items = maps:get(icons,Bar),
             case A>=Left andalso A<Left+length(Items)*?SLOT of
                 true -> {icon,maps:get(id,lists:nth((A-Left) div ?SLOT+1,Items))};
-                false -> bar
+                false -> control_at(Bar,A-X,Left-X-page_width(Bar))
             end
     end.
+
+%% icon_x already accounts for the native tray and the visible icons.
+%% Only the page arrow sits to its left, on the primary monitor.
+page_width(#{primary:=true,capacity:=Cap,tray_total:=N}) when N>Cap -> ?SLOT;
+page_width(_) -> 0.
+
+control_at(#{brand_width:=Brand,count_width:=Count,cpu_width:=Cpu,
+             ram_width:=Ram,net_width:=Net}=Bar,X,Right) ->
+    StatsEnd = Right-maps:get(away_width,Bar,0),
+    if
+        X < Brand -> menu;
+        X < Brand+Count -> windows;
+        X >= Right -> bar;  % native tray or page arrow
+        X >= StatsEnd -> clock;
+        X >= StatsEnd-Cpu-Ram-Net -> activity;
+        true -> bar
+    end;
+control_at(_,_,_) -> bar.
 
 %% Install the positional selectors once. Only grow the sheet if a larger
 %% row can be displayed. Tag names never enter CSS or class names.
@@ -342,7 +373,10 @@ base_css() ->
 .ep button:focus-visible, .ep entry:focus { outline: 2px solid #60e5c4; outline-offset: -2px; }
 .ep button:disabled { color: #8094aa; }
 .ep .ep_bar { border-bottom: 1px solid #304256; }
-.ep button.ep_brand { background: #203345; color: #78efcf; margin: 4px 5px; letter-spacing: 1px; }
+.ep button.ep_control { margin: 4px 0; padding: 0; }
+.ep button.ep_brand { background: #203345; color: #78efcf; letter-spacing: 1px; }
+.ep button.ep_count { color: #9bcfff; font-weight: bold; }
+.ep button.ep_count:hover { color: #d6eeff; background-color: #263f56; }
 .ep .ep_tags button { min-width: 16px; padding: 0 5px; font: bold 12px 'DejaVu Sans';
   transition: none; }
 .ep .ep_tags button:hover { outline: 1px solid #8299ae; outline-offset: -1px; }
@@ -351,7 +385,7 @@ base_css() ->
 .ep button.ep_percent { color: #60e5c4; }
 .ep button.ep_ram { color: #c1adff; }
 .ep button.ep_net { color: #89cdff; }
-.ep button.ep_away { color: #a9bcd4; font-weight: normal; }
+.ep button.ep_away { color: #a9bcd4; font: 12px monospace; }
 .ep button.ep_clock { font-family: monospace; font-size: 13px; padding: 0; margin: 0;
   border-radius: 0; color: #e2effc; background-color: #1c2b3e; }
 .ep button.ep_slot { margin: 0; padding: 0; font-size: 12px; }
@@ -374,4 +408,13 @@ base_css() ->
 .ep .ep_sheet button.ep_close { padding: 1px 6px; margin: 0 0 0 10px; color: #b4c8db; }
 .ep .ep_sheet button.ep_menu { background-color: #1c2b3c; }
 .ep .ep_sheet button.ep_menu:hover { background-color: #30465f; }
+.ep .ep_win { background: #192737; margin: 2px 0; border-radius: 6px; border-left: 3px solid transparent; }
+.ep .ep_win.ep_current { background: #19393c; border-left-color: #60e5c4; }
+.ep .ep_win:hover { background: #2b4158; }
+.ep .ep_win button { color: #e3ebfa; padding: 6px 8px; margin: 0; background: transparent; }
+.ep .ep_win button.ep_gap { padding: 0; }
+.ep .ep_win button.ep_detail { font-size: 12px; color: #a9bdd6; }
+.ep .ep_current button.ep_detail { color: #7fe9d1; }
+.ep .ep_sheet button.ep_find { color: #80e7d0; }
+.ep .ep_win_footer { margin-top: 6px; }
 ">>.

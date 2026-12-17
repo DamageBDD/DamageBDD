@@ -2,7 +2,9 @@
 
 ERM uses one GTKGS picker for applications, windows, browser tabs, passwords,
 clipboard history and session actions. The Erlang model ranks matches and maps
-every visible row to its original value. Duplicate titles remain independent.
+every visible row to its original value. Window and tab rows show the title
+first, followed by the app and workspace. Search also matches tab URLs.
+Duplicate titles remain independent.
 The [HLWM controls](../priv/herbstluftwm/README.erm.md#erm-picker) work without
 Rofi, dmenu or the passmenu executable.
 

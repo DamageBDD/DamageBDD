@@ -104,6 +104,25 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(state["current"], "0x1")
         self.assertEqual([(w["id"], w["rank"]) for w in state["windows"]], [("0x1", 7)])
 
+    def test_title_first_preserves_em_dashes_and_sanitizes_fields(self):
+        window = {"id": "0x1", "title": "Plan — part 1 — notes", "tag": "work",
+                  "class": "Editor — β", "urgent": "true"}
+        rows = index.entries_for({"windows": [window]}, [])
+        self.assertEqual(index.menu_rows(rows),
+                         "Plan — part 1 — notes\0meta\x1f\x1fdetail\x1fEditor — β  [work]\x1furgent\x1ftrue\n")
+        window.update(title=" \n", tag="w\x00ork", **{"class": "Test\x1fApp"})
+        row = index.entries_for({"windows": [window]}, [])[0]
+        self.assertEqual((row["label"], row["detail"]), ("Untitled", "Test App  [w ork]"))
+
+    def test_tab_shows_title_browser_workspace_and_address(self):
+        state = {"windows": [{"id": "0x1", "title": "Docs — Firefox", "tag": "web", "class": "Firefox"}]}
+        tab = {"id": 3, "window_id": 8, "window_title": "Docs",
+               "title": "Notes — β", "url": "https://example.org"}
+        rows = index.entries_for(state, [{"session": "abcdefgh", "browser": "firefox", "tabs": [tab]}])
+        self.assertEqual(rows[1]["label"], "Notes — β")
+        self.assertEqual(rows[1]["detail"], "Firefox  [web · tab]  https://example.org")
+        self.assertEqual(rows[1]["wm_id"], "0x1")
+
     def test_index_is_bound_to_original_snapshot_even_with_identical_labels(self):
         state = {"windows": [{"id": wid, "class": "Kitty", "title": "Project", "tag": "1"}
                              for wid in ("0x1", "0x2")]}
@@ -149,7 +168,8 @@ class MenuTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "tab has closed"):
                 index.menu(SimpleNamespace(browser_only=True))
             self.assertEqual(run.call_args.args[0], [BIN / "erm-menu", "tabs"])
-            self.assertIn("\x00meta\x1fsearch keyword \n", run.call_args.kwargs["input"])
+            self.assertIn("Tab\x00meta\x1fsearch keyword \x1fdetail\x1fchromium  [tab]  https://example.org",
+                          run.call_args.kwargs["input"])
             write.assert_not_called()
 
 

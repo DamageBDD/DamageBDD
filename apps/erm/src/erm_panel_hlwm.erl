@@ -297,28 +297,63 @@ monitors(Lines) ->
         [Index, W, H, X, Y] <- [lists:map(fun binary_to_integer/1, Fields)],
         W > 0, H > 0, X >= 0, Y >= 0].
 
-%% Query every monitor and the focused title in one roundtrip. A unique
-%% boundary separates replies without assuming anything about title text.
+%% The same WM transaction supplies all bars, tags and managed clients.
+%% Filter out the "focus" alias and put the actual focused XID first below.
+%% A fresh delimiter lets titles contain tabs, newlines and em dashes.
 details(Command, Screens) ->
-    Boundary = binary:encode_hex(term_to_binary(make_ref())),
+    Boundary = binary:encode_hex(crypto:strong_rand_bytes(12)),
     Tags = lists:append([[",", "tag_status", integer_to_list(I), ",", "echo", Boundary]
                          || #{index := I} <- Screens]),
-    case Command(["chain" | Tags] ++ [",", "try", "get_attr", "clients.focus.title"]) of
+    Format = iolist_to_binary([["%{%c.",Field,"}",Boundary] ||
+                                  Field <- ["winid","class","instance","tag","title"]]),
+    %% An empty tag has no focus alias. Only read its ID when it exists.
+    Clients = [",","foreach","C","clients.","--filter-name=focus",
+               "get_attr","clients.focus.winid",",","echo",Boundary,
+               ",","foreach","C","clients.","--filter-name=0x[0-9a-fA-F]+",
+               "sprintf","ROW",Format,"C","C","C","C","C","echo","ROW"],
+    case Command(["chain" | Tags] ++ Clients) of
         {ok, Bytes} ->
             case binary:split(Bytes, Boundary, [global]) of
-                Parts when length(Parts) =:= length(Screens) + 1 ->
-                    {Rows, [Raw]} = lists:split(length(Screens), Parts),
-                    Title = title(Raw),
-                    Desktops = [desktop(Screen, Row, Title) || {Screen, Row} <- lists:zip(Screens, Rows)],
-                    %% A monitor can disappear between list_monitors and
-                    %% tag_status. Keep the last complete row until retry.
-                    case lists:any(fun(#{tags := Ts}) -> Ts =:= [] end, Desktops) of
-                        true -> error;
-                        false -> Desktops
-                    end;
+                Parts when length(Parts) >= length(Screens) + 2 ->
+                    {Rows, [Focus|Fields]} = lists:split(length(Screens), Parts),
+                    desktops(Screens, Rows, windows(Fields, string:trim(Focus), []));
                 _ -> error
             end;
         error -> error
+    end.
+
+%% Discard incomplete replies. Never display a partial count or retarget
+%% an action when the identity at a record boundary is invalid.
+windows([End], _, Acc) when End =:= <<"\n">>; End =:= <<>> ->
+    {Active, Others} = lists:partition(fun(#{focused := F}) -> F end, lists:reverse(Acc)),
+    Active ++ Others;
+windows([RawId, Class, Instance, Tag, Name | Tail], Focus, Acc) ->
+    Id = string:trim(RawId),
+    case re:run(Id, <<"^0x[0-9a-fA-F]{1,8}$">>, [{capture, none}]) of
+        match ->
+            App = case title(Class) of <<>> -> title(Instance); C -> C end,
+            case lists:member(string:casefold(App),
+                              [<<"erm_menu">>, <<"erm_panel">>, <<"rofi">>, <<"herbstluftwm">>]) of
+                true -> windows(Tail, Focus, Acc);
+                false ->
+                    Label = case title(Name) of <<>> -> <<"Untitled">>; T -> T end,
+                    Window = #{id => Id, title => Label, app => App,
+                               tag => title(Tag), focused => Id =:= Focus},
+                    windows(Tail, Focus, [Window | Acc])
+            end;
+        nomatch -> error
+    end;
+windows(_, _, _) -> error.
+
+desktops(_, _, error) -> error;
+desktops(Screens, Rows, Windows) ->
+    Title = case Windows of [#{focused := true, title := T}|_] -> T; _ -> <<>> end,
+    Desktops = [(desktop(Screen, Row, Title))#{windows => Windows} ||
+                   {Screen, Row} <- lists:zip(Screens, Rows)],
+    %% A monitor can disappear between list_monitors and tag_status.
+    case lists:any(fun(#{tags := Ts}) -> Ts =:= [] end, Desktops) of
+        true -> error;
+        false -> Desktops
     end.
 
 desktop(Screen, Row, Title) ->

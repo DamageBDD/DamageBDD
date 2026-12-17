@@ -60,6 +60,18 @@ browser_metadata_test() ->
                  page(query(S,<<"hidden">>))),
     ?assertEqual({ok,<<"1">>},selection(query(S,<<"second">>))).
 
+title_first_test() ->
+    Text = <<"Plan — β — notes"/utf8,0,"meta",31,"term1",31,"detail",31,
+             "Editor — main  [work]"/utf8,31,"urgent",31,"true\n",
+             "Docs — tips"/utf8,0,"meta",31,"keyword",31,"detail",31,
+             "Firefox  [web · tab]  https://example.org"/utf8,31,"kind",31,"tab\n">>,
+    S = new(erm_menu:parse("windows",Text),6,false),
+    ?assertMatch([{1,_,#{label:= <<"Plan — β — notes"/utf8>>,urgent:=true,
+                          detail:= <<"Editor — main  [work]"/utf8>>}},
+                  {2,_,#{label:= <<"Docs — tips"/utf8>>,icon:= <<"web-browser-symbolic">>}}],page(S)),
+    ?assertEqual({ok,<<"0">>},selection(query(S,<<"editor work term1">>))),
+    ?assertEqual({ok,<<"1">>},selection(query(S,<<"firefox web keyword example.org">>))).
+
 accept_before_paint_test() ->
     {V,M} = fixture(),
     self() ! {gtkgs,input,keypress,query,['Return',<<"second">>]},

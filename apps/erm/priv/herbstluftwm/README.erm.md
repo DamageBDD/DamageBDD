@@ -139,6 +139,7 @@ the separate panel is stopped. These functions refer to the local VM.
 ```erlang
 erm_panel:start().
 erm_panel:status().
+erm_panel:show(windows).
 erm_panel:show(clock).
 erm_panel:show(activity).
 erm_panel:stop().
@@ -153,13 +154,20 @@ leave the X server's byte-order restriction and Xauthority file in place.
 
 ### Controls
 
+Hover over ERM, the window count, the activity strip or a clock to preview
+its menu without taking keyboard focus. Move into the dropdown to use it,
+move to another control to switch previews, or move away to dismiss it.
+Click the control to pin its dropdown. Click it again, press Escape or use
+the close button to dismiss a pinned dropdown.
+
 | Control | Action |
 | --- | --- |
 | ERM | Open applications, clipboard history, passwords, a terminal or session actions. |
+| Window count | See managed windows across all workspaces, with the focused window first. Click a row to switch to it. Use the arrows for more windows or open the full picker to search windows and tabs. |
 | Workspace | Select a tag on its monitor. Mint indicates the current tag, blue another monitor and purple an urgent window. Small displays group tags in a menu. |
-| Window title | Hover for the full title. Click to search windows and browser tabs. |
+| Window title | Hover for the full title. Click to search windows and browser tabs by title, app or workspace. |
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |
-| Clock | Hover for a preview. Click or press Super+Ctrl+T to pin it. Search by city, region, abbreviation or offset, including `UTC+05:30`. Scroll to browse installed time zones. Escape or the close button dismisses it. |
+| World clock | Hover over the local time or a pinned city. Click or press Super+Ctrl+T to pin the clock and search by city, region, abbreviation or offset, including `UTC+05:30`. Scroll to browse installed time zones. |
 | Tray | Click to activate. StatusNotifier actions include right-click menus, middle-click and wheel input when supported. The arrow cycles through crowded pages. |
 
 The two shortcuts follow the configured primary modifier. From a terminal,

@@ -79,3 +79,58 @@ text_test() ->
     Markup = erm_panel_flyout:zone_text([#{zone=><<"<x&y>">>,day=>false,
         time=><<"04:30">>,weekday=><<"Thu">>,offset=><<"UTC+10:30">>}],zone,490),
     ?assertMatch({_,_},binary:match(Markup,<<"&lt;x&amp;y&gt;">>)).
+
+hover_regions_test() ->
+    %% One status notifier, two native slots and the tray page arrow.
+    Wide = (?V:layout(1920))#{rect=>{400,850,1920,38},away_width=>296,
+        primary=>true,tray_total=>11,icons=>[#{id=>mail}],icon_x=>2068},
+    Hit = fun(X) -> ?V:hit(Wide,X,858) end,
+    ?assertEqual(menu,Hit(400)),
+    ?assertEqual(windows,Hit(476)),
+    ?assertEqual(bar,Hit(540)),
+    ?assertEqual(bar,Hit(1251)),
+    ?assertEqual(activity,Hit(1252)),
+    ?assertEqual(activity,Hit(1745)),
+    ?assertEqual(clock,Hit(1746)),
+    ?assertEqual(clock,Hit(2041)),
+    ?assertEqual(bar,Hit(2042)),
+    ?assertEqual({icon,mail},Hit(2068)),
+    ?assertEqual(bar,Hit(2094)),
+    ?assertEqual(clock,Hit(2146)),
+    Small = (?V:layout(360))#{rect=>{0,0,360,40},icons=>[]},
+    ?assertEqual(menu,?V:hit(Small,35,12)),
+    ?assertEqual(windows,?V:hit(Small,37,12)),
+    ?assertEqual(bar,?V:hit(Small,280,12)),
+    ?assertEqual(clock,?V:hit(Small,288,12)).
+
+hover_transition_test() ->
+    Step = fun erm_panel:hover_action/4,
+    Key = {0,windows},
+    Popup = #{index=>0,kind=>windows,pinned=>false},
+    Wait = Step(Key,none,none,0),
+    ?assertEqual(Wait,Step(Key,none,Wait,80)),
+    ?assertEqual(preview,Step(Key,none,Wait,165)),
+    ?assertEqual(none,Step(none,none,Wait,99)),
+    ?assertEqual({over,Key},Step(Key,Popup,none,175)),
+    [?assertEqual(preview,Step(Other,Popup,Step(Other,Popup,none,20),200))
+      || Other <- [{0,activity},{0,clock},{0,menu},{1,windows}]],
+    ?assertEqual(none,Step({0,activity},Popup#{pinned=>true},Wait,250)),
+    Leave = Step(none,Popup,none,10),
+    ?assertEqual(Leave,Step(none,Popup,Leave,80)),
+    ?assertEqual(dismiss,Step(none,Popup,Leave,225)),
+    ?assertEqual({blocked,Key},Step(Key,none,{blocked,Key},400)),
+    ?assertMatch({wait,{0,menu},_},Step({0,menu},none,{blocked,Key},401)).
+
+window_pages_test() ->
+    Page = fun erm_panel_flyout:window_page/3,
+    ?assertEqual({1,1,[]},Page([],6,1)),
+    Rows = lists:seq(1,24),
+    ?assertEqual({1,3,lists:seq(1,10)},Page(Rows,10,0)),
+    ?assertEqual({3,3,[21,22,23,24]},Page(Rows,10,3)),
+    ?assertEqual({1,1,[1,2]},Page([1,2],10,3)).
+
+hover_placement_test() ->
+    B = #{rect=>{100,50,1440,38},monitor=>#{rect=>{100,50,1440,900}}},
+    ?assertEqual({104,88,528,200},erm_panel_flyout:geometry(B#{anchor=>200},{left,528,200},top)),
+    ?assertEqual({1046,88,490,566},erm_panel_flyout:geometry(B#{anchor=>1500},{right,490,566},top)),
+    ?assertEqual({604,88,472,466},erm_panel_flyout:geometry(B#{anchor=>840},{activity,472,466},top)).

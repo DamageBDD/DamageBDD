@@ -240,8 +240,18 @@ line("session",Text,Id) ->
     #{label=>Text,detail=>Detail,icon=><<"system-users-symbolic">>,value=>Id};
 line(Mode,Text,Id) when Mode=:="windows"; Mode=:="tabs" ->
     [Label,Flags] = binary:split(Text,<<0>>),
-    [<<"meta">>,Meta|Rest] = binary:split(Flags,<<31>>,[global]),
-    [Name|Details] = binary:split(Label,<<" — "/utf8>>),
-    #{label=>Name,detail=>iolist_to_binary(Details),keywords=>Meta,
-      urgent=>Rest=:=[<<"urgent">>,<<"true">>],value=>Id,
-      icon=>case Mode of "tabs" -> <<"web-browser-symbolic">>; _ -> <<"focus-windows-symbolic">> end}.
+    Fields = menu_fields(binary:split(Flags,<<31>>,[global]),#{}),
+    {Name,Detail} = case maps:find(<<"detail">>,Fields) of
+        {ok,D} -> {Label,D};
+        error ->
+            %% Older window indexes send one combined label.
+            [Left|Right] = binary:split(Label,<<" — "/utf8>>),
+            {Left,iolist_to_binary(Right)}
+    end,
+    IsTab = Mode =:= "tabs" orelse maps:get(<<"kind">>,Fields,undefined) =:= <<"tab">>,
+    #{label=>Name,detail=>Detail,keywords=>maps:get(<<"meta">>,Fields,<<>>),
+      urgent=>maps:get(<<"urgent">>,Fields,undefined) =:= <<"true">>,value=>Id,
+      icon=>case IsTab of true -> <<"web-browser-symbolic">>; false -> <<"focus-windows-symbolic">> end}.
+
+menu_fields([Key,Value|More],Acc) -> menu_fields(More,Acc#{Key=>Value});
+menu_fields([],Acc) -> Acc.

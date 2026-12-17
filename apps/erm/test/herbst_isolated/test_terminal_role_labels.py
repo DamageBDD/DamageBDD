@@ -19,16 +19,16 @@ class TerminalRoleLabelTests(unittest.TestCase):
             {'id': '0x7', 'tag': 'misc', 'class': 'XTerm', 'title': 'term0'},
             {'id': '0x8', 'tag': 'misc', 'class': 'Firefox', 'instance': 'term1', 'title': 'site'},
         ]}
-        labels = {entry['id']: entry['label'] for entry in entries_for(state, [])}
+        labels = {entry['id']: (entry['label'], entry['detail']) for entry in entries_for(state, [])}
         self.assertEqual(labels, {
-            '0x1': '[main] Primary · Dev (term1) — editor',
-            '0x2': '[code] Secondary · System (term0) — logs',
-            '0x3': '[term] term2 — prod',
-            '0x4': '[web] Firefox — term1',
-            '0x5': '[main] Primary · Dev (term1) — shell',
-            '0x6': '[code] Secondary · System (term0) — sys',
-            '0x7': '[misc] XTerm — term0',
-            '0x8': '[misc] Firefox — site',
+            '0x1': ('editor', 'Primary · Dev (term1)  [main]'),
+            '0x2': ('logs', 'Secondary · System (term0)  [code]'),
+            '0x3': ('prod', 'term2  [term]'),
+            '0x4': ('term1', 'Firefox  [web]'),
+            '0x5': ('shell', 'Primary · Dev (term1)  [main]'),
+            '0x6': ('sys', 'Secondary · System (term0)  [code]'),
+            '0x7': ('term0', 'XTerm  [misc]'),
+            '0x8': ('site', 'Firefox  [misc]'),
         })
 
 
