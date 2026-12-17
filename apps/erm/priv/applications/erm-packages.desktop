@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Packages
+Comment=Explore Arch package dependencies, pending upgrades and verification
+Exec=erm packages
+TryExec=erm
+Icon=system-software-install
+Terminal=false
+Categories=System;PackageManager;
+Keywords=Arch;pacman;Dependency;Verification;
+StartupWMClass=erm_packages

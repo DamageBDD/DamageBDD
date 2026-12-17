@@ -1,0 +1,9 @@
+{application, damage_pkg, [
+    {description, "Read-only Arch package verification"},
+    {vsn, "0.1.0"},
+    {modules, []},
+    {registered, [damage_pkg_sup, damage_pkg]},
+    {mod, {damage_pkg_app, []}},
+    {applications, [kernel, stdlib, crypto]},
+    {env, [{sync_interval_seconds, 0}, {dbpath, "/var/lib/pacman"}]}
+]}.

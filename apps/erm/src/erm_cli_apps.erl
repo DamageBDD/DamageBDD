@@ -24,6 +24,7 @@ catalog() ->
         {"dj", "ECDJ music discovery", dj},
         {"games", "Native game library and launcher", games},
         {"shop", "Browse products, check out with Lightning and view receipts", shop},
+        {"packages", "Arch package inventory, dependencies and verification", packages},
         {"player", "MPV music player", player},
         {"maps", "Maps (requires libshumate)", maps},
         {"anatomy", "Anatomy viewer", anatomy},
@@ -122,6 +123,7 @@ dispatch(chat, Call) -> Call(erm_chat, show, []);
 dispatch(dj, Call) -> Call(erm_dj, show, []);
 dispatch(games, Call) -> Call(erm_games, show, []);
 dispatch(shop, Call) -> Call(erm_shop, show, []);
+dispatch(packages, Call) -> Call(erm_pkg_ui, show, []);
 dispatch(maps, Call) -> Call(erm_maps, show, []);
 dispatch(anatomy, Call) -> Call(erm_anatomy, show, []);
 dispatch(voice, Call) -> Call(erm_voice_widget, start, []);

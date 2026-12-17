@@ -1,0 +1,61 @@
+<div class="pkg-header">
+  <div>
+    <h1>Arch Linux packages</h1>
+    <p id="pkg-scan">Read-only inventory from this node’s pacman cache</p>
+  </div>
+  <button class="workspace-button workspace-primary" id="pkg-sync" type="button">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16" aria-hidden="true"><path d="M20 4v6h-6m6 0a8.5 8.5 0 1 0-2 8"/></svg>Refresh inventory
+  </button>
+</div>
+<p id="pkg-notice" role="status"></p>
+<div id="pkg-data" hidden>
+  <div class="pkg-summary">
+    <div><span>Installed</span><strong id="pkg-installed"></strong></div>
+    <div><span>Pending upgrades</span><strong id="pkg-updates"></strong></div>
+    <div title="Includes upgrades and all potentially affected dependents"><span>Potentially affected</span><strong id="pkg-affected"></strong></div>
+    <div class="pkg-check">
+      <div><span>Database consistency</span><div id="pkg-database"></div></div>
+      <button type="button" class="workspace-button" id="pkg-db">Check database</button>
+    </div>
+  </div>
+  <div class="pkg-columns">
+    <section class="pkg-card" aria-label="Installed packages">
+      <div class="pkg-search">
+        <input type="search" placeholder="Search packages" aria-label="Search packages" id="pkg-search" autocomplete="off">
+        <div role="group" aria-label="Filter installed packages" id="pkg-filters">
+          <button type="button" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" data-filter="pending" aria-pressed="false">Pending</button>
+          <button type="button" data-filter="affected" aria-pressed="false">Affected</button>
+          <button type="button" data-filter="failed" aria-pressed="false">Failed</button>
+        </div>
+      </div>
+      <div id="pkg-list"></div>
+      <div id="pkg-pager">
+        <button type="button" id="pkg-prev" aria-label="Previous packages">‹</button>
+        <span id="pkg-results" role="status"></span>
+        <button type="button" id="pkg-next" aria-label="Next packages">›</button>
+      </div>
+    </section>
+    <section class="pkg-card" id="pkg-inspector" aria-label="Package details" hidden>
+      <div class="pkg-detail">
+        <div>
+          <h2 id="pkg-name" tabindex="-1"></h2>
+          <p id="pkg-version"></p>
+        </div>
+        <div class="pkg-check">
+          <div><span>File presence</span><div id="pkg-files"></div></div>
+          <button type="button" class="workspace-button" id="pkg-check">Check files</button>
+        </div>
+      </div>
+      <div class="pkg-chart-header">
+        <h3>Dependency graph</h3>
+        <button id="pkg-back" type="button" class="workspace-button" hidden>← Back</button>
+      </div>
+      <div id="pkg-chart"></div>
+      <div class="pkg-foot">
+        <p id="pkg-provides"></p>
+        <p>ECAI shows direct links and possible providers. Pacman checks version constraints.</p>
+      </div>
+    </section>
+  </div>
+</div>

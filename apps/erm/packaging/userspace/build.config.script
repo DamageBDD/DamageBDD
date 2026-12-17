@@ -99,9 +99,19 @@ VerifierGoals = fun(Goals) ->
         _ -> error(duplicate_lens_verifier_release_goals)
     end
 end,
+%% Pull in only package metadata and the two pure graph modules. Keep the
+%% service off the boot list. Opening Packages starts the local worker.
+PackageGoals = fun(Goals) ->
+    lists:foldl(fun(App, Acc) ->
+        case lists:member(App, Acc) orelse lists:keymember(App, 1, Acc) of
+            true -> Acc;
+            false -> Acc ++ [{App, load}]
+        end
+    end, VerifierGoals(Goals), [damage_pkg, erm_pkg_graph])
+end,
 VerifierRelease = fun
-    ({release, Name, Goals}) -> {release, Name, VerifierGoals(Goals)};
-    ({release, Name, Goals, Options}) -> {release, Name, VerifierGoals(Goals), Options};
+    ({release, Name, Goals}) -> {release, Name, PackageGoals(Goals)};
+    ({release, Name, Goals, Options}) -> {release, Name, PackageGoals(Goals), Options};
     (Entry) -> Entry
 end,
 ScopedProfiles = [
@@ -139,4 +149,7 @@ Desktop = case not Declared andalso not Existing andalso
     false -> Scoped
 end,
 true = os:putenv("ERM_USERSPACE_CONFIG_READY", "1"),
-[{profiles, ScopedProfiles} | Desktop].
+GraphDir = "apps/erm/packaging/userspace/erm_pkg_graph",
+DesktopDirs = proplists:get_value(project_app_dirs, Desktop, AppDirs),
+[{profiles, ScopedProfiles} | lists:keystore(project_app_dirs, 1, Desktop,
+    {project_app_dirs, DesktopDirs ++ [GraphDir]})].

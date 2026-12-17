@@ -195,6 +195,7 @@ render_full_page(Ctx) ->
         ecai_job_detail_modal => EcaiJobDetail,
         nwc_modal => NwcModal,
         node_wallet_modal => NodeWalletModal,
+        node_packages_tab => render_component(node_packages_tab, Ctx),
         node_context_tab => NodeContextTab,
         node_transactions_tab => NodeTransactionsTab,
         node_wallet_tab => NodeWalletTab,
@@ -235,6 +236,10 @@ render_component(wallet_tab, Ctx) ->
     render_tpl(?TPL("wallet_tab.mustache"), Ctx);
 render_component(settings_tab, Ctx) ->
     render_tpl(?TPL("settings_tab.mustache"), Ctx);
+render_component(node_packages_tab, #{node_admin := true} = Ctx) ->
+    render_tpl(?TPL("node_packages_tab.mustache"), Ctx);
+render_component(node_packages_tab, _Ctx) ->
+    <<>>;
 render_component(node_tax_reports_tab, #{tax_admin := true} = Ctx) ->
     render_tpl(?TPL("node_tax_reports_tab.mustache"), Ctx);
 render_component(node_tax_reports_tab, _Ctx) ->

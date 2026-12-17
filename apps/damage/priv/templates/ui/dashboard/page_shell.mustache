@@ -70,6 +70,7 @@
     <link rel="stylesheet" href="/static/css/dashboard-tax-reports.css?theme=semantic-v2">
     <link rel="stylesheet" href="/static/css/dashboard-wallet.css?theme=semantic-v2">
     <link rel="stylesheet" href="/static/css/dashboard-exchange-panels.css">
+    {{#node_admin}}<link rel="stylesheet" href="/static/css/node-packages.css">{{/node_admin}}
     {{#node_admin}}<link rel="stylesheet" href="/static/css/node-wallet.css?theme=semantic-v2">{{/node_admin}}
     <!-- Shared, validated design tokens loaded after all application CSS. -->
     <link rel="stylesheet" href="/api/themes/css?app=damage">
@@ -149,6 +150,9 @@
             {{{gallery_tab}}}
           </div>
           {{#node_admin}}
+          <div id="node-packages-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-packages" hidden>
+            {{{node_packages_tab}}}
+          </div>
           <div id="node-context-tab" class="dashboard-panel" data-dashboard-view tabindex="-1" role="region" aria-labelledby="dashboard-link-node-context" hidden>
             {{{node_context_tab}}}
           </div>
@@ -236,6 +240,7 @@
     <link rel="stylesheet" href="/static/css/node-bunker.css?v=bunker-operator-flow-20261206">
     <script type="module" src="/static/js/node-bunker.js?v=bunker-operator-flow-20261206"></script>
     <script type="module" src="/static/js/node-wallet.js"></script>
+    <script type="module" src="/static/js/node-packages.js"></script>
     <script type="module" src="/static/js/node-wallet-channels.js"></script>
     <script src="/static/js/node-admin.js"></script>
     <script>

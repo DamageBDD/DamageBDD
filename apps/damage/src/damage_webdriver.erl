@@ -350,6 +350,7 @@ operation(select_panel, [Panel0], S) ->
         <<"settings-tab">>,
         <<"swap-options-tab">>,
         <<"ecai-jobs-tab">>,
+        <<"node-packages-tab">>,
         <<"node-transactions-tab">>,
         <<"node-channels-tab">>,
         <<"node-wallet-admin-tab">>,

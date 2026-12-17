@@ -1,0 +1,62 @@
+-module(erm_pkg_ui_tests).
+-include_lib("eunit/include/eunit.hrl").
+
+packages_test() ->
+    true = register(damage_pkg,self()),
+    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake,backend => erm_games_ui_fake}),
+    unlink(Sup),
+    try
+        ok = gtknode4:await_ready(1000),
+        ok = erm_pkg_ui:show(),
+        ready(<<"openssl">>),
+        First = whereis(erm_pkg_ui),
+        ok = erm_pkg_ui:show(),
+        ?assertEqual(First,whereis(erm_pkg_ui)),
+        ?assertEqual(updates,maps:get(view,sys:get_state(First))),
+        click(pkg_database),
+        wait(fun() -> match(pkg_db_status,<<"Passed">>) end),
+        ready(<<"openssl">>),
+        click(pkg_files),
+        wait(fun() -> match(pkg_file_status,<<"Failed">>) end),
+        [Button] = [R || R <- children(ref(pkg_panel)),gtkgs:read(R,data) =:= {jump,<<"glibc">>}],
+        ok = gtkgs:inject(Button, clicked, #{}),
+        ready(<<"glibc">>),
+        ?assertEqual(installed,maps:get(view,sys:get_state(First))),
+        ok = gtkgs:inject(ref(pkg_search),changed,#{text => <<"PyTH">>}),
+        ready(<<"python">>),
+        click(updates),
+        wait(fun() -> maps:get(view,sys:get_state(First)) =:= updates end),
+        ok = erm_pkg_ui:close(),
+        application:set_env(erm,pkg_damage_node,'missing@localhost'),
+        ok = erm_pkg_ui:show(),
+        wait(fun() -> match(pkg_message,<<"disconnected">>) end)
+    after
+        application:unset_env(erm,pkg_damage_node),
+        erm_pkg_ui:close(),
+        gen_server:stop(Sup),
+        unregister(damage_pkg)
+    end.
+
+children(R) -> [R|lists:append([children(C) || C <- gtkgs:read(R,children)])].
+click(Key) -> ok = gtkgs:inject(ref(Key),clicked,#{}).
+ref(Key) -> gen_server:call(gtkgs:server(),{read,whereis(erm_pkg_ui),Key,id}).
+match(Key,Text) ->
+    case gtkgs:read(ref(Key),label) of
+        B when is_binary(B) -> binary:match(B,Text) =/= nomatch;
+        _ -> false
+    end.
+
+ready(Name) ->
+    wait(fun() ->
+        case sys:get_state(erm_pkg_ui) of
+            #{job := idle, detail := #{name := Name}} -> true;
+            _ -> false
+        end
+    end).
+wait(F) -> wait(F,200).
+wait(F,N) ->
+    case F() of
+        true -> ok;
+        false when N > 0 -> timer:sleep(10), wait(F,N-1);
+        false -> error(timeout)
+    end.

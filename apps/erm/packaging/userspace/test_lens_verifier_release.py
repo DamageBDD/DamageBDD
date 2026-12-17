@@ -108,6 +108,8 @@ class LensVerifierReleaseTests(unittest.TestCase):
         expr += 'P=proplists:get_value(profiles,C),'
         expr += 'R=proplists:get_value(relx,proplists:get_value(' + selected + ',P)),'
         expr += '[G]=[element(3,X)||X<-R,is_tuple(X),element(1,X)=:=release],'
+        expr += 'true=lists:member({damage_pkg,load},G),true=lists:member({erm_pkg_graph,load},G),'
+        expr += 'true=lists:member("apps/erm/packaging/userspace/erm_pkg_graph",proplists:get_value(project_app_dirs,C)),'
         expr += 'V=[X||X<-G,(X=:=nostrlib) orelse (is_tuple(X) andalso element(1,X)=:=nostrlib)],'
         expr += 'io:format("VERIFIER_GOALS=~p~n",[V]),'
         expr += 'undefined=proplists:get_value(relx,proplists:get_value(' + other + ',P)),halt().'
