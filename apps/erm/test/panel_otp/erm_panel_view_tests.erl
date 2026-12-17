@@ -129,6 +129,34 @@ window_pages_test() ->
     ?assertEqual({3,3,[21,22,23,24]},Page(Rows,10,3)),
     ?assertEqual({1,1,[1,2]},Page([1,2],10,3)).
 
+window_layout_test() ->
+    Title = binary:copy(<<"Quarterly reports ">>,5),
+    Row = #{title=>Title,app=><<"Editor">>,tag=><<"dev">>},
+    Plan = erm_window_layout:plan(panel,{1912,1032},lists:duplicate(22,Row)),
+    #{columns:=1,per:=22,width:=W,height:=H} = Plan,
+    ?assert(W > 640 andalso W =< 1912 andalso H =< 1032),
+    ?assertEqual({Title,<<"Editor  [dev]">>},erm_window_layout:fields(Row,Plan)),
+    Short = Row#{title=><<"Report">>},
+    #{columns:=2,per:=50,rows:=25} =
+        erm_window_layout:plan(panel,{1912,1032},lists:duplicate(50,Short)),
+    Mixed = [Row#{title=>binary:copy(Title,2)}|lists:duplicate(29,Short)],
+    #{columns:=2,per:=30,lines:=Lines} = erm_window_layout:plan(panel,{1912,1032},Mixed),
+    ?assert(Lines>1),
+    #{columns:=1,per:=15} =
+        erm_window_layout:plan(panel,{792,672},lists:duplicate(30,Short)),
+    ?assertMatch(#{rows:=1,columns:=1},erm_window_layout:plan(panel,{792,672},[])).
+
+window_wrapping_test() ->
+    Title = binary:copy(<<"Δοκιμή Café 東京 "/utf8,$e,16#301/utf8," ">>,4),
+    Row = #{title=>Title,app=><<"Browser">>,tag=><<"web">>},
+    Plan = erm_window_layout:plan(panel,{360,702},[Row]),
+    {Wrapped,_} = erm_window_layout:fields(Row,Plan),
+    ?assertMatch({_,_},binary:match(Wrapped,<<"\n">>)),
+    ?assertEqual(Title,binary:replace(Wrapped,<<"\n">>,<<>>,[global])),
+    Small = erm_window_layout:plan(panel,{360,246},lists:duplicate(9,Row)),
+    {Clipped,_} = erm_window_layout:fields(Row,Small),
+    ?assertEqual(<<"…"/utf8>>,string:slice(Clipped,string:length(Clipped)-1)).
+
 hover_placement_test() ->
     B = #{rect=>{100,50,1440,38},monitor=>#{rect=>{100,50,1440,900}}},
     ?assertEqual({104,88,528,200},erm_panel_flyout:geometry(B#{anchor=>200},{left,528,200},top)),

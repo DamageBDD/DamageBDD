@@ -117,6 +117,14 @@ The view keeps one page of row widgets and reuses them between queries.
 Edit `priv/menu.css` to change the appearance. Set `ERM_MENU_TOUCH=1` for
 larger standalone controls. HLWM supplies its own touch setting.
 
+Window and tab pickers use `layout => windows`. Embedded callers can set
+the same option. The picker uses the focused monitor rectangle returned
+with the floating rule. The panel uses the monitor under the pointer,
+subtracting its dock height. Both pass the available pixels to
+`erm_window_layout:plan/3`, so opening a list needs no extra WM query.
+Rows read down each column from left to right. Long titles wrap when
+there is spare height. Hover a shortened title to see the original.
+
 ## Providers
 
 * **Applications** read XDG application directories and bundled ERM desktop

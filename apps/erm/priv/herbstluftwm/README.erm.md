@@ -163,7 +163,7 @@ the close button to dismiss a pinned dropdown.
 | Control | Action |
 | --- | --- |
 | ERM | Open applications, clipboard history, passwords, a terminal or session actions. |
-| Window count | See managed windows across all workspaces, with the focused window first. Click a row to switch to it. Use the arrows for more windows or open the full picker to search windows and tabs. |
+| Window count | See managed windows across all workspaces, with the focused window first. The list expands to fit the monitor, adding columns when needed. Click a row to switch, use the arrows for overflow or open the full picker to search windows and tabs. |
 | Workspace | Select a tag on its monitor. Mint indicates the current tag, blue another monitor and purple an urgent window. Small displays group tags in a menu. |
 | Window title | Hover for the full title. Click to search windows and browser tabs by title, app or workspace. |
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |

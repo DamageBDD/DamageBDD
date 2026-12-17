@@ -17,7 +17,7 @@ ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
                       "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env", "bin/erm-menu")
 MENU_MODULES = ("erm_menu", "erm_menu_session", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
-                "erm_appmenu", "erm_clipmenu", "erm_passmenu",
+                "erm_window_layout", "erm_appmenu", "erm_clipmenu", "erm_passmenu",
                 "erm_panel_sup", "erm_panel_hlwm", "erm_panel_x11", "erm_panel_x11_wire")
 
 

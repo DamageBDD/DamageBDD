@@ -28,7 +28,7 @@ main([Release0, Source0]) ->
         lists:foreach(fun(M) -> required(filename:join(Ebin, M ++ ".beam")) end,
             ["erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
              "erm_menu", "erm_menu_session", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
-             "erm_appmenu", "erm_clipmenu", "erm_passmenu",
+             "erm_window_layout", "erm_appmenu", "erm_clipmenu", "erm_passmenu",
              "erm_panel_sup", "erm_panel_hlwm", "erm_panel_x11", "erm_panel_x11_wire",
              "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
              "erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",

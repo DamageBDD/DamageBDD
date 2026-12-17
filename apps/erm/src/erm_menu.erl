@@ -188,9 +188,9 @@ source(Mode) ->
 
 input_options(Mode) ->
     case Mode of
-        "windows" -> #{title=><<"Windows & tabs">>,rank=>false,action=><<"Switch">>,
+        "windows" -> #{layout=>windows,title=><<"Windows & tabs">>,rank=>false,action=><<"Switch">>,
                        empty=><<"No open windows or connected tabs">>};
-        "tabs" -> #{title=><<"Browser tabs">>,rank=>false,action=><<"Switch">>,
+        "tabs" -> #{layout=>windows,title=><<"Browser tabs">>,rank=>false,action=><<"Switch">>,
                     empty=><<"No tabs connected. Check the ERM browser extension.">>};
         "session" -> #{title=><<"Session">>,rank=>false,action=><<"Choose">>};
         _ -> #{title=><<"Choose an item">>}

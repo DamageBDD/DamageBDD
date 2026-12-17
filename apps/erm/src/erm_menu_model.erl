@@ -3,7 +3,7 @@
 -module(erm_menu_model).
 -export([new/3, query/2, move/2, page/1, selection/1, choose/2, info/1]).
 
-new(Items, Size, Rank) when is_list(Items), is_integer(Size), Size > 0, Size =< 20 ->
+new(Items, Size, Rank) when is_list(Items), is_integer(Size), Size > 0 ->
     Rows = list_to_tuple([prepare(I) || I <- Items]),
     query(#{rows => Rows, size => Size, rank => Rank}, <<>>).
 

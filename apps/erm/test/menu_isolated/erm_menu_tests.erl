@@ -100,6 +100,26 @@ layout_test() ->
     ?assert(Width<360 andalso Rows>=1),
     ?assertMatch({_,7,"em_touch"},erm_menu_view:layout(1920,1080,true)).
 
+large_window_page_test() ->
+    Rows = [#{label=><<"Report">>,value=>I,detail=>integer_to_binary(I)}
+            || I <- lists:seq(1,40)],
+    #{per:=Per,columns:=2} = erm_window_layout:plan(compact,{1888,1056},Rows),
+    S = new(Rows,Per,false),
+    ?assertEqual(40,length(page(S))),
+    ?assertEqual({ok,40},selection(move(S,page_down))),
+    ?assertEqual({ok,40},selection(query(S,<<"40">>))),
+    ?assertEqual(none,choose(query(S,<<"40">>),1)).
+
+window_detail_test() ->
+    Title = binary:copy(<<"Working tree ">>,6),
+    URL = binary:copy(<<"https://example.org/">>,40),
+    Row = #{label=>Title,detail=>URL},
+    Plan = erm_window_layout:plan(desktop,{1888,1056},[Row]),
+    {Title,Detail} = erm_window_layout:fields(Row,Plan),
+    ?assert(byte_size(Detail) < byte_size(URL)),
+    ?assert(maps:get(width,Plan) < 1888),
+    ?assertMatch(#{columns:=1,per:=8},erm_window_layout:plan(touch,{720,720},lists:duplicate(15,Row))).
+
 output_limits_test() ->
     ?assertEqual({ok,<<"\n  hi  \n">>},erm_menu_exec:run("printf",["\n  hi  \n"],1000,40)),
     ?assertEqual({error,too_large},erm_menu_exec:run("printf",["abc"],1000,2)),

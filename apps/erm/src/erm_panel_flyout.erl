@@ -10,7 +10,8 @@
 
 open(Kind,Bar,Pin,S) ->
     {Title,Size,Content} = spec(Kind,Bar),
-    Rect = geometry(Bar,Size,maps:get(edge,maps:get(config,S))),
+    Edge = maps:get(edge,maps:get(config,S)),
+    Rect = geometry(Bar,Size,Edge),
     Win = erm_panel_view:window(Title,Rect,overlay),
     Sheet = col(maps:get(win,Win),"ep_sheet"),
     Header = row(Sheet,"ep_header"),
@@ -22,7 +23,11 @@ open(Kind,Bar,Pin,S) ->
     View = case Kind of
         clock -> clock(Sheet,P,S);
         activity -> stats(Sheet,P);
-        windows -> window_list(Sheet,P,Content);
+        windows ->
+            %% Retain the anchor, not a stale copy of the desktop or tray.
+            Pos = maps:with([rect,anchor],Bar),
+            Monitor = maps:with([rect],maps:get(monitor,Bar)),
+            window_list(Sheet,P#{placement=>Pos#{monitor=>Monitor},edge=>Edge},Content);
         _ ->
             Menu = scroll(Sheet),
             [item(Menu,Choice) || Choice <- Content],
@@ -31,9 +36,13 @@ open(Kind,Bar,Pin,S) ->
     erm_panel_view:show(View),
     case Pin of true -> pin(View); false -> View end.
 
-geometry(#{rect:={X,Y,W,H},monitor:=#{rect:={_,_,_,Height}}}=Bar,{Side,PW,PH},Edge) ->
-    Width = min(PW,W-8),
-    Size = min(PH,Height-H-10),
+available(#{rect:={_,_,W,H},monitor:=#{rect:={_,_,_,Height}}}) ->
+    {max(1,W-8),max(1,Height-H-10)}.
+
+geometry(#{rect:={X,Y,W,H}}=Bar,{Side,PW,PH},Edge) ->
+    {MaxW,MaxH} = available(Bar),
+    Width = min(PW,MaxW),
+    Size = min(PH,MaxH),
     Default = case Side of
         left -> X+4;
         right -> X+W-Width-4;
@@ -62,9 +71,10 @@ follow(P,_,_) -> P.
 
 spec(clock,_) -> {"World clock",{right,490,566},[]};
 spec(activity,_) -> {"System activity",{activity,472,466},[]};
-spec(windows,#{monitor:=D}) ->
+spec(windows,#{monitor:=D}=Bar) ->
     Rows = maps:get(windows,D,[]),
-    {"Windows",{left,528,101+36*min(10,max(1,length(Rows)))},Rows};
+    #{width:=W,height:=H} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
+    {"Windows",{left,W,H},{Rows,Layout}};
 spec(menu,#{width:=W,index:=I}) ->
     Extra = case W<435 of
         true -> [{"System activity",{open,I,activity},true}];
@@ -122,7 +132,7 @@ close(#{win:=Win,xid:=X,kind:=Kind}) ->
 
 %% Only construct one page of buttons, even on desktops with hundreds of
 %% clients. Each target carries its XID, never a row number or a title.
-window_list(Sheet,#{rect:={_,_,_,H}}=P,Rows) ->
+window_list(Sheet,P,{Rows,#{per:=Per}=Layout}) ->
     Body = scroll(Sheet),
     Empty = label(Body,"No open windows","ep_meta"),
     Footer = row(Sheet,"ep_win_footer"),
@@ -135,15 +145,26 @@ window_list(Sheet,#{rect:={_,_,_,H}}=P,Rows) ->
     Prev = button(Footer,"‹",{turn,-1},"ep_menu","Previous page"),
     Num = label(Footer,"","ep_meta"),
     Next = button(Footer,"›",{turn,1},"ep_menu","Next page"),
-    windows(P#{body=>Body,empty=>Empty,nav=>{Prev,Num,Next},per=>max(1,(H-101) div 36),
-               win_page=>1,window_rows=>[]},Rows).
+    draw_page(P#{body=>Body,empty=>Empty,nav=>{Prev,Num,Next},per=>Per,
+                  layout=>Layout,grid=>none,window_rows=>[]},Rows,1).
 
 turn(#{kind:=windows,win_page:=Page,entries:=Rows}=P,Delta) ->
     draw_page(P,Rows,Page+Delta);
 turn(P,_) -> P.
 
 windows(#{entries:=Rows}=P,Rows) -> P;
-windows(#{kind:=windows,win_page:=Page}=P,Rows) -> draw_page(P,Rows,Page);
+windows(#{kind:=windows,win_page:=Page,placement:=Bar,edge:=Edge,rect:=Old,
+          win:=Win,xid:=Id,per:=OldPer}=P,Rows) ->
+    #{width:=W,height:=H,per:=Per} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
+    Rect = geometry(Bar,{left,W,H},Edge),
+    case Rect of
+        Old -> ok;
+        _ ->
+            set(Win,[{width,W},{height,H}]),
+            ok = erm_panel_x11:move_resize(Id,Rect)
+    end,
+    First = (Page-1)*OldPer,
+    draw_page(P#{rect=>Rect,per=>Per,layout=>Layout},Rows,1+First div Per);
 windows(P,_) -> P.
 
 window_page(Rows,Per,Requested) ->
@@ -152,7 +173,7 @@ window_page(Rows,Per,Requested) ->
     {Page,Pages,lists:sublist(Rows,1+(Page-1)*Per,Per)}.
 
 draw_page(#{body:=Body,per:=Per,meta:=Meta,empty:=Empty,window_rows:=Old,
-            nav:={Prev,Num,Next},rect:={_,_,W,_}}=P,Rows,Requested) ->
+            nav:={Prev,Num,Next},layout:=Layout,grid:=Grid}=P,Rows,Requested) ->
     {Page,Pages,Visible} = window_page(Rows,Per,Requested),
     N = length(Rows),
     set(Meta,{label,bin([integer_to_list(N)," open"])}),
@@ -162,40 +183,44 @@ draw_page(#{body:=Body,per:=Per,meta:=Meta,empty:=Empty,window_rows:=Old,
     set(Num,[{show,Pages>1},{label,bin(io_lib:format("  ~B / ~B  ",[Page,Pages]))}]),
     %% Retain the pressed widget when only a title changes. Never bind a
     %% different XID to a button that might still be under a mouse press.
-    Refs = case [I || #{item:=#{id:=I}} <- Old] =:= [I || #{id:=I} <- Visible] of
-        true -> lists:zipwith(fun(R,Item) -> paint_window(R,Item,W) end,Old,Visible);
+    Shape = maps:with([columns,rows],Layout),
+    Same = [I || #{item:=#{id:=I}} <- Old] =:= [I || #{id:=I} <- Visible],
+    {NewGrid,Refs} = case Same andalso maps:get(shape,P,none) =:= Shape of
+        true ->
+            {Grid,lists:zipwith(fun(R,I) -> paint_window(R,I,Layout) end,Old,Visible)};
         false ->
-            [gtkgs:destroy(Ref) || #{row:=Ref} <- Old],
-            [window_row(Body,Item,W) || Item <- Visible]
+            case Grid of
+                none -> [gtkgs:destroy(Ref) || #{row:=Ref} <- Old];
+                Box -> gtkgs:destroy(Box)
+            end,
+            {Root,Parents} = erm_window_layout:containers(Body,Layout),
+            {Root,[window_row(B,I,Layout) || {B,I} <- lists:zip(Parents,Visible,trim)]}
     end,
-    P#{window_rows=>Refs,entries=>Rows,win_page=>Page}.
+    P#{window_rows=>Refs,entries=>Rows,win_page=>Page,grid=>NewGrid,shape=>Shape}.
 
-window_row(Body,#{id:=Id}=Item,W) ->
-    {Class,Name,Info} = window_fields(Item,W),
+window_row(Body,#{id:=Id}=Item,Layout) ->
+    {Class,Name,Info} = Fields = window_fields(Item,Layout),
     Row = row(Body,Class),
     Action = {jump,Id},
     Title = widget(button,Row,[{class,"ep_name"},{data,Action}|Name]),
     widget(button,Row,[{class,"ep_gap"},{hexpand,true},{data,Action},
                        {accessible_label,"Activate window"}]),
     Detail = widget(button,Row,[{class,"ep_detail"},{data,Action}|Info]),
-    #{row=>Row,name=>Title,detail=>Detail,item=>Item}.
+    #{row=>Row,name=>Title,detail=>Detail,item=>Item,fields=>Fields}.
 
-paint_window(#{item:=Item}=R,Item,_) -> R;
-paint_window(#{row:=Row,name:=Title,detail:=Detail,item:=Old}=R,Item,W) ->
-    {Before,OldName,OldInfo} = window_fields(Old,W),
-    {Class,Name,Info} = window_fields(Item,W),
+paint_window(#{row:=Row,name:=Title,detail:=Detail,fields:={Before,OldName,OldInfo}}=R,Item,Layout) ->
+    {Class,Name,Info} = Fields = window_fields(Item,Layout),
     case Class of Before -> ok; _ -> set(Row,{classes,Class}) end,
     case Name of OldName -> ok; _ -> set(Title,Name) end,
     case Info of OldInfo -> ok; _ -> set(Detail,Info) end,
-    R#{item=>Item}.
+    R#{item=>Item,fields=>Fields}.
 
-window_fields(#{title:=Title,app:=App,tag:=Tag,focused:=Focus},W) ->
-    Room = max(16,(W-84) div 9),
-    Info = bin([clip(App,max(4,Room div 4)),"  [",clip(Tag,min(10,Room div 5)),"]"]),
+window_fields(#{title:=Title,app:=App,tag:=Tag,focused:=Focus}=Item,Layout) ->
+    {Name,Info} = erm_window_layout:fields(Item,Layout),
     Class = case Focus of true -> "ep_win ep_current"; false -> "ep_win" end,
-    {Class,[{label,clip(Title,max(8,Room-string:length(Info)))},
-            {tooltip,Title},{accessible_label,Title}],
-           [{label,Info},{accessible_label,bin([App," on ",Tag])}]}.
+    Hint = bin([App," on ",Tag]),
+    {Class,[{label,Name},{tooltip,Title},{accessible_label,Title}],
+           [{label,Info},{tooltip,Hint},{accessible_label,Hint}]}.
 
 clock(Sheet,P,#{pins:=Pins}=S) ->
     Starred = col(Sheet,"ep_card"),

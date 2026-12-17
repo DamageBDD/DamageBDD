@@ -71,6 +71,7 @@ window.erm_menu {
 }
 .erm_menu .em_accept:hover { background: #a3f1d6; }
 .erm_menu .em_accept:disabled { background: #253236; color: #a1b3bb; }
+.erm_menu.em_dense .em_row { min-height: 34px; }
 .erm_menu.em_touch .em_row { min-height: 56px; }
 .erm_menu.em_touch .em_name, .erm_menu.em_touch .em_input { font-size: 18px; }
 .erm_menu.em_touch .em_detail { font-size: 15px; }

@@ -6,10 +6,8 @@
 
 open(Items, Opts, Instance) ->
     {W,H} = monitor_size(Instance),
-    {Width,Size,Style} = layout(W,H,maps:get(touch,Opts,false)),
-    Rows = min(Size,max(1,length(Items))),
-    Height = case Style of "em_touch" -> 210 + 60*Rows; _ -> 175 + 47*Rows end,
-    Model = erm_menu_model:new(Items,Rows,maps:get(rank,Opts,true)),
+    #{width:=Width,height:=Height,style:=Style,per:=Per} = Layout = plan(W,H,Opts,Items),
+    Model = erm_menu_model:new(Items,Per,maps:get(rank,Opts,true)),
     {ok,Css} = file:read_file(filename:join(priv(),"menu.css")),
     ok = gtkgs:set_stylesheet(erm_menu,Css),
     Title = maps:get(title,Opts,<<"Choose an item">>),
@@ -31,7 +29,8 @@ open(Items, Opts, Instance) ->
         {hexpand,true},{class,"em_input"}]),
     List = box(Root,vertical,"em_results"),
     SizePx = case Style of "em_touch" -> 26; _ -> 21 end,
-    Slots = [slot(List,SizePx,Width,R) || R <- page(Model)],
+    {_,Parents} = erm_window_layout:containers(List,Layout),
+    Slots = [slot(P,SizePx,Layout,R) || {P,R} <- lists:zip(Parents,page(Model),trim)],
     Empty = widget(label,List,[{class,"em_empty"},{align,start},{wrap,true},
         {max_width_chars,max(16,(Width-56) div 10)}]),
     widget(frame,List,[{vexpand,true}]),
@@ -46,7 +45,7 @@ open(Items, Opts, Instance) ->
     Action = maps:get(action,Opts,<<"Select">>),
     Accept = button(Footer,<<Action/binary,"   ↵"/utf8>>,accept,"em_accept",Action),
     View = #{window=>Win,entry=>Entry,count=>Count,slots=>Slots,empty=>Empty,
-        accept=>Accept,width=>Width,
+        accept=>Accept,layout=>Layout,
         empty_text=>maps:get(empty,Opts,<<"No items available">>)},
     {render(View,Model),Model}.
 
@@ -71,6 +70,21 @@ monitor_size(Instance) ->
         _ -> {1024,768}
     end.
 
+plan(W,H,#{layout:=windows}=Opts,Items) ->
+    {_,_,Style} = layout(W,H,maps:get(touch,Opts,false)),
+    {Mode,Border,Css} = case Style of
+        "em_touch" -> {touch,40,Style};
+        _ when length(Items)*47+175 > H-24 -> {compact,32,"em_desktop em_dense"};
+        _ -> {desktop,32,Style}
+    end,
+    Plan = erm_window_layout:plan(Mode,{W-Border,H-24},Items),
+    Plan#{style=>Css};
+plan(W,H,Opts,Items) ->
+    {Width,Size,Style} = layout(W,H,maps:get(touch,Opts,false)),
+    Rows = min(Size,max(1,length(Items))),
+    Height = case Style of "em_touch" -> 210 + 60*Rows; _ -> 175 + 47*Rows end,
+    #{width=>Width,height=>Height,style=>Style,per=>Rows,columns=>1,rows=>Rows}.
+
 layout(W,H,true) when W >= 450, H >= 390 ->
     {min(820,W-40),max(1,min(7,(H-238) div 65)),"em_touch"};
 layout(W,H,_) ->
@@ -86,19 +100,23 @@ set(R,Opts) -> ok = gtkgs:config(R,Opts).
 
 %% Supply the final content at creation. There is no blank first paint
 %% or second pass through the renderer to populate a newly opened page.
-slot(P,Size,Width,R) ->
+slot(P,Size,Layout,R) ->
     Row = box(P,horizontal,row_class(R)),
     Children = [{K,widget(button,Row,[{class,C}|Props])}
-                || {K,C,Props} <- fields(R,Size,Width)],
+                || {K,C,Props} <- fields(R,Size,Layout)],
     #{row=>Row,children=>maps:from_list(Children),icon_size=>Size,last=>R}.
 
-fields({Id,_,#{label:=Text,detail:=Meta}=Item},Size,Width) ->
+fields({Id,_,#{label:=Text,detail:=Meta}=Item},Size,#{width:=Width}=Layout) ->
     Action = {data,{choose,Id}},
     Hint = {accessible_label,Text},
     Icon = maps:get(icon,Item,<<"go-next-symbolic">>),
-    Capacity = (Width-110) div (case Size of 26 -> 11; _ -> 9 end),
-    D = clip(Meta,max(0,min(Capacity div 2,Capacity-18))),
-    L = clip(Text,max(8,Capacity-cell_count(D))),
+    {L,D} = case Layout of
+        #{room:=_} -> erm_window_layout:fields(Item,Layout);
+        _ ->
+            Capacity = (Width-110) div (case Size of 26 -> 11; _ -> 9 end),
+            Detail = clip(Meta,max(0,min(Capacity div 2,Capacity-18))),
+            {clip(Text,max(8,Capacity-cell_count(Detail))),Detail}
+    end,
     [{icon,"em_icon",[Action,Hint,{icon_name,Icon},{icon_size,Size}]},
      {name,"em_name",[Action,Hint,{label,L},{tooltip,Text}]},
      {gap,"em_gap",[Action,Hint,{hexpand,true}]},
@@ -142,10 +160,10 @@ paint(#{last:=R} = Slot,R,_) -> Slot;
 paint(#{row:=Row} = Slot,none,_) ->
     set(Row,{show,false}), Slot#{last=>none};
 paint(#{row:=Row,children:=Refs,icon_size:=Size,last:=Last}=Slot,
-      {Id,_,_}=R,#{width:=Width}) ->
+      {Id,_,_}=R,#{layout:=Layout}) ->
     case Last of
         {Id,_,_} -> ok;
-        _ -> [set(maps:get(Key,Refs),Props) || {Key,_,Props} <- fields(R,Size,Width)]
+        _ -> [set(maps:get(Key,Refs),Props) || {Key,_,Props} <- fields(R,Size,Layout)]
     end,
     set(Row,[{show,true},{classes,row_class(R)}]),
     Slot#{last=>R}.

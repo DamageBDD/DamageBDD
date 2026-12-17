@@ -138,32 +138,56 @@ tag_switches(D) ->
             ?assertMatch(#{label:=<<"dev">>,tooltip:=<<"Workspace dev">>},gtkgs:read(First,options))
     end.
 
-window_list(D) ->
-    [First|Rest] = Rows = [#{id=><<"0x",(integer_to_binary(I,16))/binary>>,
-                             title=><<"Report">>,app=><<"Editor">>,tag=><<"dev">>,
-                             focused=>I=:=1} || I <- lists:seq(1,12)],
+window_list(#{rect:={_,_,W,H}}=D) ->
+    All = [#{id=><<"0x",(integer_to_binary(I,16))/binary>>,
+             title=><<"Report">>,app=><<"Editor">>,tag=><<"dev">>,
+             focused=>I=:=1} || I <- lists:seq(1,max(12,1+(W div 480+1)*(H div 36+1)))],
+    [First|Rest] = Rows = lists:sublist(All,12),
     erm_panel ! {panel_desktop,[D#{windows=>Rows}]},
     #{windows:=12} = erm_panel:status(),
     #{bars:=[#{counter:=Counter}]} = sys:get_state(erm_panel),
     ?assertMatch(#{label:=<<"▣ 12"/utf8>>},gtkgs:read(Counter,options)),
     ok = erm_panel:show(windows),
-    #{popup:=#{window_rows:=[#{name:=Button}|_],per:=Per}} = sys:get_state(erm_panel),
+    #{popup:=#{window_rows:=[#{name:=Button}|_]=Shown,rect:=Start,xid:=Id}} = sys:get_state(erm_panel),
+    ?assert(H < 600 orelse length(Shown) =:= 12),
     ?assertEqual({jump,<<"0x1">>},gtkgs:read(Button,data)),
-    erm_panel ! {panel_desktop,[D#{windows=>[First#{title=><<"Draft">>}|Rest]}]},
-    #{popup:=#{window_rows:=[#{name:=Button}|_]}} = sys:get_state(erm_panel),
-    ?assertMatch(#{label:=<<"Draft">>},gtkgs:read(Button,options)),
+    Name = binary:copy(<<"Weekly report ">>,6),
+    erm_panel ! {panel_desktop,[D#{windows=>[First#{title=>Name}|Rest]}]},
+    #{popup:=#{window_rows:=[#{name:=Button}|_],rect:=Wider,xid:=Id}} = sys:get_state(erm_panel),
+    ?assert(W < 900 orelse element(3,Wider) > element(3,Start)),
+    ?assertMatch(#{tooltip:=Name},gtkgs:read(Button,options)),
+    await_size(Id,Wider),
+    erm_panel ! {panel_desktop,[D#{windows=>All}]},
+    #{popup:=#{per:=Per,rect:=Expanded,xid:=Id}} = sys:get_state(erm_panel),
+    ?assert(Per < length(All)),
+    await_size(Id,Expanded),
     erm_panel ! {gtkgs,0,click,{turn,1},[]},
     #{popup:=#{win_page:=2,window_rows:=[#{name:=Next}|_]}} = sys:get_state(erm_panel),
-    ?assertEqual({jump,maps:get(id,lists:nth(Per+1,Rows))},gtkgs:read(Next,data)),
+    ?assertEqual({jump,maps:get(id,lists:nth(Per+1,All))},gtkgs:read(Next,data)),
     %% A queued click from the previous page must not change focus.
     erm_panel ! {gtkgs,0,click,{jump,<<"0x1">>},[]},
     #{overlay:=windows} = erm_panel:status(),
     erm_panel ! {panel_desktop,[D#{windows=>[]}]},
     #{windows:=0,overlay:=windows} = erm_panel:status(),
-    #{popup:=#{win_page:=1,window_rows:=[],empty:=Empty}} = sys:get_state(erm_panel),
+    #{popup:=#{win_page:=1,window_rows:=[],empty:=Empty,rect:=Small}} = sys:get_state(erm_panel),
+    await_size(Id,Small),
     ?assertMatch(#{shown:=true},gtkgs:read(Empty,options)),
     erm_panel ! {gtkgs,0,click,close,[]},
     #{overlay:=none} = erm_panel:status().
+
+await_size(Id,{_,_,W,H}) ->
+    %% Check the size after GTK has negotiated its minimum, not just the
+    %% initial ConfigureWindow request from the Erlang connection.
+    timer:sleep(120),
+    C = erm_panel_x11_wire:open(),
+    try
+        await(fun(_) ->
+            case erm_panel_x11_wire:ask(C,get_geometry,0,<<Id:32/native>>) of
+                <<_:128,W:16/native,H:16/native,_/binary>> -> true;
+                _ -> false
+            end
+        end)
+    after erm_panel_x11_wire:close(C) end.
 
 sampler_backpressure(Panel) ->
     await(fun(#{samples:=N}) -> N>0 end),

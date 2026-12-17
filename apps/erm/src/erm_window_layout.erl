@@ -1,0 +1,151 @@
+%% Window lists share a monitor budget, in pixels. The caller already has
+%% the local monitor bounds and has deducted the panel or floating margins.
+-module(erm_window_layout).
+-export([plan/3, fields/2, containers/2]).
+
+%% Fixed header/footer, row pitch, horizontal padding and icon, title scale,
+%% extra line height, preferred single-column width. Match the GTKGS styles.
+metrics(panel)   -> {101,36, 90,100,18,640};
+metrics(compact) -> {175,38,120,100,20,760};
+metrics(desktop) -> {175,47,120,100,20,760};
+metrics(touch)   -> {210,60,136,130,25,840}.
+
+plan(Style,{AvailableW,AvailableH},Items) ->
+    {Chrome,Pitch,Insets,Scale,_,_} = metrics(Style),
+    W = max(1,AvailableW),
+    H = max(1,AvailableH),
+    N = max(1,length(Items)),
+    MaxRows = max(1,(H-Chrome) div Pitch),
+    %% Only add a column if titles still fit. A URL can be arbitrarily long
+    %% and must not force every tab into a very wide column.
+    Widths = [begin
+        {Title,Detail} = content(Item),
+        {Title,width(Title),min(240,width(Detail))}
+    end || Item <- Items],
+    Needed = lists:foldl(fun({_,T,D},A) -> max(A,T+D) end,0,Widths),
+    Desired = max(480,Insets+ceil_div(Needed*Scale,100)),
+    Target = ceil_div(N,MaxRows),
+    Natural = min(Target,max(1,W div Desired)),
+    %% Before paging, try wrapping outlier titles in the extra columns.
+    %% Keep the wider columns if the resulting lines cannot all fit.
+    Cols = case Target =< W div 480 of true -> Target; false -> Natural end,
+    arrange(Style,{W,H},Widths,Desired,{N,MaxRows},Cols,Natural).
+
+arrange(Style,{W,H}=Bounds,Widths,Desired,{N,MaxRows}=Counts,Cols,Natural) ->
+    {Chrome,Pitch,Insets,Scale,Line,Preferred} = metrics(Style),
+    Rows = min(MaxRows,ceil_div(N,Cols)),
+    Column = min(W div Cols,max(Preferred,Desired)),
+    Room = max(32,(Column-Insets)*100 div Scale),
+    Base = Chrome+Rows*Pitch,
+    %% With spare vertical space a long title can span multiple lines.
+    %% Filtering a single page can only reduce its total line count.
+    Spare = max(0,(H-Base) div Line),
+    Extra = case N =< Rows*Cols of
+        true -> [extra_lines(Title,title_room(Room,T,D),Spare+1)
+                 || {Title,T,D} <- Widths, T+D > Room];
+        false -> []
+    end,
+    case Cols > Natural andalso lists:sum(Extra) > Spare of
+        true -> arrange(Style,Bounds,Widths,Desired,Counts,Natural,Natural);
+        false ->
+            {Limit,Used} = line_budget(Extra,Spare),
+            %% Leave room for GTK's minimum scrolled viewport even when empty.
+            Min = case Style of panel -> Chrome+48; _ -> Base end,
+            #{width=>Column*Cols,height=>min(H,max(Min,Base+Used*Line)),columns=>Cols,
+              rows=>Rows,per=>Rows*Cols,room=>Room,lines=>Limit+1}
+    end.
+
+ceil_div(A,B) -> (A+B-1) div B.
+
+line_budget([],_) -> {0,0};
+line_budget(Extra,Spare) ->
+    case lists:sum(Extra) of
+        Sum when Sum =< Spare -> {lists:max(Extra),Sum};
+        _ ->
+            Limit = Spare div length([X || X <- Extra,X>0]),
+            {Limit,lists:sum([min(X,Limit) || X <- Extra])}
+    end.
+
+content(#{title:=T,app:=App,tag:=Tag}) -> {T,<<App/binary,"  [",Tag/binary,"]">>};
+content(#{label:=T}=I) ->
+    {unicode:characters_to_binary(T),unicode:characters_to_binary(maps:get(detail,I,<<>>))};
+content(T) when is_binary(T) -> {T,<<>>}.
+
+%% Let the title take space back from long details first.
+title_room(Room,T,D) ->
+    max(20,Room-min(D,max(Room div 5,Room-T))).
+
+fields(Item,#{room:=Room,lines:=Lines}) ->
+    {Title,Detail} = content(Item),
+    NameRoom = title_room(Room,width(Title),min(240,width(Detail))),
+    {fit(Title,NameRoom,Lines),fit(Detail,Room-NameRoom,1)}.
+
+%% Conservative pixel estimates for the panel's 13px semibold font. Walk
+%% grapheme clusters at a line break so accented letters stay together.
+width(Bin) -> lists:sum([advance(C) || <<C/utf8>> <= Bin]).
+
+advance(C) when C >= 16#300, C =< 16#36f -> 0;
+advance(C) when C=:=32; C=:=$.; C=:=$,; C=:=$i; C=:=$l; C=:=$!; C=:=$| -> 5;
+advance(C) when C=:=$W; C=:=$M; C=:=$@; C=:=$m -> 15;
+advance(C) when C=:=$w; C=:=$%; C=:=$& -> 13;
+advance(C) when C >= $A, C =< $Z -> 11;
+advance(C) when C=:=$r; C=:=$t; C=:=$f; C=:=$j; C=:=$-; C=:=$/ -> 7;
+advance(C) when C < 128 -> 9;
+advance(_) -> 18.
+
+%% Count the actual breaks, including short lines at word boundaries.
+extra_lines(_,_,0) -> 0;
+extra_lines(Bin,N,Limit) ->
+    case take(Bin,N) of
+        {_,<<>>} -> 0;
+        {<<>>,_} -> 0;
+        {_,Tail} -> 1+extra_lines(Tail,N,Limit-1)
+    end.
+
+fit(Bin,N,Lines) ->
+    case width(Bin) =< N of
+        true -> Bin;
+        false when N<16 -> <<>>;
+        false when Lines>1 ->
+            case take(Bin,N) of
+                {<<>>,_} -> <<"…"/utf8>>;
+                {Head,Tail} -> <<Head/binary,"\n",(fit(Tail,N,Lines-1))/binary>>
+            end;
+        false ->
+            {Head,_} = prefix(Bin,N-14),
+            <<Head/binary,"…"/utf8>>
+    end.
+
+take(Bin,N) ->
+    {Head,Tail} = Split = prefix(Bin,N),
+    case {Tail,binary:matches(Head,<<" ">>)} of
+        {<<>>,_} -> Split;
+        {_,[]} -> Split;
+        {_,Spaces} ->
+            {K,_} = lists:last(Spaces),
+            case K*4 >= byte_size(Head)*3 of
+                true -> <<Before:(K+1)/binary,After/binary>> = Bin, {Before,After};
+                false -> Split
+            end
+    end.
+
+prefix(Bin,N) ->
+    Rest = drop(Bin,N),
+    {binary:part(Bin,0,byte_size(Bin)-byte_size(Rest)),Rest}.
+
+drop(<<>>,_) -> <<>>;
+drop(Bin,N) ->
+    [G|Rest] = string:next_grapheme(Bin),
+    Size = case G of C when is_integer(C) -> advance(C); _ -> width(unicode:characters_to_binary(G)) end,
+    case Size > N of true -> Bin; false -> drop(Rest,N-Size) end.
+
+%% GTK box order follows the keyboard order, top to bottom then left to
+%% right. A partially filled last column must not stretch its buttons.
+containers(Parent,#{columns:=1,rows:=Rows}) -> {none,lists:duplicate(Rows,Parent)};
+containers(Parent,#{columns:=Cols,rows:=Rows}) ->
+    {gtkgs_ref,_,_} = Box = gtkgs:create(frame,Parent,[{orient,horizontal},{homogeneous,true},{spacing,12}]),
+    Slots = [begin
+        {gtkgs_ref,_,_} = Col = gtkgs:create(frame,Box,[{orient,vertical},{hexpand,true}]),
+        lists:duplicate(Rows,Col)
+    end || _ <- lists:seq(1,Cols)],
+    {Box,lists:append(Slots)}.
