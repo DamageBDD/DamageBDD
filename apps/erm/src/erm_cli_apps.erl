@@ -21,6 +21,7 @@ catalog() ->
     [
         {"lens", "Short video and photo feed", lens},
         {"chat", "ECAI conversations", chat},
+        {"locate", "Search local files, duplicates and path history", locate},
         {"dj", "ECDJ music discovery", dj},
         {"games", "Native game library and launcher", games},
         {"gym", "Follow a training plan and log sets solo or with a coach", gym},
@@ -122,6 +123,7 @@ launch(App, Call, Retries) ->
 
 dispatch(lens, Call) -> Call(erm_lens, show, []);
 dispatch(chat, Call) -> Call(erm_chat, show, []);
+dispatch(locate, Call) -> Call(erm_locate, show, []);
 dispatch(dj, Call) -> Call(erm_dj, show, []);
 dispatch(games, Call) -> Call(erm_games, show, []);
 dispatch(gym, Call) -> Call(erm_gym, show, []);

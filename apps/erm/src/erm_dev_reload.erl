@@ -46,7 +46,13 @@ stop() ->
         Error -> Error
     end.
 status() -> owned_call(fun()->(damage_reload:status())#{owner=>erm_sup} end).
-reload() -> owned_call(fun damage_reload:reload/0).
+reload() ->
+    case owned_call(fun damage_reload:reload/0) of
+        {ok, queued} = Reply ->
+            gen_server:cast(erm_locate_watch, reload),
+            Reply;
+        Other -> Other
+    end.
 pause() -> owned_call(fun damage_reload:pause/0).
 resume() -> owned_call(fun damage_reload:resume/0).
 

@@ -22,12 +22,19 @@ end).
 
 optional_bootstrap_starts_and_does_not_restart_after_stop_test()->with_repo(fun(Root)->
     write_module(Root,?A,21),write_module(Root,?B,22),
+    %% Exercise the real settings reload without scanning any local directories.
+    Schedule=(erm_locate_schedule:defaults())#{enabled:=false},
+    ok=erm_locate_schedule:save(Schedule),
     application:set_env(erm,dev_reload,[{enabled,true},{root,Root}|options()]),
     {ok,Boot}=erm_optional_services:start_link(),unlink(Boot),
     try
         %% No manual facade sync: the real optional bootstrap timer starts it.
         wait_value(?A,21),wait_value(?B,22),
-        ?assertMatch(#{last:=#{dev_reload:={ok,_}}},erm_optional_services:status()),
+        ?assertMatch(#{last:=#{dev_reload:={ok,_},locate:={ok,_}}},erm_optional_services:status()),
+        ?assertMatch(#{state:=disabled,interval:=300},erm_locate_watch:status()),
+        ok=erm_locate_schedule:save(Schedule#{interval:=900}),
+        ?assertEqual({ok,queued},erm_dev_reload:reload()),
+        ?assertMatch(#{state:=disabled,interval:=900},erm_locate_watch:status()),
         ok=erm_dev_reload:stop(),
         ?assertMatch(#{dev_reload:={ok,disabled}},erm_optional_services:sync()),
         ?assertEqual(undefined,whereis(damage_reload))

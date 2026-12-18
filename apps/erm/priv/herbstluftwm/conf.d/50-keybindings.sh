@@ -94,6 +94,9 @@ hc keybind "$Mod-Return" spawn env "ERM_TERM_FONT=$ERM_TERM_FONT" "$HLWM_BIN/ter
 hc setenv ERM_MENU_TOUCH "$TOUCH_MODE"
 hc keybind XF86HomePage spawn "$HLWM_BIN/erm-menu" launch apps
 hc keybind "$Mod-Delete" spawn "$HLWM_BIN/erm-menu" launch apps
+if exists erm; then
+    hc keybind "$Mod-Control-f" spawn erm locate
+fi
 hc keybind "$Mod-Escape" spawn "$HLWM_BIN/erm-menu" launch windows
 hc keybind "$Mod-Control-Escape" spawn "$HLWM_BIN/erm-menu" launch tabs
 if [[ $TOUCH_MODE == 1 ]]; then

@@ -79,6 +79,8 @@ class CLIWrapperTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("erm <app>", result.stdout)
         self.assertIn("shell [--reconnect]", result.stdout)
+        self.assertIn("locate status", result.stdout)
+        self.assertIn("locate reload", result.stdout)
         self.assertEqual([], self.calls())
 
     def test_help_options(self):
@@ -126,6 +128,20 @@ class CLIWrapperTests(unittest.TestCase):
         call, = self.calls()
         self.assertEqual("erlexec", call["name"])
         self.assertEqual(["open", "lens"], call["argv"][call["argv"].index("-extra") + 1:])
+
+    def test_locate_open_and_watcher_commands(self):
+        unit = WRAPPER.with_name("erm-user.service").read_text().splitlines()
+        self.assertIn("ExecReload=/opt/erm-user/bin/erm locate reload", unit)
+        for args, expected in ((["locate"], ["open", "locate"]),
+                               (["locate", "status"], ["locate", "status"]),
+                               (["locate", "reload"], ["locate", "reload"])):
+            with self.subTest(args=args):
+                self.record.unlink(missing_ok=True)
+                result = self.run_cli(*args)
+                self.assertEqual(0, result.returncode, result.stderr)
+                call, = self.calls()
+                self.assertEqual("erlexec", call["name"])
+                self.assertEqual(expected, call["argv"][call["argv"].index("-extra") + 1:])
 
     def test_explicit_app_argument_remains_literal(self):
         sentinel = self.base / "must-not-exist"
@@ -184,6 +200,8 @@ class CLIWrapperTests(unittest.TestCase):
 
     def test_bad_argument_counts_rejected_before_executing(self):
         for args in (("open",), ("open", ""), ("open", "lens", "extra"), ("lens", "extra"),
+                     ("locate", "reload", "extra"), ("locate", "status", "extra"),
+                     ("locate", "stop"), ("locate", "status\nreload"), ("locate", ""),
                      ("apps", "extra"), ("start", "extra"), ("help", "extra"),
                      ("shell", "--force"), ("shell", "--reconnect", "extra")):
             with self.subTest(args=args):

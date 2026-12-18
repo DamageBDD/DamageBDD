@@ -22,6 +22,8 @@ unknown_app_is_rejected_before_connect_test() ->
     with_env([{"ERM_USER_RUNTIME_DIR", false}, {"XDG_RUNTIME_DIR", false}], fun() ->
         ?assertMatch({64, _}, erm_cli:run(["open", "not-an-erm-app"])),
         ?assertMatch({64, _}, erm_cli:run(["open", "lens", "extra"])),
+        ?assertMatch({64, _}, erm_cli:run(["locate", "reload", "extra"])),
+        ?assertMatch({64, _}, erm_cli:run(["locate", "status\nreload"])),
         ?assertMatch({64, _}, erm_cli:run(["eval", "erlang:halt()."]))
     end).
 
@@ -62,6 +64,8 @@ client_does_not_create_missing_runtime_test() ->
         Missing = filename:join(Directory, "absent"),
         with_env([{"ERM_USER_RUNTIME_DIR", Missing}], fun() ->
             ?assertEqual({error, unavailable}, erm_cli:request(<<"ping">>)),
+            ?assertMatch({69, _}, erm_cli:run(["locate", "status"])),
+            ?assertMatch({69, _}, erm_cli:run(["locate", "reload"])),
             ?assertEqual({error, enoent}, file:read_link_info(Missing))
         end)
     end).
@@ -132,8 +136,49 @@ framed_client_ping_and_unknown_commands_test() ->
         ?assertEqual({ok, <<"ok">>}, erm_cli:test_connect(Port, <<"ping">>)),
         lists:foreach(fun(Command) ->
             ?assertEqual({ok, <<"error invalid_command">>}, erm_cli:test_connect(Port, Command))
-        end, [<<>>, <<"eval erlang:halt().">>, <<"ping\nopen lens">>, <<255, 0, 1>>]),
+        end, [<<>>, <<"eval erlang:halt().">>, <<"ping\nopen lens">>, <<255, 0, 1>>,
+              <<"locate">>, <<"locate stop">>, <<"locate status\n">>, <<"locate reload /tmp">>]),
         ?assertEqual({ok, <<"ok">>}, erm_cli:test_connect(Port, <<"ping">>))
+    end).
+
+framed_locate_reload_and_status_test() ->
+    with_directory(fun(Directory) ->
+        with_env([{"XDG_CONFIG_HOME", filename:absname(Directory)}], fun() ->
+            %% Exercise the real worker without ever launching a scan.
+            Config = #{enabled => false, interval => 300, rescan_at => <<>>},
+            ok = erm_locate_schedule:save(Config),
+            {ok, Watch} = erm_locate_watch:start_link(),
+            unlink(Watch),
+            try
+                with_tcp_server(fun(_, Port) ->
+                    Status = fun() -> erm_cli:test_connect(Port, <<"locate status">>) end,
+                    Reload = fun() -> erm_cli:test_connect(Port, <<"locate reload">>) end,
+                    ?assertEqual({ok, <<"ok state=disabled enabled=false interval=300 rescan_at=off last_scan=never">>},
+                                 Status()),
+                    %% A delayed watcher call should occupy only one reader.
+                    with_raw_client(Port, fun(Socket) ->
+                        ok = inet:setopts(Socket, [{packet, 4}]),
+                        ok = sys:suspend(Watch),
+                        try
+                            ok = gen_tcp:send(Socket, <<"locate reload">>),
+                            ?assertEqual({error, timeout}, gen_tcp:recv(Socket, 0, 100)),
+                            Began = erlang:monotonic_time(millisecond),
+                            ?assertEqual({ok, <<"ok">>}, erm_cli:test_connect(Port, <<"ping">>)),
+                            ?assert(erlang:monotonic_time(millisecond) - Began < 1500)
+                        after sys:resume(Watch) end,
+                        ?assertEqual({ok, <<"ok">>}, gen_tcp:recv(Socket, 0, 1000))
+                    end),
+                    ok = erm_locate_schedule:save(Config#{interval := 600, rescan_at := <<"03:45">>}),
+                    ?assertEqual({ok, <<"ok">>}, Reload()),
+                    ?assertEqual({ok, <<"ok state=disabled enabled=false interval=600 rescan_at=03:45 last_scan=never">>},
+                                 Status()),
+                    ok = file:write_file(erm_locate_schedule:path(), <<"/private/invalid">>),
+                    ?assertEqual({ok, <<"error invalid_schedule">>}, Reload()),
+                    ?assertEqual({ok, <<"ok state=error enabled=false interval=600 rescan_at=03:45 last_scan=never">>},
+                                 Status())
+                end)
+            after stop(Watch) end
+        end)
     end).
 
 unknown_remote_app_does_not_create_atoms_test() ->
@@ -177,6 +222,7 @@ pending_launch_replies_busy_without_blocking_ping_test() ->
         try
             Began = erlang:monotonic_time(millisecond),
             ?assertEqual({ok, <<"error busy">>}, erm_cli:test_connect(Port, <<"open lens">>)),
+            ?assertMatch({ok, <<"ok state=", _/binary>>}, erm_cli:test_connect(Port, <<"locate status">>)),
             ?assertEqual({ok, <<"ok">>}, erm_cli:test_connect(Port, <<"ping">>)),
             ?assert(erlang:monotonic_time(millisecond) - Began < 1500),
             ?assert(is_process_alive(Worker))
@@ -279,6 +325,7 @@ unix_roundtrip_and_cleanup() ->
             Path = filename:join(Directory, "cli.sock"),
             try
                 ?assertMatch({ok, _}, erm_cli:socket_info(Path)),
+                ?assertMatch({0, [<<"state=", _/binary>>, "\n"]}, erm_cli:run(["locate", "status"])),
                 ?assertEqual({ok, <<"ok">>}, erm_cli:request(<<"ping">>))
             after stop(Server) end,
             ?assertEqual({error, enoent}, file:read_link_info(Path)),

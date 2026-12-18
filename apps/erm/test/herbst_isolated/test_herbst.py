@@ -207,6 +207,12 @@ os.execvpe(child[0], child, os.environ)
         self.assertLess(rows.index(terminal), rows.index(tmux_rows[0]))
         return terminal
 
+    def test_locate_shortcut_opens_the_desktop_client(self):
+        self.record_program('erm')
+        result = self.invoke_binding('Mod4-Control-f')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(['erm', 'locate'], self.commands())
+
     def test_registered_plain_terminal_key_works_with_only_xterm(self):
         self.record_program('xterm')
         result = self.invoke_binding('Mod4-Return')

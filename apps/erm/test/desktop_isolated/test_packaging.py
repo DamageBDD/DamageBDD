@@ -379,6 +379,7 @@ class StagingTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="erm stage ")
         self.release = Path(self.tmp.name)
         for part in ("bin", "releases/0.1.0", "erts-1.2.3/bin", "lib/erm-0.1.0/ebin",
+                     "lib/erm_pkg_graph-0.1.0/ebin",
                      "share/erm-user/systemd/user",
                      "lib/erm-0.1.0/priv/bin", "lib/erm-0.1.0/priv/tmux",
                      "lib/yamerl-0.10.0/ebin"):
@@ -386,6 +387,7 @@ class StagingTests(unittest.TestCase):
         (self.release / "releases/start_erl.data").write_text("1.2.3 0.1.0")
         for name in ("bin/erm-user", "erts-1.2.3/bin/erlexec", "erts-1.2.3/bin/beam.smp", "erts-1.2.3/bin/run_erl",
                      "erts-1.2.3/bin/to_erl", "lib/erm-0.1.0/ebin/erm.app",
+                     "lib/erm_pkg_graph-0.1.0/ebin/ecai_locate.beam",
                      "share/erm-user/systemd/user/erm-user.service", "lib/erm-0.1.0/priv/erm_tty_owner",
                      "lib/erm-0.1.0/priv/erm_greetd_auth", "lib/erm-0.1.0/priv/bin/gtknode4",
                      "lib/erm-0.1.0/priv/tmux/outer.conf",
@@ -412,7 +414,8 @@ class StagingTests(unittest.TestCase):
         for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
                      "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
                      *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *DESK_MODULES, *PORTAL_MODULES,
-                     "erm_cli", "erm_cli_server", "erm_cli_apps"):
+                     "erm_cli", "erm_cli_server", "erm_cli_apps", "erm_locate",
+                     "erm_locate_watch", "erm_locate_schedule"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
         self.make_clean_boot()
@@ -721,6 +724,22 @@ class StagingTests(unittest.TestCase):
                 finally:
                     beam.touch()
 
+    def test_locate_uses_bundled_helpers_and_requires_the_desktop_client(self):
+        priv = self.release / "lib/erm-0.1.0/priv"
+        self.assertIn("Exec=erm locate", (priv / "applications/erm-locate.desktop").read_text().splitlines())
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        cli = self.release / "bin/elocate"
+        self.assertTrue(os.access(cli, os.X_OK))
+        self.assertEqual(cli.resolve(), priv / "locate/elocate")
+        for name in ("elocate", "elocate_watch.py"):
+            self.assertEqual((priv / "locate" / name).read_bytes(),
+                             (APP.parent / "ecai/priv/locate" / name).read_bytes())
+        (self.release / "lib/erm_pkg_graph-0.1.0/ebin/ecai_locate.beam").unlink()
+        result = self.stage()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ecai_locate_client", result.stderr)
+
     def test_shop_desktop_entry_launches_the_bundled_cli_app(self):
         path = self.release / "lib/erm-0.1.0/priv/applications/erm-shop.desktop"
         self.assertIn("Exec=erm shop", path.read_text().splitlines())
@@ -775,7 +794,9 @@ class StagingTests(unittest.TestCase):
                     shutil.copy2(APP / "priv/desk" / name, asset)
 
     def test_all_cli_shop_menu_shot_and_portal_modules_must_be_staged(self):
-        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *DESK_MODULES, *PORTAL_MODULES):
+        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", "erm_locate",
+                       "erm_locate_watch", "erm_locate_schedule",
+                       *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *DESK_MODULES, *PORTAL_MODULES):
             with self.subTest(module=module):
                 beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
                 beam.unlink()

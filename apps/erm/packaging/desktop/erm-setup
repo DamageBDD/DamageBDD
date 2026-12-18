@@ -109,6 +109,16 @@ release_links() {
     for name in erm erm-shell erm-desk; do
         release_link "$1" "$prefix/usr/bin/$name" "/opt/erm-user/bin/$name"
     done
+    # The desktop uses its bundled client even when another package already
+    # supplies an elocate command. Preserve foreign files and dangling links.
+    if [ "$1" = install ] && [ -x "$target/bin/elocate" ]; then
+        alias_path=$prefix/usr/bin/elocate
+        if [ ! -e "$alias_path" ] && [ ! -L "$alias_path" ]; then
+            ln -s -- /opt/erm-user/bin/elocate "$alias_path"
+        elif [ "$(readlink -- "$alias_path" || true)" != /opt/erm-user/bin/elocate ]; then
+            echo 'Kept existing /usr/bin/elocate. Use /opt/erm-user/bin/elocate for ECAI Locate.' >&2
+        fi
+    fi
     # Keep XDG metadata links relative for offline images. Only ERM
     # sessions select this D-Bus activated file chooser.
     for path in usr/share/applications/erm-desk.desktop usr/lib/systemd/user/xdg-desktop-portal-erm.service \

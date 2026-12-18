@@ -26,6 +26,9 @@ graphical autostart hook already starts the service.
 | `erm appearance` / `erm open appearance` | Open [Theme & Appearance](erm_appearance.md) to customise ERM apps |
 | `erm lens` / `erm open lens` | Reveal or launch the Lens feed |
 | `erm chat` | Open ECAI conversations |
+| `erm locate` / `erm open locate` | Search local paths, inspect history and find duplicate files. The bundled herbstluftwm shortcut is Mod+Ctrl+F. |
+| `erm locate status` | Show the watcher state, rescan schedule and last scan time |
+| `erm locate reload` | Reload Locate settings without restarting the desktop |
 | `erm dj` | Open ECDJ controls |
 | `erm games` / `erm open games` | Open the native game library and launch settings |
 | `erm gym` / `erm open gym` | Open [Gym](erm_gym.md) for solo or trainer-led sessions |
@@ -59,12 +62,34 @@ creates exact `/usr/bin` links into `/opt/erm-user/bin`. It refuses conflicting
 commands rather than replacing them. The native FPM adapter embeds final-removal
 cleanup; it preserves replacement releases and unrelated command files/links.
 
+## ECAI Locate
+
+`systemctl --user reload erm-user.service` runs `erm locate reload` for the
+current desktop session. A successful reply means ERM accepted the reload.
+Background work continues asynchronously. Run `erm locate status` to check
+the current state. The interval is in seconds, `rescan_at` uses local time
+(`off` if unset), and `last_scan` is in Unix seconds or `never`.
+
+Use **Folders** to add an absolute path or select a saved folder. With SHA-256
+enabled, **Index folder** reads file contents to support duplicate checks.
+Turning hashing off for a folder keeps previously recorded digests in history.
+**Update all** refreshes the registered online folders. An in-progress scan
+continues if you close the window.
+
+Search starts after three characters. Press Enter for shorter patterns. Results
+are limited to 100 rows. **History** shows recorded path changes. Select a
+hashed version and choose **Find this version** to check current files against
+that digest, even after a rename. **Duplicates** checks non-empty files and
+counts hard links to one file once. **Copy path** places the literal path on
+the clipboard, including any unusual characters.
+
 ## Focused validation
 
 From the repository root with a development OTP on PATH:
 
 ```sh
 escript apps/erm/test/run_cli_tests.escript
+sh apps/erm/test/locate_isolated/run.sh
 python3 apps/erm/test/test_cli_wrapper.py
 python3 apps/erm/test/packaging_install_isolated/test_setup.py
 python3 apps/erm/test/desktop_isolated/test_packaging.py

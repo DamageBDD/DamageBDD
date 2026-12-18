@@ -38,7 +38,7 @@ class SetupTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.commands) + os.pathsep + os.environ["PATH"],
                         ERM_SETUP_TEST_LOG=str(self.log))
         self.env.pop("ERM_LOGIN_MANAGER", None)
-        for name in ["erm", "erm-user", "erm-desk", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
+        for name in ["erm", "elocate", "erm-user", "erm-desk", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
                      "erm-login-manager"]:
             p = self.release / "bin" / name
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -200,7 +200,7 @@ class SetupTests(unittest.TestCase):
 
     def test_installs_literal_cli_aliases_inside_offline_root(self):
         self.install()
-        for name in ("erm", "erm-shell", "erm-desk"):
+        for name in ("erm", "erm-shell", "erm-desk", "elocate"):
             alias = self.root / "usr/bin" / name
             self.assertTrue(alias.is_symlink())
             self.assertEqual(os.readlink(alias), f"/opt/erm-user/bin/{name}")
@@ -209,12 +209,23 @@ class SetupTests(unittest.TestCase):
     def test_cli_aliases_are_idempotent_on_install_and_package_upgrade(self):
         self.install()
         original = {name: (self.root / "usr/bin" / name).lstat().st_ino
-                    for name in ("erm", "erm-shell", "erm-desk")}
+                    for name in ("erm", "erm-shell", "erm-desk", "elocate")}
         self.install()
         result = self.post_install()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(original, {name: (self.root / "usr/bin" / name).lstat().st_ino
-                                   for name in ("erm", "erm-shell", "erm-desk")})
+                                   for name in ("erm", "erm-shell", "erm-desk", "elocate")})
+
+    def test_locate_preserves_an_existing_foreign_command(self):
+        alias = self.root / "usr/bin/elocate"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to("/opt/other/elocate")
+        result = self.install()
+        self.assertIn("Kept existing /usr/bin/elocate", result.stdout)
+        self.assertTrue(os.access(self.root / "opt/erm-user/bin/elocate", os.X_OK))
+        shutil.rmtree(self.root / "opt/erm-user")
+        self.assertEqual(self.cleanup_cli().returncode, 0)
+        self.assertEqual(os.readlink(alias), "/opt/other/elocate")
 
     def test_conflicting_cli_file_is_preserved_before_any_install_changes(self):
         alias = self.root / "usr/bin/erm-shell"
@@ -268,6 +279,7 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.root / "usr/bin/erm").is_symlink())
         self.assertFalse(os.path.lexists(self.root / "usr/share/applications/erm-desk.desktop"))
         self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-desk"))
+        self.assertFalse(os.path.lexists(self.root / "usr/bin/elocate"))
         self.assertEqual(os.readlink(shell), "/opt/operator/shell")
         self.assertEqual(self.cleanup_cli().returncode, 0)
 

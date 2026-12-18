@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ECAI Locate
+Comment=Search local paths, find duplicate files and inspect path history
+Exec=erm locate
+TryExec=erm
+Icon=system-search
+Terminal=false
+Categories=Utility;Filesystem;
+Keywords=Search;Find;Files;Hash;Duplicate;History;elocate;
+StartupWMClass=erm_locate

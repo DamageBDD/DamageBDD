@@ -413,6 +413,12 @@ push_event(E, S = #state{events = Evts, max_events = Max}) ->
     S#state{events = Evts1}.
 
 broadcast(Evt, #state{hooks = Hooks, subscribers = Subs}) ->
+    %% Use the existing WM event stream, including after the monitor restarts.
+    %% A cast to an absent optional worker is harmless.
+    case Evt of
+        #{type := "reload"} -> gen_server:cast(erm_locate_watch, reload);
+        _ -> ok
+    end,
     maps:foreach(fun(Pid, _Ref) -> Pid ! {hlwm_event, self(), Evt} end, Subs),
     maps:foreach(fun(_K, Fun) -> safe_hook(Fun, Evt) end, Hooks),
     ok.
@@ -663,6 +669,17 @@ test() ->
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifdef(ERM_LOCATE_ISOLATED).
+locate_reload_hook_test() ->
+    true = register(erm_locate_watch, self()),
+    try
+        _ = accept_line(<<"tag_changed\t1\twork">>, #state{}),
+        receive {'$gen_cast', reload} -> error(unexpected_reload) after 0 -> ok end,
+        _ = accept_line(<<"reload">>, #state{}),
+        receive {'$gen_cast', reload} -> ok after 100 -> error(missing_reload) end
+    after unregister(erm_locate_watch) end.
+-endif.
 
 chunked_lines_test() ->
     {[], Buffer, false} = frame_chunk(<<"custom\tpart">>, <<>>, false),

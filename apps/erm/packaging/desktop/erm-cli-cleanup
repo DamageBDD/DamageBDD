@@ -24,7 +24,7 @@ done
 if [ -e "$prefix/opt/erm-user/bin/erm" ] || [ -L "$prefix/opt/erm-user/bin/erm" ]; then
     exit 0
 fi
-for name in erm erm-shell erm-desk; do
+for name in erm erm-shell erm-desk elocate; do
     alias=$prefix/usr/bin/$name
     if [ -L "$alias" ] && [ "$(readlink -- "$alias")" = "/opt/erm-user/bin/$name" ]; then
         rm -- "$alias"

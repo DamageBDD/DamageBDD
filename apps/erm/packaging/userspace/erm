@@ -14,6 +14,8 @@ Usage: erm [command]
 Commands:
   apps                  List available ERM apps
   open <app>            Open an app in the running desktop service
+  locate status         Show the Locate watcher and rescan schedule
+  locate reload         Reload Locate settings in the running desktop
   shell [--reconnect]   Attach to the service's Erlang console
   start                 Start ERM in the current graphical session
   status                Show the user service status
@@ -44,6 +46,12 @@ case "$action" in
         [ "$#" -eq 1 ] || { usage >&2; exit 64; } ;;
     open)
         [ "$#" -eq 2 ] && [ -n "$2" ] || { usage >&2; exit 64; } ;;
+    locate)
+        case "$#:${2-}" in
+            1:) set -- open locate; action=open ;;
+            2:status|2:reload) ;;
+            *) usage >&2; exit 64 ;;
+        esac ;;
     *)
         [ "$#" -eq 1 ] && [ -n "$action" ] || { usage >&2; exit 64; }
         set -- open "$action"

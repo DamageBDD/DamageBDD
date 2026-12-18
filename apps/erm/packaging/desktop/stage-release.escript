@@ -47,7 +47,13 @@ main([Release0, Source0]) ->
              "erm_gym_editor", "erm_gym_planner",
              "erm_gym", "erm_gym_ui", "erm_gym_session", "erm_gym_store", "erm_gym_program", "gymapp_gtkgs",
              "erm_shot", "erm_shot_x11", "erm_shot_export",
-             "erm_cli", "erm_cli_server", "erm_cli_apps"]),
+             "erm_cli", "erm_cli_server", "erm_cli_apps", "erm_locate",
+             "erm_locate_watch", "erm_locate_schedule"]),
+        required(filename:join([Priv, "applications", "erm-locate.desktop"])),
+        case filelib:wildcard(filename:join([Release,"lib","erm_pkg_graph-*","ebin","ecai_locate.beam"])) of
+            [_] -> ok;
+            _ -> error(missing_or_ambiguous_ecai_locate_client)
+        end,
         required(filename:join([Priv, "applications", "erm-gym.desktop"])),
         required(filename:join([Priv, "erm_gym", "gym.css"])),
         required(filename:join([Priv, "applications", "erm-appearance.desktop"])),
@@ -100,6 +106,17 @@ main([Release0, Source0]) ->
             filename:join([Release,"bin",Name]), 8#755) end,
             ["erm", "erm-user", "erm-session", "erm-session-ready"]),
         relative_link("erm", filename:join([Release,"bin","erm-shell"])),
+        %% Keep one copy of the CLI and its sibling watcher. The ERM-only
+        %% release has no ecai application, so its client uses ERM's priv.
+        Locate = filename:join([Source,"apps","ecai","priv","locate"]),
+        lists:foreach(fun({Name, Mode}) ->
+            Path = filename:join(Locate,Name),
+            required(Path),
+            copy(Path,filename:join([Priv,"locate",Name]),Mode)
+        end, [{"elocate",8#755},{"elocate_watch.py",8#644}]),
+        relative_link(filename:join(["..","lib",filename:basename(filename:dirname(Priv)),
+                                     "priv","locate","elocate"]),
+                      filename:join([Release,"bin","elocate"])),
         copy(filename:join(UserPackage,"install.sh"), filename:join(UserShare,"install.sh"), 8#755),
         lists:foreach(fun(Name) -> copy(filename:join(UserPackage,Name),
             filename:join([UserShare,"systemd","user",Name]),8#644) end,

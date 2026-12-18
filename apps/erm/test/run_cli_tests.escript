@@ -5,7 +5,9 @@ main(_) ->
     Out = filename:join([App, "_build", "cli_tests", "ebin"]),
     ok = filelib:ensure_dir(filename:join(Out, "placeholder")),
     true = code:add_patha(Out),
-    Sources = filelib:wildcard(filename:join([App, "src", "erm_cli*.erl"])),
+    Sources = filelib:wildcard(filename:join([App, "src", "erm_cli*.erl"])) ++
+              [filename:join([App, "src", File]) ||
+                  File <- ["erm_locate_watch.erl", "erm_locate_schedule.erl"]],
     Tests = filelib:wildcard(filename:join([App, "test", "erm_cli*_tests.erl"])),
     lists:foreach(fun(File) ->
         case compile:file(File, [{outdir, Out}, {d, 'TEST'}, report_errors, report_warnings]) of

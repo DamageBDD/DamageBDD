@@ -79,6 +79,9 @@ erm start
 erm apps
 erm lens
 erm chat
+erm locate
+erm locate status
+erm locate reload
 erm dj
 erm gym
 erm player
@@ -87,7 +90,7 @@ erm shell
 
 `erm open APP` is equivalent to `erm APP`. Run `erm appearance` to open
 [Theme & Appearance](../../doc/erm_appearance.md). Other apps include Lens, Chat,
-DJ, Games, [Gym](../../doc/erm_gym.md), Shop, Packages, Player, Maps, Anatomy,
+Locate, DJ, Games, [Gym](../../doc/erm_gym.md), Shop, Packages, Player, Maps, Anatomy,
 Voice and Node Unlock.
 Use `erm apps` to list their command names even when the service is stopped. `erm status`, `erm logs`, `erm check`, `erm stop`
 and `erm credentials` expose the existing service helpers.
@@ -116,6 +119,23 @@ Native package removal cleans up only the exact aliases installed by ERM;
 upgrades preserve them. The release also works through `bin/erm` before system
 installation. See [erm_cli.md](../../doc/erm_cli.md) for validation details;
 the installed copy is `/opt/erm-user/share/erm-user/cli.md`.
+
+`erm locate` opens local file search. The same index is available from
+`elocate` without a running desktop. Setup preserves any existing command
+at `/usr/bin/elocate`. Use `/opt/erm-user/bin/elocate` in that case. Run as
+your regular desktop user with Python 3.10+ and its SQLite module. Keep
+`ECAI_LOCATE_HOME` and `XDG_STATE_HOME` consistent between terminal and
+desktop if you override either. ERM supervises a local watcher without
+starting the ECAI service or opening a window. It scans registered online
+folders on login, on changes and every five minutes. Use **Schedule** in
+`erm locate` to turn this off, change the interval or set a daily local
+time. Stop older foreground watchers once before upgrading.
+
+`erm locate reload` rereads the schedule and requests a scan when enabled.
+The updated user unit also accepts `systemctl --user reload erm-user.service`
+for this action. Use `erm locate status` to check progress. Changes to the
+packaged code or unit itself need a new deployment and session restart.
+See [ECAI Locate](../../../ecai/doc/ECAI_LOCATE.md) for setup and troubleshooting.
 
 ## Build toolchain and inherited runtime environment
 

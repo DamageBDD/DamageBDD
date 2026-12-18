@@ -31,7 +31,22 @@ run(["open", Name]) ->
                 {error, Reason} -> failure(Reason)
             end
     end;
-run(_) -> {64, "usage: erm apps | erm open APP | erm APP\n"}.
+run(["locate", "status"]) -> locate(<<"locate status">>);
+run(["locate", "reload"]) -> locate(<<"locate reload">>);
+run(_) -> {64, "usage: erm apps | erm open APP | erm APP | erm locate status|reload\n"}.
+
+locate(Command) ->
+    case request(Command) of
+        {ok, <<"ok">>} when Command =:= <<"locate reload">> ->
+            {0, "ERM Locate reload accepted. Check `erm locate status` for progress.\n"};
+        {ok, <<"ok ", Status/binary>>} when Command =:= <<"locate status">> ->
+            {0, [Status, "\n"]};
+        {ok, <<"error ", Reason/binary>>} ->
+            {69, ["ERM Locate request failed: ", Reason, "\n"]};
+        {ok, _} -> {76, "Unexpected response from ERM.\n"};
+        {error, timeout} -> {75, "ERM Locate did not reply in time. Check `erm logs`.\n"};
+        {error, Reason} -> failure(Reason)
+    end.
 
 failure(unavailable) ->
     {69, "ERM desktop is not running. In your graphical session, run `erm start` first.\n"};

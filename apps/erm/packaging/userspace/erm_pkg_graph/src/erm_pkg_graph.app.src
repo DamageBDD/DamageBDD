@@ -1,6 +1,6 @@
 %% Only used by the standalone ERM build. No ECAI server or native runtime.
 {application, erm_pkg_graph, [
-    {description, "ECAI package relations for standalone ERM"},
+    {description, "ECAI package relations and local file search for standalone ERM"},
     {vsn, "0.1.0"},
     {applications, [kernel, stdlib, crypto]},
     {registered, []},

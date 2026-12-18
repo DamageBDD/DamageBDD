@@ -99,8 +99,8 @@ VerifierGoals = fun(Goals) ->
         _ -> error(duplicate_lens_verifier_release_goals)
     end
 end,
-%% Pull in only package metadata and the two pure graph modules. Keep the
-%% service off the boot list. Opening Packages starts the local worker.
+%% Load package metadata, graph modules and the local Locate client.
+%% The Damage and ECAI services stay off the desktop boot list.
 PackageGoals = fun(Goals) ->
     lists:foldl(fun(App, Acc) ->
         case lists:member(App, Acc) orelse lists:keymember(App, 1, Acc) of

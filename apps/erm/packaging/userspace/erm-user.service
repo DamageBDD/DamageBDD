@@ -9,6 +9,7 @@ After=graphical-session-pre.target
 Type=simple
 ExecCondition=/opt/erm-user/bin/erm-session-ready
 ExecStart=/opt/erm-user/bin/erm-user foreground
+ExecReload=/opt/erm-user/bin/erm locate reload
 WorkingDirectory=%h
 Environment=ERM_USER_RUNTIME_DIR=%t/erm-user
 RuntimeDirectory=erm-user

@@ -4,6 +4,8 @@ set -eu
 ERM_RELOAD_TEST_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 ERM_RELOAD_TEST_TMP=$(mktemp -d)
 export ERM_RELOAD_TEST_ROOT ERM_RELOAD_TEST_TMP
+export XDG_CONFIG_HOME="$ERM_RELOAD_TEST_TMP/config" ECAI_LOCATE_HOME="$ERM_RELOAD_TEST_TMP/locate"
+export ERM_USER_SERVICE=1
 trap 'rm -rf "$ERM_RELOAD_TEST_TMP"' EXIT HUP INT TERM
 unset ERL_AFLAGS ERL_FLAGS ERL_ZFLAGS ERL_LIBS ERL_COMPILER_OPTIONS
 cp "$ERM_RELOAD_TEST_ROOT/apps/erm/test/dev_reload_isolated/erm_reload_test_sup.erl.fixture" "$ERM_RELOAD_TEST_TMP/erm_reload_test_sup.erl"
@@ -14,6 +16,9 @@ cp "$ERM_RELOAD_TEST_ROOT/apps/erm/test/dev_reload_isolated/erm_sup.erl.fixture"
  Files=[filename:join([Root,"apps","damage","src",N++".erl"])||N<-
    ["damage_reload_config","damage_reload_build","damage_reload"]]++
    [filename:join([Root,"apps","erm","src","erm_dev_reload.erl"]),
+    filename:join([Root,"apps","erm","src","erm_locate_schedule.erl"]),
+    filename:join([Root,"apps","erm","src","erm_locate_watch.erl"]),
+    filename:join([Root,"apps","erm","src","erm_subsonic.erl"]),
     filename:join([Root,"apps","erm","src","erm_optional_services.erl"]),
     filename:join(Tmp,"erm_reload_test_sup.erl"),filename:join(Tmp,"erm_share.erl"),filename:join(Tmp,"erm_sup.erl"),
     filename:join([Root,"apps","erm","test","dev_reload_isolated","erm_dev_reload_tests.erl"])],

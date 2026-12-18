@@ -1,6 +1,6 @@
 %% The userspace runtime owns one private AF_UNIX command endpoint. It accepts
-%% only app names from erm_cli_apps; the interactive shell keeps its run_erl
-%% console and does not share this protocol.
+%% only fixed commands and app names from erm_cli_apps. The interactive
+%% shell keeps its run_erl console and does not share this protocol.
 -module(erm_cli_server).
 -behaviour(gen_server).
 -include_lib("kernel/include/file.hrl").
@@ -105,14 +105,37 @@ read_request(Server) ->
     receive {socket, Socket} ->
         try
             case gen_tcp:recv(Socket, 0, 2000) of
-                {ok, Command} ->
-                    Reply = gen_server:call(Server, {command, Command}, infinity),
-                    gen_tcp:send(Socket, Reply);
+                {ok, Command} -> gen_tcp:send(Socket, reader_command(Server, Command));
                 _ -> ok
             end
         after gen_tcp:close(Socket) end
     after 2500 -> ok
     end.
+
+%% Run the watcher call in the bounded socket reader so a slow or restarting
+%% watcher cannot stall pings, app launches or the listener.
+reader_command(_, <<"locate status">>) -> locate(fun erm_locate_watch:status/0);
+reader_command(_, <<"locate reload">>) -> locate(fun erm_locate_watch:reload/0);
+reader_command(Server, Command) -> gen_server:call(Server, {command, Command}, infinity).
+
+locate(Call) ->
+    try locate_reply(Call())
+    catch _:_ -> <<"error locate_unavailable">> end.
+
+locate_reply(ok) -> <<"ok">>;
+locate_reply(#{state := State, enabled := Enabled, interval := Interval,
+               rescan_at := At, last_scan := Last})
+        when is_atom(State), is_boolean(Enabled), is_integer(Interval) ->
+    %% Only these fields are public. Keep paths and internal errors out of
+    %% the CLI and systemd journal even if the watcher adds more fields.
+    Daily = case At of <<>> -> <<"off">>; <<_:16, $:, _:16>> -> At end,
+    Scan = case Last of undefined -> <<"never">>; _ -> integer_to_binary(Last) end,
+    iolist_to_binary(["ok state=", atom_to_binary(State), " enabled=", atom_to_binary(Enabled),
+                      " interval=", integer_to_binary(Interval), " rescan_at=", Daily,
+                      " last_scan=", Scan]);
+locate_reply({error, invalid_schedule}) -> <<"error invalid_schedule">>;
+locate_reply({error, unreadable_schedule}) -> <<"error unreadable_schedule">>;
+locate_reply({error, _}) -> <<"error locate_unavailable">>.
 
 handle_call(new_reader, _From, #{readers := Readers} = State) when map_size(Readers) < 16 ->
     Server = self(),

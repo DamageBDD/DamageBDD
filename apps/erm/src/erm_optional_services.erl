@@ -70,12 +70,14 @@ code_change(_OldVsn, S, _Extra) ->
     {ok, S}.
 
 reconcile(S0, Trigger) ->
+    %% Start independently of GTK. No Locate window is opened on login.
+    Locate = safe_sync(locate, fun() -> erm_locate_watch:sync(Trigger) end),
     Gtk = safe_sync(gtknode4, fun erm_sup:sync_gtknode4/0),
     Lens = safe_sync(lens, fun erm_sup:sync_lens/0),
     Share = safe_sync(share, fun erm_share:sync/0),
     DevReload = safe_sync(dev_reload, fun erm_dev_reload:sync/0),
     Subsonic = safe_sync(subsonic, fun erm_subsonic:sync/0),
-    Results = #{gtknode4 => Gtk, lens => Lens, share => Share,
+    Results = #{locate => Locate, gtknode4 => Gtk, lens => Lens, share => Share,
                 dev_reload => DevReload, subsonic => Subsonic},
     Previous = maps:get(last, S0, #{}),
     log_changes(Results, Previous, Trigger),
@@ -83,7 +85,7 @@ reconcile(S0, Trigger) ->
     NeedsRetry =
         needs_retry(gtknode4, Gtk) orelse needs_retry(lens, Lens) orelse
             needs_retry(share, Share) orelse needs_retry(dev_reload, DevReload) orelse
-            needs_retry(subsonic, Subsonic),
+            needs_retry(subsonic, Subsonic) orelse not successful(Locate),
     Retry0 = maps:get(retry_ms, S0, ?RETRY_MIN_MS),
     {Timer, Retry1} =
         case NeedsRetry of
