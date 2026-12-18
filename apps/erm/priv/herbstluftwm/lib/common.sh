@@ -25,6 +25,11 @@ restore_window_rules() {
 }
 
 exists() { command -v "$1" >/dev/null 2>&1; }
+service_state_dir() {
+    local base=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}} display=${DISPLAY:-default}
+    local dir="$base/herbstluftwm-services-${display//[^a-zA-Z0-9_.-]/_}"
+    (umask 077; mkdir -p -- "$dir") && printf '%s\n' "$dir"
+}
 read_file() { [[ -r $1 ]] && tr -d '\0' < "$1" 2>/dev/null || true; }
 run_once() {
     local proc=$1

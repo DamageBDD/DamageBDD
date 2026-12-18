@@ -9,18 +9,47 @@ import os
 from pathlib import Path
 import signal
 import stat
+import subprocess
 import sys
 import threading
 
 import cairo
 import gi
 gi.require_version("Gtk", "3.0")
+gi.require_version("GdkX11", "3.0")
 gi.require_foreign("cairo")
-from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Pango
+from gi.repository import Gtk, Gdk, GdkX11, GdkPixbuf, Gio, GLib, Pango
 
 import controls as ui
 import files
 import scenery
+
+
+def hc(*args):
+    """Optional, bounded IPC on the renderer's own authenticated X display."""
+    try:
+        return subprocess.check_output(["herbstclient", *args], stdin=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=1, text=True).strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+
+
+def primary_index(rects, index, geometry):
+    # HLWM numbers physical rectangles. GDK can enumerate them in another
+    # order and reports logical pixels on scaled screens.
+    if geometry and geometry in rects:
+        return rects.index(geometry)
+    return index if 0 <= index < len(rects) else 0
+
+
+def settings_use_desktop(hlwm):
+    if not hlwm:
+        return False
+    policy = hc("getenv", "ERM_DESK_POLICY")
+    if policy:
+        return policy == "on"
+    # Older ERM sessions have not published policy until their first reload.
+    return os.getenv("ERM_DESK") != "off" and bool(hc("getenv", "HLWM_CONFIG"))
 
 
 def background(width, height, theme, path, fit):
@@ -111,7 +140,7 @@ class Surface(Gtk.ApplicationWindow):
             self.stick()
             self.move(rect.x, rect.y)
             self.set_default_size(rect.width, rect.height)
-            self.connect("map-event", self.lower)
+            self.connect("map-event", self.mapped)
             self.connect("focus-in-event", self.lower)
             self.connect("delete-event", lambda *_: True)
         self.connect("destroy", self.cleanup)
@@ -126,6 +155,11 @@ class Surface(Gtk.ApplicationWindow):
         self.reflow()
         self.layer.add_overlay(self.notice_label)
         self.show_all()
+
+    def mapped(self, *_):
+        self.lower()
+        self.app.publish_windows()
+        return False
 
     def lower(self, *_):
         self.get_window().lower()
@@ -395,6 +429,9 @@ class Desk(Gtk.Application):
         self.display = Gdk.Display.get_default()
         if not self.display:
             raise SystemExit("ERM Desk needs an X11 display.")
+        screen = Gdk.Screen.get_default()
+        self.hlwm = isinstance(screen, GdkX11.X11Screen) and screen.get_window_manager_name() == "herbstluftwm"
+        self.published = None
         key = hashlib.sha256(self.display.get_name().removesuffix(".0").encode()).hexdigest()[:16]
         app_id = "org.erm.Desk.d" + key
         flags = Gio.ApplicationFlags.DEFAULT_FLAGS
@@ -437,10 +474,38 @@ class Desk(Gtk.Application):
             changed = (touch, height, bottom, index) != (self.touch, self.panel, self.bottom, self.index)
             self.touch, self.panel, self.bottom, self.index = touch, height, bottom, index
             if changed or self.preview:
+                if self.preview and self.prefs:
+                    self.hold()
                 self.preview = False
                 self.schedule_layout()
+            else:
+                for window in self.surfaces:
+                    window.lower()
+                self.publish_windows(force=True)
             if self.prefs:
                 self.refresh()
+
+    def publish_windows(self, force=False):
+        if not self.hlwm or self.preview or not self.surfaces:
+            return
+        if not all(w.get_mapped() for w in self.surfaces):
+            return
+        ids = " ".join(hex(w.get_window().get_xid()) for w in self.surfaces)
+        if not force and ids == self.published:
+            return
+        result = hc("chain", ",", "setenv", "ERM_DESK_WINDOWS", ids,
+                    ",", "setenv", "ERM_DESK_ACTIVE", "1")
+        if result is not None:
+            self.published = ids
+
+    def unpublish_windows(self):
+        if self.published:
+            hc("chain", ",", "unsetenv", "ERM_DESK_ACTIVE", ",", "unsetenv", "ERM_DESK_WINDOWS")
+            self.published = None
+
+    def do_shutdown(self):
+        self.unpublish_windows()
+        Gtk.Application.do_shutdown(self)
 
     def do_activate(self):
         if self.started:
@@ -460,7 +525,9 @@ class Desk(Gtk.Application):
                 self.quit()
                 return
         if self.mode == "settings":
-            self.preview = True
+            # Opening the app menu first in ERM must not tile the wallpaper.
+            # Keep standalone settings windowed on other desktops or opt-out.
+            self.preview = not settings_use_desktop(self.hlwm)
         self.started = True
         self.hold()
         self.buffer = b""
@@ -480,19 +547,26 @@ class Desk(Gtk.Application):
         for window in self.surfaces:
             window.destroy()
         self.surfaces, self.primary = [], None
-        rects = []
+        rects, physical = [], []
         for i in range(self.display.get_n_monitors()):
-            rect = self.display.get_monitor(i).get_geometry()
+            monitor = self.display.get_monitor(i)
+            rect = monitor.get_geometry()
             if not any(r.equal(rect) for r in rects) and rect.width and rect.height:
                 rects.append(rect)
+                scale = monitor.get_scale_factor()
+                physical.append(" ".join(str(v * scale) for v in (rect.x, rect.y, rect.width, rect.height)))
         if self.preview:
             rects = rects[:1]
+        geometry = hc("monitor_rect", str(self.index)) if self.hlwm and len(rects) > 1 else None
+        selected = 0 if self.preview else primary_index(physical, self.index, geometry)
         for i, rect in enumerate(rects):
-            primary = i == (self.index if self.index < len(rects) else 0)
+            primary = i == selected
             win = Surface(self, rect, primary)
             self.surfaces.append(win)
             if primary:
                 self.primary = win
+        if not rects:
+            self.unpublish_windows()
         return False
 
     def read(self, fd, condition):

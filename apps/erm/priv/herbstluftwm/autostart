@@ -2,7 +2,10 @@
 # ERM / DamageBDD: source configuration, never generate helpers during reload.
 # Per-machine values: local.sh; final WM overrides: local-post.sh.
 [[ ${ERM_HLWM_TRACE:-0} == 1 ]] && set -x
-HLWM_CONFIG=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+# A single symlink in ~/.config can point to the packaged entry point.
+entry=${BASH_SOURCE[0]}
+if [[ -L $entry ]]; then entry=$(readlink -f -- "$entry") || exit 1; fi
+HLWM_CONFIG=$(cd -- "$(dirname -- "$entry")" && pwd -P) || exit 1
 export HLWM_CONFIG HLWM_BIN="$HLWM_CONFIG/bin"
 source "$HLWM_CONFIG/lib/common.sh"
 [[ -r $HLWM_CONFIG/local.sh ]] && source "$HLWM_CONFIG/local.sh"

@@ -80,7 +80,12 @@ hc set frame_border_normal_color '#2E3740'
 hc set frame_border_inner_color '#111418'
 hc set frame_bg_active_color '#141714'
 hc set frame_bg_normal_color '#111418'
-hc set frame_bg_transparent off
+# Empty frames must pass clicks through to the desktop even with visible borders.
+if [[ ${ERM_DESK:-on} == off ]]; then
+    hc set frame_bg_transparent off
+else
+    hc set frame_bg_transparent on
+fi
 hc set frame_transparent_width 0
 
 hc set frame_gap 0

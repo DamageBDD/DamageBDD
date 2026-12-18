@@ -1,9 +1,5 @@
 # Private per-display locks also work if XDG_RUNTIME_DIR is unavailable.
-service_state_base=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}
-service_display=${DISPLAY:-default}
-service_display=${service_display//[^a-zA-Z0-9_.-]/_}
-service_state="$service_state_base/herbstluftwm-services-$service_display"
-(umask 077; mkdir -p -- "$service_state") || service_state=''
+service_state=$(service_state_dir) || service_state=''
 # Revalidate the session periodically and repair drift/cookie rotation. The
 # helper owns a singleton lock and exits when the WM emits its reload hook.
 if [[ ${ERM_HLWM_FIX_AUTH:-1} == 1 && -n $service_state ]]; then

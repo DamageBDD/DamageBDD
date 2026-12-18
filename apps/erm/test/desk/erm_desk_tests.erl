@@ -29,6 +29,16 @@ deadline_test() ->
     ?assertEqual(0,erm_desk:remaining({running,100},200)),
     ?assertEqual(87,erm_desk:remaining({paused,87},200000)).
 
+keyboard_focus_test() ->
+    Reply = fun(Type,Id) ->
+        <<1,32,42:16/native,1:32/native,Type:32/native,0:32,1:32/native,0:96,Id:32/native>>
+    end,
+    ?assert(erm_desk:may_focus_desktop(<<1,0,42:16/native,0:224>>)),
+    ?assert(erm_desk:may_focus_desktop(Reply(33,0))),
+    ?assertNot(erm_desk:may_focus_desktop(Reply(33,16#600003))),
+    ?assertNot(erm_desk:may_focus_desktop(Reply(6,0))),
+    ?assertNot(erm_desk:may_focus_desktop(<<1,32,0:240>>)).
+
 persistence_test() ->
     Dir = filename:join(os:getenv("TMPDIR","/tmp"),"erm-desk-test-" ++ os:getpid()),
     ok = file:make_dir(Dir),

@@ -3,7 +3,7 @@
 -module(erm_desk).
 -export([main/0]).
 -ifdef(TEST).
--export([prefs/1, location/1, remaining/2, save/2, load/1]).
+-export([prefs/1, location/1, remaining/2, save/2, load/1, may_focus_desktop/1]).
 -endif.
 
 main() ->
@@ -87,18 +87,31 @@ action(#{<<"op">> := <<"toggle">>},#{timer:=Timer}=S) ->
     focus(S#{timer:=Next});
 action(_,S) -> S.
 
-%% herbstluftwm intentionally leaves DESKTOP windows unmanaged. Only give
-%% the clicked desktop keyboard focus, never grab input or raise the window.
-%% X11 ignores timestamps older than the last focus transition.
+%% herbstluftwm leaves DESKTOP windows unmanaged. Taking focus from an active
+%% client here would leave the WM believing that client still owns the keyboard.
 keyboard_focus(Id,Time) ->
     try
-        C = erm_panel_x11_wire:open(),
+        #{root:=Root} = C = erm_panel_x11_wire:open(),
         try
-            erm_panel_x11_wire:send(C,set_input_focus,1,<<Id:32/native,Time:32/native>>),
-            _ = erm_panel_x11_wire:ask(C,get_input_focus,0,<<>>),
-            ok
+            Atom = erm_panel_x11_wire:intern(C,<<"_NET_ACTIVE_WINDOW">>),
+            Reply = erm_panel_x11_wire:ask(C,get_property,0,
+                       <<Root:32/native,Atom:32/native,33:32/native,0:32,1:32/native>>),
+            case may_focus_desktop(Reply) of
+                false -> ok;
+                true ->
+                    %% X11 rejects clicks older than the last focus transition.
+                    erm_panel_x11_wire:send(C,set_input_focus,1,<<Id:32/native,Time:32/native>>),
+                    _ = erm_panel_x11_wire:ask(C,get_input_focus,0,<<>>),
+                    ok
+            end
         after erm_panel_x11_wire:close(C) end
     catch _:_ -> unavailable end.
+
+%% Before the first client the property is absent. On an empty tag the WM
+%% reports a single WINDOW (XA_WINDOW = 33) with ID None. Ignore malformed replies.
+may_focus_desktop(<<1,0,_:16,0:128,_:96>>) -> true;
+may_focus_desktop(<<1,32,_:16,1:32/native,33:32/native,0:32,1:32/native,_:96,0:32>>) -> true;
+may_focus_desktop(_) -> false.
 
 remaining({paused,N},_) -> N;
 remaining({running,End},Now) -> max(0,(End-Now+999) div 1000).

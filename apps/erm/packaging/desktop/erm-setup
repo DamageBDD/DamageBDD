@@ -302,6 +302,9 @@ fi
 printf '%s\n' 'ERM is installed and enabled for graphical user logins.' \
     'Select ERM (herbstluftwm) at the existing login screen, or keep your current X11 desktop.' \
     'The running graphical session has not been restarted.'
+if "$live"; then
+    printf '%s\n' 'Already in ERM herbstluftwm? Run herbstclient reload as your desktop user to load the new startup hooks.'
+fi
 case "$policy" in
     keep) printf '%s\n' 'Current login manager retained. Later: sudo /opt/erm-user/bin/erm-setup login-manager enable' ;;
     ask) "$target/bin/erm-login-manager" --root "$install_root" enable ;;

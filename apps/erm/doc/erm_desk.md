@@ -29,14 +29,18 @@ with `stop` to end it. It runs in the foreground on the first start.
 
 ## Installed session
 
-The bundled herbstluftwm configuration starts Desk after WM setup. In a
-rebuilt and installed release use the following commands.
+The bundled herbstluftwm configuration starts Desk after WM setup. Installing
+a new release leaves an existing login running. Run `herbstclient reload`
+as the desktop user to load the new startup hook. To replace an older running
+Desk renderer, run `erm-desk stop` before reloading. A normal reload keeps
+the existing renderer and refreshes its settings.
 
 | Command | Action |
 | --- | --- |
 | `erm-desk preview` | Try changes in a window |
-| `erm-desk settings` | Open Background & widgets, in a window if Desk is stopped |
+| `erm-desk settings` | Open Background & widgets, starting the desktop in enabled ERM herbstluftwm sessions |
 | `erm-desk start` | Start on this X display or refresh an existing instance |
+| `erm-desk status` | Check X11 window types, stacking hints and WM ownership, and show the startup log path |
 | `erm-desk stop` | End this display's instance until the next session start or WM reload |
 
 Open **ERM Desktop Settings** from the application menu when windows cover
@@ -47,10 +51,24 @@ Settings are stored under `$XDG_CONFIG_HOME/erm/desk.json`, normally
 and run `herbstclient reload`. The existing feh root wallpaper and optional
 hourwall startup are available with Desk off.
 
+Desk uses unmanaged DESKTOP windows below apps across tags. The panel owns
+the screen edge. Switch the primary monitor to an empty tag to see the icons
+without disturbing your existing windows. An explicit preview stays windowed.
+On other desktops or with automatic startup disabled, opening settings while
+Desk is stopped also uses a normal window.
+
+If startup fails, run `erm-desk status` and check the log named by
+`herbstclient getenv ERM_DESK_LOG`. The WM publishes `ERM_DESK_POLICY` on
+reload. The renderer publishes `ERM_DESK_ACTIVE=1` and `ERM_DESK_WINDOWS`
+after mapping the background windows and clears them on orderly shutdown.
+The status command checks the actual windows with `xprop`. For older
+renderers it can discover them with `xwininfo`.
+
 Only use the full surface on an X11 desktop where it will own the background.
 One surface covers each distinct monitor rectangle. Icons, widgets and the
-dock appear on the display chosen by ERM_PANEL_PRIMARY, falling back to the
-first monitor. Desk reserves space for the configured panel edge and height.
+dock appear on the display chosen by ERM_PANEL_PRIMARY. Desk matches the
+WM monitor's physical rectangle to the GTK display, falling back to its
+index and then the first monitor. It allows for the configured panel edge and height.
 For a standalone session with no panel set `ERM_PANEL=off` before starting.
 A session bus carries repeat commands, with a per-display file lock to
 prevent duplicate desktops if D-Bus is missing.

@@ -157,8 +157,45 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(args[0], "unset")
         self.assertEqual(args[args.index("-pa") + 1], str(ebin))
         self.assertEqual(args[-5:], ["-s", "erm_desk", "main", "-extra", "start"])
+        # A profile's priv/ is often a symlink into apps/erm. Use that
+        # profile's BEAMs even when a stale release path was inherited.
+        profile = self.root / "_build/prod+erm_user"
+        built = profile / "lib/erm"
+        shutil.copytree(ebin, built / "ebin")
+        (built / "priv").symlink_to(self.root / "apps/erm/priv", target_is_directory=True)
+        env["ERM_DESKTOP_RELEASE"] = str(self.root / "old")
+        for entry, extra in [(built / "priv/herbstluftwm/bin/erm-desk", {}),
+                             (command, {"REBAR_BUILD_DIR": str(profile)})]:
+            args = subprocess.check_output([entry], env=dict(env, **extra), text=True).splitlines()
+            self.assertEqual(args[args.index("-pa") + 1], str(built / "ebin"))
         for extra in (("-eval",), ("start", "extra")):
             self.assertEqual(subprocess.run([command, *extra], env=env, capture_output=True).returncode, 64)
+
+    def test_desk_status_verifies_properties_and_wm_ownership(self):
+        tools = self.root / "bin"
+        command = shutil.copy2(APP / "priv/herbstluftwm/bin/erm-desk", tools)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        hc = tools / "herbstclient"
+        hc.write_text("""#!/bin/sh
+case "$*" in
+    'getenv ERM_DESK_WINDOWS') echo '0x11 0x21' ;;
+    list_clients) echo "${CLIENT:-0x15}" ;;
+    *) exit 1 ;;
+esac
+""")
+        xp = tools / "xprop"
+        xp.write_text("""#!/bin/sh
+echo 'WM_CLASS(STRING) = "erm-desk", "Main.py"'
+echo "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_${TYPE:-DESKTOP}"
+echo '_NET_WM_STATE(ATOM) = _NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, _NET_WM_STATE_SKIP_PAGER, _NET_WM_STATE_SKIP_TASKBAR'
+""")
+        for tool in (hc, xp):
+            tool.chmod(0o755)
+        result = subprocess.check_output([command, "status"], env=env, text=True)
+        self.assertEqual(result.count("unmanaged"), 2)
+        for bad in ({"TYPE": "NORMAL"}, {"CLIENT": "0x21"}):
+            self.assertEqual(subprocess.run([command, "status"], env=dict(env, **bad),
+                                            capture_output=True).returncode, 1)
 
     def test_shot_is_a_standalone_fixed_mode_clean_boot(self):
         for mode in ("region", "window", "full"):

@@ -377,6 +377,15 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         self.assertGreater(rows.index(['emit_hook', 'test_optional_services']), ready)
         self.assertFalse(any('tmux' in row[0] for row in rows))
 
+    def test_linked_autostart_uses_the_bundled_config(self):
+        (self.bin / 'readlink').symlink_to(shutil.which('readlink'))
+        entry = self.home / '.config/herbstluftwm/autostart'
+        entry.parent.mkdir(parents=True)
+        entry.symlink_to(self.config / 'autostart')
+        result = subprocess.run([entry], env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(['setenv', 'HLWM_CONFIG', str(self.config)], self.commands())
+
     def test_reload_keeps_same_token_without_launching_erm_or_tmux(self):
         self.assertEqual(self.run_autostart().returncode, 0)
         self.assertEqual(self.run_autostart().returncode, 0)
@@ -403,6 +412,8 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         rows = self.commands()
         ready = rows.index(['set_attr', 'my_erm_session_ready', 'login-token-1'])
         self.assertLess(ready, rows.index(['erm-desk', 'start']))
+        self.assertIn(['setenv', 'ERM_DESK_POLICY', 'on'], rows)
+        self.assertNotIn(['setenv', 'ERM_DESK_ACTIVE', '1'], rows)
         self.assertLess(rows.index(['setenv', 'ERM_PANEL_CONFIG_POLICY', 'off']), ready)
         self.assertLess(rows.index(['setenv', 'ERM_PANEL_CONFIG_HEIGHT', '52']), ready)
         self.assertFalse(any(row[0] == 'systemctl' for row in rows))
@@ -546,12 +557,38 @@ printf '%s\\n' "$1" "$PLATFORM" "$TOUCH_MODE" "$ERM_PANEL" "$ERM_PANEL_EDGE" \\
         for managed in ('1', '0'):
             for desk, prior, mode in [('on', '0', 'start'), ('off', '0', None), ('off', '1', 'stop')]:
                 with self.subTest(managed=managed, desk=desk, prior=prior):
+                    log = self.root / 'herbstluftwm-services-_77/desk.log'
+                    log.unlink(missing_ok=True)
                     env = dict(self.env, ERM_MANAGED_SESSION=managed, ERM_DESK=desk, prior=prior)
                     result = subprocess.run([shutil.which('bash'), '-c', script, 'test',
                                              ASSETS / 'conf.d/80-session.sh'],
                                             env=env, check=True, capture_output=True, text=True, timeout=5)
                     settings = ['pinephone', '1', 'off', 'bottom', '60', '2', '/opt/custom path']
-                    self.assertEqual(result.stdout.splitlines(), [mode, *settings] if mode else [])
+                    self.assertEqual(result.stdout, '')
+                    if mode:
+                        self.assertEqual(log.read_text().splitlines(), [mode, *settings])
+                        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+                    else:
+                        self.assertFalse(log.exists())
+
+    def test_missing_private_launcher_falls_back_and_records_errors(self):
+        tool = self.bin / 'erm-desk'
+        tool.write_text('#!/bin/sh\necho "failed $1" >&2\nexit 1\n')
+        tool.chmod(0o755)
+        env = dict(self.env, HLWM_BIN=str(self.root / 'absent'))
+        script = '''
+            source "$ERM_TEST_COMMON"
+            hc() { echo "$@"; }
+            source "$1"
+            wait
+        '''
+        result = subprocess.run([shutil.which('bash'), '-c', script, 'test',
+                                 ASSETS / 'conf.d/80-session.sh'], env=env, check=True,
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotIn('setenv ERM_DESK_ACTIVE 1', result.stdout)
+        self.assertIn('setenv ERM_DESK_POLICY on', result.stdout)
+        log = self.root / 'herbstluftwm-services-_77/desk.log'
+        self.assertEqual(log.read_text(), 'failed start\n')
 
     def test_hourwall_stays_idle_when_the_desktop_supplies_the_background(self):
         (self.bin / 'flock').symlink_to(shutil.which('flock'))

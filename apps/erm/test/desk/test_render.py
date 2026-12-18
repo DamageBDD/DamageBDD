@@ -3,16 +3,59 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import cairo
 from gi.repository import GLib
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "priv" / "desk"))
 
 import art
-from main import background, metrics
+from main import Desk, background, metrics, primary_index, settings_use_desktop
 
 
 class DesktopLayout(unittest.TestCase):
+    def test_hlwm_primary_follows_physical_geometry(self):
+        # GDK order differs from the WM, including a portrait monitor.
+        rects = ["0 0 1920 1080", "4480 0 1080 1920", "1920 0 2560 1440", "5560 0 1920 1080"]
+        self.assertEqual(primary_index(rects, 0, "1920 0 2560 1440"), 2)
+        self.assertEqual(primary_index(rects, 2, "4480 0 1080 1920"), 1)
+        self.assertEqual(primary_index(rects, 1, None), 1)
+        self.assertEqual(primary_index(rects, 7, "disconnected"), 0)
+
+    @patch("main.hc")
+    def test_settings_respect_wm_and_opt_out(self, hc):
+        self.assertFalse(settings_use_desktop(False))
+        hc.assert_not_called()
+        hc.return_value = "on"
+        self.assertTrue(settings_use_desktop(True))
+        hc.return_value = "off"
+        self.assertFalse(settings_use_desktop(True))
+        with patch.dict("os.environ", ERM_DESK="on"):
+            hc.side_effect = [None, "/opt/erm-user/lib/erm-0.1.0/priv/herbstluftwm"]
+            self.assertTrue(settings_use_desktop(True))
+
+    @patch("main.hc", return_value="")
+    def test_active_only_after_all_windows_map(self, hc):
+        a, b = Mock(), Mock()
+        a.get_window.return_value.get_xid.return_value = 17
+        b.get_window.return_value.get_xid.return_value = 33
+        a.get_mapped.return_value = True
+        b.get_mapped.return_value = False
+        owner = Mock(hlwm=True, preview=False, published=None, surfaces=[a, b])
+        Desk.publish_windows(owner)
+        hc.assert_not_called()
+        b.get_mapped.return_value = True
+        Desk.publish_windows(owner)
+        Desk.publish_windows(owner)
+        hc.assert_called_once_with("chain", ",", "setenv", "ERM_DESK_WINDOWS", "0x11 0x21",
+                                   ",", "setenv", "ERM_DESK_ACTIVE", "1")
+        Desk.unpublish_windows(owner)
+        self.assertIsNone(owner.published)
+        hc.reset_mock()
+        owner.preview = True
+        Desk.publish_windows(owner)
+        hc.assert_not_called()
+
     def test_portrait_and_landscape(self):
         for w, h in [(320, 568), (360, 720), (390, 844), (540, 960),
                      (720, 360), (800, 480), (1280, 720), (1920, 1080)]:
