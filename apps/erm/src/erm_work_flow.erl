@@ -1,0 +1,277 @@
+%% Write the pending state before an external effect. Recovery reconciles
+%% the observed Git heads and never infers success from partial build logs.
+-module(erm_work_flow).
+-export([create/6, export/3, action/5]).
+-import(erm_work_os,[require/2]).
+-import(erm_work_git,[git/2,clean/4,oid/2]).
+-import(erm_work_store,[change/4,event/4]).
+
+create(S=#{repo:=Repo,main:=Base},Text,Scope,Data,Security,Parent) ->
+    require(re:run(Scope, <<"^apps/[a-z][a-z0-9_]*\\z">>, [{capture,none}]) =:= match,
+            "Use a single apps/NAME scope"),
+    require(git(Repo,["ls-tree","-d",Base,"--",Scope]) =/= <<>>,["Missing on main ",Scope]),
+    Intent = erm_work_info:display(Text,1200),
+    require(Intent =/= <<>>, "Describe the work first"),
+    Modules = erm_work_info:hints(Intent,Data),
+    {S1,I} = erm_work_store:reserve(S,Intent,Scope,Security,Parent),
+    {S2,Active} = restore(S1,I),
+    Fields = #{<<"modules">>=>encode(Modules)},
+    case erm_work_info:suggest(Intent,Modules,Security =/= null) of
+        none when Modules =:= [] -> {S2,Active};
+        none -> change(S2,Active,<<"module_hints">>,Fields);
+        {Title,Aliases} ->
+            change(S2,Active,<<"suggested">>,Fields#{<<"title">>=>Title,<<"aliases">>=>encode(Aliases)})
+    end.
+
+encode(Term) -> iolist_to_binary(json:encode(Term)).
+
+restore(S=#{repo:=Repo},I=#{<<"state">>:=State,<<"branch">>:=Branch,<<"path">>:=Path,
+                            <<"base">>:=Base,<<"candidate">>:=Candidate}) ->
+    require(State =/= <<"retired">>, "Retired work remains available through Git refs"),
+    case lists:member(State,[<<"accepting">>,<<"integrating">>,<<"verifying">>]) of
+        true -> reconcile(S,I,State);
+        false ->
+            Head = oid(Repo,<<"refs/heads/",Branch/binary>>),
+            Expected = case lists:member(State,[<<"accepted">>,<<"queued">>,<<"pending_learning">>,
+                                                <<"pending_deployment">>,<<"completed">>]) of
+                true -> Candidate;
+                false -> Base
+            end,
+            erm_work_store:ref(S,I,<<"base">>,Base),
+            case file:read_link_info(Path) of
+                {error,enoent} ->
+                    require(Head =:= <<>> orelse Head =:= Expected, "Unexpected branch head"),
+                    require(not maps:is_key(Path,erm_work_git:worktrees(Repo)),
+                            "Registered checkout missing. Check the mount and Git worktree list first."),
+                    Args = case Head of
+                        <<>> -> ["-b",Branch,Path,Expected];
+                        _ -> [Path,Branch]
+                    end,
+                    git(Repo,["worktree","add"|Args]);
+                _ -> ok
+            end,
+            clean(Repo,Path,Branch,Expected),
+            case State of
+                <<"creating">> -> change(S,I,<<"created">>,#{<<"state">>=><<"active">>});
+                <<"pending_learning">> -> erm_work_store:finish(S,I);
+                _ -> {S,I}
+            end
+    end.
+
+checkpoint(S=#{repo:=Repo},I=#{<<"branch">>:=Branch,<<"base">>:=Base,<<"scope">>:=Scope}) ->
+    Head = oid(Repo,<<"refs/heads/",Branch/binary>>),
+    clean(Repo,maps:get(<<"path">>,I),Branch,Head),
+    require(Head =/= Base,"No new committed work"),
+    require(ancestor(Repo,Base,Head),"Refusing to adopt divergent history"),
+    Range = <<Base/binary,"..",Head/binary>>,
+    require(git(Repo,["rev-list","--merges",Range]) =:= <<>>, "Checkpoint requires linear history"),
+    lists:foreach(fun(C) ->
+        erm_work_git:validate_delta(Repo,<<C/binary,"^">>,C,Scope)
+    end,binary:split(git(Repo,["rev-list",Range]),<<"\n">>,[global])),
+    erm_work_store:ref(S,I,<<"base">>,Head),
+    change(S,I,<<"checkpoint">>,(reset())#{<<"state">>=><<"active">>,<<"base">>=>Head,<<"token">>=>null}).
+
+ancestor(Repo,Base,Head) ->
+    element(1,erm_work_git:run(Repo,["merge-base","--is-ancestor",Base,Head])) =:= 0.
+
+reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"onto">>,<<"integration">>],null).
+
+export(S=#{repo:=Repo,home:=Home,exports:=Exports},
+       I=#{<<"id">>:=Id,<<"base">>:=Base,<<"branch">>:=Branch,<<"intent">>:=Intent},Repair) ->
+    clean(Repo,maps:get(<<"path">>,I),Branch,Base),
+    Token = erm_work_os:key(),
+    Name = filename:basename(Branch),
+    Dest = filename:join(Home,<<Name/binary,"-",(binary:part(Token,0,10))/binary,".tar.gz">>),
+    {Action,Request} = case Repair of
+        true -> {<<"repair_export">>, <<Intent/binary,"\nReturn a corrected replacement against this "
+                                      "snapshot. Preserve unrelated changes. Earlier replies are superseded.">>};
+        false -> {<<"export">>,Intent}
+    end,
+    {Manifest,Count,Excluded} = erm_work_git:archive(Repo,Dest,
+        #{<<"schema">>=>1,<<"token">>=>Token,<<"base">>=>Base,
+          <<"scope">>=>maps:get(<<"scope">>,I),<<"intent">>=>Request}),
+    Row = #{<<"token">>=>Token,<<"item">>=>Id,<<"manifest">>=>encode(Manifest),<<"archive">>=>Dest},
+    {Next,Item} = change(S#{exports:=[Row|Exports]},I,Action,
+                         (reset())#{<<"state">>=><<"exported">>,<<"token">>=>Token}),
+    {Next,Item#{<<"archive">>=>Dest,<<"files">>=>Count,<<"excluded">>=>Excluded}}.
+
+verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,Profile) ->
+    Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
+    Details = #{<<"commit">>=>Commit,<<"profile">>=>Profile,<<"log">>=>Log,<<"previous">>=>Before},
+    {S1,Pending} = change(event(S,Id,<<"verification">>,Details),I,<<"start_verify">>,
+                          #{<<"state">>=><<"verifying">>,<<"profile">>=>null}),
+    try
+        require(erm_work_verify:run(Repo,Commit,Profile,Log),"Verification failed")
+    catch
+        Class:Reason:Stack ->
+            Failed = case Before of <<"queued">> -> <<"queued">>; _ -> <<"review">> end,
+            change(S1,Pending,<<"verify_failed">>,#{<<"state">>=>Failed,<<"profile">>=>null}),
+            case Reason of
+                {work_error,Msg} -> require(false,[Msg," (log ",Log,")"]);
+                _ -> erlang:raise(Class,Reason,Stack)
+            end
+    end,
+    State = case {Before,Profile} of
+        {<<"queued">>,_} -> <<"queued">>;
+        {_,<<"check">>} -> <<"checked">>;
+        _ -> <<"verified">>
+    end,
+    {S2,Passed} = change(S1,Pending,<<"passed">>,#{<<"state">>=>State,<<"profile">>=>Profile}),
+    {S2,Passed,Log}.
+
+heads(#{repo:=Repo},#{<<"onto">>:=Old,<<"integration">>:=New},true) ->
+    {Repo,<<"main">>,Old,New};
+heads(_,#{<<"path">>:=Path,<<"branch">>:=Branch,<<"base">>:=Old,<<"candidate">>:=New},false) ->
+    {Path,Branch,Old,New}.
+
+advance(S=#{repo:=Repo},I,Main) ->
+    {Path,Branch,Expected,Target} = heads(S,I,Main),
+    clean(Repo,Path,Branch,Expected),
+    State = case Main of true -> <<"integrating">>; false -> <<"accepting">> end,
+    {S1,Pending} = change(S,I,<<"advance">>,#{<<"state">>=>State}),
+    git(Path,["merge","--no-autostash","--no-overwrite-ignore","--ff-only",Target]),
+    clean(Repo,Path,Branch,Target),
+    advanced(S1,Pending,Main).
+
+advanced(S,I,true) -> erm_work_store:finish(S,I);
+advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
+
+integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
+    require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
+    #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
+      <<"scope">>:=Scope,<<"title">>:=Title} = I,
+    clean(Repo,Repo,<<"main">>,Main),
+    clean(Repo,Path,Branch,Candidate),
+    Commit = erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
+        <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>),
+    erm_work_store:ref(S,I,<<"integration">>,Commit),
+    {S1,I1} = change(S,I,<<"merge_candidate">>,#{<<"onto">>=>Main,<<"integration">>=>Commit}),
+    {S2,Verified,Log} = verify(S1,I1,Commit,Profile),
+    clean(Repo,Path,Branch,Candidate),
+    {_,Done} = advance(S2,Verified,true),
+    Done#{<<"log">>=>Log}.
+
+reconcile(S,I,<<"verifying">>) ->
+    Next = case maps:get(<<"integration">>,I) of null -> <<"review">>; _ -> <<"queued">> end,
+    change(S,I,<<"verification_interrupted">>,#{<<"state">>=>Next,<<"profile">>=>null});
+reconcile(S=#{repo:=Repo},I,State) ->
+    Main = State =:= <<"integrating">>,
+    {Path,Branch,Old,New} = heads(S,I,Main),
+    Head = oid(Repo,<<"refs/heads/",Branch/binary>>),
+    clean(Repo,Path,Branch,Head),
+    case Head of
+        New -> advanced(S,I,Main);
+        Old ->
+            Next = case Main of true -> <<"queued">>; false -> <<"review">> end,
+            change(S,I,<<"advance_interrupted">>,#{<<"state">>=>Next,<<"profile">>=>null});
+        _ -> require(false,"Head diverged. Inspect history.")
+    end.
+
+learning_receipt(#{main:=Main},I,Data) ->
+    Info = maps:get(<<"learner">>,Data,#{}),
+    Total = maps:get(<<"total">>,Info,null),
+    Summary = erm_work_info:summary(Data,Main),
+    require(maps:get(<<"current">>,Summary,false) andalso
+            not lists:member(<<"learner">>,maps:get(<<"unavailable">>,Data,[])) andalso
+            maps:get(<<"integration">>,I) =:= Main andalso
+            maps:get(<<"source_commit">>,Info,null) =:= Main andalso
+            maps:get(<<"ready">>,Info,false) =:= true andalso
+            maps:get(<<"phase">>,Info,null) =:= <<"idle">> andalso
+            is_integer(Total) andalso Total > 0 andalso maps:get(<<"completed">>,Info,null) =:= Total
+            andalso lists:all(fun(K) -> maps:get(K,Info,null) =:= 0 end,
+                              [<<"queued">>,<<"inflight_count">>,<<"failed_count">>]),
+            "No fresh, complete ECAI observation for this exact main commit"),
+    iolist_to_binary(["ecai:",Main,":",integer_to_binary(maps:get(<<"created_at">>,Data)),
+                      ":",integer_to_binary(Total)]).
+
+acknowledge(S=#{repo:=Repo,main:=Main,learning:=Jobs},I,Receipt,Deployment) ->
+    #{<<"integration">>:=Head,<<"id">>:=Id} = I,
+    require(string:trim(Receipt) =/= <<>>,"Record a reference to evidence"),
+    require(ancestor(Repo,Head,Main),"Integration no longer on main"),
+    case Deployment of
+        true -> change(S,I,<<"deployment_verified">>,#{<<"state">>=><<"completed">>,<<"deployed">>=>Receipt});
+        false ->
+            {Match,Others} = lists:partition(fun(J) ->
+                maps:get(<<"head">>,J) =:= Head andalso maps:get(<<"item">>,J) =:= Id
+            end,Jobs),
+            require(length(Match) =:= 1,"Missing learning job. Run recover first."),
+            Next = case maps:get(<<"security">>,I) of null -> <<"completed">>; _ -> <<"pending_deployment">> end,
+            Updated = (hd(Match))#{<<"receipt">>=>Receipt},
+            S1 = event(S#{learning:=[Updated|Others]},Id,<<"learning_evidence">>,#{<<"reference">>=>Receipt}),
+            change(S1,I,<<"learning_acknowledged">>,#{<<"state">>=>Next})
+    end.
+
+%% The item selector is deliberately independent of state and ranking.
+action(Cmd,S,I,Opts,Data) ->
+    Reviewable = [<<"review">>,<<"checked">>,<<"verified">>],
+    Early = [<<"active">>,<<"exported">>,<<"received">>,<<"repair">>|Reviewable],
+    Open = Early ++ [<<"accepted">>,<<"queued">>],
+    Follow = maps:get(<<"--onto-main">>,Opts,false),
+    States = case Cmd of
+        <<"abandon">> -> Open;
+        <<"export">> -> [<<"active">>,<<"exported">>];
+        <<"checkpoint">> -> Early;
+        <<"repair">> when Follow -> Open;
+        <<"repair">> -> Early;
+        <<"prepare">> -> [<<"received">>,<<"repair">>];
+        <<"review">> -> Reviewable ++ [<<"accepted">>,<<"queued">>];
+        <<"verify">> -> Reviewable;
+        <<"accept">> -> [<<"checked">>,<<"verified">>];
+        <<"queue">> -> [<<"accepted">>];
+        <<"merge">> -> [<<"queued">>];
+        <<"learned">> -> [<<"pending_learning">>];
+        <<"deployed">> -> [<<"pending_deployment">>];
+        <<"retire">> -> [<<"completed">>];
+        _ -> any
+    end,
+    #{<<"id">>:=Id,<<"state">>:=State,<<"candidate">>:=Candidate,<<"path">>:=Path} = I,
+    require(States =:= any orelse lists:member(State,States), ["Cannot use that action while ",State]),
+    Repo = maps:get(repo,S),
+    Profile = maps:get(<<"--profile">>,Opts,<<"eunit">>),
+    case Cmd of
+        <<"hint">> -> erm_work_info:enrich(S,I);
+        <<"history">> -> #{<<"events">>=>[E || E=#{<<"item">>:=K} <- maps:get(events,S), K =:= Id]};
+        <<"path">> -> #{<<"path">>=>Path};
+        <<"rename">> ->
+            Title = erm_work_info:display(maps:get(<<"--title">>,Opts),80),
+            require(Title =/= <<>>,"Provide a title"),
+            element(2,change(S,I,<<"renamed">>,#{<<"title">>=>Title}));
+        <<"abandon">> ->
+            S1 = event(S,Id,<<"reason">>,#{<<"text">>=>maps:get(<<"--reason">>,Opts)}),
+            element(2,change(S1,I,<<"abandoned">>,#{<<"state">>=><<"abandoned">>}));
+        <<"checkpoint">> -> element(2,checkpoint(S,I));
+        <<"repair">> when Follow ->
+            {Next,Child} = create(S,<<"Follow-up for ",(maps:get(<<"intent">>,I))/binary>>,
+                                  maps:get(<<"scope">>,I),Data,maps:get(<<"security">>,I),Id),
+            {After,Result} = export(Next,Child,true),
+            Linked = event(After,Id,<<"replaced_by">>,#{<<"replacement">>=>maps:get(<<"id">>,Child)}),
+            change(Linked,I,<<"superseded">>,#{<<"state">>=><<"superseded">>}),
+            Result;
+        C when C =:= <<"export">>; C =:= <<"repair">> -> element(2,export(S,I,C =:= <<"repair">>));
+        <<"prepare">> -> erm_work_inbox:prepare(S,I);
+        <<"review">> ->
+            Diff = git(Repo,["diff","--no-ext-diff","--no-textconv","--no-color",maps:get(<<"base">>,I),Candidate]),
+            I#{<<"diff">>=>Diff};
+        <<"verify">> ->
+            {_,Passed,Log} = verify(S,I,Candidate,Profile),
+            Passed#{<<"log">>=>Log};
+        <<"accept">> ->
+            require(maps:get(<<"profile">>,I) =/= null, "Verification is missing"),
+            element(2,advance(S,I,false));
+        <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
+        <<"merge">> -> integrate(S,I,Profile);
+        <<"recover">> -> element(2,restore(S,I));
+        <<"learned">> ->
+            Receipt = case maps:find(<<"--receipt">>,Opts) of
+                {ok,R} -> R;
+                error -> learning_receipt(S,I,Data)
+            end,
+            element(2,acknowledge(S,I,Receipt,false));
+        <<"deployed">> -> element(2,acknowledge(S,I,maps:get(<<"--receipt">>,Opts),true));
+        <<"retire">> ->
+            require(Repo =/= Path,"Retire from the main checkout"),
+            clean(Repo,Path,maps:get(<<"branch">>,I),Candidate),
+            require(git(Path,["ls-files","--others"]) =:= <<>>,"Untracked or ignored files remain"),
+            git(Repo,["worktree","remove",Path]),
+            element(2,change(S,I,<<"retired">>,#{<<"state">>=><<"retired">>}))
+    end.

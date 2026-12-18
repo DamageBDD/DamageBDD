@@ -114,9 +114,22 @@ VerifierRelease = fun
     ({release, Name, Goals, Options}) -> {release, Name, PackageGoals(Goals), Options};
     (Entry) -> Entry
 end,
+%% The relocatable CLI bootstrap uses the host escript. It runs the
+%% packaged application code with this release's bundled erlexec.
+CliRuntime = fun
+    ({arch, Deps}) -> {arch, ["erlang-core" | Deps]};
+    ({deb, Deps}) -> {deb, ["erlang-base" | Deps]};
+    ({rpm, Deps}) -> {rpm, ["/usr/bin/escript" | Deps]};
+    (Dep) -> Dep
+end,
 ScopedProfiles = [
     {Name, [case Entry of
         {relx, Relx} when Name =:= Selected -> {relx, [VerifierRelease(R) || R <- Relx]};
+        {pkg, Pkg} when Name =:= erm_pkg ->
+            {pkg, [case Opt of
+                {depends, Deps} -> {depends, [CliRuntime(D) || D <- Deps]};
+                _ -> Opt
+            end || Opt <- Pkg]};
         _ -> Entry
     end || Entry = {Key, _} <- Options,
         (Key =/= relx orelse Name =:= Selected),

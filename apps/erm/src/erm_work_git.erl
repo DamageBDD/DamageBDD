@@ -1,0 +1,284 @@
+%% Git plumbing for ERM Workbench. Never apply an inbox patch to a checkout.
+-module(erm_work_git).
+
+-export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
+         archive/3, validate_delta/4, prepare/5, merge_candidate/5]).
+
+-import(erm_work_os, [require/2, realpath/1]).
+
+-define(GIT, "/usr/bin/git").
+-define(FIXED, ["--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).
+
+run(Repo, Args) ->
+    run(Repo, Args, []).
+
+git_env(Extra) ->
+    %% The caller may be running inside a hook. Strip inherited repository
+    %% selectors and configuration overrides, including an alternate index.
+    Clear = [{K, false} || {"GIT_" ++ _ = K, _} <- os:env()],
+    Settings = [{"GIT_TERMINAL_PROMPT", "0"}, {"GIT_NO_REPLACE_OBJECTS", "1"},
+                {"GIT_NO_LAZY_FETCH", "1"}, {"LC_ALL", "C"}],
+    maps:to_list(maps:from_list(Clear ++ Settings ++ Extra)).
+
+run(Repo, Args, Extra) ->
+    %% Diagnostics cannot be concatenated with the bytes of a tracked file.
+    Stderr = case Args of
+        [Blob | _] when Blob =:= <<"cat-file">>; Blob =:= "cat-file" -> inherit;
+        _ -> merge
+    end,
+    erm_work_os:run(?GIT, ?FIXED ++ Args,
+                    #{cwd => Repo, env => git_env(Extra), timeout => 120000,
+                      max => 512 bsl 20, stderr => Stderr}).
+
+raw(Repo, Args) ->
+    checked(Repo, Args, []).
+
+checked(Repo, [Cmd | _] = Args, Extra) ->
+    case run(Repo, Args, Extra) of
+        {0, Out} -> Out;
+        {Code, Msg} ->
+            throw({work_error, iolist_to_binary(["git ", Cmd, " failed (", integer_to_binary(Code),
+                                                ") ", diagnostic(Msg)])})
+    end.
+
+diagnostic(Msg) ->
+    Max = min(1500, byte_size(Msg)),
+    case unicode:characters_to_binary(binary:part(Msg, 0, Max)) of
+        Bin when is_binary(Bin) -> Bin;
+        {_, Prefix, _} -> Prefix
+    end.
+
+git(Repo, Args) ->
+    string:trim(raw(Repo, Args), trailing, "\n").
+
+oid(Repo, Ref) ->
+    case run(Repo, ["rev-parse", "--verify", "--end-of-options", iolist_to_binary([Ref, "^{commit}"])]) of
+        {0, Out} -> string:trim(Out);
+        _ -> <<>>
+    end.
+
+common(Repo) ->
+    realpath(git(Repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).
+
+clean(Repo, Path, Branch, Expected) ->
+    require(filelib:is_dir(Path) andalso
+            realpath(git(Path, ["rev-parse", "--show-toplevel"])) =:= Path,
+            "Managed worktree missing. Run doctor or recover."),
+    require(common(Path) =:= common(Repo), "Wrong repository"),
+    require(git(Path, ["symbolic-ref", "-q", "HEAD"]) =:= <<"refs/heads/", Branch/binary>>,
+            "Wrong branch"),
+    require(is_binary(Expected) andalso Expected =/= <<>> andalso oid(Path, <<"HEAD">>) =:= Expected,
+            "Branch moved. Refresh or recover first."),
+    GitDir = git(Path, ["rev-parse", "--absolute-git-dir"]),
+    lists:foreach(fun(Marker) ->
+        require(file:read_link_info(filename:join(GitDir, Marker)) =:= {error, enoent},
+                [Marker, " in progress. Resolve it in ", Path, " first."])
+    end, ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+          "rebase-apply", "rebase-merge", "sequencer", "index.lock", "BISECT_LOG"]),
+    require(git(Path, ["status", "--porcelain=v1", "--untracked-files=normal",
+                       "--ignore-submodules=none"]) =:= <<>>,
+            ["Uncommitted work in ", Path, ". Preserve it first."]).
+
+worktrees(Repo) ->
+    Data = raw(Repo, ["worktree", "list", "--porcelain", "-z"]),
+    maps:from_list([worktree(Record) || Record <- binary:split(Data, <<0,0>>, [global, trim])]).
+
+worktree(Record) ->
+    [<<"worktree ", Path/binary>> | Fields] = binary:split(Record, <<0>>, [global]),
+    Branch = case [B || <<"branch refs/heads/", B/binary>> <- Fields] of
+        [] -> <<>>;
+        [B] -> B
+    end,
+    {Path, Branch}.
+
+%% One request in flight at a time. Verify the exact object ID, type and
+%% framing, even when the port splits a header or a binary blob across reads.
+with_blobs(Repo, Fun) ->
+    Port = open_port({spawn_executable, ?GIT},
+                     [binary, exit_status, use_stdio, {cd, Repo}, {env, git_env([])},
+                      {args, ?FIXED ++ ["cat-file", "--batch"]}]),
+    try
+        Fun(fun(Id) ->
+            require(re:run(Id, <<"\\A[a-f0-9]{40}(?:[a-f0-9]{24})?\\z">>,
+                           [{capture, none}]) =:= match, "Expected a full Git object ID"),
+            true = port_command(Port, [Id, $\n]),
+            read_header(Port, Id, <<>>, erlang:monotonic_time(millisecond) + 120000)
+        end)
+    after
+        try port_close(Port) catch error:badarg -> ok end
+    end.
+
+chunk(Port, Deadline) ->
+    receive
+        {Port, {data, Bytes}} -> Bytes;
+        {Port, {exit_status, _}} -> throw({work_error, <<"Truncated Git object">>})
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+        throw({work_error, <<"Git object read timed out">>})
+    end.
+
+read_header(Port, Id, Prev, Deadline) ->
+    More = chunk(Port, Deadline),
+    Len = byte_size(Id),
+    case binary:split(<<Prev/binary, More/binary>>, <<"\n">>) of
+        [Part] when byte_size(Part) < 96 -> read_header(Port, Id, Part, Deadline);
+        [<<Id:Len/binary, " blob ", N/binary>>, Rest] when byte_size(N) =< 10 ->
+            Size = binary_to_integer(N),
+            require(Size >= 0 andalso Size =< 512 bsl 20, "Git object exceeds size limit"),
+            read_blob(Port, Size, Rest, [], Deadline);
+        _ -> throw({work_error, <<"Missing or unexpected Git object">>})
+    end.
+
+read_blob(Port, Left, Bytes, Acc, Deadline) when byte_size(Bytes) =< Left ->
+    read_blob(Port, Left - byte_size(Bytes), chunk(Port, Deadline), [Bytes | Acc], Deadline);
+read_blob(_, Left, Bytes, Acc, _) ->
+    case Bytes of
+        <<Last:Left/binary, $\n>> -> iolist_to_binary(lists:reverse([Last | Acc]));
+        _ -> throw({work_error, <<"Invalid Git object boundary">>})
+    end.
+
+%% Check the actual paths reported by the Git object database, including
+%% both ends of a rename. Never trust the patch's human-readable headers.
+safe_path(Path, Scope) ->
+    Size = byte_size(Scope),
+    case Path of
+        <<Scope:Size/binary, "/", _/binary>> ->
+            is_binary(unicode:characters_to_binary(Path)) andalso
+            lists:all(fun safe_part/1, binary:split(Path, <<"/">>, [global])) andalso
+            re:run(Path, <<"[\\\\\\p{C}\\p{Zl}\\p{Zp}]|"
+                           "(\\.(key|pem|p12|pfx|jks|kdbx|cookie)|"
+                           "/(credentials|id_rsa|id_ed25519|secrets?)(\\..*)?)$">>,
+                   [caseless, unicode, ucp, {capture, none}]) =:= nomatch;
+        _ -> false
+    end.
+
+safe_part(Part) ->
+    case string:casefold(Part) of
+        <<>> -> false;
+        <<".">> -> false;
+        <<"..">> -> false;
+        <<".git", _/binary>> -> false;
+        <<".env", _/binary>> -> false;
+        _ -> true
+    end.
+
+private_dir(Parent, Fun) ->
+    Dir = filename:join(Parent, erm_work_os:key()),
+    require(file:make_dir(Dir) =:= ok, "Cannot create private Git staging directory"),
+    try
+        ok = file:change_mode(Dir, 8#700),
+        Fun(Dir)
+    after
+        file:del_dir_r(Dir)
+    end.
+
+%% Write committed blobs only. A private, same-filesystem staging directory
+%% allows publication without overwriting any existing export or symlink.
+archive(Repo, Dest, #{<<"base">> := Base, <<"scope">> := Scope} = Manifest) ->
+    Listing = raw(Repo, ["ls-tree", "-rz", "--full-tree", Base, "--", Scope]),
+    require(Listing =/= <<>>, "No tracked source in that scope"),
+    private_dir(filename:dirname(Dest), fun(Tmp) ->
+        File = filename:join(Tmp, <<"export.tar.gz">>),
+        {ok, Tar} = erl_tar:open(File, [write, compressed]),
+        Result = try
+            Rows = binary:split(Listing, <<0>>, [global, trim]),
+            {Files, Skipped} = with_blobs(Repo, fun(Read) ->
+                lists:foldl(fun(Row, Acc) ->
+                    export_blob(Read, Scope, Tar, Tmp, Row, Acc)
+                end, {#{}, []}, Rows)
+            end),
+            require(map_size(Files) > 0, "Scope contains no exportable files"),
+            Full = Manifest#{<<"files">> => Files, <<"excluded">> => lists:reverse(Skipped)},
+            add(Tar, <<"ERM-WORKITEM.json">>, iolist_to_binary(json:encode(Full))),
+            add(Tar, <<"REQUEST.md">>, request(Manifest)),
+            {Full, map_size(Files), length(Skipped)}
+        after
+            ok = erl_tar:close(Tar)
+        end,
+        ok = file:change_mode(File, 8#600),
+        require(file:make_link(File, Dest) =:= ok, ["Cannot publish export ", Dest]),
+        Result
+    end).
+
+request(#{<<"base">> := Base, <<"token">> := Token, <<"intent">> := Intent}) ->
+    iolist_to_binary([
+        "Return a single plain Git diff relative to this exact snapshot. Include the "
+        "following two header lines once before the first diff --git line, verbatim. "
+        "Do not patch the manifest or request. Stay within the exported scope.\n\n",
+        "X-ERM-Export: ", Token, "\nX-ERM-Base: ", Base, "\n\n", Intent, "\n"]).
+
+export_blob(Read, Scope, Tar, Tmp, Row, {Files, Skipped}) ->
+    [Meta, Name] = binary:split(Row, <<"\t">>),
+    [Mode, Kind, Id] = binary:split(Meta, <<" ">>, [global]),
+    Allowed = Kind =:= <<"blob">> andalso lists:member(Mode, [<<"100644">>, <<"100755">>])
+        andalso safe_path(Name, Scope),
+    case Allowed andalso Read(Id) of
+        false -> {Files, [Name | Skipped]};
+        Bin ->
+            case re:run(Bin, <<"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----">>, [{capture, none}]) of
+                match -> {Files, [Name | Skipped]};
+                nomatch ->
+                    %% erl_tar uses 0644 for binary inputs. For an executable,
+                    %% supply a file with its original mode instead.
+                    case Mode of
+                        <<"100755">> ->
+                            Scratch = filename:join(Tmp, <<"executable">>),
+                            ok = file:write_file(Scratch, Bin),
+                            ok = file:change_mode(Scratch, 8#755),
+                            add(Tar, Name, unicode:characters_to_list(Scratch));
+                        _ -> add(Tar, Name, Bin)
+                    end,
+                    {Files#{Name => Id}, Skipped}
+            end
+    end.
+
+add(Tar, Name, Data) ->
+    ok = erl_tar:add(Tar, Data, unicode:characters_to_list(Name), []).
+
+validate_delta(Repo, Base, Tree, Scope) ->
+    validate_delta(Repo, Base, Tree, Scope, all).
+
+validate_delta(Repo, Base, Tree, Scope, Allowed) ->
+    Raw = raw(Repo, ["diff-tree", "-r", "--no-commit-id", "--no-renames", "--raw",
+                     "-z", Base, Tree, "--"]),
+    require(Raw =/= <<>>, "Empty change"),
+    paths(binary:split(Raw, <<0>>, [global, trim]), Scope, Allowed).
+
+paths([], _, _) -> [];
+paths([<<":", Meta/binary>>, Name | Rest], Scope, Allowed) ->
+    [Old, New | _] = binary:split(Meta, <<" ">>, [global]),
+    require(safe_path(Name, Scope), ["Outside permitted scope or sensitive path ", Name]),
+    Modes = [<<"000000">>, <<"100644">>, <<"100755">>],
+    require(lists:member(Old, Modes) andalso lists:member(New, Modes)
+            andalso (New =/= <<"100755">> orelse Old =:= New),
+            "Symlink, submodule or executable change"),
+    require(Allowed =:= all orelse Old =:= <<"000000">> orelse maps:is_key(Name, Allowed),
+            ["Patch edits a file excluded from export ", Name]),
+    [Name | paths(Rest, Scope, Allowed)];
+paths(_, _, _) -> throw({work_error, <<"Unexpected Git delta">>}).
+
+prepare(Repo, Home, #{<<"base">> := Base, <<"scope">> := Scope, <<"files">> := Files},
+        Patch, Message) ->
+    %% Git emits an unprefixed marker line. A source hunk can itself discuss
+    %% that marker, including when the patch updates this validator.
+    require(binary:match(Patch, <<0>>) =:= nomatch andalso
+            re:run(Patch, <<"^GIT binary patch\\r?$">>, [multiline, {capture, none}]) =:= nomatch andalso
+            re:run(Patch, <<"^diff --git ">>, [multiline, {capture, none}]) =:= match,
+            "Expected a plain text Git patch"),
+    Tree = private_dir(Home, fun(Dir) ->
+        Index = [{"GIT_INDEX_FILE", unicode:characters_to_list(filename:join(Dir, <<"index">>))}],
+        Input = filename:join(Dir, <<"input.patch">>),
+        ok = file:write_file(Input, Patch, [exclusive]),
+        checked(Repo, ["read-tree", Base], Index),
+        checked(Repo, ["apply", "--cached", "--whitespace=error", "--", Input], Index),
+        string:trim(checked(Repo, ["write-tree"], Index))
+    end),
+    Paths = validate_delta(Repo, Base, Tree, Scope, Files),
+    {git(Repo, ["commit-tree", Tree, "-p", Base, "-m", Message]), Paths}.
+
+merge_candidate(Repo, Base, Candidate, Scope, Message) ->
+    {Code, Result} = run(Repo, ["merge-tree", "--write-tree", Base, Candidate]),
+    require(Code =:= 0, ["Cannot merge cleanly. Main is untouched. "
+                        "Use repair --onto-main for a fresh snapshot.\n", diagnostic(Result)]),
+    [Tree | _] = binary:split(Result, <<"\n">>),
+    validate_delta(Repo, Base, Tree, Scope),
+    git(Repo, ["commit-tree", Tree, "-p", Base, "-p", Candidate, "-m", Message]).

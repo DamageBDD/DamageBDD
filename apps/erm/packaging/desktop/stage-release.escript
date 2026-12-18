@@ -49,6 +49,7 @@ main([Release0, Source0]) ->
              "erm_shot", "erm_shot_x11", "erm_shot_export",
              "erm_cli", "erm_cli_server", "erm_cli_apps", "erm_locate",
              "erm_locate_watch", "erm_locate_schedule"]),
+        required(filename:join([Priv, "applications", "erm-workbench.desktop"])),
         required(filename:join([Priv, "applications", "erm-locate.desktop"])),
         case filelib:wildcard(filename:join([Release,"lib","erm_pkg_graph-*","ebin","ecai_locate.beam"])) of
             [_] -> ok;
@@ -79,7 +80,7 @@ main([Release0, Source0]) ->
              "50-keybindings", "60-rules", "70-monitors", "80-session", "90-services"]),
         lists:foreach(fun(Name) -> required(filename:join([Priv,"tmux",Name])) end,
             ["outer.conf", "inner.conf", "common.conf", "configs/default.yml"]),
-        verify_yamerl(Release, Vsn),
+        verify_boot(Release, Vsn, Ebin),
         Package = filename:join([Source, "apps", "erm", "packaging"]),
         Desktop = filename:join(Package, "desktop"),
         UserPackage = filename:join(Package, "userspace"),
@@ -146,6 +147,9 @@ main([Release0, Source0]) ->
              filename:join(UserShare,"cli.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","erm_shop.md"]),
              filename:join(UserShare,"erm_shop.md"), 8#644),
+        lists:foreach(fun(Name) ->
+            copy(filename:join([Source,"apps","erm","doc",Name]),filename:join(UserShare,Name),8#644)
+        end, ["erm_workbench.md","erm_work_ecai.md"]),
         copy(filename:join([Source,"apps","erm","doc","erm_appearance.md"]),
              filename:join(UserShare,"erm_appearance.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","erm_gym.md"]),
@@ -177,11 +181,12 @@ locate_build_result(Port) ->
         {Port,{exit_status,Code}} -> error({native_elocate_build_failed,Code})
     end.
 
-verify_yamerl(Release, Vsn) ->
+verify_boot(Release, Vsn, Ebin) ->
     case filelib:wildcard(filename:join([Release,"lib","yamerl-*","ebin","yamerl.app"])) of
         [_] ->
             {ok,[{script,_,Instructions}]} = file:consult(filename:join([Release,"releases",Vsn,"start.script"])),
             Preloaded = lists:append([Mods || {primLoad,Mods} <- Instructions]),
+            verify_workbench(Ebin, Preloaded),
             case lists:member(yamerl_constr,Preloaded) of
                 true -> ok;
                 false -> error({yamerl_not_in_boot, "Add {yamerl, load} to the erm_user relx release goals"})
@@ -189,6 +194,21 @@ verify_yamerl(Release, Vsn) ->
         [] -> error({missing_yamerl, "Add {yamerl, load} to the erm_user relx release goals"});
         _ -> error(ambiguous_yamerl_versions)
     end.
+
+%% Desktop-only staging can have a minimal boot graph. A userspace build
+%% or any release carrying the CLI must contain the entire Workbench.
+verify_workbench(Ebin, Preloaded) ->
+    case os:getenv("ERM_USERSPACE_BUILD") =:= "1" orelse lists:member(erm_cli, Preloaded)
+         orelse filelib:wildcard("erm_work*.beam", Ebin) =/= [] of
+        true ->
+            lists:foreach(fun(M) -> required(filename:join(Ebin, M ++ ".beam")) end,
+                ["erm_workbench", "erm_work_ecai", "erm_work", "erm_work_os",
+                 "erm_work_git", "erm_work_store", "erm_work_legacy", "erm_work_flow",
+                 "erm_work_inbox", "erm_work_info", "erm_work_trust", "erm_work_deps",
+                 "erm_work_verify"]);
+        false -> ok
+    end.
+
 clean_boot(Release,Vsn) ->
     Directory = filename:join([Release,"releases",Vsn]),
     {ok,Bytes} = file:read_file(filename:join(Directory,"start_clean.boot")),

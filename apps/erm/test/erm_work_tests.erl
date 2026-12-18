@@ -1,0 +1,300 @@
+%% Exercise the same request interface as the command line and desktop.
+%% Each case owns a disposable repository, two apps and a private user state.
+-module(erm_work_tests).
+-include_lib("eunit/include/eunit.hrl").
+-import(erm_work_git, [git/2, oid/2]).
+
+-define(TASK, <<"Buy DAMAGE via Lightning once per invoice without NWC">>).
+-define(EXAMPLE, <<"apps/damage/example">>).
+
+commands_test_() ->
+    {foreach, fun setup/0, fun cleanup/1, [
+        fun(C) -> ?_test(verify_and_accept(C)) end,
+        fun(C) -> ?_test(failed_verification(C)) end,
+        fun(C) -> ?_test(conflicting_merge(C)) end,
+        fun(C) -> ?_test(offline_merge_failure(C)) end,
+        fun(C) -> ?_test(inbox_and_stale_headers(C)) end,
+        fun(C) -> ?_test(wrong_scope_and_repair(C)) end,
+        fun(C) -> ?_test(checkpoint_and_recover(C)) end,
+        fun(C) -> ?_test(interrupted_advance(C)) end,
+        fun(C) -> ?_test(learning_recovery(C)) end,
+        fun(C) -> ?_test(unambiguous_selection(C)) end,
+        fun(C) -> ?_test(trusted_checkouts(C)) end,
+        fun(C) -> ?_test(claim_snapshot_finding(C)) end,
+        fun(C) -> ?_test(literal_arguments(C)) end,
+        fun(C) -> ?_test(protect_ledger(C)) end
+    ]}.
+
+setup() ->
+    Root = <<"/tmp/erm work ", (erm_work_os:key())/binary>>,
+    Repo = filename:join(Root, <<"main checkout">>),
+    {ok, Cwd} = file:get_cwd(),
+    Env = [{"HOME", Root}, {"XDG_STATE_HOME", filename:join(Root, <<"state">>)},
+           {"XDG_CONFIG_HOME", filename:join(Root, <<"config">>)},
+           {"ERM_WORK_ECAI", filename:join(Root, <<"snapshot">>)},
+           {"ERM_WORK_DEPS", filename:join(Root, <<"missing-deps">>)},
+           {"ERM_WORK_MODEL", false}],
+    Before = [{Name, os:getenv(Name)} || {Name, _} <- Env],
+    Context = #{root => Root, repo => Repo, cwd => Cwd, env => Before},
+    ok = file:make_dir(Root),
+    try
+        ok = file:change_mode(Root, 8#700),
+        lists:foreach(fun setenv/1, Env),
+        ok = file:make_dir(Repo),
+        ok = file:set_cwd(Repo),
+        git(Repo, ["init", "-q", "-b", "main"]),
+        git(Repo, ["config", "user.name", "Workbench test"]),
+        git(Repo, ["config", "user.email", "test@example.invalid"]),
+        lists:foreach(fun(Path) ->
+            ok = filelib:ensure_dir(Path),
+            ok = file:write_file(Path, <<"before\n">>)
+        end, [?EXAMPLE, <<"apps/erm/example">>]),
+        git(Repo, ["add", "apps"]),
+        git(Repo, ["commit", "-qm", "baseline"]),
+        Context#{base => oid(Repo, <<"HEAD">>)}
+    catch
+        Class:Reason:Stack -> cleanup(Context), erlang:raise(Class, Reason, Stack)
+    end.
+
+setenv({Key, false}) -> os:unsetenv(Key);
+setenv({Key, Value}) -> os:putenv(Key, unicode:characters_to_list(Value)).
+
+cleanup(#{root := Root, cwd := Cwd, env := Env}) ->
+    ok = file:set_cwd(Cwd),
+    lists:foreach(fun setenv/1, Env),
+    ok = file:del_dir_r(Root).
+
+work(Args) ->
+    {ok, Result} = erm_work:request(Args),
+    ?assert(is_map(Result)),
+    _ = json:encode(Result),
+    Result.
+
+denied(Args) ->
+    {error, Reason} = erm_work:request(Args),
+    ?assert(is_binary(Reason) andalso byte_size(Reason) > 0),
+    Reason.
+
+exported() ->
+    work(["new", ?TASK, "--app", "damage", "--export", "--json"]).
+
+response(C, Item) -> response(C, Item, ?EXAMPLE).
+
+response(#{root := Root}, Item, Name) ->
+    Path = filename:join(Root, <<(erm_work_os:key())/binary, ".patch">>),
+    Headers = case Item of
+        unlabelled -> [];
+        #{<<"token">> := Token, <<"base">> := Base} ->
+            ["X-ERM-Export: ", Token, "\nX-ERM-Base: ", Base, "\n\n"]
+    end,
+    ok = file:write_file(Path, [Headers, "diff --git a/", Name, " b/", Name,
+                               "\n--- a/", Name, "\n+++ b/", Name,
+                               "\n@@ -1 +1 @@\n-before\n+after\n"]),
+    Path.
+
+only_item() ->
+    #{<<"items">> := [I]} = work(["status", "--json"]),
+    I.
+
+checked(C) ->
+    Export = exported(),
+    Patch = response(C, Export),
+    #{<<"state">> := <<"received">>} = work(["import", Patch, "--to", ?TASK]),
+    denied(["import", Patch]),
+    #{<<"inbox">> := []} = work(["inbox"]),
+    #{<<"state">> := <<"review">>, <<"candidate">> := Candidate} = work(["prepare", ?TASK]),
+    #{<<"diff">> := Diff} = work(["review", ?TASK]),
+    ?assertNotEqual(nomatch, binary:match(Diff, <<"+after">>)),
+    denied(["accept", ?TASK]),
+    #{<<"state">> := <<"checked">>, <<"candidate">> := Candidate,
+      <<"profile">> := <<"check">>, <<"log">> := Log} =
+        Result = work(["verify", ?TASK, "--profile", "check"]),
+    {ok, Bytes} = file:read_file(Log),
+    ?assertNotEqual(nomatch, binary:match(Bytes, Candidate)),
+    Result.
+
+verify_and_accept(#{repo := Repo, base := Base} = C) ->
+    #{<<"path">> := Path, <<"branch">> := Branch, <<"candidate">> := Candidate} = checked(C),
+    ?assertEqual(Base, oid(Path, <<"HEAD">>)),
+    Draft = filename:join(Path, <<"uncommitted draft">>),
+    ok = file:write_file(Draft, <<"preserve">>),
+    denied(["accept", ?TASK]),
+    ?assertEqual({ok, <<"preserve">>}, file:read_file(Draft)),
+    #{<<"findings">> := [_ | _]} = work(["status"]),
+    ok = file:delete(Draft),
+    git(Path, ["switch", "-qc", "elsewhere"]),
+    denied(["accept", ?TASK]),
+    git(Path, ["switch", "-q", Branch]),
+    #{<<"state">> := <<"accepted">>} = work(["accept", ?TASK]),
+    ?assertEqual(Candidate, oid(Path, <<"HEAD">>)),
+    ?assertEqual({ok, <<"after\n">>}, file:read_file(filename:join(Path, ?EXAMPLE))),
+    ?assertEqual(Base, oid(Repo, <<"HEAD">>)),
+    #{<<"events">> := [_ | _]} = work(["history", ?TASK]).
+
+failed_verification(C) ->
+    checked(C),
+    %% No network or build tool is required. The explicit source path is missing.
+    denied(["verify", ?TASK, "--profile", "eunit"]),
+    #{<<"state">> := <<"review">>, <<"profile">> := null} = only_item(),
+    denied(["accept", ?TASK]).
+
+queued(C) ->
+    checked(C),
+    work(["accept", ?TASK]),
+    #{<<"state">> := <<"queued">>} = work(["queue", ?TASK]).
+
+conflicting_merge(#{repo := Repo} = C) ->
+    #{<<"id">> := Id} = queued(C),
+    ok = file:write_file(?EXAMPLE, <<"upstream\n">>),
+    git(Repo, ["commit", "-qam", "conflicting upstream change"]),
+    Head = oid(Repo, <<"HEAD">>),
+    ?assertNotEqual(nomatch, binary:match(denied(["merge", ?TASK]), <<"Cannot merge">>)),
+    ?assertEqual(Head, oid(Repo, <<"HEAD">>)),
+    ?assertEqual({ok, <<"upstream\n">>}, file:read_file(?EXAMPLE)),
+    #{<<"state">> := <<"queued">>} = only_item(),
+    #{<<"parent">> := Id, <<"base">> := Head} = work(["repair", ?TASK, "--onto-main"]).
+
+offline_merge_failure(#{repo := Repo, base := Base} = C) ->
+    queued(C),
+    denied(["merge", ?TASK, "--profile", "check"]),
+    denied(["merge", ?TASK, "--profile", "eunit"]),
+    #{<<"state">> := <<"queued">>} = only_item(),
+    ?assertEqual(Base, oid(Repo, <<"HEAD">>)),
+    ?assertEqual(<<>>, git(Repo, ["status", "--porcelain"])),
+    #{<<"outbox">> := []} = work(["learning"]).
+
+inbox_and_stale_headers(C) ->
+    Old = exported(),
+    #{<<"token">> := Fresh} = work(["export", ?TASK]),
+    ?assertNotEqual(Fresh, maps:get(<<"token">>, Old)),
+    Stale = response(C, Old),
+    denied(["import", Stale, "--to", ?TASK]),
+    #{<<"inbox">> := [#{<<"digest">> := Digest}]} = work(["inbox"]),
+    denied(["associate", Digest, "--to", ?TASK]),
+    work(["dismiss", Digest, "--reason", "superseded"]),
+    #{<<"inbox">> := []} = work(["inbox"]),
+    Plain = response(C, unlabelled),
+    denied(["import", Plain]),
+    ok = file:delete(Plain),
+    work(["associate", filename:basename(Plain), "--to", ?TASK]),
+    #{<<"state">> := <<"review">>} = work(["prepare", ?TASK]).
+
+wrong_scope_and_repair(C) ->
+    Old = exported(),
+    work(["import", response(C, Old, <<"apps/erm/example">>)]),
+    denied(["prepare"]),
+    #{<<"state">> := <<"repair">>} = only_item(),
+    Fresh = work(["repair"]),
+    ?assertNotEqual(maps:get(<<"token">>, Old), maps:get(<<"token">>, Fresh)),
+    work(["import", response(C, Fresh)]),
+    #{<<"state">> := <<"review">>} = work(["prepare"]).
+
+checkpoint_and_recover(#{repo := Repo} = C) ->
+    #{<<"path">> := Path, <<"base">> := Base} = Item = exported(),
+    git(Repo, ["worktree", "remove", Path]),
+    #{<<"path">> := Path} = work(["recover"]),
+    ?assert(filelib:is_dir(Path)),
+    ok = file:write_file(filename:join(Path, ?EXAMPLE), <<"local edit\n">>),
+    git(Path, ["commit", "-qam", "manual change"]),
+    denied(["export"]),
+    #{<<"base">> := New} = work(["checkpoint"]),
+    ?assertNotEqual(Base, New),
+    denied(["import", response(C, Item)]),
+    work(["rename", "--title", "Ledger update"]),
+    #{<<"base">> := New, <<"title">> := <<"Ledger update">>} = work(["export", ?TASK]).
+
+%% Simulate process interruption at the boundaries between a persisted
+%% operation and its Git effect. Recovery must inspect the observed HEAD.
+pending(Repo, Fields) ->
+    erm_work_store:with(Repo, false, fun(Store) ->
+        Item = erm_work_store:resolve(Store, ?TASK),
+        erm_work_store:change(Store, Item, <<"advance">>, Fields)
+    end).
+
+interrupted_advance(#{repo := Repo} = C) ->
+    #{<<"path">> := Path, <<"candidate">> := Candidate} = checked(C),
+    pending(Repo, #{<<"state">> => <<"accepting">>}),
+    #{<<"state">> := <<"review">>, <<"profile">> := null} = work(["recover"]),
+    denied(["accept"]),
+    work(["verify", "--profile", "check"]),
+    pending(Repo, #{<<"state">> => <<"accepting">>}),
+    git(Path, ["merge", "--ff-only", Candidate]),
+    #{<<"state">> := <<"accepted">>} = work(["recover"]).
+
+learning_recovery(#{repo := Repo, base := Base} = C) ->
+    #{<<"candidate">> := Candidate} = queued(C),
+    Head = erm_work_git:merge_candidate(Repo, Base, Candidate, <<"apps/damage">>, <<"test integration">>),
+    pending(Repo, #{<<"state">> => <<"integrating">>, <<"onto">> => Base,
+                    <<"integration">> => Head, <<"profile">> => <<"eunit">>}),
+    git(Repo, ["merge", "--ff-only", Head]),
+    #{<<"state">> := <<"pending_learning">>} = work(["recover"]),
+    work(["recover"]),
+    #{<<"outbox">> := [#{<<"head">> := Head, <<"receipt">> := null}]} = work(["learning"]),
+    denied(["learned"]),
+    #{<<"state">> := <<"completed">>} = work(["learned", "--receipt", "test-cycle-1"]),
+    #{<<"outbox">> := [#{<<"receipt">> := <<"test-cycle-1">>}]} = work(["learning"]),
+    #{<<"state">> := <<"retired">>} = work(["retire"]),
+    #{<<"findings">> := []} = work(["status"]).
+
+unambiguous_selection(#{repo := Repo, base := Base} = C) ->
+    #{<<"branch">> := Branch, <<"path">> := Path} = checked(C),
+    work(["new", "another DAMAGE purchase"]),
+    denied(["accept"]),
+    ?assertEqual(Base, oid(Repo, Branch)),
+    ok = file:set_cwd(Path),
+    #{<<"state">> := <<"accepted">>} = work(["accept"]),
+    #{<<"state">> := <<"queued">>} = work(["queue"]),
+    ok = file:set_cwd(Repo),
+    #{<<"items">> := [_, _]} = work(["find", "DAMAGE"]).
+
+trusted_checkouts(#{repo := Repo}) ->
+    denied(["--repo", Repo, "status"]),
+    #{<<"trusted">> := Repo} = work(["trust", Repo]),
+    #{<<"repos">> := [#{<<"path">> := Repo, <<"available">> := true}]} = work(["repos"]),
+    work(["--repo", Repo, "status", "--json"]),
+    work(["forget", Repo]),
+    denied(["--repo", Repo, "status"]),
+    #{<<"repos">> := []} = work(["repos"]).
+
+claim_snapshot_finding(#{base := Head}) ->
+    Path = os:getenv("ERM_WORK_ECAI"),
+    Id = binary:copy(<<"a">>, 64),
+    Source = #{producer => <<"erm_work_ecai">>, schema => 1, branch => <<"main">>,
+               head => Head, created_at => erlang:system_time(second),
+               learner => #{ready => false}, integration => [], repairs => [],
+               vulnerabilities => [#{id => Id, app => <<"erm">>, module => <<"erm_voice">>}],
+               modules => [#{module => <<"erm_panel">>, app => <<"erm">>,
+                             related => [<<"erm_clock">>]}]},
+    ok = file:write_file(Path, json:encode(Source)),
+    ok = file:change_mode(Path, 8#600),
+    work(["new", "fix panel colours"]),
+    #{<<"items">> := [#{<<"title">> := <<"fix panel colours">>}]} = work(["find", "clock"]),
+    #{<<"security">> := Id} = work(["claim", "erm_voice"]),
+    denied(["claim", "erm_voice"]),
+    ok = file:write_file(Path, <<"{">>),
+    #{<<"ecai">> := #{<<"connected">> := false}} = work(["status"]).
+
+literal_arguments(#{repo := Repo}) ->
+    Title = <<"check $HOME * [wallet] 'quoted'">>,
+    #{<<"intent">> := Title, <<"id">> := Id} = work([<<"new">>, Title]),
+    #{<<"path">> := Path} = work(["path", Title]),
+    #{<<"path">> := Path} = work(["path", Id]),
+    denied(["new", "outside scope", "--app", "../other"]),
+    denied(["verify", Id, "--profile", "eunit extra"]),
+    denied(["merge", Id, "--profile", "check"]),
+    #{<<"items">> := [#{<<"state">> := <<"active">>}]} = work(["status"]),
+    ?assertEqual(<<>>, git(Repo, ["status", "--porcelain"])).
+
+protect_ledger(#{repo := Repo}) ->
+    exported(),
+    Ledger = filename:join(Repo, <<".git/erm-work/ledger.etf">>),
+    {ok, Original} = file:read_file(Ledger),
+    Bytes = <<Original/binary, 1>>,
+    ok = file:write_file(Ledger, Bytes),
+    denied(["status"]),
+    ?assertEqual({ok, Bytes}, file:read_file(Ledger)),
+    ok = file:write_file(Ledger, Original),
+    Wal = filename:join(Repo, <<".git/erm-work/ledger.sqlite-wal">>),
+    ok = file:write_file(Wal, <<"pending">>),
+    denied(["status"]),
+    ?assertEqual({ok, Original}, file:read_file(Ledger)).

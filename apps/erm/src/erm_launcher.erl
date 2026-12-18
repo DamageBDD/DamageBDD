@@ -69,6 +69,11 @@ get_apps() ->
             label => "ECAI Chat"
         },
         #{
+            module => erm_workbench,
+            icon => create_bitmap("Workbench"),
+            label => "ERM Workbench"
+        },
+        #{
             module => erm_locate,
             icon => create_bitmap("ECAI Locate"),
             label => "ECAI Locate"

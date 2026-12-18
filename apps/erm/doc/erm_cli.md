@@ -25,6 +25,10 @@ graphical autostart hook already starts the service.
 | `erm apps` | List the packaged app catalog, even with the service stopped |
 | `erm appearance` / `erm open appearance` | Open [Theme & Appearance](erm_appearance.md) to customise ERM apps |
 | `erm lens` / `erm open lens` | Reveal or launch the Lens feed |
+| `erm workbench` | Open the native [Workbench](erm_workbench.md) dashboard |
+| `erm work trust` / `erm work repos` | Remember this checkout root or list saved repositories |
+| `erm work hint "task title"` | Show the next step and a command for a specific work item |
+| `erm work --help` | Manage work in a trusted checkout through the native Erlang CLI |
 | `erm chat` | Open ECAI conversations |
 | `erm locate` / `erm open locate` | Search local paths, inspect history and find duplicate files. The bundled herbstluftwm shortcut is Mod+Ctrl+F. |
 | `erm locate status` | Show the watcher state, rescan schedule and last scan time |
@@ -48,7 +52,7 @@ Ctrl-D before attaching elsewhere. Ctrl-D leaves the VM running; `q().` and
 `halt().` stop it. No arbitrary MFA, expression, node name or cookie is accepted
 by the command interface.
 
-The wrapper uses bundled ERTS and the sanitized `desktop_clean.boot`, not a
+The host escript launches the bundled ERTS with the sanitized `desktop_clean.boot`. It does not start a
 second full desktop VM. Its fixed Erlang client sends a bounded framed command
 to the running userspace supervisor's `cli.sock`. The directory must be a real
 user-owned directory with mode `0700` and the socket must be user-owned with

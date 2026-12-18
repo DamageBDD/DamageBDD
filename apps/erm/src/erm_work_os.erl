@@ -1,0 +1,147 @@
+%% Workbench runs in both the desktop VM and a short lived command VM.
+%% Never change the caller's cwd, environment or process-wide permissions.
+-module(erm_work_os).
+-include_lib("kernel/include/file.hrl").
+-export([key/0, digest/1, require/2, uid/0, state/0, realpath/1, mkdir/1,
+         atomic_write/2, lock/2, run/3]).
+
+key() -> binary:encode_hex(crypto:strong_rand_bytes(16), lowercase).
+digest(Data) -> binary:encode_hex(crypto:hash(sha256, Data), lowercase).
+require(true, _) -> ok;
+require(false, Msg) -> throw({work_error, iolist_to_binary(Msg)}).
+
+uid() ->
+    {ok, #file_info{uid = Id}} = file:read_file_info("/proc/self"),
+    Id.
+
+state() ->
+    Dir = case os:getenv("XDG_STATE_HOME", "") of
+        "" -> filename:join(os:getenv("HOME"), ".local/state");
+        Path -> Path
+    end,
+    require(filename:pathtype(Dir) =:= absolute, "XDG_STATE_HOME must be absolute"),
+    unicode:characters_to_binary(Dir).
+
+realpath(Path) ->
+    Abs = filename:absname(unicode:characters_to_binary(Path)),
+    resolve(<<"/">>, tl(filename:split(Abs)), 0).
+
+resolve(_, _, N) when N > 40 -> require(false, "Too many symbolic links");
+resolve(Dir, [], _) -> Dir;
+resolve(Dir, [<<"..">> | Rest], N) -> resolve(filename:dirname(Dir), Rest, N);
+resolve(Dir, [<<".">> | Rest], N) -> resolve(Dir, Rest, N);
+resolve(Dir, [Part | Rest], N) ->
+    P = filename:join(Dir, Part),
+    case file:read_link_info(P) of
+        {ok, #file_info{type = symlink}} ->
+            {ok, Target} = file:read_link_all(P),
+            Parts = filename:split(unicode:characters_to_binary(Target)),
+            case Parts of
+                [<<"/">> | More] -> resolve(<<"/">>, More ++ Rest, N+1);
+                _ -> resolve(Dir, Parts ++ Rest, N+1)
+            end;
+        {ok, #file_info{type = directory}} -> resolve(P, Rest, N);
+        {ok, _} when Rest =:= [] -> P;
+        _ -> require(false, ["Missing or invalid path ", P])
+    end.
+
+mkdir(Path) ->
+    ok = filelib:ensure_dir(Path),
+    case file:make_dir(Path) of
+        ok -> ok = file:change_mode(Path, 8#700);
+        {error, eexist} -> ok;
+        {error, Reason} -> require(false, ["Cannot create ", Path, " (", file:format_error(Reason), ")"])
+    end,
+    Id = uid(),
+    case file:read_link_info(Path) of
+        {ok, #file_info{type=directory,uid=Id,mode=M}} when M band 8#077 =:= 0 -> ok;
+        _ -> require(false, ["Expected a private, user-owned directory at ", Path])
+    end.
+
+atomic_write(Path, Data) ->
+    Dir = filename:dirname(Path),
+    Tmp = filename:join(Dir, <<".pending-", (key())/binary>>),
+    {ok, F} = file:open(Tmp, [raw,binary,write,exclusive]),
+    try
+        try
+            ok = file:change_mode(Tmp, 8#600),
+            ok = file:write(F, Data),
+            ok = file:sync(F)
+        after file:close(F) end,
+        ok = file:rename(Tmp, Path),
+        {ok, D} = file:open(Dir, [raw,read,directory]),
+        try ok = file:sync(D) after file:close(D) end
+    after file:delete(Tmp) end.
+
+%% A unique, atomic owner record works across independent BEAM instances.
+%% Only reclaim a dead OS process. Serialize competing reclaimers per token
+%% and recheck the owner before deleting it.
+lock(Path, Fun) ->
+    Token = list_to_binary(os:getpid() ++ "-"),
+    acquire(Path, <<Token/binary,(key())/binary>>, Fun, 80).
+
+acquire(Path, Owner, Fun, N) ->
+    case file:make_symlink(Owner, Path) of
+        ok ->
+            try Fun() after file:delete(Path) end;
+        {error, eexist} when N > 0 ->
+            reclaim(Path),
+            timer:sleep(25),
+            acquire(Path, Owner, Fun, N-1);
+        {error, eexist} -> require(false, ["Workbench is busy. Check the lock at ", Path]);
+        {error, Why} -> require(false, ["Cannot lock ", Path, " (", file:format_error(Why), ")"])
+    end.
+
+reclaim(Path) ->
+    case file:read_link(Path) of
+        {ok, Old} ->
+            case re:run(Old, "^([0-9]+)-([0-9a-f]{32})$", [{capture,all_but_first,binary}]) of
+                {match,[Pid,Nonce]} ->
+                    Fence = <<Path/binary,".",Nonce/binary>>,
+                    case file:read_file_info(<<"/proc/",Pid/binary>>) of
+                        {error, enoent} ->
+                            case file:make_dir(Fence) of
+                                ok ->
+                                    try
+                                        case file:read_link(Path) of
+                                            {ok, Old} -> file:delete(Path);
+                                            _ -> ok
+                                        end
+                                    after file:del_dir(Fence) end;
+                                _ -> ok
+                            end;
+                        _ -> ok
+                    end;
+                _ -> ok
+            end;
+        _ -> ok
+    end.
+
+%% Arguments are never interpreted as commands. Set the child's working
+%% directory and environment on its port, not in the caller's VM.
+run(Exe, Args, Opts) ->
+    require(filename:pathtype(Exe) =:= absolute, "Expected an absolute executable path"),
+    Env = [{chars(K), case V of false -> false; _ -> chars(V) end}
+           || {K,V} <- maps:get(env, Opts, [])],
+    Options = [binary,exit_status,hide,{env,Env},{args,[chars(A) || A <- Args]}]
+        ++ case maps:find(cwd, Opts) of {ok,P} -> [{cd,chars(P)}]; error -> [] end
+        ++ case maps:get(stderr,Opts,merge) of merge -> [stderr_to_stdout]; inherit -> [] end,
+    Port = try open_port({spawn_executable,chars(Exe)}, Options)
+           catch error:Reason -> require(false, ["Cannot run ",Exe," (",atom_to_binary(Reason),")"]) end,
+    Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout,Opts,120000),
+    try collect(Port, [], maps:get(max,Opts,64 bsl 20), Deadline)
+    after
+        try port_close(Port) catch error:badarg -> ok end
+    end.
+
+chars(S) -> unicode:characters_to_list(S).
+
+collect(Port, Acc, Left, Deadline) ->
+    Remaining = max(0,Deadline-erlang:monotonic_time(millisecond)),
+    receive
+        {Port,{data,B}} when byte_size(B) =< Left ->
+            collect(Port,[B|Acc],Left-byte_size(B),Deadline);
+        {Port,{data,_}} -> require(false,"Command output exceeds the Workbench limit");
+        {Port,{exit_status,Code}} -> {Code,iolist_to_binary(lists:reverse(Acc))}
+    after Remaining -> require(false,"Workbench command timed out")
+    end.

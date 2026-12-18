@@ -21,6 +21,7 @@ catalog() ->
     [
         {"lens", "Short video and photo feed", lens},
         {"chat", "ECAI conversations", chat},
+        {"workbench", "Recall work, review the patch inbox and create Git worktrees", workbench},
         {"locate", "Search local files, duplicates and path history", locate},
         {"dj", "ECDJ music discovery", dj},
         {"games", "Native game library and launcher", games},
@@ -123,6 +124,7 @@ launch(App, Call, Retries) ->
 
 dispatch(lens, Call) -> Call(erm_lens, show, []);
 dispatch(chat, Call) -> Call(erm_chat, show, []);
+dispatch(workbench, Call) -> Call(erm_workbench, show, []);
 dispatch(locate, Call) -> Call(erm_locate, show, []);
 dispatch(dj, Call) -> Call(erm_dj, show, []);
 dispatch(games, Call) -> Call(erm_games, show, []);

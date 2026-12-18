@@ -1,0 +1,260 @@
+%% Native Workbench entry point shared by the release CLI and GTK worker.
+-module(erm_work).
+-export([main/0, main/1, request/1]).
+-import(erm_work_os,[require/2]).
+
+main() -> main(init:get_plain_arguments()).
+main(Args) ->
+    case run(Args) of
+        {ok,Cmd,Options,Result} ->
+            Output = case maps:is_key(<<"--json">>,Options) of
+                true -> json:encode(Result);
+                false -> render(Result)
+            end,
+            io:put_chars([safe(Output),"\n"]),
+            case Cmd =:= <<"doctor">> andalso maps:get(<<"findings">>,Result,[]) =/= [] of
+                true -> halt(1);
+                false -> halt(0)
+            end;
+        {error,Why} ->
+            io:put_chars(standard_error,["erm work: ",safe(Why),"\n"]),
+            halt(2)
+    end.
+
+request(Args) ->
+    case run(Args) of
+        {ok,_,_,Result} -> {ok,Result};
+        {error,_}=Error -> Error
+    end.
+
+run(Args) ->
+    try
+        Words = [unicode:characters_to_binary(A) || A <- Args],
+        {Cmd,Arg,Opts} = parse(Words),
+        {ok,Cmd,Opts,dispatch(Cmd,Arg,Opts)}
+    catch
+        throw:{work_error,Why} -> {error,iolist_to_binary(Why)};
+        error:{badmatch,{error,Reason}} when is_atom(Reason) ->
+            {error,iolist_to_binary(["Operation failed (",file:format_error(Reason),")"])};
+        Class:_:Stack ->
+            %% A stack trace can contain patch bytes and private descriptions.
+            [{Module,Function,_,Location}|_] = Stack,
+            {error,iolist_to_binary(io_lib:format("Workbench ~p in ~p:~p, line ~p. Check status before retrying.",
+                [Class,Module,Function,proplists:get_value(line,Location,0)]))}
+    end.
+
+help() ->
+    <<"Usage: erm work [--repo PATH] COMMAND [ITEM] [--json]\n"
+      "  repos | trust [PATH] | forget PATH\n"
+      "  status | doctor | next | find QUERY | hint [ITEM] | history [ITEM] | path [ITEM]\n"
+      "  new REQUEST [--app NAME | --scope apps/NAME] [--security REF] [--export]\n"
+      "  rename [ITEM] --title TEXT | abandon [ITEM] --reason TEXT | checkpoint [ITEM]\n"
+      "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
+      "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] | repair [ITEM] [--onto-main]\n"
+      "  deps [--fetch]    Stage trusted main dependencies. Only --fetch can download.\n"
+      "  verify [ITEM] [--profile check|compile|eunit] | accept [ITEM] | queue [ITEM]\n"
+      "  merge [ITEM] [--profile compile|eunit] | recover [ITEM] | retire [ITEM]\n"
+      "  learning | learned [ITEM] [--receipt REF] | deployed [ITEM] --receipt REF\n"
+      "  security | claim FINDING\n"
+      "ITEM is an exact request, title, branch or ID. Builds default to offline EUnit.">>.
+
+parse([]) -> parse([<<"status">>]);
+parse([<<"--repo">>,Path,Cmd|Rest]) ->
+    {Action,Arg,Opts} = parse_command(Cmd,Rest),
+    require(not lists:member(Action,[<<"trust">>,<<"forget">>,<<"repos">>]),
+            "Pass the checkout path directly to trust or forget"),
+    {Action,Arg,Opts#{<<"--repo">>=>Path}};
+parse([Text]) ->
+    case {Text,binary:match(Text,<<" ">>)} of
+        {<<"-",_/binary>>,_} -> parse_command(Text,[]);
+        {_,nomatch} -> parse_command(Text,[]);
+        _ ->
+            case string:casefold(Text) of
+                <<"continue ",_/binary>> -> {<<"find">>,Text,#{}};
+                <<"resume ",_/binary>> -> {<<"find">>,Text,#{}};
+                _ -> {<<"new">>,Text,#{}}
+            end
+    end;
+parse([Cmd|Rest]) -> parse_command(Cmd,Rest).
+
+spec(Cmd) ->
+    case Cmd of
+        <<"new">> -> {required,["--app","--scope","--security","--export"],[]};
+        <<"import">> -> {required,["--to"],[]};
+        <<"associate">> -> {required,[],["--to"]};
+        <<"dismiss">> -> {required,[],["--reason"]};
+        <<"abandon">> -> {optional,[],["--reason"]};
+        <<"rename">> -> {optional,[],["--title"]};
+        <<"repair">> -> {optional,["--onto-main"],[]};
+        <<"deps">> -> {none,["--fetch"],[]};
+        <<"learned">> -> {optional,["--receipt"],[]};
+        <<"deployed">> -> {optional,[],["--receipt"]};
+        <<"verify">> -> {optional,["--profile"],[]};
+        <<"merge">> -> {optional,["--profile"],[]};
+        _ ->
+            Groups = [{none,<<"status repos next doctor inbox learning security">>},
+                      {required,<<"forget find claim">>},
+                      {optional,<<"trust export checkpoint prepare review accept queue recover history retire path hint">>}],
+            case [Kind || {Kind,Words} <- Groups, lists:member(Cmd,binary:split(Words,<<" ">>,[global]))] of
+                [Kind] -> {Kind,[],[]};
+                [] -> require(false,["Unknown command ",Cmd,". Run erm work --help."])
+            end
+    end.
+
+parse_command(Cmd,Rest) ->
+    case lists:any(fun(X) -> X =:= <<"-h">> orelse X =:= <<"--help">> end,[Cmd|Rest]) of
+        true -> {<<"help">>,null,#{}};
+        false ->
+            {Pos,Flags,Required} = spec(Cmd),
+            Allowed = [list_to_binary(F) || F <- ["--json"|Flags++Required]],
+            {Arg,Opts} = options(Rest,Allowed,null,#{}),
+            require((Pos =/= required orelse Arg =/= null) andalso (Pos =/= none orelse Arg =:= null),
+                    ["Wrong arguments for ",Cmd,". Run erm work --help."]),
+            lists:foreach(fun(K) -> require(maps:is_key(list_to_binary(K),Opts),["Missing ",K]) end,Required),
+            require(not (maps:is_key(<<"--scope">>,Opts) andalso maps:is_key(<<"--app">>,Opts)),
+                    "Choose either --app or --scope"),
+            Profile = maps:get(<<"--profile">>,Opts,<<"eunit">>),
+            require(Profile =:= <<"compile">> orelse Profile =:= <<"eunit">> orelse
+                    (Cmd =:= <<"verify">> andalso Profile =:= <<"check">>),"Invalid verification profile"),
+            {Cmd,Arg,Opts}
+    end.
+
+options([],_,Arg,Opts) -> {Arg,Opts};
+options([<<"--">>,Value],_,null,Opts) -> {Value,Opts};
+options([<<"-",_/binary>>=Word|Rest],Allowed,Arg,Opts) ->
+    [Name|Inline] = binary:split(Word,<<"=">>),
+    require(lists:member(Name,Allowed) andalso not maps:is_key(Name,Opts),
+            ["Unexpected or repeated option ",Name]),
+    case lists:member(Name,[<<"--fetch">>,<<"--json">>,<<"--export">>,<<"--onto-main">>]) of
+        true ->
+            require(Inline =:= [],["Unexpected value for ",Name]),
+            options(Rest,Allowed,Arg,Opts#{Name=>true});
+        false ->
+            case Inline ++ Rest of
+                [<<"--",_/binary>>|_] -> require(false,["Missing value for ",Name]);
+                [V|Tail] ->
+                    require(string:trim(V) =/= <<>>,["Empty value for ",Name]),
+                    options(Tail,Allowed,Arg,Opts#{Name=>V});
+                _ -> require(false,["Missing value for ",Name])
+            end
+    end;
+options([Arg|Rest],Allowed,null,Opts) -> options(Rest,Allowed,Arg,Opts);
+options(_,_,_,_) -> require(false,"Too many arguments").
+
+cwd() ->
+    {ok,Cwd} = file:get_cwd(),
+    unicode:characters_to_binary(Cwd).
+
+dispatch(<<"help">>,_,_) -> #{<<"help">>=>help()};
+dispatch(<<"repos">>,_,_) -> #{<<"repos">>=>erm_work_trust:list_repos()};
+dispatch(<<"trust">>,Path,_) ->
+    Entry = erm_work_trust:remember(case Path of null -> cwd(); _ -> Path end),
+    #{<<"trusted">>=>maps:get(<<"path">>,Entry),<<"repos">>=>erm_work_trust:list_repos()};
+dispatch(<<"forget">>,Path,_) ->
+    ok = erm_work_trust:forget(Path),
+    #{<<"forgotten">>=>Path,<<"repos">>=>erm_work_trust:list_repos()};
+dispatch(Cmd,Arg,Opts) ->
+    {Root,Via} = case maps:find(<<"--repo">>,Opts) of
+        {ok,P} -> {erm_work_trust:validate(P),true};
+        error -> {cwd(),false}
+    end,
+    case Cmd of
+        <<"deps">> ->
+            Repo = erm_work_git:git(Root,["rev-parse","--show-toplevel"]),
+            erm_work_deps:prepare(Repo,maps:get(<<"--fetch">>,Opts,false));
+        _ ->
+            erm_work_store:with(Root,Via,fun(S) ->
+                execute(Cmd,Arg,Opts,S,erm_work_info:snapshot())
+            end)
+    end.
+
+execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
+    case Cmd of
+        C when C =:= <<"status">>; C =:= <<"doctor">>; C =:= <<"find">> ->
+            Shown = case C of <<"find">> -> erm_work_info:rank(Arg,Items,Data); _ -> Items end,
+            #{<<"items">>=>erm_work_info:enrich_all(S,Shown),<<"findings">>=>erm_work_store:findings(S),
+              <<"inbox">>=>erm_work_store:inbox(S),<<"ecai">>=>erm_work_info:summary(Data,Main)};
+        <<"next">> ->
+            Active = [I || I=#{<<"state">>:=State} <- Items, not lists:member(State,
+                      [<<"retired">>,<<"completed">>,<<"abandoned">>,<<"superseded">>])],
+            Sorted = lists:keysort(1,[{{St =:= <<"exported">>,Sec =:= null,St =/= <<"repair">>},I}
+                      || I=#{<<"state">>:=St,<<"security">>:=Sec} <- Active]),
+            Shown = erm_work_info:enrich_all(S,[I || {_,I} <- Sorted]),
+            #{<<"attention">>=>erm_work_store:findings(S),<<"items">>=>Shown,
+              <<"actions">>=>[<<Hint/binary," - ",Title/binary>> ||
+                                #{<<"hint">>:=Hint,<<"title">>:=Title} <- Shown]};
+        <<"inbox">> -> #{<<"inbox">>=>erm_work_store:inbox(S)};
+        <<"security">> ->
+            (maps:merge(#{<<"vulnerabilities">>=>[],<<"repairs">>=>[],<<"integration">>=>[]},
+                maps:with([<<"vulnerabilities">>,<<"repairs">>,<<"integration">>],Data)))#{
+                <<"ecai">>=>erm_work_info:summary(Data,Main),
+                <<"tracked">>=>[T || #{<<"title">>:=T,<<"security">>:=Sec} <- Items, Sec =/= null]};
+        <<"learning">> ->
+            #{<<"main">>=>Main,<<"ecai">>=>erm_work_info:summary(Data,Main),
+              <<"outbox">>=>erm_work_store:outbox(S)};
+        <<"claim">> -> claim(S,Data,Arg);
+        <<"new">> ->
+            Scope = maps:get(<<"--scope">>,Opts,<<"apps/",(maps:get(<<"--app">>,Opts,<<"erm">>))/binary>>),
+            {S1,I} = erm_work_flow:create(S,Arg,Scope,Data,maps:get(<<"--security">>,Opts,null),null),
+            {S2,Result} = case maps:is_key(<<"--export">>,Opts) of
+                true -> erm_work_flow:export(S1,I,false);
+                false -> {S1,I}
+            end,
+            erm_work_info:enrich(S2,Result);
+        <<"dismiss">> -> erm_work_inbox:dismiss(S,Arg,maps:get(<<"--reason">>,Opts));
+        <<"import">> ->
+            Base = maps:get(<<"--repo">>,Opts,cwd()),
+            erm_work_inbox:import_patch(S,filename:absname(Arg,Base),maps:get(<<"--to">>,Opts,null));
+        <<"associate">> -> erm_work_inbox:associate(S,Arg,maps:get(<<"--to">>,Opts));
+        _ -> erm_work_flow:action(Cmd,S,erm_work_store:resolve(S,Arg),Opts,Data)
+    end.
+
+claim(#{main:=Main,items:=Items}=S,Data,Finding) ->
+    require(maps:get(<<"current">>,erm_work_info:summary(Data,Main),false),"Need a current ECAI main snapshot"),
+    Matches = [R || R=#{<<"module">>:=M,<<"id">>:=F} <- maps:get(<<"vulnerabilities">>,Data),
+                    M =:= Finding orelse F =:= Finding],
+    require(length(Matches) =:= 1,"Select an unambiguous finding from security"),
+    [#{<<"app">>:=App,<<"id">>:=Id,<<"module">>:=Module}] = Matches,
+    require(Id =:= Finding orelse not lists:member(<<"vulnerabilities:",App/binary>>,
+            maps:get(<<"unavailable">>,Data,[])),"Partial feed. Use the full finding fingerprint"),
+    require(Id =/= <<>> andalso not lists:any(fun(I) -> maps:get(<<"security">>,I) =:= Id end,Items),
+            "Already tracked or missing identity"),
+    element(2,erm_work_flow:create(S,<<"Review ",Module/binary," security finding">>,
+                                   <<"apps/",App/binary>>,Data,Id,null)).
+
+safe(Text) ->
+    re:replace(iolist_to_binary(Text),<<"[\\x00-\\x08\\x0b-\\x1f\\x7f]">>,<<"?">>,[global,{return,binary}]).
+
+render(#{<<"help">>:=Help}) -> Help;
+render(#{<<"sources">>:=Path,<<"apps">>:=Apps,<<"digest">>:=Hash}) ->
+    ["Offline resolution passed for ",integer_to_binary(map_size(Apps)),
+     " dependencies.\nSources  ",Path,"\nSHA-256  ",Hash];
+render(#{<<"diff">>:=Diff}) -> Diff;
+render(#{<<"repos">>:=Repos}=R) ->
+    Lines = [format_repo(E) || E <- Repos, maps:get(<<"path">>,E) =/= maps:get(<<"trusted">>,R,null)],
+    Start = case R of
+        #{<<"trusted">>:=P} -> [["Trusted ",P]];
+        #{<<"forgotten">>:=P} -> [["Forgot ",P,". Repository and work preserved."]];
+        _ -> []
+    end,
+    lines(Start ++ Lines,"No saved repositories. Run erm work trust in a trusted checkout.");
+render(#{<<"actions">>:=Actions,<<"attention">>:=Alerts}) -> lines(Alerts++Actions,"No outstanding work.");
+render(#{<<"items">>:=Items,<<"findings">>:=Alerts}) ->
+    lines([[label(I),"  ",maps:get(<<"path">>,I)] || I <- Items] ++ [["! ",A] || A <- Alerts],
+          "No matching work.");
+render(#{<<"title">>:=_,<<"path">>:=P}=R) ->
+    Extras = [[K,"  ",format(V)] || K <- [<<"archive">>,<<"excluded">>,<<"changed">>,<<"log">>],
+                                     {ok,V} <- [maps:find(K,R)]],
+    Hints = [V || K <- [<<"hint">>,<<"detail">>,<<"command">>],{ok,V} <- [maps:find(K,R)],
+                  V =/= <<>>,V =/= P,V =/= maps:get(<<"archive">>,R,null)],
+    lines([label(R),P]++Extras++Hints,"");
+render(#{<<"path">>:=P}) -> P;
+render(Result) -> json:format(Result).
+
+format_repo(#{<<"path">>:=P,<<"available">>:=true}) -> P;
+format_repo(#{<<"path">>:=P,<<"reason">>:=R}) -> [P,"  [",R,"]"].
+format(V) when is_binary(V) -> V;
+format(V) -> json:encode(V).
+label(#{<<"title">>:=T,<<"state">>:=State}) -> [T,"  [",State,"]"].
+lines([],Default) -> Default;
+lines(Lines,_) -> lists:join("\n",Lines).

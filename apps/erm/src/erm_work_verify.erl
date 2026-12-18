@@ -1,0 +1,285 @@
+%% Verify the exact Git object under review. No candidate code runs on the host.
+-module(erm_work_verify).
+-export([run/4, main/1]).
+-ifdef(TEST).
+-export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3]).
+-endif.
+-include_lib("kernel/include/file.hrl").
+-import(erm_work_os, [require/2]).
+
+-define(TASKS, 2048).
+-define(WORKER, "erm_work_verify.beam").
+
+run(Repo, Commit, Profile, LogPath) ->
+    require(is_binary(Commit) andalso
+            re:run(Commit, <<"^(?:[0-9a-f]{40}|[0-9a-f]{64})\\z">>, [{capture, none}]) =:= match
+            andalso lists:member(Profile, [<<"check">>, <<"compile">>, <<"eunit">>]),
+            "Expected a full commit ID and check, compile or eunit"),
+    case file:open(LogPath, [write, raw, binary, exclusive]) of
+        {ok, Log} ->
+            try
+                ok = file:change_mode(LogPath, 8#600),
+                ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, "\n"]),
+                verify(Repo, Commit, Profile, Log)
+            catch
+                throw:{work_error, Reason} -> unavailable(Log, Reason);
+                error:{badmatch, {error, Reason}} -> unavailable(Log, file:format_error(Reason));
+                error:Reason -> unavailable(Log, io_lib:format("Verifier failure ~P", [Reason, 4]))
+            after
+                file:close(Log)
+            end;
+        {error, Reason} ->
+            throw({work_error, iolist_to_binary(["Cannot create verification log ", LogPath,
+                                                 " (", file:format_error(Reason), ")"])})
+    end.
+
+unavailable(Log, Reason) ->
+    ok = file:write(Log, ["\nVerification unavailable: ", Reason, "\n"]),
+    throw({work_error, iolist_to_binary(Reason)}).
+
+verify(Repo, Commit, Profile, Log) ->
+    Info = erm_work_git:git(Repo, ["rev-list", "--parents", "-1", Commit]),
+    [First | Parents] = binary:split(Info, <<" ">>, [global]),
+    require(First =:= Commit, "Expected an exact commit object"),
+    Delta = case Parents of [] -> [Commit]; [Parent | _] -> [Parent, Commit] end,
+    {Status, Out} = erm_work_git:run(Repo, ["diff-tree", "-r", "--root", "--check",
+                                           "--no-ext-diff", "--no-textconv" | Delta]),
+    diagnostic(Log, Out),
+    case Status of
+        0 when Profile =:= <<"check">> ->
+            ok = file:write(Log, "Structural check only. No compilation or tests.\n"),
+            true;
+        0 -> build(Repo, Commit, Profile, Log);
+        _ -> false
+    end.
+
+diagnostic(Log, Out) ->
+    Size = min(1 bsl 20, byte_size(Out)),
+    Data = binary:part(Out, 0, Size),
+    ok = file:write(Log, re:replace(Data, <<"[\\x00-\\x08\\x0b-\\x1f\\x7f]">>, <<"?">>,
+                                    [global, {return, binary}])),
+    case Size < byte_size(Out) of
+        true -> file:write(Log, "\n[diagnostics truncated]\n");
+        false -> ok
+    end.
+
+build(Repo, Commit, Profile, Log) ->
+    Deps = erm_work_deps:lookup(Repo, Commit),
+    case Deps of
+        undefined -> ok;
+        _ ->
+            ok = erm_work_deps:validate(Deps),
+            ok = file:write(Log, ["Offline dependencies ", Deps, "\n"])
+    end,
+    lists:foreach(fun(Path) ->
+        require(filelib:is_regular(Path), ["Missing offline build tool ", Path])
+    end, ["/usr/bin/prlimit", "/usr/bin/bwrap", "/usr/bin/escript", "/usr/bin/rebar3"]),
+    Temp = <<"/tmp/erm-verify-", (erm_work_os:key())/binary>>,
+    ok = file:make_dir(Temp),
+    try
+        ok = file:change_mode(Temp, 8#700),
+        Input = filename:join(Temp, <<"input">>),
+        ok = file:make_dir(Input),
+        Beam = filename:join(Temp, <<?WORKER>>),
+        %% Use the already-loaded release module, never the candidate's verifier.
+        {?MODULE, Bytes, _} = code:get_object_code(?MODULE),
+        Expected = ?MODULE:module_info(md5),
+        require(beam_lib:md5(Bytes) =:= {ok, {?MODULE, Expected}},
+                "Workbench verifier changed during startup. Restart with the current release."),
+        ok = file:write_file(Beam, Bytes, [exclusive]),
+        Args = sandbox(Input, Beam, Deps),
+        Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log),
+        require(Probe, "Cannot establish isolated Bubblewrap sandbox"),
+        snapshot(Repo, Commit, Input),
+        execute(Beam, Args ++ ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit],
+                900000, Log)
+    after
+        file:del_dir_r(Temp)
+    end.
+
+%% git archive honours export-ignore and substitution. Materialise unfiltered
+%% blobs with a single cat-file port. Never follow a candidate link while writing.
+snapshot(Repo, Commit, Root) ->
+    Tree = erm_work_git:raw(Repo, ["ls-tree", "-rzl", "--full-tree", Commit]),
+    Rows = binary:split(Tree, <<0>>, [global, trim]),
+    require(length(Rows) =< 100000, "Candidate tree exceeds verification limits"),
+    {Entries, _} = lists:mapfoldl(fun entry/2, 0, Rows),
+    erm_work_git:with_blobs(Repo, fun(Read) ->
+        Links = lists:foldl(fun({Name, Id, Size, Mode}, Acc) ->
+            Data = Read(Id),
+            require(byte_size(Data) =:= Size, "Missing or malformed Git blob"),
+            Path = filename:join(Root, Name),
+            ok = filelib:ensure_dir(Path),
+            case Mode of
+                <<"120000">> ->
+                    require(local_link(Name, Data), "External link in candidate tree"),
+                    [{Path, Data} | Acc];
+                _ ->
+                    ok = file:write_file(Path, Data, [exclusive]),
+                    ok = file:change_mode(Path, case Mode of
+                        <<"100755">> -> 8#700;
+                        _ -> 8#600
+                    end),
+                    Acc
+            end
+        end, [], Entries),
+        lists:foreach(fun({Path, Data}) -> ok = file:make_symlink(Data, Path) end, Links)
+    end).
+
+entry(Row, Total) ->
+    [Meta, Name] = binary:split(Row, <<"\t">>),
+    Parts = binary:split(Name, <<"/">>, [global]),
+    [Mode, Type, Id, Length] = binary:split(Meta, <<" ">>, [global, trim_all]),
+    require(Type =:= <<"blob">> andalso
+            lists:member(Mode, [<<"100644">>, <<"100755">>, <<"120000">>]) andalso
+            hd(Parts) =/= <<"_checkouts">> andalso
+            lists:all(fun(P) ->
+                not lists:member(string:lowercase(P), [<<>>, <<".">>, <<"..">>, <<".git">>])
+            end, Parts), "Unsupported object or path in candidate tree"),
+    Size = binary_to_integer(Length),
+    require(Size >= 0 andalso Total + Size =< 512 bsl 20,
+            "Candidate tree exceeds verification limits"),
+    {{Name, Id, Size, Mode}, Total + Size}.
+
+%% Parent components can only precede all possibly linked components.
+local_link(Name, Link) ->
+    Parts = binary:split(Link, <<"/">>, [global]),
+    {Up, Rest} = lists:splitwith(fun(P) -> P =:= <<"..">> end, Parts),
+    Link =/= <<>> andalso filename:pathtype(Link) =:= relative andalso
+        binary:match(Link, <<0>>) =:= nomatch andalso not lists:member(<<"..">>, Rest)
+        andalso length(Up) < length(binary:split(Name, <<"/">>, [global])).
+
+sandbox(Input, Beam, Deps) ->
+    Binds = lists:append([["--ro-bind-try", "/usr/" ++ D, "/usr/" ++ D]
+                          || D <- ["bin", "lib", "lib64", "libexec", "include", "share"]]),
+    Links = lists:append([["--symlink", "usr/" ++ D, "/" ++ D] || D <- ["bin","lib","lib64"]]),
+    Offline = case Deps of undefined -> []; _ -> ["--ro-bind", Deps, "/dependencies"] end,
+    ["--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+     "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev",
+     "--dir", "/home/builder", "--size", "268435456", "--tmpfs", "/tmp",
+     "--size", "2147483648", "--tmpfs", "/build", "--chdir", "/build",
+     "--ro-bind", Input, "/input", "--ro-bind", Beam, "/" ?WORKER,
+     "--setenv", "HOME", "/home/builder", "--setenv", "USER", "builder",
+     "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+     "--setenv", "REBAR_OFFLINE", "1", "--setenv", "ERM_NATIVE_VOICE", "0",
+     "--setenv", "ERL_FLAGS", "+S 4:4"] ++ Binds ++ Links ++ Offline ++ ["--"].
+
+%% systemd-run starts the process in a transient user scope. Its trusted BEAM
+%% checks actual cgroup membership before starting Bubblewrap. On a headless
+%% host without a user manager the original, more restrictive UID cap applies.
+execute(Beam, Args, Timeout, Log) ->
+    UseScope = case os:getenv("XDG_RUNTIME_DIR") of
+        false -> false;
+        Dir -> lists:any(fun(Name) ->
+                    element(1, file:read_file_info(filename:join(Dir, Name))) =:= ok
+                end, ["systemd/private", "bus"])
+    end,
+    {Exe, Argv} = scoped(UseScope, Beam, Args),
+    Keep = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"],
+    Clear = [{K, false} || {K, _} <- os:env(), not lists:member(K, Keep)],
+    Env = maps:to_list(maps:from_list(Clear ++ [{"PATH", "/usr/bin:/bin"},
+                     {"LANG", "C.UTF-8"}, {"HOME", binary_to_list(filename:dirname(Beam))},
+                     {"ERL_FLAGS", "+S 2:2"}])),
+    ok = file:write(Log, case UseScope of
+        true -> "Checking systemd scope (TasksMax=2048).\n";
+        false -> "No user manager. Enforcing per-user NPROC limit of 2048.\n"
+    end),
+    {Status, Data} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
+                                                timeout => Timeout, max => 8 bsl 20}),
+    diagnostic(Log, Data),
+    Status =:= 0.
+
+scoped(UseScope, Beam, Args) ->
+    {ok, Current} = file:read_file("/proc/self/limits"),
+    Limits = limits(UseScope, Current),
+    case UseScope of
+        true ->
+            {"/usr/bin/systemd-run", ["--user", "--scope", "--quiet", "--property=TasksMax=2048",
+                "--expand-environment=no", "--", "/usr/bin/prlimit"] ++ Limits ++
+                ["--", "/usr/bin/escript", Beam, "scope" | Args]};
+        false -> {"/usr/bin/prlimit", Limits ++ ["--", "/usr/bin/bwrap" | Args]}
+    end.
+
+limits(Scoped, Current) ->
+    Caps = [{"core", "Max core file size", 0}, {"cpu", "Max cpu time", 900},
+            {"fsize", "Max file size", 128 bsl 20}] ++
+           [{"nproc", "Max processes", ?TASKS} || not Scoped],
+    [begin
+        {match, [Soft, Hard]} = re:run(Current, "^" ++ Label ++ "\\s+(\\S+)\\s+(\\S+)",
+                                      [multiline, {capture, [1, 2], binary}]),
+        "--" ++ Option ++ "=" ++ limit(Soft, Cap) ++ ":" ++ limit(Hard, Cap)
+    end || {Option, Label, Cap} <- Caps].
+
+limit(<<"unlimited">>, Cap) -> integer_to_list(Cap);
+limit(N, Cap) -> integer_to_list(min(Cap, binary_to_integer(N))).
+
+%% escript runs this compiled module directly. No script, eval or interpreter
+%% command string is generated from work item arguments.
+main(["scope" | Args]) ->
+    {ok, Group} = file:read_file("/proc/self/cgroup"),
+    case checked_group(Group, "/sys/fs/cgroup", list_to_binary(os:getpid())) of
+        true ->
+            io:put_chars("Verified systemd scope with at most 2048 tasks.\n"),
+            child("/usr/bin/bwrap", Args);
+        false -> io:put_chars("Cannot confirm the systemd task budget.\n"), halt(2)
+    end;
+main(["build", Profile, Commit]) when Profile =:= "compile"; Profile =:= "eunit" ->
+    %% Already isolated. The only writable build location is a fresh tmpfs.
+    timer:apply_after(895000, erlang, halt, [124]),
+    code:del_path("."),
+    copy(<<"/input">>, <<"/build">>, true),
+    case filelib:is_dir("/dependencies") of
+        true -> copy(<<"/dependencies">>, <<"/build/_checkouts">>, false);
+        false -> ok
+    end,
+    %% Compile hooks query HEAD. Never bind the real object store or git config.
+    ok = filelib:ensure_dir("/build/.git/objects/_"),
+    ok = file:make_dir("/build/.git/refs"),
+    case length(Commit) of
+        64 -> ok = file:write_file("/build/.git/config",
+               "[core]\nrepositoryformatversion=1\n[extensions]\nobjectformat=sha256\n");
+        40 -> ok
+    end,
+    ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
+    child("/usr/bin/rebar3", [Profile]).
+
+checked_group(Group, Root, Pid) ->
+    try
+        {match, [Rel]} = re:run(Group, "^0::/((?:[a-zA-Z0-9_.@:-]+/)*[a-zA-Z0-9_.@:-]+[.]scope)\\n?\\z",
+                                [{capture, [1], binary}]),
+        true = lists:all(fun(P) -> P =/= <<".">> andalso P =/= <<"..">> end, filename:split(Rel)),
+        Dir = filename:join(Root, Rel),
+        {ok, Limit} = file:read_file(filename:join(Dir, "pids.max")),
+        {ok, Members} = file:read_file(filename:join(Dir, "cgroup.procs")),
+        N = binary_to_integer(string:trim(Limit)),
+        N > 0 andalso N =< ?TASKS andalso lists:member(Pid, binary:split(Members, <<"\n">>, [global]))
+    catch
+        error:_ -> false
+    end.
+
+copy(Source, Dest, Links) ->
+    {ok, Info} = file:read_link_info(Source),
+    case Info#file_info.type of
+        directory ->
+            ok = filelib:ensure_path(Dest),
+            {ok, Names} = file:list_dir_all(Source),
+            lists:foreach(fun(Name) -> copy(filename:join(Source, Name), filename:join(Dest, Name), Links) end,
+                          Names);
+        regular ->
+            {ok, _} = file:copy(Source, Dest),
+            ok = file:change_mode(Dest, Info#file_info.mode band 8#777);
+        symlink when Links ->
+            {ok, Target} = file:read_link_all(Source),
+            ok = file:make_symlink(Target, Dest)
+    end.
+
+child(Executable, Args) ->
+    Port = open_port({spawn_executable, Executable}, [binary, exit_status, stderr_to_stdout, {args, Args}]),
+    io:setopts(standard_io, [binary, {encoding, latin1}]),
+    forward(Port).
+
+forward(Port) ->
+    receive
+        {Port, {data, Data}} -> ok = file:write(standard_io, Data), forward(Port);
+        {Port, {exit_status, Status}} -> halt(Status)
+    end.

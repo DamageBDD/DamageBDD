@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Workbench
+Comment=Recall development work, inspect the patch inbox and start a Git worktree
+Exec=erm workbench
+TryExec=erm
+Icon=applications-development
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=Git;Worktree;Patch;ECAI;DamageBDD;
+StartupWMClass=erm_workbench

@@ -1,139 +1,143 @@
-#!/bin/sh
-# Small local entrypoint. The Erlang CLI owns the fixed app catalog and talks
-# to the existing desktop service; opening an app never starts another desktop.
-set -eu
+#!/usr/bin/env -S -uESCRIPT_EMULATOR -uERL_ROOTDIR -uERL_FLAGS -uERL_AFLAGS -uERL_ZFLAGS -uERL_LIBS -uERL_INETRC -uERL_OTP25_FLAGS -uERL_OTP26_FLAGS -uERL_OTP27_FLAGS -uERL_OTP28_FLAGS -uERL_OTP29_FLAGS -uERL_OTP30_FLAGS ERM_PATH=${PATH} escript
+%%! +S 2:2 -noinput -start_epmd false
+%% The host escript locates this release. Its clean, bundled ERTS runs the CLI.
+%% Keep user data in argument vectors, after -extra for the Erlang client.
 
-# Resolve the release through package symlinks, retaining the invoked alias.
-invoked=${0##*/}
-usage() {
-    cat <<'EOF'
-Usage: erm [command]
-       erm <app>
-       erm open <app>
+main(Args) ->
+    Self = escript:script_name(),
+    Path = os:getenv("ERM_PATH", os:getenv("PATH", "")),
+    true = os:putenv("PATH", Path),
+    true = os:putenv("ERM_USER_DESKTOP_PATH", Path),
+    lists:foreach(fun({K, _}) ->
+        case re:run(K, "^ERL_OTP[0-9]+_FLAGS$", [{capture, none}]) of
+            match -> os:unsetenv(K);
+            nomatch -> ok
+        end
+    end, os:env()),
+    lists:foreach(fun os:unsetenv/1, ["ERM_PATH", "ERL_FLAGS", "ERL_AFLAGS",
+        "ERL_ZFLAGS", "ERL_LIBS", "ERL_EPMD_ADDRESS", "ERL_EPMD_PORT", "ERL_INETRC",
+        "ERL_ROOTDIR", "BINDIR", "ROOTDIR", "EMU", "PROGNAME"]),
+    case {filename:basename(Self), Args} of
+        {_, [Help]} when Help =:= "help"; Help =:= "-h"; Help =:= "--help" -> usage();
+        {"erm-shell", _} -> dispatch(Self, ["shell" | Args]);
+        {_, []} -> usage();
+        _ -> dispatch(Self, Args)
+    end.
 
-Commands:
-  apps                  List available ERM apps
-  open <app>            Open an app in the running desktop service
-  locate status         Show the Locate watcher and rescan schedule
-  locate reload         Reload Locate settings in the running desktop
-  shell [--reconnect]   Attach to the service's Erlang console
-  start                 Start ERM in the current graphical session
-  status                Show the user service status
-  stop                  Stop the user service
-  logs                  Show recent console logs
-  check                 Check the desktop release and session
-  credentials           Configure credentials
-  help                  Show this help
+usage() ->
+    io:put_chars("Usage: erm [command]\n"
+        "       erm <app>\n"
+        "       erm open <app>\n\n"
+        "Commands:\n"
+        "  work [command]        Manage Git work items (erm work --help)\n"
+        "  workbench             Open the Workbench dashboard\n"
+        "  apps                  List available ERM apps\n"
+        "  open <app>            Open an app in the running desktop service\n"
+        "  locate status         Show the Locate watcher and rescan schedule\n"
+        "  locate reload         Reload Locate settings in the running desktop\n"
+        "  shell [--reconnect]   Attach to the service's Erlang console\n"
+        "  start                 Start ERM in the current graphical session\n"
+        "  status                Show the user service status\n"
+        "  stop                  Stop the user service\n"
+        "  logs                  Show recent console logs\n"
+        "  check                 Check the desktop release and session\n"
+        "  credentials           Configure credentials\n"
+        "  help                  Show this help\n\n"
+        "erm-shell [--reconnect] is an alias for erm shell.\n").
 
-erm-shell [--reconnect] is an alias for erm shell.
-EOF
-}
-if [ "$invoked" = erm-shell ]; then
-    case "${1-}" in help|-h|--help) ;; *) set -- shell "$@" ;; esac
-fi
-[ "$#" -gt 0 ] || set -- help
-action=$1
-case "$action" in
-    help|-h|--help)
-        [ "$#" -eq 1 ] || { usage >&2; exit 64; }
-        usage; exit 0 ;;
-    shell)
-        case "$#:${2-}" in
-            1:|2:--reconnect) ;;
-            *) usage >&2; exit 64 ;;
-        esac ;;
-    apps|start|status|stop|logs|check|credentials)
-        [ "$#" -eq 1 ] || { usage >&2; exit 64; } ;;
-    open)
-        [ "$#" -eq 2 ] && [ -n "$2" ] || { usage >&2; exit 64; } ;;
-    locate)
-        case "$#:${2-}" in
-            1:) set -- open locate; action=open ;;
-            2:status|2:reload) ;;
-            *) usage >&2; exit 64 ;;
-        esac ;;
-    *)
-        [ "$#" -eq 1 ] && [ -n "$action" ] || { usage >&2; exit 64; }
-        set -- open "$action"
-        action=open ;;
-esac
+dispatch(_, ["status"]) -> halt(service(["--no-pager", "status"]));
+dispatch(_, ["stop"]) -> halt(service(["stop"]));
+dispatch(Self, Args) ->
+    Action = action(Args),
+    Root = filename:dirname(filename:dirname(resolve(filename:absname(Self), 32))),
+    {Erts, Vsn} = metadata(Root),
+    Release = filename:join([Root, "releases", Vsn]),
+    Bin = filename:join([Root, "erts-" ++ Erts, "bin"]),
+    Runtime = filename:join(Bin, "erlexec"),
+    filelib:is_regular(filename:join(Release, "start.boot")) andalso executable(Runtime)
+        orelse fail(66, "Incomplete ERM userspace release. The bundled ERTS and release boot are required."),
+    case Action of
+        helper ->
+            Helper = filename:join([Root, "bin", "erm-user"]),
+            executable(Helper) orelse fail(66, "The same-release erm-user helper is missing."),
+            halt(child(Helper, Args));
+        start ->
+            Session = filename:join([Root, "bin", "erm-session"]),
+            executable(Session) orelse fail(66, "The same-release erm-session helper is missing."),
+            service_tools(),
+            case child(Session, ["start"]) of
+                0 -> ok;
+                Code -> fail(Code, "ERM session startup failed. Run erm check for details.")
+            end,
+            case service(["is-active", "--quiet"]) of
+                0 -> io:put_chars("ERM user service is running.\n");
+                _ -> fail(69, "ERM is not running. Start it from an authenticated graphical session and run erm check.")
+            end;
+        {Module, Plain} ->
+            Boot = filename:join(Release, "desktop_clean"),
+            filelib:is_regular(Boot ++ ".boot")
+                orelse fail(66, "The ERM desktop_clean boot is missing. Rebuild or reinstall this release."),
+            Lib = filename:join(Root, "lib"),
+            Ebin = filelib:wildcard("*/ebin", Lib),
+            lists:foreach(fun({K,V}) -> true = os:putenv(K,V) end,
+                [{"ROOTDIR",Root},{"BINDIR",Bin},{"EMU","beam"},{"PROGNAME","erl"}]),
+            halt(child(Runtime, ["+S", "2:2", "-boot", Boot,
+                "-boot_var", "ERTS_LIB_DIR", Lib, "-boot_var", "SYSTEM_LIB_DIR", Lib,
+                "-mode", "interactive", "-pa"] ++ [filename:join(Lib, E) || E <- Ebin] ++
+                ["-noshell", "-noinput", "-start_epmd", "false", "-run", Module, "main", "-extra" | Plain]))
+    end.
 
-# Never inherit administrator/Damage VM startup arguments into a CLI VM or
-# into the same-release helper. No expression, cookie or node name is accepted.
-unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_EPMD_ADDRESS ERL_EPMD_PORT ERL_INETRC
-# erlexec also accepts ERL_OTP<number>_FLAGS for its OTP major version.
-# Enumerate validated names only; never evaluate or print environment values.
-erm_version_flags=$(env | sed -n 's/^\(ERL_OTP[0-9][0-9]*_FLAGS\)=.*/\1/p')
-for erm_flag in $erm_version_flags; do unset "$erm_flag"; done
+action(["shell", "--reconnect"]) -> helper;
+action([C]) when C =:= "shell"; C =:= "logs"; C =:= "check"; C =:= "credentials" -> helper;
+action(["start"]) -> start;
+action(["work" | Args]) -> {"erm_work", Args};
+action(["apps"]) -> {"erm_cli", ["apps"]};
+action(["locate", C]) when C =:= "status"; C =:= "reload" -> {"erm_cli", ["locate", C]};
+action(["open", Name]) when Name =/= "" -> {"erm_cli", ["open", Name]};
+action([Name]) when Name =/= "open", Name =/= "" -> {"erm_cli", ["open", Name]};
+action(_) -> fail(64, "Invalid arguments. Run erm help.").
 
-need_service_tools() {
-    command -v timeout >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1 || {
-        echo 'ERM service control requires timeout and systemctl.' >&2
-        exit 69
-    }
-}
-case "$action" in
-    status)
-        need_service_tools
-        exec timeout -k 2s 15s systemctl --user --no-pager status erm-user.service ;;
-    stop)
-        need_service_tools
-        exec timeout -k 2s 15s systemctl --user stop erm-user.service ;;
-esac
+resolve(_, 0) -> fail(66, "Too many links in the ERM launcher path.");
+resolve(Path, N) ->
+    case file:read_link(Path) of
+        {ok, Next} -> resolve(filename:absname(Next, filename:dirname(Path)), N - 1);
+        {error, einval} -> Path;
+        _ -> fail(66, "Cannot resolve the ERM launcher.")
+    end.
 
-script=$(readlink -f -- "$0") || {
-    echo 'Cannot resolve the ERM launcher.' >&2; exit 66;
-}
-root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
-metadata="$root/releases/start_erl.data"
-[ -r "$metadata" ] || { echo 'Missing releases/start_erl.data in the ERM release.' >&2; exit 66; }
-erts= vsn= rest=
-# relx may omit the final newline. Each value must be a single safe path
-# component; in particular ".", ".." and separators cannot leave the release.
-IFS=' ' read -r erts vsn rest < "$metadata" || true
-for component in "$erts" "$vsn"; do
-    case "$component" in
-        ''|.|..|*[!A-Za-z0-9._+-]*)
-            echo 'Invalid releases/start_erl.data in the ERM release.' >&2; exit 65 ;;
-    esac
-done
-[ -z "$rest" ] || { echo 'Invalid releases/start_erl.data in the ERM release.' >&2; exit 65; }
-rel="$root/releases/$vsn"
-BINDIR="$root/erts-$erts/bin"
-[ -f "$rel/start.boot" ] && [ -x "$BINDIR/erlexec" ] || {
-    echo 'Incomplete ERM userspace release: bundled ERTS and release boot are required.' >&2
-    exit 66
-}
-case "$action" in
-    shell|logs|check|credentials)
-        [ -x "$root/bin/erm-user" ] || { echo 'The same-release erm-user helper is missing.' >&2; exit 66; }
-        exec "$root/bin/erm-user" "$@" ;;
-    start)
-        [ -x "$root/bin/erm-session" ] || { echo 'The same-release erm-session helper is missing.' >&2; exit 66; }
-        need_service_tools
-        if "$root/bin/erm-session" start; then :; else
-            result=$?
-            echo 'ERM session startup failed; run erm check for details.' >&2
-            exit "$result"
-        fi
-        if timeout -k 2s 15s systemctl --user is-active --quiet erm-user.service; then
-            echo 'ERM user service is running.'
-            exit 0
-        fi
-        echo 'ERM is not running. Start it from an authenticated graphical session; run erm check for details.' >&2
-        exit 69 ;;
-esac
+metadata(Root) ->
+    case file:read_file(filename:join([Root, "releases", "start_erl.data"])) of
+        {ok, Data} ->
+            Fields = string:lexemes(binary_to_list(Data), " \r\n\t"),
+            Valid = fun(S) ->
+                S =/= "." andalso S =/= ".." andalso
+                re:run(S, "^[A-Za-z0-9._+-]+$", [{capture,none}]) =:= match
+            end,
+            case length(Fields) =:= 2 andalso lists:all(Valid, Fields) of
+                true -> list_to_tuple(Fields);
+                false -> fail(65, "Invalid releases/start_erl.data in the ERM release.")
+            end;
+        _ -> fail(66, "Missing releases/start_erl.data in the ERM release.")
+    end.
 
-[ -f "$rel/desktop_clean.boot" ] || {
-    echo 'The ERM desktop_clean boot is missing; rebuild or reinstall this release.' >&2
-    exit 66
-}
-ERM_USER_DESKTOP_PATH=${PATH-}
-ROOTDIR=$root
-EMU=beam
-PROGNAME=erl
-export ERM_USER_DESKTOP_PATH ROOTDIR BINDIR EMU PROGNAME
-exec "$BINDIR/erlexec" -boot "$rel/desktop_clean" \
-    -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
-    -mode interactive -pa "$root"/lib/*/ebin -noshell -noinput \
-    -start_epmd false -run erm_cli main -extra "$@"
+%% All release paths are absolute. No development headers are needed.
+executable(File) -> os:find_executable(File) =/= false.
+
+service_tools() ->
+    case {os:find_executable("timeout"), os:find_executable("systemctl")} of
+        {Timeout, Cmd} when is_list(Timeout), is_list(Cmd) -> Timeout;
+        _ -> fail(69, "ERM service control requires timeout and systemctl.")
+    end.
+
+service(Action) ->
+    child(service_tools(), ["-k", "2s", "15s", "systemctl", "--user"] ++ Action ++ ["erm-user.service"]).
+
+%% nouse_stdio preserves the caller's terminal for interactive console commands.
+child(Exe, Args) ->
+    try open_port({spawn_executable, Exe}, [exit_status, nouse_stdio, {args, Args}]) of
+        Port -> receive {Port, {exit_status, Code}} -> Code end
+    catch error:_ -> fail(66, "Cannot launch the selected ERM command.") end.
+
+fail(Code, Text) ->
+    io:format(standard_error, "~ts~n", [Text]),
+    halt(Code).
