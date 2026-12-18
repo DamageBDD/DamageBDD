@@ -1,85 +1,89 @@
-/* Scope every rule to Gym. The GTK renderer is shared with the ERM desktop. */
-.erm_gym {background:#f3f5f1;color:#182e2a;font-family:Inter,"Noto Sans",sans-serif;font-size:15px;}
-.erm_gym .header {background:#fff;padding:13px 29px;border-bottom:1px solid #dde4dd;}
-.erm_gym .logo {background:#163f34;border-radius:11px;padding:10px 5px;}
-.erm_gym .bar {background:#d3ff81;border-radius:2px;}
-.erm_gym .brand {font-size:22px;font-weight:800;letter-spacing:-0.85px;margin:0 22px 0 3px;}
+/* ERM appearance template. Keep all selectors local to Gym. */
+.erm_gym {background:{{bg}};color:{{text}};font-family:{{font}};font-size:{{15px}};}
+.erm_gym label,.erm_gym button label,.erm_gym entry text {color:inherit;}
+.erm_gym scrolledwindow,.erm_gym viewport {background:transparent;}
+.erm_gym .header {background:{{surface}};padding:13px 29px;border-bottom:1px solid {{border}};}
+.erm_gym .logo {background:{{hero}};border-radius:11px;padding:10px 5px;}
+.erm_gym .bar {background:{{hero_accent}};border-radius:2px;}
+.erm_gym .brand {font-size:{{22px}};font-weight:800;letter-spacing:-0.85px;margin:0 22px 0 3px;}
 .erm_gym .page {padding:24px 30px 29px;}
-.erm_gym .title {font-size:32px;font-weight:800;letter-spacing:-1.3px;}
-.erm_gym .section,.erm_gym .guide_title {font-size:20px;font-weight:760;letter-spacing:-0.55px;}
+.erm_gym .title {font-size:{{32px}};font-weight:800;letter-spacing:-1.3px;}
+.erm_gym .section,.erm_gym .guide_title {font-size:{{20px}};font-weight:800;letter-spacing:-0.55px;}
 .erm_gym .guide_title {padding:20px;}
-.erm_gym .micro {font-weight:750;font-size:11px;color:#52675f;letter-spacing:0.75px;}
-.erm_gym .small {font-size:14px;font-weight:680;}
-.erm_gym .muted {font-size:13px;color:#52665e;}
-.erm_gym .body {font-size:15px;color:#394f46;}
-.erm_gym .movement {font-size:15px;font-weight:650;}
-.erm_gym .index,.erm_gym .time,.erm_gym .rest_time {font-weight:650;font-feature-settings:"tnum";}
-.erm_gym .index {font-size:13px;color:#6a7f75;}
-.erm_gym .time {font-size:17px;margin:0 10px;}
-.erm_gym .data {font-size:15px;color:#32483f;font-feature-settings:"tnum";}
-.erm_gym .good,.erm_gym .score {color:#17614d;font-weight:750;}
-.erm_gym .notice {background:#fff0cc;color:#673b0a;padding:10px 30px;}
-.erm_gym .warn {color:#9a4e0c;font-size:14px;font-weight:600;}
-.erm_gym .card,.erm_gym .side {background:#fff;border-radius:18px;border:1px solid #dce3dc;}
+.erm_gym .micro {font-weight:700;font-size:{{11px}};color:{{muted}};letter-spacing:0.75px;}
+.erm_gym .small {font-size:{{14px}};font-weight:700;}
+.erm_gym .muted {font-size:{{13px}};color:{{muted}};}
+.erm_gym .body {font-size:{{15px}};color:{{text}};}
+.erm_gym .movement {font-size:{{15px}};font-weight:600;}
+.erm_gym .index,.erm_gym .time,.erm_gym .rest_time {font-weight:600;font-feature-settings:"tnum";}
+.erm_gym .index {font-size:{{13px}};color:{{muted}};}
+.erm_gym .time {font-size:{{17px}};margin:0 10px;}
+.erm_gym .data {font-size:{{15px}};color:{{text}};font-feature-settings:"tnum";}
+.erm_gym .good,.erm_gym .score {color:{{good}};font-weight:700;}
+.erm_gym .notice {background:{{warning_tint}};color:{{warning}};padding:10px 30px;}
+.erm_gym .warn {color:{{warning}};font-size:{{14px}};font-weight:600;}
+.erm_gym .card,.erm_gym .side {background:{{card}};border-radius:18px;border:1px solid {{border}};}
 .erm_gym .pad {padding:19px 22px;}
-.erm_gym .tablehead {padding:16px 14px 14px;background:#e8ede7;border-radius:17px 17px 0 0;}
-.erm_gym .tr {padding:12px 14px;min-height:27px;border-top:1px solid #e6ebe5;}
+.erm_gym .tablehead {padding:16px 14px 14px;background:{{card_alt}};border-radius:17px 17px 0 0;}
+.erm_gym .tr {padding:12px 14px;min-height:27px;border-top:1px solid {{border}};}
 .erm_gym .hero,.erm_gym .target,.erm_gym .strip {
-  background-color:#143e34;color:#fff;border-radius:17px;padding:22px 26px;
+  background-color:{{hero}};color:{{hero_text}};border-radius:17px;padding:22px 26px;
   background-image:radial-gradient(circle at 101% 15%,
-    #143e34 0px,#143e34 18px,#628857 19px,#628857 21px,#143e34 22px,#143e34 32px,
-    #81a45f 33px,#81a45f 34px,#143e34 35px,#143e34 45px,#b3da72 46px,#b3da72 47px,
-    #143e34 48px,#143e34 58px,#caf988 59px,#caf988 62px,#143e34 63px,#143e34 73px,
-    #9aba64 74px,#9aba64 75px,#143e34 76px,#143e34 86px,#688f52 87px,#688f52 88px,
-    #143e34 89px,#143e34 99px,#507956 100px,#507956 101px,#143e34 102px,#143e34 112px,
-    #3c694d 113px,#3c694d 114px,#143e34 115px,#143e34 125px,#345c49 126px,#345c49 127px,
-    #143e34 128px);}
+    {{hero}} 0px,{{hero}} 18px,{{hero_alt}} 19px,{{hero_alt}} 21px,{{hero}} 22px,{{hero}} 32px,
+    {{hero_alt}} 33px,{{hero_alt}} 34px,{{hero}} 35px,{{hero}} 45px,{{hero_alt}} 46px,{{hero_alt}} 47px,
+    {{hero}} 48px,{{hero}} 58px,{{hero_alt}} 59px,{{hero_alt}} 62px,{{hero}} 63px,{{hero}} 73px,
+    {{hero_alt}} 74px,{{hero_alt}} 75px,{{hero}} 76px,{{hero}} 86px,{{hero_alt}} 87px,{{hero_alt}} 88px,
+    {{hero}} 89px,{{hero}} 99px,{{hero_alt}} 100px,{{hero_alt}} 101px,{{hero}} 102px,{{hero}} 112px,
+    {{hero_alt}} 113px,{{hero_alt}} 114px,{{hero}} 115px,{{hero}} 125px,{{hero_alt}} 126px,{{hero_alt}} 127px,
+    {{hero}} 128px);}
 .erm_gym .hero {border-radius:17px 17px 0 0;padding:23px 22px 25px;}
-.erm_gym .over {font-size:11px;font-weight:780;color:#cefb88;letter-spacing:1.55px;}
-.erm_gym .big {font-size:45px;font-weight:800;letter-spacing:-1.8px;}
-.erm_gym .ivory {font-size:15px;font-weight:600;color:#f4f9ed;}
+.erm_gym .over {font-size:{{11px}};font-weight:800;color:{{hero_accent}};letter-spacing:1.55px;}
+.erm_gym .big {font-size:{{45px}};font-weight:800;letter-spacing:-1.8px;}
+.erm_gym .ivory {font-size:{{15px}};font-weight:600;color:{{hero_text}};}
 .erm_gym .options {padding:22px;}
-.erm_gym .seg {background:#edf1ec;border-radius:13px;padding:4px;}
+.erm_gym .seg {background:{{card_alt}};border-radius:13px;padding:4px;}
 .erm_gym button {background:none;box-shadow:none;text-shadow:none;border-radius:10px;min-height:36px;
-  min-width:20px;border:1px solid transparent;color:#41574e;font-weight:650;font-size:14px;padding:2px 13px;}
-.erm_gym button.line,.erm_gym button.preset {background:#fff;border-color:#d5e0d7;color:#243f33;}
-.erm_gym button:hover,.erm_gym button.line:hover,.erm_gym button.preset:hover {background:#e9efe6;color:#113d2e;}
-.erm_gym button.preset {padding:2px 6px;font-size:13px;}
+  min-width:20px;border:1px solid transparent;color:{{text}};font-weight:600;font-size:{{14px}};padding:2px 13px;}
+.erm_gym button.line,.erm_gym button.preset {background:{{surface}};border-color:{{border}};color:{{text}};}
+.erm_gym button:hover,.erm_gym button.line:hover,.erm_gym button.preset:hover {background:{{hover}};color:{{text}};}
+.erm_gym button:active {background:{{active}};color:{{text}};}
+.erm_gym button.preset {padding:2px 6px;font-size:{{13px}};}
 .erm_gym button.choice {padding:2px 10px;}
-.erm_gym button.tab.picked,.erm_gym .badge {background:#dff0e4;color:#135238;}
-.erm_gym button.chosen,.erm_gym button.primary,.erm_gym button.cta {background:#174d3c;border-color:#174d3c;color:white;}
-.erm_gym button.cta {min-height:46px;padding:3px 23px;font-size:16px;font-weight:720;border-radius:12px;}
-.erm_gym button.chosen:hover,.erm_gym button.primary:hover,.erm_gym button.cta:hover {background:#20694d;}
-.erm_gym button.quiet {color:#205e48;padding:0 9px;}
-.erm_gym button.danger {color:#9e4131;}
-.erm_gym button.danger:hover {background:#fbe8df;}
-.erm_gym button:focus-visible,.erm_gym entry:focus-within {outline:2px solid #608e1d;outline-offset:2px;}
-.erm_gym button:active {background:#bcdabf;}
-.erm_gym entry {background:#fbfcfa;color:#142c21;font-size:16px;font-weight:550;min-height:46px;
-  border:1px solid #cfd9d0;box-shadow:none;border-radius:10px;padding:0 12px;}
-.erm_gym entry placeholder {font-size:14px;font-weight:400;color:#697970;}
+.erm_gym button.tab.picked,.erm_gym .badge {background:{{tint}};color:{{accent_text}};}
+.erm_gym button.chosen,.erm_gym button.primary,.erm_gym button.cta {background:{{accent}};border-color:{{accent}};color:{{on_accent}};}
+.erm_gym button.cta {min-height:46px;padding:3px 23px;font-size:{{16px}};font-weight:700;border-radius:12px;}
+.erm_gym button.chosen:hover,.erm_gym button.primary:hover,.erm_gym button.cta:hover {background:{{accent_hover}};border-color:{{accent_hover}};color:{{on_accent}};}
+.erm_gym button.quiet {color:{{accent_text}};padding:0 9px;}
+.erm_gym button.danger {color:{{danger}};}
+.erm_gym button.danger:hover {background:{{danger_tint}};color:{{danger}};}
+.erm_gym button:focus-visible,.erm_gym entry:focus-within {outline:2px solid {{focus}};outline-offset:2px;}
+.erm_gym button:disabled {background:{{card_alt}};color:{{muted}};border-color:{{border}};}
+.erm_gym entry {background:{{input}};caret-color:{{accent_text}};color:{{text}};font-size:{{16px}};font-weight:500;min-height:46px;
+  border:1px solid {{border}};box-shadow:none;border-radius:10px;padding:0 12px;}
+.erm_gym entry placeholder {font-size:{{14px}};font-weight:400;color:{{muted}};}
+.erm_gym entry selection {background:{{accent}};color:{{on_accent}};}
 .erm_gym flowboxchild {padding:0;border:none;background:none;}
-.erm_gym .badge {font-weight:700;font-size:13px;padding:7px 11px;border-radius:9px;margin-right:6px;}
+.erm_gym .badge {font-weight:700;font-size:{{13px}};padding:7px 11px;border-radius:9px;margin-right:6px;}
 .erm_gym .queue {padding:21px 15px 15px;}
 .erm_gym .progress {margin:10px 0 14px;}
 .erm_gym .progress box {border-radius:3px;}
-.erm_gym .empty {background:#e1e7e2;}
-.erm_gym .filled {background:#1c6d4d;}
-.erm_gym .missed {background:#e7ab5c;}
-.erm_gym .current {background:#add34c;}
-.erm_gym button.item {min-height:41px;padding:2px 12px;font-size:14px;}
-.erm_gym button.item.selected {background:#e6f6cf;color:#143d24;}
-.erm_gym .target {background-image:linear-gradient(115deg,#10362f,#1a5140);padding:19px 25px;}
-.erm_gym .target .warn {color:#ffda9e;}
-.erm_gym .lift {color:white;font-size:33px;font-weight:780;letter-spacing:-1px;}
-.erm_gym .metrics {padding:13px 0 4px;border-top:1px solid #467261;}
-.erm_gym .metric_label {color:#c2dacc;font-size:11px;letter-spacing:1.1px;font-weight:700;}
-.erm_gym .value {color:#d3ff8a;font-size:25px;font-weight:760;letter-spacing:-0.5px;}
-.erm_gym .hint {font-size:13px;color:#e4f2e8;}
-.erm_gym .rest {padding:4px 15px;background:#e1ebdc;border-radius:12px;}
-.erm_gym .rest_time {font-size:16px;color:#1b4937;}
+.erm_gym .empty {background:{{border}};}
+.erm_gym .filled {background:{{good}};}
+.erm_gym .missed {background:{{warning}};}
+.erm_gym .current {background:{{info}};}
+.erm_gym button.item {min-height:41px;padding:2px 12px;font-size:{{14px}};}
+.erm_gym button.item.selected {background:{{tint}};color:{{accent_text}};}
+.erm_gym .target {background-image:linear-gradient(115deg,{{hero}},{{hero_alt}});padding:19px 25px;}
+.erm_gym .target .warn {color:{{warning}};background:{{warning_tint}};border-radius:7px;padding:5px 8px;}
+.erm_gym .lift {color:{{hero_text}};font-size:{{33px}};font-weight:800;letter-spacing:-1px;}
+.erm_gym .metrics {padding:13px 0 4px;border-top:1px solid {{hero_muted}};}
+.erm_gym .metric_label {color:{{hero_muted}};font-size:{{11px}};letter-spacing:1.1px;font-weight:700;}
+.erm_gym .value {color:{{hero_accent}};font-size:{{25px}};font-weight:800;letter-spacing:-0.5px;}
+.erm_gym .hint {font-size:{{13px}};color:{{hero_muted}};}
+.erm_gym .rest {padding:4px 15px;background:{{tint}};border-radius:12px;}
+.erm_gym .rest_time {font-size:{{16px}};color:{{accent_text}};}
 .erm_gym .strip {padding:19px 22px;}
-.erm_gym button.effort {min-width:34px;min-height:34px;background:#eff4eb;border-color:transparent;}
-.erm_gym button.effort:hover {background:#d7e9cc;}
-.erm_gym .instruction {background:#e3ede4;color:#224f40;border-radius:10px;padding:11px 14px;font-size:14px;}
-.erm_gym button.step {font-size:17px;min-width:24px;padding:0 4px;}
+.erm_gym button.effort {min-width:34px;min-height:34px;background:{{card_alt}};border-color:{{border}};}
+.erm_gym button.effort:hover {background:{{hover}};color:{{text}};}
+.erm_gym .instruction {background:{{tint}};color:{{text}};border-radius:10px;padding:11px 14px;font-size:{{14px}};}
+.erm_gym button.step {font-size:{{17px}};min-width:24px;padding:0 4px;}

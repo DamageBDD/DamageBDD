@@ -1,10 +1,11 @@
 window.erm_portal {
-  background: #11181e;
-  color: #edf3f6;
+  background: {{bg}};
+  color: {{text}};
   font-family: "Inter", "Noto Sans", sans-serif;
   font-size: 14px;
 }
-.erm_portal .ep_sheet { border: 1px solid #3b4954; padding: 17px 20px 15px; }
+.erm_portal .ep_sheet { border: 1px solid {{border}}; padding: 17px 20px 15px; }
+.erm_portal label { color: inherit; }
 .erm_portal button {
   background: transparent;
   color: inherit;
@@ -16,70 +17,71 @@ window.erm_portal {
   min-height: 0;
   padding: 0;
 }
-.erm_portal button:focus-visible { outline: 2px solid #75d6bc; outline-offset: -2px; }
+.erm_portal button:focus-visible { outline: 2px solid {{focus}}; outline-offset: -2px; }
 .erm_portal .ep_top { margin: 0 1px 13px; }
 .erm_portal .ep_brand {
-  background: #1b3b39; color: #83e8c9;
+  background: {{tint}}; color: {{accent_text}};
   font-size: 11px; font-weight: 800; letter-spacing: 1px;
   border-radius: 6px; padding: 5px 9px;
 }
-.erm_portal .ep_title { font-weight: 650; font-size: 18px; margin-left: 12px; }
-.erm_portal .ep_source { font-size: 12px; color: #9badbc; }
+.erm_portal .ep_title { font-weight: 700; font-size: 18px; margin-left: 12px; }
+.erm_portal .ep_source { font-size: 12px; color: {{muted}}; }
 .erm_portal .ep_nav { margin-bottom: 9px; }
 .erm_portal .ep_tool {
-  min-height: 32px; min-width: 34px; color: #b5c9d6;
-  background: #1d2730; margin-right: 4px;
+  min-height: 32px; min-width: 34px; color: {{text}};
+  background: {{card_alt}}; margin-right: 4px;
 }
-.erm_portal .ep_path { font-weight: 600; padding: 0 12px; color: #dbe7ef; }
+.erm_portal .ep_path { font-weight: 600; padding: 0 12px; color: {{text}}; }
 .erm_portal .ep_tool:hover, .erm_portal .ep_path:hover, .erm_portal .ep_option:hover,
-.erm_portal .ep_key:hover, .erm_portal .ep_cancel:hover { background: #2b3946; }
-.erm_portal .ep_active { background: #21433e; color: #94ebce; }
+.erm_portal .ep_key:hover, .erm_portal .ep_cancel:hover { background: {{hover}}; }
+.erm_portal .ep_active { background: {{tint}}; color: {{accent_text}}; }
 .erm_portal .ep_search {
-  border: 1px solid #42525f; background: #1b262f;
+  border: 1px solid {{border}}; background: {{input}};
   border-radius: 10px; padding: 0 12px;
 }
-.erm_portal .ep_search:focus-within { border-color: #6bcdb1; }
-.erm_portal .ep_glass, .erm_portal .ep_caption { margin-right: 11px; color: #87e2c5; }
+.erm_portal .ep_search:focus-within { border-color: {{focus}}; }
+.erm_portal .ep_glass, .erm_portal .ep_caption { margin-right: 11px; color: {{accent_text}}; }
 .erm_portal .ep_filename { margin-bottom: 6px; }
-.erm_portal .ep_targets { color: #a6e6d2; margin: 7px 0 14px; }
+.erm_portal .ep_targets { color: {{accent_text}}; margin: 7px 0 14px; }
 .erm_portal entry.ep_input {
   min-height: 42px; padding: 0; font-size: 15px;
-  color: #f1f7ff; caret-color: #82e7c4;
+  color: {{text}}; caret-color: {{accent_text}};
   background: transparent; border: none; outline: none; box-shadow: none;
 }
-.erm_portal .ep_input placeholder { color: #9cabb9; }
+.erm_portal .ep_input placeholder { color: {{muted}}; }
 .erm_portal .ep_key {
-  border: 1px solid #415260; border-radius: 5px; font-size: 11px;
-  padding: 1px 7px; margin: 9px 0; color: #bac9d2;
+  border: 1px solid {{border}}; border-radius: 5px; font-size: 11px;
+  padding: 1px 7px; margin: 9px 0; color: {{text}};
 }
 .erm_portal .ep_options { margin-top: 9px; }
-.erm_portal .ep_option { margin-right: 7px; background: #202c35; padding: 6px 12px; }
+.erm_portal .ep_option { margin-right: 7px; background: {{card_alt}}; padding: 6px 12px; }
 .erm_portal .ep_list { margin: 8px 0 0; }
 .erm_portal .ep_row {
   min-height: 42px; margin: 2px 0;
-  border-radius: 8px; border-left: 3px solid transparent; color: #e0e7ee;
+  border-radius: 8px; border-left: 3px solid transparent; color: {{text}};
 }
-.erm_portal .ep_row:hover { background: #232f39; }
-.erm_portal .ep_icon { min-width: 46px; color: #98afc5; }
-.erm_portal .ep_folder .ep_icon { color: #80c9e9; }
-.erm_portal .ep_name { font-weight: 550; }
-.erm_portal .ep_detail { color: #a1b2c1; padding: 0 15px 0 10px; font-size: 12px; }
-.erm_portal .ep_row.ep_selected { background: #1c3a39; border-left-color: #69deba; color: #f1fffb; }
+.erm_portal .ep_row:hover { background: {{hover}}; }
+.erm_portal .ep_icon { min-width: 46px; color: {{muted}}; }
+.erm_portal .ep_folder .ep_icon { color: {{info}}; }
+.erm_portal .ep_name { font-weight: 500; }
+.erm_portal .ep_detail { color: {{muted}}; padding: 0 15px 0 10px; font-size: 12px; }
+.erm_portal .ep_row.ep_selected { background: {{tint}}; border-left-color: {{focus}}; color: {{text}}; }
 .erm_portal .ep_selected .ep_detail, .erm_portal .ep_selected .ep_icon,
-.erm_portal .ep_marked .ep_name, .erm_portal .ep_marked .ep_icon { color: #8ae6c6; }
-.erm_portal .ep_empty { color: #adbfcc; padding: 22px 10px; }
+.erm_portal .ep_marked .ep_name, .erm_portal .ep_marked .ep_icon { color: {{accent_text}}; }
+.erm_portal .ep_empty { color: {{muted}}; padding: 22px 10px; }
 .erm_portal .ep_info { margin: 6px 1px 10px; }
-.erm_portal .ep_help { color: #a1b3c2; font-size: 12px; }
-.erm_portal .ep_warning { color: #ffc589; }
-.erm_portal .ep_clear { color: #82e7c4; font-size: 12px; padding: 2px 6px; }
-.erm_portal .ep_bottom { border-top: 1px solid #2b3842; padding-top: 11px; }
-.erm_portal .ep_count { margin: 0 13px 0 9px; font-size: 13px; color: #b3c7d5; }
+.erm_portal .ep_help { color: {{muted}}; font-size: 12px; }
+.erm_portal .ep_warning { color: {{warning}}; }
+.erm_portal .ep_clear { color: {{accent_text}}; font-size: 12px; padding: 2px 6px; }
+.erm_portal .ep_bottom { border-top: 1px solid {{border}}; padding-top: 11px; }
+.erm_portal .ep_count { margin: 0 13px 0 9px; font-size: 13px; color: {{muted}}; }
 .erm_portal .ep_cancel, .erm_portal .ep_accept {
   padding: 0 19px; min-height: 36px; margin-left: 8px; font-size: 14px; font-weight: 600;
 }
-.erm_portal .ep_cancel { background: #212d37; color: #d9e4eb; }
-.erm_portal .ep_accept { background: #83e5c4; color: #0c2b22; }
-.erm_portal .ep_accept:hover { background: #a2ffdc; }
+.erm_portal .ep_cancel { background: {{card_alt}}; color: {{text}}; }
+.erm_portal .ep_accept { background: {{accent}}; color: {{on_accent}}; }
+.erm_portal .ep_accept:hover { background: {{accent_hover}}; }
+.erm_portal .ep_accept:disabled { background: {{card_alt}}; color: {{muted}}; }
 .erm_portal.ep_dense .ep_sheet { padding: 7px; }
 .erm_portal.ep_dense .ep_title { font-size: 14px; }
 .erm_portal.ep_dense .ep_top, .erm_portal.ep_dense .ep_nav { margin-bottom: 5px; }
@@ -87,4 +89,4 @@ window.erm_portal {
 .erm_portal.ep_dense .ep_accept, .erm_portal.ep_dense .ep_cancel { padding: 0 8px; }
 .erm_portal.ep_dense .ep_count { margin: 0 4px; }
 .erm_portal.ep_dense .ep_bottom { padding-top: 6px; }
-.erm_portal entry.ep_input selection { background: #83e5c4; color: #0c2b22; }
+.erm_portal entry.ep_input selection { background: {{accent}}; color: {{on_accent}}; }

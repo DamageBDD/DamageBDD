@@ -1,11 +1,14 @@
 %% Native GTKGS. Keep search, navigation and the primary action mounted while
 %% changing the page. Use flow boxes for reflow without a resize/poll loop.
 -module(erm_shop_ui).
+-ifdef(ERM_APPEARANCE_ISOLATED).
+-export([css/0]).
+-endif.
 -export([open/1, draw/1, edited/2, countdown/1, notice/1, close/0, project_url/0, redraw_cart/1]).
 
 open(#{config := C} = S) ->
     try
-        ok = gtkgs:set_stylesheet(erm_shop_style, css()),
+        ok = gtkgs:set_themed_stylesheet(erm_shop_style, css()),
         Window = w(window, erm_shop_window, gtkgs:server(),
             [{title,"ERM Shop"}, {wm_class,"erm_shop"}, {wm_instance,"erm_shop"},
              {width,1060}, {height,825}, {min_width,425}, {min_height,440},
@@ -21,6 +24,9 @@ open(#{config := C} = S) ->
         [btn(Nav,Name,Text,{nav,View},"shop_nav",[]) ||
             {Name,Text,View} <- [{shop_home,"Shop",shop},{shop_saved,"Saved",saved},
                                 {shop_orders,"Orders",orders}]],
+        w(button,shop_appearance,Nav,[{icon_name,"preferences-system-symbolic"},
+            {class,"shop_nav"},{tooltip,"Theme & Appearance"},{accessible_label,"Theme & Appearance"},
+            {data,appearance}]),
         Tools = w(frame,shop_tools,Root,[{orient,horizontal},{spacing,10},{class,"shop_tools"}]),
         w(entry,shop_search,Tools,[{placeholder,"Find a product…  (Ctrl+L)"}, {change_events,true},
             {class,"shop_search"}, {hexpand,true}, {width_chars,10}]),
@@ -797,60 +803,64 @@ css() ->
     end || Name <- ["mug","notebook","tote","cap","print","flask"]],
     iolist_to_binary([base_css(),Thumb]).
 
+%% Product illustrations retain their own colours. Text-only cards use the
+%% palette, and the invoice QR keeps its neutral white quiet zone.
 base_css() -> <<
-".erm_shop {background:#f6f7fa;color:#15253a;font-family:'Inter','Cantarell',sans-serif;font-size:15px;}\n"
-".erm_shop .shop_head {background:white;padding:15px 24px;border-bottom:1px solid #e1e6ee;}\n"
-".erm_shop .shop_brand {font-size:22px;font-weight:800;letter-spacing:-0.6px;}\n"
-".erm_shop .shop_sale {background:#126149;color:white;border-radius:6px;padding:3px 7px;font-size:10px;font-weight:800;letter-spacing:1px;}\n"
-".erm_shop .shop_logo {background:#294acf;color:white;border-radius:12px;font-weight:900;font-size:28px;min-width:38px;min-height:38px;}\n"
-".erm_shop .shop_badge {color:#754407;background:#fff1c9;font-weight:800;font-size:10px;letter-spacing:1px;border-radius:7px;padding:5px 9px;margin:6px 0;}\n"
+".erm_shop {background:{{bg}};color:{{text}};font-family:{{font}};font-size:{{15px}};}\n"
+".erm_shop label,.erm_shop button label,.erm_shop entry text {color:inherit;}\n"
+".erm_shop scrolledwindow,.erm_shop viewport {background:transparent;}\n"
+".erm_shop .shop_head {background:{{surface}};padding:15px 24px;border-bottom:1px solid {{border}};}\n"
+".erm_shop .shop_brand {font-size:{{22px}};font-weight:800;letter-spacing:-0.6px;}\n"
+".erm_shop .shop_sale {background:{{card}};color:{{good}};border-radius:6px;padding:3px 7px;font-size:{{10px}};font-weight:800;letter-spacing:1px;}\n"
+".erm_shop .shop_logo {background:{{accent}};color:{{on_accent}};border-radius:12px;font-weight:900;font-size:{{28px}};min-width:38px;min-height:38px;}\n"
+".erm_shop .shop_badge {color:{{warning}};background:{{warning_tint}};font-weight:800;font-size:{{10px}};letter-spacing:1px;border-radius:7px;padding:5px 9px;margin:6px 0;}\n"
 ".erm_shop .shop_tools {padding:16px 24px 0;}\n"
-".erm_shop .shop_search {background:white;color:#15253a;border:1px solid #d8dfeb;border-radius:11px;box-shadow:none;min-height:39px;padding:0 13px;}\n"
-".erm_shop .shop_search placeholder {color:#626f85;}\n"
+".erm_shop .shop_search {background:{{input}};color:{{text}};caret-color:{{accent_text}};border:1px solid {{border}};border-radius:11px;box-shadow:none;min-height:39px;padding:0 13px;}\n"
+".erm_shop .shop_search placeholder {color:{{muted}};}\n"
+".erm_shop entry selection {background:{{accent}};color:{{on_accent}};}\n"
 ".erm_shop .shop_page {padding:13px 24px 22px;}\n"
 ".erm_shop flowboxchild {padding:0;border:none;background:transparent;}\n"
-".erm_shop button {background:none;color:#243857;box-shadow:none;text-shadow:none;border:1px solid transparent;border-radius:10px;font-weight:600;font-size:14px;min-height:30px;min-width:24px;padding:2px 12px;}\n"
-".erm_shop button:hover {background:#e3e9f4;color:#162d7e;}\n"
-".erm_shop button.shop_chip {border-radius:18px;padding:0 11px;color:#41536c;}\n"
-".erm_shop button.shop_chip.shop_selected {background:#15253a;color:white;}\n"
-".erm_shop button.shop_store {background:white;border:1px solid #d8dfeb;}\n"
-".erm_shop button.shop_store:hover {border-color:#8399ef;background:#eef2ff;}\n"
-".erm_shop button.shop_store.shop_selected {background:#284acf;border-color:#284acf;color:white;}\n"
-".erm_shop button.shop_nav.shop_selected,.erm_shop button.shop_soft {background:#e8edff;color:#2541ae;}\n"
-".erm_shop button.shop_soft:hover,.erm_shop button.shop_nav:hover {background:#d4dfff;color:#172f96;}\n"
-".erm_shop button.shop_sort,.erm_shop button.shop_step {background:white;border:1px solid #d8dfeb;}\n"
-".erm_shop button.shop_step {padding:1px 7px;font-size:18px;}\n"
-".erm_shop button.shop_step:hover,.erm_shop button.shop_sort:hover {background:#eef2ff;}\n"
-".erm_shop button.shop_plain {color:#405476;padding:2px 8px;font-size:13px;}\n"
-".erm_shop button.shop_heart {color:#41536d;padding:0 3px;font-size:21px;min-height:26px;}\n"
-".erm_shop button.shop_heart.shop_selected {color:#bf2553;}\n"
-".erm_shop button.shop_primary {background:#284acf;color:white;font-size:15px;font-weight:700;padding:7px 22px;border-radius:12px;}\n"
-".erm_shop button.shop_primary:hover {background:#1e38aa;}\n"
-".erm_shop button:disabled {background:#edf0f5;color:#707c8c;}\n"
-".erm_shop button:focus-visible,.erm_shop entry:focus-within {outline:2px solid #4877e5;outline-offset:1px;}\n"
-".erm_shop .shop_card,.erm_shop .shop_scan,.erm_shop .shop_line,.erm_shop .shop_panel {background:white;border:1px solid #e0e5ed;border-radius:16px;}\n"
+".erm_shop button {background:none;color:{{text}};box-shadow:none;text-shadow:none;border:1px solid transparent;border-radius:10px;font-weight:600;font-size:{{14px}};min-height:30px;min-width:24px;padding:2px 12px;}\n"
+".erm_shop button:hover {background:{{hover}};color:{{text}};}\n"
+".erm_shop button:active {background:{{active}};color:{{text}};}\n"
+".erm_shop button.shop_chip {border-radius:18px;padding:0 11px;}\n"
+".erm_shop button.shop_store,.erm_shop button.shop_sort,.erm_shop button.shop_step {background:{{surface}};border:1px solid {{border}};}\n"
+".erm_shop button.shop_store:hover,.erm_shop button.shop_step:hover,.erm_shop button.shop_sort:hover {border-color:{{focus}};background:{{hover}};}\n"
+".erm_shop button.shop_chip.shop_selected,.erm_shop button.shop_store.shop_selected {background:{{accent}};border-color:{{accent}};color:{{on_accent}};}\n"
+".erm_shop button.shop_nav.shop_selected,.erm_shop button.shop_soft {background:{{tint}};color:{{accent_text}};}\n"
+".erm_shop button.shop_soft:hover,.erm_shop button.shop_nav:hover {background:{{hover}};color:{{text}};}\n"
+".erm_shop button.shop_step {padding:1px 7px;font-size:{{18px}};}\n"
+".erm_shop button.shop_plain {color:{{accent_text}};padding:2px 8px;font-size:{{13px}};}\n"
+".erm_shop button.shop_heart {color:{{muted}};padding:0 3px;font-size:{{21px}};min-height:26px;}\n"
+".erm_shop button.shop_heart.shop_selected {color:{{danger}};}\n"
+".erm_shop button.shop_primary {background:{{accent}};color:{{on_accent}};font-size:{{15px}};font-weight:700;padding:7px 22px;border-radius:12px;}\n"
+".erm_shop button.shop_primary:hover {background:{{accent_hover}};color:{{on_accent}};}\n"
+".erm_shop button:disabled,.erm_shop button.shop_primary:disabled,.erm_shop button.shop_soft:disabled,.erm_shop button.shop_step:disabled {background:{{card_alt}};color:{{muted}};border-color:{{border}};}\n"
+".erm_shop button:focus-visible,.erm_shop entry:focus-within {outline:2px solid {{focus}};outline-offset:1px;}\n"
+".erm_shop .shop_card,.erm_shop .shop_scan,.erm_shop .shop_line,.erm_shop .shop_panel {background:{{card}};border:1px solid {{border}};border-radius:16px;}\n"
 ".erm_shop .shop_card {padding:7px;}\n"
 ".erm_shop .shop_line {padding:14px 12px;}\n"
 ".erm_shop .shop_panel,.erm_shop .shop_scan {padding:22px;}\n"
 ".erm_shop .shop_info {padding:9px 8px 5px;}\n"
-".erm_shop .shop_product {font-weight:700;font-size:17px;}\n"
-".erm_shop .shop_kicker {font-size:12px;font-weight:800;color:#2948bc;letter-spacing:1px;}\n"
-".erm_shop .shop_title {font-size:28px;font-weight:800;letter-spacing:-0.6px;}\n"
-".erm_shop .shop_amount {font-size:30px;font-weight:800;color:#2141bd;}\n"
-".erm_shop .shop_money,.erm_shop .shop_qty {font-size:15px;font-weight:700;}\n"
-".erm_shop .shop_price {font-size:19px;font-weight:750;}\n"
-".erm_shop .shop_muted,.erm_shop .shop_hash {color:#52657d;font-size:13px;}\n"
+".erm_shop .shop_product {font-weight:700;font-size:{{17px}};}\n"
+".erm_shop .shop_kicker {font-size:{{12px}};font-weight:800;color:{{accent_text}};letter-spacing:1px;}\n"
+".erm_shop .shop_title {font-size:{{28px}};font-weight:800;letter-spacing:-0.6px;}\n"
+".erm_shop .shop_amount {font-size:{{30px}};font-weight:800;color:{{accent_text}};}\n"
+".erm_shop .shop_money,.erm_shop .shop_qty {font-size:{{15px}};font-weight:700;}\n"
+".erm_shop .shop_price {font-size:{{19px}};font-weight:700;}\n"
+".erm_shop .shop_muted,.erm_shop .shop_hash {color:{{muted}};font-size:{{13px}};}\n"
 ".erm_shop .shop_hash {font-family:monospace;}\n"
-".erm_shop .shop_body {font-size:15px;color:#354864;}\n"
-".erm_shop .shop_receipt_line {padding-top:10px;border-top:1px solid #e0e5ed;}\n"
-".erm_shop .shop_notice {color:#643d0b;background:#fff0ce;padding:10px 22px;}\n"
-".erm_shop .shop_foot {padding:14px 24px;background:white;border-top:1px solid #dce2ed;}\n"
+".erm_shop .shop_body {font-size:{{15px}};color:{{text}};}\n"
+".erm_shop .shop_receipt_line {padding-top:10px;border-top:1px solid {{border}};}\n"
+".erm_shop .shop_notice {color:{{warning}};background:{{warning_tint}};padding:10px 22px;}\n"
+".erm_shop .shop_foot {padding:14px 24px;background:{{surface}};border-top:1px solid {{border}};}\n"
 ".erm_shop .shop_qr {background:white;}\n"
-".erm_shop .shop_placeholder {color:#344aac;font-weight:800;letter-spacing:2px;font-size:18px;}\n"
-".erm_shop .shop_art_mug {background:#ffe3c7;border-radius:11px;}\n"
-".erm_shop .shop_art_notebook {background:#dfe2ff;border-radius:11px;}\n"
-".erm_shop .shop_art_tote {background:#d1eee1;border-radius:11px;}\n"
-".erm_shop .shop_art_cap {background:#d5e9fc;border-radius:11px;}\n"
-".erm_shop .shop_art_print {background:#f5dce1;border-radius:11px;}\n"
-".erm_shop .shop_art_flask {background:#e3edcb;border-radius:11px;}\n"
+".erm_shop .shop_placeholder {color:{{accent_text}};font-weight:800;letter-spacing:2px;font-size:{{18px}};}\n"
+".erm_shop .shop_art_mug,.erm_shop .shop_art_notebook,.erm_shop .shop_art_tote,.erm_shop .shop_art_cap,.erm_shop .shop_art_print,.erm_shop .shop_art_flask {background:{{card_alt}};border-radius:11px;}\n"
+".erm_shop .shop_info.shop_art_mug {border-left:3px solid {{warning}};}\n"
+".erm_shop .shop_info.shop_art_notebook {border-left:3px solid {{secondary}};}\n"
+".erm_shop .shop_info.shop_art_tote {border-left:3px solid {{good}};}\n"
+".erm_shop .shop_info.shop_art_cap {border-left:3px solid {{info}};}\n"
+".erm_shop .shop_info.shop_art_print {border-left:3px solid {{danger}};}\n"
+".erm_shop .shop_info.shop_art_flask {border-left:3px solid {{accent}};}\n"
 >>.

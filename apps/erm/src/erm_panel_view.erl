@@ -5,7 +5,7 @@
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
          bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1]).
 -ifdef(TEST).
--export([layout/1, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1]).
+-export([layout/1, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1, stylesheet/1]).
 -endif.
 
 -define(SLOT, 26).
@@ -358,79 +358,87 @@ style(Ds,Capacity) ->
         true -> Capacity;
         false ->
             Size = max(16,Need),
-            ok = gtkgs:set_stylesheet(erm_panel_style,[base_css(),tag_css(Size)]),
+            ok = gtkgs:set_themed_stylesheet(erm_panel_style,stylesheet(Size)),
             Size
     end.
 
+stylesheet(Size) -> iolist_to_binary([base_css(),tag_css(Size)]).
+
 tag_css(Size) ->
-    States = [{"ep_selected","color: #0c2628; background: #60e5c4;"},
-              {"ep_occupied","color: #f0f6fc; background: #243347;"},
-              {"ep_empty","color: #889fb7;"},
-              {"ep_urgent","color: white; background: #8e4cae;"},
-              {"ep_remote","color: #8acbff; box-shadow: inset 0 -2px #7cbaff;"}],
+    States = [{"ep_selected","color: {{on_accent}}; background: {{accent}};"},
+              {"ep_occupied","color: {{text}}; background: {{card_alt}};"},
+              {"ep_empty","color: {{muted}};"},
+              {"ep_urgent","color: {{danger}}; background: {{danger_tint}};"},
+              {"ep_remote","color: {{info}}; box-shadow: inset 0 -2px {{info}};"}],
     Positions = [integer_to_list(I) || I <- lists:seq(1,Size)],
     [[lists:join(", ",[[".ep .",C,N," > button:nth-child(",N,")"] || N <- Positions]),
       " { ",Props," }\n"] || {C,Props} <- States].
 
 base_css() ->
     <<
-"window.ep { background: #101823; color: #eff5fc; font: 13px 'DejaVu Sans', sans-serif; }
-.ep button { min-height: 0; min-width: 0; border: 0; box-shadow: none; color: #c6d6e9;
+"window.ep { background: {{bg}}; color: {{text}}; font: 13px 'DejaVu Sans', sans-serif; }
+.ep label { color: inherit; }
+.ep scrolledwindow, .ep viewport { background: transparent; }
+.ep button { min-height: 0; min-width: 0; border: 0; box-shadow: none; color: {{text}};
   background: transparent; padding: 0 7px; margin: 4px 1px; border-radius: 6px; font-weight: 600; }
-.ep button:hover { background-color: #2c4057; color: white; }
-.ep button:active { background-color: #364c65; }
-.ep button:focus-visible, .ep entry:focus { outline: 2px solid #60e5c4; outline-offset: -2px; }
-.ep button:disabled { color: #8094aa; }
-.ep .ep_bar { border-bottom: 1px solid #304256; }
+.ep button:hover { background-color: {{hover}}; color: {{text}}; }
+.ep button:active { background-color: {{active}}; }
+.ep button:focus-visible, .ep entry:focus { outline: 2px solid {{focus}}; outline-offset: -2px; }
+.ep button:disabled { color: {{muted}}; }
+.ep .ep_bar { border-bottom: 1px solid {{border}}; }
 .ep button.ep_control { margin: 4px 0; padding: 0; }
-.ep button.ep_brand { background: #203345; color: #78efcf; letter-spacing: 1px; }
-.ep button.ep_count { color: #9bcfff; font-weight: bold; }
-.ep button.ep_count:hover { color: #d6eeff; background-color: #263f56; }
+.ep button.ep_brand { background: {{tint}}; color: {{accent_text}}; letter-spacing: 1px; }
+.ep button.ep_count { color: {{info}}; font-weight: bold; }
+.ep button.ep_count:hover { color: {{text}}; background-color: {{hover}}; }
 .ep .ep_tags button { min-width: 16px; padding: 0 5px; font: bold 12px 'DejaVu Sans';
   transition: none; }
-.ep .ep_tags button:hover { outline: 1px solid #8299ae; outline-offset: -1px; }
+.ep .ep_tags button:hover { outline: 1px solid {{focus}}; outline-offset: -1px; }
 .ep .ep_view scrollbar { opacity: 0; min-height: 0; }
-.ep button.ep_title { color: #afc4d8; font-weight: normal; }
-.ep button.ep_devices { font: bold 12px 'DejaVu Sans'; color: #77e6ce; margin: 4px 0;
-  padding: 0; background-color: #19373e; }
-.ep button.ep_devices:hover { background-color: #29505e; color: white; }
-.ep .ep_peer { padding: 5px 7px; margin-bottom: 4px; background-color: #182638; border-radius: 7px; }
-.ep .ep_peer button.ep_menu { background-color: #263b52; font-size: 12px; }
-.ep .ep_peer button.ep_menu:hover { color: #77e6ce; background-color: #34506e; }
-.ep button.ep_percent { color: #60e5c4; }
-.ep button.ep_ram { color: #c1adff; }
-.ep button.ep_net { color: #89cdff; }
-.ep button.ep_away { color: #a9bcd4; font: 12px monospace; }
+.ep button.ep_title { color: {{muted}}; font-weight: normal; }
+.ep button.ep_devices { font: bold 12px 'DejaVu Sans'; color: {{accent_text}}; margin: 4px 0;
+  padding: 0; background-color: {{tint}}; }
+.ep button.ep_devices:hover { background-color: {{hover}}; color: {{text}}; }
+.ep .ep_peer { padding: 5px 7px; margin-bottom: 4px; background-color: {{card}}; border-radius: 7px; }
+.ep .ep_peer button.ep_menu { background-color: {{card_alt}}; font-size: 12px; }
+.ep .ep_peer button.ep_menu:hover { color: {{accent_text}}; background-color: {{hover}}; }
+.ep button.ep_percent { color: {{accent_text}}; }
+.ep button.ep_ram { color: {{secondary}}; }
+.ep button.ep_net { color: {{info}}; }
+.ep button.ep_away { color: {{muted}}; font: 12px monospace; }
 .ep button.ep_clock { font-family: monospace; font-size: 13px; padding: 0; margin: 0;
-  border-radius: 0; color: #e2effc; background-color: #1c2b3e; }
+  border-radius: 0; color: {{text}}; background-color: {{card}}; }
 .ep button.ep_slot { margin: 0; padding: 0; font-size: 12px; }
-.ep button.ep_attention { box-shadow: inset 0 -2px #ffc05c; }
-.ep button.ep_more { font-size: 19px; color: #60e5c4; }
-.ep button.ep_brand:hover, .ep button.ep_clock:hover { background-color: #30465f; }
-.ep .ep_sheet { background: #121c29; padding: 14px; border: 1px solid #354960; }
+.ep button.ep_attention { box-shadow: inset 0 -2px {{warning}}; }
+.ep button.ep_more { font-size: 19px; color: {{accent_text}}; }
+.ep button.ep_brand:hover, .ep button.ep_clock:hover { background-color: {{hover}}; }
+.ep .ep_sheet { background: {{surface}}; padding: 14px; border: 1px solid {{border}}; }
 .ep .ep_header { margin-bottom: 10px; }
-.ep .ep_h1 { font-size: 17px; font-weight: 700; color: #f1f6ff; }
-.ep .ep_meta { color: #a8bed4; font-size: 12px; }
-.ep .ep_time { color: #60e5c4; font-weight: bold; }
-.ep .ep_card { background: #1c2b3c; border-radius: 9px; padding: 12px 10px; margin-bottom: 10px; }
+.ep .ep_h1 { font-size: 17px; font-weight: 700; color: {{text}}; }
+.ep .ep_meta { color: {{muted}}; font-size: 12px; }
+.ep .ep_time { color: {{accent_text}}; font-weight: bold; }
+.ep .ep_card { background: {{card}}; border-radius: 9px; padding: 12px 10px; margin-bottom: 10px; }
+.ep .ep_cpu, .ep .ep_memory, .ep .ep_network, .ep .ep_disk { background-color: {{hero}}; border-radius: 5px; }
 .ep .ep_zones { font-family: monospace; font-size: 12px; margin-bottom: 5px; }
-.ep .ep_legend { margin: 10px 0 6px; font-size: 11px; font-weight: bold; color: #92b0ca; }
-.ep .ep_key { color: #dbeafa; font-weight: bold; margin-bottom: 2px; }
-.ep .ep_reading { color: #60e5c4; font-size: 14px; font-weight: bold; margin: 4px 0; }
-.ep entry { background: #0c141e; color: #eef5fb; border: 1px solid #415771;
+.ep .ep_legend { margin: 10px 0 6px; font-size: 11px; font-weight: bold; color: {{muted}}; }
+.ep .ep_key { color: {{text}}; font-weight: bold; margin-bottom: 2px; }
+.ep .ep_reading { color: {{accent_text}}; font-size: 14px; font-weight: bold; margin: 4px 0; }
+.ep .ep_reading_alt { color: {{info}}; }
+.ep entry placeholder { color: {{muted}}; }
+.ep entry selection { background: {{accent}}; color: {{on_accent}}; }
+.ep entry { background: {{input}}; color: {{text}}; border: 1px solid {{border}};
   border-radius: 7px; padding: 5px 10px; min-height: 24px; }
 .ep .ep_sheet button { margin: 1px; padding: 5px 8px; min-height: 20px; }
-.ep .ep_sheet button.ep_close { padding: 1px 6px; margin: 0 0 0 10px; color: #b4c8db; }
-.ep .ep_sheet button.ep_menu { background-color: #1c2b3c; }
-.ep .ep_sheet button.ep_menu:hover { background-color: #30465f; }
-.ep .ep_win { background: #192737; margin: 2px 0; border-radius: 6px; border-left: 3px solid transparent; }
-.ep .ew_divider { min-height: 1px; margin: 5px 2px; background: #557684; }
-.ep .ep_win.ep_current { background: #19393c; border-left-color: #60e5c4; }
-.ep .ep_win:hover { background: #2b4158; }
-.ep .ep_win button { color: #e3ebfa; padding: 6px 8px; margin: 0; background: transparent; }
+.ep .ep_sheet button.ep_close { padding: 1px 6px; margin: 0 0 0 10px; color: {{muted}}; }
+.ep .ep_sheet button.ep_menu { background-color: {{card}}; }
+.ep .ep_sheet button.ep_menu:hover { background-color: {{hover}}; }
+.ep .ep_win { background: {{card}}; margin: 2px 0; border-radius: 6px; border-left: 3px solid transparent; }
+.ep .ew_divider { min-height: 1px; margin: 5px 2px; background: {{border}}; }
+.ep .ep_win.ep_current { background: {{tint}}; border-left-color: {{focus}}; }
+.ep .ep_win:hover { background: {{hover}}; }
+.ep .ep_win button { color: {{text}}; padding: 6px 8px; margin: 0; background: transparent; }
 .ep .ep_win button.ep_gap { padding: 0; }
-.ep .ep_win button.ep_detail { font-size: 12px; color: #a9bdd6; }
-.ep .ep_current button.ep_detail { color: #7fe9d1; }
-.ep .ep_sheet button.ep_find { color: #80e7d0; }
+.ep .ep_win button.ep_detail { font-size: 12px; color: {{muted}}; }
+.ep .ep_current button.ep_detail { color: {{accent_text}}; }
+.ep .ep_sheet button.ep_find { color: {{accent_text}}; }
 .ep .ep_win_footer { margin-top: 6px; }
 ">>.

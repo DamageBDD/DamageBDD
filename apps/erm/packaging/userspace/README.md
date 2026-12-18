@@ -85,8 +85,10 @@ erm player
 erm shell
 ```
 
-`erm open APP` is equivalent to `erm APP`. Available apps are Lens, Chat, DJ,
-Games, [Gym](../../doc/erm_gym.md), Shop, Player, Maps, Anatomy, Voice and Node Unlock.
+`erm open APP` is equivalent to `erm APP`. Run `erm appearance` to open
+[Theme & Appearance](../../doc/erm_appearance.md). Other apps include Lens, Chat,
+DJ, Games, [Gym](../../doc/erm_gym.md), Shop, Packages, Player, Maps, Anatomy,
+Voice and Node Unlock.
 Use `erm apps` to list their command names even when the service is stopped. `erm status`, `erm logs`, `erm check`, `erm stop`
 and `erm credentials` expose the existing service helpers.
 

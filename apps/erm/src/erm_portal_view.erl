@@ -17,7 +17,7 @@ layout({W,H},Method,Opts) ->
 open(Instance,App,Title,#{width:=W,height:=H,per:=N,dense:=Dense}=Layout,S) ->
     Priv = case code:priv_dir(erm) of {error,_} -> filename:absname("apps/erm/priv"); P -> P end,
     {ok,Css} = file:read_file(filename:join(Priv,"portal.css")),
-    ok = gtkgs:set_stylesheet(erm_portal,Css),
+    ok = gtkgs:set_themed_stylesheet(erm_portal,Css),
     Style = case Dense of true -> "erm_portal ep_dense"; false -> "erm_portal" end,
     T = case Title of <<>> -> default_label(S); _ -> clip(Title,max(10,(W-115) div 17)) end,
     Win = widget(window,gtkgs:server(),[{title,T},{wm_class,"erm_portal"},

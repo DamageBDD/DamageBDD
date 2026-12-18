@@ -108,7 +108,8 @@ apps() ->
         false -> [];
         Path -> [{Title,{spawn,[Path,Arg]},true} || {Title,Arg} <-
                  [{"ECAI Chat","chat"},{"Voice","voice"},{"Maps","maps"},
-                  {"Media","player"},{"ECDJ","dj"},{"Gym","gym"},{"Shop","shop"}]]
+                  {"Media","player"},{"ECDJ","dj"},{"Gym","gym"},{"Shop","shop"},
+                  {"Theme & Appearance","appearance"}]]
     end,
     Menus ++ [{"Terminal",{spawn,[tool("term.sh"),"--plain"]},true}] ++
         Commands ++ [{"Session…",{spawn,[tool("session-menu")]},true}].
@@ -294,16 +295,17 @@ blocks(P,[L|Tail],[Text|Rest]) ->
 
 zone_text(Rows,Key,W) ->
     N = min(33,max(12,(W-55) div 8-22)),
+    %% Inline colours would outlive a change of the shared stylesheet.
     Lines = [[sun(maps:get(day,R)), "  ",escape(string:pad(clip(maps:get(Key,R),N),N)),
-          " <span foreground='#a7bfd7'>",maps:get(offset,R),"  ",maps:get(weekday,R),
-          "</span>  <b><span foreground='#75ebce'>",maps:get(time,R),"</span></b>"] || R <- Rows],
+          " ",maps:get(offset,R),"  ",maps:get(weekday,R),
+          "  <b>",maps:get(time,R),"</b>"] || R <- Rows],
     bin(["<span line_height='1.55'>",lists:join("\n",Lines),"</span>"]).
 
 escape(T) ->
     lists:foldl(fun({A,B},V) -> binary:replace(V,A,B,[global]) end,bin(T),
         [{<<"&">>,<<"&amp;">>},{<<"<">>,<<"&lt;">>},{<<">">>,<<"&gt;">>}]).
-sun(true) -> "<span foreground='#ffc766'>☀</span>";
-sun(false) -> "<span foreground='#b9abff'>☾</span>".
+sun(true) -> "☀";
+sun(false) -> "☾".
 
 stats(Sheet,P) ->
     List = scroll(Sheet),
@@ -319,7 +321,10 @@ card(List,Title,Class,Stack) ->
     Line = case Stack of true -> col(Box,""); false -> row(Box,"") end,
     Left = col(Line,""),
     label(Left,Title,"ep_key"),
-    Value = label(Left,"","ep_reading"),
+    Value = label(Left,"",case Class of
+        "ep_memory" -> "ep_reading ep_reading_alt";
+        _ -> "ep_reading"
+    end),
     widget(frame,Line,[{hexpand,true}]),
     widget(frame,Line,[{width,160},{height,38},{valign,center},{class,Class}]),
     Detail = label(Box,"","ep_meta"),
@@ -333,7 +338,7 @@ activity(#{kind:=activity,cards:=Cards,footer:=Footer,meta:=Meta}=P,[M|_]=Histor
         V -> ["   ",integer_to_list(round(V))," °C"]
     end,
     reading(Cards,cpu,[pct(maps:get(cpu,M)),Temp],load(maps:get(load,M))),
-    reading(Cards,memory,["<span foreground='#7cbaff'>",pct(maps:get(memory,M)),"</span>"],
+    reading(Cards,memory,pct(maps:get(memory,M)),
             [bytes(maps:get(mem_available,M))," available of ",bytes(maps:get(mem_total,M))]),
     reading(Cards,network,duplex("↓ ",maps:get(rx,M),"↑ ",maps:get(tx,M)),
             clip(lists:join(", ",maps:get(interfaces,M)),45)),
@@ -350,11 +355,11 @@ activity(P,_) -> P.
 
 reading(Cards,Key,Value,Detail) ->
     {V,D} = maps:get(Key,Cards),
-    set(V,{markup,bin(Value)}),
+    set(V,{label,bin(Value)}),
     set(D,{label,bin(Detail)}).
 
 duplex(In,R,Out,T) ->
-    [In,rate(R),"   <span foreground='#7cbaff'>",Out,rate(T),"</span>"].
+    [In,rate(R),"   ",Out,rate(T)].
 
 load({A,B,C}) ->
     io_lib:format("Load   1 / 5 / 15 min      ~.2f     ~.2f     ~.2f",[float(A),float(B),float(C)]);

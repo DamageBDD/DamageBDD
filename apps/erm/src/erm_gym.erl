@@ -200,6 +200,11 @@ checkpoint(S) ->
         {error,R} -> warn(R,S)
     end.
 
+action(appearance,#{view := plan} = S) ->
+    case erm_appearance:show() of
+        ok -> S;
+        _ -> warn(appearance_unavailable,S)
+    end;
 action(edit_plan,#{view := plan,model := #{active := undefined}} = S) ->
     draw(erm_gym_editor:open(S));
 action(Action,#{view := planner,model := M,store := Store} = S) ->
@@ -280,6 +285,7 @@ running(#{active := #{paused := false}}) -> true;
 running(_) -> false.
 
 warn(Reason,S) -> erm_gym_ui:notice(error_message(Reason)), S.
+error_message(appearance_unavailable) -> "Couldn’t open Theme & Appearance.";
 error_message(plan_trainer_required) -> "Enter your trainer’s name before reviewing this plan.";
 error_message(missing_cycle) -> "Give this cycle a name.";
 error_message(duplicate_cycle) -> "There’s already a cycle with that name.";

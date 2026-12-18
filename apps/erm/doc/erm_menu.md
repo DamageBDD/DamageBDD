@@ -120,7 +120,7 @@ Case folding and NFC normalization cover Unicode. Ranking prefers exact
 names and prefixes, then substrings, additional metadata and ordered
 abbreviations. Set `rank => false` to keep recency order during filtering.
 The view keeps one page of row widgets and reuses them between queries.
-Edit `priv/menu.css` to change the appearance. Set `ERM_MENU_TOUCH=1` for
+Use **Theme & Appearance** in the ERM panel to change the shared colours. The picker keeps fixed text sizes to fit the selected layout. Set `ERM_MENU_TOUCH=1` for
 larger standalone controls. HLWM supplies its own touch setting.
 
 Window and tab pickers use `layout => windows`. Embedded callers can set

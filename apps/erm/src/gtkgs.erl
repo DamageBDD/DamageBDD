@@ -52,6 +52,7 @@
     active_dialogs/0,
     set_stylesheet/1,
     set_stylesheet/2,
+    set_themed_stylesheet/2,
     remove_stylesheet/1,
     stylesheets/0,
 
@@ -116,7 +117,8 @@
     event_log_limit = ?DEFAULT_EVENT_LOG_LIMIT,
     waiters = #{},
     stylesheets = #{},
-    max_stylesheet_bytes = ?DEFAULT_MAX_STYLESHEET_BYTES
+    max_stylesheet_bytes = ?DEFAULT_MAX_STYLESHEET_BYTES,
+    appearance_timer = undefined
 }).
 
 -type server_ref() :: pid().
@@ -263,6 +265,12 @@ set_stylesheet(Css) ->
     ok | {error, term()}.
 set_stylesheet(Name, Css) ->
     gen_server:call(server(), {set_stylesheet, self(), Name, Css}, infinity).
+
+%% Opt in to live ERM appearance updates. Ordinary CSS remains opaque.
+-spec set_themed_stylesheet(atom() | binary() | string(),unicode:chardata()) ->
+    ok | {error,term()}.
+set_themed_stylesheet(Name,Template) ->
+    gen_server:call(server(),{theme_stylesheet,Name,Template},infinity).
 
 -spec remove_stylesheet(atom() | binary() | string()) -> ok | {error, term()}.
 remove_stylesheet(Name) ->
@@ -433,6 +441,17 @@ handle_call(active_dialogs, _From, State) ->
     {reply, Dialogs, State};
 handle_call(stylesheets, _From, State) ->
     {reply, stylesheet_public_list(State#state.stylesheets), State};
+handle_call({theme_stylesheet,Name,Template},_From,State0) ->
+    case bind_stylesheet(Name,Template,erm_theme:settings(),State0) of
+        {ok,Next} -> {reply,ok,watch_appearance(Next)};
+        {error,R} -> {reply,{error,R},State0}
+    end;
+handle_call({save_appearance,S},_From,State0) ->
+    case erm_theme:valid(S) andalso update_appearance(S,save,State0) of
+        false -> {reply,{error,invalid_appearance},State0};
+        {ok,Next} -> {reply,ok,Next};
+        {error,R} -> {reply,{error,R},State0}
+    end;
 handle_call({set_stylesheet, _Owner, Name0, Css0}, _From, State0) ->
     case safe_set_stylesheet(Name0, Css0, State0) of
         {ok, State} -> {reply, ok, State};
@@ -552,6 +571,9 @@ handle_info({gtknode4, status, disconnected, Reason}, State0) ->
     {noreply, State1};
 handle_info({gtknode4, status, ready, _Info}, State) ->
     {noreply, State};
+handle_info({timeout,Ref,appearance},#state{appearance_timer = Ref} = State) ->
+    Next = reload_appearance(State#state{appearance_timer = undefined}),
+    {noreply,watch_appearance(Next)};
 handle_info({event_wait_timeout, WaitRef}, State0) ->
     case maps:take(WaitRef, State0#state.waiters) of
         {Waiter, Waiters1} ->
@@ -583,8 +605,12 @@ terminate(_Reason, State0) ->
     ),
     ok.
 
-code_change(_OldVsn, State, _Extra) ->
-    {ok, State}.
+code_change(_OldVsn,State,_Extra) ->
+    OldSize = record_info(size,state)-1,
+    case tuple_size(State) of
+        OldSize -> {ok,erlang:append_element(State,undefined)};
+        _ -> {ok,State}
+    end.
 
 init_logging() ->
     _ = erm_log:ensure_handler(),
@@ -593,6 +619,78 @@ init_logging() ->
 %%%===================================================================
 %%% Stylesheets
 %%%===================================================================
+
+%% Keep the unexpanded template beside its private registration. A regular
+%% set_stylesheet/2 or remove_stylesheet/1 drops this binding automatically.
+bind_stylesheet(Name0,Template0,Settings,State0) ->
+    try
+        Name = stylesheet_name(Name0),
+        Template = stylesheet_binary(Template0),
+        ok = validate_stylesheet_size(Template,State0#state.max_stylesheet_bytes),
+        Css = erm_theme:render(Template,Settings),
+        case safe_set_stylesheet(Name,Css,State0) of
+            {ok,#state{stylesheets = Sheets} = State} ->
+                Entry = maps:get(Name,Sheets),
+                Bound = Entry#{template => Template,appearance => Settings},
+                {ok,State#state{stylesheets = Sheets#{Name := Bound}}};
+            Error -> Error
+        end
+    catch _:_ -> {error,invalid_theme_template} end.
+
+%% The panel and portal can run in separate VMs. One timer per renderer,
+%% only while there are themed sheets. No redraw of GTK objects or callbacks
+%% into app owners, even if the owner is waiting for this registry.
+watch_appearance(#state{appearance_timer = undefined,stylesheets = Sheets} = State) ->
+    case lists:any(fun(E) -> is_map_key(template,E) end,maps:values(Sheets)) of
+        true -> State#state{appearance_timer = erlang:start_timer(1250,self(),appearance)};
+        false -> State
+    end;
+watch_appearance(State) -> State.
+
+reload_appearance(State) ->
+    case erm_theme:read() of
+        {ok,S} ->
+            case update_appearance(S,external,State) of
+                {ok,Next} -> Next;
+                {error,_} -> State
+            end;
+        {error,_} -> State
+    end.
+
+update_appearance(S,Mode,#state{stylesheets = Sheets} = State) ->
+    Changes = lists:sort([{Name,T,Old} || {Name,#{template := T,appearance := Old}} <-
+                              maps:to_list(Sheets),Old =/= S]),
+    case rebind(Changes,S,State,[]) of
+        {ok,Next} ->
+            Result = case Mode of save -> erm_theme:write(S); external -> ok end,
+            case Result of
+                ok ->
+                    case {Changes,whereis(erm_appearance)} of
+                        {[],_} -> ok;
+                        {_,Pid} when is_pid(Pid) -> Pid ! {appearance_changed,S};
+                        _ -> ok
+                    end,
+                    {ok,Next};
+                {error,R} -> restore_styles(Changes,State,{appearance_write,R})
+            end;
+        Error -> Error
+    end.
+
+rebind([],_,State,_) -> {ok,State};
+rebind([{N,T,_} = E|Rest],S,State,Done) ->
+    case bind_stylesheet(N,T,S,State) of
+        {ok,Next} -> rebind(Rest,S,Next,[E|Done]);
+        {error,R} -> restore_styles(Done,State,{appearance_style,N,R})
+    end.
+
+%% A failed GtkCssProvider parse leaves the previous provider installed.
+%% Restore all previously accepted sheets before returning the error.
+restore_styles(Done,State,Why) ->
+    Failed = [N || {N,T,S} <- Done,element(1,bind_stylesheet(N,T,S,State)) =/= ok],
+    case Failed of
+        [] -> {error,Why};
+        _ -> {error,{Why,restore_failed,Failed}}
+    end.
 
 safe_set_stylesheet(Name0, Css0, State0) ->
     try
@@ -680,7 +778,7 @@ validate_stylesheet_size(_Css, Max) ->
 stylesheet_public_list(Stylesheets) ->
     lists:sort(
         fun(A, B) -> maps:get(name, A) =< maps:get(name, B) end,
-        maps:values(Stylesheets)
+        [maps:with([name,bytes,updated_at],E) || E <- maps:values(Stylesheets)]
     ).
 
 %%%===================================================================

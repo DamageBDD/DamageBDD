@@ -25,6 +25,7 @@ catalog() ->
         {"games", "Native game library and launcher", games},
         {"gym", "Follow a training plan and log sets solo or with a coach", gym},
         {"shop", "Browse products, check out with Lightning and view receipts", shop},
+        {"appearance", "Theme & Appearance settings for the ERM desktop", appearance},
         {"packages", "Manage Arch packages, holds, upgrades and verification", packages},
         {"player", "MPV music player", player},
         {"maps", "Maps (requires libshumate)", maps},
@@ -125,6 +126,7 @@ dispatch(dj, Call) -> Call(erm_dj, show, []);
 dispatch(games, Call) -> Call(erm_games, show, []);
 dispatch(gym, Call) -> Call(erm_gym, show, []);
 dispatch(shop, Call) -> Call(erm_shop, show, []);
+dispatch(appearance, Call) -> Call(erm_appearance, show, []);
 dispatch(packages, Call) -> Call(erm_pkg_ui, show, []);
 dispatch(maps, Call) -> Call(erm_maps, show, []);
 dispatch(anatomy, Call) -> Call(erm_anatomy, show, []);

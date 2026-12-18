@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Theme & Appearance
+Comment=Choose the theme and appearance of ERM apps
+Exec=erm appearance
+TryExec=erm
+Icon=preferences-desktop-theme
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=ERM;Theme;Appearance;Settings;Colour;Color;Light;Dark;Accent;Font;
+StartupWMClass=erm_appearance

@@ -11,7 +11,7 @@ main([]) ->
             [filename:join(Src,F) || F <- [
                 "erm_panel_dbus.erl","erm_panel_dbus_wire.erl","erm_panel_x11.erl",
                 "erm_panel_x11_wire.erl","erm_panel_sup.erl","erm_menu_x11.erl",
-                "erm_menu_exec.erl","erm_dm_ops.erl","gtkgs.erl","erm_log.erl",
+                "erm_menu_exec.erl","erm_dm_ops.erl","erm_theme.erl","gtkgs.erl","erm_log.erl",
                 "gtknode4.erl","gtknode4_sup.erl","gtknode4_port.erl"]],
     [build(F) || F <- Files],
     Tests = [build(F) || F <- filelib:wildcard(filename:join(Here,"*_tests.erl"))],

@@ -9,6 +9,7 @@ import unittest
 
 APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
+APPEARANCE_MODULES = ("erm_theme", "erm_appearance")
 GYM_MODULES = ("erm_gym_editor", "erm_gym_planner",
                "erm_gym", "erm_gym_ui", "erm_gym_session", "erm_gym_store", "erm_gym_program", "gymapp_gtkgs")
 SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
@@ -290,7 +291,8 @@ echo '_NET_WM_STATE(ATOM) = _NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, _NET_WM_S
 
     def test_public_and_symlink_runtime_rejected(self):
         runtime = self.root / "runtime/erm-dm"
-        runtime.mkdir(mode=0o755)
+        runtime.mkdir()
+        runtime.chmod(0o755)  # mkdir's mode is filtered by the caller's umask.
         self.assertEqual(self.run_launcher("greeter").returncode, 73)
         runtime.rmdir()
         runtime.symlink_to(self.root / "runtime", target_is_directory=True)
@@ -312,6 +314,15 @@ echo '_NET_WM_STATE(ATOM) = _NET_WM_STATE_BELOW, _NET_WM_STATE_STICKY, _NET_WM_S
         # This fixture normally places a private runtime alongside the release.
         # It is not a release payload and must not be made public or packaged.
         (self.root / "runtime").rmdir()
+        # Model the staged release even when umask restricted files and
+        # intermediate directories. Keep the root private until it is ready.
+        for path in self.root.rglob("*"):
+            if path.is_symlink():
+                continue
+            if path.is_dir():
+                path.chmod(0o755)
+            elif path.is_file():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
         self.root.chmod(0o755)
 
     def test_check_release_never_boots_erl_or_creates_runtime(self):
@@ -394,7 +405,7 @@ class StagingTests(unittest.TestCase):
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
                         dirs_exist_ok=True)
         shutil.copytree(APP / "priv/erm_gym", self.release / "lib/erm-0.1.0/priv/erm_gym")
-        for name in GYM_MODULES:
+        for name in (*GYM_MODULES, *APPEARANCE_MODULES):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         shutil.copy2(APP / "priv/bin/erm_tmux_server",
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
@@ -684,6 +695,31 @@ class StagingTests(unittest.TestCase):
         self.assertEqual(importer.read_bytes(), (APP / "tools/erm_gym_import.py").read_bytes())
         self.assertTrue(os.access(importer, os.X_OK))
         self.assertEqual((share / "erm_gym.md").read_bytes(), (APP / "doc/erm_gym.md").read_bytes())
+
+    def test_appearance_entry_and_guide(self):
+        entry = self.release / "lib/erm-0.1.0/priv/applications/erm-appearance.desktop"
+        self.assertIn("Exec=erm appearance", entry.read_text().splitlines())
+        result = self.stage()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        guide = self.release / "share/erm-user/erm_appearance.md"
+        self.assertEqual(guide.read_bytes(), (APP / "doc/erm_appearance.md").read_bytes())
+        entry.unlink()
+        result = self.stage()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(entry.name, result.stderr)
+
+    def test_appearance_modules_are_required(self):
+        for module in APPEARANCE_MODULES:
+            with self.subTest(module=module):
+                beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
+                beam.unlink()
+                try:
+                    result = self.stage()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(beam.name, result.stderr)
+                    self.assertFalse((self.release / "bin/erm").exists())
+                finally:
+                    beam.touch()
 
     def test_shop_desktop_entry_launches_the_bundled_cli_app(self):
         path = self.release / "lib/erm-0.1.0/priv/applications/erm-shop.desktop"

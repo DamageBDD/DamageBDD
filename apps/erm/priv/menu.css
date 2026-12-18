@@ -1,14 +1,15 @@
 /* Scoped to the picker so a caller can share its GTKGS renderer. */
 window.erm_menu {
-  background: #13191f;
-  color: #ebf0f6;
+  background: {{bg}};
+  color: {{text}};
   font-family: "Inter", "Noto Sans", sans-serif;
   font-size: 14px;
 }
 .erm_menu .em_sheet {
-  border: 1px solid #36424c;
+  border: 1px solid {{border}};
   padding: 15px 16px 12px;
 }
+.erm_menu label { color: inherit; }
 .erm_menu button {
   background: transparent;
   box-shadow: none;
@@ -20,58 +21,60 @@ window.erm_menu {
   color: inherit;
   text-shadow: none;
 }
+.erm_menu button:focus-visible { outline: 2px solid {{focus}}; outline-offset: -2px; }
 .erm_menu .em_top { margin: 0 2px 12px; }
 .erm_menu .em_brand {
   font-weight: 800; font-size: 11px; letter-spacing: 1px;
   padding: 4px 9px; border-radius: 6px;
-  background: #1d3938; color: #80e2c1;
+  background: {{tint}}; color: {{accent_text}};
 }
-.erm_menu .em_title { font-weight: 650; font-size: 16px; margin-left: 12px; }
-.erm_menu .em_count { font-size: 12px; color: #a1b3c1; margin-right: 14px; }
-.erm_menu .em_close { color: #a5b3bf; font-size: 19px; min-width: 26px; }
+.erm_menu .em_title { font-weight: 700; font-size: 16px; margin-left: 12px; }
+.erm_menu .em_count { font-size: 12px; color: {{muted}}; margin-right: 14px; }
+.erm_menu .em_close { color: {{muted}}; font-size: 19px; min-width: 26px; }
 .erm_menu .em_search {
-  background: #1d262e;
-  border: 1px solid #475963;
+  background: {{input}};
+  border: 1px solid {{border}};
   border-radius: 10px;
   padding: 0 12px;
 }
-.erm_menu .em_search:focus-within { border-color: #60cbb2; }
-.erm_menu .em_glass { color: #83d8be; margin-right: 10px; }
+.erm_menu .em_search:focus-within { border-color: {{focus}}; }
+.erm_menu .em_glass { color: {{accent_text}}; margin-right: 10px; }
 .erm_menu entry.em_input {
   min-height: 44px; padding: 0;
-  font-size: 16px; color: #f1f6fa; caret-color: #83d8be;
+  font-size: 16px; color: {{text}}; caret-color: {{accent_text}};
   background: transparent; border: none; box-shadow: none; outline: none;
 }
-.erm_menu .em_input placeholder { color: #9babb9; }
+.erm_menu entry.em_input selection { background: {{accent}}; color: {{on_accent}}; }
+.erm_menu .em_input placeholder { color: {{muted}}; }
 .erm_menu .em_results { margin: 12px 0; }
-.erm_menu .ew_divider { min-height: 1px; margin: 5px 2px; background: #557684; }
+.erm_menu .ew_divider { min-height: 1px; margin: 5px 2px; background: {{border}}; }
 .erm_menu .em_row {
   min-height: 43px;
   margin: 2px 0;
   border-radius: 8px;
   border-left: 3px solid transparent;
-  color: #e0e7ee;
+  color: {{text}};
 }
-.erm_menu .em_row:hover, .erm_menu .em_nav:hover, .erm_menu .em_close:hover { background: #232f39; }
-.erm_menu .em_row.em_selected { background: #1d3a3a; border-left-color: #6bdbba; color: #f1fffb; }
-.erm_menu .em_urgent { border-left-color: #ffc480; }
-.erm_menu .em_icon { min-width: 44px; color: #92b4be; }
-.erm_menu .em_name { font-weight: 550; }
-.erm_menu .em_detail { padding: 0 14px 0 10px; color: #99acb9; font-size: 12px; }
-.erm_menu .em_selected .em_detail, .erm_menu .em_selected .em_icon { color: #96dac8; }
-.erm_menu .em_empty { padding: 23px 12px; color: #b9c8d4; }
-.erm_menu .em_footer { padding-top: 11px; border-top: 1px solid #2c3841; }
+.erm_menu .em_row:hover, .erm_menu .em_nav:hover, .erm_menu .em_close:hover { background: {{hover}}; }
+.erm_menu .em_row.em_selected { background: {{tint}}; border-left-color: {{focus}}; color: {{text}}; }
+.erm_menu .em_urgent { border-left-color: {{warning}}; }
+.erm_menu .em_icon { min-width: 44px; color: {{muted}}; }
+.erm_menu .em_name { font-weight: 500; }
+.erm_menu .em_detail { padding: 0 14px 0 10px; color: {{muted}}; font-size: 12px; }
+.erm_menu .em_selected .em_detail, .erm_menu .em_selected .em_icon { color: {{accent_text}}; }
+.erm_menu .em_empty { padding: 23px 12px; color: {{muted}}; }
+.erm_menu .em_footer { padding-top: 11px; border-top: 1px solid {{border}}; }
 .erm_menu .em_nav {
   min-height: 27px; min-width: 30px; margin-right: 6px;
-  border: 1px solid #3e4d58; border-radius: 6px; color: #cfdae4;
+  border: 1px solid {{border}}; border-radius: 6px; color: {{text}};
 }
-.erm_menu .em_legend { font-size: 12px; color: #9caeba; margin-left: 4px; }
+.erm_menu .em_legend { font-size: 12px; color: {{muted}}; margin-left: 4px; }
 .erm_menu .em_accept {
-  font-weight: bold; background: #81debe; color: #0b2621;
+  font-weight: bold; background: {{accent}}; color: {{on_accent}};
   padding: 5px 14px; border-radius: 7px; font-size: 13px;
 }
-.erm_menu .em_accept:hover { background: #a3f1d6; }
-.erm_menu .em_accept:disabled { background: #253236; color: #a1b3bb; }
+.erm_menu .em_accept:hover { background: {{accent_hover}}; }
+.erm_menu .em_accept:disabled { background: {{card_alt}}; color: {{muted}}; }
 .erm_menu.em_dense .em_row { min-height: 34px; }
 .erm_menu.em_touch .em_row { min-height: 56px; }
 .erm_menu.em_touch .em_name, .erm_menu.em_touch .em_input { font-size: 18px; }

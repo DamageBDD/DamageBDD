@@ -59,6 +59,11 @@ get_apps() ->
             label => "ERM Shop"
         },
         #{
+            module => erm_appearance,
+            icon => create_bitmap("Appearance"),
+            label => "Theme & Appearance"
+        },
+        #{
             module => erm_chat,
             icon => create_bitmap("ECAI Chat"),
             label => "ECAI Chat"

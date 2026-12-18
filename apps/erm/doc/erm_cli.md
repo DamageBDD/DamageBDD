@@ -23,6 +23,7 @@ graphical autostart hook already starts the service.
 | Command | Effect |
 | --- | --- |
 | `erm apps` | List the packaged app catalog, even with the service stopped |
+| `erm appearance` / `erm open appearance` | Open [Theme & Appearance](erm_appearance.md) to customise ERM apps |
 | `erm lens` / `erm open lens` | Reveal or launch the Lens feed |
 | `erm chat` | Open ECAI conversations |
 | `erm dj` | Open ECDJ controls |

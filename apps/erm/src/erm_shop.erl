@@ -247,6 +247,11 @@ click(copy, #{view := pay, verified := true, model := #{active :=
             end
     end;
 click(_, #{model := #{active := A}} = S) when A =/= undefined -> S;
+click(appearance,S) ->
+    case erm_appearance:show() of
+        ok -> S;
+        _ -> erm_shop_ui:notice(<<"Could not open Theme & Appearance.">>),S
+    end;
 click(try_woocommerce, #{view := shop,config := #{mode := preview} = Original} = S) ->
     {ok,C} = erm_shop_model:config(#{mode => woocommerce}),
     switch_catalogue(C,S#{sample_config => Original});

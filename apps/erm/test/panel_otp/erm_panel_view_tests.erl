@@ -2,6 +2,18 @@
 -include_lib("eunit/include/eunit.hrl").
 -define(V,erm_panel_view).
 
+themed_tags_test() ->
+    %% Theme changes must not affect positional selectors or dock geometry.
+    Template = ?V:stylesheet(16),
+    Themes = erm_theme:names(),
+    Css = [erm_theme:render(Template,(erm_theme:defaults())#{theme := T}) || T <- Themes],
+    ?assertEqual(length(Themes),length(lists:usort(Css))),
+    [begin
+        ?assertEqual(nomatch,binary:match(Style,<<"{{">>)),
+        ?assertMatch({_,_},binary:match(Style,<<".ep_selected16 > button:nth-child(16)">>)),
+        ?assertMatch({_,_},binary:match(Style,<<"font: bold 12px 'DejaVu Sans'">>))
+    end || Style <- Css].
+
 config_test() ->
     Get = fun(M) -> erm_panel:config(fun(K,D) -> maps:get(K,M,D) end) end,
     ?assertMatch(#{edge:=top,height:=38,primary:=0,zones:=[_,_,_,_]}, Get(#{})),
@@ -78,7 +90,8 @@ text_test() ->
     ?assertEqual([16#b7,16#2581,16#2588],?V:spark([#{cpu=>100},#{cpu=>0},#{cpu=>undefined}])),
     Markup = erm_panel_flyout:zone_text([#{zone=><<"<x&y>">>,day=>false,
         time=><<"04:30">>,weekday=><<"Thu">>,offset=><<"UTC+10:30">>}],zone,490),
-    ?assertMatch({_,_},binary:match(Markup,<<"&lt;x&amp;y&gt;">>)).
+    ?assertMatch({_,_},binary:match(Markup,<<"&lt;x&amp;y&gt;">>)),
+    ?assertEqual(nomatch,binary:match(Markup,<<"foreground=">>)).
 
 hover_regions_test() ->
     %% One status notifier, two native slots and the tray page arrow.

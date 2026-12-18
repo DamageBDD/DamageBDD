@@ -13,7 +13,7 @@ open(Input, Opts, Instance) ->
     #{width:=Width,height:=Height,style:=Style,per:=Per} = Layout = plan(W,H,Opts,Items),
     Model = erm_menu_model:new(Items,Per,maps:get(rank,Opts,true)),
     {ok,Css} = file:read_file(filename:join(priv(),"menu.css")),
-    ok = gtkgs:set_stylesheet(erm_menu,Css),
+    ok = gtkgs:set_themed_stylesheet(erm_menu,Css),
     Title = maps:get(title,Opts,<<"Choose an item">>),
     Win = widget(window,gtkgs:server(),[{title,Title},{wm_class,"erm_menu"},
         {wm_instance,Instance},{width,Width},{height,Height},{show,false},{chat_shortcuts,true},

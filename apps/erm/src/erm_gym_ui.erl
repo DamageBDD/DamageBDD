@@ -12,7 +12,7 @@ open() ->
         Dir -> Dir
     end,
     {ok,Css} = file:read_file(filename:join([Priv,"erm_gym","gym.css"])),
-    ok = gtkgs:set_stylesheet(erm_gym_style,Css),
+    ok = gtkgs:set_themed_stylesheet(erm_gym_style,Css),
     {gtkgs_ref,_,_} = gtkgs:create(window,gym_window,gtkgs:server(),
         [{title,"ERM Gym"},{wm_class,"erm_gym"},{wm_instance,"erm_gym"},
          {width,1110},{height,805},{min_width,700},{min_height,480},
@@ -73,6 +73,11 @@ header(Root,V,A) ->
     space(H),
     case V of
         planner -> label(H,"DRAFT    /    Changes go live when you publish","muted");
+        plan ->
+            w(button,gym_appearance,H,[{icon_name,"preferences-system-symbolic"},
+                 {class,"line"},{tooltip,"Theme & Appearance"},{accessible_label,"Theme & Appearance"},
+                 {data,appearance}]),
+            btn(H,"RPE guide",guide,"line");
         guide -> btn(H,"Back",back,"primary");
         live ->
             btn(H,"RPE guide",guide,"quiet"),
