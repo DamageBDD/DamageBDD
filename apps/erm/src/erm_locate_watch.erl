@@ -174,7 +174,9 @@ cancel(#{timer := Ref} = S) ->
 close(S) ->
     case maps:get(port, S) of
         undefined -> ok;
-        Port -> catch erlang:port_close(Port)
+        Port ->
+            %% An exit notification can arrive after the port has closed.
+            try erlang:port_close(Port) catch error:badarg -> ok end
     end,
     (cancel(S))#{port := undefined}.
 

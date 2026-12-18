@@ -71,7 +71,7 @@ lifecycle() ->
         standalone(fun() -> ok end)
     after
         persistent_term:erase({erm, damage_dev_shell}),
-        catch gen_server:stop(Sup),
+        try gen_server:stop(Sup) catch exit:noproc -> ok end,
         os:unsetenv("ERM_USER_SERVICE")
     end.
 
@@ -124,7 +124,7 @@ standalone(F) ->
         after 4000 -> error(watcher_start_timeout) end,
         F()
     after
-        catch erlang:port_command(Other, <<"stop\n">>),
+        try erlang:port_command(Other, <<"stop\n">>) catch error:badarg -> ok end,
         receive {Other, {exit_status, _}} -> ok after 4000 -> error(watcher_stop_timeout) end
     end.
 
