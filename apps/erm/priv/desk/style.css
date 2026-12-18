@@ -1,0 +1,76 @@
+.desk, .desk-dialog {
+    background: #0c1b30;
+    color: #fff;
+    font-family: "Inter", "Cantarell", "Noto Sans", sans-serif;
+    font-size: 14px;
+}
+.desk viewport, .desk scrolledwindow, .desk-dialog viewport, .desk-dialog scrolledwindow {
+    border: none; background: transparent;
+}
+.desk label, .desk-dialog label { color: inherit; }
+.desk button, .desk-dialog button {
+    color: #f5fbff; border: 1px solid transparent; border-radius: 14px;
+    background: transparent; box-shadow: none; text-shadow: none;
+    padding: 0; min-width: 0; min-height: 0;
+    transition: background-color 100ms ease;
+}
+.desk button:hover, .desk-dialog button:hover, .desk .selected {
+    background-color: rgba(196,229,255,.16); border-color: rgba(216,241,255,.24);
+}
+.desk button:focus, .desk-dialog button:focus {outline: 2px solid #92eee5; outline-offset: -3px;}
+.desk .tile { padding: 8px 4px; }
+.desk .filename {
+    font-weight: 600; font-size: 14px; color: white;
+    text-shadow: 0 1px 3px rgba(0,0,0,.9), 0 0 6px rgba(0,0,0,.75);
+}
+.desk .small .filename { font-size: 12px; }
+.desk .glass, .desk .notice {
+    background-color: rgba(11,27,48,.78);
+    border: 1px solid rgba(236,250,255,.2); border-radius: 22px;
+    box-shadow: 0 5px 14px rgba(4,13,34,.10);
+}
+.desk .clock {text-shadow: 0 2px 10px rgba(0,7,34,.42);}
+.desk .time {font-size: 70px; letter-spacing: -3px; font-weight: 500;}
+.desk .twelve {font-size: 48px; letter-spacing: -2px;}
+.desk .date {font-size: 16px; font-weight: 500; margin-bottom: 7px;}
+.desk .small .time {font-size: 40px; letter-spacing: -1px;}
+.desk .small .twelve {font-size: 26px;}
+.desk .small .date {font-size: 13px; margin: 0;}
+.desk .weather, .desk .focus {padding: 14px 16px; border-radius: 21px;}
+.desk .small .weather, .desk .small .focus {padding: 7px 10px;}
+.desk .small .weather {min-height: 54px;}
+.desk .lead, .desk-dialog .lead {font-size: 17px; font-weight: 600;}
+.desk .small .lead {font-size: 14px;}
+.desk .sub {font-size: 14px; color: #c7d5e7; font-weight: 500;}
+.desk .small .sub {font-size: 12px;}
+.desk .count {font-size: 23px; font-weight: 600; font-feature-settings: "tnum";}
+.desk .small .count {font-size: 18px;}
+.desk .credit {font-size: 12px; color: #b8e8fa; padding: 0 4px 6px;}
+.desk button.play, .desk-dialog button.positive {
+    background: #a2f2da; color: #0d3642; font-weight: 600;
+}
+.desk button.play {min-height: 44px; min-width: 44px; border-radius: 24px;}
+.desk button.play:hover, .desk-dialog button.positive:hover {background: #c9fff0;}
+.desk button:disabled {opacity: .4;}
+.desk .tools {padding: 5px; border-radius: 26px;}
+.desk .tool {padding: 0 14px; min-height: 44px; border-radius: 19px; font-weight: 500;}
+.desk .small .tool {padding: 0; min-width: 46px; min-height: 46px;}
+.desk .quiet, .desk-dialog .quiet {min-height: 44px; min-width: 44px;}
+.desk .pet {padding: 0;}
+.desk .notice {padding: 14px 20px; font-weight: 600; background-color: #152943;}
+.desk-dialog .sheet {padding: 12px 16px; background: #14233b; border: 1px solid #3d536b;}
+.desk-dialog .title {font-size: 19px; font-weight: bold;}
+.desk-dialog .note {color: #c2d4e5; font-size: 13px; padding: 4px 0;}
+.desk-dialog .action, .desk-dialog .swatch, .desk-dialog .destructive,
+.desk-dialog .positive {min-height: 46px; min-width: 24px; padding: 0 12px;}
+.desk-dialog .action, .desk-dialog .swatch {background: #203651;}
+.desk-dialog .swatch {padding: 7px;}
+.desk-dialog .destructive {background: #78374b;}
+.desk-dialog .action:hover, .desk-dialog .swatch:hover {background: #2a4665;}
+.desk-dialog .option {min-height: 45px; padding: 0 5px;}
+.desk-dialog switch {min-height: 28px; min-width: 50px;}
+.desk-dialog entry {min-height: 44px; padding: 0 10px; border-radius: 10px; color: white; background: #0c1b30;}
+.desk-dialog .link {color: #a2f2da; min-height: 36px;}
+.desk-dialog .day, .desk-dialog .weekday, .desk-dialog .today {min-height: 36px;}
+.desk-dialog .weekday {color: #a8bfd8; font-size: 12px;}
+.desk-dialog .today {background: #a2f2da; color: #10243b; border-radius: 14px;}

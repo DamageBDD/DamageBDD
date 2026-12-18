@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Use the matching clean release or an already compiled development checkout.
+set -eu
+[[ $# -le 1 ]] || exit 64
+mode=${1-start}
+case $mode in
+    start|settings|stop|preview) ;;
+    *) printf 'usage: erm-desk [start|settings|stop|preview]\n' >&2; exit 64 ;;
+esac
+dir=$(dirname -- "$(readlink -f -- "$0")")
+if [[ -x $dir/erm-desktop ]]; then
+    exec "$dir/erm-desktop" desk "$mode"
+fi
+release=${ERM_DESKTOP_RELEASE:-}
+if [[ -z $release ]]; then
+    ebin=
+    case $dir in
+        */lib/erm-*/priv/herbstluftwm/bin)
+            release=${dir%/lib/erm-*/priv/herbstluftwm/bin} ;;
+        */apps/erm/priv/herbstluftwm/bin)
+            ebin=${dir%/apps/erm/priv/herbstluftwm/bin}/_build/default/lib/erm/ebin ;;
+        */lib/erm/priv/herbstluftwm/bin)
+            ebin=${dir%/priv/herbstluftwm/bin}/ebin ;;
+    esac
+    if [[ -n $ebin && -r $ebin/erm_desk.beam && -r $ebin/erm_desk_weather.beam ]] && command -v erl >/dev/null; then
+        ulimit -c 0
+        unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS
+        export ERM_DESK_PATH=$PATH ERL_CRASH_DUMP=/dev/null ERL_EPMD_ADDRESS=127.0.0.1
+        exec erl +S 2:2 +A 1 -boot no_dot_erlang -pa "$ebin" -noshell -noinput -s erm_desk main -extra "$mode"
+    fi
+fi
+desktop=${release:-/opt/erm-user}/bin/erm-desktop
+if [[ ! -x $desktop ]]; then
+    printf 'ERM Desk requires a built checkout or an installed desktop release.\n' >&2
+    exit 69
+fi
+exec "$desktop" desk "$mode"

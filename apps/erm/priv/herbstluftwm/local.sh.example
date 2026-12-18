@@ -10,6 +10,7 @@
 # export HLWM_X11_DISPLAY=:1 # pin a particular local X11 session if necessary
 # ERM_HLWM_NOTIFY=1          # show reload notification
 # ERM_KDECONNECT_INDICATOR=0  # skip the separate KDE tray icon at next login
+# ERM_DESK=on               # off restores the root background on reload
 # ERM_PANEL=auto            # auto | off
 # ERM_DESKTOP_RELEASE=/opt/erm-user  # for a copied config and a custom release path
 # ERM_PANEL_EDGE=top        # top | bottom

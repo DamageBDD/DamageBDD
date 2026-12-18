@@ -13,6 +13,13 @@ import unittest
 SOURCE = Path(sys.argv.pop(1)).resolve()
 
 
+def desk_dependencies(target):
+    packages = {"pacman": ("python-cairo", "python-gobject", "gtk3"),
+                "deb": ("python3-gi-cairo", "python3-gi", "gir1.2-gtk-3.0"),
+                "rpm": ("python3-cairo", "python3-gobject", "gtk3")}
+    return [arg for name in ("ca-certificates", "curl", *packages[target]) for arg in ("--depends", name)]
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -180,7 +187,7 @@ sys.exit(status)
         self.assertEqual(["--after-upgrade", "post install script.sh",
                           "--after-remove", str(self.desktop / "erm-cli-cleanup"),
                           "--depends", "gst-libav", "--depends", "gst-plugins-good",
-                          "--depends", "gst-plugins-base",
+                          "--depends", "gst-plugins-base", *desk_dependencies("pacman"),
                           "--depends", "xdg-desktop-portal",
                           "--depends", "i3lock", "--depends", "xorg-xprop", *args], fpm["argv"])
 
@@ -195,14 +202,14 @@ sys.exit(status)
                 media = (["--depends", "gst-libav", "--depends", "gst-plugins-good",
                           "--depends", "gst-plugins-base"] if target == "pacman" else [])
                 self.assertEqual(["--after-remove", str(self.desktop / "erm-cli-cleanup"),
-                                  *media, "--depends", "xdg-desktop-portal",
+                                  *media, *desk_dependencies(target), "--depends", "xdg-desktop-portal",
                                   "--depends", "i3lock", "--depends", xprop, *args],
                                  self.records()[-1]["argv"])
 
     def test_arch_media_dependencies_preserve_existing_version_constraints(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["-t", "pacman", "-n", "erm-user", "--after-remove", "cleanup",
-                "--depends", "xorg-xprop", "--depends", "i3lock",
+                *desk_dependencies("pacman"), "--depends", "xorg-xprop", "--depends", "i3lock",
                 "--depends", "xdg-desktop-portal >= 1.18",
                 "-d", "gst-plugins-base >= 1.24", "--depends=gst-plugins-good>=1.24",
                 "--depends", "gst-libav=1.24", "payload"]
@@ -213,7 +220,7 @@ sys.exit(status)
     def test_missing_arch_media_dependency_is_inserted_before_payload_separator(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["--output-type=pacman", "--name=erm-user", "--after-remove", "cleanup",
-                "--depends", "xorg-xprop", "--depends", "i3lock",
+                *desk_dependencies("pacman"), "--depends", "xorg-xprop", "--depends", "i3lock",
                 "--depends", "xdg-desktop-portal",
                 "--depends=gst-plugins-base", "-d", "gst-plugins-good", "--", "payload with spaces"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
@@ -230,7 +237,7 @@ sys.exit(status)
     def test_existing_locker_and_display_dependencies_are_preserved_once(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
         args = ["-t", "deb", "-n", "erm-user", "--depends", "i3lock", "--depends=x11-utils",
-                "--depends=xdg-desktop-portal", "--after-remove", "cleanup", "payload"]
+                "--depends=xdg-desktop-portal", *desk_dependencies("deb"), "--after-remove", "cleanup", "payload"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(args, self.records()[-1]["argv"])
@@ -242,7 +249,7 @@ sys.exit(status)
             args = ["-t", "deb", "-n", "erm-user", *hook, "payload"]
             result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(["--depends", "xdg-desktop-portal", "--depends", "i3lock",
+            self.assertEqual([*desk_dependencies("deb"), "--depends", "xdg-desktop-portal", "--depends", "i3lock",
                               "--depends", "x11-utils", *args], self.records()[-1]["argv"])
 
     def test_adapter_preserves_non_arch_commands_and_exit_status(self):

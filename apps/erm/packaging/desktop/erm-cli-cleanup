@@ -24,15 +24,14 @@ done
 if [ -e "$prefix/opt/erm-user/bin/erm" ] || [ -L "$prefix/opt/erm-user/bin/erm" ]; then
     exit 0
 fi
-for name in erm erm-shell; do
+for name in erm erm-shell erm-desk; do
     alias=$prefix/usr/bin/$name
     if [ -L "$alias" ] && [ "$(readlink -- "$alias")" = "/opt/erm-user/bin/$name" ]; then
         rm -- "$alias"
     fi
 done
-# A dangling portal descriptor could still be selected over another
-# backend. Remove only setup's links, never local replacements.
-for path in usr/lib/systemd/user/xdg-desktop-portal-erm.service \
+# Remove only setup's XDG metadata links, preserving local replacements.
+for path in usr/share/applications/erm-desk.desktop usr/lib/systemd/user/xdg-desktop-portal-erm.service \
         usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service \
         usr/share/xdg-desktop-portal/portals/erm.portal usr/share/xdg-desktop-portal/erm-portals.conf; do
     parent=$prefix/${path%/*}

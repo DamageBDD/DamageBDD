@@ -40,7 +40,7 @@ if [[ ${ERM_KDECONNECT_INDICATOR:-1} == 1 && -n $service_state ]] && exists kdec
 fi
 if [[ $TOUCH_MODE == 1 ]]; then run_once touchegg touchegg; fi
 # Never pkill broad command lines on reload. The lock follows this daemon.
-if [[ -n $service_state && -x $HOME/.local/bin/hourwall ]] && exists flock; then
+if [[ ${desk_mode:-} != start && -n $service_state && -x $HOME/.local/bin/hourwall ]] && exists flock; then
     (flock -n 9 || exit 0; exec "$HOME/.local/bin/hourwall" daemon) \
         9>"$service_state/hourwall.lock" &
 fi

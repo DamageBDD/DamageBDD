@@ -1,5 +1,27 @@
 # Session startup runs after releasing the WM repaint lock.
+# Keep the original root background available if the surface is stopped.
 if [[ -f $HOME/.wallpaper ]] && exists feh; then feh --bg-scale "$HOME/.wallpaper" & fi
+
+# Both managed and standalone logins reach this point after WM setup. A second
+# start forwards the display settings to the existing surface on this X server.
+desk_mode=
+if [[ -x $HLWM_BIN/erm-desk ]]; then
+    if [[ ${ERM_DESK:-on} != off ]]; then
+        desk_mode=start
+        hc setenv ERM_DESK_ACTIVE 1
+    elif [[ $(hc getenv ERM_DESK_ACTIVE 2>/dev/null) == 1 ]]; then
+        # Turning off via local.sh and reload also retires the running surface.
+        hc unsetenv ERM_DESK_ACTIVE
+        desk_mode=stop
+    fi
+    if [[ -n $desk_mode ]]; then
+        (
+            export PLATFORM TOUCH_MODE ERM_PANEL ERM_PANEL_EDGE ERM_PANEL_HEIGHT ERM_DESKTOP_RELEASE
+            export ERM_PANEL_PRIMARY="${terminal_primary:-0}"
+            exec "$HLWM_BIN/erm-desk" "$desk_mode"
+        ) </dev/null &
+    fi
+fi
 if exists xset; then
     if [[ $TOUCH_MODE == 1 ]]; then
         xset s 600; xset dpms 900 1200 1800

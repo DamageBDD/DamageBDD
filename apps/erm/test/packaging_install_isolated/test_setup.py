@@ -38,7 +38,7 @@ class SetupTests(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.commands) + os.pathsep + os.environ["PATH"],
                         ERM_SETUP_TEST_LOG=str(self.log))
         self.env.pop("ERM_LOGIN_MANAGER", None)
-        for name in ["erm", "erm-user", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
+        for name in ["erm", "erm-user", "erm-desk", "erm-desktop", "erm-tty-owner", "erm-session", "erm-session-ready",
                      "erm-login-manager"]:
             p = self.release / "bin" / name
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -71,6 +71,7 @@ class SetupTests(unittest.TestCase):
             p.write_text("#!/bin/sh\nexit 0\n")
             p.chmod(0o755)
         mappings = {
+            "erm-desk.desktop": PACKAGE.parent / "priv/applications/erm-desk.desktop",
             "greetd.toml": PACKAGE / "greetd/config.toml",
             "greetd-switch.toml": PACKAGE / "greetd/switch.toml",
             "greeter.config": PACKAGE / "sysconfig/greeter.config",
@@ -90,6 +91,11 @@ class SetupTests(unittest.TestCase):
         directories = sorted(str(path.relative_to(self.release))
                              for path in self.release.rglob("*") if path.is_dir())
         self.manifest.write_text(".\n" + "\n".join(directories) + "\n")
+        # Mirror stage-release.escript in the private fixture even when
+        # checkout files inherited a restrictive umask.
+        for path in (self.release, *self.release.rglob("*")):
+            if not path.is_symlink():
+                path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o111 else 0o644)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -111,7 +117,7 @@ class SetupTests(unittest.TestCase):
     def test_install_enables_graphical_user_unit_and_desktop_entries(self):
         self.install()
         for name in ["opt/erm-user/bin/erm-setup", "usr/lib/systemd/user/erm-user.service",
-                     "usr/lib/systemd/user/erm-panel.service",
+                     "usr/lib/systemd/user/erm-panel.service", "usr/share/applications/erm-desk.desktop",
                      "usr/lib/systemd/user/erm-session.target", "etc/xdg/autostart/erm-autostart.desktop",
                      "usr/share/xsessions/erm-herbstluftwm.desktop", "etc/erm/greeter.config",
                      "etc/greetd/erm.toml", "usr/lib/systemd/system/erm-greetd-switch.service",
@@ -194,7 +200,7 @@ class SetupTests(unittest.TestCase):
 
     def test_installs_literal_cli_aliases_inside_offline_root(self):
         self.install()
-        for name in ("erm", "erm-shell"):
+        for name in ("erm", "erm-shell", "erm-desk"):
             alias = self.root / "usr/bin" / name
             self.assertTrue(alias.is_symlink())
             self.assertEqual(os.readlink(alias), f"/opt/erm-user/bin/{name}")
@@ -203,12 +209,12 @@ class SetupTests(unittest.TestCase):
     def test_cli_aliases_are_idempotent_on_install_and_package_upgrade(self):
         self.install()
         original = {name: (self.root / "usr/bin" / name).lstat().st_ino
-                    for name in ("erm", "erm-shell")}
+                    for name in ("erm", "erm-shell", "erm-desk")}
         self.install()
         result = self.post_install()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(original, {name: (self.root / "usr/bin" / name).lstat().st_ino
-                                   for name in ("erm", "erm-shell")})
+                                   for name in ("erm", "erm-shell", "erm-desk")})
 
     def test_conflicting_cli_file_is_preserved_before_any_install_changes(self):
         alias = self.root / "usr/bin/erm-shell"
@@ -260,6 +266,8 @@ class SetupTests(unittest.TestCase):
         result = self.cleanup_cli()
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse((self.root / "usr/bin/erm").is_symlink())
+        self.assertFalse(os.path.lexists(self.root / "usr/share/applications/erm-desk.desktop"))
+        self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-desk"))
         self.assertEqual(os.readlink(shell), "/opt/operator/shell")
         self.assertEqual(self.cleanup_cli().returncode, 0)
 

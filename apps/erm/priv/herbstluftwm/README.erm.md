@@ -54,7 +54,15 @@ attribute `my_erm_session_ready` to the token and emits `erm_session_ready`.
 ERM waits for that exact token before starting its user runtime and tmux work.
 Optional panels and desktop services start after readiness.
 
-Autostart never starts a second ERM process or invokes the legacy Python tmux
+The bundled WM starts ERM Desk on the authenticated display. Use
+`erm-desk settings` for backgrounds, icons and widgets, or `erm-desk preview`
+to try the layout in a window. The standalone surface can be stopped with
+`erm-desk stop`. To keep it off after a reload or login, set `ERM_DESK=off`
+in `local.sh` and run `herbstclient reload`. That also restores the optional
+`hourwall` startup. The original `~/.wallpaper` remains available on the
+X root when `feh` is installed.
+
+Autostart never starts a second ERM user runtime or invokes the legacy Python tmux
 workspace launcher. Reloading the WM reapplies configuration and publishes the
 same token without recreating workspaces. The existing Python window index and browser bridge supply the window
 and tab snapshot. ERM renders the picker in GTKGS.

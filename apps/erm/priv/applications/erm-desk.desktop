@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Desktop Settings
+Comment=Choose a background and manage desktop icons and widgets
+Exec=erm-desk settings
+TryExec=erm-desk
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=Wallpaper;Background;Widgets;Icons;

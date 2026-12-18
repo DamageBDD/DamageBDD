@@ -87,10 +87,10 @@ safe_destination() {
 for path in "$target" "$prefix/usr/bin" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
     "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/systemd/system" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
     "$prefix/usr/share/xdg-desktop-portal/portals" "$prefix/usr/share/dbus-1/services" \
-    "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"; do
+    "$prefix/usr/share/applications" "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"; do
     safe_destination "$path"
 done
-for name in erm erm-shell erm-user erm-desktop erm-tty-owner erm-login-manager erm-session erm-session-ready erm-setup; do
+for name in erm erm-shell erm-desk erm-user erm-desktop erm-tty-owner erm-login-manager erm-session erm-session-ready erm-setup; do
     [ -x "$source/bin/$name" ] || { echo "prepared ERM release is missing bin/$name" >&2; exit 66; }
 done
 # Detect conflicts before replacing the release. A link back into the
@@ -106,12 +106,12 @@ release_link() {
     exit 73
 }
 release_links() {
-    for name in erm erm-shell; do
+    for name in erm erm-shell erm-desk; do
         release_link "$1" "$prefix/usr/bin/$name" "/opt/erm-user/bin/$name"
     done
-    # Only ERM sessions select this D-Bus activated file chooser. Keep
-    # links relative so the metadata is also readable in an offline root.
-    for path in usr/lib/systemd/user/xdg-desktop-portal-erm.service \
+    # Keep XDG metadata links relative for offline images. Only ERM
+    # sessions select this D-Bus activated file chooser.
+    for path in usr/share/applications/erm-desk.desktop usr/lib/systemd/user/xdg-desktop-portal-erm.service \
             usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service \
             usr/share/xdg-desktop-portal/portals/erm.portal usr/share/xdg-desktop-portal/erm-portals.conf; do
         relative=$(realpath -ms --relative-to="$prefix/${path%/*}" "$target/share/erm-desktop/${path##*/}")
@@ -122,7 +122,7 @@ release_links check
 for name in releases/start_erl.data share/erm-user/systemd/user/erm-user.service \
     share/erm-user/systemd/user/erm-panel.service \
     share/erm-user/erm-autostart.desktop share/erm-user/erm-herbstluftwm.desktop \
-    share/erm-desktop/erm.portal share/erm-desktop/erm-portals.conf \
+    share/erm-desktop/erm-desk.desktop share/erm-desktop/erm.portal share/erm-desktop/erm-portals.conf \
     share/erm-desktop/org.freedesktop.impl.portal.desktop.erm.service share/erm-desktop/xdg-desktop-portal-erm.service \
     share/erm-desktop/erm-greetd-switch.service share/erm-desktop/check-switch-vt.py share/erm-desktop/greetd-switch.toml \
     share/erm-desktop/greetd.toml share/erm-desktop/greetd-erm.conf \
@@ -254,7 +254,7 @@ user_share=$target/share/erm-user
 install -d -m 0755 "$prefix/usr/bin" "$prefix/usr/lib/erm-greeter/bin" "$prefix/usr/lib/erm-session/bin" \
     "$prefix/usr/lib/systemd/user" "$prefix/usr/lib/systemd/system" "$prefix/usr/lib/sysusers.d" "$prefix/usr/lib/tmpfiles.d" \
     "$prefix/usr/share/xdg-desktop-portal/portals" "$prefix/usr/share/dbus-1/services" \
-    "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"
+    "$prefix/usr/share/applications" "$prefix/usr/share/xsessions" "$prefix/etc/xdg/autostart" "$prefix/etc/erm" "$prefix/etc/greetd"
 install_file() {
     safe_destination "$3"
     install -m "$1" "$2" "$3"

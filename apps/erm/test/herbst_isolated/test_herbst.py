@@ -386,6 +386,11 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
 
     def test_panel_settings_and_owner_follow_managed_login_and_reload(self):
         shutil.copyfile(ASSETS / 'conf.d/80-session.sh', self.config / 'conf.d/80-session.sh')
+        self.write_program(self.config / 'bin/erm-desk', '''
+import json, os, sys
+with open(os.environ['ERM_TEST_LOG'], 'a') as f:
+    f.write(json.dumps(['erm-desk', *sys.argv[1:]]) + '\\n')
+''')
         self.write_program(self.bin / 'systemctl', '''
 import json, os, sys
 with open(os.environ['ERM_TEST_LOG'], 'a') as f:
@@ -397,6 +402,7 @@ with open(os.environ['ERM_TEST_LOG'], 'a') as f:
         self.assertEqual(self.run_autostart().returncode, 0)
         rows = self.commands()
         ready = rows.index(['set_attr', 'my_erm_session_ready', 'login-token-1'])
+        self.assertLess(ready, rows.index(['erm-desk', 'start']))
         self.assertLess(rows.index(['setenv', 'ERM_PANEL_CONFIG_POLICY', 'off']), ready)
         self.assertLess(rows.index(['setenv', 'ERM_PANEL_CONFIG_HEIGHT', '52']), ready)
         self.assertFalse(any(row[0] == 'systemctl' for row in rows))
@@ -520,6 +526,42 @@ if name == 'pgrep':
                                 env=self.env, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def test_desk_respects_local_options_on_managed_and_standalone_sessions(self):
+        command = self.bin / 'erm-desk'
+        command.write_text("""#!/bin/sh
+printf '%s\\n' "$1" "$PLATFORM" "$TOUCH_MODE" "$ERM_PANEL" "$ERM_PANEL_EDGE" \\
+    "$ERM_PANEL_HEIGHT" "$ERM_PANEL_PRIMARY" "$ERM_DESKTOP_RELEASE"
+""")
+        command.chmod(0o755)
+        script = '''
+            source "$ERM_TEST_COMMON"
+            hc() { [[ "$1" == getenv ]] && echo "$prior"; return 0; }
+            PLATFORM=pinephone TOUCH_MODE=1 terminal_primary=2
+            ERM_PANEL=off ERM_PANEL_EDGE=bottom ERM_PANEL_HEIGHT=60
+            ERM_DESKTOP_RELEASE="/opt/custom path"
+            source "$1"
+            wait
+        '''
+        for managed in ('1', '0'):
+            for desk, prior, mode in [('on', '0', 'start'), ('off', '0', None), ('off', '1', 'stop')]:
+                with self.subTest(managed=managed, desk=desk, prior=prior):
+                    env = dict(self.env, ERM_MANAGED_SESSION=managed, ERM_DESK=desk, prior=prior)
+                    result = subprocess.run([shutil.which('bash'), '-c', script, 'test',
+                                             ASSETS / 'conf.d/80-session.sh'],
+                                            env=env, check=True, capture_output=True, text=True, timeout=5)
+                    settings = ['pinephone', '1', 'off', 'bottom', '60', '2', '/opt/custom path']
+                    self.assertEqual(result.stdout.splitlines(), [mode, *settings] if mode else [])
+
+    def test_hourwall_stays_idle_when_the_desktop_supplies_the_background(self):
+        (self.bin / 'flock').symlink_to(shutil.which('flock'))
+        tool = self.root / '.local/bin/hourwall'
+        tool.parent.mkdir(parents=True)
+        tool.symlink_to(self.bin / 'clipmenud')
+        self.env['desk_mode'] = 'start'
+        self.assertNotIn(['hourwall', 'daemon'], self.service_commands())
+        self.env['desk_mode'] = 'stop'
+        self.assertIn(['hourwall', 'daemon'], self.service_commands())
 
     def test_native_device_widget_can_run_without_the_extra_indicator(self):
         for tool in ('kdeconnectd', 'kdeconnect-indicator'):

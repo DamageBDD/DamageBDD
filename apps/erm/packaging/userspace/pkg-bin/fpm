@@ -63,13 +63,15 @@ done
 # broker. The desktop supplies its own backend for FileChooser.
 if [ "$package_name" = erm-user ]; then
     case "$target" in
-        deb) xprop_package=x11-utils ;;
-        rpm) xprop_package=xprop ;;
-        pacman) xprop_package=xorg-xprop ;;
+        deb) xprop_package=x11-utils; desk_packages='gir1.2-gtk-3.0 python3-gi python3-gi-cairo' ;;
+        rpm) xprop_package=xprop; desk_packages='gtk3 python3-gobject python3-cairo' ;;
+        pacman) xprop_package=xorg-xprop; desk_packages='gtk3 python-gobject python-cairo' ;;
         *) xprop_package= ;;
     esac
     if [ -n "$xprop_package" ]; then
-        for dependency in "$xprop_package" i3lock xdg-desktop-portal; do
+        # The optional ERM Desk surface uses native GTK/GIO and Cairo.
+        # Weather uses the system curl with its default certificate store.
+        for dependency in "$xprop_package" i3lock xdg-desktop-portal $desk_packages curl ca-certificates; do
             case "$dependencies" in
                 *" $dependency "*) ;;
                 *) set -- --depends "$dependency" "$@" ;;

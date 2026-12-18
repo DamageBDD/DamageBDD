@@ -15,9 +15,10 @@ SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
                 "erm_shop_woocommerce", "erm_shop_cln", "erm_shop_rest", "erm_shop_qr")
 ERL = os.environ.get("ERL", shutil.which("erl"))
 ESCRIPT = os.environ.get("ESCRIPT", shutil.which("escript"))
+DESK_MODULES = ("erm_desk", "erm_desk_weather")
 SHOT_MODULES = ("erm_shot", "erm_shot_x11", "erm_shot_export")
 HERBST_EXECUTABLES = ("autostart", "bin/display-layout", "bin/erm-switch-lock", "bin/session-menu", "bin/term.sh",
-                      "bin/screenshot.sh",
+                      "bin/screenshot.sh", "bin/erm-desk",
                       "bin/focus-term.sh", "bin/focus-tag.sh", "bin/window-index", "bin/x11-env", "bin/erm-menu")
 MENU_MODULES = ("erm_menu", "erm_menu_session", "erm_menu_exec", "erm_menu_model", "erm_menu_view", "erm_menu_x11",
                 "erm_window_layout", "erm_appmenu", "erm_clipmenu", "erm_passmenu",
@@ -117,6 +118,47 @@ class LauncherTests(unittest.TestCase):
         for args in (("menu",), ("menu", "-eval"), ("menu", "unknown"), ("menu", "apps", "extra")):
             self.assertEqual(self.run_launcher(*args).returncode, 64)
         self.assertFalse((self.root / "owner.log").exists())
+
+    def test_desk_uses_clean_boot_and_preserves_the_session_path(self):
+        command = Path(shutil.copy2(APP / "priv/herbstluftwm/bin/erm-desk", self.root / "bin"))
+        path = str(self.root / "login bin") + os.pathsep + os.environ["PATH"]
+        env = dict(os.environ, ERL_FLAGS="-name hostile@localhost", PATH=path)
+        for mode in ("start", "settings", "stop", "preview"):
+            with self.subTest(mode=mode):
+                result = subprocess.run([command, mode], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(args[:3], ["unset"] * 3)
+                self.assertEqual(args[args.index("-boot") + 1], str(self.root / "releases/0.1.0/desktop_clean"))
+                self.assertEqual(args[-7:], ["-noshell", "-noinput", "-s", "erm_desk", "main", "-extra", mode])
+        for args in ((), ("-eval",), ("other",), ("start", "extra")):
+            self.assertEqual(self.run_launcher("desk", *args).returncode, 64)
+        self.assertFalse((self.root / "owner.log").exists())
+        (self.root / "erts-1.2.3/bin/erlexec").write_text('#!/bin/sh\necho "$ERM_DESK_PATH"\n')
+        result = subprocess.run([command], env=env, capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.rstrip(), path)
+
+    def test_desk_development_launcher_resolves_compiled_checkout(self):
+        tools = self.root / "bin"
+        erl = tools / "erl"
+        erl.write_text('#!/bin/sh\nprintf "%s\\n" "${ERL_AFLAGS-unset}" "$@"\n')
+        erl.chmod(0o755)
+        ebin = self.root / "_build/default/lib/erm/ebin"
+        ebin.mkdir(parents=True)
+        for name in DESK_MODULES:
+            (ebin / (name + ".beam")).touch()
+        directory = self.root / "apps/erm/priv/herbstluftwm/bin"
+        directory.mkdir(parents=True)
+        command = shutil.copy2(APP / "priv/herbstluftwm/bin/erm-desk", directory)
+        env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                   ERM_DESKTOP_RELEASE="", ERL_AFLAGS="-eval hostile")
+        result = subprocess.run([command], env=env, capture_output=True, text=True, check=True)
+        args = result.stdout.splitlines()
+        self.assertEqual(args[0], "unset")
+        self.assertEqual(args[args.index("-pa") + 1], str(ebin))
+        self.assertEqual(args[-5:], ["-s", "erm_desk", "main", "-extra", "start"])
+        for extra in (("-eval",), ("start", "extra")):
+            self.assertEqual(subprocess.run([command, *extra], env=env, capture_output=True).returncode, 64)
 
     def test_shot_is_a_standalone_fixed_mode_clean_boot(self):
         for mode in ("region", "window", "full"):
@@ -308,6 +350,7 @@ class StagingTests(unittest.TestCase):
         shutil.copytree(APP / "priv/herbstluftwm", self.herbst)
         shutil.copy2(APP / "priv/menu.css", self.release / "lib/erm-0.1.0/priv/menu.css")
         shutil.copy2(APP / "priv/portal.css", self.release / "lib/erm-0.1.0/priv/portal.css")
+        shutil.copytree(APP / "priv/desk", self.release / "lib/erm-0.1.0/priv/desk")
         shutil.copytree(APP / "priv/shop", self.release / "lib/erm-0.1.0/priv/shop")
         shutil.copytree(APP / "priv/applications", self.release / "lib/erm-0.1.0/priv/applications")
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
@@ -319,7 +362,7 @@ class StagingTests(unittest.TestCase):
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
         for name in ("erm_desktop", "erm_dm_sup", "erm_dm_switch", "erm_dm_session_host", "erm_tmux", "tmux_py",
                      "erm_mpv", "erm_mpv_proc", "erm_mpv_service",
-                     *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *PORTAL_MODULES,
+                     *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *DESK_MODULES, *PORTAL_MODULES,
                      "erm_cli", "erm_cli_server", "erm_cli_apps"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
@@ -461,7 +504,7 @@ class StagingTests(unittest.TestCase):
             self.assertEqual((self.release / "share/erm-desktop" / name).read_bytes(),
                              (PACKAGE / name).read_bytes())
         for name in ("erm", "erm-shell", "erm-setup", "erm-login-manager", "erm-session", "erm-session-ready",
-                     "erm-session-menu", "erm-menu", "erm-shot"):
+                     "erm-session-menu", "erm-menu", "erm-desk", "erm-shot"):
             self.assertTrue(os.access(self.release / "bin" / name, os.X_OK), name)
         self.assertEqual(os.readlink(self.release / "bin/erm-shell"), "erm")
         self.assertEqual((self.release / "bin/erm").read_bytes(),
@@ -470,6 +513,11 @@ class StagingTests(unittest.TestCase):
                          (self.herbst / "bin/session-menu").read_bytes())
         self.assertEqual((self.release / "bin/erm-menu").read_bytes(),
                          (self.herbst / "bin/erm-menu").read_bytes())
+        self.assertEqual((self.release / "bin/erm-desk").read_bytes(),
+                         (self.herbst / "bin/erm-desk").read_bytes())
+        entry = self.release / "share/erm-desktop/erm-desk.desktop"
+        self.assertEqual(entry.read_bytes(), (APP / "priv/applications/erm-desk.desktop").read_bytes())
+        self.assertIn("Exec=erm-desk settings", entry.read_text().splitlines())
         self.assertEqual((self.release / "bin/erm-shot").read_bytes(),
                          (self.herbst / "bin/screenshot.sh").read_bytes())
         for name in ("erm-autostart.desktop", "erm-herbstluftwm.desktop"):
@@ -640,8 +688,20 @@ class StagingTests(unittest.TestCase):
                 finally:
                     shutil.copy2(APP / "priv" / name, style)
 
+    def test_desk_renderer_assets_are_required(self):
+        for name in ("main.py", "files.py", "scenery.py", "controls.py", "art.py", "style.css"):
+            with self.subTest(name=name):
+                asset = self.release / "lib/erm-0.1.0/priv/desk" / name
+                asset.unlink()
+                try:
+                    result = self.stage()
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(name, result.stderr)
+                finally:
+                    shutil.copy2(APP / "priv/desk" / name, asset)
+
     def test_all_cli_shop_menu_shot_and_portal_modules_must_be_staged(self):
-        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *PORTAL_MODULES):
+        for module in ("erm_cli", "erm_cli_server", "erm_cli_apps", *SHOP_MODULES, *MENU_MODULES, *SHOT_MODULES, *DESK_MODULES, *PORTAL_MODULES):
             with self.subTest(module=module):
                 beam = self.release / f"lib/erm-0.1.0/ebin/{module}.beam"
                 beam.unlink()
