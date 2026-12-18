@@ -2,8 +2,6 @@
 
 -vsn("0.1.0").
 
--include_lib("eunit/include/eunit.hrl").
-
 -author("Steven Joseph <steven@stevenjoseph.in>").
 
 -copyright("Steven Joseph <steven@stevenjoseph.in>").
@@ -20,7 +18,12 @@
 -export([lookup_invoice/2]).
 -export([check_invoices/0]).
 -export([create_invoice/2]).
+-export([with_credit_units/2]).
 -export([filter_valid_invoices/2]).
+
+-ifdef(TEST).
+-export([with_credit_units/3, invoice_response/1, custom_invoice/2, check_invoice_foldn/2]).
+-endif.
 
 -include_lib("kernel/include/logger.hrl").
 -include_lib("damage.hrl").
@@ -170,43 +173,14 @@ from_json(Req, #{public_key := AeAccount} = State) ->
             ((is_binary(Label) andalso Label =/= <<>>) orelse
                 (is_list(Label) andalso Label =/= []))
         ->
-            LabelBin = normalize_label(Label),
-            Desc = <<"DamageBDD credit topup">>,
-            ?LOG_INFO("Generating labeled invoice amount_sats=~p label=~p.", [AmountSats, LabelBin]),
-            Response = #{
-                status => <<"ok">>,
-                invoice => create_invoice(AmountSats, Desc, LabelBin)
-            },
-            {
-                stop,
-                cowboy_req:reply(
-                    201,
-                    #{<<"content-type">> => <<"application/json">>},
-                    jsx:encode(Response),
-                    Req2
-                ),
-                State
-            };
+            reply_invoice(custom_invoice(AmountSats, Label), Req2, State);
         #{
             amount_sats := AmountSats
         } when
             is_integer(AmountSats),
             AmountSats > 0
         ->
-            Response = #{
-                status => <<"ok">>,
-                invoice => create_invoice(AmountSats, AeAccount)
-            },
-            {
-                stop,
-                cowboy_req:reply(
-                    201,
-                    #{<<"content-type">> => <<"application/json">>},
-                    jsx:encode(Response),
-                    Req2
-                ),
-                State
-            };
+            reply_invoice(create_invoice(AmountSats, AeAccount), Req2, State);
         _Other ->
             {
                 stop,
@@ -223,10 +197,33 @@ from_json(Req, #{public_key := AeAccount} = State) ->
             }
     end.
 
-normalize_label(V) when is_binary(V), V =/= <<>> ->
-    V;
-normalize_label(V) when is_list(V), V =/= [] ->
-    unicode:characters_to_binary(V).
+%% damage_ae settles damage:<account>:<units>:<timestamp> labels verbatim.
+%% Only the server-side conversion below may issue a label in this namespace.
+custom_invoice(AmountSats, Label) ->
+    try unicode:characters_to_binary(Label) of
+        <<"damage:", _/binary>> -> {error, reserved_label};
+        Bin when is_binary(Bin), Bin =/= <<>> ->
+            create_invoice(AmountSats, <<"DamageBDD credit topup">>, Bin);
+        _ -> {error, invalid_label}
+    catch
+        error:badarg -> {error, invalid_label}
+    end.
+
+reply_invoice(Result, Req, State) ->
+    {Status, Body} = invoice_response(Result),
+    Headers = #{<<"content-type">> => <<"application/json">>},
+    {stop, cowboy_req:reply(Status, Headers, jsx:encode(Body), Req), State}.
+
+invoice_response(#{payment_request := _} = Invoice) ->
+    {201, #{status => <<"ok">>, invoice => Invoice}};
+invoice_response({error, price_unavailable}) ->
+    {503, #{status => <<"failed">>, message =>
+        <<"DAMAGE pricing unavailable. No invoice was created. Please try again later.">>}};
+invoice_response({error, reserved_label}) ->
+    {400, #{status => <<"failed">>, message =>
+        <<"The damage: label is reserved. Omit label for a DAMAGE credit invoice.">>}};
+invoice_response({error, _}) ->
+    {400, #{status => <<"failed">>, message => <<"Invalid invoice request.">>}}.
 
 delete_resource(Req, #{public_key := _AeAccount} = State) ->
     Deleted =
@@ -268,8 +265,36 @@ check_invoices() ->
         [],
         damage_cln:list_invoices([{"creation_date_start", CreationDate}])
     ).
-create_invoice(AmountSats, <<"ak_", _/binary>> = AeAccount) ->
-    DmgAmount = price_feed:sats_to_damage(AmountSats),
+create_invoice(AmountSats, <<"ak_", _/binary>> = AeAccount)
+    when is_integer(AmountSats), AmountSats > 0 ->
+    with_credit_units(AmountSats, fun(DmgAmount) ->
+        create_credit_invoice(AmountSats, AeAccount, DmgAmount)
+    end);
+create_invoice(_, _) ->
+    {error, invalid_invoice}.
+
+%% Keep side effects outside the conversion try block. An invoice or transfer
+%% error is never a reason to repeat a potentially successful operation.
+with_credit_units(AmountSats, Use) ->
+    with_credit_units(AmountSats, Use, fun price_feed:sats_to_damage/1).
+
+with_credit_units(Sats, Use, Convert) when is_binary(Sats) ->
+    try binary_to_integer(Sats) of
+        N -> with_credit_units(N, Use, Convert)
+    catch
+        error:badarg -> {error, invalid_amount}
+    end;
+with_credit_units(Sats, Use, Convert) when is_integer(Sats), Sats > 0 ->
+    try Convert(Sats) of
+        Units when is_integer(Units), Units > 0 -> Use(Units);
+        _ -> {error, price_unavailable}
+    catch
+        _:_ -> {error, price_unavailable}
+    end;
+with_credit_units(_, _, _) ->
+    {error, invalid_amount}.
+
+create_credit_invoice(AmountSats, AeAccount, DmgAmount) ->
     ?LOG_INFO(
         "Generating damage token purchase invoice amount_sats=~p ae_account=~p damage ~p.",
         [AmountSats, AeAccount, DmgAmount]
@@ -289,15 +314,13 @@ create_invoice(AmountSats, <<"ak_", _/binary>> = AeAccount) ->
     ),
     create_invoice(AmountSats, Memo, Label).
 create_invoice(AmountSats, Memo, Label) ->
-    ?LOG_DEBUG("creating invoice with memo ~p and label ~p", [Memo, Label]),
     #{
         payment_hash := PaymentHash,
         expires_at := Expiry,
         bolt11 := PaymentRequest,
         payment_secret := _PaymentSecret,
         created_index := _CreatedIndex
-    } = Invoice = damage_cln:create_invoice(AmountSats * 1000, Memo, 3600, Label),
-    ?LOG_DEBUG("created invoice ~p", [Invoice]),
+    } = damage_cln:create_invoice(AmountSats * 1000, Memo, 3600, Label),
     #{payment_request => PaymentRequest, payment_hash => PaymentHash, expiry => Expiry}.
 
 filter_valid_invoices(Invoices, AeAccount) ->
@@ -321,29 +344,32 @@ filter_valid_invoices(Invoices, AeAccount) ->
         Invoices
     ).
 
-check_invoice_foldn(Invoice, Acc) ->
-    case maps:get(<<"state">>, Invoice) of
-        <<"ACCEPTED">> ->
-            ?LOG_INFO("Cancelled Invoice ~p", [maps:get(<<"memo">>, Invoice)]),
-            Acc;
-        <<"SETTLED">> ->
-            ?LOG_INFO("Settled Invoice ~p", [Invoice]),
-            AmountPaid = maps:get(<<"amt_paid_sat">>, Invoice),
-            case maps:get(<<"memo">>, Invoice) of
-                AeAccountEncrypted when is_binary(AeAccountEncrypted) ->
-                    ?LOG_INFO("Acceptd Invoice ~p ~p", [Invoice, AmountPaid]),
-                    AeAccount = damage_utils:decrypt(AeAccountEncrypted),
-                    Result =
-                        damage_ae:transfer_damage_tokens(
-                            AeAccount,
-                            price_feed:sats_to_damage(AmountPaid)
-                        ),
-                    ?LOG_INFO("Funded contract ~p ~p", [Result, AmountPaid]),
-                    Acc ++ [Invoice];
-                _ ->
-                    Acc
-            end;
-        <<"CANCELED">> ->
-            ?LOG_DEBUG("Cancelled Invoice ~p", [maps:get(<<"memo">>, Invoice)]),
+%% The CLN listener in damage_ae owns locked labels. Only an old LND
+%% settlement with an encrypted memo belongs to this compatibility path.
+check_invoice_foldn(#{label := <<"damage:", _/binary>>}, Acc) -> Acc;
+check_invoice_foldn(#{<<"label">> := <<"damage:", _/binary>>}, Acc) -> Acc;
+check_invoice_foldn(#{<<"state">> := <<"SETTLED">>} = Invoice, Acc) ->
+    AmountPaid = maps:get(<<"amt_paid_sat">>, Invoice, undefined),
+    Memo = maps:get(<<"memo">>, Invoice, undefined),
+    case with_credit_units(AmountPaid, fun(Units) -> credit_encrypted(Memo, Units) end) of
+        ok -> Acc ++ [Invoice];
+        {error, Reason} ->
+            ?LOG_ERROR("Settled legacy invoice needs credit review settle_index=~p reason=~p",
+                [maps:get(<<"settle_index">>, Invoice, undefined), Reason]),
             Acc
-    end.
+    end;
+check_invoice_foldn(_, Acc) ->
+    Acc.
+
+credit_encrypted(Memo, Units) when is_binary(Memo) ->
+    try
+        <<"ak_", _/binary>> = AeAccount = damage_utils:decrypt(Memo),
+        case damage_ae:transfer_damage_tokens(AeAccount, Units) of
+            #{"return_type" := "ok"} -> ok;
+            _ -> {error, transfer_unconfirmed}
+        end
+    catch
+        _:_ -> {error, credit_unconfirmed}
+    end;
+credit_encrypted(_, _) ->
+    {error, invalid_memo}.

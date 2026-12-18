@@ -18,6 +18,10 @@
 -export([getinfo/0]).
 -export([subscribe_invoice/2]).
 
+-ifdef(TEST).
+-export([handle_event/1]).
+-endif.
+
 -include_lib("kernel/include/logger.hrl").
 -include_lib("damage.hrl").
 
@@ -148,35 +152,56 @@ handle_info({gun_down, ConnPid, _Reason}, State) when
     io:format("Connection closed~n"),
     erlang:cancel_timer(State#state.heartbeat_timer),
     {stop, normal, State};
-handle_info({gun_ws, _, _, {text, Message0}} = Info, State) ->
-    ?LOG_DEBUG("got known on gun websocket Info ~p, State ~p", [Info, State]),
+handle_info({gun_ws, _, _, {text, Message0}}, State) ->
     Message = jsx:decode(Message0, [return_maps, {labels, atom}]),
-    ?LOG_DEBUG("got message ~p", [Message]),
     ok = handle_event(Message),
     {noreply, State};
 handle_info(Info, State) ->
     ?LOG_DEBUG("got unknown on gun websocket Info ~p, State ~p", [Info, State]),
     {noreply, State}.
 
-handle_event(#{result := #{state := <<"OPEN">>}} = Event) ->
-    ?LOG_DEBUG("Invoice created or updated ~p", [Event]);
-handle_event(
-    #{
-        result :=
-            #{state := <<"SETTLED">>, memo := Memo, amt_paid_sat := AmountPaid0}
-    } = Event
-) ->
-    [_, AeAccount] = string:split(Memo, " ", trailing),
-    ?LOG_INFO("Invoice paid for ~p ~p", [AeAccount, Event]),
-    AmountPaid = binary_to_integer(AmountPaid0),
-    damage_ae:transfer_damage_tokens(AeAccount, price_feed:sats_to_damage(AmountPaid)),
-    ?LOG_INFO("Damage Tokens transfered to ~p for ~p", [AeAccount]),
-    {ok, SaleWebhook} = application:get_env(damage, sale_webhook),
-    damage_webhooks:trigger_webhook(
-        SaleWebhook,
-        #{content => <<"Damage Tokens purchsased by ">>, public_key => AeAccount}
-    ),
+handle_event(#{result := #{state := <<"SETTLED">>} = Invoice}) ->
+    Paid = maps:get(amt_paid_sat, Invoice, undefined),
+    Memo = maps:get(memo, Invoice, undefined),
+    case damage_invoicing:with_credit_units(Paid, fun(Units) -> credit_paid(Memo, Units) end) of
+        {ok, AeAccount} -> notify_sale(AeAccount);
+        {error, Reason} ->
+            ?LOG_ERROR("Settled LND invoice needs credit review settle_index=~p reason=~p",
+                [maps:get(settle_index, Invoice, undefined), Reason])
+    end,
+    ok;
+handle_event(_) ->
     ok.
+
+credit_paid(Memo, Units) when is_binary(Memo) ->
+    try
+        case string:split(Memo, " ", trailing) of
+            [_, <<"ak_", _/binary>> = AeAccount] ->
+                case damage_ae:transfer_damage_tokens(AeAccount, Units) of
+                    #{"return_type" := "ok"} -> {ok, AeAccount};
+                    _ -> {error, transfer_unconfirmed}
+                end;
+            _ -> {error, invalid_memo}
+        end
+    catch
+        _:_ -> {error, credit_unconfirmed}
+    end;
+credit_paid(_, _) ->
+    {error, invalid_memo}.
+
+notify_sale(AeAccount) ->
+    case application:get_env(damage, sale_webhook) of
+        {ok, SaleWebhook} ->
+            try
+                damage_webhooks:trigger_webhook(
+                    SaleWebhook,
+                    #{content => <<"Damage Tokens purchased by ">>, public_key => AeAccount}
+                )
+            catch
+                _:_ -> ?LOG_WARNING("LND credit confirmed but its sale notification failed")
+            end;
+        undefined -> ok
+    end.
 
 terminate(Reason, State) ->
     maybe_close_gun(State#state.conn_pid),

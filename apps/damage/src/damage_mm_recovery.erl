@@ -2,7 +2,7 @@
 %% Shell-only. No HTTP endpoint, order POST, cancellation, wallet or config writes.
 %% Network checks run in a worker; journal commit runs in the owning gen_server.
 -module(damage_mm_recovery).
--export([review/3, quarantine/2, prepare/6, commit/4, summary/1,
+-export([review_1101/1,resolve_1101/2,review/3, quarantine/2, prepare/6, commit/4, summary/1,
          guard/4, reserve/2, has_quarantine/1, validate_journal/1]).
 -ifdef(TEST).
 -export([review_hash/4, validate_intent/4, apply_plan/2, candidate/2]).
@@ -58,6 +58,8 @@ need(false,R) -> error(R).
 
 %% Called only by the owning worker's read-only recovery task. A timeout here
 %% cannot submit an order or modify the journal. TEST adapters never use keys.
+prepare(Action,C,A,Path,Request,Now) when Action=:=review_1101; Action=:=resolve_1101 ->
+    api(fun()->check_quantity(Action,C,A,Path,Request,Now) end);
 prepare(Action,C,A,Path,Request,Now) -> api(fun() ->
     need(lists:member(Action,[review,quarantine]),invalid_recovery_action),
     need(maps:get(enabled,C)=:=false,recovery_requires_pause),
@@ -160,6 +162,28 @@ hash(T) -> damage_mm_math:hex(crypto:hash(sha256,term_to_binary(T,[deterministic
 
 %% Synchronous LOCAL commit in damage_mm's mailbox: no cycle is writing J.
 %% On disk config is checked again; this does not enable/configure any worker.
+commit(<<"DAMAGEUSDT">>=S,C,Path,#{kind:=quantity_refusal}=Plan) ->
+    api(fun()->
+        need(not maps:get(enabled,C),recovery_requires_pause),
+        need(C=:=maps:get(config,Plan) andalso C=:=damage_mm_config:load(S),
+             recovery_policy_changed),
+        J=damage_mm_cycle:journal(Path,C),
+        need(J=:=maps:get(journal,Plan),recovery_journal_changed),
+        Age=erlang:system_time(millisecond)-maps:get(checked_ms,Plan),
+        need(Age>=0 andalso Age=<90000,recovery_review_expired),
+        Id=maps:get(client_id,Plan), O=quantity_intent(J,Id,C),
+        Archive=maps:get(quantity_refusals,J,#{}),
+        need(is_map(Archive) andalso map_size(Archive)<128 andalso
+             not maps:is_key(Id,Archive),rejection_archive_conflict_or_limit),
+        R=maps:get(submission,O),
+        Corrected=R#{outcome=>rejected,previous_outcome=>unknown,
+                      classification=>operator_confirmed_quantity_refusal,
+                      resolved_ms=>erlang:system_time(millisecond)},
+        Entry=#{original_intent=>O,exchange_uid=>maps:get(uid,J),submission=>Corrected},
+        New=J#{orders=>#{},last_submission=>Corrected,quantity_refusals=>Archive#{Id=>Entry}},
+        ok=damage_mm_disk:write(Path,New),
+        {ok,#{state=>paused,cleanup=>confirmed,active_orders=>0,last_submission=>Corrected}}
+    end);
 commit(Symbol,C,Path,Plan) -> api(fun() ->
     need(Symbol=:=?SYMBOL,btc_replenisher_only),
     need(maps:get(enabled,C)=:=false,recovery_requires_pause),
@@ -266,3 +290,61 @@ candidate(O,X) ->
     maps:get(client_id,O)=:=maps:get(client_id,X,undefined) orelse
     lists:all(fun(K) -> maps:get(K,O)=:=maps:get(K,X,undefined) end,
               [symbol,side,price,quantity]).
+
+%% Narrow operator repair. Never generalize a code or missing lookup to rejection.
+review_1101(Id) ->
+    api(fun()->call(<<"DAMAGEUSDT">>,review_1101,#{client_id=>Id}) end).
+resolve_1101(Id,confirmed_no_execution) ->
+    api(fun()->call(<<"DAMAGEUSDT">>,resolve_1101,#{client_id=>Id,
+        decision=>confirmed_no_execution}) end);
+resolve_1101(_,_) -> {error,explicit_confirmation_required}.
+
+quantity_intent(J,Id,C) ->
+    S= <<"DAMAGEUSDT">>,
+    need(not maps:get(enabled,C),recovery_requires_pause),
+    need(maps:get(strategy,C)=:=market_making,invalid_recovery_strategy),
+    need(is_binary(maps:get(uid,J)) andalso maps:get(uid,J)=:=maps:get(expected_uid,C),
+         exchange_account_identity_changed),
+    Orders=maps:get(orders,J),
+    need(map_size(Orders)=:=1 andalso maps:is_key(Id,Orders),recovery_requires_single_legacy_intent),
+    O=maps:get(Id,Orders),
+    need(damage_mm_plan:owns(O,S) andalso maps:get(client_id,O)=:=Id,
+         rejection_receipt_identity_mismatch),
+    R=maps:get(submission,O,undefined),
+    case R of
+        #{symbol:=S,client_id:=Id,outcome:=unknown,recorded_ms:=T,
+          reason:={exchange_rejected,<<"1101">>,#{http_status:=200,method:=post,
+             endpoint:= <<"/api/trade/order/place">>,message:= <<"Insufficient quantity available">>}}} ->
+            Created=maps:get(created_ms,O,undefined),
+            need(is_integer(Created) andalso Created>0 andalso is_integer(T) andalso
+                 T>=Created andalso T=<erlang:system_time(millisecond),rejection_receipt_invalid_timestamp);
+        _ -> error(exact_quantity_receipt_required)
+    end,
+    need(maps:get(last_submission,J,undefined)=:=R andalso
+         maps:get(status,O,undefined)=:=unknown andalso maps:get(phase,O,undefined)=:=cancel_pending
+         andalso maps:get(lookup_state,O,undefined)=:=not_found andalso
+         maps:get(filled,O,0)=:=0 andalso maps:get(order_id,O,undefined)=:=undefined
+         andalso maps:get(order_id,R,undefined)=:=undefined andalso
+         not maps:is_key(exchange_client_id,O) andalso not maps:is_key(identity_match,O)
+         andalso not maps:is_key(remaining,O),rejection_receipt_conflicts_with_order_evidence),
+    O.
+
+check_quantity(Action,C,A,Path,Request,Now) ->
+    S= <<"DAMAGEUSDT">>, Id=maps:get(client_id,Request),
+    J=damage_mm_cycle:journal(Path,C), O=quantity_intent(J,Id,C),
+    Creds=A:credentials(), Snap=A:snapshot(Creds),
+    need(maps:get(uid,Snap)=:=maps:get(uid,J),exchange_account_identity_changed),
+    Active=A:active(Creds,S),
+    need(is_list(Active) andalso not lists:any(fun(X)->candidate(O,X) orelse
+           damage_mm_plan:owns(X,S) end,Active),recovery_exchange_candidate_exists),
+    need(lookup(A,Creds,O)=:=unknown,recovery_order_now_identifiable),
+    case Action of
+        review_1101 ->
+            {ok,#{mode=>review_only,client_id=>Id,side=>maps:get(side,O),
+                  price=>fmt(maps:get(price,O)),quantity=>fmt(maps:get(quantity,O)),
+                  receipt=>maps:get(submission,O),other_active_orders=>length(Active)}};
+        resolve_1101 ->
+            need(maps:get(decision,Request,undefined)=:=confirmed_no_execution,
+                 explicit_confirmation_required),
+            {ok,#{kind=>quantity_refusal,config=>C,journal=>J,client_id=>Id,checked_ms=>Now}}
+    end.

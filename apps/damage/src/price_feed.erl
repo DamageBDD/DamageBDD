@@ -8,7 +8,7 @@
 -export([finish_refresh/4, snapshot/2]).
 -endif.
 
--export([sats_to_damage/1]).
+-export([sats_to_damage/1,billing_status/0,spot_reference/0]).
 -export([damage_to_sats_quote/2, execution_quote/2]).
 -export([fetch_coinstore_prices/0]).
 
@@ -42,8 +42,9 @@ start_link() ->
 get_prices() ->
     gen_server:call(?MODULE, get_prices).
 
-%% Strict spot quote for value-sensitive operations such as NFT sales.
-%% Unlike damage_to_sats/1 this never falls back to hard-coded prices.
+billing_status() -> damage_billing:status().
+
+%% NFT sales require upward rounding.
 -spec damage_to_sats_quote(number(), pos_integer()) ->
     {ok, map()} | {error, term()}.
 damage_to_sats_quote(Damage, MaxAgeMs) when
@@ -52,7 +53,7 @@ damage_to_sats_quote(Damage, MaxAgeMs) when
     is_integer(MaxAgeMs),
     MaxAgeMs > 0
 ->
-    fresh_quote(Damage, MaxAgeMs, fun(Sats) -> max(1, erlang:ceil(Sats)) end);
+    quote(Damage, MaxAgeMs, up, 1);
 damage_to_sats_quote(_Damage, _MaxAgeMs) ->
     {error, invalid_quote_arguments}.
 
@@ -62,23 +63,43 @@ execution_quote(Damage, MinSats) when
     is_integer(Damage), Damage >= 0, is_integer(MinSats), MinSats >= 0
 ->
     MaxAgeMs = ?QUOTE_MAX_AGE,
-    Round = fun(Sats) -> max(MinSats, round(Sats)) end,
-    case fresh_quote(Damage, MaxAgeMs, Round) of
+    case quote(Damage, MaxAgeMs, nearest, MinSats) of
         {ok, Quote} ->
             {ok, Quote#{
-                source => <<"coinstore">>,
-                price_side => <<"ask">>,
                 damage_rounding => <<"up_to_whole_damage">>,
                 sats_rounding => <<"nearest_sat">>,
-                minimum_sats => MinSats,
-                max_age_ms => MaxAgeMs
+                minimum_sats => MinSats
             }};
         Error -> Error
     end;
 execution_quote(_, _) ->
     {error, invalid_quote_arguments}.
 
-fresh_quote(Damage, MaxAgeMs, Round) ->
+quote(Damage, MaxAgeMs, Rounding, Min) ->
+    try
+        case damage_billing:source() of
+            {fixed, P} -> damage_billing:quote(Damage, P, Rounding, Min);
+            spot ->
+                case fresh_spot(MaxAgeMs) of
+                    {ok, #{damage_usdt := D, btc_usdt := B} = Data} ->
+                        V = Damage * D / B * 1.0e8,
+                        Sats = case Rounding of up -> ceil(V); nearest -> round(V) end,
+                        {ok, Data#{damage_amount => Damage, sats => max(Min, Sats)}};
+                    Error -> Error
+                end;
+            Error -> Error
+        end
+    catch _:_ -> {error, invalid_quote_arguments} end.
+
+%% Paper diagnostics can compare with a clean same-venue ticker without
+%% turning an operator billing tariff into a synthetic market price.
+spot_reference() ->
+    case fresh_spot(?QUOTE_MAX_AGE) of
+        {ok, #{damage_usdt := D}} -> D;
+        _ -> null
+    end.
+
+fresh_spot(MaxAgeMs) ->
     try get_prices() of
         {ok, #{btc_usdt := BTCUSDT, damage_usdt := DamageUSDT, updated_ms := UpdatedMs}} when
             is_number(BTCUSDT),
@@ -89,19 +110,21 @@ fresh_quote(Damage, MaxAgeMs, Round) ->
             UpdatedMs > 0
         ->
             NowMs = erlang:system_time(millisecond),
-            AgeMs = max(0, NowMs - UpdatedMs),
-            case AgeMs =< MaxAgeMs of
+            AgeMs = NowMs - UpdatedMs,
+            case AgeMs >= 0 andalso AgeMs =< MaxAgeMs of
                 true ->
-                    Sats0 = Damage * DamageUSDT / BTCUSDT * 1.0e8,
-                    {ok, #{
-                        damage_amount => Damage,
-                        sats => Round(Sats0),
-                        btc_usdt => BTCUSDT,
-                        damage_usdt => DamageUSDT,
-                        price_updated_ms => UpdatedMs,
-                        quoted_at_ms => NowMs,
-                        price_age_ms => AgeMs
-                    }};
+                    Proof = try
+                        Pid = whereis(?MODULE),
+                        Pid = ets:info(?OBSERVATIONS, owner),
+                        ets:lookup_element(?OBSERVATIONS, billing_proof, 2)
+                    catch _:_ -> none end,
+                    case damage_billing:verify(UpdatedMs, Proof) of
+                        ok -> {ok, #{source => <<"coinstore">>, price_side => <<"ask">>,
+                                    btc_usdt => BTCUSDT, damage_usdt => DamageUSDT,
+                                    max_age_ms => MaxAgeMs, price_updated_ms => UpdatedMs,
+                                    quoted_at_ms => NowMs, price_age_ms => AgeMs}};
+                        Error -> Error
+                    end;
                 false ->
                     {error, {stale_price_feed, #{age_ms => AgeMs, max_age_ms => MaxAgeMs}}}
             end;
@@ -117,36 +140,21 @@ fresh_quote(Damage, MaxAgeMs, Round) ->
     end.
 
 damage_to_sats(Damage0) ->
-    Damage =
-        case Damage0 of
-            I when is_integer(I) -> I * 1.0;
-            F when is_float(F) -> F;
-            B when is_binary(B) ->
-                try
-                    binary_to_float(B)
-                catch
-                    _:_ -> list_to_float(binary_to_list(B))
+    try
+        Amount = damage_billing:amount(Damage0),
+        case damage_billing:source() of
+            {fixed, P} ->
+                {ok, #{sats := Sats}} = damage_billing:quote(Damage0, P, nearest, 0),
+                Sats;
+            spot ->
+                case quote(Amount / damage_mm_math:scale(), ?QUOTE_MAX_AGE, nearest, 0) of
+                    {ok, #{sats := Sats}} -> Sats;
+                    Error -> Error
                 end;
-            L when is_list(L) ->
-                try
-                    list_to_float(L)
-                catch
-                    _:_ -> list_to_float(L)
-                end;
-            _ ->
-                0.0
-        end,
+            Error -> Error
+        end
+    catch _:_ -> {error, invalid_quote_arguments} end.
 
-    {BTCUSDT, DamageUSDT} =
-        case get_prices() of
-            {ok, #{btc_usdt := B0, damage_usdt := D}} -> {B0, D};
-            _ -> {112000.0, 0.0117}
-        end,
-
-    %% DAMAGE -> USDT -> BTC -> sats
-    USDT = Damage * DamageUSDT,
-    BTC = USDT / BTCUSDT,
-    round(BTC * 1.0e8).
 %%%===================================================================
 %%% gen_server callbacks
 %%%===================================================================
@@ -160,9 +168,22 @@ handle_info(fetch, State) ->
         last_attempt_ms => erlang:system_time(millisecond), refreshing => true
     },
     publish(Started),
+    Before = damage_billing:stamp(),
     Reply = try fetch_coinstore_prices() catch _:_ -> {error, fetch_failed} end,
     {NewState, Finished} = finish_refresh(Reply, erlang:system_time(millisecond), State, Started),
     publish(Finished),
+    case maps:get(history, Finished) of
+        [#{outcome := <<"success">>} | _] ->
+            Proof = case damage_billing:stamp() of
+                Before -> {maps:get(last_success_ms, Finished), Before};
+                _ -> changed
+            end,
+            try
+                true = ets:info(?OBSERVATIONS, owner) =:= self(),
+                ets:insert(?OBSERVATIONS, {billing_proof, Proof})
+            catch _:_ -> ok end;
+        _ -> ok
+    end,
     erlang:send_after(?INTERVAL, self(), fetch),
     {noreply, NewState};
 handle_info(_, State) ->
@@ -351,22 +372,17 @@ find_price(Symbol, Items) ->
         [] ->
             {error, {not_found, Symbol}}
     end.
-sats_to_damage(Sats) ->
-    try get_prices() of
-        {ok, #{btc_usdt := BTCUSDT, damage_usdt := DamageUSDT}} ->
-            BTC = Sats / 1.0e8,
-            USDT = BTC * BTCUSDT,
-            Damage = USDT / DamageUSDT,
-            round(Damage);
-        _ ->
-            %% fallback (optional)
-            BTCUSDT = 112000,
-            DamageUSDT = 0.0117,
-            BTC = Sats / 1.0e8,
-            USDT = BTC * BTCUSDT,
-            Damage = USDT / DamageUSDT,
-            round(Damage)
-    catch
-        exit:Reason -> {error, {price_feed_unavailable, Reason}};
-        Class:Reason -> {error, {price_feed_failed, Class, Reason}}
-    end.
+sats_to_damage(Sats) when is_integer(Sats), Sats > 0 ->
+    Result = case damage_billing:source() of
+        {fixed, P} -> damage_billing:inverse(Sats, P);
+        spot ->
+            case fresh_spot(?QUOTE_MAX_AGE) of
+                {ok, #{btc_usdt := BTC, damage_usdt := D}} ->
+                    try round(Sats / 1.0e8 * BTC / D)
+                    catch _:_ -> {error, invalid_quote_arguments} end;
+                Error -> Error
+            end;
+        Error -> Error
+    end,
+    case Result of 0 -> {error, below_one_damage}; _ -> Result end;
+sats_to_damage(_) -> {error, invalid_quote_arguments}.

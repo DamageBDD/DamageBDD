@@ -1268,7 +1268,8 @@ cost_hits_to_damage(_) ->
 cost_hits_to_sats(CostHits) ->
     Damage = cost_hits_to_damage(CostHits),
     try price_feed:damage_to_sats(Damage) of
-        Sats -> Sats
+        Sats when is_integer(Sats), Sats >= 0 -> Sats;
+        _ -> undefined
     catch
         Class:Reason ->
             ?LOG_WARNING(

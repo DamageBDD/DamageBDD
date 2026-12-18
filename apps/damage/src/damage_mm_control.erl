@@ -17,6 +17,24 @@ handle_call({configure,Sym0,Patch},_,S)->
         Old=damage_mm_config:load(Sym),
         Merged=maps:merge(Old,Patch),
         {ok,Safe}=damage_mm_config:validate(Merged),
+        ok=damage_mm_risk:activation(Sym,Safe),
+        case maps:get(depth_policy,Safe,off) of
+            off -> ok;
+            _ -> <<"DAMAGEUSDT">>=Sym,
+                 case maps:get(enabled,Safe) of
+                     true ->
+                         ok=damage_mm_depth:check_time(Safe),
+                         case maps:get(native_policy,Safe,off) of
+                             off -> ok;
+                             #{reference:=RConfig} -> _=damage_mm_reference:read(RConfig),ok
+                         end;
+                     false -> ok
+                 end
+        end,
+        case maps:get(enabled,Safe) of
+            true->ok=damage_mm_takeover:ensure_clear(Sym);
+            false->ok
+        end,
         ok=damage_mm_funding:transition(Sym,Old,Safe),
         %% Identity cannot be changed by an ordinary policy update.
         case maps:get(expected_uid,Old) of

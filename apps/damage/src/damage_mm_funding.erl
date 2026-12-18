@@ -105,10 +105,18 @@ validate_config(_) -> error(invalid_treasury_execution_mode).
 %% Switching the BTC worker from two-sided quoting requires completed cleanup.
 %% Durable counters are never reset by a mode or policy change.
 transition(S,Old,New) ->
+    ok=damage_mm_risk:load_modules(),
     {module,damage_mm_recovery}=code:ensure_loaded(damage_mm_recovery),
     %% The disk decoder uses [safe]; load version-3 journal atoms before reading.
     {module,damage_mm_restriction}=code:ensure_loaded(damage_mm_restriction),
     Journal=damage_mm_disk:read(damage_mm_disk:path(S,journal),#{orders=>#{}}),
+    require(not maps:get(trial_open,Journal,false) orelse not maps:get(enabled,New),
+            live_pair_cleanup_pending),
+    case maps:is_key(native_policy,Old)=/=maps:is_key(native_policy,New) of
+        true -> require(not maps:get(enabled,Old) andalso map_size(maps:get(orders,Journal))=:=0,
+                        pause_and_reconcile_before_native_transition);
+        false -> ok
+    end,
     require(not damage_mm_recovery:has_quarantine(Journal) orelse
             maps:get(strategy,New)=:=replenish_usdt,
             quarantined_risk_requires_replenisher_mode),

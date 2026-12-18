@@ -6,6 +6,7 @@
          cancel/2, public_book/1, sign/3, decode_rules/2, decode_book/2,
          decode_order/1, bind_order/2, decode_balances/1, decode_reply/1, placement_error/1,
          diagnose/0, diagnose/1, safe_error/1, checked/2, safe_exception/3]).
+-export([inspect_venue_order/2,public_trades/1]).
 -export([btc_deposit/1, btc_deposits/1]).
 -ifdef(TEST).
 -export([prepare_request/5, decode_response/5, safe_message/2,
@@ -340,6 +341,10 @@ market(C, Symbol0) ->
     Rules = checked(symbol_metadata_decode, fun() -> decode_rules(Rows,Symbol) end),
     B = public_book(Symbol),
     B#{rules => Rules, fetched_mono => Started}.
+%% Coinstore latest prints are evidence from one venue only.
+public_trades(Symbol) ->
+    S=damage_mm_math:symbol(Symbol),
+    request(public,get,<<"/api/v1/market/trade/", S/binary>>,[{<<"size">>,<<"100">>}]).
 public_book(Symbol) ->
     S = damage_mm_math:symbol(Symbol), T = erlang:monotonic_time(millisecond),
     Rows = checked(public_book_request, fun() ->
@@ -562,11 +567,18 @@ decode_order(R) ->
     Qty = dec(field(ordQty, R, undefined)), Cum = dec(field(cumQty, R, undefined)),
     Leaves = dec(field(leavesQty, R, undefined)),
     true = Cum =< Qty andalso Leaves =< Qty andalso Cum + Leaves =< Qty,
-    #{client_id => returned_client_id(field(clOrdId, R, undefined)),
+    Decoded=#{client_id => returned_client_id(field(clOrdId, R, undefined)),
       order_id => id(field(ordId, R, undefined)),
       symbol => damage_mm_math:symbol(field(symbol, R, undefined)), side => Side,
       price => dec(field(ordPrice, R, undefined)), quantity => Qty,
-      remaining => Leaves, filled => Cum, status => Status}.
+      remaining => Leaves, filled => Cum, status => Status},
+    %% Missing/malformed economic evidence must never prevent cancellation.
+    case Cum>0 of
+        true ->
+            Amount=try dec(field(cumAmt,R,undefined)) catch _:_ -> unavailable end,
+            Decoded#{cum_amount=>Amount};
+        false -> Decoded
+    end.
 place(C, O) ->
     place_with(O, fun(Body) ->
         request(C, post, <<"/api/trade/order/place">>, Body)
@@ -581,7 +593,9 @@ place_with(O, Request) ->
               side => maps:get(side, O), ordType => <<"POST_ONLY">>, timeInForce => <<"GTC">>,
               ordPrice => fmt(maps:get(price, O)), ordQty => fmt(maps:get(quantity, O)),
               timestamp => erlang:system_time(millisecond)}),
-        {ok, id(field(ordId, R, field(order_id, R, undefined)))}
+        %% A zero or non-numeric ACK cannot be used by orderInfo or cancelBatch.
+        %% Leave the client-ID intent unresolved for lookup, never resubmit it.
+        {ok, exchange_order_id(field(ordId, R, field(order_id, R, undefined)))}
     catch
         Class:Reason:Stack -> placement_exception(Class, Reason, Stack)
     end.
@@ -671,3 +685,11 @@ btc_deposits(C) ->
 deposit_decimal(F) when is_float(F),F>=0,F=<21000000 ->
     erlang:ceil(F*100000000)*10000000000;
 deposit_decimal(V) -> dec(V).
+
+%% Read-only diagnostics. Match the exchange ID exactly but preserve the
+%% reported client ID. Never substitute this result for a bound live order.
+inspect_venue_order(C,Id) ->
+    order_with(ordId,exchange_order_id(Id),fun(Key,Value) ->
+        request(C,get,<<"/api/v2/trade/order/orderInfo">>,
+                [{atom_to_binary(Key,utf8),Value}])
+    end).

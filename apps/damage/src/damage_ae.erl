@@ -97,6 +97,8 @@
     contract_call_payfor_user_safe/5,
     prepare_wallet_spend/5,
     submit_wallet_spend/8,
+    with_ae_account_session/2,
+    prepare_fate_call/8,
     contract_call_payfor_tx/1,
     make_transaction_signature_base58/2,
     make_transaction_signature/2,
@@ -3186,6 +3188,90 @@ contract_call_payfor_tx(
             end
         end)
     end).
+
+%% Local AEDEX operations share the same nonce queue and session as ordinary
+%% contract writes. Only the pool manager may consume this one-shot submitter.
+%% Never export a raw node signing function or return a key/signed transaction.
+with_ae_account_session(Public, Fun) when is_binary(Public), is_function(Fun, 2) ->
+    {module, damage_mm_aedex} = erlang:fun_info(Fun, module),
+    {type, local} = erlang:fun_info(Fun, type),
+    {account_pubkey, <<_:256>>} = aeser_api_encoder:decode(Public),
+    tracked_locked(Public, fun() ->
+        {ok, Session} = current_ae_session(),
+        Scope = make_ref(),
+        put(Scope, active),
+        Submit = fun(Tx, Checkpoint) ->
+            case erase(Scope) of
+                active -> submit_node_fate_call(Public, Tx, Checkpoint);
+                _ -> {not_submitted, account_session_expired}
+            end
+        end,
+        try Fun(Session, Submit) after erase(Scope) end
+    end).
+
+%% Unsigned FATE call for pinned dry runs and review. Value is native aettos.
+%% Converge the fee on the actual encoded bytes, including TTL and call value.
+prepare_fate_call(Public, Contract, Data, Value, Nonce, Gas, Price, TTL) when
+    is_binary(Public), is_binary(Contract), is_binary(Data),
+    is_integer(Value), Value >= 0, is_integer(Nonce), Nonce > 0,
+    is_integer(Gas), Gas > 0, Gas =< ?PROTOCOL_GAS_MAX,
+    is_integer(Price), Price > 0, is_integer(TTL), TTL > 0
+->
+    Build = fun(Limit, Fee) ->
+        vanillae:contract_call_with_ttl(
+            Public, Nonce, Limit, Price, Fee, Value, binary_to_list(Contract), Data, TTL
+        )
+    end,
+    case build_contract_tx(contract_call_tx, Build, Gas, Price) of
+        {ok, #{tx := Encoded} = Info} ->
+            {ok, Info#{tx := normalize_encoded_tx(Encoded)}};
+        Error -> Error
+    end.
+
+%% The pool manager binds the action, destination, limits and calldata to
+%% the reviewed intent. Recheck the envelope under lock before loading keys.
+submit_node_fate_call(Public, Tx, Checkpoint) ->
+    Prepare = fun() ->
+        true = is_function(Checkpoint, 1),
+        <<"ae_mainnet">> = iolist_to_binary(vanillae:network_id()),
+        {ok, Session} = current_ae_session(),
+        Timeout = env_pos_int(ae_node_pool_request_timeout_ms, 30000),
+        {ok, #{status := 200, json := Status}} =
+            damage_ae_node_pool:get_json(Session, "v3/status", Timeout),
+        <<"ae_mainnet">> = tracked_field(network_id, Status),
+        #{caller_id := Caller, contract_id := Target, abi_version := 3, amount := Value,
+          nonce := Nonce, ttl := TTL, gas := Gas, gas_price := Price, call_data := Data} =
+            vanillae:decode_contract_call(Tx),
+        Public = aeser_api_encoder:encode(account_pubkey, aeser_id:specialize(Caller, account)),
+        Contract = aeser_api_encoder:encode(contract_pubkey, aeser_id:specialize(Target, contract)),
+        {ok, Nonce} = next_nonce(Public),
+        Height = wallet_spend_height(),
+        true = TTL > Height andalso TTL =< Height + ?WALLET_SPEND_TTL_BLOCKS,
+        true = Price >= vanillae:min_gas_price() andalso Price =< gas_price(),
+        {ok, #{tx := Tx, fee := Fee, gas_limit := Gas}} =
+            prepare_fate_call(Public, Contract, Data, Value, Nonce, Gas, Price, TTL),
+        %% The simulator can fund a caller. Check real affordability as well.
+        {ok, #{status := 200, json := Account}} = account_response(Public),
+        Balance = tracked_field(balance, Account),
+        true = is_integer(Balance) andalso Balance >= Value + Fee + Gas * Price,
+        ok = tracked_preflight(Public, Tx),
+        {ok, #{public_key := Public, private_key := Private}} = safe_node_keypair(),
+        Signed = sign_transaction_base58(Private, Tx),
+        {ok, Signed, tracked_tx_hash(Signed)}
+    end,
+    %% Keep the local hash even after ambiguous transport errors. The caller
+    %% checks receipt identity and terminal return type, including mined reverts.
+    Result = safe_payfor_attempt(Prepare, fun(Signed, Hash) ->
+        wallet_spend_post(Signed, Hash, Checkpoint, fun post_tx_detailed/1,
+                          #{wait => fun wait_tx/1, once => fun tracked_probe_call/1})
+    end),
+    case Result of
+        {not_submitted, payfor_prepare_failed} -> {not_submitted, fate_preflight_failed};
+        {not_submitted, _} -> Result;
+        _ ->
+            safe_invalidate_damage_balance(Public),
+            Result
+    end.
 
 %% A wallet signs exactly one DAMAGE spend. The node only signs its outer
 %% PayingFor transaction. Caller, beneficiary and cost come from the persisted

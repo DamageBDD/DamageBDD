@@ -1,6 +1,6 @@
 %% Apache-2.0. Pure, bounded, integer-only funded quote planner.
 -module(damage_mm_plan).
--export([quotes/5, fresh/2, reference/3, owns/2, prefix/1, new_id/1,
+-export([quotes/5, native_ladder/6, external/3, fresh/2, reference/3, reference_info/3, owns/2, prefix/1, new_id/1,
          terminal/1, open/1, compatible/3, affordable/4]).
 -import(damage_mm_math, [dec/1, scale/0, down/2, up/2, ceil_div/2, mul/2, cost/3]).
 
@@ -24,9 +24,13 @@ fresh(M, C) ->
     end.
 
 reference(M, Orders, C) ->
+    {Ref,_}=reference_info(M,Orders,C), Ref.
+
+reference_info(M, Orders, C) ->
     fresh(M, C),
+    ok=damage_mm_depth:check_time(C),
     case maps:get(reference_price, C) of
-        book_mid ->
+        Mode when Mode=:=book_mid; Mode=:=independent ->
             %% Do not steer the reference with our own resting liquidity.
             Bids = external(maps:get(bids, M), <<"BUY">>, Orders),
             Asks = external(maps:get(asks, M), <<"SELL">>, Orders),
@@ -37,12 +41,16 @@ reference(M, Orders, C) ->
                     Bid = lists:max(Bids), Ask = lists:min(Asks),
                     true = Ask > Bid andalso Bid > 0,
                     Mid = (Bid+Ask) div 2,
-                    case (Ask-Bid)*10000 =< maps:get(max_spread_bps, C)*Mid of
-                        true -> Mid;
-                        false -> error(spread_requires_explicit_reference)
+                    case Mode of
+                        independent -> damage_mm_risk:reference(C,M,Bid,Ask);
+                        book_mid ->
+                            case (Ask-Bid)*10000 =< maps:get(max_spread_bps, C)*Mid of
+                                true -> {Mid,undefined};
+                                false -> error(spread_requires_explicit_reference)
+                            end
                     end
             end;
-        R -> dec(R)
+        R -> {dec(R),undefined}
     end.
 external(Levels, Side, Orders) ->
     [P || {P,Q} <- Levels,
@@ -52,7 +60,28 @@ external(Levels, Side, Orders) ->
 quotes(Symbol, M, Snapshot, Orders, #{strategy:=replenish_usdt}=C) ->
     damage_mm_funding:quotes(Symbol,M,Snapshot,Orders,C);
 quotes(Symbol, M, Snapshot, Orders, C) ->
-    R=maps:get(rules,M), Ref=reference(M,Orders,C),
+    case maps:get(depth_policy,C,off) of
+        off -> ok;
+        _ -> <<"DAMAGEUSDT">>=Symbol
+    end,
+    {Ref,Feed}=reference_info(M,Orders,C),
+    case maps:is_key(native_policy,C) of
+        true ->
+            Plan=native_ladder(Symbol,M,Snapshot,Orders,C,Ref),
+            Plan#{reference_data=>damage_mm_risk:public_reference(Feed)};
+        false -> ladder_plan(Symbol,M,Snapshot,Orders,C,Ref)
+    end.
+
+%% Pure construction shared by the live planner and the read-only search.
+%% Only quotes/5 obtains a feed and builds a submittable native plan.
+native_ladder(<<"DAMAGEUSDT">>=Symbol,M,Snapshot,Orders,C,Ref) ->
+    {Sized,Info}=damage_mm_inventory:size(C,M,Snapshot,Orders,Ref),
+    Plan=ladder_plan(Symbol,M,Snapshot,Orders,Sized,Ref),
+    ok=damage_mm_risk:prices(C,Ref,maps:get(quotes,Plan)),
+    Plan#{inventory_sizing=>Info,market_rules=>maps:get(rules,M)}.
+
+ladder_plan(Symbol,M,Snapshot,Orders,C,Ref) ->
+    R=maps:get(rules,M),
     Fee=maps:get(fee,R)+maps:get(fee_buffer_bps,C)*scale() div 10000,
     Half=max(maps:get(half_spread_bps,C),ceil_div(Fee*10000,scale())+1),
     Bal=maps:get(balances,Snapshot),
@@ -109,7 +138,9 @@ ladder(Side,Left,Ref,Half,M,R,C,Fee,Budget,QtyCap,Acc,Skipped) ->
         <<"BUY">> -> down(max(0,min(Ref*(10000-Offset) div 10000,maps:get(ask,M)-Tick)),Tick);
         <<"SELL">> -> up(max(ceil_div(Ref*(10000+Offset),10000),maps:get(bid,M)+Tick),Tick)
     end,
-    MaxN=dec(maps:get(max_order_usdt,C)),
+    Limit=dec(maps:get(max_order_usdt,C)),
+    Key=case Side of <<"BUY">>->buy_order_cap; <<"SELL">>->sell_order_cap end,
+    MaxN=min(Limit,maps:get(Key,C,Limit)),
     Qty=funded_quantity(Side,Price,Lot,Budget,QtyCap,MaxN,Fee),
     Reason=skip_reason(Price,Qty,Side,Budget,QtyCap,R,C,Acc),
     {NextB,NextQ,NextA,NextSkipped}=case Reason of

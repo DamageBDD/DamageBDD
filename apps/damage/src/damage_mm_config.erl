@@ -18,7 +18,7 @@ defaults() ->
       max_base_inventory => <<"1000000">>, fee_buffer_bps => 20}.
 validate(C0) when is_map(C0) ->
     try
-        [] = maps:keys(maps:without(maps:keys(defaults()), C0)),
+        [] = maps:keys(maps:without([native_policy,depth_policy|maps:keys(defaults())], C0)),
         C = maps:merge(defaults(), C0),
         true = is_boolean(maps:get(enabled, C)),
         lists:foreach(fun({K, Lo, Hi}) ->
@@ -36,19 +36,28 @@ validate(C0) when is_map(C0) ->
         true = dec(maps:get(max_daily_submitted_usdt, C)) > 0,
         true = dec(maps:get(min_notional_usdt, C)) =< dec(maps:get(max_order_usdt, C)),
         true = maps:get(max_backoff_ms, C) >= maps:get(refresh_ms, C),
-        case maps:get(reference_price, C) of book_mid -> ok; R -> true = dec(R) > 0 end,
+        case maps:get(reference_price, C) of book_mid -> ok; independent -> ok; R -> true = dec(R) > 0 end,
         case maps:get(expected_uid, C) of
             undefined -> false = maps:get(enabled, C);
             U -> true = is_binary(U) andalso byte_size(U) > 0 andalso byte_size(U) =< 40
         end,
         ok = damage_mm_funding:validate_config(C),
-        {ok, C}
+        ok = damage_mm_depth:validate(C),
+        ok = damage_mm_risk:validate(C),
+        {ok,lists:foldl(fun(Key,M)->
+            case maps:get(Key,M,off) of off->maps:remove(Key,M); _->M end
+        end,C,[depth_policy,native_policy])}
     catch _:_ -> {error, invalid_market_maker_config} end;
 validate(_) -> {error, invalid_market_maker_config}.
 load(S) ->
+    ok=damage_mm_risk:load_modules(),
     C = damage_mm_disk:read(damage_mm_disk:path(S, config), defaults()),
     case validate(C) of
         {ok, Safe} ->
+            case maps:is_key(native_policy,Safe) of
+                true -> <<"DAMAGEUSDT">> = damage_mm_math:symbol(S);
+                false -> ok
+            end,
             case maps:get(strategy, Safe) of
                 replenish_usdt -> <<"BTCUSDT">> = damage_mm_math:symbol(S);
                 market_making -> ok

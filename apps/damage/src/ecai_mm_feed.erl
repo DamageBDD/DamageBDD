@@ -1,4 +1,4 @@
-%% Read-only public Coinstore feed. Reuses DamageBDD price_feed as a reference.
+%% Read-only public Coinstore feed. Billing conversions never supply a market reference.
 %% No API secret is required, and this module never submits orders.
 -module(ecai_mm_feed).
 -export([fetch/0, fetch/1, fetch_live/0, fetch_candles/3, fetch_candles/4,
@@ -74,28 +74,11 @@ fetch(Get) when is_function(Get, 1) ->
             {error, invalid_api_response}
     end.
 
-%% A second, diagnostic source. The known DamageBDD function converts
-%% one DAMAGE to satoshis; no invented price_feed API calls are made.
-reference(BtcUSDT) ->
-    try
-        case code:ensure_loaded(price_feed) of
-            {module, price_feed} ->
-                case erlang:function_exported(price_feed, damage_to_sats, 1) of
-                    true ->
-                        Sats = price_feed:damage_to_sats(1),
-                        case num(Sats) of
-                            V when V > 0.0 -> V * BtcUSDT / 100000000.0;
-                            _ -> null
-                        end;
-                    false ->
-                        null
-                end;
-            _ ->
-                null
-        end
-    catch
-        _:_ -> null
-    end.
+%% A same-venue diagnostic only. Never convert the service tariff back
+%% into an implied USDT price. The live native strategy has its own feed.
+reference(_) ->
+    try price_feed:spot_reference()
+    catch _:_ -> null end.
 
 decode_depth(#{<<"code">> := Code, <<"data">> := Data}) when
     (Code =:= 0 orelse Code =:= <<"0">>), is_map(Data)
