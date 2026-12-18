@@ -64,6 +64,11 @@ cleanup; it preserves replacement releases and unrelated command files/links.
 
 ## ECAI Locate
 
+`erm locate` opens the full catalogue. The bundled `elocate` command reads
+the same index as the desktop when run by the same user with the same state
+directory. Use `elocate --status` for root and file counts. Keep standalone
+`--paths-only` indexes in a separate `ECAI_LOCATE_HOME`.
+
 `systemctl --user reload erm-user.service` runs `erm locate reload` for the
 current desktop session. A successful reply means ERM accepted the reload.
 Background work continues asynchronously. Run `erm locate status` to check
@@ -89,7 +94,7 @@ From the repository root with a development OTP on PATH:
 
 ```sh
 escript apps/erm/test/run_cli_tests.escript
-sh apps/erm/test/locate_isolated/run.sh
+escript apps/ecai/scripts/test_locate.escript
 python3 apps/erm/test/test_cli_wrapper.py
 python3 apps/erm/test/packaging_install_isolated/test_setup.py
 python3 apps/erm/test/desktop_isolated/test_packaging.py

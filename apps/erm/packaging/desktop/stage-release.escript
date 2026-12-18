@@ -106,14 +106,9 @@ main([Release0, Source0]) ->
             filename:join([Release,"bin",Name]), 8#755) end,
             ["erm", "erm-user", "erm-session", "erm-session-ready"]),
         relative_link("erm", filename:join([Release,"bin","erm-shell"])),
-        %% Keep one copy of the CLI and its sibling watcher. The ERM-only
-        %% release has no ecai application, so its client uses ERM's priv.
-        Locate = filename:join([Source,"apps","ecai","priv","locate"]),
-        lists:foreach(fun({Name, Mode}) ->
-            Path = filename:join(Locate,Name),
-            required(Path),
-            copy(Path,filename:join([Priv,"locate",Name]),Mode)
-        end, [{"elocate",8#755},{"elocate_watch.py",8#644}]),
+        %% An ERM-only release has no ecai application. Both the CLI and
+        %% the supervised watcher use the same helper under ERM's priv.
+        stage_locate(filename:join([Source,"apps","ecai"]), filename:join(Priv,"locate")),
         relative_link(filename:join(["..","lib",filename:basename(filename:dirname(Priv)),
                                      "priv","locate","elocate"]),
                       filename:join([Release,"bin","elocate"])),
@@ -165,6 +160,22 @@ main([Release0, Source0]) ->
         C:R -> io:format(standard_error,"Desktop staging failed: ~p:~p~n",[C,R]), halt(1)
     end;
 main(_) -> io:format(standard_error,"usage: stage-release.escript RELEASE SOURCE_ROOT~n",[]), halt(64).
+
+stage_locate(App, Dest) ->
+    Target = filename:join(Dest,"elocate"),
+    Builder = filename:join([App,"scripts","build_locate.escript"]),
+    required(Builder),
+    Port = open_port({spawn_executable,os:find_executable("escript")},
+                     [exit_status, binary, {args, [Builder, "--output", Target]}]),
+    locate_build_result(Port),
+    required_executable(Target).
+
+locate_build_result(Port) ->
+    receive
+        {Port,{data,Data}} -> io:put_chars(Data), locate_build_result(Port);
+        {Port,{exit_status,0}} -> ok;
+        {Port,{exit_status,Code}} -> error({native_elocate_build_failed,Code})
+    end.
 
 verify_yamerl(Release, Vsn) ->
     case filelib:wildcard(filename:join([Release,"lib","yamerl-*","ebin","yamerl.app"])) of

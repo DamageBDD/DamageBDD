@@ -16,44 +16,60 @@ invalid_argument_test() ->
 
 client_test_() -> {timeout, 15, fun() -> isolated(fun client/1) end}.
 
+%% The client intentionally clears PATH, so the probe uses an absolute shebang.
+probe(Script, Body) ->
+    ok = file:write_file(Script, ["#!", os:find_executable("escript"),
+        "\n%%! +S 1:1 +A 1\nmain(Args) -> _ = Args, ", Body, ".\n"]),
+    ok = file:change_mode(Script, 8#700).
+
 client(Base) ->
-    Script = filename:join(Base, "helper argv.py"),
+    Script = filename:join(Base, "helper argv.escript"),
     ok = application:set_env(ecai, locate_script, Script),
-    ok = file:write_file(Script, <<
-        "import json, os, sys\n"
-        "print(json.dumps({'args': sys.argv[1:], 'path': 'PATH' in os.environ, "
-        "'timeout': os.environ.get('ECAI_LOCATE_TIMEOUT_MS')}))\n"
-    >>),
+    ?assertEqual({error, helper_missing}, ecai_locate:open_watch(300, <<>>)),
+    ?assertMatch({error, _}, ecai_locate:status()),
+    probe(Script, "io:put_chars(json:encode(#{args => [unicode:characters_to_binary(A) || A <- Args], "
+        "path => string:find(os:getenv(\"PATH\", \"\"), \"/elocate-path-probe\") =/= nomatch, "
+        "timeout => list_to_binary(os:getenv(\"ECAI_LOCATE_TIMEOUT_MS\"))}))"),
     ok = application:set_env(ecai, locate_query_timeout_ms, 5000),
     Q = <<"--forget=/tmp/nope $(exit 1) ' ; Ω\n"/utf8>>,
-    ?assertMatch({ok, #{<<"args">> := [<<"--json">>, <<"--limit=3">>, <<"-i">>, <<"--">>, Q],
-                       <<"path">> := false, <<"timeout">> := <<"5000">>}},
-        ecai_locate:search(Q, #{limit => 3, ignore_case => true})),
+    %% ERTS sets PATH to its own bin directories even when started without it.
+    Path = os:getenv("PATH"),
+    try
+        true = os:putenv("PATH", Path ++ ":/elocate-path-probe"),
+        ?assertMatch({ok, #{<<"args">> := [<<"--json">>, <<"--limit=3">>, <<"-i">>, <<"--">>, Q],
+                           <<"path">> := false, <<"timeout">> := <<"5000">>}},
+            ecai_locate:search(Q, #{limit => 3, ignore_case => true}))
+    after
+        os:putenv("PATH", Path)
+    end,
     ?assertMatch({ok, #{<<"args">> := [<<"--json">>, <<"--index=/x">>, <<"--no-hash">>]}},
         ecai_locate:index("/x", #{hash => false})),
     ?assertMatch({ok, #{<<"args">> := [<<"--json">>, <<"--index=/x">>]}},
         ecai_locate:index("/x")),
-    ok = file:write_file(Script, <<"print('{\"error\": \"read failed\"}')\nraise SystemExit(1)\n">>),
+    probe(Script, "io:put_chars(json:encode(#{error => <<\"read failed\">>})), halt(1)"),
     ?assertEqual({error, <<"read failed">>}, ecai_locate:status()),
-    ok = file:write_file(Script, <<"print('bad output containing private details')\n">>),
+    probe(Script, "io:put_chars(\"bad output containing private details\")"),
     {error, Reason} = ecai_locate:status(),
     ?assertEqual(nomatch, binary:match(Reason, <<"private details">>)),
-    ok = file:write_file(Script, <<"print('x' * 9000000)\n">>),
+    probe(Script, "io:put_chars(binary:copy(<<$x>>, 9000000))"),
     {error, Size} = ecai_locate:status(),
     ?assertNotEqual(nomatch, binary:match(Size, <<"too large">>)),
-    ok = file:write_file(Script, <<"import time\ntime.sleep(0.5)\nprint('{}')\n">>),
+    probe(Script, "timer:sleep(500)"),
     ok = application:set_env(ecai, locate_query_timeout_ms, 30),
     {error, Timeout} = ecai_locate:status(),
     ?assertNotEqual(nomatch, binary:match(Timeout, <<"timed out">>)).
 
 cli_roundtrip_test_() -> {timeout, 45, fun() -> isolated(fun cli_roundtrip/1) end}.
 
-cli_roundtrip(Base) ->
+helper() ->
     Priv = case code:priv_dir(ecai) of
         {error, _} -> filename:join([filename:dirname(?FILE), "..", "priv"]);
         Dir -> Dir
     end,
-    Script = filename:absname(filename:join([Priv, "locate", "elocate"])),
+    filename:absname(filename:join([Priv, "locate", "elocate"])).
+
+cli_roundtrip(Base) ->
+    Script = helper(),
     ?assert(filelib:is_regular(Script)),
     ok = application:set_env(ecai, locate_script, Script),
     Folder = filename:join(Base, "sample tree"),
@@ -107,6 +123,144 @@ cli_roundtrip(Base) ->
     ?assertMatch({ok, _}, ecai_locate:forget(Folder)),
     ?assertMatch({ok, #{<<"roots">> := []}}, ecai_locate:status()),
     ?assertMatch({error, _}, ecai_locate:forget(Folder)).
+
+postings_test_() ->
+    [{atom_to_list(Mode), {timeout, 60, fun() ->
+        isolated(fun(Base) -> postings(Base, Mode) end)
+    end}} || Mode <- [catalogue, paths_only]].
+
+postings(Base, Mode) ->
+    Root = filename:join(Base, "a tree"),
+    Sub = filename:join(Root, "nested"),
+    ok = filelib:ensure_path(Sub),
+    %% More than 16 blocks exercises sparse and dense posting lists, common
+    %% prefixes and block boundaries. Some grams occur only across names.
+    Series = [lists:flatten(io_lib:format("z~4..0B.erl", [I])) || I <- lists:seq(0, 2199)],
+    Long = lists:duplicate(250, $q) ++ "x.end",
+    Names = [Long, "xxabcd", "xxbcde", "xxcdef", "repeat-aaaaaa", "--literal*.txt",
+             "bracket[ab]?%_", "quote'\"\t\n" ++ [1,127], "Upper-Ω.log", "nested/stale"
+             | Series],
+    Paths = lists:sort([unicode:characters_to_binary(filename:join(Root, N)) || N <- Names]),
+    lists:foreach(fun(P) -> ok = file:write_file(P, <<"data">>) end, Paths),
+    case Mode of
+        catalogue ->
+            ?assertMatch({ok, #{<<"engine">> := <<"postings">>}}, ecai_locate:index(Root)),
+            ?assertMatch({error, _}, ecai_locate:index(Sub)),
+            ?assertMatch({error, _}, ecai_locate:index(Base)),
+            ?assertMatch({2, _}, native(["--index", Root, "--paths-only", "--no-hash"], false));
+        paths_only ->
+            ?assertMatch({0, _}, native(["--index", Root, "--paths-only", "--no-hash"], false))
+    end,
+    Cache = filename:join(os:getenv("ECAI_LOCATE_HOME"), "paths.elp"),
+    ?assert(filelib:is_regular(Cache)),
+    Queries = ["z", "z0", "z01", "z0127", "128.erl", "z2199", "tree/z", "aaaa", "abcdef",
+               "--literal*", "[ab]?%_", "'\"\t\n" ++ [1,127], "Ω.", Long, "nested/stale"],
+    lists:foreach(fun(Q) ->
+        Term = unicode:characters_to_binary(Q),
+        Expected = [P || P <- Paths, binary:match(P, Term) =/= nomatch],
+        ?assertEqual(Expected, matches([], Q)),
+        ?assertEqual(Expected, matches(["--snapshot"], Q))
+    end, Queries),
+    ?assertEqual(matches([], "Upper-Ω"), matches(["-i"], "UPPER-ω")),
+    ?assertEqual(matches([], "Upper-Ω"), matches(["-i"], "uPpEr-")),
+    ?assertEqual(lists:sublist(matches([], "z0"), 3), matches([], "z0", 3)),
+    [Stale] = matches([], "nested/stale"),
+    ok = file:delete(Stale),
+    ?assertEqual([], matches([], "nested/stale")),
+    ?assertEqual([Stale], matches(["--snapshot"], "nested/stale")),
+    ok = file:make_symlink("../z2199.erl", Stale),
+    ?assertEqual([], matches([], "nested/stale")),
+    ok = file:delete(Stale),
+    ?assertMatch({0, _}, native(["--update"], false)),
+    ?assertEqual([], matches(["--snapshot"], "nested/stale")),
+    [Last] = matches([], "z2199"),
+    %% Sorting roots by directory alone would put this sibling after Root,
+    %% although the '.' in its name sorts before the '/' in Root's paths.
+    Sibling = Root ++ ".other",
+    Extra = unicode:characters_to_binary(filename:join(Sibling, "z2199.erl")),
+    ok = file:make_dir(Sibling),
+    ok = file:write_file(Extra, <<"another root">>),
+    case Mode of
+        catalogue ->
+            ?assertMatch({ok, _}, ecai_locate:index(Sibling)),
+            ?assertEqual([Extra, Last], matches([], "z2199")),
+            ?assertMatch({ok, _}, ecai_locate:forget(Sibling));
+        paths_only ->
+            ?assertMatch({2, _}, native(["--index", Sibling, "--paths-only"], false))
+    end,
+    %% Damage the payload without changing the length. A mandatory posting
+    %% lookup must fail before emitting any plausible but incomplete results.
+    {ok, Data} = file:read_file(Cache),
+    N = byte_size(Data) - 1,
+    <<Prefix:N/binary, Byte>> = Data,
+    ok = file:write_file(Cache, <<Prefix/binary, (Byte bxor 1)>>),
+    Query = ["-0", "--", "z2199"],
+    ?assertMatch({2, _}, native(Query, true)),
+    case Mode of
+        paths_only -> ?assertMatch({2, _}, native(Query, false));
+        catalogue ->
+            ?assertEqual({0, <<Last/binary, 0>>}, native(Query, false)),
+            ok = file:delete(Cache),
+            ?assertEqual({0, <<Last/binary, 0>>}, native(Query, false))
+    end.
+
+parallel_postings_test_() ->
+    {timeout, 180, fun() -> isolated(fun parallel_postings/1) end}.
+
+parallel_postings(Base) ->
+    %% 258 blocks of 128 names. Both suffixes occur in every block, so even
+    %% a filtered query must merge results from all worker ranges in order.
+    Root = filename:join(Base, "wide"),
+    ok = file:make_dir(Root),
+    Paths = [begin
+        Ext = case I rem 2 of 0 -> ".hit"; 1 -> ".alt" end,
+        P = list_to_binary(filename:join(Root, "row-" ++ integer_to_list(I) ++ Ext)),
+        ok = file:write_file(P, <<>>, [raw]),
+        P
+    end || I <- lists:seq(10000, 42999)],
+    ?assertMatch({0, _}, native(["--index", Root, "--paths-only", "--no-hash"], false)),
+    First = iolist_to_binary([[P, 0] || P <- lists:sublist(Paths, 1000)]),
+    ?assertEqual({0, First}, native(["-0", "--", "row-"], true)),
+    ?assertEqual(Paths, matches([], "row-", 50000)),
+    Lines = iolist_to_binary([[P, $\n] || P <- Paths]),
+    ?assertEqual({0, Lines}, native(["--limit=50000", "--", "row-"], true)),
+    %% Delete names on both sides of block boundaries and near the limit.
+    Deleted = [lists:nth(N, Paths) || N <- [1,128,129,10613,16500,24576,32769,33000]],
+    lists:foreach(fun(P) -> ok = file:delete(P) end, Deleted),
+    Live = Paths -- Deleted,
+    lists:foreach(fun(Term) ->
+        Needle = list_to_binary(Term),
+        Current = [P || P <- Live, binary:match(P, Needle) =/= nomatch],
+        Stored = [P || P <- Paths, binary:match(P, Needle) =/= nomatch],
+        lists:foreach(fun(Limit) ->
+            ?assertEqual(lists:sublist(Current, Limit), matches([], Term, Limit)),
+            ?assertEqual(lists:sublist(Stored, Limit), matches(["--snapshot"], Term, Limit))
+        end, [10613, 50000])
+    end, ["row-", ".hit", ".alt"]).
+
+matches(Flags, Query) -> matches(Flags, Query, 10000).
+
+matches(Flags, Query, Limit) ->
+    {0, Bytes} = native(Flags ++ ["-0", "--limit=" ++ integer_to_list(Limit), "--", Query], true),
+    Parts = binary:split(Bytes, <<0>>, [global]),
+    ?assertEqual(<<>>, lists:last(Parts)),
+    lists:droplast(Parts).
+
+native(Args, RequirePostings) ->
+    Require = case RequirePostings of true -> "1"; false -> false end,
+    Port = open_port({spawn_executable, helper()},
+                     [binary, exit_status, stderr_to_stdout, {args, Args},
+                      {env, [{"ECAI_LOCATE_REQUIRE_POSTINGS", Require}]}]),
+    native_result(Port, []).
+
+native_result(Port, Acc) ->
+    receive
+        {Port, {data, Chunk}} -> native_result(Port, [Chunk | Acc]);
+        {Port, {exit_status, Code}} -> {Code, iolist_to_binary(lists:reverse(Acc))}
+    after 10000 ->
+        port_close(Port),
+        error(native_timeout)
+    end.
 
 learning_lookup(Base, Hash, Expected) ->
     %% Only ever write to an isolated test store, never a running node.

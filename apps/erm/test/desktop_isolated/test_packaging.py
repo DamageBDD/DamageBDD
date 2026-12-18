@@ -724,22 +724,6 @@ class StagingTests(unittest.TestCase):
                 finally:
                     beam.touch()
 
-    def test_locate_uses_bundled_helpers_and_requires_the_desktop_client(self):
-        priv = self.release / "lib/erm-0.1.0/priv"
-        self.assertIn("Exec=erm locate", (priv / "applications/erm-locate.desktop").read_text().splitlines())
-        result = self.stage()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        cli = self.release / "bin/elocate"
-        self.assertTrue(os.access(cli, os.X_OK))
-        self.assertEqual(cli.resolve(), priv / "locate/elocate")
-        for name in ("elocate", "elocate_watch.py"):
-            self.assertEqual((priv / "locate" / name).read_bytes(),
-                             (APP.parent / "ecai/priv/locate" / name).read_bytes())
-        (self.release / "lib/erm_pkg_graph-0.1.0/ebin/ecai_locate.beam").unlink()
-        result = self.stage()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("ecai_locate_client", result.stderr)
-
     def test_shop_desktop_entry_launches_the_bundled_cli_app(self):
         path = self.release / "lib/erm-0.1.0/priv/applications/erm-shop.desktop"
         self.assertIn("Exec=erm shop", path.read_text().splitlines())

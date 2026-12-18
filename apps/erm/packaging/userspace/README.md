@@ -123,13 +123,16 @@ the installed copy is `/opt/erm-user/share/erm-user/cli.md`.
 `erm locate` opens local file search. The same index is available from
 `elocate` without a running desktop. Setup preserves any existing command
 at `/usr/bin/elocate`. Use `/opt/erm-user/bin/elocate` in that case. Run as
-your regular desktop user with Python 3.10+ and its SQLite module. Keep
+your regular desktop user. The native helper needs the SQLite, Zstandard
+and OpenSSL 3 libcrypto runtimes. Case-insensitive searches also need GLib. Keep
 `ECAI_LOCATE_HOME` and `XDG_STATE_HOME` consistent between terminal and
 desktop if you override either. ERM supervises a local watcher without
 starting the ECAI service or opening a window. It scans registered online
 folders on login, on changes and every five minutes. Use **Schedule** in
 `erm locate` to turn this off, change the interval or set a daily local
-time. Stop older foreground watchers once before upgrading.
+time. Stop older foreground watchers once before upgrading. For a standalone
+`--paths-only` index, use a different `ECAI_LOCATE_HOME` from the desktop's
+full catalogue.
 
 `erm locate reload` rereads the schedule and requests a scan when enabled.
 The updated user unit also accepts `systemctl --user reload erm-user.service`
@@ -138,6 +141,10 @@ packaged code or unit itself need a new deployment and session restart.
 See [ECAI Locate](../../../ecai/doc/ECAI_LOCATE.md) for setup and troubleshooting.
 
 ## Build toolchain and inherited runtime environment
+
+Desktop staging builds the native Locate executable with a C11 compiler,
+Linux headers and the SQLite, Zstandard and OpenSSL 3 development files.
+Set `CC` to the compiler executable to override `cc`.
 
 Build with a complete development OTP. `build.sh` invokes the supplied
 `rebar3.sh`, which checks the `erl` candidates in PATH order and selects the

@@ -190,8 +190,8 @@ timeout(Action) ->
     end.
 
 %% A dedicated port owner keeps EXIT and late port data out of GUI mailboxes.
-%% The helper also sets its own timer. Closing a port alone cannot stop a
-%% Python process that is busy hashing a large tree with no pending output.
+%% The native helper also receives a deadline for operations such as hashing
+%% that may run for a long time without writing to the port.
 execute(Args, Timeout) ->
     Caller = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
@@ -207,25 +207,24 @@ execute(Args, Timeout) ->
     end.
 
 open(Args, Timeout, Owner) ->
-    case {os:find_executable("python3"), script()} of
-        {false, _} -> {error, <<"Python 3 is required for ECAI Locate.">>};
-        {_, false} -> {error, <<"The elocate helper is missing from this installation.">>};
-        {Python, Script} ->
+    case executable() of
+        false -> {error, <<"The elocate executable is missing from this installation.">>};
+        Program ->
             Options = [binary, exit_status, use_stdio, stderr_to_stdout, hide,
-                {args, ["-I", "-B", Script, "--json" | Args]}, {env, environment(Timeout)}],
-            Port = open_port({spawn_executable, Python}, Options),
+                {args, ["--json" | Args]}, {env, environment(Timeout)}],
+            Port = open_port({spawn_executable, Program}, Options),
             Deadline = erlang:monotonic_time(millisecond) + Timeout,
             collect(Port, Owner, Deadline, ?MAX_OUTPUT, [])
     end.
 
-script() ->
+executable() ->
     Paths = case application:get_env(ecai, locate_script) of
         {ok, Override} -> [filename:absname(arg(Override))];
         undefined ->
             [filename:join([Dir, "locate", "elocate"])
              || App <- [ecai, erm], Dir <- [code:priv_dir(App)], is_list(Dir)]
     end,
-    case lists:dropwhile(fun(P) -> not filelib:is_regular(P) end, Paths) of
+    case lists:dropwhile(fun(P) -> os:find_executable(P) =:= false end, Paths) of
         [Found | _] -> Found;
         [] -> false
     end.
@@ -239,13 +238,12 @@ open_watch(Interval, Daily) ->
             <<>> -> [];
             _ -> ["--rescan-at", binary_to_list(Daily)]
         end,
-        case {os:find_executable("python3"), script()} of
-            {false, _} -> {error, python_missing};
-            {_, false} -> {error, helper_missing};
-            {Python, Script} ->
-                Args = ["-I", "-B", Script, "--watch", "--managed",
+        case executable() of
+            false -> {error, helper_missing};
+            Program ->
+                Args = ["--watch", "--managed",
                         "--interval", integer_to_list(Interval)] ++ Extra,
-                {ok, open_port({spawn_executable, Python},
+                {ok, open_port({spawn_executable, Program},
                     [binary, use_stdio, stderr_to_stdout, exit_status, hide, {line, 2048},
                      {args, Args}, {env, environment(watch)}])}
         end
@@ -284,5 +282,5 @@ decode(Code, Response) ->
         Result when Code =:= 0, is_map(Result) -> {ok, Result};
         _ -> {error, <<"Unexpected ECAI Locate response.">>}
     catch
-        error:_ -> {error, <<"Cannot read ECAI Locate response. Check the Python installation.">>}
+        error:_ -> {error, <<"Cannot read ECAI Locate response. Check the elocate installation.">>}
     end.
