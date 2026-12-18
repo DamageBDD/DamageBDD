@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Maps
+Comment=Pan and zoom the world map
+Exec=erm maps
+TryExec=erm
+Icon=mark-location-symbolic
+Terminal=false
+Categories=Education;Geography;
+Keywords=ERM;Maps;Places;Location;Geography;OpenStreetMap;OSM;Shumate;
+StartupWMClass=erm_maps

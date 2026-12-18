@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ECAI Chat
+Comment=Chat with ECAI
+Exec=erm chat
+TryExec=erm
+Icon=chat-message-new-symbolic
+Terminal=false
+Categories=Network;Chat;
+Keywords=ERM;ECAI;Chat;AI;Assistant;Conversations;
+StartupWMClass=erm_chat

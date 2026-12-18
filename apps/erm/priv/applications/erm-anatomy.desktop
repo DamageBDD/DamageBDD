@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Anatomy
+Comment=Explore 3D human anatomy
+Exec=erm anatomy
+TryExec=erm
+Icon=applications-science-symbolic
+Terminal=false
+Categories=Science;Biology;
+Keywords=ERM;Anatomy;Body;Organs;3D;Biology;

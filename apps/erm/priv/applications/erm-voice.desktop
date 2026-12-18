@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Voice
+Comment=Voice status and training
+Exec=erm voice
+TryExec=erm
+Icon=audio-input-microphone-symbolic
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=ERM;Voice;Speech;Microphone;Recognition;Training;Enrolment;
+StartupWMClass=erm_voice

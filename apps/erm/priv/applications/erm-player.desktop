@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Player
+Comment=Control MPV playback
+Exec=erm player
+TryExec=erm
+Icon=multimedia-player-symbolic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=ERM;Listen;MPV;Player;Media;Music;Audio;Playback;
+StartupWMClass=erm_mpv

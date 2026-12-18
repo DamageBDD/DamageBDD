@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Unlock DamageBDD Node
+Comment=Check or unlock the local node
+Exec=erm node-unlock
+TryExec=erm
+Icon=changes-prevent-symbolic
+Terminal=false
+Categories=System;Security;
+Keywords=ERM;DamageBDD;Node;Unlock;Password;
+StartupWMClass=erm_node_unlock

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Lens
+Comment=Browse short videos and photos
+Exec=erm lens
+TryExec=erm
+Icon=camera-video-symbolic
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=ERM;Lens;Shorts;Videos;Photos;Feed;Nostr;

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ERM DJ
+Comment=Discover music with ECDJ
+Exec=erm dj
+TryExec=erm
+Icon=audio-headphones-symbolic
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=ERM;ECDJ;DJ;Music;Discovery;Playlist;Queue;
+StartupWMClass=erm_dj

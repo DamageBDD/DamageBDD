@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ERM Shot
+Comment=Capture and annotate a region
+Exec=/opt/erm-user/bin/erm-shot region
+TryExec=/opt/erm-user/bin/erm-shot
+Icon=camera-photo-symbolic
+Terminal=false
+Categories=Utility;
+Keywords=ERM;Shot;Screenshot;Capture;Region;Annotate;

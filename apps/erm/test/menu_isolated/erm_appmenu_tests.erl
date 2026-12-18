@@ -1,6 +1,52 @@
 -module(erm_appmenu_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+bundled_apps_test() ->
+    with_dirs(fun(User, First, _) ->
+        %% Give code:priv_dir/1 a release layout in this in-memory test VM.
+        App = filename:join(First, "erm-0.1.0"),
+        Ebin = filename:join(App, "ebin"),
+        Priv = filename:absname(filename:join([filename:dirname(?FILE), "..", "..", "priv"])),
+        ok = filelib:ensure_path(Ebin),
+        ok = file:make_symlink(Priv, filename:join(App, "priv")),
+        true = code:add_patha(Ebin),
+        try
+            ?assertNot(lists:member(<<"ERM Lens">>, labels())),
+            ok = file:make_dir(User),
+            ok = file:make_symlink("/bin/true", filename:join(User, "erm")),
+            {ok, Rows} = erm_appmenu:items(),
+            Model = erm_menu_model:new(Rows, 8, true),
+            lists:foreach(fun({Name, _}) -> check_app(Name, Model, Rows) end,
+                          erm_cli_apps:list()),
+            ?assertEqual("erm-lens.desktop", selected(Model, <<"shorts">>)),
+            ?assertEqual("erm-dj.desktop", selected(Model, <<"ECDJ">>)),
+            ?assertEqual("erm-player.desktop", selected(Model, <<"MPV">>)),
+            write(User, "erm-lens", "[Desktop Entry]\nHidden=true\n"),
+            app(User, "erm-chat", "My Chat", ""),
+            Updated = labels(),
+            ?assertNot(lists:member(<<"ERM Lens">>, Updated)),
+            ?assertNot(lists:member(<<"ECAI Chat">>, Updated)),
+            ?assert(lists:member(<<"My Chat">>, Updated))
+        after
+            true = code:del_path(Ebin)
+        end
+    end).
+
+check_app(Name, Model, Rows) ->
+    Id = "erm-" ++ Name ++ ".desktop",
+    Paths = [P || #{value := {desktop, P, _}} <- Rows, filename:basename(P) =:= Id],
+    ?assertMatch([_], Paths),
+    Query = list_to_binary("erm " ++ Name),
+    ?assertEqual(Id, selected(Model, Query)),
+    {ok, Data} = file:read_file(hd(Paths)),
+    Lines = binary:split(Data, <<"\n">>, [global]),
+    ?assert(lists:member(<<"Exec=", Query/binary>>, Lines)),
+    ?assert(lists:member(<<"TryExec=erm">>, Lines)).
+
+selected(Model, Text) ->
+    {ok, {desktop, Path, _}} = erm_menu_model:selection(erm_menu_model:query(Model, Text)),
+    filename:basename(Path).
+
 precedence_test() ->
     with_dirs(fun(User, First, Last) ->
         app(Last, "common", "System", ""),
