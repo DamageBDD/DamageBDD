@@ -168,18 +168,26 @@ leave the X server's byte-order restriction and Xauthority file in place.
 
 ### Controls
 
-Hover over ERM, the window count, the activity strip or a clock to preview
-its menu without taking keyboard focus. Move into the dropdown to use it,
+Hover over ERM, a window title, the window count, the activity strip or a
+clock to preview its menu without taking keyboard focus. Move into the dropdown to use it,
 move to another control to switch previews, or move away to dismiss it.
-Click the control to pin its dropdown. Click it again, press Escape or use
-the close button to dismiss a pinned dropdown.
+Click the count to pin the window list. Click it again, press Escape or use
+the close button to dismiss it. The ERM, activity and clock controls also pin
+their dropdowns on click.
+
+The highlighted title belongs to the focused window. Other titles follow
+in order of recent use. The panel learns this order from focus changes
+while it runs. On an unfocused monitor, windows on its visible tag come
+first. As the tray, clocks or tags change width, the panel fits as many
+titles as it can readably display. The count stays just before the system
+statistics, even when there is only room for the count.
 
 | Control | Action |
 | --- | --- |
 | ERM | Open applications, clipboard history, passwords, a terminal or session actions. |
-| Window count | Windows on this monitor's current tag come first. A divider separates them from windows on other tags. Each window appears once. The list expands to fit the monitor, adding columns when needed. Click a row to switch, use the arrows for overflow or open the full picker to search windows and tabs. |
 | Workspace | Select a tag on its monitor. Mint indicates the current tag, blue another monitor and purple an urgent window. Small displays group tags in a menu. |
-| Window title | Hover for the full title. Click to search windows and browser tabs by title, app or workspace. |
+| Window titles | Hover any title to see the window list. Click a recent title to switch directly to that window. Click the highlighted title to search windows and browser tabs. |
+| Window count | The same list opens with this monitor's current tag first, then a divider and windows on other tags. Each window appears once. The list expands to fit the monitor, adding columns when needed. Click a row to switch, use the arrows for overflow or open the full picker to search windows and tabs. |
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |
 | World clock | Hover over the local time or a pinned city. Click or press Super+Ctrl+T to pin the clock and search by city, region, abbreviation or offset, including `UTC+05:30`. Scroll to browse installed time zones. |
 | KDE Connect | Hover for devices or click to pin. The first number counts connected devices and the second counts devices available to pair. |

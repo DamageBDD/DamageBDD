@@ -5,6 +5,8 @@
 themed_tags_test() ->
     %% Theme changes must not affect positional selectors or dock geometry.
     Template = ?V:stylesheet(16),
+    ?assertMatch({_,_},binary:match(Template,<<".ep button.ep_title.ep_active { background: {{tint}}">>)),
+    ?assertMatch({_,_},binary:match(Template,<<".ep button.ep_count { color: {{info}}">>)),
     Themes = erm_theme:names(),
     Css = [erm_theme:render(Template,(erm_theme:defaults())#{theme := T}) || T <- Themes],
     ?assertEqual(length(Themes),length(lists:usort(Css))),
@@ -95,13 +97,17 @@ text_test() ->
 
 hover_regions_test() ->
     %% One status notifier, two native slots and the tray page arrow.
-    Wide = (?V:layout(1920))#{rect=>{400,850,1920,38},away_width=>296,
+    Wide = (?V:layout(1920))#{rect=>{400,850,1920,38},away_width=>296,strip_width=>512,
         primary=>true,tray_total=>11,icons=>[#{id=>mail}],icon_x=>2068},
     Hit = fun(X) -> ?V:hit(Wide,X,858) end,
     ?assertEqual(menu,Hit(400)),
-    ?assertEqual(windows,Hit(476)),
-    ?assertEqual(bar,Hit(540)),
-    ?assertEqual(bar,Hit(1151)),
+    ?assertEqual(bar,Hit(476)),
+    ?assertEqual(bar,Hit(575)),
+    ?assertEqual(windows,Hit(576)),
+    ?assertEqual(windows,Hit(1087)),
+    ?assertEqual(windows,Hit(1088)),
+    ?assertEqual(1120,?V:count_anchor(Wide)),
+    ?assertEqual(windows,Hit(1151)),
     ?assertEqual(activity,Hit(1152)),
     ?assertEqual(activity,Hit(1645)),
     ?assertEqual(clock,Hit(1646)),
@@ -114,11 +120,42 @@ hover_regions_test() ->
     ?assertEqual(clock,Hit(2146)),
     Small = (?V:layout(360))#{rect=>{0,0,360,40},icons=>[]},
     ?assertEqual(menu,?V:hit(Small,35,12)),
-    ?assertEqual(windows,?V:hit(Small,37,12)),
-    ?assertEqual(bar,?V:hit(Small,227,12)),
+    ?assertEqual(bar,?V:hit(Small,37,12)),
+    ?assertEqual(bar,?V:hit(Small,179,12)),
+    ?assertEqual(windows,?V:hit(Small,180,12)),
+    ?assertEqual(windows,?V:hit(Small,227,12)),
     ?assertEqual(kdeconnect,?V:hit(Small,228,12)),
     ?assertEqual(kdeconnect,?V:hit(Small,287,12)),
     ?assertEqual(clock,?V:hit(Small,288,12)).
+
+recent_titles_test() ->
+    Long = binary:copy(<<"東京 Café "/utf8>>,30),
+    Windows = [#{id=>I,title=>Long,focused=>I=:=1} || I <- lists:seq(1,15)],
+    Strip = fun(W) -> erm_window_layout:strip(W,Windows) end,
+    ?assertEqual([],Strip(79)),
+    ?assertMatch([{1,true,Long,_,80}],Strip(80)),
+    ?assertEqual(1,length(Strip(363))),
+    ?assertMatch([{1,true,Long,_,208},{2,false,Long,_,152}],Strip(364)),
+    ?assertEqual(3,length(Strip(520))),
+    Short = [Row#{title=><<"Docs">>} || Row <- Windows],
+    ?assertEqual(6,length(erm_window_layout:strip(520,Short))),
+    [begin
+        Visible = Strip(W),
+        ?assertEqual(lists:seq(1,length(Visible)),[I || {I,_,_,_,_} <- Visible]),
+        ?assert(lists:sum([N+4 || {_,_,_,_,N} <- Visible]) - 4 =< W),
+        [?assertEqual(<<"…"/utf8>>,string:slice(T,string:length(T)-1))
+            || {_,_,_,T,_} <- Visible]
+    end || W <- [96,220,365,517,1440,2560]].
+
+comfortable_list_test() ->
+    Row = #{title=><<"Report">>,app=><<"Editor">>,tag=><<"2">>},
+    Plan = fun(W,H,N) -> erm_window_layout:plan(panel,{W,H},lists:duplicate(N,Row)) end,
+    ?assertMatch(#{width:=1080,roomy:=true},Plan(1912,1032,6)),
+    ?assertMatch(#{width:=760,roomy:=true},Plan(1016,720,6)),
+    ?assertMatch(#{width:=352},Plan(352,720,6)),
+    Dense = Plan(1912,1032,50),
+    ?assertEqual(50,maps:get(per,Dense)),
+    ?assertNot(maps:get(roomy,Dense,false)).
 
 hover_transition_test() ->
     Step = fun erm_panel:hover_action/4,

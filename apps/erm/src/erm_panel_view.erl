@@ -1,9 +1,9 @@
 %% One responsive dock per monitor. GTKGS owns widgets and accessibility,
 %% the X connection supplies the desktop hints before the first map.
 -module(erm_panel_view).
--export([style/2, open/3, update/2, metrics/2, clocks/3, tray/4, hit/3,
+-export([style/2, open/3, update/2, metrics/2, clocks/3, tray/4, hit/3, measure/2,
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
-         bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1]).
+         bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1, count_anchor/1]).
 -ifdef(TEST).
 -export([layout/1, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1, stylesheet/1]).
 -endif.
@@ -76,14 +76,13 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     Root = row(maps:get(win,Window),"ep_bar"),
     Mark = if W>=660 -> "≡  ERM"; true -> "≡" end,
     control(Root,I,menu,Mark,"ep_brand",maps:get(brand_width,Layout),"ERM applications and session"),
-    Counter = control(Root,I,windows,"","ep_count",maps:get(count_width,Layout),"Open windows"),
     Tags = row(Root,"ep_tags"),
     %% Keep untrusted title length out of the dock's minimum width. The
     %% viewport can shrink while the tray and clock retain exact positions.
     Viewport = widget(scrolled,Root,[{orient,horizontal},{hexpand,true},
-        {hscroll,automatic},{vscroll,never},{class,"ep_view"},{show,W>=760}]),
-    Title = button(Viewport,"",windows,"ep_title","Window picker"),
-    case W<760 of true -> widget(frame,Root,[{hexpand,true}]); false -> ok end,
+        {hscroll,automatic},{vscroll,never},{class,"ep_view"}]),
+    Title = row(Viewport,"ep_titles"),
+    Counter = control(Root,I,windows,"","ep_count",maps:get(count_width,Layout),"Open windows"),
     Cpu = control(Root,I,activity,"","ep_percent",maps:get(cpu_width,Layout),"Processor"),
     Mem = control(Root,I,activity,"","ep_ram",maps:get(ram_width,Layout),"Memory"),
     Net = control(Root,I,activity,"","ep_net",maps:get(net_width,Layout),"Network"),
@@ -91,7 +90,7 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     Device = erm_panel_devices:button(Root,I,maps:get(device_width,Layout)),
     Tray = row(Root,"ep_tray"),
     Clock = control(Root,I,clock,"","ep_clock",maps:get(clock_width,Layout),"Local time and world clock"),
-    B = maps:merge(Window,Layout),
+    B = maps:merge(Window,Layout#{viewport=>Viewport,strip_width=>0,recent=>[]}),
     update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,counter=>Counter,
               cpu=>Cpu,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
               device_button=>Device,icons=>[],slots=>[],page=>0},D).
@@ -103,7 +102,7 @@ control(Root,I,Kind,Text,Class,Width,Hint) ->
         {label,bin(Text)},{show,Width>0},{width,Width},{accessible_label,Hint}]).
 
 update(#{monitor:=D,tag_slots:=_}=B,D) -> B;
-update(#{width:=W,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
+update(B,#{tags:=Tags}=D) ->
     Next = update_tags(B,Tags),
     N = length(maps:get(windows,D,[])),
     case B of
@@ -114,14 +113,70 @@ update(#{width:=W,title:=Title}=B,#{tags:=Tags,title:=Name}=D) ->
                          {accessible_label,bin([Count," open windows"])}]);
         _ -> ok
     end,
-    case B of
-        #{monitor:=#{title:=Name}} -> ok;
-        _ ->
-            Limit = min(64,max(0,W div 18)),
-            set(Title,[{label,clip(Name,Limit)},{tooltip,Name},
-                       {show,Limit>3 andalso Name=/= <<>>}])
+    titles(Next#{monitor=>D,window_count=>N}).
+
+%% Measure after GTK has laid out the tags, pinned clocks and actual tray
+%% page. No renderer queries on pointer motion or ordinary focus changes.
+remeasure(#{viewport:=_}=B) ->
+    case maps:find(measuring,B) of
+        {ok,Timer} -> erlang:cancel_timer(Timer);
+        error -> ok
     end,
-    Next#{monitor=>D,window_count=>N}.
+    B#{measuring=>erlang:start_timer(50,self(),measure_titles)};
+remeasure(B) -> B.
+
+measure(Timer,#{viewport:=V,measuring:=Timer}=B) ->
+    Ready = maps:without([measuring,measure_retry],B),
+    case gtkgs:read(V,allocated_width) of
+        Width when is_integer(Width), Width>0 ->
+            titles(Ready#{strip_width=>Width});
+        0 when not is_map_key(measure_retry,B) ->
+            remeasure(Ready#{measure_retry=>true});
+        _ -> Ready
+    end;
+measure(_,B) -> B.
+
+titles(#{strip_width:=Width,monitor:=D}=B) ->
+    Rows = maps:get(windows,D,[]),
+    Ordered = case maps:get(focused,D,false) of
+        true -> Rows;
+        false ->
+            %% The selected tag on another monitor has no global focus.
+            %% Prefer its own windows without marking any as active.
+            Local = erm_window_layout:group(current_tag(maps:get(tags,D)),Rows),
+            [R#{focused=>false} || R <- Local]
+    end,
+    render_titles(B,erm_window_layout:strip(Width-8,Ordered));
+titles(B) -> B.
+
+render_titles(#{recent:=Items}=B,Items) -> B;
+render_titles(#{title:=Parent,index:=I,recent:=Old}=B,Items) ->
+    %% Never retarget a button during a mouse press. A title-only update
+    %% keeps the existing widgets and sends just the changed properties.
+    Keys = fun(L) -> [{Id,F} || {Id,F,_,_,_} <- L] end,
+    case Keys(Items) =:= Keys(Old) of
+        true ->
+            [set(Ref,title_opts(New)) ||
+                {Ref,Before,New} <- lists:zip3(maps:get(title_refs,B),Old,Items),Before=/=New],
+            B#{recent=>Items};
+        false ->
+            Strip = widget(frame,Parent,[{orient,horizontal},{spacing,4},{show,false}]),
+            Refs = [title_button(Strip,I,Item) || Item <- Items],
+            case maps:find(strip,B) of {ok,Prev} -> gtkgs:destroy(Prev); error -> ok end,
+            set(Strip,{show,true}),
+            B#{strip=>Strip,title_refs=>Refs,recent=>Items}
+    end.
+
+title_button(P,I,{Id,Focused,_,_,_}=Item) ->
+    {Class,Action} = case Focused of
+        true -> {"ep_title ep_active",windows};
+        false -> {"ep_title",{recent,I,Id}}
+    end,
+    widget(button,P,[{class,Class},{data,Action}|title_opts(Item)]).
+
+title_opts({_,Focused,Title,Label,Width}) ->
+    Hint = case Focused of true -> "Search windows, "; false -> "Switch to " end,
+    [{label,Label},{width,Width},{accessible_label,bin([Hint,Title])}].
 
 %% Focus moves flip #/+ and %/- without changing their appearance. Keep
 %% each GTK button in its slot so neither the row nor the title collapses
@@ -143,7 +198,8 @@ update_tags(#{index:=I,tag_box:=Box}=B,Tags) ->
         true -> ok;
         false -> set(Box,{classes,tag_classes(Styles)})
     end,
-    maps:remove(tag_state,B#{tag_layout=>{Names,Mode},tag_slots=>Slots,tag_refs=>Next}).
+    Updated = maps:remove(tag_state,B#{tag_layout=>{Names,Mode},tag_slots=>Slots,tag_refs=>Next}),
+    case Keys =:= OldKeys of true -> Updated; false -> remeasure(Updated) end.
 
 previous_slots(#{tag_slots:=Previous}) -> Previous;
 previous_slots(#{tag_state:=Tags}=B) ->
@@ -211,7 +267,10 @@ clocks(#{clock:=C,away:=A,pins:=N,clock_width:=CW}=B,#{time:=T,date:=Date},Pins)
     Away = [[clip(City,10)," ",Time] || #{city:=City,time:=Time} <- lists:sublist(Pins,N)],
     Width = 148*length(Away),
     set(A,[{show,Away=/=[]},{width,Width},{label,bin(lists:join("    ",Away))}]),
-    B#{away_width=>Width}.
+    case B of
+        #{away_width:=Width} -> B;
+        _ -> remeasure(B#{away_width=>Width})
+    end.
 
 metrics(#{width:=W,cpu:=C,memory:=M,net:=N},[Latest|_]=History) ->
     #{cpu:=Cpu,memory:=Mem,rx:=Rx,battery:=Bat} = Latest,
@@ -293,8 +352,8 @@ rebuild_tray(#{tray:=T,xid:=Id,slots:=Slots,clock_width:=CW,rect:={X,_,W,H}}=B,
     end,
     Left = W-CW-N*?SLOT,
     ok = erm_panel_x11:tray(Id,{Left,0,N*?SLOT,H},?SLOT,Skip),
-    B#{page=>Index,icons=>Visible,tray_buttons=>Buttons,slots=>More++Buttons++Pad,
-       icon_x=>X+Left-length(Visible)*?SLOT}.
+    remeasure(B#{page=>Index,icons=>Visible,tray_buttons=>Buttons,slots=>More++Buttons++Pad,
+                 icon_x=>X+Left-length(Visible)*?SLOT}).
 
 icon_sources(Items) -> [maps:with([icon,pixmap],Item) || Item <- Items].
 
@@ -334,17 +393,28 @@ hit(#{rect:={X,_,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
 page_width(#{primary:=true,capacity:=Cap,tray_total:=N}) when N>Cap -> ?SLOT;
 page_width(_) -> 0.
 
-control_at(#{brand_width:=Brand,count_width:=Count,cpu_width:=Cpu,
-             ram_width:=Ram,net_width:=Net}=Bar,X,Right) ->
+%% Keyboard activation and clicks before the hover timer fires use the
+%% same boundaries as the pointer. Account for the current tray page.
+count_anchor(#{rect:={X,_,W,_},clock_width:=Clock,count_width:=Count}=Bar) ->
+    Right = maps:get(icon_x,Bar,X+W-Clock)-page_width(Bar),
+    {_,_,StatsStart} = controls(Bar,Right),
+    StatsStart-Count div 2.
+
+controls(#{cpu_width:=Cpu,ram_width:=Ram,net_width:=Net}=Bar,Right) ->
     Devices = Right-maps:get(device_width,Bar,0),
     StatsEnd = Devices-maps:get(away_width,Bar,0),
+    {Devices,StatsEnd,StatsEnd-Cpu-Ram-Net}.
+
+control_at(#{brand_width:=Brand,count_width:=Count}=Bar,X,Right) ->
+    {Devices,StatsEnd,StatsStart} = controls(Bar,Right),
+    Strip = maps:get(strip_width,Bar,0),
     if
         X < Brand -> menu;
-        X < Brand+Count -> windows;
         X >= Right -> bar;  % native tray or page arrow
         X >= Devices -> kdeconnect;
         X >= StatsEnd -> clock;
-        X >= StatsEnd-Cpu-Ram-Net -> activity;
+        X >= StatsStart -> activity;
+        X >= StatsStart-Count-Strip -> windows;
         true -> bar
     end;
 control_at(_,_,_) -> bar.
@@ -388,13 +458,18 @@ base_css() ->
 .ep .ep_bar { border-bottom: 1px solid {{border}}; }
 .ep button.ep_control { margin: 4px 0; padding: 0; }
 .ep button.ep_brand { background: {{tint}}; color: {{accent_text}}; letter-spacing: 1px; }
-.ep button.ep_count { color: {{info}}; font-weight: bold; }
+.ep button.ep_count { color: {{info}}; font-weight: bold; background: {{card_alt}}; }
 .ep button.ep_count:hover { color: {{text}}; background-color: {{hover}}; }
 .ep .ep_tags button { min-width: 16px; padding: 0 5px; font: bold 12px 'DejaVu Sans';
   transition: none; }
 .ep .ep_tags button:hover { outline: 1px solid {{focus}}; outline-offset: -1px; }
 .ep .ep_view scrollbar { opacity: 0; min-height: 0; }
-.ep button.ep_title { color: {{muted}}; font-weight: normal; }
+.ep .ep_titles { padding: 0 4px; }
+.ep button.ep_title { margin: 4px 0; padding: 0 6px; color: {{text}};
+  background: {{card}}; font-weight: normal; }
+.ep button.ep_title.ep_active { background: {{tint}}; color: {{accent_text}};
+  font-weight: 600; box-shadow: inset 0 -2px {{focus}}; }
+.ep button.ep_title:hover { color: {{text}}; background: {{hover}}; }
 .ep button.ep_devices { font: bold 12px 'DejaVu Sans'; color: {{accent_text}}; margin: 4px 0;
   padding: 0; background-color: {{tint}}; }
 .ep button.ep_devices:hover { background-color: {{hover}}; color: {{text}}; }
@@ -436,6 +511,7 @@ base_css() ->
 .ep .ep_win.ep_current { background: {{tint}}; border-left-color: {{focus}}; }
 .ep .ep_win:hover { background: {{hover}}; }
 .ep .ep_win button { color: {{text}}; padding: 6px 8px; margin: 0; background: transparent; }
+.ep .ep_win.ep_roomy button { padding-top: 9px; padding-bottom: 9px; }
 .ep .ep_win button.ep_gap { padding: 0; }
 .ep .ep_win button.ep_detail { font-size: 12px; color: {{muted}}; }
 .ep .ep_current button.ep_detail { color: {{accent_text}}; }

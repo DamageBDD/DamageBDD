@@ -9,7 +9,8 @@
 -export([snapshot/1, select_args/2, event/1, run/3, idle/3]).
 -endif.
 
--record(state, {command, subscribers = #{}, desktop, listener, worker, pending = false, select}).
+-record(state, {command, subscribers = #{}, desktop, listener, worker, pending = false, select,
+                recent = []}).
 -define(REPAIR_MS, 10000).
 -define(FRAME_MS, 16).
 -define(BACKGROUND_MS, 75).
@@ -53,7 +54,12 @@ init(Command) ->
     erlang:send_after(?REPAIR_MS, self(), repair),
     {ok, #state{command = Command}}.
 
-handle_call(subscribe, {Pid, _}, S = #state{subscribers = Subs, desktop = Desktop}) ->
+%% A direct live reload can leave the previous record in the server.
+upgrade(S = #state{}) -> S;
+upgrade(S) when is_record(S, state, 8) -> erlang:append_element(S, []).
+
+handle_call(subscribe, {Pid, _}, State) ->
+    S = #state{subscribers = Subs, desktop = Desktop} = upgrade(State),
     case Desktop of
         undefined -> ok;
         _ -> Pid ! {panel_desktop, Desktop}
@@ -65,11 +71,13 @@ handle_call(subscribe, {Pid, _}, S = #state{subscribers = Subs, desktop = Deskto
 handle_call(_, _, S) -> {reply, error, S}.
 
 handle_cast({use, Index, Name}, S) ->
-    {noreply, select_tag(select_args(Index, Name), S)};
+    {noreply, select_tag(select_args(Index, Name), upgrade(S))};
 handle_cast(_, S) -> {noreply, S}.
 
 %% Before a live code load a click could be stored directly as argv, waiting
 %% behind an in-flight desktop read. Dispatch it through the new path.
+handle_info(Message, S) when not is_record(S, state) ->
+    handle_info(Message, upgrade(S));
 handle_info(Message, S = #state{select = Args}) when is_list(Args) ->
     handle_info(Message, select_tag(Args, S#state{select = undefined}));
 handle_info(listen, S = #state{listener = undefined}) ->
@@ -78,6 +86,9 @@ handle_info(listen, S = #state{listener = undefined}) ->
     {noreply, schedule(S#state{listener = Listener}, ?FRAME_MS)};
 handle_info({event, Pid, refresh}, S = #state{listener = {Pid, _}}) ->
     {noreply, schedule(S, ?FRAME_MS)};
+handle_info({event, Pid, {focus, Id}}, S = #state{listener = {Pid, _}, recent = Recent}) ->
+    %% Keep every switch, including intermediate ones in a single frame.
+    {noreply, schedule(S#state{recent = [Id | lists:delete(Id, Recent)]}, ?FRAME_MS)};
 handle_info({event, Pid, background}, S = #state{listener = {Pid, _}}) ->
     {noreply, schedule(S, ?BACKGROUND_MS)};
 handle_info({event, Pid, Hook}, S = #state{listener = {Pid, _}}) ->
@@ -95,8 +106,9 @@ handle_info(repair, S) ->
     {noreply, schedule(S, ?BACKGROUND_MS)};
 handle_info({timeout, Timer, refresh}, S = #state{pending = {Timer, _}}) ->
     handle_info(refresh, S);
-handle_info(refresh, S = #state{worker = undefined, select = undefined, command = Command}) ->
-    Worker = command_worker(fun() -> exit({desktop, snapshot(Command)}) end),
+handle_info(refresh, S = #state{worker = undefined, select = undefined, command = Command,
+                                recent = Recent}) ->
+    Worker = command_worker(fun() -> exit({desktop, snapshot(Command, Recent)}) end),
     {noreply, S#state{worker = Worker, pending = false}};
 handle_info({'DOWN', Ref, process, Pid, _}, S = #state{select = {Pid, Ref, Next}}) ->
     Idle = S#state{select = undefined},
@@ -107,7 +119,13 @@ handle_info({'DOWN', Ref, process, Pid, _}, S = #state{select = {Pid, Ref, Next}
 handle_info({'DOWN', Ref, process, Pid, _}, S = #state{worker = {Pid, Ref, stale}}) ->
     {noreply, schedule(S#state{worker = undefined, pending = false}, 0)};
 handle_info({'DOWN', Ref, process, Pid, Reason}, S = #state{worker = {Pid, Ref}}) ->
-    Next = publish(Reason, S#state{worker = undefined, pending = false}),
+    %% A queued refresh can carry focus changes newer than this read.
+    %% Only the last successful read in a burst may prune the history.
+    Recent = case {S#state.pending, Reason} of
+        {false, {desktop, [#{windows := Rows}|_]}} -> [Id || #{id := Id} <- Rows];
+        _ -> S#state.recent
+    end,
+    Next = publish(Reason, S#state{worker = undefined, pending = false, recent = Recent}),
     case S#state.pending of
         false -> {noreply, Next};
         Delay -> {noreply, schedule(Next, Delay)}
@@ -119,7 +137,8 @@ handle_info({'DOWN', Ref, process, Pid, _}, S = #state{subscribers = Subs}) ->
     end;
 handle_info(_, S) -> {noreply, S}.
 
-terminate(_, #state{listener = Listener, worker = Reader, select = Selection}) ->
+terminate(_, State) ->
+    #state{listener = Listener, worker = Reader, select = Selection} = upgrade(State),
     %% Signal every port owner first, then wait within one shutdown budget.
     Children = [{element(1,Task), element(2,Task), Stop} || {Task,Stop} <-
                 [{Listener,stop},{Reader,stop_panel_command},{Selection,stop_panel_command}],
@@ -264,6 +283,12 @@ event(<<"quit_panel">>) -> quit;
 event(<<"reload">>) -> reload;
 event(<<"tag_", _/binary>>) -> refresh;
 event(<<"monitor", _/binary>>) -> refresh;
+event(<<"focus_changed\t", Fields/binary>>) ->
+    [Id | _] = binary:split(Fields, <<"\t">>),
+    case valid_id(Id) of
+        true -> {focus, binary:copy(Id)};
+        false -> refresh
+    end;
 event(Line) ->
     case hd(binary:split(Line, <<"\t">>)) of
         <<"focus_changed">> -> refresh;
@@ -279,12 +304,16 @@ select_args(Index, Name) ->
     Sep = case Name of <<",">> -> "."; _ -> "," end,
     ["and", Sep, "focus_monitor", integer_to_list(Index), Sep, "use", Name].
 
-snapshot(Command) ->
+-ifdef(TEST).
+snapshot(Command) -> snapshot(Command, []).
+-endif.
+
+snapshot(Command, Recent) ->
     case Command(["list_monitors"]) of
         {ok, Lines} ->
             case monitors(Lines) of
                 [] -> error;
-                Screens -> details(Command, Screens)
+                Screens -> details(Command, Screens, Recent)
             end;
         error -> error
     end.
@@ -301,7 +330,7 @@ monitors(Lines) ->
 %% The same WM transaction supplies all bars, tags and managed clients.
 %% Filter out the "focus" alias and put the actual focused XID first below.
 %% A fresh delimiter lets titles contain tabs, newlines and em dashes.
-details(Command, Screens) ->
+details(Command, Screens, Recent) ->
     Boundary = binary:encode_hex(crypto:strong_rand_bytes(12)),
     Tags = lists:append([[",", "tag_status", integer_to_list(I), ",", "echo", Boundary]
                          || #{index := I} <- Screens]),
@@ -317,7 +346,7 @@ details(Command, Screens) ->
             case binary:split(Bytes, Boundary, [global]) of
                 Parts when length(Parts) >= length(Screens) + 2 ->
                     {Rows, [Focus|Fields]} = lists:split(length(Screens), Parts),
-                    desktops(Screens, Rows, windows(Fields, string:trim(Focus), []));
+                    desktops(Screens, Rows, windows(Fields, string:trim(Focus), Recent, []));
                 _ -> error
             end;
         error -> error
@@ -325,26 +354,33 @@ details(Command, Screens) ->
 
 %% Discard incomplete replies. Never display a partial count or retarget
 %% an action when the identity at a record boundary is invalid.
-windows([End], _, Acc) when End =:= <<"\n">>; End =:= <<>> ->
-    {Active, Others} = lists:partition(fun(#{focused := F}) -> F end, lists:reverse(Acc)),
-    Active ++ Others;
-windows([RawId, Class, Instance, Tag, Name | Tail], Focus, Acc) ->
+valid_id(Id) ->
+    re:run(Id, <<"^0x[0-9a-fA-F]{1,8}\\z">>, [{capture, none}]) =:= match.
+
+%% Resolve history against the live snapshot once for all monitors. Closed
+%% clients disappear and live labels remain independent of focus order.
+windows([End], Focus, Recent, Acc) when End =:= <<"\n">>; End =:= <<>> ->
+    Rows = lists:reverse(Acc),
+    Live = maps:from_list([{Id, Row} || #{id := Id} = Row <- Rows]),
+    Ids = lists:uniq([Focus | Recent] ++ [Id || #{id := Id} <- Rows]),
+    [maps:get(Id, Live) || Id <- Ids, maps:is_key(Id, Live)];
+windows([RawId, Class, Instance, Tag, Name | Tail], Focus, Recent, Acc) ->
     Id = string:trim(RawId),
-    case re:run(Id, <<"^0x[0-9a-fA-F]{1,8}$">>, [{capture, none}]) of
-        match ->
+    case valid_id(Id) of
+        true ->
             App = case title(Class) of <<>> -> title(Instance); C -> C end,
             case lists:member(string:casefold(App),
                               [<<"erm_menu">>, <<"erm_panel">>, <<"rofi">>, <<"herbstluftwm">>]) of
-                true -> windows(Tail, Focus, Acc);
+                true -> windows(Tail, Focus, Recent, Acc);
                 false ->
                     Label = case title(Name) of <<>> -> <<"Untitled">>; T -> T end,
                     Window = #{id => Id, title => Label, app => App,
                                tag => Tag, focused => Id =:= Focus},
-                    windows(Tail, Focus, [Window | Acc])
+                    windows(Tail, Focus, Recent, [Window | Acc])
             end;
-        nomatch -> error
+        false -> error
     end;
-windows(_, _, _) -> error.
+windows(_, _, _, _) -> error.
 
 desktops(_, _, error) -> error;
 desktops(Screens, Rows, Windows) ->

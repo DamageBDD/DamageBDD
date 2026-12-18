@@ -69,7 +69,10 @@ follow(#{rect:={Left,Y,W,H},xid:=Id}=P,#{rect:={Start,_,Width,_}},X)
         New ->
             Rect = {New,Y,W,H},
             ok = erm_panel_x11:move_resize(Id,Rect),
-            P#{rect=>Rect}
+            case P of
+                #{placement:=Pos} -> P#{rect=>Rect,placement=>Pos#{anchor=>X}};
+                _ -> P#{rect=>Rect}
+            end
     end;
 follow(P,_,_) -> P.
 
@@ -238,7 +241,8 @@ paint_window(#{row:=Row,name:=Title,detail:=Detail,fields:={Before,OldName,OldIn
 
 window_fields(#{title:=Title,app:=App,tag:=Tag,focused:=Focus}=Item,Layout) ->
     {Name,Info} = erm_window_layout:fields(Item,Layout),
-    Class = case Focus of true -> "ep_win ep_current"; false -> "ep_win" end,
+    Base = case Focus of true -> "ep_win ep_current"; false -> "ep_win" end,
+    Class = case Layout of #{roomy:=true} -> Base ++ " ep_roomy"; _ -> Base end,
     Hint = bin([App," on ",Tag]),
     {Class,[{label,Name},{tooltip,Title},{accessible_label,Title}],
            [{label,Info},{tooltip,Hint},{accessible_label,Hint}]}.

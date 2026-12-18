@@ -81,7 +81,8 @@ framing_test() ->
     {[], A} = erm_panel_hlwm:frames(<<"window_title_changed\t0x4\ntitle\n">>, <<>>),
     {Lines, <<"erm_">>} = erm_panel_hlwm:frames(<<"reload", 0, "tag_changed\t3", 0, "erm_">>, A),
     ?assertEqual([background, refresh], lists:map(fun erm_panel_hlwm:event/1, Lines)),
-    ?assertEqual(refresh, erm_panel_hlwm:event(<<"focus_changed\t0x42\tEditor">>)),
+    ?assertEqual({focus, <<"0x42">>}, erm_panel_hlwm:event(<<"focus_changed\t0x42\tEditor\tDocs">>)),
+    ?assertEqual(refresh, erm_panel_hlwm:event(<<"focus_changed\tbad ID\tEditor">>)),
     ?assertEqual(refresh, erm_panel_hlwm:event(<<"tag_flags">>)),
     {[Hook], <<>>} = erm_panel_hlwm:frames(<<"panel\tclock", 0>>, <<"erm_">>),
     ?assertEqual(clock, erm_panel_hlwm:event(Hook)),
@@ -93,7 +94,7 @@ framing_test() ->
     ?assertEqual(ignore, erm_panel_hlwm:event(<<"quit_panel\t1">>)).
 
 %% Exercise the shared owner contract without launching any WM or X server.
-shared_events_test() ->
+with_listener(Run) ->
     Test = self(),
     Client = fun(Args) ->
         Test ! {query, self(), Args},
@@ -106,7 +107,60 @@ shared_events_test() ->
             {'$gen_call', From, {subscribe, Pid}} -> gen_server:reply(From, ok), Pid
         after 1000 -> error(no_subscription) end,
         Ref = monitor(process, Listener),
-        ok = erm_panel_hlwm:subscribe(),
+        try
+            ok = erm_panel_hlwm:subscribe(),
+            Run(Listener)
+        after gen_server:stop(Server) end,
+        receive {'DOWN', Ref, process, Listener, _} -> ok
+        after 1000 -> error(orphan_subscription) end
+    after unregister(hlwm_events) end.
+
+upgrade_test() ->
+    Previous = {state, fun(_) -> error end, #{}, [], undefined, undefined, false, undefined},
+    {noreply, S} = erm_panel_hlwm:handle_info(unknown, Previous),
+    ?assertEqual(erlang:append_element(Previous, []), S).
+
+recent_windows_test() ->
+    with_listener(fun(Listener) ->
+        Hook = fun(Raw) -> Listener ! {hlwm_event, self(), #{raw => Raw}} end,
+        Reply = fun(Worker, Current, Ids) ->
+            Worker ! {reply, {ok, <<"0: 800x600+0+0">>}},
+            receive
+                {query, Worker, ["chain", ",", "tag_status", "0", ",", "echo", Boundary | _]} ->
+                    Rows = [[Id, "Editor", "", "one", "Report"] || Id <- Ids],
+                    Worker ! {reply, {ok, fields(Boundary, [<<"\t#one\t">>, Current], Rows)}}
+            after 1000 -> error(no_tags) end
+        end,
+        Order = fun() ->
+            receive
+                {panel_desktop, [#{windows := Windows}]} -> [Id || #{id := Id} <- Windows]
+            after 1000 -> error(no_desktop) end
+        end,
+        [A,B,C,D] = All = [<<"0x1">>, <<"0x2">>, <<"0x3">>, <<"0x4">>],
+        Reply(query(["list_monitors"]), A, All),
+        ?assertEqual(All, Order()),
+        %% Visit several identically titled windows while a read is
+        %% blocked, then return to the original before the next snapshot.
+        Hook("monitor_changed"),
+        Old = query(["list_monitors"]),
+        [Hook(["focus_changed\t", Id, "\tReport"]) || Id <- [D,C,D,A]],
+        Hook("erm_panel\tclock"),
+        receive {panel_hook, clock} -> ok after 500 -> error(no_clock) end,
+        Reply(Old, A, All),
+        Reply(query(["list_monitors"]), A, All),
+        ?assertEqual([A,D,C,B], Order()),
+        %% The snapshot corrects a missed focus hook. A closed XID must
+        %% lose its rank, even if a later client reuses it.
+        Hook("tag_changed"),
+        Reply(query(["list_monitors"]), B, [A,B,C]),
+        ?assertEqual([B,A,C], Order()),
+        Hook("tag_changed"),
+        Reply(query(["list_monitors"]), <<>>, [D,C,B,A]),
+        ?assertEqual([B,A,C,D], Order())
+    end).
+
+shared_events_test() ->
+    with_listener(fun(Listener) ->
         %% Keep the first query blocked while a burst of events is delivered.
         %% Clock and activity hooks must remain responsive during the query.
         First = query(["list_monitors"]),
@@ -137,11 +191,8 @@ shared_events_test() ->
         receive
             {query, _, _} -> error(extra_query);
             {panel_desktop, _} -> error(lost_layout)
-        after 150 -> ok end,
-        gen_server:stop(Server),
-        receive {'DOWN', Ref, process, Listener, _} -> ok
-        after 1000 -> error(orphan_subscription) end
-    after unregister(hlwm_events) end.
+        after 150 -> ok end
+    end).
 
 query(Args) ->
     receive {query, Worker, Actual} -> ?assertEqual(Args, Actual), Worker

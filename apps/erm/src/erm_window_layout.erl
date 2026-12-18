@@ -1,7 +1,8 @@
 %% Window lists share a monitor budget, in pixels. The caller already has
 %% the local monitor bounds and has deducted the panel or floating margins.
 -module(erm_window_layout).
--export([plan/3, preferred_height/2, fields/2, containers/2, group/2, divider/2, show_divider/3]).
+-export([plan/3, preferred_height/2, fields/2, containers/2, group/2, divider/2, show_divider/3,
+         strip/2]).
 -ifdef(TEST).
 -export([boundary/1]).
 -endif.
@@ -15,6 +16,38 @@ group(Tag,Items) when is_binary(Tag), Tag =/= <<>> ->
         {Here,Rest} -> [I#{on_tag=>true} || I <- Here] ++ Rest
     end;
 group(_,Items) -> Items.
+
+%% The bar takes the most recent prefix that still leaves room to read
+%% each title. Short names give space back. Use the remainder for the
+%% active title first, then expand the other visible titles in MRU order.
+-define(GAP,4).
+-define(PAD,22).
+
+strip(Width,Items) ->
+    {Slots,Spare,Hidden} = reserve(Width,Items,[]),
+    Need = lists:sum([Ideal-Min || {_,_,_,Min,Ideal} <- Slots]),
+    Pad = case Hidden andalso Spare>Need andalso Slots=/=[] of
+        true -> min(40,(Spare-Need) div length(Slots));
+        false -> 0
+    end,
+    {Visible,_} = lists:mapfoldl(fun({Id,Focus,Title,Min,Ideal},Left) ->
+        Extra = min(Left,Ideal-Min),
+        W = Min+Extra+Pad,
+        {{Id,Focus,Title,fit(Title,W-?PAD,1),W},Left-Extra}
+    end,Spare,Slots),
+    Visible.
+
+reserve(W,[#{id:=Id,title:=T,focused:=Focus}|Rest],Acc) when W>=80 ->
+    Ideal = max(80,width(T)+?PAD),
+    Limit = case Focus of true -> 208; false -> 152 end,
+    Min = min(Ideal,Limit),
+    case Min =< W orelse Acc =:= [] of
+        true ->
+            Used = min(W,Min),
+            reserve(W-Used-?GAP,Rest,[{Id,Focus,T,Used,Ideal}|Acc]);
+        false -> {lists:reverse(Acc),W+?GAP,true}
+    end;
+reserve(W,Rest,Acc) -> {lists:reverse(Acc),W+?GAP,Rest=/=[]}.
 
 %% The divider belongs to the view. It never consumes a result, a keyboard
 %% stop or a page slot. Locate it again after filtering or turning a page.
@@ -58,10 +91,26 @@ preferred_height(Style,Items) ->
 
 plan(Style,{W,H},Items) ->
     Gap = divider_height(Items),
-    Layout = fit_area(Style,{W,H-Gap},Items),
+    Fit = fit_area(Style,{W,H-Gap},Items),
+    Layout = case Style of
+        panel -> panel_spacing(Fit,W,H-Gap);
+        _ -> Fit
+    end,
     case Gap of
         0 -> Layout;
         _ -> Layout#{height=>min(max(1,H),maps:get(height,Layout)+Gap),grouped=>true}
+    end.
+
+%% Give the full list a wider reading area and taller targets where there
+%% is spare height. Never trade a visible row or column for extra padding.
+panel_spacing(#{width:=Width,height:=Height,columns:=Cols,rows:=Rows}=Plan,W,H) ->
+    Preferred = max(760,min(1080,W*3 div 5)),
+    New = min(max(1,W),max(Width,Preferred)),
+    Extra = (New-Width) div Cols,
+    Wide = Plan#{width=>New,room=>maps:get(room,Plan)+Extra},
+    case Height+Rows*6 =< H of
+        true -> Wide#{height=>Height+Rows*6,roomy=>true};
+        false -> Wide
     end.
 
 fit_area(Style,{AvailableW,AvailableH},Items) ->

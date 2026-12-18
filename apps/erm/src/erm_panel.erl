@@ -176,6 +176,8 @@ handle_info({panel_items,Items},#{items:=Items}=S) -> {noreply,S};
 handle_info({panel_items,Items},S) -> {noreply,schedule_tray(S#{items=>Items})};
 handle_info({panel_xembed,N},#{count:=N}=S) -> {noreply,S};
 handle_info({panel_xembed,N},S) -> {noreply,schedule_tray(S#{count=>N})};
+handle_info({timeout,Ref,measure_titles},#{bars:=Bars}=S) ->
+    {noreply,S#{bars=>[erm_panel_view:measure(Ref,B) || B <- Bars]}};
 handle_info(refresh_tray,S) ->
     Page = case primary(S) of none -> 0; Bar -> maps:get(page,Bar) end,
     {noreply,tray(maps:remove(tray_pending,S),Page)};
@@ -301,6 +303,14 @@ click({kdeconnect,V,{_,Id}=Action},#{popup:=#{kind:=kdeconnect,visible_devices:=
 click({use,I,Name},S) -> erm_panel_hlwm:use(I,Name),close(S);
 click({turn,Delta},#{popup:=P}=S) ->
     S#{popup=>erm_panel_flyout:turn(P,Delta)};
+click({recent,I,Id},#{bars:=Bars}=S) ->
+    case lists:any(fun
+        (#{index:=Index,recent:=Rows}) when Index=:=I -> lists:keymember(Id,1,Rows);
+        (_) -> false
+    end,Bars) of
+        true -> dispatch(["jumpto",Id],S);
+        false -> S
+    end;
 click({jump,Id},#{popup:=#{kind:=windows,window_rows:=Refs}}=S) ->
     case lists:any(fun(#{item:=#{id:=X}}) -> X=:=Id end,Refs) of
         true -> dispatch(["jumpto",Id],S);
@@ -329,6 +339,8 @@ toggle(K,#{index:=I},#{popup:=#{index:=I,kind:=K}}=S) ->
 toggle(K,B,S) -> open(K,B,true,S).
 
 open(_,none,_,S) -> S;
+open(windows,B,Pin,S) when not is_map_key(anchor,B) ->
+    open(windows,B#{anchor=>erm_panel_view:count_anchor(B)},Pin,S);
 open(K,B,Pin,S) ->
     Next = close(S),
     Open = Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next),hover=>none},

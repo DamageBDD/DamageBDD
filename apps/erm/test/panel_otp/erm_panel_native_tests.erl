@@ -37,6 +37,7 @@ smoke(Path) ->
         ?assertEqual(Refs,tag_refs()),
         monitor_groups(D,Other),
         tag_switches(D#{rect=>{0,0,W,H}}),
+        recent_titles(D#{rect=>{0,0,W,H}}),
         window_list(D#{rect=>{0,0,W,H}}),
         erm_panel ! {panel_desktop,[D#{rect=>{0,0,W,H},title=>binary:copy(<<"m">>,250),
             tags=>[{$:,integer_to_binary(N)} || N <- lists:seq(1,9)]}]},
@@ -183,6 +184,30 @@ monitor_groups(Left,Right) ->
     erm_panel ! {gtkgs,0,click,close,[]},
     #{overlay:=none} = erm_panel:status().
 
+recent_titles(#{rect:={_,_,W,_}}=D) when W>=1024 ->
+    Rows = [#{id=>integer_to_binary(I),title=><<"Notes">>,app=><<"Editor">>,
+              tag=><<"1">>,focused=>I=:=1} || I <- lists:seq(1,40)],
+    erm_panel ! {panel_desktop,[D#{windows=>Rows}]},
+    Bar = fun() -> #{bars:=[B]} = sys:get_state(erm_panel), B end,
+    await(fun(_) -> not maps:is_key(measuring,Bar()) end),
+    #{title_refs:=[First,Second|_]=Refs,strip_width:=Space,viewport:=View,counter:=Counter} = Bar(),
+    ?assertEqual(Space,gtkgs:read(View,allocated_width)),
+    ?assertEqual(windows,gtkgs:read(First,data)),
+    ?assertEqual({recent,0,<<"2">>},gtkgs:read(Second,data)),
+    ?assertEqual({open,0,windows},gtkgs:read(Counter,data)),
+    [A|Tail] = Rows,
+    erm_panel ! {panel_desktop,[D#{windows=>[A#{title=><<"Edited">>}|Tail]}]},
+    #{title_refs:=Refs} = Bar(),
+    ?assertMatch(#{label:= <<"Edited">>},gtkgs:read(First,options)),
+    %% The actual tray page consumes exactly two slots of title space.
+    Items = [#{id=>Id,icon=><<"audio-volume-high-symbolic">>,pixmap=>undefined,
+               attention=>false,title=><<"Sound">>} || Id <- [<<"a">>,<<"b">>]],
+    erm_panel ! {panel_items,Items},
+    await(fun(_) -> maps:get(strip_width,Bar()) =:= Space-52 end),
+    erm_panel ! {panel_items,[]},
+    await(fun(_) -> maps:get(strip_width,Bar()) =:= Space end);
+recent_titles(_) -> ok.
+
 window_list(#{rect:={_,_,W,H}}=D) ->
     All = [#{id=><<"0x",(integer_to_binary(I,16))/binary>>,
              title=><<"Report">>,app=><<"Editor">>,tag=><<"dev">>,
@@ -196,7 +221,7 @@ window_list(#{rect:={_,_,W,H}}=D) ->
     #{popup:=#{window_rows:=[#{name:=Button}|_]=Shown,rect:=Start,xid:=Id}} = sys:get_state(erm_panel),
     ?assert(H < 600 orelse length(Shown) =:= 12),
     ?assertEqual({jump,<<"0x1">>},gtkgs:read(Button,data)),
-    Name = binary:copy(<<"Weekly report ">>,6),
+    Name = binary:copy(<<"Weekly report ">>,10),
     erm_panel ! {panel_desktop,[D#{windows=>[First#{title=>Name}|Rest]}]},
     #{popup:=#{window_rows:=[#{name:=Button}|_],rect:=Wider,xid:=Id}} = sys:get_state(erm_panel),
     ?assert(W < 900 orelse element(3,Wider) > element(3,Start)),
