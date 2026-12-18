@@ -18,6 +18,8 @@ open(Program) when is_binary(Program), byte_size(Program) > 0 ->
                 %% Never turn arbitrary names from the state file into atoms.
                 _ = code:ensure_loaded(erm_gym_program),
                 _ = code:ensure_loaded(erm_gym_session),
+                _ = code:ensure_loaded(erm_gym_planner),
+                _ = code:ensure_loaded(erm_gym_editor),
                 %% Restrict to an uncompressed ETF tuple and consume all bytes.
                 <<131, 104, 3, _/binary>> = Data,
                 N = byte_size(Data),
@@ -152,12 +154,13 @@ movement(I, #{logs := Logs, status := Status} = E) ->
     [[I, maps:get(name,E),
       maps:get(sets,E), maps:get(reps,E), maps:get(load,E), maps:get(rpe,E),
       Status, J, maps:get(reps,L,<<>>), maps:get(load,L,<<>>),
-      maps:get(rpe,L,<<>>), maps:get(note,L,<<>>), maps:get(warning,E,<<>>)]
+      maps:get(rpe,L,<<>>), maps:get(note,L,<<>>), maps:get(warning,E,<<>>),
+      maps:get(cue,E,<<>>)]
      || {J,L} <- Sets].
 
 columns() ->
     [row, exercise, plan_sets, plan_reps, plan_load, plan_rpe,
-     status, set, actual_reps, actual_load, actual_rpe, set_note, warning].
+     status, set, actual_reps, actual_load, actual_rpe, set_note, warning, plan_cue].
 
 timestamp(T) ->
     list_to_binary(calendar:system_time_to_rfc3339(T, [{unit,second}, {offset,"Z"}])).
@@ -168,7 +171,12 @@ csv(S, Rows) ->
     Session = [maps:get(id,S), timestamp(maps:get(started,S)), timestamp(maps:get(finished,S)),
                maps:get(elapsed,S), maps:get(mode,S), maps:get(coach,S), maps:get(cycle,S),
                maps:get(week,S), maps:get(variant,S,<<>>), maps:get(day,S), maps:get(note,S)],
-    [csv_row(Header ++ columns()), [csv_row(Session ++ R) || R <- Rows]].
+    %% Keep legacy fields in their original order for existing readers.
+    Info = maps:get(plan_info,S,#{}),
+    Plan = [maps:get(title,S,<<>>),maps:get(day_note,S,<<>>),maps:get(revision,Info,<<>>),
+            maps:get(mode,Info,<<>>),maps:get(coach,Info,<<>>)],
+    [csv_row(Header ++ columns() ++ [day_title,day_note,plan_revision,plan_mode,plan_coach]),
+     [csv_row(Session ++ R ++ Plan) || R <- Rows]].
 
 csv_row(R) -> [lists:join($,, [csv_cell(text(X)) || X <- R]), "\r\n"].
 
@@ -182,10 +190,16 @@ csv_cell(B) ->
     [$", Prefix, binary:replace(B, <<"\"">>, <<"\"\"">>, [global]), $"].
 
 org(S, Rows) ->
+    Info = maps:get(plan_info,S,#{}),
     ["* Week ", integer_to_binary(maps:get(week,S)), " ", org_cell(maps:get(variant,S,<<>>)),
      " / Day ", integer_to_binary(maps:get(day,S)),
      "  ", timestamp(maps:get(started,S)), "\n",
      "Program: ", org_cell(maps:get(cycle,S)), "\n",
+     "Day title: ", org_cell(maps:get(title,S,<<>>)), "\n",
+     "Instructions: ", org_cell(maps:get(day_note,S,<<>>)), "\n",
+     "Plan revision: ", org_cell(maps:get(revision,Info,<<>>)),
+     "   Planning mode: ", org_cell(maps:get(mode,Info,<<>>)),
+     "   Plan trainer: ", org_cell(maps:get(coach,Info,<<>>)), "\n",
      "Mode: ", org_cell(maps:get(mode,S)), "   Coach: ", org_cell(maps:get(coach,S)), "\n",
      "Duration: ", integer_to_binary(maps:get(elapsed,S)), " seconds\n",
      "Notes: ", org_cell(maps:get(note,S)), "\n\n",

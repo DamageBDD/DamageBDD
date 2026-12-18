@@ -43,6 +43,7 @@ main([Release0, Source0]) ->
              "erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
              "erm_shop_catalogue", "erm_shop_catalogue_http", "erm_shop_off", "erm_shop_off_bulk", "erm_shop_estimate",
              "erm_shop_woocommerce", "erm_shop_cln", "erm_shop_rest", "erm_shop_qr",
+             "erm_gym_editor", "erm_gym_planner",
              "erm_gym", "erm_gym_ui", "erm_gym_session", "erm_gym_store", "erm_gym_program", "gymapp_gtkgs",
              "erm_shot", "erm_shot_x11", "erm_shot_export",
              "erm_cli", "erm_cli_server", "erm_cli_apps"]),

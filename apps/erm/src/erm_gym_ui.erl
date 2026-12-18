@@ -1,4 +1,4 @@
-%% GTKGS view. Logical row numbers always refer to positions in the workbook.
+%% GTKGS view. Row numbers refer to the displayed draft or workout snapshot.
 -module(erm_gym_ui).
 -export([open/0, close/0, draw/1, notice/1, clock/1, text/1]).
 
@@ -41,6 +41,7 @@ draw(#{rev := Rev,view := V,model := #{active := A} = M} = S) ->
     Page = col(Scroll,18,"page"),
     case V of
         plan -> plan(Page,S);
+        planner -> planner(Page,S);
         choose -> choose(Page,S);
         live -> live(Page,A,maps:get(program,S),maps:get(history,M));
         guide -> guide(Page,maps:get(program,S));
@@ -60,15 +61,18 @@ header(Root,V,A) ->
         {valign,center}]) || {Width,Height} <- [{3,12},{4,20},{10,4},{4,20},{3,12}]],
     label(H,"ERM Gym","brand"),
     case A of
+        undefined when V =:= planner ->
+            label(H,"Plan editor","badge");
         undefined ->
             btn(H,"Training plan",plan,tab(V =:= plan orelse V =:= choose)),
             btn(H,"History",history,tab(V =:= history orelse is_tuple(V)));
         #{mode := Mode} ->
             label(H,mode(Mode),"badge"),
-            label(H,day_label(A),"muted")
+            label(H,short(day_label(A),32),"muted")
     end,
     space(H),
     case V of
+        planner -> label(H,"DRAFT    /    Changes go live when you publish","muted");
         guide -> btn(H,"Back",back,"primary");
         live ->
             btn(H,"RPE guide",guide,"quiet"),
@@ -83,16 +87,23 @@ plan(Page,#{program := Program,model := #{selection := {_,W} = Key,mode := Mode}
     {Cycle,Day} = erm_gym_session:workout(Program,Key),
     Exercises = maps:get(exercises,Day),
     Title = row(Page,8,""),
-    label(Title,maps:get(label,Program),"title"),
-    space(Title),
-    btn(Title,[maps:get(label,Cycle),"    /    ",week(Day),"     ▾"],choose,"line"),
+    Heading = col(Title,4,""),
+    M = maps:get(model,S),
+    PlanName = case {maps:get(id,Program),is_map_key(custom_cycles,M)} of
+        {<<"demo-v1">>,true} -> <<"My training plan">>;
+        _ -> maps:get(label,Program)
+    end,
+    wrapped(Heading,PlanName,"title",32),
+    attribution(Heading,maps:get(plan_info,M,#{})),
+    btn(Title,[short(maps:get(label,Cycle),23),"    /    ",short(week(Day),17),"     ▾"],choose,"line"),
+    Edit = case maps:is_key(plan_draft,M) of true -> "Resume draft"; false -> "Edit plan" end,
+    btn(Title,Edit,edit_plan,"primary"),
     Split = row(Page,22,""),
     Left = box(Split,vertical,14,"",[{hexpand,true},{valign,start}]),
-    Days = row(Left,6,""),
+    Days = flow(Left,6,6),
     [btn(Days,["Day ",n(maps:get(day,D))],{day,I},tab(I =:= W)) ||
-        {I,D} <- lists:enumerate(maps:get(workouts,Cycle)), week(D) =:= week(Day)],
-    space(Days),
-    label(Days,[n(length(Exercises))," movements"],"muted"),
+        {I,D} <- lists:enumerate(maps:get(workouts,Cycle)), same_week(D,Day)],
+    extra(Left,"",maps:get(note,Day,<<>>),"instruction"),
     TableScroll = w(scrolled,undefined,Left,[{orient,vertical},{hexpand,true},
         {hscroll,automatic},{vscroll,never}]),
     Table = box(TableScroll,vertical,0,"card",[{hexpand,true},{min_width,535}]),
@@ -106,7 +117,8 @@ plan(Page,#{program := Program,model := #{selection := {_,W} = Key,mode := Mode}
     Hero = col(Right,9,"hero"),
     label(Hero,"SESSION  /  " ++ string:uppercase(unicode:characters_to_list(week(Day))),"over"),
     label(Hero,["Day ",n(maps:get(day,Day))],"big"),
-    label(Hero,volume(Exercises),"ivory"),
+    extra(Hero,"",maps:get(title,Day,<<>>),"ivory"),
+    wrapped(Hero,[quantity(length(Exercises),"movement"),"   ·   ",volume(Exercises)],"ivory",28),
     Options = col(Right,15,"options"),
     label(Options,"Train today","section"),
     Modes = box(Options,horizontal,4,"seg",[{homogeneous,true}]),
@@ -130,8 +142,8 @@ volume(Exercises) ->
     Total = lists:sum([N || N <- Targets,is_integer(N)]),
     Open = length([ok || open <- Targets]),
     case Open of
-        0 -> [n(Total)," planned sets"];
-        _ -> [n(Total)," sets   +   ",n(Open)," open"]
+        0 -> quantity(Total,"planned set");
+        _ -> [sets_text(Total),"   +   ",n(Open)," open"]
     end.
 
 cols() -> [{"SETS",44},{"REPS",60},{"LOAD",73},{"RPE",45},{"RESULT",64}].
@@ -141,6 +153,7 @@ plan_row(Table,I,E) ->
     cell(R,pad(I),30,"index"),
     Name = box(R,vertical,3,"",[{hexpand,true},{valign,center}]),
     wrapped(Name,maps:get(name,E),"movement",22),
+    extra(Name,"",maps:get(cue,E,<<>>),"muted"),
     warning(Name,E),
     [cell(R,display(maps:get(K,E)),L,"data") ||
         {K,{_,L}} <- lists:zip([sets,reps,load,rpe,result],cols())].
@@ -154,29 +167,296 @@ cell(P,T,Width,C) ->
     w(label,undefined,P,[{label,T},{class,C},{min_width,Width},{max_width_chars,1},
                          {align,center},{wrap,true},{valign,center}]).
 
-choose(Page,#{program := #{cycles := Cycles} = Program,model := #{selection := {C,_} = Key}}) ->
-    {Cycle,Current} = erm_gym_session:workout(Program,Key),
+choose(Page,#{program := P,model := #{selection := Key}}) ->
+    picker(Page,P#{selection => Key},plan).
+
+picker(Page,#{cycles := Cycles,selection := {C,W} = Key} = Program,View) ->
+    {Cycle,_} = erm_gym_session:workout(Program,Key),
+    {Heading,Back,CycleAction,DayAction} = case View of
+        planner -> {"Choose a day to edit",cancel_form,plan_cycle,plan_day};
+        plan -> {"Choose a workout",plan,cycle,day}
+    end,
     Title = row(Page,10,""),
-    label(Title,"Choose a workout","title"), space(Title),
-    btn(Title,"Back to plan",plan,"line"),
+    label(Title,Heading,"title"), space(Title),
+    btn(Title,"Back",Back,"line"),
     Grid = row(Page,24,""),
     Left = box(Grid,vertical,12,"card pad",[{hexpand,true},{valign,start}]),
     label(Left,"Training cycles","section"),
     F = flow(Left,6,3),
-    [btn(F,maps:get(label,Cy),{cycle,N},pill(C =:= N)) || {N,Cy} <- lists:enumerate(Cycles)],
-    Right = box(Grid,vertical,10,"card pad",[{min_width,350},{valign,start}]),
-    label(Right,maps:get(label,Cycle),"section"),
+    [btn(F,short(maps:get(label,Cy),24),{CycleAction,N},pill(C =:= N)) ||
+        {N,Cy} <- lists:enumerate(Cycles)],
+    Right = box(Grid,vertical,10,"card pad",[{min_width,350},{hexpand,true},{valign,start}]),
+    wrapped(Right,maps:get(label,Cycle),"section",30),
     Ws = lists:enumerate(maps:get(workouts,Cycle)),
-    Labels = unique([week(D) || {_,D} <- Ws]),
+    Weeks = unique([{maps:get(week,D),maps:get(variant,D)} || {_,D} <- Ws]),
     [begin
-        R = row(Right,5,""),
-        flex(R,Week,"movement"),
-        [btn(R,["Day ",n(maps:get(day,D))],{day,N},pill(D =:= Current)) ||
-            {N,D} <- Ws, week(D) =:= Week]
-    end || Week <- Labels].
+        wrapped(Right,["Week ",n(Number),V],"micro",32),
+        R = flow(Right,5,4),
+        [btn(R,short(["Day ",n(maps:get(day,D)),optional(" · ",maps:get(title,D,<<>>))],20),
+             {DayAction,N},pill(N =:= W)) ||
+            {N,#{week := NW,variant := NV} = D} <- Ws, NW =:= Number,NV =:= V]
+    end || {Number,V} <- Weeks].
+
+same_week(#{week := W,variant := V},#{week := W,variant := V}) -> true;
+same_week(_,_) -> false.
 
 unique(L) -> lists:reverse(lists:foldl(fun(V,A) ->
     case lists:member(V,A) of true -> A; false -> [V|A] end end,[],L)).
+
+%% Plan and session modes are independent. Build the working week on the
+%% left and keep draft actions separate from the movement controls.
+planner(Page,#{editor := #{screen := Screen,selection := Key} = E} = S) ->
+    {Cycle,Day} = erm_gym_session:workout(E,Key),
+    case Screen of
+        overview -> overview(Page,E,Cycle,Day);
+        browse -> picker(Page,E,planner);
+        {form,Op} -> plan_form(Page,Op,Cycle,Day);
+        {confirm,Op} -> confirm_edit(Page,Op,Cycle,Day);
+        {library,Q,I,Rows} -> library(Page,Q,I,Rows);
+        {review,I} -> plan_review(Page,E,Cycle,Day,maps:get(program,S),I)
+    end.
+
+overview(Page,#{mode := Mode,selection := {_,W}} = E,#{workouts := Days} = Cycle,Day) ->
+    Title = row(Page,8,""),
+    wrapped(Title,maps:get(label,Cycle),"title",32),
+    space(Title),
+    btn(Title,[short(week(Day),18),"    /    Browse"],browse_plan,"line"),
+    btn(Title,"+ New cycle",{form,add_cycle},"line"),
+    Split = row(Page,20,""),
+    Left = box(Split,vertical,13,"",[{hexpand,true},{valign,start}]),
+    Tabs = flow(Left,5,6),
+    [btn(Tabs,["Day ",n(maps:get(day,D))],{plan_day,I},tab(I =:= W)) ||
+        {I,D} <- lists:enumerate(Days), same_week(D,Day)],
+    Bar = row(Left,6,""),
+    DayHead = col(Bar,3,""),
+    wrapped(DayHead,day_title(Day),"section",25),
+    Rows = maps:get(exercises,Day),
+    label(DayHead,volume(Rows),"muted"),
+    btn(Bar,"Edit day",{form,edit_day},"line"),
+    btn(Bar,"Copy day",{form,copy_day},"line"),
+    case length(Days) > 1 of
+        true -> btn(Bar,"Remove day",{confirm,delete_day},"danger");
+        false -> ok
+    end,
+    extra(Left,"",maps:get(note,Day,<<>>),"instruction"),
+    Table = col(Left,0,"card"),
+    Head = row(Table,5,"tablehead"),
+    flex(Head,["MOVEMENTS    /    ",pad(length(Rows))],"micro"),
+    btn(Head,"From plan",movement_library,"line"),
+    btn(Head,"+ Add movement",{form,add_movement},"primary"),
+    case Rows of
+        [] -> wrapped(col(Table,0,"pad"),"Start with a movement. You can copy it to add a second prescription.","body",54);
+        _ -> [edit_row(Table,I,R,length(Rows)) || {I,R} <- lists:enumerate(Rows)]
+    end,
+    Side = box(Split,vertical,13,"",[{min_width,277},{valign,start}]),
+    Tools = box(Side,vertical,10,"card pad",[{hexpand,false}]),
+    label(Tools,"Plan this cycle","section"),
+    Modes = box(Tools,horizontal,3,"seg",[{homogeneous,true}]),
+    btn(Modes,"Solo",{plan_mode,solo},pill(Mode =:= solo)),
+    btn(Modes,"With trainer",{plan_mode,coach},pill(Mode =:= coach)),
+    case Mode of
+        coach ->
+            entry(Tools,gym_plan_coach,maps:get(coach,E),"Trainer name",12),
+            wrapped(Tools,"Review together on this device. You can still train solo.","body",28);
+        solo -> wrapped(Tools,"Build your own plan. Choose who joins each workout when you train.","body",28)
+    end,
+    btn(Tools,"Review plan    →",review_plan,"cta"),
+    btn(Tools,"Save draft & exit",save_draft,"line"),
+    btn(Tools,"Discard draft",{confirm,discard_plan},"danger"),
+    Organize = col(Side,7,"card pad"),
+    label(Organize,"SCHEDULE","micro"),
+    btn(Organize,"+ Add day",{form,add_day},"primary"),
+    btn(Organize,"Copy week",{form,copy_week},"line"),
+    btn(Organize,"Rename cycle",{form,rename_cycle},"line"),
+    case length(maps:get(cycles,E)) > 1 of
+        true -> btn(Organize,"Remove cycle",{confirm,delete_cycle},"danger");
+        false -> ok
+    end.
+
+edit_row(P,I,R,Count) ->
+    Line = row(P,6,"tr"),
+    label(Line,pad(I),"index"),
+    movement_info(Line,R),
+    case I > 1 of true -> move_button(Line,I,up,"↑","Move up"); false -> ok end,
+    case I < Count of true -> move_button(Line,I,down,"↓","Move down"); false -> ok end,
+    btn(Line,"Edit",{form,{edit_movement,I}},"line"),
+    btn(Line,"Copy",{copy_movement,I},"quiet"),
+    btn(Line,"Remove",{confirm,{delete_movement,I}},"danger").
+
+move_button(P,I,Dir,Icon,Text) ->
+    w(button,undefined,P,[{label,Icon},{valign,center},{data,{move,I,Dir}},
+        {class,"preset step"},{tooltip,Text},{accessible_label,[Text,"   ",n(I)]}]).
+
+movement_info(P,#{sets := Sets,reps := Reps,load := Load,rpe := Rpe} = R) ->
+    Info = col(P,4,""),
+    wrapped(Info,maps:get(name,R),"movement",32),
+    Count = case Sets of <<>> -> "Open"; _ -> Sets end,
+    wrapped(Info,[Count," × ",display(Reps),optional("   ·   Load ",Load),
+                  optional("   ·   RPE ",Rpe)],"muted",36),
+    extra(Info,"",maps:get(cue,R,<<>>),"small"),
+    warning(Info,R).
+
+library(Page,Q,I,Rows) ->
+    H = row(Page,10,""),
+    flex(H,"Reuse a movement","title"),
+    btn(H,"Back",cancel_form,"line"),
+    Filter = row(Page,10,""),
+    entry(Filter,gym_plan_search,Q,"Search movement names",22),
+    btn(Filter,"Search",find_movement,"primary"),
+    wrapped(Page,"One example per movement, starting with this day and cycle. Check the targets before adding it.","body",80),
+    Table = col(Page,0,"card"),
+    case Rows of
+        [] -> wrapped(col(Table,0,"pad"),"No matches. Try a shorter name, or add a new movement.","body",64);
+        _ ->
+            [begin
+                Line = row(Table,10,"tr"),
+                movement_info(Line,R),
+                btn(Line,"Use targets",{reuse,N},"line")
+            end || {N,R} <- lists:sublist(lists:enumerate(Rows),1+(I-1)*8,8)]
+    end,
+    Nav = row(Page,8,""),
+    btn(Nav,"+ Add movement",{form,add_movement},"primary"),
+    space(Nav),
+    case I > 1 of true -> btn(Nav,"Previous",{library_page,I-1},"line"); false -> ok end,
+    label(Nav,[n(length(Rows))," matches"],"muted"),
+    case length(Rows) > I*8 of true -> btn(Nav,"Next",{library_page,I+1},"line"); false -> ok end.
+
+plan_form(Page,Op,Cycle,Day) ->
+    Card = col(Page,17,"card pad"),
+    wrapped(Card,[maps:get(label,Cycle),"    /    ",day_label(Day)],"micro",70),
+    form_fields(Card,Op,Cycle,Day),
+    R = row(Card,8,""),
+    btn(R,"Cancel",cancel_form,"line"),
+    space(R),
+    label(R,"Save before closing to keep these edits.","muted"),
+    btn(R,"Save to draft",save_form,"cta").
+
+form_fields(P,Op,#{label := Name},_) when Op =:= add_cycle; Op =:= rename_cycle ->
+    {Heading,Value} = case Op of
+        add_cycle -> {"New training cycle",<<>>};
+        rename_cycle -> {"Rename cycle",Name}
+    end,
+    label(P,Heading,"title"),
+    field(P,"Cycle name",gym_plan_cycle,Value,"e.g. Spring strength"),
+    case Op of
+        add_cycle -> label(P,"A new cycle starts with an empty Day 1 in Week 1.","body");
+        _ -> ok
+    end;
+form_fields(P,copy_week,#{workouts := Days},Day) ->
+    label(P,"Copy week","title"),
+    W = 1 + lists:max([maps:get(week,D) || D <- Days]),
+    wrapped(P,["Copy all days and targets from ",week(Day),
+               " into an unused week. Workbook results and session logs stay with the originals."],"body",74),
+    field(P,"New week number",gym_plan_week,integer_to_binary(W),"1–999");
+form_fields(P,Op,#{workouts := Days},Day) when Op =:= add_day; Op =:= edit_day; Op =:= copy_day ->
+    Heading = case Op of add_day -> "Add day"; edit_day -> "Edit day"; copy_day -> "Copy day" end,
+    label(P,Heading,"title"),
+    N = case Op of
+        edit_day -> maps:get(day,Day);
+        _ -> 1 + lists:max([maps:get(day,D) || D <- Days,same_week(D,Day)])
+    end,
+    Values = case Op of add_day -> #{}; _ -> Day end,
+    field(P,"Day title",gym_plan_title,maps:get(title,Values,<<>>),"e.g. Upper body"),
+    F = box(P,horizontal,14,"",[{homogeneous,true}]),
+    field(F,"Week",gym_plan_week,integer_to_binary(maps:get(week,Day)),"1–999"),
+    field(F,"Variant (optional)",gym_plan_variant,maps:get(variant,Day),"e.g. A or B"),
+    field(F,"Day",gym_plan_day,integer_to_binary(N),"1–99"),
+    field(P,"Instructions for the day",gym_plan_note,maps:get(note,Values,<<>>),"Shown before and during the workout"),
+    wrapped(P,"Week, variant and day identify a slot. Change them to move a day or choose where to place a copy.","muted",74);
+form_fields(P,Op,_,Day) ->
+    {Heading,R} = case Op of
+        add_movement -> {"Add movement",#{}};
+        {reuse,Template} -> {"Add from plan",Template};
+        {edit_movement,I} -> {"Edit movement",lists:nth(I,maps:get(exercises,Day))}
+    end,
+    label(P,Heading,"title"),
+    field(P,"Movement",gym_plan_name,maps:get(name,R,<<>>),"Movement name"),
+    Fields = box(P,horizontal,14,"",[{homogeneous,true}]),
+    [field(Fields,T,Name,maps:get(K,R,<<>>),Hint) || {K,T,Name,Hint} <- [
+        {sets,"Sets",gym_plan_sets,"Blank for open"},
+        {reps,"Reps or time",gym_plan_reps,"8–10, 8ea or 30s"},
+        {load,"Load",gym_plan_load,"BW or weight"},
+        {rpe,"Target RPE",gym_plan_rpe,"1–10"}]],
+    field(P,"Movement cue",gym_plan_cue,maps:get(cue,R,<<>>),"A reminder for every set"),
+    warning(P,R),
+    wrapped(P,"Leave sets blank to log an open number of sets. Renaming a movement starts a new cue history.","muted",78).
+
+field(P,Caption,Name,V,Hint) ->
+    F = col(P,6,""),
+    label(F,Caption,"small"),
+    entry(F,Name,V,Hint,9).
+
+confirm_edit(Page,Op,Cycle,Day) ->
+    C = col(Page,17,"card pad"),
+    {Text,Action} = case Op of
+        discard_plan -> {"Discard all unpublished edits?","Discard draft"};
+        delete_cycle -> {["Remove ",maps:get(label,Cycle)," and all its days?"],"Remove cycle"};
+        delete_day -> {["Remove ",day_label(Day)," and its movements?"],"Remove day"};
+        {delete_movement,I} ->
+            R = lists:nth(I,maps:get(exercises,Day)),
+            {["Remove movement ",pad(I),"   /   ",maps:get(name,R),"?"],"Remove movement"}
+    end,
+    wrapped(C,Text,"title",43),
+    label(C,"Only the draft will change. Saved workouts stay in History.","body"),
+    R1 = row(C,9,""),
+    btn(R1,"Keep editing",cancel_form,"primary"),
+    btn(R1,Action,confirm_edit,"danger").
+
+plan_review(Page,#{mode := Mode,coach := Name,cycles := Cs},Cycle,Day,#{cycles := Before},I) ->
+    H = row(Page,10,""),
+    flex(H,"Review plan","title"),
+    btn(H,"Keep editing",cancel_form,"line"),
+    {By,Save} = case Mode of
+        solo -> {"Planning solo","Publish plan"};
+        coach -> {["Review with ",Name],"Trainer approval & publish"}
+    end,
+    btn(H,Save,publish_plan,"cta"),
+    Bar = row(Page,14,"strip"),
+    wrapped(Bar,By,"ivory",28),
+    space(Bar),
+    Days = lists:sum([length(maps:get(workouts,C)) || C <- Cs]),
+    label(Bar,[quantity(length(Cs),"cycle"),"   /   ",quantity(Days,"day")," in this plan"],"ivory"),
+    wrapped(Page,"Publishing updates the plan on this device. Past sessions keep their original targets and notes.","body",85),
+    {Label,Preview} = changes(Page,Before,Cs,{maps:get(label,Cycle),Day},I),
+    Table = col(Page,0,"card"),
+    Head = col(Table,6,"tablehead"),
+    wrapped(Head,[Label,"    /    ",day_label(Preview)],"section",64),
+    extra(Head,"",maps:get(note,Preview,<<>>),"body"),
+    [begin
+        Row = row(Table,12,"tr"),
+        label(Row,pad(N),"index"),
+        movement_info(Row,R)
+    end || {N,R} <- lists:enumerate(maps:get(exercises,Preview))].
+
+%% Compare days by cycle and slot, so changes in another week are visible
+%% before approval too. A moved day leaves its old slot and fills a new one.
+changes(Page,Before,Cs,Current,I) ->
+    Old = slots(Before),
+    New = slots(Cs),
+    Changed = [{State,Key} || {State,Keys} <- [
+        {"Added",maps:keys(maps:without(maps:keys(Old),New))},
+        {"Updated",[K || {K,V} <- maps:to_list(New),is_map_key(K,Old),map_get(K,Old) =/= V]},
+        {"Removed",maps:keys(maps:without(maps:keys(New),Old))}],
+        Key <- lists:sort(Keys)],
+    case Changed of
+        [] ->
+            label(Page,"No day or movement changes. Publishing will record this review.","body"),
+            Current;
+        _ ->
+            {State,{Label,_,_,_} = Key} = lists:nth(I,Changed),
+            Nav = row(Page,8,""),
+            flex(Nav,[State," day    ·    Change ",n(I)," of ",n(length(Changed))],"section"),
+            case I > 1 of true -> btn(Nav,"Previous",{review_change,I-1},"line"); false -> ok end,
+            case I < length(Changed) of
+                true -> btn(Nav,"Next change",{review_change,I+1},"line");
+                false -> ok
+            end,
+            {Label,maps:get(Key,New,maps:get(Key,Old,undefined))}
+    end.
+
+slots(Cs) ->
+    maps:from_list([{{L,W,V,N},D} || #{label := L,workouts := Ds} <- Cs,
+                     #{week := W,variant := V,day := N} = D <- Ds]).
 
 live(Page,#{paused := true} = A,_,_) ->
     Card = col(Page,20,"card pad"),
@@ -189,6 +469,7 @@ live(Page,#{index := Index, exercises := Rows, mode := Mode} = A,Program,History
     Split = row(Page,22,""),
     Queue = box(Split,vertical,5,"card queue",[{min_width,242},{valign,start}]),
     Counts = erm_gym_session:counts(A),
+    extra(Queue,"",maps:get(day_note,A,<<>>),"instruction"),
     label(Queue,[n(maps:get(done,Counts))," of ",n(length(Rows))," complete"],"section"),
     Progress = box(Queue,horizontal,4,"progress",[{homogeneous,true}]),
     [w(frame,undefined,Progress,[{min_height,5},{class,segment(N,Index,maps:get(status,E))}])
@@ -214,6 +495,7 @@ live(Page,#{index := Index, exercises := Rows, mode := Mode} = A,Program,History
         wrapped(B,V,"value",10)
     end || {K,V} <- [{"SET",set_no(E)}, {rep_label(E),display(maps:get(reps,E))},
                        {"LOAD",display(maps:get(load,E))},{"TARGET RPE",display(maps:get(rpe,E))}]],
+    extra(Target,"Plan cue    ",maps:get(cue,E,<<>>),"ivory"),
     warning(Target,E),
     context(Target,E,Program),
     case erm_gym_session:trainer_cue(A,History) of
@@ -276,7 +558,9 @@ context(P,#{result := Result,rpe := Rpe} = E,#{strength := Guide}) ->
     end,
     Hist = case Result of <<>> -> []; _ -> ["Sheet result   ",Result] end,
     Open = case erm_gym_session:target(E) of
-        open -> ["Open sets   ·   ",n(total_reps(maps:get(logs,E)))," reps logged"];
+        open ->
+            Unit = case erm_gym_session:timed(E) of true -> " seconds logged"; false -> " reps logged" end,
+            ["Open sets   ·   ",n(total_logged(maps:get(logs,E))),Unit];
         _ -> []
     end,
     case [X || X <- [Open,Hint,Hist], X =/= []] of
@@ -284,7 +568,7 @@ context(P,#{result := Result,rpe := Rpe} = E,#{strength := Guide}) ->
         Parts -> wrapped(P,lists:join("      /      ",Parts),"hint",55)
     end.
 
-total_reps(Logs) ->
+total_logged(Logs) ->
     lists:sum([element(1,string:to_integer(V)) ||
                #{reps := V} <- Logs]).
 
@@ -357,8 +641,9 @@ rep_text(V) ->
         $s -> V;
         _ -> [V," reps"]
     end.
-sets_text(1) -> "1 set";
-sets_text(N) -> [n(N)," sets"].
+sets_text(N) -> quantity(N,"set").
+quantity(1,Word) -> ["1 ",Word];
+quantity(N,Word) -> [n(N)," ",Word,"s"].
 
 optional(_,<<>>) -> [];
 optional(Prefix,V) -> [Prefix,V].
@@ -374,6 +659,8 @@ summary(Page,#{exercises := Rows,mode := Mode,note := Note} = A,Review) ->
     end,"title"),
     wrapped(H,[date(A),"    /    ",maps:get(cycle,A),"    /    ",day_label(A),
         "    /    ",mode(Mode),optional("   ·   ",maps:get(coach,A))],"body",56),
+    attribution(H,maps:get(plan_info,A,#{})),
+    extra(H,"",maps:get(day_note,A,<<>>),"muted"),
     case Review of
         true ->
             btn(Meta,"Back to session",live,"line"),
@@ -411,6 +698,7 @@ detail(P,N,#{name := Name,logs := L,status := S} = E,Review) ->
     wrapped(Info,Name,"movement",42),
     wrapped(Info,["Plan     ",display(maps:get(sets,E))," × ",display(maps:get(reps,E)),
         optional("    •    Load ",maps:get(load,E)),optional("    •    RPE ",maps:get(rpe,E))],"muted",48),
+    extra(Info,"Plan cue    ",maps:get(cue,E,<<>>),"small"),
     [wrapped(Info,log_text(I,Log),"body",65) || {I,Log} <- lists:enumerate(L)],
     case maps:get(draft,E) =/= erm_gym_session:empty() of
         true -> label(Info,"Unlogged draft","warn");
@@ -444,7 +732,7 @@ history(Page,H,PageNo) ->
             [begin
                 R = row(Table,14,"tr"),
                 Info = col(R,4,""),
-                label(Info,[maps:get(cycle,A),"    /    ",day_label(A)],"movement"),
+                wrapped(Info,[maps:get(cycle,A),"    /    ",day_label(A)],"movement",46),
                 wrapped(Info,[date(A),"    ·    ",mode(maps:get(mode,A)),
                         optional("   /   ",maps:get(coach,A))],"muted",48),
                 #{done := Done,total := Total,sets := Sets} = erm_gym_session:counts(A),
@@ -479,7 +767,16 @@ date(#{started := T}) ->
     {{Y,M,D},{H,Min,_}} = calendar:system_time_to_local_time(T,second),
     [n(D)," ",element(M,{"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"}),
      " ",n(Y),"   ",pad(H),":",pad(Min)].
-day_label(A) -> [week(A),"    /    Day ",n(maps:get(day,A))].
+attribution(P,#{revision := Rev,mode := Mode,coach := Name}) ->
+    By = case Mode of solo -> "Solo plan"; coach -> ["Planned with ",Name] end,
+    wrapped(P,[By,"    ·    Revision ",n(Rev)],"muted",46);
+attribution(_,_) -> ok.
+
+extra(_,_,<<>>,_) -> ok;
+extra(P,Prefix,Text,Class) -> wrapped(P,[Prefix,Text],Class,30).
+
+day_label(A) -> [week(A),"    /    ",day_title(A)].
+day_title(D) -> ["Day ",n(maps:get(day,D)),optional("   ·   ",maps:get(title,D,<<>>))].
 week(#{week := W,variant := V}) -> ["Week ",n(W),V].
 mode(coach) -> "With trainer";
 mode(solo) -> "Solo".

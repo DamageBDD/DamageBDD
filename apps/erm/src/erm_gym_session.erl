@@ -1,8 +1,8 @@
-%% The plan is immutable. Even identical movement names in a day get their
-%% own position, draft and actual sets. A finished session is a snapshot.
+%% Each session snapshots its plan. Even identical movement names in a day
+%% have their own identity, draft and actual sets across later plan edits.
 -module(erm_gym_session).
 -export([workout/2, start/5, current/1, target/1, step/2, tick/2,
-         counts/1, finish/3, valid/2, empty/0, editable/1, trainer_cue/2, timed/1]).
+         counts/1, finish/3, valid/2, valid_info/1, empty/0, editable/1, trainer_cue/2, timed/1]).
 
 workout(#{cycles := Cycles}, {C, W}) ->
     Cycle = lists:nth(C, Cycles),
@@ -21,6 +21,8 @@ start(Program, #{active := undefined, mode := Mode, selection := Key} = M, Coach
                     E <- maps:get(exercises, W)],
             A = #{id => binary:encode_hex(crypto:strong_rand_bytes(12), lowercase),
                   selection => Key, cycle => Label, week => maps:get(week, W), day => maps:get(day, W),
+                  title => maps:get(title,W,<<>>), day_note => maps:get(note,W,<<>>),
+                  plan_info => maps:get(plan_info,M,#{}),
                   variant => maps:get(variant, W, <<>>), index => 1, mode => Mode,
                   coach => Name, note => <<>>, started => Now, finished => undefined,
                   elapsed => 0, rest => Rest, remaining => 0, paused => false,
@@ -32,20 +34,24 @@ start(_, _, _, _, _) -> {error, already_started}.
 current(#{exercises := Rows, index := I}) -> lists:nth(I, Rows).
 editable(#{status := Status}) -> Status =:= pending.
 
-%% Only reuse a cue for the very same workout and row in this program.
-%% In particular, a heavy single and its back-off sets can share a name.
-trainer_cue(#{selection := Key,index := I}, History) -> find_cue(Key,I,History);
+%% Use the original position only for rows logged before the planner existed.
+%% A move keeps the row ID, while a copy or replacement starts without cues.
+trainer_cue(#{selection := Key,index := I,exercises := Rows}, History)
+        when I > 0, I =< length(Rows) ->
+    find_cue(row_id(lists:nth(I,Rows),Key,I),History);
 trainer_cue(_,_) -> none.
 
-find_cue(Key,I,[#{selection := Key,mode := coach,exercises := Rows} = H|Tail])
-        when I =< length(Rows) ->
-    #{logs := Logs} = lists:nth(I,Rows),
-    case [Note || #{note := Note} <- lists:reverse(Logs), Note =/= <<>>] of
+row_id(#{uid := Id},_,_) -> Id;
+row_id(_,Key,I) -> erm_gym_planner:original_uid(Key,I).
+
+find_cue(Id,[#{selection := Key,mode := coach,exercises := Rows} = H|Tail]) ->
+    case [Note || {I,E} <- lists:enumerate(Rows), row_id(E,Key,I) =:= Id,
+                  #{note := Note} <- lists:reverse(maps:get(logs,E)), Note =/= <<>>] of
         [Note|_] -> {H,Note};
-        [] -> find_cue(Key,I,Tail)
+        [] -> find_cue(Id,Tail)
     end;
-find_cue(Key,I,[_|Tail]) -> find_cue(Key,I,Tail);
-find_cue(_,_,[]) -> none.
+find_cue(Id,[_|Tail]) -> find_cue(Id,Tail);
+find_cue(_,[]) -> none.
 
 %% No set count in the sheet means an open-ended movement. The athlete or
 %% trainer explicitly closes it. A result from the workbook is never a log.
@@ -202,16 +208,31 @@ valid(M, Program) ->
                 is_integer(maps:get(finished,A)) end, H)
     catch _:_ -> false end.
 
-valid_session(#{exercises := Rows, index := I, mode := Mode, rest := R, elapsed := T,
+%% A plan authored with a trainer can still be run solo, and vice versa.
+valid_info(Info) when is_map(Info), map_size(Info) =:= 0 -> true;
+valid_info(#{revision := Rev, mode := Mode, coach := Name} = Info)
+        when is_integer(Rev), Rev > 0, is_binary(Name), byte_size(Name) =< 128 ->
+    strings([coach],Info) andalso binary:match(Name,<<0>>) =:= nomatch andalso
+        ((Mode =:= solo andalso Name =:= <<>>) orelse
+         (Mode =:= coach andalso Name =/= <<>> andalso Name =:= string:trim(Name)));
+valid_info(_) -> false.
+
+%% The old day may have moved or been deleted. Only the current selection
+%% needs to resolve against the current program.
+valid_session(#{selection := {C,Day}, exercises := Rows, index := I, mode := Mode, rest := R, elapsed := T,
                 remaining := Left, started := Start, week := W, day := D, paused := P} = A) ->
-    is_integer(I) andalso I >= 1 andalso I =< length(Rows) andalso
+    lists:all(fun(N) -> is_integer(N) andalso N > 0 end,[C,Day,I]) andalso I =< length(Rows) andalso
     (Mode =:= solo orelse Mode =:= coach) andalso is_boolean(P) andalso
     strings([id,cycle,variant,coach,note], A) andalso
+    optional_strings([title,day_note],A) andalso
+    valid_info(maps:get(plan_info,A,#{})) andalso
     (Mode =:= solo orelse string:trim(maps:get(coach,A)) =/= <<>>) andalso
     lists:all(fun(N) -> is_integer(N) andalso N >= 0 end, [R,T,Left,Start,W,D]) andalso
     lists:all(fun(#{status := S, draft := Draft, logs := L} = E) ->
         consistent(S, length(L), target(E)) andalso
         strings([name,sets,reps,load,rpe,result,warning], E) andalso
+        optional_strings([cue,uid],E) andalso
+        maps:get(uid,E,undefined) =/= <<>> andalso
         fields(Draft) andalso lists:all(fun(Log) -> fields(Log) andalso validate_log(Log,E) =:= ok end,L)
     end, Rows).
 
@@ -222,6 +243,7 @@ consistent(pending, N, Target) -> Target =:= open orelse N < Target;
 consistent(_, _, _) -> false.
 
 fields(M) -> map_size(M) =:= 4 andalso strings([reps,load,rpe,note], M).
+optional_strings(Keys, M) -> strings([K || K <- Keys, is_map_key(K,M)],M).
 strings(Keys, M) ->
     lists:all(fun(K) ->
         V = maps:get(K,M),

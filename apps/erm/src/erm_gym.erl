@@ -47,9 +47,9 @@ init([]) ->
         {ok,#{id := Id} = Program} ->
             case erm_gym_store:open(Id) of
                 {ok,Store,M} ->
-                    case erm_gym_session:valid(M,Program) of
-                        true -> open(Program,Store,M);
-                        false -> {stop,invalid_gym_state}
+                    case erm_gym_editor:restore(Program,M) of
+                        {ok,Current} -> open(Current,Store,M);
+                        {error,R} -> {stop,R}
                     end;
                 {error,R} -> {stop,R}
             end;
@@ -95,6 +95,9 @@ handle_info({'DOWN',Mon,process,_,_}, #{monitor := Mon} = S) -> {stop,normal,S};
 %% cannot log a second set after the cursor has moved.
 handle_info({gtkgs,_,click,{Rev,Action},_}, #{rev := Rev} = S) ->
     {noreply,dispatch(Action,S)};
+handle_info({gtkgs,_,change,{Rev,field},_}, #{rev := Rev,view := planner} = S) ->
+    %% Planner fields are saved together when the form is submitted.
+    {noreply,S};
 handle_info({gtkgs,_,change,{Rev,field},_}, #{rev := Rev} = S) ->
     %% Snapshot the *current* native text, never a delayed change event.
     Ref = make_ref(),
@@ -114,6 +117,15 @@ handle_info({timeout,Ref,clock}, #{clock := Ref} = S) ->
     {noreply,T};
 handle_info(_, S) -> {noreply,S}.
 
+enter(gym_plan_search,#{view := planner} = S) -> dispatch(find_movement,S);
+enter(gym_plan_name,S) -> gtkgs:config(gym_plan_sets,{setfocus,true}), S;
+enter(gym_plan_sets,S) -> gtkgs:config(gym_plan_reps,{setfocus,true}), S;
+enter(gym_plan_reps,S) -> gtkgs:config(gym_plan_load,{setfocus,true}), S;
+enter(gym_plan_load,S) -> gtkgs:config(gym_plan_rpe,{setfocus,true}), S;
+enter(gym_plan_rpe,S) -> gtkgs:config(gym_plan_cue,{setfocus,true}), S;
+enter(Name,#{view := planner,editor := #{screen := {form,_}}} = S)
+        when Name =:= gym_plan_cue; Name =:= gym_plan_note; Name =:= gym_plan_cycle ->
+    dispatch(save_form,S);
 enter(gym_reps,S) -> gtkgs:config(gym_load,{setfocus,true}), S;
 enter(gym_load,S) -> gtkgs:config(gym_rpe,{setfocus,true}), S;
 enter(gym_rpe,S) -> gtkgs:config(gym_note,{setfocus,true}), S;
@@ -188,6 +200,21 @@ checkpoint(S) ->
         {error,R} -> warn(R,S)
     end.
 
+action(edit_plan,#{view := plan,model := #{active := undefined}} = S) ->
+    draw(erm_gym_editor:open(S));
+action(Action,#{view := planner,model := M,store := Store} = S) ->
+    case erm_gym_editor:step(Action,S) of
+        {error,R} -> warn(R,S);
+        {notice,R,Next} -> warn(R,draw(Next));
+        #{model := M} = Next -> draw(Next);
+        #{model := Updated} = Next ->
+            %% Apply both the published cycles and their selection only
+            %% after the state file has been written successfully.
+            case erm_gym_store:save(Store,Updated) of
+                ok -> draw(Next);
+                {error,R} -> warn(R,S)
+            end
+    end;
 action({effort,N}, #{view := live} = S) when is_integer(N), N >= 1, N =< 10 ->
     ok = gtkgs:config(gym_rpe,{text,integer_to_binary(N)}),
     checkpoint(S);
@@ -253,12 +280,25 @@ running(#{active := #{paused := false}}) -> true;
 running(_) -> false.
 
 warn(Reason,S) -> erm_gym_ui:notice(error_message(Reason)), S.
+error_message(plan_trainer_required) -> "Enter your trainer’s name before reviewing this plan.";
+error_message(missing_cycle) -> "Give this cycle a name.";
+error_message(duplicate_cycle) -> "There’s already a cycle with that name.";
+error_message(last_cycle) -> "Create another cycle before removing this one.";
+error_message(last_day) -> "Keep at least one day in each cycle.";
+error_message(invalid_week) -> "Enter a week number from 1 to 999.";
+error_message(invalid_day) -> "Enter a day number from 1 to 99.";
+error_message(duplicate_day) -> "That slot is taken. Choose another day, variant or week.";
+error_message(invalid_sets) -> "Enter 1 to 99 sets, or leave sets blank for an open movement.";
+error_message(missing_movement) -> "Enter a movement name.";
+error_message(empty_day) -> "This day is empty. Add a movement or remove the day before publishing.";
+error_message(invalid_plan) -> "This plan couldn’t be validated. Check the days and movements.";
+error_message(plan_limit) -> "The limit is 128 movements per day, 512 days per cycle and 256 cycles.";
 error_message(trainer_required) -> "Enter the trainer’s name to start a supervised session.";
 error_message(long_name) -> "Use a shorter trainer name.";
 error_message(invalid_time) -> "Enter the time in seconds, for example 15s.";
 error_message(invalid_reps) -> "Enter actual reps as a count, for example 8 or 8ea.";
 error_message(invalid_rpe) -> "Enter an RPE from 1 to 10, such as 7.5, or leave it blank.";
-error_message(too_long) -> "Shorten the load or note to save it.";
+error_message(too_long) -> "That entry is too long. Shorten it and try again.";
 error_message(bad_draft) -> "Shorten your entry to save the draft.";
 error_message(no_exact_value) -> "Enter actual values. Only single, unambiguous targets can fill empty fields.";
 error_message(open_draft) -> "Log or clear the draft before completing this movement.";

@@ -162,6 +162,51 @@ trainer_cue_test() ->
     ?assertEqual(none, ?S:trainer_cue(next({select,3},Solo),H)),
     ?assertEqual(none, ?S:trainer_cue(Solo#{selection := {1,2}},H)).
 
+legacy_cues_follow_original_row_test() ->
+    M = #{active := A} = start(coach),
+    B = next(log,draft(#{note => <<"Top only">>,reps => <<"3">>},A)),
+    {ok,#{history := [Snapshot]}} = ?S:finish(M#{active := B},coach,1200),
+    Legacy = maps:without([title,day_note,plan_info],Snapshot),
+    Key = {1,1},
+    {ok,P1,Key} = erm_gym_planner:apply_edit(program(),Key,{move,1,down}),
+    {ok,P2,K2} = erm_gym_planner:apply_edit(P1,Key,{edit_day,#{week => 5}}),
+    ?assertEqual({1,2},K2),
+    Solo = (model(solo))#{selection := K2,history := [Legacy]},
+    ?assert(?S:valid(Solo,P2)),
+    {ok,#{active := C}} = ?S:start(P2,Solo,<<>>,90,1300),
+    ?assertEqual(none, ?S:trainer_cue(C,[Legacy])),
+    ?assertEqual({Legacy,<<"Top only">>},?S:trainer_cue(next({select,2},C),[Legacy])),
+    {ok,P3,K2} = erm_gym_planner:apply_edit(P2,K2,{copy_movement,2}),
+    {ok,P4,K2} = erm_gym_planner:apply_edit(P3,K2,{edit_movement,2,#{name => <<"Press">>}}),
+    {ok,#{active := D}} = ?S:start(P4,Solo,<<>>,90,1300),
+    ?assertEqual(none, ?S:trainer_cue(next({select,2},D),[Legacy])),
+    ?assertEqual(none, ?S:trainer_cue(next({select,3},D),[Legacy])).
+
+plan_snapshot_test() ->
+    Key = {1,2},
+    Day = #{title => <<"Heavy">>,note => <<"Start with warm-up">>},
+    {ok,P1,Key} = erm_gym_planner:apply_edit(program(),Key,{edit_day,Day}),
+    {ok,P2,Key} = erm_gym_planner:apply_edit(P1,Key,{edit_movement,1,#{cue => <<"Pause">>}}),
+    Info = #{revision => 1, mode => solo, coach => <<>>},
+    M = (model(coach))#{selection := Key,plan_info => Info},
+    {ok,M1 = #{active := A}} = ?S:start(P2,M,<<"Sam">>,90,1000),
+    B = next(log,draft(#{note => <<"Slower">>,reps => <<"3">>},A)),
+    {ok,M2 = #{history := [H]}} = ?S:finish(M1#{active := B},coach,1200),
+    ?assertMatch(#{plan_info := Info,mode := coach,title := <<"Heavy">>,
+                   day_note := <<"Start with warm-up">>,
+                   exercises := [#{cue := <<"Pause">>,uid := _}]},H),
+    {ok,P3,{1,1}} = erm_gym_planner:apply_edit(P2,{1,1},delete_day),
+    Edited = #{revision => 2, mode => coach, coach => <<"Alex">>},
+    M3 = M2#{selection := {1,1}, mode := solo, plan_info := Edited},
+    ?assert(?S:valid(M3,P3)),
+    {ok,#{active := C,history := [H]}} = ?S:start(P3,M3,<<>>,90,1300),
+    ?assertMatch(#{mode := solo,coach := <<>>,plan_info := Edited},C),
+    ?assertEqual({H,<<"Slower">>},?S:trainer_cue(C,[H])),
+    [?assertNot(?S:valid(M3#{history := [Invalid]},P3)) ||
+        Invalid <- [H#{plan_info := Edited#{coach := <<" ">>}}, H#{title := 3},
+                    H#{exercises := [(row(1,H))#{uid := <<>>}]},
+                    H#{exercises := [(row(1,H))#{cue := <<255>>}]}]].
+
 timed_hold_test() ->
     A = active(),
     E = (?S:current(A))#{reps := <<"15s">>},

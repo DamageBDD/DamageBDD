@@ -68,7 +68,8 @@ export_test() ->
         Legacy = filename:join(Dir, "week1.csv"),
         ok = filelib:ensure_dir(Legacy),
         ok = file:write_file(Legacy, <<"legacy">>),
-        Session = session(),
+        Session = (session())#{title => <<"Pull day">>,day_note => <<"Stations A and B">>,
+            plan_info => #{revision => 2,mode => coach,coach => <<"Mira">>}},
         ?assertEqual({error, unfinished_session}, ?STORE:export(Session#{finished := undefined})),
         ?assertEqual({ok,unicode:characters_to_binary(Dir)}, ?STORE:export(Session)),
         {ok, _} = ?STORE:export(Session),
@@ -84,7 +85,9 @@ export_test() ->
                                <<"\"B\"">>, <<"\"skipped\"">>, <<"\"8.5\"">>]],
         {ok,O} = file:read_file(Org),
         contains(O, <<"Test\\vert{}Row * new">>),
-        contains(O, <<"Coach: Alex">>)
+        contains(O, <<"Coach: Alex">>),
+        [contains(B,V) || B <- [C,O], V <- [<<"Pull day">>,<<"Stations A and B">>,
+                                          <<"Mira">>,<<"Slow tempo">>]]
     end).
 
 contains(B, T) -> ?assertNotEqual(nomatch, binary:match(B, T)).
@@ -92,7 +95,7 @@ perms(P) -> {ok, #file_info{mode = Mode}} = file:read_file_info(P), Mode band 8#
 
 session() ->
     Log = #{load => <<"5">>, reps => <<"2">>, rpe => <<"8.5">>, note => <<"@note">>},
-    Row = #{name => <<"Squat, \"paused\"">>, sets => <<"3">>, reps => <<"2">>, load => <<"5">>,
+    Row = #{cue => <<"Slow tempo">>,name => <<"Squat, \"paused\"">>, sets => <<"3">>, reps => <<"2">>, load => <<"5">>,
             rpe => <<"8">>, status => partial, logs => [Log, Log#{note := <<"＋test"/utf8>>}]},
     #{id => <<"session1">>, mode => coach, coach => <<"Alex">>, started => 1756245811,
       finished => 1756245871, elapsed => 60, week => 1, variant => <<"B">>, day => 2,

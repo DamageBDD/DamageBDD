@@ -81,3 +81,5 @@
 .erm_gym .strip {padding:19px 22px;}
 .erm_gym button.effort {min-width:34px;min-height:34px;background:#eff4eb;border-color:transparent;}
 .erm_gym button.effort:hover {background:#d7e9cc;}
+.erm_gym .instruction {background:#e3ede4;color:#224f40;border-radius:10px;padding:11px 14px;font-size:14px;}
+.erm_gym button.step {font-size:17px;min-width:24px;padding:0 4px;}
