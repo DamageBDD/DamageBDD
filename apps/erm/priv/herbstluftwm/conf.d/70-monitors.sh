@@ -23,6 +23,22 @@ if (( MON_COUNT > 1 )) && exists python3; then
     fi
 fi
 
+# Show the desktop on the same output as F1. Use the primary's own history,
+# even if focus moved to another monitor between presses. Never swap away
+# another screen's workspace. Create a spare only if desk is busy or visible.
+hc keybind "$Mod-Control-d" and \
+    , compare "monitors.$terminal_primary.lock_tag" = false \
+    , focus_monitor "$terminal_primary" \
+    , or . and : or / compare tags.focus.name = desk / compare tags.focus.name = desk-2 \
+               : substitute OLD_SWAP settings.swap_monitors_to_get_tag chain \
+                 + set swap_monitors_to_get_tag false \
+                 + use_previous \
+                 + set swap_monitors_to_get_tag OLD_SWAP \
+         . and : try add desk : compare tags.by-name.desk.visible = false \
+               : compare tags.by-name.desk.client_count = 0 : use desk \
+         . and : try add desk-2 : compare tags.by-name.desk-2.visible = false \
+               : compare tags.by-name.desk-2.client_count = 0 : use desk-2
+
 # Route F1 to the primary without looking up or selecting any client.
 # Restore the user's swap setting even if a monitor's tag is locked.
 if (( MON_COUNT > 1 )); then

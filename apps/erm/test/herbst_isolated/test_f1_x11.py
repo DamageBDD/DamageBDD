@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the registered F1 command on two private herbstluftwm monitors."""
+"""Exercise the primary monitor shortcuts on two private herbstluftwm monitors."""
 import os
 from pathlib import Path
 import shutil
@@ -25,7 +25,7 @@ source "$HLWM_CONFIG/conf.d/50-keybindings.sh"
 source "$HLWM_CONFIG/conf.d/70-monitors.sh"
 touch "$HOME/ready"
 '''
-SCENARIO = r'''
+SESSION = r'''
 set -eu
 hc() { herbstclient "$@"; }
 wait_for() {
@@ -45,6 +45,8 @@ window() {
 herbstluftwm --autostart "$HOME/autostart" &
 wait_for test -e "$HOME/ready"
 hc rule focus=on
+'''
+F1 = r'''
 hc focus_monitor 1
 hc use 3
 window Firefox elsewhere
@@ -76,11 +78,57 @@ for title in second editor; do
 done
 '''
 
+SHOW_DESKTOP = r'''
+press() {
+    xdotool key super+ctrl+d
+    wait_for hc compare monitors.1.tag = "$1"
+    hc compare monitors.focus.index = 1
+    hc compare monitors.0.tag = 1
+}
+hc focus_monitor 1
+hc use 7
+window Emacs editor
+hc focus_monitor 0
+press desk
+hc compare tags.focus.client_count = 0
+hc focus_monitor 0
+press 7
+hc compare clients.focus.title = editor
+
+# Launching an application from the desktop must not move or hide it
+# permanently. Keep it on its own tag and show an empty one next time.
+press desk
+window Xmessage launched
+press 7
+hc set swap_monitors_to_get_tag true
+press desk-2
+hc compare tags.by-name.desk.client_count = 1
+hc compare tags.focus.client_count = 0
+press 7
+hc compare settings.swap_monitors_to_get_tag = true
+hc compare clients.focus.title = editor
+
+# If the previous workspace has become visible elsewhere, do not swap it.
+press desk-2
+hc focus_monitor 0
+hc use 7
+xdotool key super+ctrl+d
+hc compare monitors.0.tag = 7
+hc compare monitors.1.tag = desk-2
+hc compare settings.swap_monitors_to_get_tag = true
+'''
+
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in TOOLS),
                      'requires ' + ', '.join(TOOLS))
-class BrowserF1X11Tests(unittest.TestCase):
+class PrimaryShortcutX11Tests(unittest.TestCase):
     def test_f1_shows_tag_two_with_its_own_selection(self):
+        self.run_session(F1)
+
+    def test_desktop_toggle_uses_primary_history_and_preserves_other_monitors(self):
+        self.run_session(SHOW_DESKTOP)
+
+    def run_session(self, scenario):
         with tempfile.TemporaryDirectory(prefix='erm-f1-x11-') as tmp:
             root = Path(tmp)
             (root / 'autostart').write_text(AUTOSTART)
@@ -95,7 +143,7 @@ class BrowserF1X11Tests(unittest.TestCase):
                    'PATH': tmp + os.pathsep + os.environ['PATH'],
                    'HLWM_CONFIG': str(ASSETS), 'HLWM_BIN': str(ASSETS / 'bin')}
             with (root / 'session.log').open('w+') as log:
-                result = subprocess.run(['xvfb-run', '-a', 'bash', '-xc', SCENARIO],
+                result = subprocess.run(['xvfb-run', '-a', 'bash', '-xc', SESSION + scenario],
                                         stdout=log, stderr=subprocess.STDOUT, env=env, timeout=40)
                 log.seek(0)
                 self.assertEqual(result.returncode, 0, log.read()[-6000:])

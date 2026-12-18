@@ -67,6 +67,13 @@ workspace launcher. Reloading the WM reapplies configuration and publishes the
 same token without recreating workspaces. The existing Python window index and browser bridge supply the window
 and tab snapshot. ERM renders the picker in GTKGS.
 
+**Super+Ctrl+D** shows the desktop on the primary monitor. Press it again
+to restore that monitor's previous tag and selected window, even if you
+focused another screen in between. The shortcut uses the empty `desk` tag
+and creates `desk-2` only when `desk` has windows or is visible elsewhere.
+It leaves occupied tags, locked monitors and other screens' windows in place.
+Super+D still dismisses notifications.
+
 F1 switches directly to tag `2` on desktop or `web` on touch. The window
 manager keeps that tag's selected window, including a non-browser window.
 Repeated presses leave the selection in place. On multiple displays, F1
