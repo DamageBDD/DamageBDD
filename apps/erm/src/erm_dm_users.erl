@@ -9,7 +9,12 @@
 
 -export([list/0, lookup/1]).
 
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+-endif.
+
 -define(DEFAULT_TIMEOUT, 3000).
+-define(HIDDEN_USERS, "/etc/erm/hidden-users").
 
 list() ->
     case run_getent() of
@@ -19,7 +24,7 @@ list() ->
              || Line <- binary:split(Bin, <<"\n">>, [global]), Line =/= <<>>
             ],
             Users = [U || {ok, U} <- Users0, visible(U)],
-            {ok, lists:sort(fun by_name/2, Users)};
+            {ok, lists:sort(fun by_name/2, filter_hidden(Users, hidden_users()))};
         Error ->
             Error
     end.
@@ -90,11 +95,36 @@ parse_line(Line) ->
 visible(User) ->
     UidMin = application:get_env(erm, dm_uid_min, 1000),
     Uid = maps:get(uid, User),
-    Shell = maps:get(shell, User),
-    Uid >= UidMin andalso
-        not lists:member(Shell, [
-            <<"/usr/bin/nologin">>, <<"/sbin/nologin">>, <<"/bin/false">>, <<"/usr/bin/false">>
-        ]).
+    Shell = filename:basename(maps:get(shell, User)),
+    Uid >= UidMin andalso Shell =/= <<"nologin">> andalso Shell =/= <<"false">>.
+
+%% Greeter-only preference. Use one literal login name per line in a
+%% root-managed, greeter-readable file. Never change the system account.
+hidden_users() ->
+    case filelib:is_regular(?HIDDEN_USERS) of
+        true ->
+            case file:read_file(?HIDDEN_USERS) of
+                {ok, Data} -> hidden_names(Data);
+                {error, _} -> #{}
+            end;
+        false -> #{}
+    end.
+
+hidden_names(Data) ->
+    maps:from_keys([
+        Name
+     || Line <- binary:split(Data, <<"\n">>, [global]),
+        [Name] <- [binary:split(Line, [<<" ">>, <<"\t">>, <<"\r">>], [global, trim_all])],
+        binary:first(Name) =/= $#
+    ], true).
+
+filter_hidden(Users, Hidden) ->
+    %% There is no manual username entry. Keep the original eligible list
+    %% if the local hide file would empty the chooser.
+    case [U || U <- Users, not maps:is_key(maps:get(username, U), Hidden)] of
+        [] -> Users;
+        Visible -> Visible
+    end.
 
 display_name(<<>>, User) ->
     User;
@@ -108,3 +138,20 @@ by_name(A, B) -> maps:get(username, A) =< maps:get(username, B).
 
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> unicode:characters_to_binary(L).
+
+-ifdef(TEST).
+hide_names_test() ->
+    Human = #{username => <<"alice">>},
+    Service = #{username => <<"build">>},
+    Users = [Human, Service],
+    Hidden = hidden_names(<<"# comment\n  build\t\r\nbuild\n\n">>),
+    ?assertEqual([Human], filter_hidden(Users, Hidden)),
+    ?assertEqual(Users, filter_hidden(Users, hidden_names(<<"ali\nbuild*\n">>))),
+    ?assertEqual(Users, filter_hidden(Users, hidden_names(<<"alice\nbuild">>))),
+    ?assertEqual([], filter_hidden([], Hidden)).
+
+noninteractive_shell_test() ->
+    lists:foreach(fun(Shell) ->
+        ?assertNot(visible(#{uid => 45000, shell => Shell}))
+    end, [<<"/usr/sbin/nologin">>, <<"/bin/nologin">>, <<"/usr/bin/false">>]).
+-endif.
