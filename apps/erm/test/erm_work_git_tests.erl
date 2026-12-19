@@ -1,7 +1,7 @@
 -module(erm_work_git_tests).
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
--import(erm_work_git, [git/2, oid/2, archive/3, prepare/5, merge_candidate/5]).
+-import(erm_work_git, [git/2, oid/2, archive/3, prepare/5, merge_candidate/5, merge_status/2]).
 
 fixture(Fun) ->
     Root = <<"/tmp/erm git ", (erm_work_os:key())/binary>>,
@@ -101,6 +101,68 @@ temporary_index_and_merge_test() ->
         ?assertThrow({work_error, <<"Cannot merge", _/binary>>},
                      merge_candidate(Repo, Main, Commit, Scope, <<"conflict">>)),
         ?assertEqual(Main, oid(Repo, <<"HEAD">>))
+    end).
+
+merge_evidence_test() ->
+    fixture(fun(Root, Repo, #{<<"base">> := Base, <<"scope">> := Scope} = Manifest) ->
+        {Full, _, _} = archive(Repo, filename:join(Root, <<"archive">>), Manifest),
+        Patch = reply(<<"apps/erm/example">>),
+        {Candidate, _} = prepare(Repo, Root, Full, Patch, <<"candidate">>),
+        {Replacement, _} = prepare(Repo, Root, Full, Patch, <<"another submission">>),
+        Merge = merge_candidate(Repo, Base, Candidate, Scope, <<"integration">>),
+        Pending = #{<<"base">> => Base, <<"state">> => <<"queued">>,
+                    <<"candidate">> => Candidate, <<"preview">> => Merge},
+        Attempt = Pending#{<<"integration">> => Merge},
+        Landed = Attempt#{<<"state">> := <<"pending_learning">>},
+        %% Neither a checked-out proposal nor an unverified integration is on main.
+        git(Repo, ["switch", "-qc", "erm/work", Candidate]),
+        Store = fun() -> #{repo => Repo, main => oid(Repo, <<"refs/heads/main">>)} end,
+        ?assertEqual(unmerged, merge_status(Store(), Pending)),
+        ?assertEqual(unmerged, merge_status(Store(), Attempt)),
+        ?assertEqual(missing, merge_status(Store(), Landed)),
+        git(Repo, ["switch", "-q", "main"]),
+        git(Repo, ["merge", "--ff-only", Merge]),
+        ?assertEqual({merged, Merge}, merge_status(Store(), Attempt#{<<"state">> := <<"integrating">>})),
+        git(Repo, ["commit", "--allow-empty", "-qm", "later work"]),
+        git(Repo, ["branch", "-f", "erm/work", Replacement]),
+        ok = file:write_file(filename:join(Repo, <<"unrelated">>), <<"preserve">>),
+        git(Repo, ["add", "unrelated"]),
+        Before = {oid(Repo, <<"HEAD">>), git(Repo, ["write-tree"])},
+        lists:foreach(fun(State) ->
+            ?assertEqual({merged, Merge}, merge_status(Store(), Landed#{<<"state">> := State}))
+        end, [<<"pending_learning">>, <<"pending_deployment">>, <<"completed">>, <<"retired">>]),
+        ?assertEqual({candidate_on_main, Candidate}, merge_status(Store(), Pending)),
+        ?assertEqual(unmerged, merge_status(Store(), Pending#{<<"candidate">> := Replacement})),
+        ?assertEqual(unknown, merge_status(Store(), Landed#{<<"candidate">> := Replacement})),
+        ?assertEqual(unmerged, merge_status(Store(), Pending#{<<"candidate">> := Base})),
+        ?assertEqual(unmerged, merge_status(Store(), Pending#{<<"state">> := <<"exported">>})),
+        ?assertEqual(unknown, merge_status(Store(), Landed#{<<"integration">> := null})),
+        lists:foreach(fun(Bad) ->
+            ?assertEqual(unknown, merge_status(Store(), Pending#{<<"candidate">> := Bad}))
+        end, [<<"HEAD">>, <<"--help">>, binary:copy(<<"f">>, byte_size(Base))]),
+        ?assertEqual(Before, {oid(Repo, <<"HEAD">>), git(Repo, ["write-tree"])})
+    end).
+
+semantic_merge_evidence_test() ->
+    fixture(fun(_, Repo, #{<<"scope">> := Scope}) ->
+        Path = filename:join(Repo, <<"apps/erm/menu.erl">>),
+        Commit = fun(Clause) ->
+            ok = file:write_file(Path, ["-module(menu).\n-export([show/1]).\n",
+                                        "show(old) -> ok;\n", Clause, "show(_) -> missing.\n"]),
+            git(Repo, ["add", Path]),
+            git(Repo, ["commit", "-qm", "menu"]),
+            oid(Repo, <<"HEAD">>)
+        end,
+        Base = Commit([]),
+        git(Repo, ["switch", "-qc", "erm/menu"]),
+        Candidate = Commit("show(wallet) -> ok;\n"),
+        git(Repo, ["switch", "-q", "main"]),
+        Main = Commit("show(billing) -> ok;\n"),
+        Merge = merge_candidate(Repo, Main, Candidate, Scope, <<"semantic integration">>),
+        git(Repo, ["merge", "--ff-only", Merge]),
+        Item = #{<<"state">> => <<"pending_learning">>, <<"base">> => Base,
+                 <<"candidate">> => Candidate, <<"integration">> => Merge},
+        ?assertEqual({merged, Merge}, merge_status(#{repo => Repo, main => oid(Repo, <<"HEAD">>)}, Item))
     end).
 
 binary_marker_test() ->

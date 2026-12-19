@@ -1,6 +1,7 @@
 %% Native Workbench entry point shared by the release CLI and GTK worker.
 -module(erm_work).
--export([main/0, main/1, request/1]).
+-export([main/0, main/1, request/1, perform/3]).
+-include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
 
 main() -> main(init:get_plain_arguments()).
@@ -41,10 +42,32 @@ request(Args) ->
     end.
 
 run(Args) ->
-    try
+    attempt(fun() ->
         Words = [unicode:characters_to_binary(A) || A <- Args],
         {Cmd,Arg,Opts} = parse(Words),
         {ok,Cmd,Opts,dispatch(Cmd,Arg,Opts)}
+    end).
+
+%% Use the CLI's trust, verifier and ledger locks. Never evaluate a hint
+%% or use a title as the item selector.
+perform(Repo, Action, #{<<"id">> := Id} = Row) ->
+    attempt(fun() ->
+        {Cmd,Flags} = case Action of
+            <<"preview">> -> {<<"review">>, #{<<"--preview">> => true}};
+            <<"followup">> -> {<<"repair">>, #{<<"--onto-main">> => true}};
+            _ ->
+                require(lists:member(Action, [<<"export">>, <<"prepare">>, <<"review">>,
+                    <<"history">>, <<"log">>, <<"retry">>, <<"verify">>, <<"accept">>,
+                    <<"queue">>, <<"merge">>, <<"repair">>, <<"recover">>, <<"learned">>]),
+                    "Unknown Workbench action"),
+                {Action,#{}}
+        end,
+        Opts = Flags#{<<"--repo">> => Repo, selection => {Action, Row}},
+        {ok,dispatch(Cmd,Id,Opts)}
+    end).
+
+attempt(Fun) ->
+    try Fun()
     catch
         throw:{work_error,Why} -> {error,iolist_to_binary(Why)};
         error:{badmatch,{error,Reason}} when is_atom(Reason) ->
@@ -221,6 +244,45 @@ dispatch(Cmd,Arg,Opts) ->
         _ -> Execute()
     end.
 
+%% Read a bounded tail of the current ledger's private verifier log.
+%% Never take the path from a widget or a diagnostic.
+verification_log(#{home := Home}, #{<<"detail">> := Path}) ->
+    require(filename:dirname(Path) =:= Home andalso
+            re:run(filename:basename(Path), <<"^[a-f0-9]{32}\\.log(?:\\.preview\\.log)?\\z">>,
+                   [{capture,none}]) =:= match, "No local verification log"),
+    Uid = erm_work_os:uid(),
+    case file:read_link_info(Path) of
+        {ok,#file_info{type=regular,uid=Uid,mode=Mode,inode=Ino,major_device=Dev}}
+          when Mode band 8#077 =:= 0 ->
+            {ok,F} = file:open(Path,[raw,read,binary]),
+            try
+                {ok,#file_info{type=regular,uid=Uid,inode=Ino,major_device=Dev,size=N}} = file:read_file_info(F),
+                Start = max(0,N - 262144),
+                Prefix = case Start of 0 -> <<>>; _ -> <<"[Showing the last 256 KiB]\n">> end,
+                case file:pread(F,Start,262144) of
+                    eof -> #{<<"log_text">> => <<"The log is empty.">>};
+                    {ok,B} -> #{<<"log_text">> => <<Prefix/binary,B/binary>>}
+                end
+            after file:close(F) end;
+        _ -> require(false,"Verification log missing or not private")
+    end.
+
+%% Re-read both the ledger item and the Git target while holding the
+%% repository lock. A stale click can never approve a newer submission.
+execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
+    Item = erm_work_store:resolve(S,Id),
+    Fresh = erm_work_info:enrich(S,Item),
+    Keys = [<<"repository">>, <<"id">>, <<"updated">>, <<"state">>, <<"token">>,
+            <<"base">>, <<"patch">>, <<"candidate">>, <<"profile">>, <<"integration">>,
+            <<"main_head">>],
+    require(maps:with(Keys,Row) =:= maps:with(Keys,Fresh),
+            "Work item or main changed. Review the refreshed selection and try again."),
+    require(lists:member(Action,maps:get(<<"actions">>,Fresh)),
+            "Action blocked. Check the refreshed status and next step."),
+    case Action of
+        <<"log">> -> verification_log(S,Fresh);
+        _ -> erm_work_flow:action(Cmd,S,Item,Opts,Data)
+    end;
 execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
     case Cmd of
         C when C =:= <<"status">>; C =:= <<"doctor">>; C =:= <<"find">> ->
@@ -316,6 +378,8 @@ format_repo(#{<<"path">>:=P,<<"available">>:=true}) -> P;
 format_repo(#{<<"path">>:=P,<<"reason">>:=R}) -> [P,"  [",R,"]"].
 format(V) when is_binary(V) -> V;
 format(V) -> json:encode(V).
+label(#{<<"title">>:=T,<<"state">>:=State,<<"status_label">>:=Label}) ->
+    [T,"  [",State,"]  ",Label];
 label(#{<<"title">>:=T,<<"state">>:=State}) -> [T,"  [",State,"]"].
 lines([],Default) -> Default;
 lines(Lines,_) -> lists:join("\n",Lines).

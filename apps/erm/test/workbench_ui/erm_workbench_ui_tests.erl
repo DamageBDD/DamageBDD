@@ -49,6 +49,8 @@ workbench() ->
         ?assertNot(filelib:is_dir(filename:join(Repo, <<".git/worktrees">>))),
         Click(wb_new, <<"Worktree created">>),
         ?assertMatch([_], Read(wb_rows, items)),
+        ?assertEqual(true, Read(wb_export, show)),
+        ?assertEqual(false, Read(wb_merge, show)),
         ?assertEqual(true, Read(wb_copy, enable)),
         ?assertMatch(<<"Prepare an archive", _/binary>>, Read(wb_hint, label)),
         ?assertNotEqual(nomatch, binary:match(Read(wb_command, label), <<" export ">>)),
@@ -62,6 +64,7 @@ workbench() ->
         Draft = filename:join(Path, <<"untracked">>),
         ok = file:write_file(Draft, <<"changes">>),
         Click(wb_refresh, <<"1 work item">>),
+        ?assertEqual(false, Read(wb_export, show)),
         ?assertMatch([_ | _], Read(wb_attention, items)),
         ?assertEqual({ok, <<"changes">>}, file:read_file(Draft)),
         ?assertMatch(<<"Preserve uncommitted", _/binary>>, Read(wb_hint, label)),
@@ -96,8 +99,9 @@ workbench() ->
         ?assertMatch(<<"Preserve uncommitted", _/binary>>, gtkgs:read(maps:get(wb_hint, Second), label)),
         {ok, WorkSup} = erm_work_sup:start_link(),
         unlink(WorkSup),
-        try session(Pid2, Repo, Downloads, Second)
-        after gen_server:stop(WorkSup) end,
+        {Id, Base} = try session(Pid2, Repo, Downloads, Second)
+                     after gen_server:stop(WorkSup) end,
+        with_verifier(fun() -> merge(Pid2, Repo, Id, Base, Second) end),
         codex(Pid2, Repo, Second),
         ok = gtkgs:inject(maps:get(wb_forget, Second), clicked, #{}),
         wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> end),
@@ -170,7 +174,124 @@ session(Pid, Repo, Downloads, Widgets) ->
     ?assertEqual(undefined, maps:get(prompt, State())),
     ?assertEqual(<<"Copy log path">>, Read(wb_copy_extra, label)),
     ?assertEqual(Base, erm_work_git:oid(Repo, <<"refs/heads/main">>)),
-    ?assert(filelib:is_file(Patch)).
+    ?assert(filelib:is_file(Patch)),
+    Click(wb_watch),
+    wait(fun() -> not maps:get(watching, State()) andalso maps:get(poll, State()) =:= idle end),
+    [Label] = Read(wb_rows, items),
+    ?assertNotEqual(nomatch, binary:match(Label, <<"Verification failed">>)),
+    ?assertEqual(false, Read(wb_merge, show)),
+    ?assertEqual(false, Read(wb_accept, show)),
+    ?assertEqual(true, Read(wb_verify, show)),
+    [#{<<"candidate">> := SHA}] = maps:get(rows, State()),
+    inspect(Pid, Widgets, wb_log, <<"Candidate ", SHA/binary>>),
+    inspect(Pid, Widgets, wb_history, <<"auto_failed">>),
+    inspect(Pid, Widgets, wb_review, <<"+example">>),
+    ?assertEqual(false, Read(wb_accept, show)),
+    {Id, Base}.
+
+inspect(Pid, Widgets, Button, Expected) ->
+    W = fun(K) -> maps:get(K, Widgets) end,
+    ?assertEqual(true, gtkgs:read(W(Button), show)),
+    ok = gtkgs:inject(W(Button), clicked, #{}),
+    wait(fun() -> gtkgs:read(W(wb_viewer), show) andalso maps:get(job, sys:get_state(Pid)) =:= idle end),
+    ?assertEqual(false, gtkgs:read(W(wb_diff), editable)),
+    ?assertNotEqual(nomatch, binary:match(gtkgs:read(W(wb_diff), text), Expected)),
+    ok = gtkgs:inject(W(wb_close_view), clicked, #{}),
+    wait(fun() -> not gtkgs:read(W(wb_viewer), show) end).
+
+%% The isolated test VM has no offline dependency cache. Double only the
+%% sandbox build and record the exact Git object each EUnit run received.
+with_verifier(Fun) ->
+    {erm_work_verify, Original, Path} = code:get_object_code(erm_work_verify),
+    File = filename:join(os:getenv("HOME"), "erm_work_verify.erl"),
+    ok = file:write_file(File, <<
+        "-module(erm_work_verify).\n-export([run/4]).\n"
+        "run(Repo, Commit, <<\"eunit\">>, Log) ->\n"
+        "    Repo = unicode:characters_to_binary(os:getenv(\"WB_TEST_DIR\")),\n"
+        "    Commit = erm_work_git:oid(Repo, Commit),\n"
+        "    ok = file:write_file(Log, Commit, [exclusive]), true.\n">>, [exclusive]),
+    {ok, erm_work_verify, Beam} = compile:noenv_file(File, [binary, warnings_as_errors]),
+    {module, erm_work_verify} = code:load_binary(erm_work_verify, File, Beam),
+    try Fun()
+    after
+        true = code:soft_purge(erm_work_verify),
+        {module, erm_work_verify} = code:load_binary(erm_work_verify, Path, Original),
+        true = code:soft_purge(erm_work_verify),
+        ok = file:delete(File)
+    end.
+
+merge(Pid, Repo, Id, Base, Widgets) ->
+    W = fun(K) -> maps:get(K, Widgets) end,
+    Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
+    Click = fun(K) ->
+        ?assertEqual(true, Read(K, show)),
+        ok = gtkgs:inject(W(K), clicked, #{})
+    end,
+    State = fun() -> sys:get_state(Pid) end,
+    Head = fun() -> erm_work_git:oid(Repo, <<"refs/heads/main">>) end,
+    Await = fun(Status) ->
+        wait(fun() ->
+            case State() of
+                #{job := idle, selected := Id, rows := [#{<<"id">> := Id, <<"state">> := Status}]} -> true;
+                _ -> false
+            end
+        end)
+    end,
+    [#{<<"candidate">> := Candidate, <<"path">> := Path}] = maps:get(rows, State()),
+    Click(wb_verify),
+    Await(<<"verified">>),
+    ?assertEqual(false, Read(wb_accept, show)),
+    ok = gtkgs:inject(W(wb_accept), clicked, #{}),
+    wait(fun() -> maps:get(job, State()) =:= idle end),
+    ?assertEqual(Base, erm_work_git:oid(Path, <<"HEAD">>)),
+    inspect(Pid, Widgets, wb_review, <<"+example">>),
+    Click(wb_accept),
+    Await(<<"accepted">>),
+    ?assertEqual(Candidate, erm_work_git:oid(Path, <<"HEAD">>)),
+    ?assertEqual(false, Read(wb_merge, show)),
+    Click(wb_queue),
+    Await(<<"queued">>),
+    Confirm = fun() ->
+        Click(wb_merge),
+        wait(fun() -> Read(wb_confirm, show) end)
+    end,
+    Confirm(),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm, show) end),
+    ?assertEqual(Base, Head()),
+    %% An external change between the two clicks must invalidate approval.
+    Confirm(),
+    ok = file:write_file(filename:join(Repo, <<"unrelated">>), <<"preserved\n">>),
+    erm_work_git:git(Repo, ["add", "unrelated"]),
+    erm_work_git:git(Repo, ["commit", "-qm", "advance main"]),
+    NewMain = Head(),
+    Click(wb_confirm),
+    wait(fun() -> not Read(wb_confirm, show) andalso maps:get(job, State()) =:= idle end),
+    Await(<<"queued">>),
+    ?assertEqual(NewMain, Head()),
+    Confirm(),
+    Click(wb_confirm),
+    Await(<<"pending_learning">>),
+    Landed = Head(),
+    ?assertEqual(<<NewMain/binary, " ", Candidate/binary>>,
+                 erm_work_git:git(Repo, ["show", "-s", "--format=%P", Landed])),
+    ?assertEqual({ok, <<"preserved\n">>}, file:read_file(filename:join(Repo, <<"unrelated">>))),
+    ?assertEqual({ok, <<"example\n">>}, file:read_file(filename:join(Repo, <<"apps/erm/example.erl">>))),
+    [Label] = Read(wb_rows, items),
+    ?assertNotEqual(nomatch, binary:match(Label, <<"Merged">>)),
+    ?assertEqual(false, Read(wb_merge, show)),
+    ?assertEqual(false, Read(wb_confirm, show)),
+    ?assertNotEqual(nomatch, binary:match(Read(wb_hint, label), binary:part(Landed, 0, 12))),
+    ok = gtkgs:inject(W(wb_merge), clicked, #{}),
+    ok = gtkgs:inject(W(wb_confirm), clicked, #{}),
+    Await(<<"pending_learning">>),
+    ?assertEqual(Landed, Head()),
+    ?assertEqual(false, Read(wb_confirm, show)),
+    ?assertEqual(<<"My next feature">>, Read(wb_query, text)),
+    {ok, #{<<"events">> := Events}} = erm_work:request(["--repo", Repo, "history", Id]),
+    Logs = [maps:get(<<"log">>, json:decode(D)) ||
+            #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events],
+    ?assertEqual([{ok, Candidate}, {ok, Landed}], [file:read_file(L) || L <- Logs]).
 
 %% The GTKGS controller drives the real session, staging and verification
 %% modules. The only Codex binary in this fixture is a local protocol double.
@@ -179,8 +300,7 @@ codex(WB, Repo, Widgets) ->
     Click = fun(N) -> ok = gtkgs:inject(W(N), clicked, #{}) end,
     State = fun() -> sys:get_state(WB) end,
     ?assertEqual(false, gtkgs:read(W(wb_codex), show)),
-    Click(wb_watch),
-    wait(fun() -> not maps:get(watching, State()) andalso maps:get(poll, State()) =:= idle end),
+    ?assertNot(maps:get(watching, State())),
     Session = fun(Text) ->
         ok = gtkgs:config(W(wb_query), {text, Text}),
         Click(wb_session),

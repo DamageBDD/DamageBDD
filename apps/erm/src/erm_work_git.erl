@@ -2,7 +2,7 @@
 -module(erm_work_git).
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
-         checked/3, private_dir/2, safe_path/2,
+         checked/3, private_dir/2, safe_path/2, merge_status/2,
          archive/3, validate_delta/4, prepare/5, merge_candidate/5]).
 
 -import(erm_work_os, [require/2, realpath/1]).
@@ -59,6 +59,56 @@ oid(Repo, Ref) ->
         _ -> <<>>
     end.
 
+%% The store pins refs/heads/main, even when opened from a linked worktree.
+%% A prepared integration can exist before verification has finished. Only
+%% reachability counts. Do not infer a merge from the base, branch or preview.
+merge_status(#{repo := Repo, main := Main}, #{<<"state">> := State} = Item) ->
+    Candidate = maps:get(<<"candidate">>, Item, null),
+    Integration = maps:get(<<"integration">>, Item, null),
+    Recorded = lists:member(State, [<<"pending_learning">>, <<"pending_deployment">>,
+                                    <<"completed">>, <<"retired">>]),
+    Early = lists:member(State, [<<"creating">>, <<"active">>, <<"exported">>,
+                                 <<"received">>, <<"repair">>]),
+    Base = maps:get(<<"base">>, Item, null),
+    Valid = full_oid(Main) andalso same_format(Candidate, Main) andalso
+            Candidate =/= Base andalso (same_format(Integration, Main) orelse
+                                       (Integration =:= null andalso not Recorded)),
+    if
+        Early -> unmerged;
+        not Recorded, Integration =:= null, Candidate =:= Base orelse Candidate =:= null -> unmerged;
+        not Valid -> unknown;
+        true ->
+            try evidence(Repo, Main, Candidate, Integration, Recorded)
+            catch throw:{work_error, _} -> unknown end
+    end;
+merge_status(_, _) -> unknown.
+
+same_format(Id, Main) -> full_oid(Id) andalso byte_size(Id) =:= byte_size(Main).
+
+evidence(Repo, Main, Candidate, null, false) ->
+    case run(Repo, ["merge-base", "--is-ancestor", Candidate, Main]) of
+        {0, _} -> {candidate_on_main, Candidate};
+        {1, _} -> unmerged;
+        _ -> unknown
+    end;
+evidence(Repo, Main, Candidate, Integration, Recorded) ->
+    case run(Repo, ["merge-base", "--is-ancestor", Integration, Main]) of
+        {0, _} ->
+            %% Normal and semantic integration both use the exact candidate
+            %% as the second parent. Reject stale evidence for an older patch.
+            case oid(Repo, <<Integration/binary, "^2">>) of
+                Candidate -> {merged, Integration};
+                _ -> unknown
+            end;
+        {1, _} when Recorded -> missing;
+        {1, _} -> evidence(Repo, Main, Candidate, null, false);
+        _ -> unknown
+    end.
+
+full_oid(Id) ->
+    is_binary(Id) andalso
+    re:run(Id, <<"\\A[a-f0-9]{40}(?:[a-f0-9]{24})?\\z">>, [{capture, none}]) =:= match.
+
 common(Repo) ->
     realpath(git(Repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).
 
@@ -101,8 +151,7 @@ with_blobs(Repo, Fun) ->
                       {args, ?FIXED ++ ["cat-file", "--batch"]}]),
     try
         Fun(fun(Id) ->
-            require(re:run(Id, <<"\\A[a-f0-9]{40}(?:[a-f0-9]{24})?\\z">>,
-                           [{capture, none}]) =:= match, "Expected a full Git object ID"),
+            require(full_oid(Id), "Expected a full Git object ID"),
             true = port_command(Port, [Id, $\n]),
             read_header(Port, Id, <<>>, erlang:monotonic_time(millisecond) + 120000)
         end)

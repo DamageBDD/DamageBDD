@@ -83,8 +83,10 @@ announce(_,_) -> true.
 observe(Repo,Prev) ->
     {Report,Next} = poll(Repo,Prev,undefined,observe),
     case erm_work_worker:status(erm_work_worker:home(Repo)) of
-        #{<<"state">>:= <<"running">>} -> {Report,Next};
-        _ -> {Report#{<<"message">>:= <<"Verification inactive. Check worker status.">>},Next}
+        #{<<"state">>:= <<"running">>} -> {Report#{<<"worker">> => <<"running">>},Next};
+        #{<<"state">>:= <<"stopping">>} ->
+            {Report#{<<"worker">> => <<"stopping">>, <<"message">>:= <<"Worker stopping">>},Next};
+        _ -> {Report#{<<"worker">> => <<"stopped">>, <<"message">>:= <<"Verification inactive">>},Next}
     end.
 
 service_tick(#{repo:=Repo,supervisor:=Sup,profile:=Profile,owner:=Owner},Prev,Drain) ->

@@ -194,8 +194,16 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
       <<"scope">>:=Scope,<<"title">>:=Title} = I,
     clean(Repo,Repo,<<"main">>,Main),
     clean(Repo,Path,Branch,Candidate),
-    Commit = erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
-        <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>),
+    Commit = try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
+        <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>)
+    catch throw:{work_error,Why} = Error ->
+        %% Conflicts precede verification, so there may be no log. Retain
+        %% the reason against this exact pair without advancing either ref.
+        Block = #{<<"main">>=>Main, <<"candidate">>=>Candidate,
+                  <<"reason">>=>erm_work_info:display(Why, 300)},
+        erm_work_store:save(event(S,Id,<<"merge_blocked">>,Block)),
+        throw(Error)
+    end,
     erm_work_store:ref(S,I,<<"integration">>,Commit),
     {S1,I1} = change(S,I,<<"merge_candidate">>,#{<<"onto">>=>Main,<<"integration">>=>Commit}),
     {S2,Verified,Log} = verify(S1,I1,Commit,Profile),
@@ -216,6 +224,11 @@ reconcile(S=#{repo:=Repo},I,State) ->
         Old ->
             Next = case Main of true -> <<"queued">>; false -> <<"review">> end,
             change(S,I,<<"advance_interrupted">>,#{<<"state">>=>Next,<<"profile">>=>null});
+        _ when Main, Head =:= map_get(main,S) ->
+            %% The fast-forward may have landed before a crash and then
+            %% acquired descendants. Complete only the missing ledger write.
+            require(erm_work_git:merge_status(S,I) =:= {merged,New},"Head diverged. Inspect history."),
+            advanced(S,I,true);
         _ -> require(false,"Head diverged. Inspect history.")
     end.
 

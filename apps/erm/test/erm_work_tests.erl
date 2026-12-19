@@ -15,6 +15,8 @@ commands_test_() ->
         fun(C) -> ?_test(scoped_options(C)) end,
         fun(C) -> ?_test(conflicting_merge(C)) end,
         fun(C) -> ?_test(offline_merge_failure(C)) end,
+        fun(C) -> ?_test(selection_guards(C)) end,
+        fun(C) -> ?_test(merge_guards(C)) end,
         fun(C) -> ?_test(inbox_and_stale_headers(C)) end,
         fun(C) -> ?_test(wrong_scope_and_repair(C)) end,
         fun(C) -> ?_test(checkpoint_and_recover(C)) end,
@@ -230,16 +232,78 @@ conflicting_merge(#{repo := Repo} = C) ->
     ?assertNotEqual(nomatch, binary:match(denied(["merge", ?TASK]), <<"Cannot merge">>)),
     ?assertEqual(Head, oid(Repo, <<"HEAD">>)),
     ?assertEqual({ok, <<"upstream\n">>}, file:read_file(?EXAMPLE)),
-    #{<<"state">> := <<"queued">>} = only_item(),
+    #{<<"state">> := <<"queued">>, <<"status_label">> := <<"Merge blocked">>,
+      <<"actions">> := Actions, <<"hint">> := Hint} = only_item(),
+    ?assert(lists:member(<<"followup">>, Actions)),
+    ?assertNotEqual(nomatch, binary:match(Hint, <<"Cannot merge">>)),
     #{<<"parent">> := Id, <<"base">> := Head} = work(["repair", ?TASK, "--onto-main"]).
 
 offline_merge_failure(#{repo := Repo, base := Base} = C) ->
     queued(C),
     denied(["merge", ?TASK, "--profile", "check"]),
     denied(["merge", ?TASK, "--profile", "eunit"]),
-    #{<<"state">> := <<"queued">>} = only_item(),
+    work(["trust", Repo]),
+    #{<<"state">> := <<"queued">>, <<"merge_status">> := <<"unmerged">>,
+      <<"status_label">> := <<"Merge verification failed">>, <<"integration">> := Attempt,
+      <<"actions">> := Actions, <<"detail">> := FirstLog} = Failed = only_item(),
+    ?assert(lists:member(<<"log">>, Actions)),
+    ?assert(lists:member(<<"merge">>, Actions)),
+    ?assertNot(lists:member(<<"retry">>, Actions)),
+    %% The displayed path is not authoritative. Only the ledger log is read.
+    {ok, #{<<"log_text">> := Text}} =
+        erm_work:perform(Repo, <<"log">>, Failed#{<<"detail">> := ?EXAMPLE}),
+    ?assertNotEqual(nomatch, binary:match(Text, Attempt)),
+    ?assertMatch({error, _}, erm_work:perform(Repo, <<"merge">>, Failed)),
+    #{<<"state">> := <<"queued">>, <<"detail">> := SecondLog} = only_item(),
+    ?assertNotEqual(FirstLog, SecondLog),
     ?assertEqual(Base, oid(Repo, <<"HEAD">>)),
     ?assertEqual(<<>>, git(Repo, ["status", "--porcelain"])),
+    #{<<"outbox">> := []} = work(["learning"]).
+
+selection_guards(#{repo := Repo} = C) ->
+    #{<<"path">> := Linked} = checked(C),
+    work(["trust", Repo]),
+    work(["trust", Linked]),
+    #{<<"actions">> := Actions} = Row = only_item(),
+    ?assert(lists:member(<<"verify">>, Actions)),
+    ?assertNot(lists:member(<<"accept">>, Actions)),
+    ?assertMatch({error, _}, erm_work:perform(Repo, <<"accept">>, Row#{<<"actions">> := [<<"accept">>]})),
+    %% Both checkouts share the ledger, but approval is bound to the viewed one.
+    ?assertMatch({error, _}, erm_work:perform(Linked, <<"repair">>, Row)),
+    {ok, #{<<"state">> := <<"exported">>} = Fresh} = erm_work:perform(Repo, <<"repair">>, Row),
+    work(["import", response(C, Fresh)]),
+    work(["prepare"]),
+    work(["verify", "--profile", "check"]),
+    %% Even when the state and available actions match, the old export expired.
+    #{<<"state">> := <<"checked">>, <<"actions">> := Actions} = Current = only_item(),
+    ?assertMatch({error, _}, erm_work:perform(Repo, <<"repair">>, Row)),
+    ?assertEqual(Current, only_item()).
+
+merge_guards(#{repo := Repo, base := Base} = C) ->
+    #{<<"candidate">> := Candidate} = queued(C),
+    work(["trust", Repo]),
+    #{<<"status_label">> := <<"Ready to merge">>, <<"actions">> := Ready} = Row = only_item(),
+    ?assert(lists:member(<<"merge">>, Ready)),
+    ok = file:write_file(<<"draft">>, <<"preserve">>),
+    #{<<"status_label">> := <<"Merge blocked">>, <<"actions">> := Blocked} = only_item(),
+    ?assertNot(lists:member(<<"merge">>, Blocked)),
+    ?assertMatch({error, _}, erm_work:perform(Repo, <<"merge">>, Row)),
+    ?assertEqual({ok, <<"preserve">>}, file:read_file(<<"draft">>)),
+    ?assertEqual(Base, oid(Repo, <<"HEAD">>)),
+    ok = file:delete(<<"draft">>),
+    git(Repo, ["commit", "--allow-empty", "-qm", "another change"]),
+    Before = work(["history"]),
+    ?assertMatch({error, _}, erm_work:perform(Repo, <<"merge">>, Row)),
+    ?assertEqual(Before, work(["history"])),
+    %% Another Git client merged the exact candidate outside ERM.
+    git(Repo, ["merge", "-q", "--no-edit", Candidate]),
+    Main = oid(Repo, <<"HEAD">>),
+    #{<<"state">> := <<"queued">>, <<"merge_status">> := <<"candidate_on_main">>,
+      <<"merged_commit">> := Candidate, <<"actions">> := Landed} = Current = only_item(),
+    ?assertNot(lists:member(<<"merge">>, Landed)),
+    ?assertMatch({error, _}, erm_work:perform(Repo, <<"merge">>, Current)),
+    ?assertEqual(Main, oid(Repo, <<"HEAD">>)),
+    ?assertEqual(Before, work(["history"])),
     #{<<"outbox">> := []} = work(["learning"]).
 
 inbox_and_stale_headers(C) ->
@@ -306,13 +370,26 @@ learning_recovery(#{repo := Repo, base := Base} = C) ->
     pending(Repo, #{<<"state">> => <<"integrating">>, <<"onto">> => Base,
                     <<"integration">> => Head, <<"profile">> => <<"eunit">>}),
     git(Repo, ["merge", "--ff-only", Head]),
-    #{<<"state">> := <<"pending_learning">>} = work(["recover"]),
+    git(Repo, ["commit", "--allow-empty", "-qm", "main advanced before recovery"]),
+    Recovered = oid(Repo, <<"HEAD">>),
+    work(["trust", Repo]),
+    #{<<"merge_status">> := <<"merged">>, <<"merged_commit">> := Head} = Interrupted = only_item(),
+    {ok, #{<<"state">> := <<"pending_learning">>}} = erm_work:perform(Repo, <<"recover">>, Interrupted),
+    ?assertEqual(Recovered, oid(Repo, <<"HEAD">>)),
     work(["recover"]),
     #{<<"outbox">> := [#{<<"head">> := Head, <<"receipt">> := null}]} = work(["learning"]),
+    git(Repo, ["commit", "--allow-empty", "-qm", "advance main"]),
+    Later = oid(Repo, <<"HEAD">>),
+    #{<<"state">> := <<"pending_learning">>, <<"main_head">> := Later,
+      <<"merge_status">> := <<"merged">>, <<"merged_commit">> := Head,
+      <<"status_label">> := <<"Merged · ECAI learning pending"/utf8>>, <<"actions">> := Actions} = only_item(),
+    ?assertNot(lists:member(<<"merge">>, Actions)),
     denied(["learned"]),
     #{<<"state">> := <<"completed">>} = work(["learned", "--receipt", "test-cycle-1"]),
+    #{<<"status_label">> := <<"Merged · Complete"/utf8>>, <<"merged_commit">> := Head} = only_item(),
     #{<<"outbox">> := [#{<<"receipt">> := <<"test-cycle-1">>}]} = work(["learning"]),
     #{<<"state">> := <<"retired">>} = work(["retire"]),
+    #{<<"status_label">> := <<"Merged · Retired"/utf8>>, <<"merged_commit">> := Head} = only_item(),
     #{<<"findings">> := []} = work(["status"]).
 
 unambiguous_selection(#{repo := Repo, base := Base} = C) ->

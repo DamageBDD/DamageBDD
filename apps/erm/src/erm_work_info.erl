@@ -154,22 +154,120 @@ enrich_all(#{repo := Repo} = Store, Items) ->
     Context = Store#{trees => Trees, main_path => Main},
     [guidance(Context, I) || I <- Items].
 
-guidance(Store, Item) ->
-    {Hint, Verb, Detail} = try step(Store, Item, maps:get(<<"state">>, Item))
+guidance(#{repo := Repo, main := Main} = Store, #{<<"state">> := State} = Item) ->
+    Evidence = erm_work_git:merge_status(Store, Item),
+    {Hint, Verb, Detail} = try guidance_step(Evidence, Store, Item, State)
         catch _:_ -> {<<"Inspect the worktree before continuing.">>, doctor, <<>>} end,
-    MainOnly = Verb =:= merge orelse (Verb =:= recover andalso maps:get(<<"state">>, Item) =:= <<"integrating">>),
-    {Text, Action, Root} = case {MainOnly, maps:get(main_path, Store)} of
-        {true, undefined} -> {<<"Open a clean main checkout before continuing.">>, doctor, maps:get(repo, Store)};
-        {true, P} -> {Hint, Verb, P};
-        _ -> {Hint, Verb, maps:get(repo, Store)}
+    {Text, Action} = case {Verb, State, maps:get(main_path, Store)} of
+        {recover, <<"integrating">>, P} when P =/= Repo ->
+            {<<"Open the trusted main checkout to recover the interrupted merge.">>, doctor};
+        _ -> {Hint, Verb}
     end,
     Cmd = try
         case Action of
             status -> <<"git -C ", (quote(Detail))/binary, " status --short">>;
-            _ -> command(Store, Root, Action, maps:get(<<"id">>, Item))
+            merge_blocked -> command(Store, Repo, history, maps:get(<<"id">>, Item));
+            _ -> command(Store, Repo, Action, maps:get(<<"id">>, Item))
         end
     catch error:_ -> <<>> end,
-    Item#{<<"hint">> => Text, <<"detail">> => Detail, <<"command">> => Cmd}.
+    {Merge, Commit} = case Evidence of
+        {Result, SHA} -> {Result, SHA};
+        Other -> {Other, null}
+    end,
+    Log = is_binary(Detail) andalso filename:extension(Detail) =:= <<".log">>,
+    Actions = actions(Merge, Action, Item, Main) ++ [log || Log],
+    Item#{<<"hint">> => Text, <<"detail">> => Detail, <<"command">> => Cmd,
+          <<"repository">> => Repo, <<"main_head">> => Main,
+          <<"merge_status">> => atom_to_binary(Merge), <<"merged_commit">> => Commit,
+          <<"status_label">> => status_label(Merge, Action, Item),
+          <<"actions">> => [atom_to_binary(A) || A <- Actions]}.
+
+%% These are observations of the current main ref. They never rewrite the
+%% ledger, mark learning complete or create an integration receipt.
+guidance_step({merged, SHA}, Store, Item, State) ->
+    {Hint, Action, Detail} = case State of
+        <<"queued">> -> {<<"Check history before reconciling the queue.">>, history, <<>>};
+        _ -> step(Store, Item, State)
+    end,
+    {<<"Merged into local main at ", (short(SHA))/binary, ". ", Hint/binary>>, Action, Detail};
+guidance_step({candidate_on_main, SHA}, _, _, _) ->
+    {<<"Candidate ", (short(SHA))/binary, " is already in local main history. "
+       "No matching ERM integration receipt. Inspect history before reconciling.">>, history, <<>>};
+guidance_step(missing, _, _, _) ->
+    {<<"The recorded merge is no longer on local main. Inspect Git history before continuing.">>, history, <<>>};
+guidance_step(unknown, _, _, _) ->
+    {<<"Cannot confirm the recorded commits on local main. Check Git objects and refresh.">>, doctor, <<>>};
+guidance_step(unmerged, Store, Item, State) -> step(Store, Item, State).
+
+short(Sha) -> binary:part(Sha, 0, min(12, byte_size(Sha))).
+
+status_label(merged, _, #{<<"state">> := S}) ->
+    case S of
+        <<"pending_learning">> -> <<"Merged · ECAI learning pending"/utf8>>;
+        <<"pending_deployment">> -> <<"Merged · Deployment pending"/utf8>>;
+        <<"completed">> -> <<"Merged · Complete"/utf8>>;
+        <<"retired">> -> <<"Merged · Retired"/utf8>>;
+        _ -> <<"Merged · Reconcile ledger"/utf8>>
+    end;
+status_label(candidate_on_main, _, _) -> <<"Candidate already on main">>;
+status_label(missing, _, _) -> <<"Recorded merge missing from main">>;
+status_label(unknown, _, _) -> <<"Merge status unknown">>;
+status_label(_, recover, _) -> <<"Recovery needed">>;
+status_label(_, V, #{<<"state">> := <<"queued">>}) when V =:= doctor; V =:= status -> <<"Merge blocked">>;
+status_label(_, V, _) when V =:= doctor; V =:= status -> <<"Checkout needs attention">>;
+status_label(_, export, #{<<"state">> := <<"exported">>}) -> <<"Snapshot missing">>;
+status_label(_, Verb, #{<<"state">> := State} = Item) ->
+    case State of
+        <<"active">> -> <<"Worktree created">>;
+        <<"exported">> -> <<"Awaiting patch">>;
+        <<"received">> -> <<"Patch received">>;
+        <<"repair">> -> <<"Patch needs repair">>;
+        <<"verification_queued">> -> <<"Queued for verification">>;
+        <<"auto_verifying">> -> <<"Verifying">>;
+        <<"review">> when Verb =:= history -> <<"Verification failed">>;
+        <<"review">> -> <<"Ready for review">>;
+        <<"checked">> -> <<"Structural check passed">>;
+        <<"verified">> ->
+            case maps:get(<<"profile">>, Item, null) of
+                <<"compile">> -> <<"Compile passed">>;
+                <<"eunit">> -> <<"EUnit passed">>;
+                _ -> <<"Check verification history">>
+            end;
+        <<"accepted">> -> <<"Accepted on work branch">>;
+        <<"queued">> when Verb =:= merge -> <<"Ready to merge">>;
+        <<"queued">> when Verb =:= history -> <<"Merge verification failed">>;
+        <<"queued">> -> <<"Merge blocked">>;
+        _ -> binary:replace(State, <<"_">>, <<" ">>, [global])
+    end.
+
+%% Allow-list actions independently of copied shell hints. Even a blocked
+%% checkout can show its immutable candidate and ledger history.
+actions(Merge, Verb, #{<<"state">> := State} = Item, Main) ->
+    Review = lists:member(State, [<<"review">>, <<"checked">>, <<"verified">>,
+              <<"verification_queued">>, <<"auto_verifying">>, <<"accepted">>, <<"queued">>]),
+    Preview = maps:get(<<"preview">>, Item, null),
+    Reads = [review || Review] ++ [preview || Review, is_binary(Preview),
+        Preview =/= maps:get(<<"candidate">>, Item, null), maps:get(<<"preview_main">>, Item, null) =:= Main],
+    Writes = case {Merge, Verb} of
+        {_, recover} -> [recover];
+        {merged, learning} when map_get(<<"integration">>, Item) =:= Main -> [learned];
+        {unmerged, V} when V =/= doctor, V =/= status -> transitions(State, V, Item);
+        _ -> []
+    end,
+    Reads ++ Writes ++ [history].
+
+transitions(<<"active">>, export, _) -> [export];
+transitions(<<"exported">>, export, _) -> [export];
+transitions(<<"received">>, _, _) -> [prepare, repair];
+transitions(<<"repair">>, _, _) -> [repair];
+transitions(<<"review">>, _, _) -> [verify, retry, repair];
+transitions(<<"checked">>, _, _) -> [verify, retry, repair];
+transitions(<<"verified">>, _, #{<<"profile">> := P}) when P =:= <<"compile">>; P =:= <<"eunit">> ->
+    [accept, retry, repair];
+transitions(<<"verified">>, _, _) -> [verify, repair];
+transitions(<<"accepted">>, _, _) -> [queue];
+transitions(<<"queued">>, _, _) -> [merge, followup];
+transitions(_, _, _) -> [].
 
 %% Display only. No task title, model text, diagnostic or patch filename can
 %% become an argument. Commands run from the current or explicitly trusted root.
@@ -206,9 +304,12 @@ step(#{trees := Trees} = Store, #{<<"path">> := Path, <<"branch">> := Branch} = 
         _ -> {<<"Check the working directory, mount and branch before recovery.">>, doctor, <<>>}
     end.
 
-next(#{learning := Jobs}, #{<<"id">> := Id}, <<"pending_learning">>) ->
+next(#{learning := Jobs, main := Main}, #{<<"id">> := Id, <<"integration">> := Head}, <<"pending_learning">>) ->
     case lists:any(fun(J) -> maps:get(<<"item">>, J) =:= Id end, Jobs) of
-        true -> {<<"Check ECAI progress. Run learned after the matching main cycle completes.">>, learning, <<>>};
+        true when Main =:= Head ->
+            {<<"ECAI learning is pending. Choose Check learning after the matching cycle finishes.">>, learning, <<>>};
+        true -> {<<"Main has advanced. Record the matching ECAI receipt with learned --receipt. "
+                   "No further merge is needed.">>, learning, <<>>};
         false -> {<<"Recover the missing ECAI learning record.">>, recover, <<>>}
     end;
 next(_, _, <<"pending_deployment">>) ->
@@ -254,7 +355,7 @@ action(#{exports := Exports, inbox := Inbox}, #{<<"token">> := Token, <<"id">> :
         _ -> {<<"Export again. The source archive is missing and earlier replies will expire.">>, export, <<>>}
     end;
 action(_, _, <<"verification_queued">>) ->
-    {<<"Matched snapshot. Waiting for isolated verification.">>, watch, <<>>};
+    {<<"Patch matched. The worker will verify it. Start the worker if verification is inactive.">>, watch, <<>>};
 action(_, #{<<"auto_log">> := Log}, <<"auto_verifying">>) ->
     {<<"Verification in progress. The worktree and main are unchanged.">>, history, Log};
 action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
@@ -262,39 +363,64 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
         File when is_binary(File) -> File;
         _ -> maps:get(<<"auto_log">>,I,<<>>)
     end,
-    {<<"Automatic verification stopped. ", Why/binary>>, history, Log};
+    Reason = string:trim(Why, trailing, ". "),
+    {<<"Automatic verification stopped. ", Reason/binary,
+       ". Inspect the log, then retry verification or request a repair.">>, history, Log};
 action(_, _, <<"received">>) -> {<<"Prepare the patch in an isolated Git index, then review the diff.">>, prepare, <<>>};
 action(_, _, <<"repair">>) -> {<<"Check history for the patch error. Run repair for a corrected export.">>, history, <<>>};
-action(_, _, <<"checked">>) -> {<<"Only the structural check passed. Run the isolated EUnit tests.">>, verify, <<>>};
-action(_, _, <<"verified">>) -> {<<"Review the tested diff. Run accept to advance this branch only.">>, review, <<>>};
-action(_, _, <<"accepted">>) -> {<<"Queue the accepted change for integration.">>, queue, <<>>};
-action(#{events := Events} = Store, #{<<"id">> := Id}, S) when S =:= <<"review">>; S =:= <<"queued">> ->
-    Relevant = [<<"verify_failed">>, <<"passed">>, <<"verification">>, <<"prepared">>, <<"verification_interrupted">>],
+action(_, _, <<"checked">>) -> {<<"Only the structural check passed. Choose Verify EUnit before accepting.">>, verify, <<>>};
+action(#{main := Main}, #{<<"preview_main">> := Old}, <<"verified">>) when is_binary(Old), Old =/= Main ->
+    {<<"Main has moved. Retry checks for a fresh merged preview. Review diff before accepting.">>, retry, <<>>};
+action(_, _, <<"verified">>) -> {<<"Review diff, then accept the candidate on its work branch. Main stays unchanged.">>, review, <<>>};
+action(_, _, <<"accepted">>) -> {<<"Queue for merge to prepare integration with local main.">>, queue, <<>>};
+action(#{events := Events, main := Main} = Store, #{<<"id">> := Id, <<"candidate">> := Candidate}, S)
+  when S =:= <<"review">>; S =:= <<"queued">> ->
+    Relevant = [<<"verify_failed">>, <<"passed">>, <<"verification">>, <<"prepared">>,
+                <<"verification_interrupted">>, <<"merge_blocked">>],
     History = [{Seq, Act, Detail} || #{<<"item">> := I, <<"action">> := Act, <<"seq">> := Seq,
                     <<"detail">> := Detail} <- Events, I =:= Id, lists:member(Act, Relevant)],
     case lists:reverse(lists:keysort(1, History)) of
+        [{_, <<"merge_blocked">>, Details} | _] when S =:= <<"queued">> ->
+            case {integration(Store), json:decode(Details)} of
+                {{_,merge,_}, #{<<"main">> := Main, <<"candidate">> := Candidate, <<"reason">> := Reason}} ->
+                    {<<Reason/binary, " Review the diff. Retry the merge after fixing the problem, "
+                       "or choose Follow-up to start from current main.">>, merge_blocked, <<>>};
+                {Next, _} -> Next
+            end;
         [{_, <<"verify_failed">>, _} | Rest] ->
             Log = case Rest of
                 [{_, <<"verification">>, Raw} | _] -> maps:get(<<"log">>, json:decode(Raw), <<>>);
                 _ -> <<>>
             end,
-            {<<"Verification failed. Inspect the log before retrying or requesting a repair.">>, history, Log};
+            case S of
+                <<"review">> -> {<<"Verification failed. Inspect the log, then verify again or request a repair.">>, history, Log};
+                <<"queued">> ->
+                    case integration(Store) of
+                        {_, merge, _} -> {<<"Merge verification failed. Inspect the log, fix the cause and retry "
+                                           "the merge, or start a follow-up on main.">>, history, Log};
+                        Problem -> Problem
+                    end
+            end;
         _ when S =:= <<"review">> -> {<<"Review the proposed diff, then run verify to test the candidate.">>, review, <<>>};
         _ -> integration(Store)
     end;
 action(_, _, _) -> {<<"Check the work ledger before continuing.">>, doctor, <<>>}.
 
 integration(#{main_path := undefined}) -> {<<"Open a clean main checkout before integration.">>, doctor, <<>>};
+integration(#{main_path := P, repo := Repo}) when P =/= Repo ->
+    {<<"Open the trusted main checkout at ", P/binary, " to merge.">>, doctor, P};
 integration(#{main_path := P, main := Main} = Store) ->
     case checkout(Store, P, <<"main">>, Main, <<"main">>) of
-        ok -> {<<"Run merge from main to verify and integrate this item.">>, merge, P};
+        ok -> {<<"Merge into main runs EUnit on the combined commit before advancing local main. "
+                 "Nothing is pushed.">>, merge, P};
         Problem -> Problem
     end.
 
 reply(Inbox, Archive) ->
     Pending = [B || #{<<"token">> := null, <<"dismissed">> := null, <<"data">> := B} <- Inbox],
     case Pending of
-        [] -> {<<"Share this archive in one ChatGPT session. Save its named patch to Downloads.">>, watch, Archive};
+        [] -> {<<"Open in ERM Chat and send the prompt, or attach the archive in ChatGPT "
+                 "and save its named patch to Downloads.">>, watch, Archive};
         _ ->
             case lists:any(fun unlabelled/1, Pending) of
                 true -> {<<"Check the unlabelled reply in the inbox. Confirm its source before using associate.">>, inbox, Archive};

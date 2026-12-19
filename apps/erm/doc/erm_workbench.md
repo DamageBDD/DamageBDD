@@ -352,6 +352,56 @@ worktrees. It cannot verify the contents of the checkout. If the drive is
 missing or the checkout has been replaced, inspect the location before
 trusting it again. ERM will not silently open a different saved repository.
 
+## From prompt to local merge in the desktop
+
+Open the trusted checkout that has `main` checked out. The work list shows
+the latest status beside each title. Select an item to see its next step,
+available actions and any blocker. Hover over a button for details.
+
+1. Enter the prompt and scope, then choose **New ChatGPT session**.
+   For an existing worktree, select it and choose **Create snapshot**.
+2. Choose **Open in ERM Chat**, review the prompt and send it. Alternatively,
+   use **Copy ChatGPT prompt** and **Copy archive path** to share the snapshot
+   yourself. Save the named patch in Downloads. The ERM worker matches it to
+   the export and queues checks. If inactive, choose **Start worker** to enable
+   verification for this repository. For a manually imported reply marked
+   **Patch received**, choose **Prepare patch**.
+3. Choose **Review diff** to inspect the stored candidate. If available,
+   **Merged preview** shows the combined changes against the recorded main.
+   Large diffs have page controls. **Verify EUnit** runs the full candidate
+   suite. **Retry checks** queues the worker again, including a fresh preview
+   when main has moved. A structural check alone leaves **Accept** hidden.
+4. After compile or EUnit succeeds, open **Review diff** for the current
+   candidate. Choose **Accept** to advance only its work branch. Choose
+   **Queue for merge** to make it available for manual integration.
+5. Choose **Merge into main**. Check the task, candidate ID and main ID,
+   then choose **Confirm merge**. ERM tests the combined commit with EUnit,
+   checks both clean checkouts again and fast-forwards local main. Nothing
+   is pushed. **Cancel** leaves both branches unchanged.
+
+The desktop uses the saved repository and stable item ID. If the candidate,
+item or main changes, review the refreshed selection before trying again.
+Actions refresh the selected item even when automatic display updates are
+paused. Closing a window does not cancel a running Git transaction.
+
+| Status | Next step |
+| --- | --- |
+| Verification failed | Choose **View log**. Fix missing build inputs and retry, or revise the candidate in ERM Chat. **Repair** creates a replacement snapshot and expires earlier replies after confirmation. |
+| Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. For a conflict, inspect **History** and **Review diff**. **Follow-up** creates a new snapshot on current main after confirmation and keeps the old branch. |
+| Merge verification failed | Inspect **View log**. Once the cause is fixed, retry **Merge into main** and confirm again. |
+| Recovery needed | Choose **Recover** to check Git against the interrupted transaction. |
+| Merged · ECAI learning pending | No further merge is needed. **Check learning** records a matching completed ECAI cycle while this commit is still the main tip. If main has moved, use the receipt workflow. |
+| Merged · Deployment pending | The change is on main. Record deployment evidence separately for the security item. |
+| Candidate already on main | The exact candidate is reachable from main without a matching ERM merge record. Check the history. ERM suppresses another merge and leaves the ledger intact. |
+| Recorded merge missing from main or merge status unknown | Inspect the local references and objects. ERM cannot confirm the recorded integration. |
+
+The merged label is based on Git ancestry of the recorded integration and its
+candidate parent. Later commits, including reverts, preserve this historical
+fact. Squashes and cherry-picks can have different commit IDs. A matching
+title or similar diff alone cannot confirm that a candidate landed.
+The JSON status includes `status_label`, `merge_status`, `merged_commit`,
+`main_head` and `actions` alongside the original ledger `state`.
+
 ## Get the next step
 
 Select a work item to see **Next step**, the applicable archive or log path
