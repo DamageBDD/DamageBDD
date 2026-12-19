@@ -1,0 +1,573 @@
+%% Real native requests, Git objects, exported archives and downloaded files.
+%% No network, GTK, assistant or successful sandbox build is needed.
+-module(erm_work_auto_tests).
+-include_lib("eunit/include/eunit.hrl").
+-import(erm_work_git, [git/2, oid/2]).
+-export([init/1]).
+-define(EXAMPLE, <<"apps/erm/example">>).
+
+automation_test_() ->
+    [{Label,{timeout,30,fun() -> fixture(Test) end}} || {Label,Test} <- [
+        {"parallel sessions with the same title and base", fun parallel/1},
+        {"stale or contradictory routing evidence", fun invalid/1},
+        {"concatenated downloads cannot route to the first session", fun concatenated/1},
+        {"token filename fallback and unrelated downloads", fun by_name/1},
+        {"competing replacements require explicit review", fun competing/1},
+        {"identical bytes tagged for different sessions", fun ambiguous_filename/1},
+        {"competing downloads across background batches", fun split_polls/1},
+        {"main drift uses ECAI before verification can pass", fun drift/1},
+        {"a bad reply cannot block an independent session", fun isolated/1},
+        {"offline verification failure leaves the task in review", fun offline/1},
+        {"background polls settle then dispatch a worker", fun polling/1},
+        {"watch reports failed checks with logs once", fun failure_report/1},
+        {"watch keeps both outcomes across retries between polls", fun report_retry/1},
+        {"interrupted automatic verification reruns from durable candidate", fun interrupted/1},
+        {"observer cannot start or mutate a worker", fun observer/1},
+        {"trusted repos start inside ERM and stop persistently", fun embedded/1},
+        {"independent repo queues, deduplicated linked trees", fun multiple/1},
+        {"supervised scanner restarts independently of its job", fun supervised/1},
+        {"hard exit in a live VM releases its verifier lease", fun killed_owner/1},
+        {"forgetting a checkout revokes automatic intake", fun forgotten/1}
+    ]].
+
+%% Manual ticks in the routing tests use an empty job supervisor. The
+%% lifecycle cases below run the production supervisor and discovery loop.
+init(jobs) -> {ok,{#{strategy=>one_for_one},[]}}.
+
+tick(Repo,Cursor,Profile) ->
+    Service = #{repo=>Repo,profile=>Profile,supervisor=>whereis(erm_test_jobs),owner=>fixture},
+    erm_work_auto:service_tick(Service,Cursor,false).
+
+fixture(Test) ->
+    Root = <<"/tmp/erm automatic ",(erm_work_os:key())/binary>>,
+    Repo = filename:join(Root, <<"main checkout">>),
+    Inbox = filename:join(Root, <<"incoming downloads">>),
+    Env = [{"HOME",Root}, {"XDG_STATE_HOME",filename:join(Root,<<"state">>)},
+           {"XDG_CONFIG_HOME",filename:join(Root,<<"config">>)},
+           {"ERM_WORK_ECAI",filename:join(Root,<<"missing-snapshot">>)},
+           {"ERM_WORK_MODEL",false}, {"ERM_WORK_DOWNLOADS",Inbox},
+           {"ERM_WORK_POLL_MS","200"}, {"ERM_WORK_SCAN_LIMIT",false}, {"ERM_WORK_SCAN_MIB",false},
+           {"ERM_WORK_DEPS",filename:join(Root,<<"missing-deps">>)}],
+    Old = [{K,os:getenv(K)} || {K,_} <- Env],
+    ok = erm_work_os:mkdir(Root),
+    {ok,Jobs} = supervisor:start_link({local,erm_test_jobs},?MODULE,jobs),
+    unlink(Jobs),
+    try
+        lists:foreach(fun env/1,Env),
+        ok = file:make_dir(Repo),
+        ok = file:make_dir(Inbox),
+        git(Repo,["init","-qb","main"]),
+        git(Repo,["config","user.name","Workbench fixture"]),
+        git(Repo,["config","user.email","fixture@example.invalid"]),
+        git(Repo,["config","commit.gpgsign","false"]),
+        lists:foreach(fun(Path) ->
+            Absolute = filename:join(Repo,Path),
+            ok = filelib:ensure_dir(Absolute),
+            ok = file:write_file(Absolute,<<"before\n">>)
+        end,[?EXAMPLE,<<"apps/damage/example">>]),
+        git(Repo,["add","apps"]),
+        git(Repo,["commit","-qm","base"]),
+        Head = oid(Repo,<<"HEAD">>),
+        {ok,#{<<"trusted">> := Repo}} = erm_work:request(["trust",Repo]),
+        Expected = case Test(Repo) of {advanced,NewHead} -> NewHead; _ -> Head end,
+        ?assertEqual(Expected,oid(Repo,<<"HEAD">>)),
+        ?assertEqual(<<>>,git(Repo,["status","--porcelain"]))
+    after
+        gen_server:stop(Jobs),
+        lists:foreach(fun env/1,Old),
+        ok = file:del_dir_r(Root)
+    end.
+
+env({K,false}) -> os:unsetenv(K);
+env({K,V}) -> os:putenv(K,unicode:characters_to_list(V)).
+
+request(Repo,Args) -> erm_work:request(["--repo",Repo|Args]).
+
+run(Repo,Args) ->
+    {ok,Result} = request(Repo,Args),
+    _ = json:encode(Result),
+    Result.
+
+session(Repo,Title) ->
+    #{<<"state">> := <<"exported">>, <<"token">> := Token, <<"base">> := Head,
+      <<"archive">> := File} = Item = run(Repo,["session",Title,"--app","erm"]),
+    {ok,Rows} = erl_tar:extract(File,[memory,compressed]),
+    M = maps:from_list(Rows),
+    ItemId = id(Item),
+    Name = name(Item),
+    ?assertMatch(#{<<"token">> := Token, <<"base">> := Head, <<"scope">> := <<"apps/erm">>,
+                   <<"item">> := ItemId, <<"reply">> := Name, <<"target">> := <<"main">>},
+                 json:decode(maps:get("ERM-WORKITEM.json",M))),
+    ?assertNotEqual(nomatch,binary:match(maps:get("REQUEST.md",M),Token)),
+    ?assertNotEqual(nomatch,binary:match(maps:get("REQUEST.md",M),Name)),
+    ?assertEqual(<<"before\n">>,maps:get("apps/erm/example",M)),
+    ?assertNot(maps:is_key("apps/damage/example",M)),
+    Item.
+
+id(#{<<"id">> := Id}) -> Id.
+name(#{<<"token">> := T}) -> <<"erm-",T/binary,".patch">>.
+
+headers(#{<<"token">> := T, <<"base">> := B}) ->
+    <<"X-ERM-Export: ",T/binary,"\nX-ERM-Base: ",B/binary,"\n\n">>.
+
+diff(Path,Value) ->
+    iolist_to_binary(["diff --git a/",Path," b/",Path,"\n--- a/",Path,"\n+++ b/",Path,
+                      "\n@@ -1 +1 @@\n-before\n+",Value,"\n"]).
+
+reply(Item, Value) -> iolist_to_binary([headers(Item),diff(?EXAMPLE,Value)]).
+
+download(Name,Bytes) ->
+    Path = filename:join(erm_work_watch:directory(),Name),
+    ok = file:write_file(Path,Bytes,[exclusive]),
+    Path.
+
+item(Repo,Item) ->
+    #{<<"items">> := Items} = run(Repo,["status"]),
+    [Match] = [I || I <- Items, id(I) =:= id(Item)],
+    Match.
+
+state(Repo,Item) -> maps:get(<<"state">>,item(Repo,Item)).
+history(Repo,Item) -> maps:get(<<"events">>,run(Repo,["history",id(Item)])).
+inbox(Repo) -> maps:get(<<"inbox">>,run(Repo,["inbox"])).
+check(Repo) -> erm_work_auto:once(Repo,<<"check">>).
+
+untouched(#{<<"path">> := Path, <<"base">> := Base}) ->
+    ?assertEqual(Base,oid(Path,<<"HEAD">>)),
+    ?assertEqual(<<>>,git(Path,["status","--porcelain"])),
+    ?assertEqual({ok,<<"before\n">>},file:read_file(filename:join(Path,?EXAMPLE))).
+
+parallel(Repo) ->
+    A = session(Repo,"fix the same panel"),
+    B = session(Repo,"fix the same panel"),
+    ?assertEqual(maps:get(<<"base">>,A),maps:get(<<"base">>,B)),
+    [?assertNotEqual(maps:get(K,A),maps:get(K,B)) ||
+        K <- [<<"token">>,<<"branch">>,<<"path">>,<<"id">>,<<"archive">>]],
+    %% One reply arrives twice under unrelated browser filenames.
+    ABin = reply(A,<<"alpha">>),
+    BBin = reply(B,<<"beta">>),
+    First = download(<<"a.patch">>,BBin),
+    Copy = download(<<"a (1).patch">>,BBin),
+    Last = download(<<"z.diff">>,ABin),
+    run(Repo,["scan"]),
+    lists:foreach(fun({I,Bytes}) ->
+        Row = item(Repo,I),
+        ?assertEqual(<<"verification_queued">>,maps:get(<<"state">>,Row)),
+        ?assertEqual(erm_work_os:digest(Bytes),maps:get(<<"patch">>,Row)),
+        ?assertMatch({error,_},request(Repo,["accept",id(I)])),
+        untouched(I)
+    end,[{A,ABin},{B,BBin}]),
+    ?assertEqual([],inbox(Repo)),
+    %% A new invocation must consume the durable queue without its downloads.
+    [ok = file:delete(P) || P <- [First,Copy,Last]],
+    check(Repo),
+    lists:foreach(fun({I,Expected,Other}) ->
+        ?assertEqual(<<"checked">>,state(Repo,I)),
+        #{<<"diff">> := Diff} = run(Repo,["review",id(I)]),
+        ?assertNotEqual(nomatch,binary:match(Diff,Expected)),
+        ?assertEqual(nomatch,binary:match(Diff,Other)),
+        untouched(I)
+    end,[{A,<<"+alpha">>,<<"+beta">>},{B,<<"+beta">>,<<"+alpha">>}]),
+    Before = [history(Repo,I) || I <- [A,B]],
+    download(<<"another name.patch">>,ABin),
+    check(Repo),
+    ?assertEqual(Before,[history(Repo,I) || I <- [A,B]]),
+    ?assertEqual([],inbox(Repo)).
+
+invalid(Repo) ->
+    Old = session(Repo,"first request"),
+    A = run(Repo,["export",id(Old)]),
+    B = session(Repo,"different request"),
+    TA = maps:get(<<"token">>,A),
+    Wrong = A#{<<"base">> := binary:copy(<<"0">>,40)},
+    Malformed = iolist_to_binary(["X-ERM-Export: ", TA, "\n",reply(A,<<"duplicate">>)]),
+    Files = [{<<"expired.patch">>,reply(Old,<<"stale">>)},
+             {<<"base.patch">>,reply(Wrong,<<"wrong">>)},
+             {<<"malformed.patch">>,Malformed},
+             {name(B),reply(A,<<"contradiction">>)}],
+    [download(N,Data) || {N,Data} <- Files],
+    run(Repo,["scan"]),
+    ?assertEqual([<<"exported">>,<<"exported">>],[state(Repo,I) || I <- [A,B]]),
+    ?assertEqual(lists:sort([erm_work_os:digest(D) || {_,D} <- Files]),
+                 lists:sort([maps:get(<<"digest">>,P) || P <- inbox(Repo)])),
+    [untouched(I) || I <- [A,B]].
+
+concatenated(Repo) ->
+    A = session(Repo,"first"),
+    B = session(Repo,"second"),
+    Extra = [headers(B),diff(<<"apps/erm/second">>,<<"another change">>)],
+    download(<<"combined.patch">>,[reply(A,<<"first change">>),Extra]),
+    download(name(B),[diff(?EXAMPLE,<<"name only">>),headers(A)]),
+    run(Repo,["scan"]),
+    ?assertEqual(2,length(inbox(Repo))),
+    ?assertEqual([<<"exported">>,<<"exported">>],[state(Repo,I) || I <- [A,B]]),
+    %% Legitimate source text within a diff is never a control header.
+    download(<<"valid.patch">>,reply(A,<<"X-ERM-Export: an example">>)),
+    run(Repo,["scan"]),
+    ?assertEqual(<<"verification_queued">>,state(Repo,A)),
+    untouched(A), untouched(B).
+
+by_name(Repo) ->
+    A = session(Repo,"A"),
+    B = session(Repo,"B"),
+    download(<<"unrelated.patch">>,diff(?EXAMPLE,<<"do not associate">>)),
+    download(<<"incomplete.patch.part">>,reply(B,<<"not complete">>)),
+    download(name(A),diff(?EXAMPLE,<<"exact token">>)),
+    check(Repo),
+    ?assertEqual(<<"checked">>,state(Repo,A)),
+    ?assertEqual(<<"exported">>,state(Repo,B)),
+    ?assertEqual([],inbox(Repo)),
+    untouched(A), untouched(B).
+
+competing(Repo) ->
+    os:putenv("ERM_WORK_SCAN_LIMIT","1"),
+    A = session(Repo,"needs one review"),
+    [download(Name,reply(A,Value)) || {Name,Value} <- [
+        {<<"first.patch">>,<<"first replacement">>},
+        {<<"second.patch">>,<<"second replacement">>}]],
+    run(Repo,["scan"]),
+    ?assertEqual(<<"exported">>,state(Repo,A)),
+    ?assertEqual(2,length(inbox(Repo))),
+    untouched(A).
+
+ambiguous_filename(Repo) ->
+    os:putenv("ERM_WORK_SCAN_LIMIT","1"),
+    A = session(Repo,"first token"),
+    B = session(Repo,"second token"),
+    Data = diff(?EXAMPLE,<<"same unlabelled bytes">>),
+    [download(name(I),Data) || I <- [A,B]],
+    run(Repo,["scan"]),
+    ?assertEqual([<<"exported">>,<<"exported">>],[state(Repo,I) || I <- [A,B]]),
+    [#{<<"digest">> := Held}] = inbox(Repo),
+    ?assertEqual(erm_work_os:digest(Data),Held),
+    untouched(A), untouched(B).
+
+split_polls(Repo) ->
+    os:putenv("ERM_WORK_SCAN_LIMIT","1"),
+    A = session(Repo,"two replies"),
+    B = session(Repo,"duplicate"),
+    C = session(Repo,"different label"),
+    [download(name(I),diff(?EXAMPLE,<<"duplicate bytes">>)) || I <- [B,C]],
+    download(<<"first.diff">>,reply(A,<<"one">>)),
+    download(<<"second.patch">>,reply(A,<<"two">>)),
+    lists:foldl(fun(_,S) ->
+        {#{<<"verification">>:=[]},Next} = tick(Repo,S,<<"check">>),
+        Next
+    end,#{},lists:seq(1,12)),
+    ?assertEqual(3,length(inbox(Repo))),
+    [?assertEqual(<<"exported">>,state(Repo,I)) || I <- [A,B,C]].
+
+isolated(Repo) ->
+    A = session(Repo,"limited scope"),
+    B = session(Repo,"independent"),
+    download(name(A),[headers(A),diff(<<"apps/damage/example">>,<<"out of scope">>)]),
+    download(name(B),reply(B,<<"right scope">>)),
+    check(Repo),
+    ?assertEqual(<<"checked">>,state(Repo,B)),
+    ?assert(lists:member(state(Repo,A),[<<"exported">>,<<"repair">>])),
+    ?assertEqual(null,maps:get(<<"candidate">>,item(Repo,A))),
+    untouched(A), untouched(B).
+
+offline(Repo) ->
+    A = session(Repo,"unavailable dependencies"),
+    download(name(A),reply(A,<<"needs tests">>)),
+    %% The fixture deliberately points ERM_WORK_DEPS at a missing path.
+    erm_work_auto:once(Repo,<<"eunit">>),
+    ?assertMatch(#{<<"state">> := <<"review">>, <<"profile">> := null},item(Repo,A)),
+    ?assertMatch({error,_},request(Repo,["accept",id(A)])),
+    #{<<"state">>:=<<"verification_queued">>} = run(Repo,["retry",id(A)]),
+    check(Repo),
+    ?assertEqual(<<"checked">>,state(Repo,A)),
+    untouched(A).
+
+watch_notifications_test() ->
+    Item = #{<<"id">>=><<"wallet">>,<<"candidate">>=><<"same">>,<<"verification_order">>=>45,
+             <<"state">>=><<"auto_verifying">>,<<"auto_job">>=><<"first">>,
+             <<"auto_log">>=><<"/private/first.log">>},
+    Queue = fun(I) -> erm_work_auto:queue(#{items=>[I]}) end,
+    [Entry] = Q = Queue(Item),
+    ?assertEqual(Item,Entry),
+    Report = #{<<"verification">>=>Q,<<"replies">>=>[],<<"results">>=>[],<<"changed">>=>true},
+    Prev = #{queue=>Q},
+    ?assert(erm_work_auto:announce(Report,#{})),
+    ?assertNot(erm_work_auto:announce(Report,Prev)),
+    ?assert(erm_work_auto:announce(Report#{<<"replies">>:=[#{<<"status">>=><<"held">>}]},Prev)),
+    ?assert(erm_work_auto:announce(Report#{<<"results">>:=[#{<<"state">>=><<"review">>}]},Prev)),
+    New = Queue(Item#{<<"auto_job">>:= <<"second">>,<<"auto_log">>:= <<"/private/second.log">>}),
+    ?assert(erm_work_auto:announce(Report#{<<"verification">>:=New},Prev)),
+    ?assert(erm_work_auto:announce(Report#{<<"verification">>:=[]},Prev)),
+    [Waiting] = Queue(Item#{<<"state">>:= <<"verification_queued">>}),
+    ?assertNot(maps:is_key(<<"auto_job">>,Waiting)),
+    ?assertNot(maps:is_key(<<"auto_log">>,Waiting)).
+
+polling(Repo) ->
+    A = session(Repo,"background watch"),
+    Path = download(name(A),reply(A,<<"arrived">>)),
+    {#{<<"replies">> := []},Seen} = tick(Repo,#{},<<"check">>),
+    ?assertEqual(<<"exported">>,state(Repo,A)),
+    {#{<<"changed">> := true},#{worker := Pid} = Running} =
+        tick(Repo,Seen,<<"check">>),
+    Ref = monitor(process,Pid),
+    receive {'DOWN',Ref,process,Pid,_} -> ok after 10000 -> error(verifier_timeout) end,
+    {#{<<"changed">> := true, <<"verification">> := [],<<"results">>:=[Result],
+       <<"message">>:= <<"Structural check passed",_/binary>>},Done} =
+        tick(Repo,Running,<<"check">>),
+    ?assertEqual(id(A),id(Result)),
+    ?assertMatch(#{<<"state">>:= <<"checked">>,<<"profile">>:= <<"check">>,
+                   <<"auto_profile">>:= <<"check">>,<<"auto_error">>:=null},Result),
+    ?assert(filelib:is_regular(maps:get(<<"log">>,Result))),
+    {#{<<"changed">>:=false,<<"results">>:=[]},_} = tick(Repo,Done,<<"check">>),
+    ?assertEqual(<<"checked">>,state(Repo,A)),
+    ?assertEqual({ok,reply(A,<<"arrived">>)},file:read_file(Path)),
+    untouched(A).
+
+failure_report(Repo) ->
+    A = session(Repo,"report the failure"),
+    download(name(A),reply(A,<<"arrived">>)),
+    {_,Seen} = tick(Repo,#{},<<"eunit">>),
+    {#{<<"verification">>:=[#{<<"candidate">>:=Candidate}]},#{worker:=Pid}=Running} =
+        tick(Repo,Seen,<<"eunit">>),
+    Ref = monitor(process,Pid),
+    receive {'DOWN',Ref,process,Pid,_} -> ok after 10000 -> error(verifier_timeout) end,
+    {#{<<"changed">>:=true,<<"verification">>:=[],<<"results">>:=[R],
+       <<"message">>:= <<"Verification failed",_/binary>>}=Report,Done} =
+        tick(Repo,Running,<<"eunit">>),
+    _ = json:encode(Report),
+    ?assertEqual(id(A),id(R)),
+    #{<<"state">>:= <<"review">>,<<"profile">>:=null,<<"candidate">>:=Candidate,
+      <<"auto_profile">>:= <<"eunit">>,<<"auto_error">>:=Error,<<"log">>:=Log,
+      <<"preview_log">>:=null} = R,
+    ?assert(is_binary(Error) andalso Error=/= <<>>),
+    ?assert(filelib:is_regular(Log)),
+    {#{<<"results">>:=[],<<"changed">>:=false},_} = tick(Repo,Done,<<"eunit">>),
+    %% Starting a new watcher must not replay historical results.
+    {#{<<"results">>:=[]},_} = tick(Repo,#{},<<"eunit">>),
+    untouched(A).
+
+report_retry(Repo) ->
+    A = session(Repo,"retry before the next poll"),
+    {_,Seen} = tick(Repo,#{},<<"check">>),
+    Path = download(name(A),reply(A,<<"two runs">>)),
+    #{<<"results">>:=[Failed]} = erm_work_auto:once(Repo,<<"eunit">>),
+    ?assertEqual(<<"review">>,maps:get(<<"state">>,Failed)),
+    ok = file:delete(Path),
+    run(Repo,["retry",id(A)]),
+    #{<<"results">>:=[Passed]} = check(Repo),
+    ?assertNotEqual(maps:get(<<"log">>,Failed),maps:get(<<"log">>,Passed)),
+    {#{<<"results">>:=[Failed,Passed],<<"verification">>:=[],<<"changed">>:=true},Done} =
+        tick(Repo,Seen,<<"check">>),
+    run(Repo,["rename",id(A),"--title","nothing new to report"]),
+    {#{<<"results">>:=[],<<"message">>:= <<"Watching Downloads">>},_} =
+        tick(Repo,Done,<<"check">>),
+    untouched(A).
+
+interrupted(Repo) ->
+    A = session(Repo,"resume after interruption"),
+    P = download(name(A),reply(A,<<"resumable">>)),
+    run(Repo,["scan"]),
+    ok = file:delete(P),
+    %% A persisted claim without a live verifier lease models a dead VM.
+    Stale = erm_work_os:key(),
+    erm_work_store:with(Repo,true,fun(Store) ->
+        Queued = erm_work_store:resolve(Store,id(A)),
+        erm_work_store:change(Store,Queued,<<"auto_start">>,
+            #{<<"state">> => <<"auto_verifying">>, <<"auto_job">> => Stale,
+              <<"auto_profile">> => <<"eunit">>})
+    end),
+    check(Repo),
+    ?assertMatch(#{<<"state">> := <<"checked">>, <<"profile">> := <<"check">>,
+                   <<"auto_job">> := null},item(Repo,A)),
+    Actions = [Action || #{<<"action">> := Action} <- history(Repo,A)],
+    ?assert(lists:member(<<"verification_interrupted">>,Actions)),
+    ?assertEqual(2,length([ok || <<"auto_start">> <- Actions])),
+    untouched(A).
+
+forgotten(Repo) ->
+    A = session(Repo,"revoked checkout"),
+    P = download(name(A),reply(A,<<"wrong checkout">>)),
+    {ok,_} = erm_work:request(["forget",Repo]),
+    ?assertMatch({error,_},request(Repo,["scan"])),
+    ?assertMatch({error,_},request(Repo,["watch","--once"])),
+    ?assertEqual({ok,reply(A,<<"wrong checkout">>)},file:read_file(P)),
+    {ok,_} = erm_work:request(["trust",Repo]),
+    ?assertEqual(<<"exported">>,state(Repo,A)),
+    untouched(A).
+
+drift(Repo) ->
+    Name = <<"apps/erm/dashboard.erl">>,
+    Path = filename:join(Repo,Name),
+    Base = <<"-module(dashboard).\n-export([tab/1]).\ntab(home) -> home;\ntab(_) -> none.\n">>,
+    ok = file:write_file(Path,Base),
+    git(Repo,["add",Name]),
+    git(Repo,["commit","-qm","base dashboard"]),
+    A = session(Repo,"add wallet"),
+    B = session(Repo,"collide with billing"),
+    Line = <<"tab(billing) -> invoices;\n">>,
+    Main = binary:replace(Base, <<"tab(_)">>, <<Line/binary,"tab(_)">>),
+    ok = file:write_file(Path,Main),
+    git(Repo,["commit","-qam","parallel billing"]),
+    Upstream = oid(Repo,<<"HEAD">>),
+    Reply = fun(I,Added) ->
+        download(name(I),[headers(I),"diff --git a/",Name," b/",Name,"\n--- a/",Name,
+            "\n+++ b/",Name,"\n@@ -3,2 +3,3 @@\n tab(home) -> home;\n+",
+            Added,"\n tab(_) -> none.\n"])
+    end,
+    Reply(A,"tab(wallet) -> wallet;"),
+    Reply(B,"tab(billing) -> payments;"),
+    check(Repo),
+    #{<<"state">>:=<<"checked">>,<<"preview">>:=Preview,<<"preview_main">>:=Upstream,
+      <<"candidate">>:=Candidate} = item(Repo,A),
+    ?assertEqual(Upstream,oid(Repo,<<Preview/binary,"^1">>)),
+    ?assertEqual(Candidate,oid(Repo,<<Preview/binary,"^2">>)),
+    #{<<"review_commit">>:=Preview,<<"diff">>:=Diff} = run(Repo,["review",id(A),"--preview"]),
+    ?assertNotEqual(nomatch,binary:match(Diff,<<"+tab(wallet)">>)),
+    ?assertEqual(nomatch,binary:match(Diff,<<"+tab(billing)">>)),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"auto_error">>:=<<"Cannot merge",_/binary>>,
+                   <<"profile">>:=null},item(Repo,B)),
+    ?assertMatch({error,_},request(Repo,["accept",id(B)])),
+    ?assertEqual({ok,Main},file:read_file(Path)),
+    untouched(A), untouched(B),
+    ok = file:write_file(filename:join(Repo,?EXAMPLE),<<"changed after preview\n">>),
+    git(Repo,["commit","-qam","main advances once more"]),
+    ?assertMatch({error,_},request(Repo,["review",id(A),"--preview"])),
+    {advanced,oid(Repo,<<"HEAD">>)}.
+
+until_ready(F) -> until_ready(F,200).
+until_ready(_,0) -> error(worker_timeout);
+until_ready(F,N) ->
+    case F() of
+        false -> timer:sleep(30),until_ready(F,N-1);
+        V -> V
+    end.
+
+observer(Repo) ->
+    Home = erm_work_worker:home(Repo),
+    A = session(Repo,"read-only"),
+    download(name(A),reply(A,<<"must stay pending">>)),
+    {ok,Files} = file:list_dir(Home),
+    Before = history(Repo,A),
+    ?assertMatch({error,_},request(Repo,["watch"])),
+    ?assertMatch({error,_},request(Repo,["watch","--once","--profile","check"])),
+    {_,_} = erm_work_auto:observe(Repo,#{}),
+    ?assertEqual(<<"exported">>,state(Repo,A)),
+    ?assertEqual(Before,history(Repo,A)),
+    ?assertEqual(lists:sort(Files),lists:sort(element(2,file:list_dir(Home)))),
+    ?assertNot(erm_work_worker:owns_queue(Home)).
+
+with_node(F) ->
+    Prev = application:get_env(erm,work_verification),
+    application:set_env(erm,work_verification,#{profile=>check}),
+    try
+        {ok,Node} = erm_work_sup:start_link(),
+        unlink(Node),
+        try F() after gen_server:stop(Node) end
+    after
+        case Prev of
+            undefined -> application:unset_env(erm,work_verification);
+            {ok,V} -> application:set_env(erm,work_verification,V)
+        end
+    end.
+
+ready(Repo) ->
+    until_ready(fun() ->
+        case request(Repo,["watch","--once"]) of
+            {ok,#{<<"host">>:= <<"erm_sup">>,<<"state">>:= <<"running">>}=S} -> S;
+            _ -> false
+        end
+    end).
+
+embedded(Repo) ->
+    Home = erm_work_worker:home(Repo),
+    A = session(Repo,"intake on startup"),
+    W = fun(Args) -> run(Repo,["worker"|Args]) end,
+    ?assertMatch(#{<<"state">>:= <<"stopped">>},W(["status"])),
+    ?assertMatch({error,_},request(Repo,["worker","status","--profile","check"])),
+    download(name(A),reply(A,<<"nobody attached">>)),
+    with_node(fun() ->
+        until_ready(fun() -> state(Repo,A) =:= <<"checked">> end),
+        Pid = list_to_integer(os:getpid()),
+        #{<<"pid">>:=Pid,<<"observer">>:=true,<<"profile">>:= <<"check">>}=Snapshot = ready(Repo),
+        ?assertNot(maps:is_key(<<"instance">>,Snapshot)),
+        ?assertNot(maps:is_key(<<"frames">>,Snapshot)),
+        ?assertMatch(#{<<"pid">>:=Pid},W(["start"])),
+        ?assertMatch({error,_},request(Repo,["worker","start","--profile","eunit"])),
+        ?assertMatch({error,_},request(Repo,["watch","--once","--profile","eunit"])),
+        until_ready(fun() ->
+            case W(["status"]) of
+                #{<<"last_results">>:=[#{<<"state">>:= <<"checked">>,<<"id">>:=Id}]} -> Id =:= id(A);
+                _ -> false
+            end
+        end),
+        ?assertEqual(1,length([ok || #{<<"action">>:= <<"auto_start">>} <- history(Repo,A)])),
+        untouched(A),
+        W(["stop"]),
+        until_ready(fun() -> not erm_work_worker:owns_queue(Home) end)
+    end),
+    with_node(fun() ->
+        timer:sleep(1150),
+        ?assertMatch(#{<<"state">>:= <<"stopped">>},W(["status"])),
+        ?assertMatch({error,_},request(Repo,["watch","--once"])),
+        ?assertMatch(#{<<"profile">>:= <<"compile">>},W(["start","--profile","compile"])),
+        {ok,_} = erm_work:request(["forget",Repo]),
+        until_ready(fun() -> not erm_work_worker:owns_queue(Home) end),
+        ?assertMatch({error,_},request(Repo,["worker","start"]))
+    end),
+    {ok,_} = erm_work:request(["trust",Repo]).
+
+multiple(Repo) ->
+    Other = filename:join(filename:dirname(Repo),<<"other checkout">>),
+    git(Repo,["clone","-q",Repo,Other]),
+    git(Other,["config","user.name","Fixture"]),
+    git(Other,["config","user.email","fixture@example.invalid"]),
+    A = session(Repo,"first"),
+    with_node(fun() ->
+        ready(Repo),
+        {ok,_} = erm_work:request(["trust",Other]),
+        Linked = maps:get(<<"path">>,A),
+        {ok,_} = erm_work:request(["trust",Linked]),
+        B = session(Other,"second"),
+        download(name(A),reply(A,<<"one">>)),
+        download(name(B),reply(B,<<"two">>)),
+        ready(Other),
+        ready(Linked),
+        until_ready(fun() -> state(Repo,A) =:= <<"checked">> andalso state(Other,B) =:= <<"checked">> end),
+        ?assertEqual(2,length([P || {{repository,_},P,_,_} <- supervisor:which_children(erm_work_sup)])),
+        ?assertEqual(1,length([ok || #{<<"action">>:= <<"auto_start">>} <- history(Repo,A)])),
+        ?assertEqual(1,length([ok || #{<<"action">>:= <<"auto_start">>} <- history(Other,B)]))
+    end).
+
+supervised(Repo) ->
+    A = session(Repo,"supervised intake"),
+    Home = erm_work_worker:home(Repo),
+    download(name(A),reply(A,<<"restart scanner">>)),
+    run(Repo,["scan"]),
+    with_node(fun() ->
+        erm_work_os:lock(filename:join(Home,<<"verify-queue.lock">>),fun() ->
+            ready(Repo),
+            [Sup] = [P || {{repository,H},P,supervisor,_} <- supervisor:which_children(erm_work_sup),H=:=Home],
+            {ok,Owner} = erm_work_worker:owner(Home),
+            ?assert(erm_work_worker:can_claim(Home,Owner)),
+            ?assertNot(erm_work_worker:can_claim(Home,<<Owner/binary,"0">>)),
+            until_ready(fun() -> is_pid(erm_work_service:active(Sup)) end),
+            Job = erm_work_service:active(Sup),
+            Scanner = fun() ->
+                {poller,Poll,_,_} = lists:keyfind(poller,1,supervisor:which_children(Sup)),
+                Poll
+            end,
+            First = Scanner(),
+            exit(First,kill),
+            until_ready(fun() -> P = Scanner(),is_pid(P) andalso P =/= First end),
+            ?assertEqual(Job,erm_work_service:active(Sup))
+        end),
+        until_ready(fun() -> state(Repo,A) =:= <<"checked">> end),
+        ?assertEqual(1,length([ok || #{<<"action">>:= <<"auto_start">>} <- history(Repo,A)]))
+    end).
+
+killed_owner(Repo) ->
+    Lock = filename:join(erm_work_worker:home(Repo),<<"verify-queue.lock">>),
+    Parent = self(),
+    Pid = spawn(fun() ->
+        erm_work_os:lock(Lock,fun() -> Parent ! locked,receive done -> ok end end)
+    end),
+    receive locked -> ok after 2000 -> error(missing_lock) end,
+    exit(Pid,kill),
+    ?assertEqual(recovered,erm_work_os:lock(Lock,fun() -> recovered end)).

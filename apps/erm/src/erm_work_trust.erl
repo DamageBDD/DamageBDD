@@ -2,7 +2,7 @@
 %% identities first, including the .git indirection used by linked worktrees.
 -module(erm_work_trust).
 -include_lib("kernel/include/file.hrl").
--export([list_repos/0, remember/1, validate/1, forget/1]).
+-export([list_repos/0, remember/1, validate/1, observe/1, observed_repos/0, forget/1]).
 -import(erm_work_os, [require/2, realpath/1]).
 
 -define(MAX_REGISTRY, (4 bsl 20)).
@@ -32,6 +32,39 @@ validate(Path) ->
         end
     end).
 
+%% The registry is atomically replaced. Observers can read one snapshot
+%% without a writer lock, creating directories or changing checkout order.
+%% Return the common Git directory from the same identity check, including
+%% linked worktrees, so the observer never has to run a Git command.
+observe(Path) ->
+    Root = absolute(Path),
+    case lists:keyfind(Root, 1, observed_rows()) of
+        false -> throw({work_error, <<"Trust this checkout first">>});
+        {Root, Id} -> observed_common(Root, Id)
+    end.
+
+%% Discover eligible repositories without reordering them. A missing
+%% checkout must not prevent other trusted checkouts from being served.
+observed_repos() ->
+    lists:foldl(fun({Root, Id}, Acc) ->
+        try [{Root, observed_common(Root, Id)} | Acc]
+        catch _:_ -> Acc end
+    end, [], observed_rows()).
+
+observed_common(Root, Id) ->
+    {Current, Shared} = locate(Root, false),
+    require(Current =:= Id, <<"Checkout changed. Inspect and trust it again.">>),
+    Shared.
+
+observed_rows() ->
+    Dir = registry_dir(),
+    case file:read_link_info(Dir) of
+        {error,enoent} -> [];
+        _ ->
+            check_dir(Dir),
+            registry_rows(filename:join(Dir, <<"trusted.json">>))
+    end.
+
 forget(Path) ->
     Root = absolute(Path),
     registry(fun(Rows) -> {ok, lists:keydelete(Root, 1, Rows)} end).
@@ -56,6 +89,10 @@ result(Path, Reason) ->
     #{<<"path">> => Path, <<"available">> => Reason =:= <<>>, <<"reason">> => Reason}.
 
 identity(Root, VerifyGit) ->
+    {Id, _} = locate(Root, VerifyGit),
+    Id.
+
+locate(Root, VerifyGit) ->
     require(realpath(Root) =:= Root, <<"Checkout path changed">>),
     Marker = filename:join(Root, <<".git">>),
     Admin = case info(Marker) of
@@ -86,7 +123,7 @@ identity(Root, VerifyGit) ->
             require(erm_work_git:oid(Root, <<"refs/heads/main">>) =/= <<>>,
                     <<"A local main branch is required">>)
     end,
-    Id.
+    {Id, Shared}.
 
 pointer(Path) ->
     string:trim(read(Path, 16384, false), trailing, "\r\n").
@@ -122,18 +159,27 @@ read(Path, Max, Private) ->
         _ -> throw({work_error, <<"Cannot open ", Path/binary>>})
     end.
 
-registry(Fun) ->
-    Dir = filename:join(absolute(erm_work_os:state()), <<"erm/workbench">>),
-    ok = erm_work_os:mkdir(Dir),
+registry_dir() ->
+    filename:join(absolute(erm_work_os:state()), <<"erm/workbench">>).
+
+check_dir(Dir) ->
     I = info(Dir),
     require(I#file_info.type =:= directory andalso private(I),
-            <<"Expected a private Workbench directory at ", Dir/binary>>),
+            <<"Expected a private Workbench directory at ", Dir/binary>>).
+
+registry_rows(Path) ->
+    case file:read_link_info(Path) of
+        {error, enoent} -> [];
+        _ -> decode(read(Path, ?MAX_REGISTRY, true), Path)
+    end.
+
+registry(Fun) ->
+    Dir = registry_dir(),
+    ok = erm_work_os:mkdir(Dir),
+    check_dir(Dir),
     erm_work_os:lock(filename:join(Dir, <<"trusted.lock">>), fun() ->
         Path = filename:join(Dir, <<"trusted.json">>),
-        Before = case file:read_link_info(Path) of
-            {error, enoent} -> [];
-            _ -> decode(read(Path, ?MAX_REGISTRY, true), Path)
-        end,
+        Before = registry_rows(Path),
         {Result, After} = Fun(Before),
         case After =:= Before of
             true -> ok;

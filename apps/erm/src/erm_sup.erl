@@ -64,7 +64,7 @@ init([userspace]) ->
     end,
     Children = [erm_voice_events:child_spec()] ++ dj_specs() ++ media_specs() ++
         erm_tts:child_specs() ++ whisper_child_specs() ++ Hlwm ++ [erm_tmux:child_spec()] ++
-        [erm_cli_server:child_spec(), optional_services_child_spec()],
+        [erm_cli_server:child_spec(), optional_services_child_spec()] ++ work_specs(userspace),
     {ok, {#{strategy => one_for_one, intensity => 10, period => 10}, Children}};
 init([]) ->
     SupFlags = #{
@@ -98,11 +98,25 @@ init([]) ->
                         LegacySpecs = legacy_specs(),
                         OptionalSpecs = [optional_services_child_spec()],
                         [erm_voice_events:child_spec()] ++ dj_specs() ++ MediaSpecs ++ erm_tts:child_specs() ++ whisper_child_specs() ++ LegacySpecs ++
-                            [erm_tmux:child_spec()] ++ OptionalSpecs
+                            [erm_tmux:child_spec()] ++ OptionalSpecs ++ work_specs(desktop)
                 end,
 
             ?LOG_DEBUG("erm core child specifications: ~p", [Children]),
             {ok, {SupFlags, Children}}
+    end.
+
+%% The standalone desktop owns automatic verification. A legacy desktop
+%% embedded in the Damage VM can opt in explicitly. The greeter, authenticated
+%% session host and disabled ERM paths never reach this code.
+work_specs(Mode) ->
+    Default = Mode =:= userspace orelse whereis(damage_sup) =:= undefined,
+    Config = application:get_env(erm,work_verification,#{}),
+    case is_map(Config) andalso maps:get(enabled,Config,Default) =:= true
+            andalso code:ensure_loaded(erm_work_sup) =:= {module,erm_work_sup}
+            andalso erm_work_sup:allowed() of
+        true -> [#{id=>erm_work_sup,start=>{erm_work_sup,start_link,[]},
+                   restart=>permanent,shutdown=>infinity,type=>supervisor}];
+        false -> []
     end.
 
 enabled() ->

@@ -53,6 +53,35 @@ recent_checkout_test() ->
         ?assert(filelib:is_dir(Repo))
     end).
 
+observed_repos_test() ->
+    with_registry(fun(Root, Registry) ->
+        Dir = filename:dirname(Registry),
+        Repo = repo(Root, <<"source">>, "main"),
+        ?assertEqual([], erm_work_trust:observed_repos()),
+        ?assertThrow({work_error, _}, erm_work_trust:observe(Repo)),
+        ?assertEqual({error, enoent}, file:read_link_info(Dir)),
+        Linked = filename:join(Root, <<"linked">>),
+        erm_work_git:git(Repo, ["worktree", "add", "-qb", "linked", Linked]),
+        Other = repo(Root, <<"other">>, "main"),
+        Common = filename:join(Repo, <<".git">>),
+        lists:foreach(fun erm_work_trust:remember/1, [Repo, Other, Linked]),
+        {ok, Before} = file:read_file(Registry),
+        %% A reader must work even if another process holds the writer lock.
+        erm_work_os:lock(filename:join(Dir, <<"trusted.lock">>), fun() ->
+            ?assertEqual(Common, erm_work_trust:observe(Repo)),
+            ?assertEqual(Common, erm_work_trust:observe(Linked)),
+            ?assertEqual([{Linked, Common}, {Other, filename:join(Other, <<".git">>)},
+                          {Repo, Common}], erm_work_trust:observed_repos()),
+            ok = file:rename(Other, filename:join(Root, <<"moved">>)),
+            ?assertEqual([{Linked, Common}, {Repo, Common}], erm_work_trust:observed_repos()),
+            Other = repo(Root, <<"other">>, "main"),
+            ?assertThrow({work_error, _}, erm_work_trust:observe(Other)),
+            ?assertEqual([{Linked, Common}, {Repo, Common}], erm_work_trust:observed_repos())
+        end),
+        ?assertEqual({ok, Before}, file:read_file(Registry)),
+        ?assertEqual({error, enoent}, file:read_link_info(filename:join(Common, <<"erm-work">>)))
+    end).
+
 linked_checkout_test() ->
     with_registry(fun(Root, _) ->
         Repo = repo(Root, <<"source">>, "main"),
