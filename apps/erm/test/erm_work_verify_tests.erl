@@ -53,6 +53,33 @@ merge_delta_test() ->
     end).
 
 -ifdef(TEST).
+module_selector_test() ->
+    Names = <<"one_tests,two_tests">>,
+    ?assertEqual([<<"one_tests">>, <<"two_tests">>], erm_work_verify:module_names(Names)),
+    ?assertEqual(["eunit", "--module=one_tests,two_tests"],
+                 erm_work_verify:rebar_args("eunit", [binary_to_list(Names)])),
+    ?assertEqual(["eunit"], erm_work_verify:rebar_args("eunit", [])),
+    ?assertEqual(["compile"], erm_work_verify:rebar_args("compile", [])),
+    ?assertThrow({work_error,_}, erm_work_verify:rebar_args("compile", ["a"])),
+    ?assertThrow({work_error,_}, erm_work_verify:rebar_args("eunit", ["a","b"])),
+    lists:foreach(fun(Value) ->
+        ?assertThrow({work_error,_}, erm_work_verify:module_names(Value)),
+        ?assertThrow({work_error,_}, erm_work_verify:rebar_args("eunit", [binary_to_list(Value)]))
+    end, [<<>>, <<",">>, <<"a,">>, <<",b">>, <<"a,,b">>, <<"a,a">>, <<"a, b">>,
+          <<"--app=erm">>, <<"a;echo">>, <<"a\n">>, <<"a",0>>, <<"a.erl">>, <<"a/b">>,
+          binary:copy(<<"a">>,256), binary:copy(<<"a">>,16385)]),
+    TooMany = lists:join(",", ["m" ++ integer_to_list(N) || N <- lists:seq(1,65)]),
+    ?assertThrow({work_error,_}, erm_work_verify:module_names(iolist_to_binary(TooMany))).
+
+scoped_eunit_summary_test() ->
+    lists:foreach(fun(Output) -> ?assert(erm_work_verify:eunit_passed(Output)) end,
+        [<<27,"[0;32m21 tests, 0 failures\n",27,"[0m">>, <<"1 tests, 0 failures\r\n">>,
+         <<"  Test passed.\n">>, <<"  2 tests passed.\n">>, <<"  All 21 tests passed.\n">>]),
+    lists:foreach(fun(Output) -> ?assertNot(erm_work_verify:eunit_passed(Output)) end,
+        [<<>>, <<"0 tests">>, <<"0 tests, 0 failures">>, <<"There were no tests to run.">>,
+         <<"2 tests, 0 failures, 1 cancelled">>, <<"21 tests, 1 failures">>,
+         <<"1 tests, 0 failures\n===> Performing EUnit tests...\n0 tests\n">>]).
+
 live_output_test() ->
     with_repo(fun(Root, _) ->
         Path = join(Root, <<"live.log">>),

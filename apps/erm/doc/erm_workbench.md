@@ -10,13 +10,50 @@ never pushes a branch, rebases it or deletes stale work automatically.
 Use a trusted local Linux checkout, Git 2.38+ with a configured identity and
 Erlang/OTP 27 or later. Rebuild and reinstall the [userspace release](erm_cli.md)
 after updating the source. The installed `erm` launcher uses the host
-`escript` to start the release's bundled ERTS. Its CLI and the GTK worker
-share the same Erlang command and ledger modules. You can use the CLI
-without a desktop session.
+`escript` to start the release's bundled ERTS. Its CLI and the GTK window
+share the same Erlang command and ledger modules. Manual commands such as
+`erm work status` and `erm work review ITEM` work offline. Automatic
+verification requires the [running ERM desktop node](erm_work_node.md).
 
-Before upgrading, close previous Workbench instances and back up the Git
-common directory and worktrees while idle. Restart the desktop service
-after installing so it also runs the new code. The first repository command
+### Use the CLI before rebuilding the desktop
+
+If `erm work --help` omits `session`, the terminal may still be using an old
+release. Close the earlier Workbench first and read the migration notes below.
+From the trusted patched source checkout, run these commands individually.
+
+```text
+escript apps/erm/packaging/userspace/install-work.escript install --link
+~/.local/lib/erm-work/bin/erm work --version
+~/.local/lib/erm-work/bin/erm work status
+~/.local/lib/erm-work/bin/erm work deps --fetch
+```
+
+The installer compiles a native CLI archive with the host OTP compiler.
+It leaves the running node unchanged. Install the matching desktop release
+and restart the user service to enable the supervised worker. The optional `--link`
+creates `~/.local/bin/erm` only if unused. Non-Workbench commands use the
+installed desktop at `/opt/erm-user`. Use the explicit path until
+`erm work --version` displays the new CLI. The installer leaves PATH and
+shell settings alone. Repeat installation after updating the sources.
+
+Once the installed desktop includes the v4 worker, remove the optional link with
+`escript apps/erm/packaging/userspace/install-work.escript unlink`. This
+keeps the archive, ledger, managed branches and worktrees. To build a
+portable installer containing these same sources, use the `bundle` action
+with a new output filename.
+
+### Migrate existing tasks
+
+Close older Workbench windows. If upgrading from v3, use the old CLI in
+each repository to run `erm work worker stop`. Wait for `erm work worker status`
+to show `stopped` before replacing the executables. Back up the Git common
+directory and worktrees while idle. Build and install the updated desktop
+from the full repository, then run `systemctl --user restart erm-user.service`
+as the desktop user. Check `erm work --version` for `ERM node worker v4`
+and `erm work worker status --json` for a running worker with
+`"host":"erm_sup"`.
+
+When migrating from SQLite, the first repository command
 imports an existing checkpointed `ledger.sqlite` into `ledger.etf` and
 keeps the original database intact. Do not use both versions on the same
 checkout. A pending SQLite journal, a nonempty WAL, an unsupported layout
@@ -28,6 +65,155 @@ Check existing work with `erm work status` before creating a new item.
 Existing IDs, patches, worktrees and verification history carry over.
 For a repository that uses Rebar, prepare the dependencies as described
 under [Build isolation and tests](#build-isolation-and-tests).
+
+## Send work directly to Codex
+
+For a native coding conversation, use **Open in ERM Chat** on an exported
+item. The [Codex setup guide](erm_codex.md) covers login, the private
+workspace, streaming, explicit revisions and session recovery. The following
+archive workflow remains available for ChatGPT browser conversations.
+
+## Run parallel ChatGPT sessions
+
+Use **Trust & open** on a checkout you control. Enter the first request and
+scope, click **New ChatGPT session**, then **Copy archive path** and **Copy
+ChatGPT prompt**. Attach that archive and paste the prompt into a new
+conversation. Repeat for each task. ERM watches Downloads for trusted
+checkouts even with Workbench closed. Pausing the window suspends only
+its display updates. Use `erm work worker stop` to suspend automatic intake
+and verification for the repository.
+
+The same workflow is available from a terminal at the checkout root.
+
+```sh
+erm work trust
+erm work session "Add the wallet tab" --app damage
+erm work session "Add the billing tab" --app damage
+erm work watch
+```
+
+Each session creates a separate worktree, branch and archive. Read the archive
+before sharing. It contains a scoped copy of committed local main, your request,
+`REQUEST.md` and `ERM-WORKITEM.json`. Uncommitted edits stay in the original
+checkout. Two requests with identical titles and commit IDs still have distinct
+128-bit export tokens. ERM does not open browser tabs or upload files. Attach
+one archive per chat and ask it to follow the enclosed instructions.
+
+Download each response as a plain `.patch` or `.diff`. The requested filename
+is `erm-<32 lowercase hex digits>.patch`. The two routing headers are
+`X-ERM-Export` and `X-ERM-Base`. If the browser renames the file, intact
+headers can still route it. Without headers, only the exact token filename
+or a browser-numbered copy can match. A new export expires the previous
+token. Tokens identify a request but cannot authenticate the sender.
+
+### Persistent verification
+
+The desktop node starts `erm_work_sup` under `erm_sup`. It discovers available
+trusted checkouts at startup and checks the registry about once a second.
+Trusted linked worktrees share one worker per Git common directory. The
+worker stays out of root, greeter and session-host processes.
+
+Run `erm work watch` at the trusted checkout root to see the current attempt
+and follow new events. Press **Ctrl+C** or close the terminal to detach.
+The worker continues scanning Downloads and verifying queued candidates.
+Multiple terminals can follow the same queue. Both forms of `watch` are
+read-only and report an error if the worker is offline.
+
+| Command | Effect |
+| --- | --- |
+| `erm work worker status --json` | Show the worker state and durable queue. A live worker also reports the ERM PID, profile and latest results. |
+| `erm work watch` | Print a snapshot and follow events until detached. |
+| `erm work watch --once` | Print a single live snapshot and exit. |
+| `erm work worker stop` | Disable automatic intake, finish the active job and leave unclaimed jobs queued. The setting survives node restarts. |
+| `erm work worker start` | Re-enable a stopped repository with the node default profile. If ERM is offline, the setting is saved and the command reports a timeout. |
+
+The ERM application setting `{work_verification, #{enabled => true, profile => eunit}}`
+gives the defaults. To switch a repository's profile, run `erm work worker stop`,
+wait until `erm work worker status` shows `stopped`, then run
+`erm work worker start --profile eunit`, substituting `compile` or `check`
+if needed. The choice survives a node restart. The `check` profile only
+checks structure.
+On either form of `watch`, `--profile` checks the active profile and rejects
+a mismatch without changing it.
+
+The worker uses a private lock and an atomically updated status file beside
+the ledger. The first line of `watch` matches the `--once` snapshot and includes
+`observer`, `watching`, `verification` and `last_results`. Subsequent lines
+report new events. A slow observer can catch up on the last 16 events.
+Use `erm work history ITEM`
+for the full record. OTP supervises the scanner and verification jobs
+separately. When the desktop service restarts, ERM resumes enabled queues
+and retries interrupted jobs on their original candidates after acquiring the
+verification lock. Inspect an item already in `review` before using
+`erm work retry ITEM`. Forgetting a checkout revokes access through that path.
+
+The worker polls the XDG Downloads folder or `~/Downloads`.
+It waits 350 ms between scans by default. Set `ERM_WORK_POLL_MS`
+to 200–5000 to change it. The CLI prints `poll_ms` at startup. Set
+`ERM_WORK_DOWNLOADS` to an absolute local directory without symlinks to
+override the location. Set these variables and any `ERM_WORK_DEPS` override
+in the ERM service environment and restart the service while idle. Changing
+the observer's shell environment leaves the running worker unchanged.
+
+ERM needs two matching reads. A busy directory, safety checks and preparing
+the candidate add time before the queue entry appears. A full scan batch
+keeps new arrivals for the next available slot ahead of the old backlog.
+At startup ERM checks recent files first in a large folder. File times
+only influence scan order. ERM waits for browser partial files to finish,
+ignores unrelated downloads and deduplicates by SHA-256.
+It checks the export, scope and patch in a private Git index. Competing replies
+in a scan, conflicting identifiers, stale tokens and invalid edits stay in the
+inbox. A later reply cannot silently replace a bound candidate.
+
+The observer prints queue transitions, matched or held downloads
+and completed checks. An `auto_verifying` entry includes `auto_job`, the
+identifier for this attempt, and `auto_log`, the path to its private log.
+Retries of a busy verifier lock leave the displayed queue unchanged.
+Recovery after a worker crash creates a new attempt and a new log.
+
+Run `erm work hint ITEM` from another terminal to find the active log.
+Use `tail -f -- PATH` with that path for build progress. Build output is
+written as it arrives, up to 1 MiB per command. A build step can buffer its
+own output. Use the recorded result to confirm success.
+
+The observer reports completed checks in `results` with the
+item ID, state, profile, log paths and any error. Look for `verified`
+after a successful build or test, `checked` after a structural check,
+`review` after a failure or `verification_queued` when main advanced.
+An empty queue alone says nothing about success. For a check that
+finished before startup, inspect the item with `erm work hint ITEM --json`.
+If a download seems missing, run `erm work scan` in another terminal
+and inspect `erm work inbox` before downloading another copy.
+
+| Command | Result |
+| --- | --- |
+| `erm work scan` | Match downloads once and queue valid replies. An enabled worker can pick them up immediately. |
+| `erm work status --json` | Inspect item IDs, states, verification queue and preview commits. |
+| `erm work inbox` | Inspect unassigned replies. Untagged ordinary downloads require manual import. |
+| `erm work review ITEM` | Inspect the original diff against the session snapshot. |
+| `erm work review ITEM --preview` | Inspect the combined diff against its pinned main. A stale preview is refused. |
+| `erm work history ITEM` | Locate failures and verification logs. |
+| `erm work retry ITEM` | Queue the same candidate again after fixing a build issue or after main advances. |
+
+Replace ITEM with the full work item ID. Automatic checks run one at a time
+per repository, with intake still available during builds. Prepare the offline
+dependencies before using the default EUnit profile. When the sandbox is
+unavailable, the item stays in review. A queued job survives a restart. A
+running job interrupted by a crash is checked again when the ERM worker resumes.
+
+When main has moved, ERM checks the original candidate and a private merged
+preview. Git resolves whole-file choices. For concurrent edits to the same
+regular `.erl` file up to 4 MiB, a separate Erlang VM runs the ECAI semantic
+engine. Independent clauses such as wallet and billing can combine. An
+overlapping wallet clause, unsupported conflict or failed check needs review.
+If main advances during a successful run, ERM queues another pass. Use
+`erm work repair ITEM --onto-main` for a replacement snapshot on current main.
+
+Automatic verification leaves main and managed worktrees untouched. Review
+each result, then use the explicit acceptance and integration commands below.
+The final merge builds and tests the combined commit again.
+
+## Manual handoff and explicit integration
 
 ```text
 erm work new "Restore recent panel windows after restart" --app erm --export
@@ -42,7 +228,8 @@ Git dotfiles and links are excluded. This filter cannot identify all secrets.
 The excluded paths and exported blob IDs are in `ERM-WORKITEM.json`.
 
 Send the archive to the coding conversation and ask it to follow `REQUEST.md`.
-Save the reply as a plain Git patch. Replace ITEM with the task ID from
+For manual intake, save the reply as a plain Git patch outside the watched
+Downloads directory. Replace ITEM with the task ID from
 `erm work status --json` or the quoted request. Run each command after the
 previous one succeeds.
 
@@ -57,6 +244,38 @@ Git applied the patch in a disposable index. Neither the real index nor the
 checkout changed. Review the whole diff, including deletions and build scripts.
 Reply headers are routing hints that must match the local export. Anyone with
 the archive can copy them. They do not authenticate a contributor.
+
+### Run selected EUnit modules
+
+For a candidate in `review`, `checked` or `verified`, run a scoped diagnostic
+from the trusted checkout or the managed worktree. Replace ITEM with the ID.
+
+```sh
+erm work verify ITEM --module damage_balance_cache_tests
+erm work verify ITEM --profile eunit \
+  --module=damage_accounts_balance_tests,damage_balance_cache_tests,damage_node_wallet_balance_tests \
+  --json
+erm work history ITEM
+```
+
+Use one comma-separated list of 1 to 64 distinct module names without spaces,
+paths or file extensions. The default profile is EUnit. Other profiles,
+automatic retries and merges reject `--module`. The verifier uses the stored
+candidate commit, the same offline dependency cache, verifier lock, resource
+limits and Bubblewrap sandbox. Rebar can still compile all umbrella apps.
+
+Each run has a private log and separate `scoped_verification_started` and
+`scoped_verification_finished` history events. The `scoped_verification` object
+in JSON identifies the commit, modules, profile, result and log. A successful
+run requires a zero exit and a positive EUnit summary for the selection as a
+whole. A missing summary, unavailable sandbox, failed test or replaced candidate
+returns a nonzero exit. An interrupted diagnostic leaves no passing evidence.
+
+Scoped runs preserve the item state, any earlier full verification and the
+merged preview. A scoped pass cannot authorise acceptance or integration.
+Run the ordinary verification sequence when ready.
+
+### Verify and integrate the full candidate
 
 ```text
 erm work verify ITEM --profile eunit
@@ -77,8 +296,8 @@ erm work learning
 The explicit merge command serialises integration with a repository lock. It
 constructs a two-parent merge against current main, checks scope, tests that
 exact commit and fast-forwards clean main only on success. A concurrent ERM
-invocation reports busy. External Git clients do not share this lock. There is
-no automatic queue drain. Each successful integration creates one local
+invocation reports busy. External Git clients do not share this lock. Only the verification queue drains automatically.
+Integration requires an explicit merge. Each successful integration creates one local
 learning record. No patch reaches a remote through this command.
 
 ## Recall and naming
@@ -174,7 +393,7 @@ Unset the variable for fully offline operation. Security items skip inference.
 | Bad patch | `erm work history` shows diagnostics and private log paths. `erm work repair` exports a fresh archive with replacement instructions. Review and share only relevant diagnostics separately. |
 | Main conflict | `erm work repair ITEM --onto-main` creates a linked successor on current main, supersedes the old item after export and retains its branch. |
 | Manual changes | Commit the intended changes in the managed branch. `erm work checkpoint` adopts a linear series of in-scope commits, invalidates earlier replies and preserves the old base. Then export again. |
-| Interrupted operation | Inspect `erm work doctor`, then `erm work recover ITEM`. It checks observed Git state, reconstructs a clean removed checkout or restores a pending learning record. Interrupted verification needs a new run. |
+| Interrupted operation | Inspect `erm work doctor`, then `erm work recover ITEM`. It checks observed Git state, reconstructs a clean removed checkout or restores a pending learning record. The ERM worker reclaims interrupted automatic checks. Rerun an interrupted manual check. |
 | Missing mounted drive or stale registration | Restore the mount and inspect `git worktree list --porcelain`. ERM refuses to prune missing registered paths. |
 | Abandoned work | `erm work abandon ITEM --reason 'no longer planned'` preserves the branch, worktree and evidence. |
 | Finished work | From main, `erm work retire ITEM` removes a completed worktree only when clean, including ignored files. Branch and ledger remain. |
@@ -224,10 +443,18 @@ trusted main checkout's `_build` instead. Both modes check test and plugin
 resolution offline before publishing a private snapshot. A failed refresh
 preserves the previous selection.
 
-`erm work verify` and `erm work merge` automatically select the matching
+The ERM worker, `erm work verify` and `erm work merge` automatically select the matching
 snapshot shared by linked worktrees and check the source digest. An explicit
 `ERM_WORK_DEPS` takes precedence. It must point to a trusted, absolute,
 secrets-free source tree without Git metadata, links or special files.
+
+Each disposable checkout gets its own `ebin` directory before Rebar starts.
+This lets pre-compile hooks such as the `aebytecode` opcode generator run
+`erlc -o ebin/` even when the source cache excludes build outputs. The
+cache stays unchanged. If an older verifier failed writing
+`aeb_fate_generate_ops.bea#`, upgrade ERM as described above and run
+`erm work retry ITEM` followed by `erm work watch` from the trusted checkout.
+The retry reuses the stored candidate and existing dependency snapshot.
 
 Compile and EUnit require Linux user and network namespaces, Bubblewrap,
 `prlimit`, compatible host OTP, Rebar3 and the project's native build

@@ -4,15 +4,18 @@
 -import(erm_work_os,[require/2]).
 
 main() -> main(init:get_plain_arguments()).
+main(["--version"]) ->
+    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4~n",
+              [erlang:system_info(otp_release)]);
 main(Args) ->
     case run(Args) of
         {ok,Cmd,Options,Result} ->
-            Output = case maps:is_key(<<"--json">>,Options) of
+            Output = case Cmd =:= <<"watch">> orelse maps:is_key(<<"--json">>,Options) of
                 true -> json:encode(Result);
                 false -> render(Result)
             end,
             io:put_chars([safe(Output),"\n"]),
-            case Cmd =:= <<"doctor">> andalso maps:get(<<"findings">>,Result,[]) =/= [] of
+            case failed(Cmd,Result) of
                 true -> halt(1);
                 false -> halt(0)
             end;
@@ -21,8 +24,18 @@ main(Args) ->
             halt(2)
     end.
 
+failed(<<"doctor">>,R) -> maps:get(<<"findings">>,R,[]) =/= [];
+failed(<<"scan">>,R) -> held(R);
+failed(<<"verify">>,#{<<"scoped_verification">>:=Run}) ->
+    maps:get(<<"result">>,Run) =/= <<"passed">>;
+failed(_,_) -> false.
+
+held(R) -> lists:any(fun(#{<<"status">>:=St}) -> St =:= <<"held">> end,maps:get(<<"replies">>,R,[])).
+
 request(Args) ->
     case run(Args) of
+        {ok,<<"verify">>,_,#{<<"scoped_verification">>:=#{<<"result">>:=Status}}=Result}
+                when Status =/= <<"passed">> -> {error,iolist_to_binary(render(Result))};
         {ok,_,_,Result} -> {ok,Result};
         {error,_}=Error -> Error
     end.
@@ -48,11 +61,22 @@ help() ->
       "  repos | trust [PATH] | forget PATH\n"
       "  status | doctor | next | find QUERY | hint [ITEM] | history [ITEM] | path [ITEM]\n"
       "  new REQUEST [--app NAME | --scope apps/NAME] [--security REF] [--export]\n"
+      "  session REQUEST [--app NAME | --scope apps/NAME]   Create a ChatGPT snapshot\n"
+      "  codex ITEM [--message TEXT] [--revise] [--diagnostics]   Send a turn to Codex\n"
+      "  codex ITEM --history    Read recorded messages without contacting Codex\n"
+      "  scan    Match downloaded patches to work items and queue verification\n"
+      "  watch [--once] [--profile check|compile|eunit]    Observe the ERM node worker\n"
+      "    --once prints one snapshot. --profile checks the active profile. Ctrl+C detaches.\n"
+      "  worker start [--profile check|compile|eunit] | worker status | worker stop\n"
       "  rename [ITEM] --title TEXT | abandon [ITEM] --reason TEXT | checkpoint [ITEM]\n"
       "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
-      "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] | repair [ITEM] [--onto-main]\n"
+      "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] [--preview]\n"
+      "  retry [ITEM]    Requeue an existing candidate for automatic verification\n"
+      "  repair [ITEM] [--onto-main]\n"
       "  deps [--fetch]    Stage trusted main dependencies. Only --fetch can download.\n"
-      "  verify [ITEM] [--profile check|compile|eunit] | accept [ITEM] | queue [ITEM]\n"
+      "  verify [ITEM] [--profile check|compile|eunit] [--module MOD[,MOD...]]\n"
+      "    --module runs scoped EUnit only. It leaves acceptance and integration unchanged.\n"
+      "  accept [ITEM] | queue [ITEM]\n"
       "  merge [ITEM] [--profile compile|eunit] | recover [ITEM] | retire [ITEM]\n"
       "  learning | learned [ITEM] [--receipt REF] | deployed [ITEM] --receipt REF\n"
       "  security | claim FINDING\n"
@@ -80,6 +104,11 @@ parse([Cmd|Rest]) -> parse_command(Cmd,Rest).
 spec(Cmd) ->
     case Cmd of
         <<"new">> -> {required,["--app","--scope","--security","--export"],[]};
+        <<"session">> -> {required,["--app","--scope","--security"],[]};
+        <<"codex">> -> {required,["--message","--revise","--diagnostics","--history"],[]};
+        <<"scan">> -> {none,[],[]};
+        <<"watch">> -> {none,["--once","--profile"],[]};
+        <<"worker">> -> {required,["--profile"],[]};
         <<"import">> -> {required,["--to"],[]};
         <<"associate">> -> {required,[],["--to"]};
         <<"dismiss">> -> {required,[],["--reason"]};
@@ -89,7 +118,9 @@ spec(Cmd) ->
         <<"deps">> -> {none,["--fetch"],[]};
         <<"learned">> -> {optional,["--receipt"],[]};
         <<"deployed">> -> {optional,[],["--receipt"]};
-        <<"verify">> -> {optional,["--profile"],[]};
+        <<"review">> -> {optional,["--preview"],[]};
+        <<"retry">> -> {optional,[],[]};
+        <<"verify">> -> {optional,["--profile","--module"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
         _ ->
             Groups = [{none,<<"status repos next doctor inbox learning security">>},
@@ -115,7 +146,9 @@ parse_command(Cmd,Rest) ->
                     "Choose either --app or --scope"),
             Profile = maps:get(<<"--profile">>,Opts,<<"eunit">>),
             require(Profile =:= <<"compile">> orelse Profile =:= <<"eunit">> orelse
-                    (Cmd =:= <<"verify">> andalso Profile =:= <<"check">>),"Invalid verification profile"),
+                    ((lists:member(Cmd,[<<"verify">>,<<"watch">>,<<"worker">>])) andalso Profile =:= <<"check">>),"Invalid verification profile"),
+            require(not maps:is_key(<<"--module">>,Opts) orelse Profile =:= <<"eunit">>,
+                    "--module requires the eunit profile"),
             {Cmd,Arg,Opts}
     end.
 
@@ -125,7 +158,8 @@ options([<<"-",_/binary>>=Word|Rest],Allowed,Arg,Opts) ->
     [Name|Inline] = binary:split(Word,<<"=">>),
     require(lists:member(Name,Allowed) andalso not maps:is_key(Name,Opts),
             ["Unexpected or repeated option ",Name]),
-    case lists:member(Name,[<<"--fetch">>,<<"--json">>,<<"--export">>,<<"--onto-main">>]) of
+    case lists:member(Name,[<<"--once">>,<<"--preview">>,<<"--fetch">>,<<"--json">>,<<"--export">>,<<"--onto-main">>,
+                            <<"--revise">>,<<"--diagnostics">>,<<"--history">>]) of
         true ->
             require(Inline =:= [],["Unexpected value for ",Name]),
             options(Rest,Allowed,Arg,Opts#{Name=>true});
@@ -153,19 +187,38 @@ dispatch(<<"trust">>,Path,_) ->
 dispatch(<<"forget">>,Path,_) ->
     ok = erm_work_trust:forget(Path),
     #{<<"forgotten">>=>Path,<<"repos">>=>erm_work_trust:list_repos()};
+dispatch(<<"codex">>,Selector,Opts) ->
+    erm_codex_session:cli(maps:get(<<"--repo">>,Opts,cwd()),Selector,Opts);
+dispatch(<<"worker">>,Action,Opts) ->
+    erm_work_worker:command(maps:get(<<"--repo">>,Opts,cwd()),Action,
+                            maps:get(<<"--profile">>,Opts,undefined));
+dispatch(<<"scan">>,_,Opts) ->
+    erm_work_auto:scan(maps:get(<<"--repo">>,Opts,cwd()));
+dispatch(<<"watch">>,_,Opts) ->
+    Root = maps:get(<<"--repo">>,Opts,cwd()),
+    Profile = maps:get(<<"--profile">>,Opts,undefined),
+    case maps:is_key(<<"--once">>,Opts) of
+        true -> erm_work_worker:once(Root,Profile);
+        false -> erm_work_worker:watch(Root,Profile)
+    end;
 dispatch(Cmd,Arg,Opts) ->
     {Root,Via} = case maps:find(<<"--repo">>,Opts) of
         {ok,P} -> {erm_work_trust:validate(P),true};
         error -> {cwd(),false}
     end,
+    WithStore = fun(F) -> erm_work_store:with(Root,Via,F) end,
+    Execute = fun() ->
+        WithStore(fun(S) -> execute(Cmd,Arg,Opts,S,erm_work_info:snapshot()) end)
+    end,
     case Cmd of
         <<"deps">> ->
             Repo = erm_work_git:git(Root,["rev-parse","--show-toplevel"]),
             erm_work_deps:prepare(Repo,maps:get(<<"--fetch">>,Opts,false));
-        _ ->
-            erm_work_store:with(Root,Via,fun(S) ->
-                execute(Cmd,Arg,Opts,S,erm_work_info:snapshot())
-            end)
+        <<"verify">> when is_map_key(<<"--module">>,Opts) ->
+            erm_work_flow:verify_modules(WithStore,Arg,maps:get(<<"--module">>,Opts));
+        C when C =:= <<"verify">>; C =:= <<"merge">> ->
+            erm_work_auto:with_verifier(WithStore,Execute);
+        _ -> Execute()
     end.
 
 execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
@@ -173,7 +226,8 @@ execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
         C when C =:= <<"status">>; C =:= <<"doctor">>; C =:= <<"find">> ->
             Shown = case C of <<"find">> -> erm_work_info:rank(Arg,Items,Data); _ -> Items end,
             #{<<"items">>=>erm_work_info:enrich_all(S,Shown),<<"findings">>=>erm_work_store:findings(S),
-              <<"inbox">>=>erm_work_store:inbox(S),<<"ecai">>=>erm_work_info:summary(Data,Main)};
+              <<"inbox">>=>erm_work_store:inbox(S),<<"verification">>=>erm_work_auto:queue(S),
+              <<"ecai">>=>erm_work_info:summary(Data,Main)};
         <<"next">> ->
             Active = [I || I=#{<<"state">>:=State} <- Items, not lists:member(State,
                       [<<"retired">>,<<"completed">>,<<"abandoned">>,<<"superseded">>])],
@@ -193,10 +247,10 @@ execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
             #{<<"main">>=>Main,<<"ecai">>=>erm_work_info:summary(Data,Main),
               <<"outbox">>=>erm_work_store:outbox(S)};
         <<"claim">> -> claim(S,Data,Arg);
-        <<"new">> ->
+        C when C =:= <<"new">>; C =:= <<"session">> ->
             Scope = maps:get(<<"--scope">>,Opts,<<"apps/",(maps:get(<<"--app">>,Opts,<<"erm">>))/binary>>),
             {S1,I} = erm_work_flow:create(S,Arg,Scope,Data,maps:get(<<"--security">>,Opts,null),null),
-            {S2,Result} = case maps:is_key(<<"--export">>,Opts) of
+            {S2,Result} = case C =:= <<"session">> orelse maps:is_key(<<"--export">>,Opts) of
                 true -> erm_work_flow:export(S1,I,false);
                 false -> {S1,I}
             end,
@@ -226,6 +280,13 @@ safe(Text) ->
     re:replace(iolist_to_binary(Text),<<"[\\x00-\\x08\\x0b-\\x1f\\x7f]">>,<<"?">>,[global,{return,binary}]).
 
 render(#{<<"help">>:=Help}) -> Help;
+render(#{<<"id">>:=Id,<<"state">>:=State,<<"scoped_verification">>:=Run}) ->
+    #{<<"result">>:=Result,<<"commit">>:=Commit,<<"log">>:=Log,<<"modules">>:=Names} = Run,
+    ["Scoped EUnit ",Result,"  ",Id,"  [",State,"]\nCandidate  ",Commit,
+     "\nModules  ",lists:join(",",Names),"\nLog  ",Log,
+     case maps:find(<<"reason">>,Run) of {ok,Reason} -> ["\n",Reason]; error -> [] end,
+     "\nDiagnostic only. Full verification and integration are unchanged."];
+render(#{<<"answer">>:=_,<<"text">>:=Text,<<"id">>:=Id}) -> [Id,"  ",Text];
 render(#{<<"sources">>:=Path,<<"apps">>:=Apps,<<"digest">>:=Hash}) ->
     ["Offline resolution passed for ",integer_to_binary(map_size(Apps)),
      " dependencies.\nSources  ",Path,"\nSHA-256  ",Hash];
@@ -243,7 +304,7 @@ render(#{<<"items">>:=Items,<<"findings">>:=Alerts}) ->
     lines([[label(I),"  ",maps:get(<<"path">>,I)] || I <- Items] ++ [["! ",A] || A <- Alerts],
           "No matching work.");
 render(#{<<"title">>:=_,<<"path">>:=P}=R) ->
-    Extras = [[K,"  ",format(V)] || K <- [<<"archive">>,<<"excluded">>,<<"changed">>,<<"log">>],
+    Extras = [[K,"  ",format(V)] || K <- [<<"id">>,<<"archive">>,<<"reply">>,<<"excluded">>,<<"changed">>,<<"log">>],
                                      {ok,V} <- [maps:find(K,R)]],
     Hints = [V || K <- [<<"hint">>,<<"detail">>,<<"command">>],{ok,V} <- [maps:find(K,R)],
                   V =/= <<>>,V =/= P,V =/= maps:get(<<"archive">>,R,null)],

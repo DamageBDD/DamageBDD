@@ -1,7 +1,8 @@
 %% Verify the exact Git object under review. No candidate code runs on the host.
 -module(erm_work_verify).
--export([run/4, main/1, ensure_ebins/1]).
+-export([run/4, run_modules/4, module_names/1, main/1, ensure_ebins/1]).
 -ifdef(TEST).
+-export([rebar_args/2, eunit_passed/1]).
 -export([diagnostic/3]).
 -export([ca_mount/1]).
 -export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3, stage_checkouts/2]).
@@ -14,7 +15,33 @@
 -define(WORKER, "erm_work_verify.beam").
 -define(CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt").
 
+%% Keep ordinary verification and integration on run/4. Only a manual
+%% diagnostic can supply a selector. The isolated worker checks it again.
 run(Repo, Commit, Profile, LogPath) ->
+    run(Repo, Commit, Profile, LogPath, []).
+
+run_modules(Repo, Commit, Csv, LogPath) ->
+    _ = module_names(Csv),
+    run(Repo, Commit, <<"eunit">>, LogPath, [Csv]).
+
+%% This module also runs as a standalone BEAM inside Bubblewrap. Do not
+%% depend on the rest of the release or create atoms from user input here.
+module_names(Csv) when is_binary(Csv), byte_size(Csv) =< 16384 ->
+    Names = binary:split(Csv, <<",">>, [global]),
+    Valid = fun(N) ->
+        re:run(N, <<"^[a-z][a-zA-Z0-9_@]{0,254}\\z">>, [{capture, none}]) =:= match
+    end,
+    case length(Names) =< 64 andalso lists:all(Valid, Names)
+         andalso lists:uniq(Names) =:= Names of
+        true -> Names;
+        false -> invalid_modules()
+    end;
+module_names(_) -> invalid_modules().
+
+invalid_modules() ->
+    throw({work_error, <<"Expected 1-64 distinct Erlang module names, comma-separated without spaces">>}).
+
+run(Repo, Commit, Profile, LogPath, Filter) ->
     require(is_binary(Commit) andalso
             re:run(Commit, <<"^(?:[0-9a-f]{40}|[0-9a-f]{64})\\z">>, [{capture, none}]) =:= match
             andalso lists:member(Profile, [<<"check">>, <<"compile">>, <<"eunit">>]),
@@ -23,8 +50,12 @@ run(Repo, Commit, Profile, LogPath) ->
         {ok, Log} ->
             try
                 ok = file:change_mode(LogPath, 8#600),
-                ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, "\n"]),
-                verify(Repo, Commit, Profile, Log)
+                Scope = case Filter of
+                    [] -> [];
+                    [Csv] -> ["  scoped modules ", Csv, "  (diagnostic only)"]
+                end,
+                ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, Scope, "\n"]),
+                verify(Repo, Commit, Profile, Log, Filter)
             catch
                 throw:{work_error, Reason} -> unavailable(Log, Reason);
                 error:{badmatch, {error, Reason}} -> unavailable(Log, file:format_error(Reason));
@@ -41,7 +72,7 @@ unavailable(Log, Reason) ->
     ok = file:write(Log, ["\nVerification unavailable: ", Reason, "\n"]),
     throw({work_error, iolist_to_binary(Reason)}).
 
-verify(Repo, Commit, Profile, Log) ->
+verify(Repo, Commit, Profile, Log, Filter) ->
     Info = erm_work_git:git(Repo, ["rev-list", "--parents", "-1", Commit]),
     [First | Parents] = binary:split(Info, <<" ">>, [global]),
     require(First =:= Commit, "Expected an exact commit object"),
@@ -53,7 +84,7 @@ verify(Repo, Commit, Profile, Log) ->
         0 when Profile =:= <<"check">> ->
             ok = file:write(Log, "Structural check only. No compilation or tests.\n"),
             true;
-        0 -> build(Repo, Commit, Profile, Log);
+        0 -> build(Repo, Commit, Profile, Log, Filter);
         _ -> false
     end.
 
@@ -71,7 +102,7 @@ diagnostic(Log, Out, Offset) ->
         false -> ok
     end.
 
-build(Repo, Commit, Profile, Log) ->
+build(Repo, Commit, Profile, Log, Filter) ->
     Deps = erm_work_deps:lookup(Repo, Commit),
     case Deps of
         undefined -> ok;
@@ -103,7 +134,7 @@ build(Repo, Commit, Profile, Log) ->
         Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log),
         require(Probe, "Cannot establish isolated Bubblewrap sandbox"),
         snapshot(Repo, Commit, Input),
-        execute(Beam, Args ++ ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit],
+        execute(Beam, Args ++ ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit | Filter],
                 900000, Log)
     after
         file:del_dir_r(Temp)
@@ -247,10 +278,11 @@ main(["scope" | Args]) ->
     case checked_group(Group, "/sys/fs/cgroup", list_to_binary(os:getpid())) of
         true ->
             io:put_chars("Verified systemd scope with at most 2048 tasks.\n"),
-            child("/usr/bin/bwrap", Args);
+            child("/usr/bin/bwrap", Args, undefined);
         false -> io:put_chars("Cannot confirm the systemd task budget.\n"), halt(2)
     end;
-main(["build", Profile, Commit]) when Profile =:= "compile"; Profile =:= "eunit" ->
+main(["build", Profile, Commit | Filter]) ->
+    Args = rebar_args(Profile, Filter),
     %% Already isolated. The only writable build location is a fresh tmpfs.
     timer:apply_after(895000, erlang, halt, [124]),
     code:del_path("."),
@@ -268,7 +300,15 @@ main(["build", Profile, Commit]) when Profile =:= "compile"; Profile =:= "eunit"
         40 -> ok
     end,
     ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
-    child("/usr/bin/rebar3", [Profile]).
+    Tail = case Filter of [] -> undefined; [_] -> <<>> end,
+    child("/usr/bin/rebar3", Args, Tail).
+
+rebar_args("compile", []) -> ["compile"];
+rebar_args("eunit", []) -> ["eunit"];
+rebar_args("eunit", [Csv]) ->
+    _ = module_names(list_to_binary(Csv)),
+    ["eunit", "--module=" ++ Csv];
+rebar_args(_, _) -> invalid_modules().
 
 checked_group(Group, Root, Pid) ->
     try
@@ -326,13 +366,36 @@ copy(Source, Dest, Links) ->
             ok = file:make_symlink(Target, Dest)
     end.
 
-child(Executable, Args) ->
+child(Executable, Args, Tail) ->
     Port = open_port({spawn_executable, Executable}, [binary, exit_status, stderr_to_stdout, {args, Args}]),
     io:setopts(standard_io, [binary, {encoding, latin1}]),
-    forward(Port).
+    forward(Port, Tail).
 
-forward(Port) ->
+forward(Port, Tail) ->
     receive
-        {Port, {data, Data}} -> ok = file:write(standard_io, Data), forward(Port);
+        {Port, {data, Data}} ->
+            ok = file:write(standard_io, Data),
+            forward(Port, summary_tail(Tail, Data));
+        {Port, {exit_status, 0}} when is_binary(Tail) ->
+            case eunit_passed(Tail) of
+                true -> halt(0);
+                false ->
+                    io:put_chars("\nScoped EUnit found no passing test summary. Check module names and output.\n"),
+                    halt(1)
+            end;
         {Port, {exit_status, Status}} -> halt(Status)
     end.
+
+%% Rebar can return zero for an empty suite. Inspect the bounded end of
+%% the live stream, independent of the diagnostic log's truncation limit.
+summary_tail(undefined, _) -> undefined;
+summary_tail(Previous, Data) ->
+    Bin = <<Previous/binary, Data/binary>>,
+    binary:copy(binary:part(Bin, max(0, byte_size(Bin)-4096), min(4096, byte_size(Bin)))).
+
+eunit_passed(Tail) ->
+    Plain = re:replace(Tail, <<"(?:\\x1b|\\?)\\[[0-9;]*m">>, <<>>, [global, {return,binary}]),
+    %% Ignore earlier output from build hooks when the final suite is empty.
+    Pattern = <<"^[ \\t]*(?:[1-9][0-9]* tests?, 0 failures?|Test passed\\.|"
+                "(?:All )?[1-9][0-9]* tests passed\\.)[ \\t\\r\\n]*\\z">>,
+    re:run(Plain, Pattern, [multiline, {capture, none}]) =:= match.

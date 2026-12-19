@@ -11,6 +11,8 @@ commands_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(C) -> ?_test(verify_and_accept(C)) end,
         fun(C) -> ?_test(failed_verification(C)) end,
+        fun(C) -> ?_test(scoped_verification(C)) end,
+        fun(C) -> ?_test(scoped_options(C)) end,
         fun(C) -> ?_test(conflicting_merge(C)) end,
         fun(C) -> ?_test(offline_merge_failure(C)) end,
         fun(C) -> ?_test(inbox_and_stale_headers(C)) end,
@@ -130,6 +132,83 @@ verify_and_accept(#{repo := Repo, base := Base} = C) ->
     ?assertEqual({ok, <<"after\n">>}, file:read_file(filename:join(Path, ?EXAMPLE))),
     ?assertEqual(Base, oid(Repo, <<"HEAD">>)),
     #{<<"events">> := [_ | _]} = work(["history", ?TASK]).
+
+scoped_options(C) ->
+    #{<<"id">> := Id, <<"candidate">> := Commit} = checked(C),
+    Before = only_item(),
+    History = work(["history", Id]),
+    lists:foreach(fun(Args) -> denied(Args) end, [
+        ["verify", Id, "--module"], ["verify", Id, "--module="],
+        ["verify", Id, "--module", "a,,b"], ["verify", Id, "--module", "a", "--module", "b"],
+        ["verify", Id, "--profile", "check", "--module", "a"],
+        ["verify", Id, "--module=a", "--profile=compile"],
+        ["merge", Id, "--module=a"], ["retry", Id, "--module=a"],
+        ["worker", "start", "--module=a"], ["watch", "--once", "--module=a"]
+    ]),
+    ?assertEqual(History, work(["history", Id])),
+    %% This fixture has no offline dependencies. Exercise both CLI forms
+    %% through the real verifier without a network or a sandbox requirement.
+    lists:foreach(fun(Args) ->
+        Error = denied(["verify", Id | Args]),
+        ?assertNotEqual(nomatch, binary:match(Error, <<"Scoped EUnit unavailable">>)),
+        ?assertEqual(Before, only_item())
+    end, [["--module=a_tests"], ["--profile", "eunit", "--module", "a_tests,b_tests", "--json"]]),
+    #{<<"events">> := Events} = work(["history", Id]),
+    [A,B] = [json:decode(D) || #{<<"action">> := <<"scoped_verification_finished">>,
+                                <<"detail">> := D} <- Events],
+    ?assertMatch(#{<<"commit">> := Commit, <<"modules">> := [<<"a_tests">>]}, A),
+    #{<<"modules">> := [<<"a_tests">>,<<"b_tests">>], <<"result">> := <<"unavailable">>,
+      <<"log">> := Log} = B,
+    ?assertNotEqual(maps:get(<<"log">>, A), Log),
+    {ok, Text} = file:read_file(Log),
+    ?assertNotEqual(nomatch, binary:match(Text, <<"scoped modules a_tests,b_tests">>)).
+
+scoped_verification(#{repo := Repo} = C) ->
+    Item = exported(),
+    work(["import", response(C, Item)]),
+    #{<<"id">> := Id, <<"candidate">> := Commit} = work(["prepare", ?TASK]),
+    Store = fun(F) -> erm_work_store:with(Repo, false, F) end,
+    Read = fun() -> Store(fun(S) -> erm_work_store:resolve(S, Id) end) end,
+    Verify = fun(Effect) ->
+        erm_work_flow:verify_modules(Store, Id, <<"a_tests,b_tests">>,
+            fun(R, Sha, Csv, _Log) ->
+                ?assertEqual({Repo, Commit, <<"a_tests,b_tests">>}, {R, Sha, Csv}),
+                Effect()
+            end)
+    end,
+    Original = Read(),
+    #{<<"state">> := <<"review">>, <<"scoped_verification">> :=
+        #{<<"result">> := <<"passed">>, <<"commit">> := Commit}} = Verify(fun() -> true end),
+    ?assertEqual(Original, Read()),
+    denied(["accept", Id]),
+    denied(["queue", Id]),
+    denied(["merge", Id]),
+    %% The start event is durable even while the verifier has the lease.
+    %% No item transition is needed to recover from a killed diagnostic.
+    ?assertMatch(#{<<"scoped_verification">> := #{<<"result">> := <<"unavailable">>,
+                                                   <<"reason">> := <<"fixture failure">>}},
+        Verify(fun() ->
+            #{<<"events">> := Events} = work(["history", Id]),
+            #{<<"action">> := <<"scoped_verification_started">>} = lists:last(Events),
+            throw({work_error, <<"fixture failure">>})
+        end)),
+    ?assertEqual(Original, Read()),
+    %% Even a failed diagnostic must preserve prior full verification and
+    %% preview evidence, including the module hints and timestamps.
+    Store(fun(S) ->
+        erm_work_store:change(S, Original, <<"fixture">>,
+            #{<<"state">> => <<"verified">>, <<"profile">> => <<"eunit">>,
+              <<"preview">> => Commit, <<"auto_log">> => <<"full.log">>})
+    end),
+    Verified = Read(),
+    ?assertMatch(#{<<"scoped_verification">> := #{<<"result">> := <<"failed">>}},
+                 Verify(fun() -> false end)),
+    ?assertEqual(Verified, Read()),
+    %% A concurrent repair can supersede the candidate during the build.
+    Stale = Verify(fun() -> work(["repair", Id]), true end),
+    ?assertMatch(#{<<"state">> := <<"exported">>, <<"scoped_verification">> :=
+                   #{<<"result">> := <<"stale">>, <<"commit">> := Commit}}, Stale),
+    ?assertMatch(#{<<"candidate">> := null, <<"profile">> := null}, Read()).
 
 failed_verification(C) ->
     checked(C),

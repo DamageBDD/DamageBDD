@@ -2,6 +2,10 @@
 %% the observed Git heads and never infers success from partial build logs.
 -module(erm_work_flow).
 -export([create/6, export/3, action/5]).
+-export([verify_modules/3]).
+-ifdef(TEST).
+-export([verify_modules/4]).
+-endif.
 -import(erm_work_os,[require/2]).
 -import(erm_work_git,[git/2,clean/4,oid/2]).
 -import(erm_work_store,[change/4,event/4]).
@@ -74,7 +78,9 @@ checkpoint(S=#{repo:=Repo},I=#{<<"branch">>:=Branch,<<"base">>:=Base,<<"scope">>
 ancestor(Repo,Base,Head) ->
     element(1,erm_work_git:run(Repo,["merge-base","--is-ancestor",Base,Head])) =:= 0.
 
-reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"onto">>,<<"integration">>],null).
+reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"onto">>,<<"integration">>,
+    <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
+    <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>],null).
 
 export(S=#{repo:=Repo,home:=Home,exports:=Exports},
        I=#{<<"id">>:=Id,<<"base">>:=Base,<<"branch">>:=Branch,<<"intent">>:=Intent},Repair) ->
@@ -89,17 +95,63 @@ export(S=#{repo:=Repo,home:=Home,exports:=Exports},
     end,
     {Manifest,Count,Excluded} = erm_work_git:archive(Repo,Dest,
         #{<<"schema">>=>1,<<"token">>=>Token,<<"base">>=>Base,
-          <<"scope">>=>maps:get(<<"scope">>,I),<<"intent">>=>Request}),
+          <<"scope">>=>maps:get(<<"scope">>,I),<<"intent">>=>Request,
+          <<"item">>=>Id,<<"target">>=><<"main">>,
+          <<"reply">>=><<"erm-",Token/binary,".patch">>}),
     Row = #{<<"token">>=>Token,<<"item">>=>Id,<<"manifest">>=>encode(Manifest),<<"archive">>=>Dest},
     {Next,Item} = change(S#{exports:=[Row|Exports]},I,Action,
                          (reset())#{<<"state">>=><<"exported">>,<<"token">>=>Token}),
-    {Next,Item#{<<"archive">>=>Dest,<<"files">>=>Count,<<"excluded">>=>Excluded}}.
+    {Next,Item#{<<"reply">>=><<"erm-",Token/binary,".patch">>,<<"archive">>=>Dest,<<"files">>=>Count,<<"excluded">>=>Excluded}}.
+
+reviewable() -> [<<"review">>,<<"checked">>,<<"verified">>].
+
+%% Scoped runs append history only. Never use change/4 here, even on failure:
+%% the full verification, preview, queue position and item timestamps belong
+%% to the normal workflow. A crash leaves just a start event and a private log.
+verify_modules(WithStore,Selector,Csv) ->
+    verify_modules(WithStore,Selector,Csv,fun erm_work_verify:run_modules/4).
+
+verify_modules(WithStore,Selector,Csv,Run) ->
+    Names = erm_work_verify:module_names(Csv),
+    erm_work_auto:with_verifier(WithStore,fun() ->
+        {Repo,Id,Evidence} = WithStore(fun(#{repo:=Root,home:=Home}=S) ->
+            #{<<"id">>:=Key,<<"state">>:=State,<<"candidate">>:=Candidate} =
+                erm_work_store:resolve(S,Selector),
+            require(lists:member(State,reviewable()),["Cannot use that action while ",State]),
+            require(is_binary(Candidate) andalso oid(Root,Candidate) =:= Candidate,"Missing candidate"),
+            Log = filename:join(Home,<<"scoped-",(erm_work_os:key())/binary,".log">>),
+            Details = #{<<"commit">>=>Candidate,<<"profile">>=><<"eunit">>,
+                        <<"modules">>=>Names,<<"log">>=>Log},
+            erm_work_store:save(event(S,Key,<<"scoped_verification_started">>,Details)),
+            {Root,Key,Details}
+        end),
+        #{<<"commit">>:=Commit,<<"log">>:=Path} = Evidence,
+        Outcome = try Run(Repo,Commit,Csv,Path) of
+            true -> #{<<"result">>=><<"passed">>};
+            false -> #{<<"result">>=><<"failed">>}
+        catch
+            throw:{work_error,Why} ->
+                #{<<"result">>=><<"unavailable">>,<<"reason">>=>erm_work_info:display(Why,1200)};
+            _:_ -> #{<<"result">>=><<"unavailable">>,<<"reason">>=><<"Verifier error. Inspect the log.">>}
+        end,
+        %% Reload under the short ledger lock so concurrent edits survive.
+        WithStore(fun(S) ->
+            #{<<"state">>:=State,<<"candidate">>:=Current} = erm_work_store:resolve(S,Id),
+            Result = case Current =:= Commit of
+                true -> Outcome;
+                false -> #{<<"result">>=><<"stale">>,<<"reason">>=><<"Candidate changed during this run.">>}
+            end,
+            Record = maps:merge(Evidence,Result),
+            erm_work_store:save(event(S,Id,<<"scoped_verification_finished">>,Record)),
+            #{<<"id">>=>Id,<<"state">>=>State,<<"scoped_verification">>=>Record}
+        end)
+    end).
 
 verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,Profile) ->
     Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
     Details = #{<<"commit">>=>Commit,<<"profile">>=>Profile,<<"log">>=>Log,<<"previous">>=>Before},
     {S1,Pending} = change(event(S,Id,<<"verification">>,Details),I,<<"start_verify">>,
-                          #{<<"state">>=><<"verifying">>,<<"profile">>=>null}),
+                          #{<<"state">>=><<"verifying">>,<<"profile">>=>null,<<"auto_error">>=>null}),
     try
         require(erm_work_verify:run(Repo,Commit,Profile,Log),"Verification failed")
     catch
@@ -203,8 +255,8 @@ acknowledge(S=#{repo:=Repo,main:=Main,learning:=Jobs},I,Receipt,Deployment) ->
 
 %% The item selector is deliberately independent of state and ranking.
 action(Cmd,S,I,Opts,Data) ->
-    Reviewable = [<<"review">>,<<"checked">>,<<"verified">>],
-    Early = [<<"active">>,<<"exported">>,<<"received">>,<<"repair">>|Reviewable],
+    Reviewable = reviewable(),
+    Early = [<<"active">>,<<"exported">>,<<"received">>,<<"repair">>,<<"verification_queued">>|Reviewable],
     Open = Early ++ [<<"accepted">>,<<"queued">>],
     Follow = maps:get(<<"--onto-main">>,Opts,false),
     States = case Cmd of
@@ -214,8 +266,9 @@ action(Cmd,S,I,Opts,Data) ->
         <<"repair">> when Follow -> Open;
         <<"repair">> -> Early;
         <<"prepare">> -> [<<"received">>,<<"repair">>];
-        <<"review">> -> Reviewable ++ [<<"accepted">>,<<"queued">>];
+        <<"review">> -> Reviewable ++ [<<"verification_queued">>,<<"auto_verifying">>,<<"accepted">>,<<"queued">>];
         <<"verify">> -> Reviewable;
+        <<"retry">> -> Reviewable;
         <<"accept">> -> [<<"checked">>,<<"verified">>];
         <<"queue">> -> [<<"accepted">>];
         <<"merge">> -> [<<"queued">>];
@@ -250,8 +303,25 @@ action(Cmd,S,I,Opts,Data) ->
         C when C =:= <<"export">>; C =:= <<"repair">> -> element(2,export(S,I,C =:= <<"repair">>));
         <<"prepare">> -> erm_work_inbox:prepare(S,I);
         <<"review">> ->
-            Diff = git(Repo,["diff","--no-ext-diff","--no-textconv","--no-color",maps:get(<<"base">>,I),Candidate]),
-            I#{<<"diff">>=>Diff};
+            {From,To} = case maps:is_key(<<"--preview">>,Opts) of
+                false -> {maps:get(<<"base">>,I),Candidate};
+                true ->
+                    Preview = maps:get(<<"preview">>,I,null),
+                    Against = maps:get(<<"preview_main">>,I,null),
+                    require(is_binary(Preview) andalso is_binary(Against),
+                            "No merged preview. Check history or retry the candidate."),
+                    require(Against =:= maps:get(main,S),"Main advanced. Retry before reviewing the preview."),
+                    {Against,Preview}
+            end,
+            Diff = git(Repo,["diff","--no-ext-diff","--no-textconv","--no-color",From,To]),
+            I#{<<"diff">>=>Diff,<<"review_base">>=>From,<<"review_commit">>=>To};
+        <<"retry">> ->
+            require(is_binary(Candidate) andalso oid(Repo,Candidate) =:= Candidate,"Missing candidate"),
+            clean(Repo,Path,maps:get(<<"branch">>,I),maps:get(<<"base">>,I)),
+            element(2,change(S,I,<<"retry_verification">>,
+                #{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"auto_error">>=>null,
+                  <<"auto_log">>=>null,<<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
+                  <<"verification_order">>=>length(maps:get(events,S))+1}));
         <<"verify">> ->
             {_,Passed,Log} = verify(S,I,Candidate,Profile),
             Passed#{<<"log">>=>Log};
@@ -260,6 +330,8 @@ action(Cmd,S,I,Opts,Data) ->
             element(2,advance(S,I,false));
         <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
         <<"merge">> -> integrate(S,I,Profile);
+        <<"recover">> when State =:= <<"auto_verifying">> ->
+            erm_work_auto:recover(S,I);
         <<"recover">> -> element(2,restore(S,I));
         <<"learned">> ->
             Receipt = case maps:find(<<"--receipt">>,Opts) of
