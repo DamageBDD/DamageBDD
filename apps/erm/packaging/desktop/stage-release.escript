@@ -259,6 +259,28 @@ required_executable(Path) ->
 copy(From,To,Mode) ->
     ok = filelib:ensure_dir(To), {ok,_} = file:copy(From,To), ok = file:change_mode(To,Mode).
 
+elocate_target(App) ->
+    filename:join(["..","lib",App,"priv","locate","elocate"]).
+
+managed_elocate(Target) ->
+    case filename:split(Target) of
+        ["..","lib","erm-" ++ Vsn,"priv","locate","elocate"] ->
+            safe_component(Vsn) andalso Target =:= elocate_target("erm-" ++ Vsn);
+        _ -> false
+    end.
+
+%% Rebuilding repairs the current version in place. For a version change,
+%% recheck the old link after a successful build before retiring it.
+elocate_link(Target, Path, [Old]) when Old =/= Target ->
+    case {file:read_link(Path),file:read_file_info(Path)} of
+        {{ok,Old},{error,enoent}} ->
+            ok = file:delete(Path),
+            ok = file:make_symlink(Target,Path);
+        _ -> error({conflicting_command_alias,Path})
+    end;
+elocate_link(Target, Path, _) ->
+    relative_link(Target, Path).
+
 relative_link(Target, Path) ->
     case file:read_link_info(Path) of
         {error,enoent} -> ok = file:make_symlink(Target,Path);
@@ -319,10 +341,13 @@ normalize_release_modes(Release) ->
     end, Entries).
 
 release_entries(Release) ->
-    {ok,#file_info{type=directory}} = file:read_link_info(Release),
-    release_entries(Release,Release,".").
+    release_entries(Release,none).
 
-release_entries(Release,Path,Relative) ->
+release_entries(Release,Recoverable) ->
+    {ok,#file_info{type=directory}} = file:read_link_info(Release),
+    release_entries(Release,Release,".",Recoverable).
+
+release_entries(Release,Path,Relative,Recoverable) ->
     case filename:basename(Path) of
         ".erlang.cookie" -> error({runtime_cookie_in_release,Path});
         _ -> ok
