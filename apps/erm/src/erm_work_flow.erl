@@ -1,7 +1,7 @@
 %% Write the pending state before an external effect. Recovery reconciles
 %% the observed Git heads and never infers success from partial build logs.
 -module(erm_work_flow).
--export([create/6, export/3, action/5]).
+-export([create/6, export/3, action/5, report_target/3]).
 -export([verify_modules/3]).
 -ifdef(TEST).
 -export([verify_modules/4]).
@@ -17,8 +17,10 @@ create(S=#{repo:=Repo,main:=Base},Text,Scope,Data,Security,Parent) ->
     Intent = erm_work_info:display(Text,1200),
     require(Intent =/= <<>>, "Describe the work first"),
     Modules = erm_work_info:hints(Intent,Data),
+    erm_work_os:checkpoint(),
     {S1,I} = erm_work_store:reserve(S,Intent,Scope,Security,Parent),
     {S2,Active} = restore(S1,I),
+    erm_work_os:checkpoint(),
     Fields = #{<<"modules">>=>encode(Modules)},
     case erm_work_info:suggest(Intent,Modules,Security =/= null) of
         none when Modules =:= [] -> {S2,Active};
@@ -80,9 +82,16 @@ ancestor(Repo,Base,Head) ->
 
 reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"onto">>,<<"integration">>,
     <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
-    <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>],null).
+    <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>,<<"codex_token">>,
+    <<"codex_handoff">>,<<"report_profile">>],null).
 
-export(S=#{repo:=Repo,home:=Home,exports:=Exports},
+export(S,I,Repair) ->
+    {Updated,Action,Token,Dest,Count,Excluded} = snapshot(S,I,Repair),
+    {Next,Item} = change(Updated,I,Action,
+                         (reset())#{<<"state">>=><<"exported">>,<<"token">>=>Token}),
+    {Next,Item#{<<"reply">>=><<"erm-",Token/binary,".patch">>,<<"archive">>=>Dest,<<"files">>=>Count,<<"excluded">>=>Excluded}}.
+
+snapshot(S=#{repo:=Repo,home:=Home,exports:=Exports},
        I=#{<<"id">>:=Id,<<"base">>:=Base,<<"branch">>:=Branch,<<"intent">>:=Intent},Repair) ->
     clean(Repo,maps:get(<<"path">>,I),Branch,Base),
     Token = erm_work_os:key(),
@@ -99,9 +108,60 @@ export(S=#{repo:=Repo,home:=Home,exports:=Exports},
           <<"item">>=>Id,<<"target">>=><<"main">>,
           <<"reply">>=><<"erm-",Token/binary,".patch">>}),
     Row = #{<<"token">>=>Token,<<"item">>=>Id,<<"manifest">>=>encode(Manifest),<<"archive">>=>Dest},
-    {Next,Item} = change(S#{exports:=[Row|Exports]},I,Action,
-                         (reset())#{<<"state">>=><<"exported">>,<<"token">>=>Token}),
-    {Next,Item#{<<"reply">>=><<"erm-",Token/binary,".patch">>,<<"archive">>=>Dest,<<"files">>=>Count,<<"excluded">>=>Excluded}}.
+    {S#{exports:=[Row|Exports]},Action,Token,Dest,Count,Excluded}.
+
+%% A verified work branch is never rewound. A failed integration gets a
+%% linked review branch with the original base and exact proposed candidate.
+report_target(S=#{main:=Main},I=#{<<"state">>:=<<"queued">>,<<"base">>:=Base,<<"id">>:=Id},Fresh) ->
+    %% Reuse the existing description. Preparing a report must not contact
+    %% even the optional local title model.
+    {Reserved,Record} = erm_work_store:reserve(S#{main:=Base},maps:get(<<"intent">>,I),
+        maps:get(<<"scope">>,I),maps:get(<<"security">>,I),Id),
+    {Next,Child} = restore(Reserved,Record),
+    erm_work_store:ref(Next,Child,<<"candidate">>,maps:get(<<"candidate">>,I)),
+    {Bound,New} = handoff(Next#{main:=Main},Child,I,
+        #{<<"title">>=>erm_work_info:display(<<"Follow-up: ",(maps:get(<<"title">>,I))/binary>>,80),
+          <<"report_profile">>=>maps:get(<<"report_profile">>,I,null),
+          <<"auto_error">>=><<"Merge verification failed">>,<<"auto_log">>=>maps:get(<<"detail">>,Fresh)}),
+    Linked = event(Bound,Id,<<"replaced_by">>,#{<<"replacement">>=>maps:get(<<"id">>,New)}),
+    {Done,_} = change(Linked,I,<<"superseded">>,#{<<"state">>=><<"superseded">>}),
+    erm_work_info:enrich(Done,New);
+report_target(S,#{<<"state">>:=<<"review">>}=I,Fresh) ->
+    case erm_work_inbox:codex_bound(S,I) of
+        true -> Fresh;
+        false ->
+            {Next,New} = handoff(S,I,I,#{}),
+            erm_work_info:enrich(Next,New)
+    end.
+
+%% Only an explicit handoff can authorise revisions of downloaded work.
+%% Keep the original inbox record intact. A new token isolates the chat
+%% from any earlier window that happened to open the browser export.
+handoff(S,Target,Source,Extra) ->
+    #{<<"token">>:=Old,<<"candidate">>:=Candidate,<<"patch">>:=Patch} = Source,
+    Original = case maps:get(<<"codex_handoff">>,Source,null) of
+        #{<<"original_token">>:=T} -> T;
+        _ -> Old
+    end,
+    require(is_binary(Patch) andalso lists:any(fun(R) ->
+        maps:get(<<"token">>,R) =:= Original andalso maps:get(<<"digest">>,R) =:= Patch
+    end,maps:get(inbox,S)), "Missing original patch. Check history."),
+    SourceId = maps:get(<<"id">>,Source),
+    [Previous] = [json:decode(M) || #{<<"item">>:=K,<<"token">>:=Key,<<"manifest">>:=M}
+                  <- maps:get(exports,S), K =:= SourceId, Key =:= Old],
+    {Updated,_,Token,Dest,_,_} = snapshot(S,Target,false),
+    [#{<<"manifest">>:=Bytes}|_] = maps:get(exports,Updated),
+    Keys = [<<"files">>,<<"scope">>,<<"base">>],
+    case maps:with(Keys,Previous) =:= maps:with(Keys,json:decode(Bytes)) of
+        true -> ok;
+        false ->
+            file:delete(Dest),
+            require(false,"The exported files changed. Review a new snapshot before continuing.")
+    end,
+    Binding = #{<<"token">>=>Token,<<"original_token">>=>Original,
+                <<"patch">>=>Patch,<<"candidate">>=>Candidate},
+    change(Updated,Target,<<"codex_handoff">>,Extra#{<<"state">>=><<"review">>,<<"token">>=>Token,
+        <<"codex_token">>=>Token,<<"codex_handoff">>=>Binding,<<"candidate">>=>Candidate,<<"patch">>=>Patch}).
 
 reviewable() -> [<<"review">>,<<"checked">>,<<"verified">>].
 
@@ -153,11 +213,22 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
     {S1,Pending} = change(event(S,Id,<<"verification">>,Details),I,<<"start_verify">>,
                           #{<<"state">>=><<"verifying">>,<<"profile">>=>null,<<"auto_error">>=>null}),
     try
-        require(erm_work_verify:run(Repo,Commit,Profile,Log),"Verification failed")
+        erm_work_os:checkpoint(),
+        PassedCheck = erm_work_verify:run(Repo,Commit,Profile,Log),
+        erm_work_os:checkpoint(),
+        require(PassedCheck,"Verification failed")
     catch
+        throw:{work_cancelled,_}=Cancelled ->
+            Back = case Before of <<"queued">> -> <<"queued">>; _ -> <<"review">> end,
+            Partial = case filelib:is_regular(Log) of true -> Log; false -> null end,
+            change(S1,Pending,<<"verification_aborted">>,#{<<"state">>=>Back,<<"profile">>=>null,
+                <<"auto_error">>=><<"Verification aborted">>,<<"auto_log">>=>Partial,
+                <<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null}),
+            throw(Cancelled);
         Class:Reason:Stack ->
             Failed = case Before of <<"queued">> -> <<"queued">>; _ -> <<"review">> end,
-            change(S1,Pending,<<"verify_failed">>,#{<<"state">>=>Failed,<<"profile">>=>null}),
+            change(S1,Pending,<<"verify_failed">>,#{<<"state">>=>Failed,<<"profile">>=>null,
+                <<"report_profile">>=>Profile}),
             case Reason of
                 {work_error,Msg} -> require(false,[Msg," (log ",Log,")"]);
                 _ -> erlang:raise(Class,Reason,Stack)
@@ -179,6 +250,8 @@ heads(_,#{<<"path">>:=Path,<<"branch">>:=Branch,<<"base">>:=Old,<<"candidate">>:
 advance(S=#{repo:=Repo},I,Main) ->
     {Path,Branch,Expected,Target} = heads(S,I,Main),
     clean(Repo,Path,Branch,Expected),
+    %% After this point complete the Git update and ledger receipt together.
+    erm_work_os:checkpoint(),
     State = case Main of true -> <<"integrating">>; false -> <<"accepting">> end,
     {S1,Pending} = change(S,I,<<"advance">>,#{<<"state">>=>State}),
     git(Path,["merge","--no-autostash","--no-overwrite-ignore","--ff-only",Target]),
@@ -194,6 +267,7 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
       <<"scope">>:=Scope,<<"title">>:=Title} = I,
     clean(Repo,Repo,<<"main">>,Main),
     clean(Repo,Path,Branch,Candidate),
+    erm_work_os:checkpoint(),
     Commit = try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
         <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>)
     catch throw:{work_error,Why} = Error ->
@@ -204,6 +278,7 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
         erm_work_store:save(event(S,Id,<<"merge_blocked">>,Block)),
         throw(Error)
     end,
+    erm_work_os:checkpoint(),
     erm_work_store:ref(S,I,<<"integration">>,Commit),
     {S1,I1} = change(S,I,<<"merge_candidate">>,#{<<"onto">>=>Main,<<"integration">>=>Commit}),
     {S2,Verified,Log} = verify(S1,I1,Commit,Profile),
@@ -282,6 +357,7 @@ action(Cmd,S,I,Opts,Data) ->
         <<"review">> -> Reviewable ++ [<<"verification_queued">>,<<"auto_verifying">>,<<"accepted">>,<<"queued">>];
         <<"verify">> -> Reviewable;
         <<"retry">> -> Reviewable;
+        <<"abort">> -> [<<"verification_queued">>,<<"auto_verifying">>];
         <<"accept">> -> [<<"checked">>,<<"verified">>];
         <<"queue">> -> [<<"accepted">>];
         <<"merge">> -> [<<"queued">>];
@@ -315,6 +391,7 @@ action(Cmd,S,I,Opts,Data) ->
             Result;
         C when C =:= <<"export">>; C =:= <<"repair">> -> element(2,export(S,I,C =:= <<"repair">>));
         <<"prepare">> -> erm_work_inbox:prepare(S,I);
+        <<"abort">> -> erm_work_auto:abort(S,I);
         <<"review">> ->
             {From,To} = case maps:is_key(<<"--preview">>,Opts) of
                 false -> {maps:get(<<"base">>,I),Candidate};
@@ -334,7 +411,7 @@ action(Cmd,S,I,Opts,Data) ->
             element(2,change(S,I,<<"retry_verification">>,
                 #{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"auto_error">>=>null,
                   <<"auto_log">>=>null,<<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
-                  <<"verification_order">>=>length(maps:get(events,S))+1}));
+                  <<"report_profile">>=>null,<<"verification_order">>=>length(maps:get(events,S))+1}));
         <<"verify">> ->
             {_,Passed,Log} = verify(S,I,Candidate,Profile),
             Passed#{<<"log">>=>Log};

@@ -43,7 +43,7 @@ init([]) ->
         Repo = os:getenv("ERM_WORK_REPO", ""),
         W = build(Repo),
         reveal(),
-        S = #{window => W, monitor => Monitor, job => idle, rows => [], repos => [],
+        S = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
@@ -136,12 +136,19 @@ handle_info({gtkgs, wb_copy_command, click, _, _}, #{command := Cmd} = S) when C
 handle_info({gtkgs, wb_close_view, click, _, _}, S) -> {noreply, close_view(S)};
 handle_info({gtkgs, wb_previous, click, _, _}, S) -> {noreply, page(-1, S)};
 handle_info({gtkgs, wb_next, click, _, _}, S) -> {noreply, page(1, S)};
+handle_info({gtkgs, wb_abort, click, _, _}, #{job := {_,_,_}, cancel := Flag} = S) ->
+    atomics:put(Flag, 1, 1),
+    set(wb_abort, {enable, false}),
+    message("Stopping at the next safe point. Completed steps will be kept…"),
+    {noreply, S};
 handle_info({gtkgs, wb_cancel, click, _, _}, #{job := idle} = S) ->
     {noreply, buttons(S#{confirm := none})};
 handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
     {noreply, action(Action, true, S)};
 handle_info({gtkgs, wb_start_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, start_worker(S)};
+    {noreply, worker(worker, "start", S)};
+handle_info({gtkgs, wb_stop_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
+    {noreply, worker(stop_worker, "stop", S)};
 handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none} = S) ->
     case lists:keyfind(Name, 1, actions()) of
         {_, Action, _, _} -> {noreply, action(Action, false, S)};
@@ -149,13 +156,15 @@ handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none} = S) ->
     end;
 handle_info({work_done, Pid, Result}, #{job := {Pid, Ref, Kind}} = S) ->
     demonitor(Ref, [flush]),
+    set(wb_abort, {show, false}),
     controls(true),
     set(wb_forget, {enable, saved(input(wb_repo), S)}),
-    {noreply, render(Kind, Result, S#{job := idle})};
+    {noreply, render(Kind, Result, S#{job := idle, cancel := undefined})};
 handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}} = S) ->
+    set(wb_abort, {show, false}),
     controls(true),
     message("Workbench stopped. Refresh before retrying."),
-    {noreply, clear(S#{job := idle, pending := true})};
+    {noreply, clear(S#{job := idle, cancel := undefined, pending := true})};
 handle_info(_, S) -> {noreply, S}.
 
 %% A bounded job may finish even if the window closes. Never cancel a
@@ -170,7 +179,7 @@ reveal() ->
     set(wb_window, {show, true}),
     set(case input(wb_repo) of <<>> -> wb_repo; _ -> wb_query end, {setfocus, true}).
 
-%% A browser-delivered candidate must never be adopted by a Codex thread.
+%% Downloaded work needs a confirmed handoff and a fresh session token.
 %% The session backend separately rechecks the ledger on open and send.
 codex_item(#{<<"state">> := <<"exported">>, <<"token">> := Token}) -> is_binary(Token);
 codex_item(#{<<"state">> := State, <<"token">> := Token, <<"codex_token">> := Token}) ->
@@ -178,31 +187,33 @@ codex_item(#{<<"state">> := State, <<"token">> := Token, <<"codex_token">> := To
                                                  <<"review">>, <<"checked">>, <<"verified">>]);
 codex_item(_) -> false.
 
-open_codex(#{job := idle, target := Repo, selected := Id, rows := Rows, chats := Chats} = S)
+open_codex(#{job := idle, target := Repo, selected := Id,
+             item := #{<<"id">> := Id, <<"merge_status">> := <<"unmerged">>} = Item} = S)
         when is_binary(Repo), is_binary(Id) ->
-    Match = [Token || Row = #{<<"id">> := K, <<"token">> := Token} <- Rows,
-                      K =:= Id, codex_item(Row)],
-    case {input(wb_repo), saved(Repo, S), Match} of
-        {Repo, true, [Token]} ->
-            Key = {Repo, Id, Token},
-            Live = maps:filter(fun(_, P) -> is_process_alive(P) end, Chats),
-            case maps:find(Key, Live) of
-                {ok, P} -> gen_server:cast(P, show), S#{chats := Live};
-                error ->
-                    Owner = self(),
-                    controls(false),
-                    set(wb_forget, {enable, false}),
-                    message("Opening ERM Chat…"),
-                    {Pid, Ref} = spawn_monitor(fun() ->
-                        Result = try erm_chat:open_codex(Repo, Id)
-                                 catch _:_ -> {error, chat_unavailable} end,
-                        Owner ! {work_done, self(), Result}
-                    end),
-                    S#{job := {Pid, Ref, {chat, Key}}, chats := Live}
-            end;
-        _ -> message("Refresh and select a current snapshot."), S
+    case input(wb_repo) =:= Repo andalso saved(Repo, S) andalso codex_item(Item) of
+        true -> open_chat(Repo, Item, none, S);
+        false -> message("Refresh and select a current snapshot."), S
     end;
 open_codex(S) -> S.
+
+open_chat(Repo, #{<<"id">> := Id, <<"token">> := Token} = Item, Draft, #{chats := Chats} = S) ->
+    Key = {Repo, Id, Token},
+    Live = maps:filter(fun(_, P) -> is_process_alive(P) end, Chats),
+    message("Opening ERM Chat…"),
+    spawn_job({chat, Key}, fun(Stopped) ->
+        Open = case maps:find(Key, Live) of
+            {ok, P} -> gen_server:cast(P, show), {ok, P};
+            error -> try erm_chat:open_codex(Repo, Id) catch _:_ -> {error, chat_unavailable} end
+        end,
+        case Open of
+            {ok, Pid} when is_binary(Draft) ->
+                case erm_chat_codex:draft(Pid, Item, Draft, Stopped) of
+                    ok -> {draft, Pid};
+                    {error, Why} -> {draft_error, Pid, Why}
+                end;
+            _ -> Open
+        end
+    end, S#{chats := Live}).
 
 request(_, #{job := Job} = S) when Job =/= idle -> S;
 request(Kind, S) ->
@@ -246,6 +257,7 @@ bind(Repo, #{target := Repo} = S) -> S;
 bind(Repo, S) ->
     New = S#{target := Repo, cursor := #{}, pending := false},
     set(wb_start_worker, {show, false}),
+    set(wb_stop_worker, {show, false}),
     watch_note(New, <<"Watching downloads">>),
     New.
 
@@ -292,7 +304,10 @@ polled(_, _, {error, Why}, S) ->
     watch_note(S, Why), S;
 polled(Repo, View, {Summary, Next, Reply}, S = #{job := Job, view := Current}) ->
     S1 = S#{cursor := Next},
-    set(wb_start_worker, {show, maps:get(<<"worker">>, Summary, undefined) =:= <<"stopped">>}),
+    case Job =:= idle andalso View =:= Current of
+        true -> worker_buttons(maps:get(<<"worker">>, Summary, undefined));
+        false -> ok
+    end,
     watch_note(S1, maps:get(<<"message">>, Summary, <<"Watching downloads">>)),
     case Reply of
         unchanged -> S1;
@@ -319,11 +334,20 @@ spawn_job(Kind, Fun, S) ->
     controls(false),
     set(wb_forget, {enable, false}),
     Owner = self(),
+    Flag = atomics:new(1, []),
+    Stopped = fun() -> atomics:get(Flag, 1) =:= 1 end,
+    set(wb_abort, [{show, true}, {enable, true}]),
     {Pid, Ref} = spawn_monitor(fun() ->
         process_flag(sensitive, true),
-        Owner ! {work_done, self(), Fun()}
+        Result = try erm_work_os:with_cancel(Stopped, fun() ->
+            erm_work_os:checkpoint(),
+            case is_function(Fun, 1) of true -> Fun(Stopped); false -> Fun() end
+        end) catch
+            throw:{work_cancelled, Why} -> {aborted, Why}
+        end,
+        Owner ! {work_done, self(), Result}
     end),
-    S#{job := {Pid, Ref, Kind}}.
+    S#{job := {Pid, Ref, Kind}, cancel := Flag}.
 
 %% Static widget names and verbs keep patch text, prompts and copied
 %% commands out of the dispatcher. Never reuse a button for a different verb.
@@ -333,6 +357,8 @@ actions() -> [
     {wb_review, <<"review">>, "Review diff", "Read the exact candidate changes against their base"},
     {wb_preview, <<"preview">>, "Merged preview", "Inspect the worker's combined changes against current main"},
     {wb_log, <<"log">>, "View log", "Read the latest verification log locally"},
+    {wb_report, <<"report">>, "Report to Codex", "Open an editable failure report. Review it before sending"},
+    {wb_abort_checks, <<"abort">>, "Abort checks", "Stop only this verification attempt and keep the candidate for review"},
     {wb_verify, <<"verify">>, "Verify EUnit", "Run the full offline EUnit profile on this candidate now"},
     {wb_retry, <<"retry">>, "Retry checks", "Queue automatic verification, including a preview if main moved"},
     {wb_repair, <<"repair">>, "Repair", "Create a replacement snapshot for a corrected reply"},
@@ -356,6 +382,7 @@ review_key(Item) ->
 buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     set(wb_start_worker, {enable, Normal}),
+    set(wb_stop_worker, {enable, Normal}),
     [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
     [set(Name, {show, not Normal}) || Name <- [wb_question, wb_confirm, wb_cancel]],
     S.
@@ -380,6 +407,13 @@ action(_, _, S) -> S.
 confirmation(<<"merge">>, #{<<"title">> := Title, <<"candidate">> := Candidate, <<"main_head">> := Main}) ->
     {"Confirm merge", ["Merge “", line(Title), "” (",short(Candidate),") into local main at ",short(Main),
                        "? ERM will run EUnit first. Nothing will be pushed."]};
+confirmation(<<"report">>, #{<<"state">> := <<"queued">>}) ->
+    {"Start follow-up", "Supersede the queue entry and open its candidate in a new Codex chat? The accepted branch stays intact."};
+confirmation(<<"report">>, Item) ->
+    case codex_item(Item) of
+        true -> none;
+        false -> {"Start Codex chat", "Keep this candidate and start a separate Codex chat? Earlier replies expire. Review the report before sending."}
+    end;
 confirmation(<<"repair">>, _) ->
     {"Replace snapshot", "Replace this candidate with a new request? Earlier replies will expire."};
 confirmation(<<"export">>, #{<<"state">> := <<"exported">>}) ->
@@ -390,34 +424,45 @@ confirmation(_, _) -> none.
 
 short(Sha) -> binary:part(Sha, 0, min(12, byte_size(Sha))).
 
-start_worker(#{target := Repo} = S) when is_binary(Repo) ->
+worker_buttons(State) ->
+    set(wb_start_worker, {show, State =:= <<"stopped">>}),
+    set(wb_stop_worker, {show, State =:= <<"running">>}).
+
+worker(Action, Command, #{target := Repo} = S) when is_binary(Repo) ->
     case input(wb_repo) =:= Repo andalso saved(Repo, S) of
-        true -> perform(worker, Repo, fun() -> erm_work:request(["--repo",Repo,"worker","start"]) end, S);
+        true -> perform(Action, Repo, fun() -> erm_work:request(["--repo",Repo,"worker",Command]) end, S);
         false -> S
     end;
-start_worker(S) -> S.
+worker(_, _, S) -> S.
 
 perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit on the candidate…";
         <<"merge">> -> "Testing the combined commit before updating local main…";
+        <<"report">> -> "Preparing an editable report from the local log…";
+        <<"abort">> -> "Stopping this verification attempt…";
         worker -> "Starting the verification worker…";
+        stop_worker -> "Stopping new intake and verification…";
         _ -> "Loading work…"
     end),
     %% A poll sent before this click cannot overwrite the result. Refresh the
     %% original search, even while paused and even after a failed transaction.
     spawn_job({action, Repo, Action}, fun() ->
         case Fun() of
-            {ok, #{<<"diff">> := _} = R} -> {view, R};
-            {ok, #{<<"events">> := _} = R} -> {view, R};
-            {ok, #{<<"log_text">> := _} = R} -> {view, R};
+            {ok, #{<<"report_text">> := Text, <<"item">> := Bound}} ->
+                erm_work_os:checkpoint(), {report, Bound, Text};
+            {ok, R} when is_map_key(<<"diff">>,R); is_map_key(<<"events">>,R); is_map_key(<<"log_text">>,R) ->
+                erm_work_os:checkpoint(), {view, R};
             Result ->
                 Args = case {Action, Result, Mode} of
                     {<<"followup">>, {ok, _}, _} -> ["status"];
                     {_, _, {find, Q}} -> ["find", Q];
                     _ -> ["status"]
                 end,
-                {refresh, Result, run(["--repo", Repo | Args])}
+                %% A late abort may stop the refresh after the write has
+                %% already committed. Never describe that write as aborted.
+                try {refresh, Result, run(["--repo", Repo | Args])}
+                catch throw:{work_cancelled,_} -> {refresh_stopped,Result} end
         end
     end, S#{view := {make_ref(), Mode}}).
 
@@ -429,11 +474,33 @@ run(Args) ->
         {error, Reason} -> {error, line(Reason)}
     end.
 
+render(cancelled, {aborted, _}, S) ->
+    message("Refresh aborted. Refresh again to check the latest state."), clear(S#{pending := true});
+render(Kind, {aborted, _}, S) when Kind =:= status; Kind =:= find; Kind =:= repos ->
+    message("Loading stopped. Refresh to load the latest work."), S;
+render({action, _, worker}, {aborted, _}, S) ->
+    message("Stopped waiting for the worker. If already enabled, use Stop worker to disable it."),
+    set(wb_stop_worker, {show, true}), S#{pending := true};
+render(_, {aborted, _}, #{target := Repo, view := {_, Mode}} = S) when is_binary(Repo) ->
+    message("Operation aborted. Checking the latest state…"),
+    Args = case Mode of {find,Q} -> ["find",Q]; _ -> ["status"] end,
+    spawn_job(cancelled, fun() -> run(["--repo",Repo|Args]) end,
+              close_view(S#{view := {make_ref(),Mode}, confirm := none}));
+render(_, {aborted, _}, S) ->
+    message("Operation aborted. Completed steps were kept."), S;
+render(cancelled, #{<<"items">> := _} = Data, S) ->
+    Updated = render(status, Data, S),
+    message("Operation aborted. Completed steps were kept."), Updated;
 render({action, Repo, Action}, Reply, #{target := Repo} = S) ->
     case input(wb_repo) =:= Repo of
         true -> action_result(Action, Reply, S);
         false -> clear(bind(undefined, S))
     end;
+render({chat, Key}, {draft, Pid}, #{chats := Chats} = S) ->
+    message("Report ready in ERM Chat. Check for private data before choosing Send report to Codex."),
+    S#{chats := Chats#{Key => Pid}};
+render({chat, Key}, {draft_error, Pid, Why}, #{chats := Chats} = S) ->
+    message(Why), S#{chats := Chats#{Key => Pid}};
 render({chat, Key}, {ok, Pid}, #{chats := Chats} = S) when is_pid(Pid) ->
     message("Opened in ERM Chat. Review the request before sending."),
     S#{chats := Chats#{Key => Pid}};
@@ -492,6 +559,15 @@ render(Kind, #{<<"items">> := Items} = Data, S) when is_list(Items) ->
     S1;
 render(_, _, S) -> message("Unexpected response. Check erm work status."), S.
 
+action_result(Action, {refresh_stopped, Result}, S) ->
+    Outcome = case Result of {ok,_} -> success(Action); {error,Why} -> Why end,
+    message([Outcome," Refresh stopped. Refresh again to see the current state."]),
+    clear(S#{pending := true});
+action_result(<<"report">>, {report, #{<<"id">> := Id, <<"repository">> := Repo} = Item, Text},
+              #{rows := Rows, selected := Previous} = S) ->
+    Updated = [case maps:get(<<"id">>, R) of Previous -> Item; _ -> R end || R <- Rows],
+    S1 = rows(Updated, S#{selected := Id, pending := true}),
+    open_chat(Repo, Item, Text, S1);
 action_result(Action, {view, #{<<"diff">> := Diff, <<"review_commit">> := Commit}}, S) ->
     case Action of
         <<"review">> ->
@@ -501,7 +577,7 @@ action_result(Action, {view, #{<<"diff">> := Diff, <<"review_commit">> := Commit
             show_view(Title, Diff, buttons(S#{reviewed := review_key(Item)}));
         <<"preview">> -> show_view(<<"Merged preview ", (short(Commit))/binary>>, Diff, S)
     end;
-action_result(_, {view, #{<<"log_text">> := Text}}, S) -> show_view(<<"Verification log">>, Text, S);
+action_result(_, {view, #{<<"log_text">> := Text}}, S) -> show_view(<<"Verification log">>, erm_work_info:clean_log(Text), S);
 action_result(_, {view, #{<<"events">> := Events}}, S) ->
     Lines = [[integer_to_binary(N), "  ", A, "\n", D, "\n\n"] ||
               #{<<"seq">> := N, <<"action">> := A, <<"detail">> := D} <- lists:reverse(Events)],
@@ -512,7 +588,8 @@ action_result(_, {refresh, Result, {error, Reason}}, S) ->
 action_result(Action, {refresh, Result, Data}, S) ->
     S1 = case {Action, Result} of
         {<<"followup">>, {ok, #{<<"id">> := Id}}} -> S#{selected := Id, view := {make_ref(), status}};
-        {worker, {ok, _}} -> set(wb_start_worker, {show, false}), S;
+        {worker, {ok, _}} -> worker_buttons(<<"running">>), S;
+        {stop_worker, {ok, _}} -> worker_buttons(<<"stopped">>), S;
         _ -> S
     end,
     Kind = case maps:get(view, S1) of {_, status} -> status; _ -> find end,
@@ -523,6 +600,7 @@ action_result(Action, {refresh, Result, Data}, S) ->
     end,
     Updated.
 
+success(<<"abort">>) -> "Verification aborted. The candidate is available for review or retry.";
 success(<<"accept">>) -> "Accepted on the work branch. Queue for merge when ready.";
 success(<<"queue">>) -> "Queued. Check the target and confirm the merge separately.";
 success(<<"merge">>) -> "Merged into local main. Nothing was pushed.";
@@ -532,6 +610,7 @@ success(<<"prepare">>) -> "Candidate prepared. Review the diff and run EUnit.";
 success(<<"recover">>) -> "Recovery finished. Check the selected item.";
 success(<<"learned">>) -> "Recorded the matching ECAI learning cycle.";
 success(worker) -> "Verification worker running.";
+success(stop_worker) -> "New checks paused for this repository. Use Abort checks to stop an active verification.";
 success(_) -> "Snapshot ready. Open ERM Chat or attach the archive to ChatGPT.".
 
 %% Only the visible page is sent to GTK. Keep newlines and tabs, render as
@@ -665,7 +744,12 @@ select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path
     set(wb_copy_extra, [{label, ExtraLabel}, {show, Extra =/= <<>> andalso Extra =/= Path}]),
     Prompt = prompt_identity(Row, filename:extension(Extra)),
     set(wb_copy_prompt, {show, Prompt =/= undefined}),
-    set(wb_codex, {show, codex_item(Row) andalso maps:get(<<"merge_status">>, Row, unknown) =:= <<"unmerged">>}),
+    ChatLabel = case maps:get(<<"state">>, Row) of
+        <<"exported">> -> "Open in ERM Chat";
+        _ -> "Resume Codex chat"
+    end,
+    set(wb_codex, [{label, ChatLabel}, {show, codex_item(Row) andalso
+        maps:get(<<"merge_status">>, Row, unknown) =:= <<"unmerged">>}]),
     set(wb_hint, [{label, string:slice(Detail, 0, 420)}, {tooltip, Detail}]),
     set(wb_command, {label, line(Cmd)}),
     set(wb_copy_command, {enable, Cmd =/= <<>>}),
@@ -693,7 +777,7 @@ line(_) -> <<>>.
 
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
-                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker,
+                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker,
                                   wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) ->
@@ -709,6 +793,8 @@ build(Repo) ->
     Header = row(Root),
     widget(label, undefined, Header, [{label, "Workbench"}, {class, "wb_title"}]),
     label(Header, wb_note, "Loading trusted repositories…", "wb_note"),
+    button(Header, wb_abort, "Abort operation", [{show, false},
+        {tooltip, "Stop the current operation at a safe point. Completed Git changes are kept."}]),
     label(Root, undefined, "Trusted repositories", "wb_section"),
     widget(listbox, wb_recent, Root, [{items, []}, {min_height, 68}, {show, false},
                                       {accessible_label, "Trusted repositories"}]),
@@ -729,6 +815,8 @@ build(Repo) ->
     label(Actions, wb_watch_note, "Open a trusted checkout to match downloads", "wb_note"),
     button(Actions, wb_start_worker, "Start worker", [{show, false},
         {tooltip, "Enable automatic intake and verification for this repository on the ERM node"}]),
+    button(Actions, wb_stop_worker, "Stop worker", [{show, false},
+        {tooltip, "Disable automatic intake for this repository until restarted. Use Abort checks to stop the active job."}]),
     button(Actions, wb_watch, "Pause updates", [
         {tooltip, "Pause new scans in this window. A running check can finish."}]),
     label(Root, undefined, "Work items", "wb_section"),
@@ -770,7 +858,7 @@ build(Repo) ->
     W.
 
 primary(N) ->
-    case lists:member(N, [wb_export,wb_prepare,wb_accept,wb_queue,wb_merge,wb_recover]) of
+    case lists:member(N, [wb_export,wb_prepare,wb_report,wb_accept,wb_queue,wb_merge,wb_recover]) of
         true -> [{class, "wb_primary"}];
         false -> []
     end.

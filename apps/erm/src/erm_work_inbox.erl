@@ -3,7 +3,7 @@
 -module(erm_work_inbox).
 -include_lib("kernel/include/file.hrl").
 -export([import_patch/3, associate/3, dismiss/3, prepare/2, downloads/3, summarizer/2, summarize/3]).
--export([codex/5, from_codex/2]).
+-export([codex/5, from_codex/2, codex_bound/2]).
 -import(erm_work_os, [require/2, digest/1]).
 
 -define(MAX_PATCH, 16 bsl 20).
@@ -268,7 +268,7 @@ enqueue(S=#{inbox:=Rows},I,Row=#{<<"token">>:=Token,<<"digest">>:=H},Candidate,C
     CodexToken = case maps:get(<<"source">>,Row,null) of <<"codex">> -> Token; _ -> null end,
     {Next,_} = erm_work_store:change(Bound,I,<<"verification_queued">>,
         #{<<"state">>=><<"verification_queued">>,<<"candidate">>=>Candidate,
-          <<"codex_token">>=>CodexToken,
+          <<"codex_token">>=>CodexToken,<<"codex_handoff">>=>null,<<"report_profile">>=>null,
           <<"verification_order">>=>Seq,<<"patch">>=>H,<<"token">>=>Token,
           <<"auto_job">>=>null,<<"auto_profile">>=>null,<<"auto_log">>=>null,
           <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,
@@ -285,13 +285,19 @@ from_codex(#{inbox:=Rows},#{<<"token">>:=Token,<<"patch">>:=Digest}) ->
         (_) -> false
     end,Rows).
 
+codex_bound(#{inbox:=Rows},#{<<"token">>:=T,<<"codex_token">>:=T,<<"patch">>:=H,<<"candidate">>:=C,
+        <<"codex_handoff">>:=#{<<"token">>:=T,<<"original_token">>:=Old,<<"patch">>:=H,<<"candidate">>:=C}})
+  when is_binary(T), is_binary(Old), T =/= Old, is_binary(C), is_binary(H) ->
+    lists:any(fun(R) -> maps:get(<<"token">>,R) =:= Old andalso maps:get(<<"digest">>,R) =:= H end,Rows);
+codex_bound(S,I) -> from_codex(S,I).
+
 codex(S=#{inbox:=Rows},I=#{<<"token">>:=Token,<<"base">>:=Base,<<"state">>:=State,
                          <<"patch">>:=Prev,<<"id">>:=Id},Data,Tree,Revise) ->
     require(byte_size(Data) =< ?MAX_PATCH andalso headers(Data) =:= {Token,Base},
             "Invalid Codex patch envelope or patch over 16 MiB"),
     H = digest(Data),
     Allowed = State =:= <<"exported">> orelse
-        (Revise =:= true andalso from_codex(S,I) andalso
+        (Revise =:= true andalso codex_bound(S,I) andalso
          lists:member(State,[<<"review">>,<<"checked">>,<<"verified">>])),
     case H =:= Prev of
         true -> #{<<"status">>=><<"unchanged">>,<<"id">>=>Id,<<"patch">>=>H};

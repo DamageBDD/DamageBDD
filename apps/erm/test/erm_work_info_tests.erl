@@ -1,6 +1,49 @@
 -module(erm_work_info_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+clean_log_test() ->
+    B = <<16#80, "\e[1;31mfailed\e[0m\r\n?[32m.?[0m \e]0;title", 7,
+          16#202e/utf8, 0, "λ"/utf8, 16#e2>>,
+    ?assertEqual(<<"�failed\n. λ�"/utf8>>, erm_work_info:clean_log(B)).
+
+report_test() ->
+    SHA = binary:copy(<<"a">>, 40),
+    Item = #{<<"candidate">> => SHA, <<"scope">> => <<"apps/damage">>, <<"state">> => <<"review">>,
+             <<"auto_profile">> => <<"compile">>, <<"token">> => <<"PRIVATE-TOKEN">>,
+             <<"preview_log">> => <<"/home/steven/out.log">>, <<"detail">> => <<"/home/steven/out.log">>},
+    Noise = binary:copy(<<"src/foo.erl:57: warning about unused variable\n">>, 1100),
+    Log = <<"Candidate ", SHA/binary, "  profile eunit\n", Noise/binary,
+            "wallet_tests: balance_test...?[31m*failed*?[0m\n**error:{assertEqual,\n"
+            " {expected,42},\n {value,0}}\n", Noise/binary, "Failed: 1. Skipped: 0. Passed: 300.\n">>,
+    Text = erm_work_info:report(Item, Log),
+    lists:foreach(fun(T) -> ?assertNotEqual(nomatch, binary:match(Text,T)) end,
+        [SHA, <<"Scope apps/damage">>, <<"State review">>, <<"merged preview">>, <<"Profile eunit">>,
+         <<"untrusted">>, <<"balance_test">>, <<"{expected,42}">>, <<"{value,0}">>, <<"Failed: 1">>]),
+    ?assertEqual(nomatch, binary:match(Text,[<<"steven">>,<<"PRIVATE-TOKEN">>,<<"?[31m">>])),
+    ?assert(byte_size(Text) < 2048).
+
+report_redaction_test() ->
+    Raw = <<"Authorization: Bearer private1\n{\"api_key\": \"private2\"}\n"
+            "https://user:private3@example.invalid/\nX-ERM-Export: private4\n"
+            "password='private5 has spaces'\nxprvprivate6aabbccdd\n"
+            "nsec1private7aabbccdd\nseed phrase: private8\n"
+            "/home/steven/project/apps/erm/example.erl\n"
+            "Bearer \e[32mprivate9\e[0m\nordinary message\n">>,
+    Report = erm_work_info:report(#{}, Raw),
+    ?assertEqual(nomatch, binary:match(Report,[<<"private">>,<<"steven">>,<<"Bearer">>])),
+    ?assertNotEqual(nomatch, binary:match(Report, <<"ordinary message">>)),
+    Pem = <<"-----BEGIN RSA PRIVATE KEY-----\nsuper-secret\n-----END RSA PRIVATE KEY-----\n">>,
+    ?assertEqual(nomatch, binary:match(erm_work_info:report(#{}, Pem), <<"super-secret">>)).
+
+report_bound_test() ->
+    Noise = binary:copy(<<"**error: 漢字🧰"/utf8, "\n">>, 4500),
+    Text = erm_work_info:report(#{<<"report_profile">> => <<"eunit">>},
+                                <<"first *failed*\n",Noise/binary,"5000 tests, 1 failure\n">>),
+    ?assert(byte_size(Text) =< 10240),
+    ?assertEqual(Text, unicode:characters_to_binary(Text)),
+    lists:foreach(fun(T) -> ?assertNotEqual(nomatch,binary:match(Text,T)) end,
+                  [<<"first *failed*">>,<<"excerpt shortened">>,<<"5000 tests, 1 failure">>]).
+
 sample() ->
     #{<<"producer">> => <<"erm_work_ecai">>, <<"schema">> => 1, <<"branch">> => <<"main">>,
       <<"head">> => binary:copy(<<"a">>, 40), <<"created_at">> => erlang:system_time(second),

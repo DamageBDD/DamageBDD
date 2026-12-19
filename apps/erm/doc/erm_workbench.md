@@ -124,6 +124,7 @@ read-only and report an error if the worker is offline.
 | `erm work worker status --json` | Show the worker state and durable queue. A live worker also reports the ERM PID, profile and latest results. |
 | `erm work watch` | Print a snapshot and follow events until detached. |
 | `erm work watch --once` | Print a single live snapshot and exit. |
+| `erm work abort ITEM` | Cancel one queued or running automatic check and return the candidate to review. Other items continue. |
 | `erm work worker stop` | Disable automatic intake, finish the active job and leave unclaimed jobs queued. The setting survives node restarts. |
 | `erm work worker start` | Re-enable a stopped repository with the node default profile. If ERM is offline, the setting is saved and the command reports a timeout. |
 
@@ -384,9 +385,50 @@ item or main changes, review the refreshed selection before trying again.
 Actions refresh the selected item even when automatic display updates are
 paused. Closing a window does not cancel a running Git transaction.
 
+### Send a failure back to Codex
+
+Select the failed work item and choose **Report to Codex**. **View log**
+is optional. The report uses the recorded attempt, independent of which page
+is visible. ERM removes terminal formatting and selects failure excerpts
+from the last 256 KiB. The draft is capped at 10 KiB. Check for private
+data, credentials and misleading log text. Redaction can miss secrets.
+
+- For a Codex candidate, the report opens in its existing conversation.
+  **Resume Codex chat** also reopens that conversation without a report.
+- For a downloaded patch, **Start Codex chat** binds a new snapshot to the
+  same work item and candidate. Earlier replies expire. Browser history stays
+  in the browser. The previous patch and verification evidence stay local.
+- After a failed merge check, **Start follow-up** supersedes the queued item
+  and opens a new chat with the original proposal and its base. The accepted
+  branch remains intact. The follow-up needs verification and review again.
+
+Edit the draft and choose **Send report to Codex**. **Discard report** restores
+the previous composer text. Discarding the draft leaves a confirmed snapshot
+or follow-up in place. If you retry or change the candidate, prepare a fresh
+report. Changed code returns to the verification queue. Review the new diff
+before accepting it.
+
+### Stop work
+
+| Control | Effect |
+| --- | --- |
+| **Cancel** | Dismiss an unconfirmed action. |
+| **Abort operation** | Stop the foreground task at the next safe point. A stopped EUnit run returns to review. A stopped merge check leaves the accepted item queued for another merge attempt. |
+| **Abort checks** | Cancel the selected queued or running automatic verification. An old result cannot approve a retry. |
+| **Stop** in ERM Chat | Interrupt report preparation or a Codex turn. Text already sent cannot be recalled. |
+| **Stop worker** | Disable new automatic intake and checks for this repository until **Start worker**. Use **Abort checks** to interrupt an active job. |
+| **Pause updates** | Pause the window's automatic refresh. Verification continues. |
+
+Cancellation preserves completed steps. Once a Git fast-forward starts, ERM
+finishes the update and records its outcome. Refresh and check **History**
+if the action completed while you pressed Abort.
+
+### Work item status
+
 | Status | Next step |
 | --- | --- |
-| Verification failed | Choose **View log**. Fix missing build inputs and retry, or revise the candidate in ERM Chat. **Repair** creates a replacement snapshot and expires earlier replies after confirmation. |
+| Verification failed | Choose **View log**. Fix missing build inputs and retry, or select **Report to Codex**. **Repair** creates a replacement snapshot and expires earlier replies after confirmation. |
+| Verification aborted | Choose **Verify EUnit** or **Retry checks** for a candidate. For a queued merge, choose **Merge into main** and confirm again. |
 | Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. For a conflict, inspect **History** and **Review diff**. **Follow-up** creates a new snapshot on current main after confirmation and keeps the old branch. |
 | Merge verification failed | Inspect **View log**. Once the cause is fixed, retry **Merge into main** and confirm again. |
 | Recovery needed | Choose **Recover** to check Git against the interrupted transaction. |

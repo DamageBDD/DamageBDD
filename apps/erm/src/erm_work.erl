@@ -57,7 +57,7 @@ perform(Repo, Action, #{<<"id">> := Id} = Row) ->
             <<"followup">> -> {<<"repair">>, #{<<"--onto-main">> => true}};
             _ ->
                 require(lists:member(Action, [<<"export">>, <<"prepare">>, <<"review">>,
-                    <<"history">>, <<"log">>, <<"retry">>, <<"verify">>, <<"accept">>,
+                    <<"history">>, <<"log">>, <<"report">>, <<"abort">>, <<"retry">>, <<"verify">>, <<"accept">>,
                     <<"queue">>, <<"merge">>, <<"repair">>, <<"recover">>, <<"learned">>]),
                     "Unknown Workbench action"),
                 {Action,#{}}
@@ -69,6 +69,7 @@ perform(Repo, Action, #{<<"id">> := Id} = Row) ->
 attempt(Fun) ->
     try Fun()
     catch
+        throw:{work_cancelled,_}=Stop -> throw(Stop);
         throw:{work_error,Why} -> {error,iolist_to_binary(Why)};
         error:{badmatch,{error,Reason}} when is_atom(Reason) ->
             {error,iolist_to_binary(["Operation failed (",file:format_error(Reason),")"])};
@@ -95,6 +96,7 @@ help() ->
       "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
       "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] [--preview]\n"
       "  retry [ITEM]    Requeue an existing candidate for automatic verification\n"
+      "  abort ITEM      Stop queued or running automatic verification for this item\n"
       "  repair [ITEM] [--onto-main]\n"
       "  deps [--fetch]    Stage trusted main dependencies. Only --fetch can download.\n"
       "  verify [ITEM] [--profile check|compile|eunit] [--module MOD[,MOD...]]\n"
@@ -143,6 +145,7 @@ spec(Cmd) ->
         <<"deployed">> -> {optional,[],["--receipt"]};
         <<"review">> -> {optional,["--preview"],[]};
         <<"retry">> -> {optional,[],[]};
+        <<"abort">> -> {required,[],[]};
         <<"verify">> -> {optional,["--profile","--module"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
         _ ->
@@ -252,11 +255,11 @@ verification_log(#{home := Home}, #{<<"detail">> := Path}) ->
                    [{capture,none}]) =:= match, "No local verification log"),
     Uid = erm_work_os:uid(),
     case file:read_link_info(Path) of
-        {ok,#file_info{type=regular,uid=Uid,mode=Mode,inode=Ino,major_device=Dev}}
+        {ok,#file_info{type=regular,links=1,uid=Uid,mode=Mode,inode=Ino,major_device=Dev}}
           when Mode band 8#077 =:= 0 ->
             {ok,F} = file:open(Path,[raw,read,binary]),
             try
-                {ok,#file_info{type=regular,uid=Uid,inode=Ino,major_device=Dev,size=N}} = file:read_file_info(F),
+                {ok,#file_info{type=regular,links=1,uid=Uid,mode=Mode,inode=Ino,major_device=Dev,size=N}} = file:read_file_info(F),
                 Start = max(0,N - 262144),
                 Prefix = case Start of 0 -> <<>>; _ -> <<"[Showing the last 256 KiB]\n">> end,
                 case file:pread(F,Start,262144) of
@@ -272,18 +275,36 @@ verification_log(#{home := Home}, #{<<"detail">> := Path}) ->
 execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
     Item = erm_work_store:resolve(S,Id),
     Fresh = erm_work_info:enrich(S,Item),
-    Keys = [<<"repository">>, <<"id">>, <<"updated">>, <<"state">>, <<"token">>,
-            <<"base">>, <<"patch">>, <<"candidate">>, <<"profile">>, <<"integration">>,
-            <<"main_head">>],
+    Identity = [<<"repository">>, <<"id">>, <<"token">>, <<"codex_token">>, <<"base">>, <<"patch">>, <<"candidate">>,
+                <<"verification_order">>],
+    %% A queued attempt can have been picked up since the last refresh.
+    %% Never apply an old click to a subsequent retry or a reclaimed job.
+    Keys = case {Action,maps:get(<<"state">>,Row,null),maps:get(<<"verification_order">>,Row,null)} of
+        {<<"abort">>,<<"verification_queued">>,N} when is_integer(N) -> Identity;
+        {<<"abort">>,_,_} -> [<<"updated">>,<<"state">>,<<"auto_job">>|Identity];
+        _ -> [<<"updated">>,<<"state">>,<<"auto_job">>,<<"profile">>,<<"integration">>,<<"main_head">>|Identity]
+    end,
     require(maps:with(Keys,Row) =:= maps:with(Keys,Fresh),
             "Work item or main changed. Review the refreshed selection and try again."),
     require(lists:member(Action,maps:get(<<"actions">>,Fresh)),
             "Action blocked. Check the refreshed status and next step."),
+    erm_work_os:checkpoint(),
     case Action of
         <<"log">> -> verification_log(S,Fresh);
+        <<"report">> ->
+            Raw = case maps:get(<<"detail">>,Fresh,null) of
+                P when is_binary(P), P =/= <<>> ->
+                    try maps:get(<<"log_text">>,verification_log(S,Fresh))
+                    catch throw:{work_error,_} -> <<"Private verification log unavailable.">> end;
+                _ -> maps:get(<<"auto_error">>,Fresh,<<"Verification failed.">>)
+            end,
+            Text = erm_work_info:report(Fresh,Raw),
+            erm_work_os:checkpoint(),
+            #{<<"report_text">>=>Text,<<"item">>=>erm_work_flow:report_target(S,Item,Fresh)};
         _ -> erm_work_flow:action(Cmd,S,Item,Opts,Data)
     end;
 execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
+    erm_work_os:checkpoint(),
     case Cmd of
         C when C =:= <<"status">>; C =:= <<"doctor">>; C =:= <<"find">> ->
             Shown = case C of <<"find">> -> erm_work_info:rank(Arg,Items,Data); _ -> Items end,

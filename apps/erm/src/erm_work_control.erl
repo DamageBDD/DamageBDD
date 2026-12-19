@@ -79,6 +79,7 @@ request(Repo,Action,Requested) ->
     Home = erm_work_worker:home(Repo),
     Result = erm_work_os:lock(path(Home,<<"start.lock">>),fun() ->
         _ = erm_work_trust:observe(Repo),
+        erm_work_os:checkpoint(),
         set(Home,Action,Requested,status(Home))
     end),
     case Result of
@@ -115,6 +116,7 @@ running(S,Requested) ->
 await(_,_,0) ->
     throw({work_error,<<"Verification enabled but no ERM worker responded. Check the desktop release, erm-user.service and repository trust.">>});
 await(Home,Requested,N) ->
+    erm_work_os:checkpoint(),
     case status(Home) of
         #{<<"state">>:= <<"stopped">>} -> timer:sleep(50),await(Home,Requested,N-1);
         S -> running(S,Requested)

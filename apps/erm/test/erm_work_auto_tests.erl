@@ -21,6 +21,9 @@ automation_test_() ->
         {"background polls settle then dispatch a worker", fun polling/1},
         {"watch reports failed checks with logs once", fun failure_report/1},
         {"watch keeps both outcomes across retries between polls", fun report_retry/1},
+        {"abort queued verification without stopping the queue", fun queued_abort/1},
+        {"abort a running verifier across workers and release its lease", fun running_abort/1},
+        {"a late success cannot publish over an aborted and retried job", fun late_success/1},
         {"interrupted automatic verification reruns from durable candidate", fun interrupted/1},
         {"observer cannot start or mutate a worker", fun observer/1},
         {"trusted repos start inside ERM and stop persistently", fun embedded/1},
@@ -358,6 +361,92 @@ report_retry(Repo) ->
     run(Repo,["rename",id(A),"--title","nothing new to report"]),
     {#{<<"results">>:=[],<<"message">>:= <<"Watching Downloads">>},_} =
         tick(Repo,Done,<<"check">>),
+    untouched(A).
+
+abort(Repo,Selected) ->
+    erm_work_store:with(Repo,true,fun(S) -> erm_work_auto:abort(S,Selected) end).
+
+enqueue(Repo,Label) ->
+    A = session(Repo,Label),
+    download(name(A),reply(A,Label)),
+    run(Repo,["scan"]),
+    item(Repo,A).
+
+queued_abort(Repo) ->
+    A = enqueue(Repo,<<"first">>),
+    B = enqueue(Repo,<<"second">>),
+    #{<<"candidate">>:=C,<<"patch">>:=Patch} = A,
+    {_,Before} = erm_work_auto:observe(Repo,#{}),
+    #{<<"state">>:= <<"review">>,<<"auto_job">>:=null,<<"profile">>:=null,
+      <<"candidate">>:=C,<<"patch">>:=Patch,<<"auto_error">>:= <<"Verification aborted">>} = abort(Repo,A),
+    {#{<<"message">>:= <<"Verification aborted",_/binary>>,<<"results">>:=[Aborted],
+       <<"verification">>:=[Waiting]},#{worker:=Pid}} = tick(Repo,Before,<<"check">>),
+    Ref = monitor(process,Pid),
+    receive {'DOWN',Ref,process,Pid,_} -> ok after 10000 -> error(verifier_timeout) end,
+    ?assertEqual(id(A),id(Aborted)),
+    ?assertEqual(id(B),id(Waiting)),
+    ?assertThrow({work_error,_},abort(Repo,A)),
+    ?assertMatch({error,_},request(Repo,["accept",id(A)])),
+    ?assertEqual(<<"review">>,state(Repo,A)),
+    ?assertEqual(<<"checked">>,state(Repo,B)),
+    run(Repo,["retry",id(A)]),
+    ?assertThrow({work_error,_},abort(Repo,A)),
+    check(Repo),
+    ?assertEqual(<<"checked">>,state(Repo,A)),
+    untouched(A), untouched(B).
+
+start_test_job(Repo,Run) ->
+    Parent = self(),
+    {Pid,Ref} = spawn_monitor(fun() ->
+        discarded = erm_work_auto:one(Repo,<<"check">>,fixture,fun(_,Job,_) ->
+            Parent ! {claimed,self(),Job},
+            Run(Job)
+        end)
+    end),
+    receive {claimed,Pid,Job} -> {Pid,Ref,Job} after 5000 -> error(missing_claim) end.
+
+wait_for_abort() ->
+    erm_work_os:checkpoint(),
+    receive done -> error(missed_abort) after 20 -> wait_for_abort() end.
+
+running_abort(Repo) ->
+    A = enqueue(Repo,<<"running">>),
+    B = enqueue(Repo,<<"next">>),
+    Parent = self(),
+    {Pid,Ref,Job} = start_test_job(Repo,fun(_) ->
+        try wait_for_abort()
+        catch throw:{work_cancelled,_}=Reason -> Parent ! {aborted,self()},throw(Reason) end
+    end),
+    ?assertEqual(id(A),id(Job)),
+    try
+        ?assertThrow({work_error,_},abort(Repo,Job#{<<"auto_job">>:=erm_work_os:key()})),
+        ?assertMatch(#{<<"auto_log">>:=null},abort(Repo,Job)),
+        receive {aborted,Pid} -> ok after 2000 -> error(cancellation_timeout) end,
+        receive {'DOWN',Ref,process,Pid,normal} -> ok after 2000 -> error(lease_timeout) end
+    after Pid ! done end,
+    Home = erm_work_worker:home(Repo),
+    ?assertEqual([],filelib:wildcard("*.verifying",binary_to_list(Home))),
+    ?assertEqual({error,enoent},file:read_link_info(filename:join(Home,<<"verify-queue.lock">>))),
+    check(Repo),
+    ?assertEqual(<<"review">>,state(Repo,A)),
+    ?assertEqual(<<"checked">>,state(Repo,B)),
+    ?assertMatch(#{<<"action">>:= <<"auto_aborted">>},lists:last(history(Repo,A))),
+    untouched(A), untouched(B).
+
+late_success(Repo) ->
+    A = enqueue(Repo,<<"slow">>),
+    {Pid,Ref,Job} = start_test_job(Repo,fun(#{<<"candidate">>:=C}) ->
+        receive done -> {passed,C,null} after 5000 -> error(missing_release) end
+    end),
+    try
+        abort(Repo,Job),
+        run(Repo,["retry",id(A)])
+    after Pid ! done end,
+    receive {'DOWN',Ref,process,Pid,normal} -> ok after 2000 -> error(lease_timeout) end,
+    ?assertMatch(#{<<"state">>:= <<"verification_queued">>,<<"profile">>:=null},item(Repo,A)),
+    ?assertMatch(#{<<"action">>:= <<"retry_verification">>},lists:last(history(Repo,A))),
+    check(Repo),
+    ?assertEqual(<<"checked">>,state(Repo,A)),
     untouched(A).
 
 interrupted(Repo) ->

@@ -106,6 +106,13 @@ submit(Ctx=#{id:=Id,repo:=Repo,base:=Base,token:=Token,home:=Home}) ->
         Diff = erm_work_git:private_dir(Home,fun(Tmp) -> build(Ctx,Files,Tmp) end),
         identity(Ctx),
         current(Ctx,fun(S,Now,_) ->
+            erm_work_os:checkpoint(),
+            case maps:get(expected_report,Ctx,undefined) of
+                undefined -> ok;
+                Expected ->
+                    require(maps:with(maps:keys(Expected),Now#{<<"repository">>=>Repo}) =:= Expected,
+                            "Report became stale. No changes submitted.")
+            end,
             require(maps:get(<<"candidate">>,Now) =:= maps:get(<<"candidate">>,Item),
                     "Candidate changed during submission"),
             case Diff of
@@ -117,7 +124,12 @@ submit(Ctx=#{id:=Id,repo:=Repo,base:=Base,token:=Token,home:=Home}) ->
                     require(erm_work_git:oid(Repo,Base) =:= Base,"Missing pinned base"),
                     Patch = <<"X-ERM-Export: ",Token/binary,"\nX-ERM-Base: ",Base/binary,
                               "\n\n",Body/binary>>,
-                    erm_work_inbox:codex(S,Now,Patch,Tree,maps:get(revise,Ctx,false))
+                    Previous = maps:get(<<"candidate">>,Now),
+                    case is_binary(Previous) andalso Tree =:= erm_work_git:git(Repo,
+                            ["rev-parse",<<Previous/binary,"^{tree}">>]) of
+                        true -> #{<<"status">>=><<"unchanged">>,<<"id">>=>Id,<<"patch">>=>maps:get(<<"patch">>,Now)};
+                        false -> erm_work_inbox:codex(S,Now,Patch,Tree,maps:get(revise,Ctx,false))
+                    end
             end
         end)
     end) catch
@@ -152,7 +164,7 @@ context(#{repo:=Repo,home:=Home,exports:=Rows}=S,
     Editable = [<<"verification_queued">>,<<"auto_verifying">>,<<"review">>,
                 <<"checked">>,<<"verified">>],
     require(State =:= <<"exported">> orelse
-            (lists:member(State,Editable) andalso erm_work_inbox:from_codex(S,I)),
+            (lists:member(State,Editable) andalso erm_work_inbox:codex_bound(S,I)),
             "Choose an exported work item or an open Codex candidate"),
     require(is_binary(Token) andalso re:run(Token,<<"\\A[a-f0-9]{32}\\z">>,[{capture,none}]) =:= match,
             "Invalid export token"),
@@ -206,6 +218,7 @@ install(#{repo:=Repo}=Ctx,Item,Manifest,Replace) ->
         mkdir(Scratch),
         erm_work_git:with_blobs(Repo,fun(Read) ->
             maps:foreach(fun(Name,{Mode,Oid}) ->
+                erm_work_os:checkpoint(),
                 Path = filename:join(Scratch,Name),
                 ok = filelib:ensure_dir(Path),
                 Data = Read(Oid),
@@ -272,6 +285,7 @@ walk(Dir,Prefix,Scope,Uid,Acc) ->
     require(realpath(Dir) =:= Dir,"Directory changed while inspecting Codex files"),
     {ok,Names} = file:list_dir_all(Dir),
     lists:foldl(fun(Name,Files) ->
+        erm_work_os:checkpoint(),
         N = unicode:characters_to_binary(Name),
         require(is_binary(N),"Invalid filename encoding"),
         Rel = case Prefix of <<>> -> N; _ -> filename:join(Prefix,N) end,
@@ -316,11 +330,13 @@ build(#{repo:=Repo,dir:=Dir,base:=Base,scope:=Scope}=Ctx,Files,Tmp) ->
     Seen = inspect(Ctx),
     Removed = maps:keys(maps:without(maps:keys(Seen),Files)),
     lists:foreach(fun(N) ->
+        erm_work_os:checkpoint(),
         checked(Repo,["update-index","--force-remove","--",N],Index)
     end,Removed),
     Blob = filename:join(Tmp,<<"blob">>),
     Algo = case byte_size(Base) of 40 -> sha; 64 -> sha256 end,
     maps:foreach(fun(N,Meta) ->
+        erm_work_os:checkpoint(),
         {Mode,Data} = read(filename:join(Dir,N),Meta),
         Hash = crypto:hash(Algo,[<<"blob ">>,integer_to_binary(byte_size(Data)),0,Data]),
         Oid = binary:encode_hex(Hash,lowercase),

@@ -2,7 +2,7 @@
 %% request bodies, stderr, credentials or partial frames go to the ledger.
 -module(erm_codex_port).
 -behaviour(gen_server).
--export([start_link/2, request/4, notify/3, respond/3, stop/1]).
+-export([start_link/2, request/4, request/5, notify/3, respond/3, stop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(MAX_FRAME, 32 bsl 20).
@@ -15,6 +15,32 @@ start_link(Owner,Cwd) when is_pid(Owner), is_binary(Cwd) ->
 request(Pid,Method,Params,Timeout) when is_binary(Method), is_map(Params),
         is_integer(Timeout), Timeout > 0, Timeout < 16#ffffffff ->
     call(Pid,{request,Method,Params,Timeout},Timeout+1000).
+
+%% Keep notifications in the owner's mailbox while waiting for a turn ID.
+%% Before the ID arrives, Stop must be able to abandon the request and let
+%% the owner close this turn's server even if the RPC never answers.
+request(Pid,Method,Params,Timeout,Stopped) when is_function(Stopped,0),
+        is_binary(Method), is_map(Params), is_integer(Timeout), Timeout > 0, Timeout < 16#ffffffff ->
+    case Stopped() of
+        true -> {error,<<"Codex request interrupted">>};
+        false ->
+            Ref = gen_server:send_request(Pid,{request,Method,Params,Timeout}),
+            await_reply(Ref,erlang:monotonic_time(millisecond)+Timeout+1000,Stopped)
+    end.
+
+await_reply(Ref,End,Stopped) ->
+    Remaining = End-erlang:monotonic_time(millisecond),
+    case Remaining =< 0 orelse Stopped() of
+        true ->
+            _ = gen_server:receive_response(Ref,0),
+            {error,<<"Codex request interrupted or timed out">>};
+        false ->
+            case gen_server:wait_response(Ref,min(100,Remaining)) of
+                {reply,Reply} -> Reply;
+                {error,_} -> {error,?CLOSED};
+                timeout -> await_reply(Ref,End,Stopped)
+            end
+    end.
 
 notify(Pid,Method,Params) when is_binary(Method), is_map(Params) ->
     call(Pid,{send,#{<<"method">>=>Method,<<"params">>=>Params}},5000).

@@ -67,6 +67,15 @@ the Codex credentials file.
    candidate, or **Revise with failure** to include the latest short failure
    summary. Full build logs are never attached automatically. A changed
    candidate needs fresh verification. The earlier evidence stays in history.
+7. For an editable excerpt, select **Report to Codex** in Workbench. Check
+   the draft for private data, edit it and select **Send report to Codex**.
+   Pressing Enter in this draft inserts a line break. **Discard report**
+   restores your earlier unsent text. **Stop** interrupts preparation or the
+   current turn. A retry makes the old report stale even for the same commit.
+
+Use **Resume Codex chat** to reopen an existing candidate's conversation.
+For [downloaded patches and failed merge checks](erm_workbench.md#send-a-failure-back-to-codex),
+Workbench explains the new chat or follow-up and asks for confirmation first.
 
 Opening a conversation reads local history. A new message resumes its saved
 thread. Re-exporting starts a separate conversation and invalidates the old

@@ -160,11 +160,13 @@ with_blobs(Repo, Fun) ->
     end.
 
 chunk(Port, Deadline) ->
+    erm_work_os:checkpoint(),
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    require(Remaining > 0,"Git object read timed out"),
     receive
         {Port, {data, Bytes}} -> Bytes;
         {Port, {exit_status, _}} -> throw({work_error, <<"Truncated Git object">>})
-    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
-        throw({work_error, <<"Git object read timed out">>})
+    after min(Remaining,150) -> chunk(Port, Deadline)
     end.
 
 read_header(Port, Id, Prev, Deadline) ->
@@ -234,6 +236,7 @@ archive(Repo, Dest, #{<<"base">> := Base, <<"scope">> := Scope} = Manifest) ->
             Rows = binary:split(Listing, <<0>>, [global, trim]),
             {Files, Skipped} = with_blobs(Repo, fun(Read) ->
                 lists:foldl(fun(Row, Acc) ->
+                    erm_work_os:checkpoint(),
                     export_blob(Read, Scope, Tar, Tmp, Row, Acc)
                 end, {#{}, []}, Rows)
             end),
@@ -245,6 +248,7 @@ archive(Repo, Dest, #{<<"base">> := Base, <<"scope">> := Scope} = Manifest) ->
         after
             ok = erl_tar:close(Tar)
         end,
+        erm_work_os:checkpoint(),
         ok = file:change_mode(File, 8#600),
         require(file:make_link(File, Dest) =:= ok, ["Cannot publish export ", Dest]),
         Result
@@ -321,10 +325,12 @@ prepare(Repo, Home, #{<<"base">> := Base, <<"scope">> := Scope, <<"files">> := F
         Input = filename:join(Dir, <<"input.patch">>),
         ok = file:write_file(Input, Patch, [exclusive]),
         checked(Repo, ["read-tree", Base], Index),
+        erm_work_os:checkpoint(),
         checked(Repo, ["apply", "--cached", "--whitespace=error", "--", Input], Index),
         string:trim(checked(Repo, ["write-tree"], Index))
     end),
     Paths = validate_delta(Repo, Base, Tree, Scope, Files),
+    erm_work_os:checkpoint(),
     {git(Repo, ["commit-tree", Tree, "-p", Base, "-m", Message]), Paths}.
 
 %% Both preview and explicit integration use this exact reconciliation path.
@@ -345,6 +351,7 @@ merge_candidate(Repo, Main, Candidate, Scope, Message) ->
         Groups = lists:foldl(fun stage/2, #{}, binary:split(Raw, <<0>>, [global, trim])),
         require(map_size(Groups) =< 64, "Cannot merge more than 64 overlapping files at once"),
         lists:foreach(fun({Path, Entries}) ->
+            erm_work_os:checkpoint(),
             require(lists:member(Path, Paths), "Cannot merge a file/directory collision"),
             {Mode, Hash} = erm_work_semantic:resolve(Repo, Dir, Path, Entries),
             checked(Repo, ["update-index", "--add", "--cacheinfo", Mode, Hash, Path], Index)
@@ -352,6 +359,7 @@ merge_candidate(Repo, Main, Candidate, Scope, Message) ->
         string:trim(checked(Repo, ["write-tree"], Index))
     end),
     Changed = validate_delta(Repo, Main, Tree, Scope),
+    erm_work_os:checkpoint(),
     require(Changed -- Paths =:= [], "Cannot merge changes outside the original proposal"),
     git(Repo, ["commit-tree", Tree, "-p", Main, "-p", Candidate, "-m", Message]).
 

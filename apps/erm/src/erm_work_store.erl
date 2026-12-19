@@ -172,6 +172,7 @@ findings(S=#{repo:=Repo,home:=Home,items:=Items,exports:=Exports}) ->
     [<<"Unassigned patch ",N/binary>> || #{<<"name">>:=N} <- inbox(S)].
 
 inspect(#{repo:=Repo,main:=Main,learning:=Jobs},I,Trees,Branches) ->
+    erm_work_os:checkpoint(),
     #{<<"title">>:=Title,<<"state">>:=State,<<"path">>:=Path,<<"branch">>:=B,
       <<"base">>:=Base,<<"candidate">>:=Candidate,<<"id">>:=Id,<<"integration">>:=Head} = I,
     Merged = lists:member(State,[<<"pending_learning">>,<<"pending_deployment">>,<<"completed">>,<<"retired">>]),

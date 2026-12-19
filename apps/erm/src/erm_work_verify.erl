@@ -55,8 +55,14 @@ run(Repo, Commit, Profile, LogPath, Filter) ->
                     [Csv] -> ["  scoped modules ", Csv, "  (diagnostic only)"]
                 end,
                 ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, Scope, "\n"]),
-                verify(Repo, Commit, Profile, Log, Filter)
+                erm_work_os:checkpoint(),
+                Result = verify(Repo, Commit, Profile, Log, Filter),
+                erm_work_os:checkpoint(),
+                Result
             catch
+                throw:{work_cancelled, _} = Cancel ->
+                    _ = file:write(Log, "\nVerification aborted. No passing result recorded.\n"),
+                    throw(Cancel);
                 throw:{work_error, Reason} -> unavailable(Log, Reason);
                 error:{badmatch, {error, Reason}} -> unavailable(Log, file:format_error(Reason));
                 error:Reason -> unavailable(Log, io_lib:format("Verifier failure ~P", [Reason, 4]))
@@ -79,6 +85,7 @@ verify(Repo, Commit, Profile, Log, Filter) ->
     Delta = case Parents of [] -> [Commit]; [Parent | _] -> [Parent, Commit] end,
     {Status, Out} = erm_work_git:run(Repo, ["diff-tree", "-r", "--root", "--check",
                                            "--no-ext-diff", "--no-textconv" | Delta]),
+    erm_work_os:checkpoint(),
     diagnostic(Log, Out),
     case Status of
         0 when Profile =:= <<"check">> ->
@@ -104,6 +111,7 @@ diagnostic(Log, Out, Offset) ->
 
 build(Repo, Commit, Profile, Log, Filter) ->
     Deps = erm_work_deps:lookup(Repo, Commit),
+    erm_work_os:checkpoint(),
     case Deps of
         undefined -> ok;
         _ ->
@@ -143,12 +151,14 @@ build(Repo, Commit, Profile, Log, Filter) ->
 %% git archive honours export-ignore and substitution. Materialise unfiltered
 %% blobs with a single cat-file port. Never follow a candidate link while writing.
 snapshot(Repo, Commit, Root) ->
+    erm_work_os:checkpoint(),
     Tree = erm_work_git:raw(Repo, ["ls-tree", "-rzl", "--full-tree", Commit]),
     Rows = binary:split(Tree, <<0>>, [global, trim]),
     require(length(Rows) =< 100000, "Candidate tree exceeds verification limits"),
     {Entries, _} = lists:mapfoldl(fun entry/2, 0, Rows),
     erm_work_git:with_blobs(Repo, fun(Read) ->
         Links = lists:foldl(fun({Name, Id, Size, Mode}, Acc) ->
+            erm_work_os:checkpoint(),
             Data = Read(Id),
             require(byte_size(Data) =:= Size, "Missing or malformed Git blob"),
             Path = filename:join(Root, Name),
@@ -166,7 +176,10 @@ snapshot(Repo, Commit, Root) ->
                     Acc
             end
         end, [], Entries),
-        lists:foreach(fun({Path, Data}) -> ok = file:make_symlink(Data, Path) end, Links)
+        lists:foreach(fun({Path, Data}) ->
+            erm_work_os:checkpoint(),
+            ok = file:make_symlink(Data, Path)
+        end, Links)
     end).
 
 entry(Row, Total) ->
@@ -244,7 +257,7 @@ execute(Beam, Args, Timeout, Log) ->
     end),
     Write = fun(Data,Offset) -> diagnostic(Log,Data,Offset) end,
     {Status, _} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
-                              timeout => Timeout, max => 8 bsl 20, on_data => Write}),
+                              timeout => Timeout, max => 8 bsl 20, on_data => Write, interrupt => stdin}),
     Status =:= 0.
 
 scoped(UseScope, Beam, Args) ->
@@ -255,7 +268,8 @@ scoped(UseScope, Beam, Args) ->
             {"/usr/bin/systemd-run", ["--user", "--scope", "--quiet", "--property=TasksMax=2048",
                 "--expand-environment=no", "--", "/usr/bin/prlimit"] ++ Limits ++
                 ["--", "/usr/bin/escript", Beam, "scope" | Args]};
-        false -> {"/usr/bin/prlimit", Limits ++ ["--", "/usr/bin/bwrap" | Args]}
+        false -> {"/usr/bin/prlimit", Limits ++
+            ["--", "/usr/bin/escript", Beam, "sandbox", "/usr/bin/bwrap" | Args]}
     end.
 
 limits(Scoped, Current) ->
@@ -278,9 +292,11 @@ main(["scope" | Args]) ->
     case checked_group(Group, "/sys/fs/cgroup", list_to_binary(os:getpid())) of
         true ->
             io:put_chars("Verified systemd scope with at most 2048 tasks.\n"),
-            child("/usr/bin/bwrap", Args, undefined);
+            launch(Args);
         false -> io:put_chars("Cannot confirm the systemd task budget.\n"), halt(2)
     end;
+main(["sandbox", "/usr/bin/bwrap" | Args]) ->
+    launch(Args);
 main(["build", Profile, Commit | Filter]) ->
     Args = rebar_args(Profile, Filter),
     %% Already isolated. The only writable build location is a fresh tmpfs.
@@ -302,6 +318,17 @@ main(["build", Profile, Commit | Filter]) ->
     ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
     Tail = case Filter of [] -> undefined; [_] -> <<>> end,
     child("/usr/bin/rebar3", Args, Tail).
+
+%% This trusted outer VM owns the sandbox on both launch paths. Only ERM
+%% holds the writer for its stdin. An abort or EOF ends this VM, triggering
+%% Bubblewrap's --die-with-parent and teardown of its private PID namespace.
+%% The untrusted build gets its own port, never this control pipe.
+launch(Args) ->
+    spawn(fun() ->
+        _ = io:get_line(""),
+        halt(125)
+    end),
+    child("/usr/bin/bwrap", Args, undefined).
 
 rebar_args("compile", []) -> ["compile"];
 rebar_args("eunit", []) -> ["eunit"];

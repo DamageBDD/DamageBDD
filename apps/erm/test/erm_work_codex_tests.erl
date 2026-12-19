@@ -18,7 +18,7 @@ staging_test_() ->
         {"revision is explicit and invalidates prior check evidence",fun revise/1},
         {"stale token or revoked trust never publishes",fun revoke/1},
         {"reject links, secrets and untracked paths outside scope",fun invalid/1},
-        {"a downloaded candidate cannot be replaced through Codex",fun browser/1}
+        {"only an explicit handoff of a failed download authorises a fresh Codex revision",fun browser/1}
     ]].
 
 fixture(Fun) ->
@@ -219,4 +219,33 @@ browser(R) ->
     erm_work_auto:once(R,<<"check">>),
     ?assertMatch(#{<<"state">>:=<<"checked">>},item(C)),
     ?assertThrow({work_error,_},open(R,Id)),
-    ?assertThrow({work_error,_},submit(C#{revise=>true})).
+    ?assertThrow({work_error,_},submit(C#{revise=>true})),
+    ?assertMatch({error,_},erm_work:request(["--repo",R,"verify",Id])),
+    #{<<"items">>:=[#{<<"candidate">>:=Old,<<"actions">>:=Actions}=Failed]} = run(R,["status"]),
+    ?assert(lists:member(<<"report">>,Actions)),
+    {ok,#{<<"report_text">>:=Text,<<"item">>:=#{<<"id">>:=Id,<<"token">>:=Next,
+            <<"candidate">>:=Old,<<"state">>:=<<"review">>}=Bound}} =
+        erm_work:perform(R,<<"report">>,Failed#{<<"detail">>:=?SECRET}),
+    ?assertNotEqual(nomatch,binary:match(Text,Old)),
+    ?assertEqual(nomatch,binary:match(Text,T)),
+    ?assertNotEqual(T,Next),
+    ?assertThrow({work_error,_},submit(C#{revise=>true})),
+    ?assertMatch({error,_},erm_work:perform(R,<<"report">>,Failed)),
+    #{token:=Next} = New = open(R,Id),
+    ?assertEqual({ok,<<"browser\n">>},get_file(New,?SOURCE)),
+    ?assertMatch(#{<<"status">>:=<<"unchanged">>},submit(New#{revise=>true})),
+    put_file(New,?SOURCE,<<"repaired\n">>),
+    ?assertMatch(#{<<"status">>:=<<"held">>},submit(New)),
+    Stale = maps:with([<<"id">>,<<"token">>,<<"updated">>],Failed),
+    ?assertMatch(#{<<"status">>:=<<"held">>},submit(New#{revise=>true,expected_report=>Stale})),
+    #{<<"candidate">>:=Old,<<"state">>:=<<"review">>} = item(New),
+    Expected = maps:with([<<"id">>,<<"token">>,<<"candidate">>,<<"updated">>,<<"repository">>],Bound),
+    #{<<"status">>:=<<"verification_queued">>} = submit(New#{revise=>true,expected_report=>Expected}),
+    #{<<"items">>:=[#{<<"candidate">>:=Fixed}=Queued]} = run(R,["status"]),
+    ?assertNotEqual(Old,Fixed),
+    ?assertEqual(<<"repaired">>,git(R,["show",<<Fixed/binary,":",(?SOURCE)/binary>>])),
+    {ok,#{<<"state">>:=<<"review">>,<<"candidate">>:=Fixed}} = erm_work:perform(R,<<"abort">>,Queued),
+    run(R,["retry",Id]),
+    ?assertMatch({error,_},erm_work:perform(R,<<"abort">>,Queued)),
+    #{<<"state">>:=<<"review">>,<<"auto_error">>:=<<"Verification aborted">>} = run(R,["abort",Id]),
+    ?assertEqual(Base,git(R,["rev-parse","main"])).

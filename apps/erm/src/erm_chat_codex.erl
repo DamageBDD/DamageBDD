@@ -2,7 +2,7 @@
 %% the thread and persistence. This process owns only its GTKGS window.
 -module(erm_chat_codex).
 -behaviour(gen_server).
--export([start/2, start_link/2]).
+-export([start/2, start_link/2, draft/3, draft/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 
 start(Repo, Item) ->
@@ -13,6 +13,20 @@ start(Repo, Item) ->
     end.
 
 start_link(Repo, Item) -> gen_server:start_link(?MODULE, {Repo, Item}, []).
+
+%% The Workbench worker waits for this specific chat to validate the draft.
+%% Neither GTK owner waits on disk or session startup.
+draft(Pid, Row, Text) -> draft(Pid, Row, Text, fun() -> false end).
+
+draft(Pid, Row, Text, Stopped) when is_map(Row), is_function(Stopped, 0),
+                                  is_binary(Text), byte_size(Text) > 0, byte_size(Text) =< 65536 ->
+    Keys = [<<"repository">>, <<"id">>, <<"token">>, <<"base">>, <<"candidate">>, <<"state">>, <<"updated">>],
+    Selected = maps:with(Keys, Row),
+    try
+        Text = unicode:characters_to_binary(Text),
+        gen_server:call(Pid, {draft, Selected, Text, Stopped}, infinity)
+    catch _:_ -> {error, <<"Cannot open the report. Reopen this work item.">>} end;
+draft(_, _, _, _) -> {error, <<"Expected a verification report up to 64 KiB.">>}.
 
 init({Repo, Id}) ->
     process_flag(sensitive, true),
@@ -26,7 +40,8 @@ init({Repo, Id}) ->
               state => undefined, busy => false, stopping => false, sending => undefined,
               turn => undefined, steering => undefined, unsent_update => false,
               stream => undefined, draft => <<>>, timer => undefined, intent => undefined,
-              changes => false, rows => []},
+              changes => false, rows => [], report => none, pending => none,
+              restore => <<>>, cancel => undefined},
         {ok, attach(S)}
     catch _:_ ->
         safe(fun() -> gtkgs:remove_stylesheet(Style) end),
@@ -38,6 +53,24 @@ format_status(Status) ->
 
 handle_call(status, _, S) ->
     {reply, (maps:with([id, state, busy], S))#{mode => codex}, S};
+handle_call({draft, _, _, _}, _, #{report := Report} = S) when Report =/= none ->
+    set(cd_window, [{show, true}, {focus, true}]),
+    {reply, {error, <<"A report is already open. Send or discard it first.">>}, S};
+handle_call({draft, #{<<"repository">> := Repo, <<"id">> := Id, <<"state">> := State} = Row,
+             Text, Stopped}, From,
+            #{repo := Repo, id := Id, busy := false, stopping := false, steering := undefined,
+              pending := none, opening := Opening, session := Session} = S)
+        when Opening =/= idle; is_pid(Session) ->
+    case not Stopped() andalso allowed(report, State) of
+        true ->
+            Ref = make_ref(),
+            erlang:send_after(120, self(), {poll_draft, Ref, erlang:monotonic_time(millisecond) + 30000}),
+            Next = S#{pending := {Ref, From, Row, Text, Stopped}},
+            {noreply, check_draft(controls(note(<<"Preparing report…"/utf8>>, Next)))};
+        false -> {reply, {error, <<"Report handoff interrupted. Nothing sent.">>}, S}
+    end;
+handle_call({draft, _, _, _}, _, S) ->
+    {reply, {error, <<"The chat is busy or changed. Refresh Workbench and try again.">>}, S};
 handle_call({send, Text}, _, S) when is_binary(Text) ->
     {Reply, Next} = submit(send, Text, S),
     {reply, Reply, Next};
@@ -45,6 +78,7 @@ handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 
 handle_cast(show, S) ->
     set(cd_window, [{show, true}, {focus, true}]),
+    case maps:get(session, S) of P when is_pid(P) -> erm_codex_session:refresh(P); _ -> ok end,
     {noreply, S};
 handle_cast(_, S) -> {noreply, S}.
 
@@ -63,11 +97,22 @@ handle_info({gtkgs, cd_changes, click, _, _}, #{changes := On} = S) ->
     {noreply, view(not On, S)};
 handle_info({gtkgs, cd_retry, click, _, _}, #{session := undefined, opening := idle} = S) ->
     {noreply, attach(S)};
+handle_info({gtkgs, cd_discard_report, click, _, _}, #{busy := false, report := {_, Old}} = S) ->
+    set(cd_composer, {text, Old}),
+    {noreply, controls(note(<<"Report discarded. Nothing sent.">>, S#{report := none}))};
+handle_info({gtkgs, cd_send_report, click, _, _}, #{report := {_, _}} = S) ->
+    {_, Next} = submit(report, gtkgs:read(cd_composer, text), S),
+    {noreply, Next};
+handle_info({gtkgs, cd_stop, click, _, _}, #{opening := {_,_}} = S) ->
+    Next = cancel_draft(S),
+    {noreply, controls(note(<<"Stopping while the snapshot opens…"/utf8>>, Next#{stopping := true}))};
+handle_info({gtkgs, cd_stop, click, _, _}, #{pending := Pending} = S) when Pending =/= none ->
+    {noreply, cancel_draft(S)};
 handle_info({gtkgs, cd_stop, click, _, _}, #{busy := true, stopping := false, session := Pid} = S) ->
-    erm_codex_session:interrupt(Pid),
+    erm_codex_session:interrupt(Pid, maps:get(cancel, S)),
     {noreply, controls(note(<<"Stopping Codex…"/utf8>>, S#{stopping := true}))};
 handle_info({gtkgs, cd_steer, click, _, _},
-            #{busy := true, stopping := false, steering := undefined, turn := Turn,
+            #{busy := true, stopping := false, steering := undefined, turn := Turn, report := none,
               session := Pid} = S) when is_binary(Turn), is_pid(Pid) ->
     {noreply, steer(Pid, Turn, gtkgs:read(cd_composer, text), S)};
 handle_info({steered, Ref, Result}, #{steering := {Ref, Text}} = S) ->
@@ -87,11 +132,23 @@ handle_info({gtkgs, _, click, Action, _}, S)
         when Action =:= send; Action =:= revise; Action =:= diagnostics ->
     {_, Next} = submit(Action, gtkgs:read(cd_composer, text), S),
     {noreply, Next};
+handle_info({checked, Ref, Result}, #{pending := {Ref, _, _, _, _}} = S) ->
+    {noreply, finish_draft(Result, S)};
+handle_info({poll_draft, Ref, End} = Poll, #{pending := {Ref, {Caller,_}, _, _, Stopped}} = S) ->
+    case Stopped() orelse not is_process_alive(Caller) orelse erlang:monotonic_time(millisecond) >= End of
+        true -> {noreply, cancel_draft(S)};
+        false -> erlang:send_after(120, self(), Poll), {noreply, S}
+    end;
+handle_info({attached, Worker, {ok, Pid}}, #{opening := {Worker, Ref}, stopping := true} = S) ->
+    demonitor(Ref, [flush]),
+    erm_codex_session:detach(Pid),
+    {noreply, disconnected(<<"Opening stopped. Reconnect when ready.">>, S)};
 handle_info({attached, Worker, {ok, Pid}}, #{opening := {Worker, Ref}, early := Early} = S) ->
     demonitor(Ref, [flush]),
     S1 = S#{session := Pid, monitor := monitor(process, Pid), early := [], opening := idle},
-    {noreply, lists:foldl(fun({Sender, E}, A) when Sender =:= Pid -> event(E, A);
-                            (_, A) -> A end, S1, lists:reverse(Early))};
+    Next = lists:foldl(fun({Sender, E}, A) when Sender =:= Pid -> event(E, A);
+                          (_, A) -> A end, S1, lists:reverse(Early)),
+    {noreply, check_draft(Next)};
 handle_info({attached, Worker, {error, Why}}, #{opening := {Worker, Ref}} = S) ->
     demonitor(Ref, [flush]), {noreply, disconnected(Why, S)};
 handle_info({'DOWN', M, process, _, _}, #{opening := {_, M}} = S) ->
@@ -137,7 +194,40 @@ attach(#{repo := Repo, id := Id} = S) ->
 
 disconnected(Why, S) ->
     set(cd_retry, {show, true}),
-    finish(Why, S#{session := undefined, monitor := undefined, opening := idle, early := [], state := undefined}).
+    Next = cancel_draft(S),
+    finish(Why, Next#{session := undefined, monitor := undefined, opening := idle, early := [], state := undefined}).
+
+%% A late reply after Stop, disconnect or a new request cannot replace the
+%% composer. Only a successful reply for the same request may change it.
+check_draft(#{pending := {Ref, _, Row, _, _}, session := Pid} = S) when is_pid(Pid) ->
+    Owner = self(),
+    spawn(fun() -> Owner ! {checked, Ref, erm_codex_session:check_report(Pid, Row)} end),
+    S;
+check_draft(S) -> S.
+
+cancel_draft(#{pending := none} = S) -> S;
+cancel_draft(S) -> finish_draft({error, <<"Report handoff interrupted. Nothing sent.">>}, S).
+
+finish_draft(Result, #{pending := {_, {Caller, _} = From, Row, Text, Stopped}} = S) ->
+    Next = S#{pending := none},
+    case Result of
+        ok ->
+            Old = gtkgs:read(cd_composer, text),
+            case is_binary(Old) andalso not Stopped() andalso not maps:get(busy, S)
+                 andalso is_process_alive(Caller) andalso is_process_alive(maps:get(session, S)) of
+                true ->
+                    set(cd_window, [{show, true}, {focus, true}]),
+                    set(cd_composer, [{text, Text}, {focus, true}, {submit_on_enter, false}]),
+                    Draft = view(false, Next#{report := {Row, Old}, state := maps:get(<<"state">>, Row)}),
+                    Ready = controls(note(<<"Review the report for private data. Nothing sent yet.">>, Draft)),
+                    gen_server:reply(From, ok),
+                    Ready;
+                false -> cancel_draft(S)
+            end;
+        {error, Why} ->
+            gen_server:reply(From, Result),
+            controls(note(Why, Next))
+    end.
 
 steer(Pid, Turn, Text, S) when is_binary(Text) ->
     case string:trim(Text) of
@@ -154,27 +244,34 @@ steer(Pid, Turn, Text, S) when is_binary(Text) ->
     end;
 steer(_, _, _, S) -> note(<<"Cannot read the update.">>, S).
 
-submit(Action, Text, #{session := Pid, busy := false, steering := undefined,
+%% A report can only leave this window via its own explicit button. Enter,
+%% Revise and programmatic sends cannot accidentally submit a draft.
+submit(Action, _, #{report := Report} = S) when Action =/= report, Report =/= none ->
+    {{error, unavailable}, S};
+submit(Action, Text, #{session := Pid, busy := false, steering := undefined, pending := none,
                        state := State, intent := Initial} = S)
         when is_pid(Pid), is_binary(Text) ->
-    case {allowed(Action, State), string:trim(Text)} of
+    case {Action =:= report orelse allowed(Action, State), string:trim(Text)} of
         {false, _} -> {{error, unavailable}, S};
         {_, <<>>} when Action =/= diagnostics -> {{error, empty}, note(<<"Write a message first.">>, S)};
         {true, _} ->
-            Prompt = case Text =:= Initial of true -> <<>>; false -> Text end,
+            Prompt = case Action =/= report andalso Text =:= Initial of true -> <<>>; false -> Text end,
             Opts = case Action of
                 send -> #{};
                 revise -> #{revise => true};
+                report ->
+                    {Row, _} = maps:get(report, S),
+                    #{revise => maps:get(<<"state">>, Row) =/= <<"exported">>, report => Row};
                 diagnostics -> #{revise => true, diagnostics => true}
             end,
-            Owner = self(), Ref = make_ref(),
+            Owner = self(), Ref = make_ref(), Cancel = atomics:new(1, []),
             spawn(fun() ->
                 process_flag(sensitive, true),
-                Reply = try erm_codex_session:send(Pid, Prompt, Opts)
+                Reply = try erm_codex_session:send(Pid, Prompt, Opts#{cancel => Cancel})
                         catch _:_ -> {error, <<"Send interrupted. Check history before retrying.">>} end,
                 Owner ! {sent, Ref, Reply}
             end),
-            Next = S#{busy := true, sending := Ref},
+            Next = S#{busy := true, sending := Ref, cancel := Cancel},
             {ok, controls(note(<<"Contacting Codex…"/utf8>>, view(false, Next)))}
     end;
 submit(_, _, S) -> {{error, unavailable}, S}.
@@ -182,6 +279,7 @@ submit(_, _, S) -> {{error, unavailable}, S}.
 allowed(send, <<"exported">>) -> true;
 allowed(revise, State) -> lists:member(State, [<<"review">>, <<"checked">>, <<"verified">>]);
 allowed(diagnostics, <<"review">>) -> true;
+allowed(report, State) -> allowed(send, State) orelse allowed(revise, State);
 allowed(_, _) -> false.
 
 event(#{<<"type">> := <<"ready">>} = E, S) ->
@@ -212,12 +310,19 @@ event(#{<<"type">> := <<"ready">>} = E, S) ->
     set(cd_composer, {focus, true}),
     controls(note(case Busy of true -> <<"Codex is working…"/utf8>>; false -> <<"Ready">> end, S2));
 event(#{<<"type">> := <<"user">>, <<"text">> := Text}, S) ->
-    case maps:get(busy, S) of true -> set(cd_composer, {text, <<>>}); false -> ok end,
+    S1 = case {maps:get(cancel, S), maps:get(report, S)} of
+        {undefined, _} -> S;
+        {_, none} -> set(cd_composer, {text, <<>>}), S;
+        {_, {_, Old}} ->
+            set(cd_composer, {text, <<>>}),
+            Saved = case Old =:= maps:get(intent, S) of true -> <<>>; false -> Old end,
+            S#{report := none, restore := Saved}
+    end,
     %% The aggregated diff belongs to one turn. Clear a previous preview
     %% even if this turn ultimately fails or makes no new changes.
     set(cd_diff, {text, <<>>}),
     set(cd_changes, {show, false}),
-    controls(message(user, Text, view(false, S#{busy := true, intent := undefined,
+    controls(message(user, Text, view(false, S1#{busy := true, intent := undefined,
                                               unsent_update := false})));
 event(#{<<"type">> := <<"steer">>, <<"text">> := Text}, S) ->
     note(<<"Update sent.">>, message(steer, Text, S));
@@ -255,38 +360,54 @@ replay(_, S) -> S.
 
 finish(Text, S) ->
     flush_deltas(S),
+    %% Keep the user's unsent message separate from the outgoing report and
+    %% from any steering update typed after submission.
+    Restore = maps:get(restore, S),
+    case Restore of
+        <<>> -> ok;
+        _ -> set(cd_composer, {text, case gtkgs:read(cd_composer, text) of
+            <<>> -> Restore;
+            Update -> <<Restore/binary, "\n", Update/binary>>
+        end})
+    end,
     %% Enter in an unfinished update must never launch a new turn.
-    Draft = maps:get(unsent_update, S) orelse
+    Draft = Restore =/= <<>> orelse maps:get(unsent_update, S) orelse
             (is_binary(maps:get(turn, S)) andalso gtkgs:read(cd_composer, text) =/= <<>>),
     Ready = S#{busy := false, stopping := false, sending := undefined, turn := undefined,
-               unsent_update := Draft,
+               unsent_update := Draft, restore := <<>>, cancel := undefined,
                stream := undefined, draft := <<>>},
     controls(note(Text, message(outcome, Text, Ready))).
 
 controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
-    Send = allowed(send, State), Revise = allowed(revise, State),
-    Idle = not Busy andalso maps:get(steering, S) =:= undefined,
-    Update = Busy andalso is_binary(maps:get(turn, S)),
+    Report = maps:get(report, S) =/= none,
+    Pending = maps:get(pending, S) =/= none,
+    Send = not Report andalso allowed(send, State), Revise = not Report andalso allowed(revise, State),
+    Idle = not Busy andalso not Pending andalso maps:get(steering, S) =:= undefined,
+    Update = not Report andalso Busy andalso is_binary(maps:get(turn, S)),
     CanUpdate = Update andalso not Stopping andalso maps:get(steering, S) =:= undefined,
-    CanWrite = CanUpdate orelse (Idle andalso (Send orelse Revise)),
+    CanWrite = CanUpdate orelse (Idle andalso (Send orelse Revise orelse Report)),
     Enter = Idle andalso Send andalso not maps:get(unsent_update, S),
     set(cd_composer, [{editable, CanWrite}, {submit_on_enter, Enter}]),
     set(cd_send, {show, Send andalso Idle}),
     set(cd_revise, {show, Revise andalso Idle}),
-    set(cd_diagnostics, {show, allowed(diagnostics, State) andalso Idle}),
+    set(cd_diagnostics, {show, not Report andalso allowed(diagnostics, State) andalso Idle}),
+    set(cd_send_report, {show, Report andalso Idle andalso is_pid(maps:get(session, S))}),
+    set(cd_discard_report, {show, Report andalso Idle}),
     set(cd_steer, [{show, Update}, {enable, CanUpdate}]),
-    set(cd_stop, [{show, Busy}, {enable, not Stopping}]),
+    set(cd_stop, [{show, Busy orelse Pending orelse maps:get(opening, S) =/= idle}, {enable, not Stopping}]),
     set(cd_state, {label, case State of
         undefined -> <<>>;
         _ -> binary:replace(State, <<"_">>, <<" ">>, [global])
     end}),
     set(cd_hint, {label, case {Busy, Send, Revise} of
+        _ when Pending -> <<"Checking this report against the current candidate.">>;
         {true, _, _} when Update -> <<"Send an update to this turn or stop it.">>;
         {true, _, _} -> <<"Closing the last window stops this turn.">>;
+        _ when Report -> <<"Review and edit the excerpt before sending.">>;
         {_, true, _} when Enter -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
         {_, true, _} -> <<"Click Send to Codex to start a new turn.">>;
         {_, _, true} -> <<"Revision queues a replacement candidate for verification.">>;
-        _ when State =:= <<"verification_queued">> -> <<"Enable matching in Workbench or run erm work watch.">>;
+        _ when State =:= <<"verification_queued">> -> <<"Queued for verification. Check the worker in Workbench.">>;
         _ when State =:= <<"auto_verifying">> -> <<"Checking this candidate before the next edit.">>;
         _ -> <<"Waiting for the work item.">>
     end}),
@@ -380,6 +501,10 @@ build() ->
     label(Bar, cd_hint, "", "chat-hint"),
     button(Bar, cd_retry, "Reconnect", "chat-new", [{show, false}]),
     button(Bar, cd_stop, "Stop", "chat-quiet", [{show, false}]),
+    button(Bar, cd_discard_report, "Discard report", "chat-quiet", [{show, false},
+        {tooltip, "Restore your previous message without sending anything"}]),
+    button(Bar, cd_send_report, "Send report to Codex", "chat-send", [{show, false},
+        {tooltip, "Send this edited report to the current thread and request a revised candidate"}]),
     button(Bar, cd_steer, "Send update", "chat-send", [{show, false}]),
     button(Bar, cd_diagnostics, "Revise with failure", "chat-new", [{show, false},
         {data, diagnostics}, {tooltip, "Include the last short verification error. Logs stay local."}]),

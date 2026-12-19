@@ -3,7 +3,29 @@
 -module(erm_work_os).
 -include_lib("kernel/include/file.hrl").
 -export([key/0, digest/1, require/2, uid/0, state/0, realpath/1, mkdir/1,
-         atomic_write/2, lock/2, alive/1, run/3]).
+         atomic_write/2, lock/2, alive/1, run/3, with_cancel/2, checkpoint/0]).
+
+%% Cancellation is scoped to the current worker. The caller chooses safe
+%% boundaries so lock release, atomic writes and Git updates can finish.
+with_cancel(Stop, Run) when is_function(Stop, 0), is_function(Run, 0) ->
+    Previous = put({?MODULE, cancel}, Stop),
+    try Run()
+    after
+        case Previous of
+            undefined -> erase({?MODULE, cancel});
+            _ -> put({?MODULE, cancel}, Previous)
+        end
+    end.
+
+checkpoint() ->
+    case get({?MODULE, cancel}) of
+        undefined -> ok;
+        Stop ->
+            case Stop() of
+                true -> throw({work_cancelled, <<"Operation aborted">>});
+                false -> ok
+            end
+    end.
 
 key() -> binary:encode_hex(crypto:strong_rand_bytes(16), lowercase).
 digest(Data) -> binary:encode_hex(crypto:hash(sha256, Data), lowercase).
@@ -90,6 +112,7 @@ acquire(Path, Owner, Fun, N) ->
             Guard = spawn(fun() -> guard(Holder,Path,Owner) end),
             try Fun() after file:delete(Path), Guard ! released end;
         {error, eexist} when N > 0 ->
+            checkpoint(),
             reclaim(Path),
             timer:sleep(25),
             acquire(Path, Owner, Fun, N-1);
@@ -165,25 +188,49 @@ run(Exe, Args, Opts) ->
         undefined -> [];
         Write when is_function(Write,2) -> {stream,Write,0}
     end,
+    %% Only the private verifier launcher accepts an interrupt on stdin.
+    %% In particular, never interrupt a Git transaction in the middle.
+    Interrupt = maps:get(interrupt,Opts,none),
+    Next = case Interrupt of
+        none -> infinity;
+        stdin -> checkpoint(), erlang:monotonic_time(millisecond) + 100
+    end,
     Port = try open_port({spawn_executable,chars(Exe)}, Options)
            catch error:Reason -> require(false, ["Cannot run ",Exe," (",atom_to_binary(Reason),")"]) end,
     Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout,Opts,120000),
-    try collect(Port, Acc, maps:get(max,Opts,64 bsl 20), Deadline)
+    try collect(Port, Acc, maps:get(max,Opts,64 bsl 20), Deadline, Next)
+    catch Class:Why:Stack when Interrupt =:= stdin ->
+        %% The same shutdown path handles aborts, log limits and timeouts.
+        stop_launcher(Port),
+        erlang:raise(Class, Why, Stack)
     after
         try port_close(Port) catch error:badarg -> ok end
     end.
 
 chars(S) -> unicode:characters_to_list(S).
 
-collect(Port, Acc, Left, Deadline) ->
-    Remaining = max(0,Deadline-erlang:monotonic_time(millisecond)),
+collect(Port, Acc, Left, Deadline, Check) ->
+    Now = erlang:monotonic_time(millisecond),
+    Next = if
+        Now >= Deadline -> require(false,"Workbench command timed out");
+        Now >= Check -> checkpoint(), Now + 100;
+        true -> Check
+    end,
     receive
         {Port,{data,B}} when byte_size(B) =< Left ->
-            collect(Port,append_output(B,Acc),Left-byte_size(B),Deadline);
+            collect(Port,append_output(B,Acc),Left-byte_size(B),Deadline,Next);
         {Port,{data,_}} -> require(false,"Command output exceeds the Workbench limit");
         {Port,{exit_status,Code}} -> {Code,output(Acc)}
-    after Remaining -> require(false,"Workbench command timed out")
+    after min(Deadline, Next) - Now -> collect(Port, Acc, Left, Deadline, Next)
     end.
+
+%% The private pipe is the capability. Never signal a numeric PID, process
+%% group or user scope that could have been reused. Closing also sends EOF.
+stop_launcher(Port) ->
+    try port_command(Port, <<"abort\n">>, [nosuspend]) of
+        true -> receive {Port,{exit_status,_}} -> ok after 2000 -> ok end;
+        false -> ok
+    catch error:badarg -> ok end.
 
 append_output(B,{stream,Write,Offset}) ->
     ok = Write(B,Offset),

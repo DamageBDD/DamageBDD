@@ -187,6 +187,46 @@ session(Pid, Repo, Downloads, Widgets) ->
     inspect(Pid, Widgets, wb_history, <<"auto_failed">>),
     inspect(Pid, Widgets, wb_review, <<"+example">>),
     ?assertEqual(false, Read(wb_accept, show)),
+    %% A downloaded patch has no Codex thread. Only confirmation may bind
+    %% a new chat to the failed candidate, and opening it must not send.
+    ?assert(Read(wb_report, show)),
+    Click(wb_report),
+    wait(fun() -> Read(wb_confirm, show) end),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm, show) end),
+    ?assertEqual(#{}, maps:get(chats, State())),
+    ?assertMatch([#{<<"token">> := Token}], maps:get(rows, State())),
+    Click(wb_report),
+    wait(fun() -> Read(wb_confirm, show) end),
+    Click(wb_confirm),
+    wait(fun() ->
+        #{job := Job, chats := Chats} = State(),
+        Job =:= idle andalso map_size(Chats) =:= 1
+    end),
+    [{{Repo, Id, Fresh}, Chat}] = maps:to_list(maps:get(chats, State())),
+    try
+        ?assert(is_binary(Fresh) andalso Fresh =/= Token),
+        ?assertMatch([#{<<"id">> := Id, <<"token">> := Fresh, <<"candidate">> := SHA,
+                        <<"state">> := <<"review">>}], maps:get(rows, State())),
+        Controls = collect(maps:get(window, sys:get_state(Chat)), #{}),
+        Composer = maps:get(cd_composer, Controls),
+        wait(fun() -> gtkgs:read(maps:get(cd_send_report, Controls), show)
+                      andalso gtkgs:read(Composer, editable) end),
+        Report = gtkgs:read(Composer, text),
+        ?assertNotEqual(nomatch, binary:match(Report, SHA)),
+        ?assertNotEqual(nomatch, binary:match(Report, <<"Verification unavailable">>)),
+        ?assertNot(gtkgs:read(Composer, submit_on_enter)),
+        ?assertNot(maps:get(busy, erm_chat:status(Chat))),
+        ?assertEqual([], codex_requests())
+    after
+        ok = erm_chat:stop(Chat)
+    end,
+    %% Pause updates did not disable the persistent worker. Its separate
+    %% stop control should persist the policy even in this paused window.
+    ?assert(Read(wb_stop_worker, show)),
+    Click(wb_stop_worker),
+    wait(fun() -> maps:get(job, State()) =:= idle andalso Read(wb_start_worker, show) end),
+    {ok, #{<<"policy_enabled">> := false}} = erm_work:request(["--repo",Repo,"worker","status"]),
     {Id, Base}.
 
 inspect(Pid, Widgets, Button, Expected) ->
@@ -209,7 +249,13 @@ with_verifier(Fun) ->
         "run(Repo, Commit, <<\"eunit\">>, Log) ->\n"
         "    Repo = unicode:characters_to_binary(os:getenv(\"WB_TEST_DIR\")),\n"
         "    Commit = erm_work_git:oid(Repo, Commit),\n"
-        "    ok = file:write_file(Log, Commit, [exclusive]), true.\n">>, [exclusive]),
+        "    ok = file:write_file(Log, Commit, [exclusive]),\n"
+        "    case whereis(wb_slow_verifier) of\n"
+        "        undefined -> true;\n"
+        "        Pid -> Pid ! {verifying, Commit}, pause(500)\n"
+        "    end.\n"
+        "pause(0) -> error(abort_timeout);\n"
+        "pause(N) -> erm_work_os:checkpoint(), timer:sleep(20), pause(N - 1).\n">>, [exclusive]),
     {ok, erm_work_verify, Beam} = compile:noenv_file(File, [binary, warnings_as_errors]),
     {module, erm_work_verify} = code:load_binary(erm_work_verify, File, Beam),
     try Fun()
@@ -238,6 +284,36 @@ merge(Pid, Repo, Id, Base, Widgets) ->
         end)
     end,
     [#{<<"candidate">> := Candidate, <<"path">> := Path}] = maps:get(rows, State()),
+    %% The persistent worker is down. This abort targets its queued job
+    %% even with automatic display updates paused.
+    Click(wb_retry),
+    Await(<<"verification_queued">>),
+    Click(wb_abort_checks),
+    Await(<<"review">>),
+    ?assertMatch([#{<<"candidate">> := Candidate, <<"status_label">> := <<"Verification aborted">>}],
+                 maps:get(rows, State())),
+    ?assertNot(Read(wb_abort_checks, show)),
+    ?assertNot(Read(wb_report, show)),
+    Abort = fun(Button, Expected) ->
+        %% Wait for the verifier itself to enter the cancellable phase.
+        true = register(wb_slow_verifier, self()),
+        try
+            Click(Button),
+            Commit = receive {verifying, Sha} -> Sha after 5000 -> error(verifier_not_started) end,
+            ?assertEqual(true, Read(wb_abort, enable)),
+            Click(wb_abort),
+            Await(Expected),
+            ?assertMatch([#{<<"status_label">> := <<"Verification aborted">>, <<"profile">> := null}],
+                         maps:get(rows, State())),
+            ?assertNotEqual(nomatch, binary:match(Read(wb_status, label), <<"Verification aborted">>)),
+            ?assertEqual(false, Read(wb_abort, show)),
+            Commit
+        after unregister(wb_slow_verifier) end
+    end,
+    Candidate = Abort(wb_verify, <<"review">>),
+    ?assertEqual(Base, Head()),
+    ?assertEqual(Base, erm_work_git:oid(Path, <<"HEAD">>)),
+    ?assertEqual(false, Read(wb_accept, show)),
     Click(wb_verify),
     Await(<<"verified">>),
     ?assertEqual(false, Read(wb_accept, show)),
@@ -270,6 +346,11 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     Await(<<"queued">>),
     ?assertEqual(NewMain, Head()),
     Confirm(),
+    AbortedMerge = Abort(wb_confirm, <<"queued">>),
+    ?assertEqual(NewMain, Head()),
+    ?assertEqual(Candidate, erm_work_git:oid(Path, <<"HEAD">>)),
+    ?assertEqual(false, Read(wb_confirm, show)),
+    Confirm(),
     Click(wb_confirm),
     Await(<<"pending_learning">>),
     Landed = Head(),
@@ -291,7 +372,8 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     {ok, #{<<"events">> := Events}} = erm_work:request(["--repo", Repo, "history", Id]),
     Logs = [maps:get(<<"log">>, json:decode(D)) ||
             #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events],
-    ?assertEqual([{ok, Candidate}, {ok, Landed}], [file:read_file(L) || L <- Logs]).
+    ?assertEqual([{ok, Candidate}, {ok, Candidate}, {ok, AbortedMerge}, {ok, Landed}],
+                 [file:read_file(L) || L <- Logs]).
 
 %% The GTKGS controller drives the real session, staging and verification
 %% modules. The only Codex binary in this fixture is a local protocol double.
@@ -376,12 +458,125 @@ codex(WB, Repo, Widgets) ->
     ?assert(is_process_alive(WB)),
     ?assertEqual(1,length(gtkgs:stylesheets())),
     %% Reopening a saved chat restores local history without another turn.
-    Files = filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl")),
+    Files = codex_requests(),
     {_,FirstId,_} = K1,
     {ok, Reopened} = erm_chat:open_codex(Repo,FirstId),
     wait(fun() -> lists:member(<<"Fixture nochange">>,labels(Reopened)) end),
-    ?assertEqual(Files,filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl"))),
-    ok = erm_chat:stop(Reopened).
+    ?assertEqual(Files, codex_requests()),
+    ok = erm_chat:stop(Reopened),
+    codex_report(WB, K2, Widgets).
+
+codex_requests() ->
+    filelib:wildcard(filename:join(os:getenv("CODEX_HOME"), "requests-*.jsonl")).
+
+codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
+    State = fun() -> sys:get_state(WB) end,
+    Click = fun(Name) -> ok = gtkgs:inject(maps:get(Name, Widgets), clicked, #{}) end,
+    Chat = fun() -> maps:get(Key, maps:get(chats, State()), undefined) end,
+    {ok, #{<<"thread_id">> := Thread}} = erm_work:request(["--repo", Repo, "codex", Id, "--history"]),
+    ?assert(is_binary(Thread)),
+    Files = codex_requests(),
+    %% Fail beta after closing both windows. The paused list needs an explicit refresh.
+    #{<<"results">> := [#{<<"id">> := Id, <<"state">> := <<"review">>, <<"candidate">> := Candidate}]} =
+        erm_work_auto:once(Repo, <<"eunit">>),
+    Click(wb_refresh),
+    wait(fun() ->
+        #{rows := Rows, job := Job} = State(),
+        Job =:= idle andalso lists:any(fun(Row) ->
+            maps:get(<<"id">>, Row) =:= Id andalso maps:get(<<"state">>, Row) =:= <<"review">>
+        end, Rows)
+    end),
+    [Index] = [I || {I, #{<<"id">> := RowId}} <- lists:enumerate(0, maps:get(rows, State())), RowId =:= Id],
+    ok = gtkgs:inject(maps:get(wb_rows, Widgets), selection_changed, #{index => Index}),
+    wait(fun() -> maps:get(selected, State()) =:= Id andalso gtkgs:read(maps:get(wb_report, Widgets), show) end),
+    Click(wb_report),
+    wait(fun() ->
+        case State() of
+            #{job := idle, chats := #{Key := P}} -> is_process_alive(P);
+            _ -> false
+        end
+    end),
+    Pid = Chat(),
+    Controls = collect(maps:get(window, sys:get_state(Pid)), #{}),
+    Read = fun(Name, Prop) -> gtkgs:read(maps:get(Name, Controls), Prop) end,
+    Press = fun(Name) -> ok = gtkgs:inject(maps:get(Name, Controls), clicked, #{}) end,
+    Composer = maps:get(cd_composer, Controls),
+    wait(fun() -> Read(cd_send_report, show) andalso Read(cd_composer, editable) end),
+    ?assert(lists:member(<<"Fixture beta">>, labels(Pid))),
+    ?assertNot(lists:member(<<"Fixture nochange">>, labels(Pid))),
+    Report = Read(cd_composer, text),
+    ?assertNotEqual(nomatch, binary:match(Report, Candidate)),
+    ?assertNotEqual(nomatch, binary:match(Report, <<"Verification unavailable">>)),
+    ?assertNot(Read(cd_composer, submit_on_enter)),
+    ?assertNot(Read(cd_revise, show)),
+    ?assertNot(Read(cd_diagnostics, show)),
+    ?assertMatch({error, _}, erm_chat:send(Pid, Report)),
+    Reopen = fun() ->
+        Click(wb_report),
+        wait(fun() -> Read(cd_composer, text) =:= Report andalso Read(cd_send_report, show)
+                      andalso maps:get(job, State()) =:= idle end),
+        ?assertEqual(Pid, Chat())
+    end,
+    %% Hold the session so Stop wins deterministically before it handles the request.
+    Session = maps:get(session, sys:get_state(Pid)),
+    Stop = fun(Start) ->
+        ok = sys:suspend(Session),
+        try
+            Start(),
+            wait(fun() -> Read(cd_stop, show) end),
+            Press(cd_stop),
+            wait(fun() -> not Read(cd_stop, show) orelse not Read(cd_stop, enable) end)
+        after
+            ok = sys:resume(Session)
+        end
+    end,
+    %% Returning to the live chat must preserve an unsent message on discard.
+    Press(cd_discard_report),
+    wait(fun() -> Read(cd_composer, text) =:= <<>> andalso Read(cd_revise, show) end),
+    Draft = <<"An unrelated draft">>,
+    ok = gtkgs:config(Composer, {text, Draft}),
+    Reopen(),
+    Press(cd_discard_report),
+    wait(fun() -> Read(cd_composer, text) =:= Draft andalso Read(cd_revise, show) end),
+    %% Cancelling report preparation must not overwrite the old message on a late reply.
+    Stop(fun() -> Click(wb_report) end),
+    wait(fun() -> maps:get(job, State()) =:= idle andalso not Read(cd_stop, show) end),
+    ?assertNot(Read(cd_send_report, show)),
+    ?assertEqual(Draft, Read(cd_composer, text)),
+    Reopen(),
+    ?assertEqual(Files, codex_requests()),
+    Edited = <<"fixture-nochange\n", Report/binary>>,
+    ok = gtkgs:config(Composer, {text, Edited}),
+    %% A delayed send must not start a turn after Stop.
+    Stop(fun() -> Press(cd_send_report) end),
+    wait(fun() -> Read(cd_send_report, show) andalso not maps:get(busy, erm_chat:status(Pid)) end),
+    ?assertEqual(Edited, Read(cd_composer, text)),
+    ?assertEqual(Files, codex_requests()),
+    %% Check the exact edited text and saved thread on the wire.
+    Press(cd_send_report),
+    wait(fun() -> lists:member(<<"Fixture nochange">>, labels(Pid)) andalso
+                  not maps:get(busy, erm_chat:status(Pid)) end),
+    Sent = codex_requests(),
+    [File] = Sent -- Files,
+    {ok, Bytes} = file:read_file(File),
+    Calls = [json:decode(Line) || Line <- binary:split(Bytes, <<"\n">>, [global, trim_all])],
+    ?assertMatch([{<<"thread/resume">>, #{<<"threadId">> := Thread}},
+                  {<<"turn/start">>, #{<<"threadId">> := Thread, <<"input">> := [#{<<"text">> := Edited}]}}],
+                 [{M, Params} || #{<<"method">> := M, <<"params">> := Params} <- Calls,
+                     lists:member(M, [<<"thread/start">>, <<"thread/resume">>, <<"turn/start">>])]),
+    %% The same candidate can fail again. A draft from the old attempt is now stale.
+    ?assertNot(Read(cd_send_report, show)),
+    ?assertEqual(Draft, Read(cd_composer, text)),
+    Reopen(),
+    {ok, _} = erm_work:request(["--repo", Repo, "retry", Id]),
+    #{<<"results">> := [#{<<"id">> := Id, <<"state">> := <<"review">>, <<"candidate">> := Candidate}]} =
+        erm_work_auto:once(Repo, <<"eunit">>),
+    Press(cd_send_report),
+    wait(fun() -> binary:match(Read(cd_status, label), <<"stale">>) =/= nomatch
+                  andalso Read(cd_discard_report, show) end),
+    ?assertEqual(Report, Read(cd_composer, text)),
+    ?assertEqual(Sent, codex_requests()),
+    ok = erm_chat:stop(Pid).
 
 labels(Pid) when is_pid(Pid) -> labels(maps:get(window,sys:get_state(Pid)));
 labels(Ref) ->

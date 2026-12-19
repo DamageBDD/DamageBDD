@@ -3,6 +3,7 @@
 -module(erm_codex_session).
 -behaviour(gen_server).
 -export([open/3,start_link/1,send/2,send/3,steer/3,interrupt/1,detach/1,cli/3]).
+-export([check_report/2,interrupt/2,refresh/1]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,format_status/1]).
 -import(erm_work_os,[require/2]).
 -define(TIMEOUT, 30000).
@@ -28,6 +29,14 @@ send(Pid,Text) -> send(Pid,Text,#{}).
 send(Pid,Text,Opts) -> call(Pid,{send,Text,Opts}).
 steer(Pid,Turn,Text) -> call(Pid,{steer,Turn,Text}).
 interrupt(Pid) -> gen_server:cast(Pid,interrupt).
+%% A click can beat the background send call into the server's mailbox.
+%% Mark this exact request first, so a delayed send cannot restart it.
+interrupt(Pid,undefined) -> interrupt(Pid);
+interrupt(Pid,Token) ->
+    atomics:put(Token,1,1),
+    gen_server:cast(Pid,{interrupt,Token}).
+refresh(Pid) -> gen_server:cast(Pid,refresh).
+check_report(Pid,Row) -> call(Pid,{check_report,Row}).
 detach(Pid) -> gen_server:cast(Pid,{detach,self()}).
 call(Pid,Message) ->
     try gen_server:call(Pid,Message,infinity)
@@ -39,7 +48,7 @@ init(B) ->
     %% Don't block the supervisor on disk I/O. Acquire the per-export lease
     %% on the first attachment, before materializing or touching the snapshot.
     {ok,#{binding=>B,subscribers=>#{},busy=>false,port=>undefined,lease=>undefined,
-          poll=>undefined,timer=>undefined},30000}.
+          poll=>undefined,timer=>undefined,setup=>undefined,cancel=>undefined,report=>undefined},30000}.
 
 format_status(Status) -> maps:map(fun(log,_) -> []; (_,_) -> redacted end,Status).
 
@@ -51,6 +60,17 @@ handle_call({attach,Who},_,S) ->
         throw:{work_error,Why} -> attach_failure(reason(Why),S);
         _:_ -> attach_failure(<<"Cannot read the isolated snapshot or session journal.">>,S)
     end;
+handle_call({check_report,Row},_,S=#{busy:=false,ctx:=C}) ->
+    try
+        Item = erm_codex_store:item(C),
+        check_selected(C,Item,Row),
+        {reply,ok,update_state(Item,S)}
+    catch
+        throw:{work_error,Why} -> {reply,{error,reason(Why)},S};
+        _:_ -> {reply,{error,<<"Cannot validate this verification report. Refresh Workbench.">>},S}
+    end;
+handle_call({check_report,_},_,S) ->
+    {reply,{error,<<"Wait for the active Codex turn to finish first.">>},S};
 handle_call({steer,U,Text},_,S=#{busy:=true,turn:=U,port:=P,doc:=#{thread:=T}=D,ctx:=C})
   when is_binary(U), is_pid(P), is_binary(Text), byte_size(Text) =< ?MAX_TEXT ->
     try
@@ -59,7 +79,7 @@ handle_call({steer,U,Text},_,S=#{busy:=true,turn:=U,port:=P,doc:=#{thread:=T}=D,
         _ = erm_codex_store:item(C),
         Params = #{<<"threadId">>=>T,<<"expectedTurnId">>=>U,
                    <<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Text}]},
-        case erm_codex_port:request(P,<<"turn/steer">>,Params,5000) of
+        case erm_codex_port:request(P,<<"turn/steer">>,Params,5000,stop_check(S)) of
             {ok,#{<<"turnId">>:=U}} ->
                 Event = event(<<"steer">>,Text),
                 Next = erm_codex_store:append(D,Event),
@@ -82,7 +102,11 @@ handle_call({send,_,_},_,S=#{busy:=true}) ->
     {reply,{error,<<"A turn is already running for this work item">>},S};
 handle_call({send,Text,Opts},_,S=#{ctx:=C,doc:=D}) ->
     try
+        Cancel = maps:get(cancel,Opts,undefined),
+        check_cancel(Cancel),
         I = erm_codex_store:item(C),
+        Report = maps:get(report,Opts,undefined),
+        check_selected(C,I,Report),
         State = maps:get(<<"state">>,I),
         require(lists:member(State,[<<"exported">>,<<"review">>,<<"checked">>,<<"verified">>]),
                 "Wait for verification or open a fresh export before continuing."),
@@ -103,12 +127,27 @@ handle_call({send,Text,Opts},_,S=#{ctx:=C,doc:=D}) ->
         Ref = make_ref(),
         self() ! {start_turn,Ref},
         {reply,ok,S#{busy:=true,ref=>Ref,prompt=>Prompt,revise=>Revise,turn=>undefined,
+                     cancel:=Cancel,report:=Report,
                      partial=><<>>,diff=><<>>}}
     catch
         throw:{work_error,Why} -> {reply,{error,reason(Why)},S};
         _:_ -> {reply,{error,<<"Could not prepare this turn. Check the current work item.">>},S}
     end;
 handle_call(_,_,S) -> {reply,{error,<<"Unsupported session operation">>},S}.
+
+stop_check(#{cancel:=Token}) -> fun() -> cancelled(Token) end.
+cancelled(undefined) -> false;
+cancelled(Token) -> atomics:get(Token,1) =/= 0.
+check_cancel(Token) -> require(not cancelled(Token),"Turn interrupted. No changes submitted.").
+
+%% A report must follow its exact export and candidate, including a retry of
+%% the same commit whose outcome was recorded after the draft was prepared.
+check_selected(_,_,undefined) -> ok;
+check_selected(#{repo:=Repo},Item,Expected) ->
+    Keys = [<<"repository">>,<<"id">>,<<"token">>,<<"base">>,<<"candidate">>,<<"state">>,<<"updated">>],
+    require(map_size(Expected)=:=length(Keys) andalso
+            maps:with(Keys,Item#{<<"repository">>=>Repo})=:=Expected,
+            "The report is stale or belongs to another export. Refresh Workbench and prepare it again.").
 
 message(Request,I,Opts) ->
     case maps:get(diagnostics,Opts,false) of
@@ -165,11 +204,20 @@ attach_failure(Why,S=#{lease:=undefined}) -> {stop,normal,{error,Why},S};
 attach_failure(Why,S) -> {reply,{error,Why},S}.
 
 handle_cast({detach,Who},S) -> remove(Who,S);
+handle_cast(refresh,S=#{busy:=false,ctx:=_}) -> {noreply,poll(S)};
+handle_cast({interrupt,Token},S=#{cancel:=Token,busy:=true}) -> handle_cast(interrupt,S);
 handle_cast(interrupt,S=#{busy:=true,port:=P,turn:=U,doc:=#{thread:=T}}) ->
     case is_pid(P) andalso is_binary(U) of
         true ->
-            _ = erm_codex_port:request(P,<<"turn/interrupt">>,
-                                       #{<<"threadId">>=>T,<<"turnId">>=>U},5000);
+            case erm_codex_port:request(P,<<"turn/interrupt">>,#{<<"threadId">>=>T,<<"turnId">>=>U},5000) of
+                {ok,_} ->
+                    %% Drain the matching terminal notification before closing
+                    %% stdio. A racing success must never publish this patch.
+                    receive
+                        {codex_rpc,P,<<"turn/completed">>,#{<<"threadId">>:=T,<<"turn">>:=#{<<"id">>:=U}}} -> ok
+                    after 250 -> ok end;
+                _ -> ok
+            end;
         false -> ok
     end,
     {noreply,fail(<<"Turn interrupted. No changes submitted.">>,S)};
@@ -186,16 +234,18 @@ remove(Who,S=#{subscribers:=Subs}) ->
             end
     end.
 
-handle_info({start_turn,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D}) ->
+handle_info({start_turn,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D,cancel:=Cancel}) ->
     %% Separate setup from inference. Never replay a prompt on a process
     %% crash or accept dirty bytes from an abandoned or failed turn.
     status(S,<<"Opening Codex on the isolated export…"/utf8>>),
     try
+        check_cancel(Cancel),
         case maps:get(active,D) of
             true -> ok = erm_work_codex:reset(C);
             false -> ok
         end,
         ok = erm_work_codex:check(C),
+        check_cancel(Cancel),
         case erm_codex_port:start_link(self(),maps:get(dir,C)) of
             {ok,P} ->
                 self() ! {connect,Ref},
@@ -208,24 +258,39 @@ handle_info({start_turn,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D}) ->
         _:_ -> {noreply,fail(<<"Cannot prepare a clean Codex workspace. Inspect the current export.">>,S)}
     end;
 handle_info({connect,Ref},S=#{ref:=Ref,busy:=true,port:=P,ctx:=C,doc:=D}) ->
-    try
-        {Thread,Account,Native,Probe} = connect(P,C,D),
-        case {Probe,Native} of
-            {ok,_} -> ok;
-            {_,true} -> status(S,<<Probe/binary," ERM source tools are available.">>);
-            {_,false} -> status(S,<<Probe/binary," Start a new session for ERM source tools.">>)
+    %% Account checks and thread/resume can wait on multiple RPC deadlines.
+    %% Only this server can send the actual prompt. Stop remains responsive.
+    Owner = self(),
+    Setup = spawn_monitor(fun() ->
+        process_flag(sensitive,true),
+        Result = try connect(P,C,D) catch
+            throw:{work_error,Why} -> {error,reason(Why)};
+            _:_ -> {error,<<"Codex setup failed. Check codex login status and CLI compatibility.">>}
         end,
-        self() ! {inference,Ref},
-        %% A fresh Codex thread has no persisted rollout until its first
-        %% turn is accepted. Do not bind a rejected start to a dead ID.
-        {noreply,S#{connection=>{Thread,Account},native=>Native}}
-    catch
-        throw:{work_error,Why} -> {noreply,fail(reason(Why),S)};
-        _:_ -> {noreply,fail(<<"Codex setup failed. Check codex login status and CLI compatibility.">>,S)}
+        Owner ! {connected,Ref,self(),Result}
+    end),
+    {noreply,S#{setup:=Setup}};
+handle_info({connected,Ref,Worker,Result},S=#{ref:=Ref,busy:=true,setup:={Worker,Monitor}}) ->
+    demonitor(Monitor,[flush]),
+    S1 = S#{setup:=undefined},
+    case Result of
+        {error,Msg} -> {noreply,fail(Msg,S1)};
+        {Thread,Account,Native,Probe} ->
+            case {Probe,Native} of
+                {ok,_} -> ok;
+                {_,true} -> status(S,<<Probe/binary," ERM source tools are available.">>);
+                {_,false} -> status(S,<<Probe/binary," Start a new session for ERM source tools.">>)
+            end,
+            self() ! {inference,Ref},
+            %% Bind a new thread only after the first turn is accepted.
+            {noreply,S1#{connection=>{Thread,Account},native=>Native}}
     end;
+handle_info({'DOWN',M,process,Worker,_},S=#{setup:={Worker,M}}) ->
+    {noreply,fail(<<"Codex setup stopped. No prompt sent.">>,S#{setup:=undefined})};
 handle_info({inference,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D,prompt:=Text}) ->
     try
         ok = erm_work_codex:check(C),
+        check_current(S),
         User = event(<<"user">>,Text),
         Doc = save(C,erm_codex_store:append(D#{active:=true},User)),
         emit(S,User),
@@ -415,10 +480,23 @@ rpc(P,M,Args) ->
         {error,Msg} -> throw({work_error,[M,<<" failed. ">>,reason(Msg)]})
     end.
 
+check_current(#{ctx:=C,report:=Report,cancel:=Cancel}) ->
+    case Report of
+        undefined -> ok;
+        _ -> check_selected(C,erm_codex_store:item(C),Report)
+    end,
+    check_cancel(Cancel).
+
 start_turn(S=#{port:=P,connection:={Thread,Account},ctx:=C,doc:=D,prompt:=Prompt,ref:=Ref}) ->
     try
-        #{<<"turn">>:=#{<<"id">>:=U}} = rpc(P,<<"turn/start">>,
-            #{<<"threadId">>=>Thread,<<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Prompt}]}),
+        check_cancel(maps:get(cancel,S)),
+        Params = #{<<"threadId">>=>Thread,<<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Prompt}]},
+        U = case erm_codex_port:request(P,<<"turn/start">>,Params,?TIMEOUT,stop_check(S)) of
+            {ok,#{<<"turn">>:=#{<<"id">>:=Id}}} -> Id;
+            {error,Msg} ->
+                check_cancel(maps:get(cancel,S)),
+                throw({work_error,[<<"turn/start failed. ">>,reason(Msg)]})
+        end,
         require(is_binary(U) andalso byte_size(U)>0,"Codex did not return a turn ID"),
         Doc = save(C,D#{thread:=Thread,account:=Account,source_tools=>maps:get(native,S)}),
         emit(S,(event(<<"status">>,<<"Codex is working in the snapshot.">>))#{<<"turn_id">>=>U}),
@@ -459,7 +537,9 @@ complete(#{<<"status">>:=<<"completed">>},S=#{partial:=Partial,ctx:=C,revise:=Re
     %% and let Workbench derive a fresh, scoped patch from the actual bytes.
     S1 = close(case Partial of <<>> -> S; _ -> assistant(Partial,S) end),
     try
-        R = erm_work_codex:submit(C#{revise=>Revise}),
+        check_current(S),
+        R = erm_work_os:with_cancel(stop_check(S),
+            fun() -> erm_work_codex:submit(C#{revise=>Revise,expected_report=>maps:get(report,S)}) end),
         case maps:get(<<"status">>,R) of
             <<"held">> -> fail(maps:get(<<"reason">>,R,<<"Review the candidate">>),S1);
             St ->
@@ -470,6 +550,7 @@ complete(#{<<"status">>:=<<"completed">>},S=#{partial:=Partial,ctx:=C,revise:=Re
                 finish(<<"result">>,Msg,R,false,S1)
         end
     catch
+        throw:{work_cancelled,_} -> fail(<<"Turn interrupted. No changes submitted.">>,S1);
         throw:{work_error,Why} -> fail(reason(Why),S1);
         _:_ -> fail(<<"Cannot confirm the submission. Check Workbench status before retrying.">>,S1)
     end;
@@ -478,10 +559,11 @@ complete(#{<<"error">>:=#{<<"message">>:=Msg}},S) when is_binary(Msg) ->
     fail(<<"Codex failed. ",(reason(Msg))/binary>>,S);
 complete(_,S) -> fail(<<"Codex failed. No changes submitted.">>,S).
 
-close(S=#{port:=P,timer:=Timer}) ->
+close(S=#{port:=P,timer:=Timer,setup:=Setup}) ->
+    case Setup of undefined -> ok; {_,Monitor} -> demonitor(Monitor,[flush]) end,
     case Timer of undefined -> ok; _ -> erlang:cancel_timer(Timer) end,
     case P of undefined -> ok; _ -> erm_codex_port:stop(P) end,
-    S#{port:=undefined,timer:=undefined}.
+    S#{port:=undefined,timer:=undefined,setup:=undefined}.
 
 fail(Msg,S=#{doc:=D}) ->
     finish(<<"error">>,reason(Msg),#{<<"status">>=><<"error">>},maps:get(active,D),close(S)).
@@ -496,7 +578,8 @@ finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
         _ -> D
     end,
     Journal = erm_codex_store:append(History#{active:=Dirty},E),
-    S1 = S#{turn:=undefined,busy:=false,prompt:= <<>>,diff:= <<>>,partial:= <<>>,state:=State},
+    S1 = S#{turn:=undefined,busy:=false,prompt:= <<>>,diff:= <<>>,partial:= <<>>,state:=State,
+            report:=undefined,cancel:=undefined},
     try save(C,Journal) of
         Saved -> emit(S,E), schedule(State,S1#{doc:=Saved})
     catch _:_ ->
@@ -510,20 +593,21 @@ schedule(State,S=#{poll:=undefined}) when State=:=<<"verification_queued">>;Stat
 schedule(_,S) -> S.
 
 poll(S=#{ctx:=C,state:=Previous}) ->
-    try
-        I = erm_codex_store:item(C),
-        State = maps:get(<<"state">>,I),
-        case State=:=Previous of
-            false ->
-                Extra = case maps:get(<<"auto_error">>,I,null) of
-                    B when is_binary(B) -> <<" · "/utf8,(reason(B))/binary>>;
-                    _ -> <<>>
-                end,
-                emit(S,(event(<<"state">>,<<"Workbench · "/utf8,State/binary,Extra/binary>>))#{<<"state">>=>State});
-            true -> ok
-        end,
-        schedule(State,S#{state:=State})
+    try update_state(erm_codex_store:item(C),S)
     catch _:_ -> schedule(Previous,S) end.
+
+update_state(I,S=#{state:=Previous}) ->
+    State = maps:get(<<"state">>,I),
+    case State=:=Previous of
+        false ->
+            Extra = case maps:get(<<"auto_error">>,I,null) of
+                B when is_binary(B) -> <<" · "/utf8,(reason(B))/binary>>;
+                _ -> <<>>
+            end,
+            emit(S,(event(<<"state">>,<<"Workbench · "/utf8,State/binary,Extra/binary>>))#{<<"state">>=>State});
+        true -> ok
+    end,
+    schedule(State,S#{state:=State}).
 
 save(C,D) -> erm_codex_store:save(C,D).
 status(S,Msg) -> emit(S,event(<<"status">>,Msg)).

@@ -1,12 +1,12 @@
 %% Per-repository automatic intake. The branch and main remain under explicit
 %% work accept / queue / merge control. No verifier command comes from a reply.
 -module(erm_work_auto).
--export([with_verifier/2]).
+-export([with_verifier/2, abort/2]).
 -export([scan/1, observe/2, recover/2, queue/1, announce/2, service_tick/3, one/3]).
 -import(erm_work_os,[require/2]).
 
 -if(defined(TEST) orelse defined(ERM_WORKBENCH_UI_ISOLATED)).
--export([once/2]).
+-export([once/2,one/4]).
 -endif.
 
 with(Repo, Fun) ->
@@ -63,6 +63,7 @@ drain(_,_,0,Results) -> lists:reverse(Results);
 drain(Repo,Profile,Remaining,Results) ->
     case one(Repo,Profile,fixture) of
         idle -> lists:reverse(Results);
+        discarded -> drain(Repo,Profile,Remaining-1,Results);
         Report -> drain(Repo,Profile,Remaining-1,[Report|Results])
     end.
 
@@ -161,7 +162,8 @@ dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
 completed(Events,Prev,Count) when is_integer(Prev), Prev >= 0, Prev < Count ->
     [result(Id,json:decode(Detail)) ||
         #{<<"action">>:=A,<<"item">>:=Id,<<"detail">>:=Detail} <- lists:nthtail(Prev,Events),
-        A=:= <<"auto_passed">> orelse A=:= <<"auto_failed">> orelse A=:= <<"auto_stale">>];
+        A=:= <<"auto_passed">> orelse A=:= <<"auto_failed">> orelse
+        A=:= <<"auto_stale">> orelse A=:= <<"auto_aborted">>];
 completed(_,_,_) -> [].
 
 result(Id,Fields) ->
@@ -188,6 +190,8 @@ watch_message(_,Results,_) ->
     Outcome = case State of
         <<"verified">> -> <<"Verification passed">>;
         <<"checked">> -> <<"Structural check passed">>;
+        <<"review">> when map_get(<<"auto_error">>,Focus) =:= <<"Verification aborted">> ->
+            <<"Verification aborted">>;
         <<"review">> -> <<"Verification failed. Review required">>;
         <<"verification_queued">> -> <<"Main changed. Requeued">>
     end,
@@ -203,6 +207,9 @@ with_verifier(WithStore,Fun) ->
     erm_work_os:lock(WithStore(fun lock/1),Fun).
 
 one(Repo,Profile,Owner) ->
+    one(Repo,Profile,Owner,fun run/3).
+
+one(Repo,Profile,Owner,Run) ->
     with_verifier(fun(F) -> with(Repo,F) end,fun() ->
         case with(Repo,fun(#{home:=Home}=S) ->
             %% Recheck after waiting for the verifier lease. A graceful
@@ -213,21 +220,77 @@ one(Repo,Profile,Owner) ->
             end
         end) of
             idle -> idle;
-            {Job,Main} ->
-                Outcome = try run(Repo,Job,Main) catch
-                    throw:{work_error,Why} -> {failed,erm_work_info:display(Why,1200)};
-                    _:_ -> {failed,<<"Verification unavailable. Inspect the log and retry.">>}
-                end,
-                with(Repo,fun(S) -> finish(S,Job,Main,Outcome) end)
+            {Job,Main,Marker} ->
+                try
+                    Outcome = try erm_work_os:with_cancel(fun() -> revoked(Marker) end,fun() ->
+                        erm_work_os:checkpoint(),
+                        Run(Repo,Job,Main)
+                    end) catch
+                        throw:{work_cancelled,_} -> aborted;
+                        throw:{work_error,Why} -> {failed,erm_work_info:display(Why,1200)};
+                        _:_ -> {failed,<<"Verification unavailable. Inspect the log and retry.">>}
+                    end,
+                    with(Repo,fun(S) -> finish(S,Job,Main,Outcome) end)
+                after
+                    erase({?MODULE,Marker}),
+                    file:delete(Marker)
+                end
         end
     end).
+
+%% Each attempt owns a distinct liveness marker under the private ledger
+%% directory. A second VM can stop a job without knowing any operating system
+%% process IDs. Limit metadata checks while copying large source trees.
+marker(Home,Key) ->
+    require(is_binary(Key) andalso re:run(Key,<<"^[a-f0-9]{32}\\z">>,[{capture,none}]) =:= match,
+            "Invalid verification identity"),
+    filename:join(Home,<<Key/binary,".verifying">>).
+
+revoked(Marker) ->
+    Now = erlang:monotonic_time(millisecond),
+    case get({?MODULE,Marker}) of
+        Next when is_integer(Next), Next > Now -> false;
+        _ ->
+            case file:read_link_info(Marker) of
+                {ok,_} -> put({?MODULE,Marker},Now+50), false;
+                _ -> true
+            end
+    end.
+
+%% The caller holds the short ledger lock. Persist the revocation first.
+%% An old verifier finishing concurrently can no longer publish its result,
+%% even after an immediate retry of the same candidate.
+abort(#{home:=Home}=S,#{<<"id">>:=Id}=Selected) ->
+    I = erm_work_store:resolve(S,Id),
+    State = maps:get(<<"state">>,I),
+    require((State =:= <<"verification_queued">> orelse State =:= <<"auto_verifying">>)
+            andalso same_attempt(I,Selected),"Verification changed. Refresh before aborting."),
+    %% A claim reserves the path before the verifier actually opens it.
+    Path = maps:get(<<"auto_log">>,I,null),
+    Log = case is_binary(Path) andalso filelib:is_regular(Path) of true -> Path; false -> null end,
+    Fields = #{<<"state">>=><<"review">>,<<"auto_error">>=><<"Verification aborted">>,
+        <<"auto_job">>=>null,<<"profile">>=>null,<<"candidate">>=>maps:get(<<"candidate">>,I),
+        <<"patch">>=>maps:get(<<"patch">>,I),<<"preview">>=>null,<<"preview_main">>=>null,
+        <<"preview_log">>=>null,<<"auto_log">>=>Log},
+    {_,New} = erm_work_store:change(S,I,<<"auto_aborted">>,Fields),
+    release(Home,I),
+    New.
+
+same_attempt(A,B) ->
+    Keys = [<<"id">>,<<"state">>,<<"candidate">>,<<"auto_job">>,<<"token">>,<<"patch">>,<<"verification_order">>],
+    maps:with(Keys,A) =:= maps:with(Keys,B).
+
+release(Home,#{<<"state">>:= <<"auto_verifying">>,<<"auto_job">>:=Key}) when is_binary(Key) ->
+    file:delete(marker(Home,Key));
+release(_,_) -> ok.
 
 recover(S,I) ->
     erm_work_os:lock(lock(S),fun() ->
         element(2,requeue(S,I))
     end).
 
-requeue(S,I) ->
+requeue(#{home:=Home}=S,I) ->
+    release(Home,I),
     erm_work_store:change(S,I,<<"verification_interrupted">>,
         #{<<"state">>=><<"verification_queued">>,<<"auto_job">>=>null,<<"profile">>=>null}).
 
@@ -245,11 +308,13 @@ claim(S=#{home:=Home,main:=Main},Profile) ->
                 _ ->
                     Key = erm_work_os:key(),
                     Log = filename:join(Home,<<Key/binary,".log">>),
+                    Marker = marker(Home,Key),
                     {_,Job} = erm_work_store:change(S,I,<<"auto_start">>,
                         #{<<"state">>=><<"auto_verifying">>,<<"auto_job">>=>Key,
                           <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"profile">>=>null,
                           <<"preview">>=>null,<<"preview_main">>=>Main,<<"preview_log">>=>null}),
-                    {Job,Main}
+                    ok = erm_work_os:atomic_write(Marker,<<>>),
+                    {Job,Main,Marker}
             end
     end.
 
@@ -263,8 +328,10 @@ run(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
         false ->
             %% Verify the original branch commit and the combined result. The
             %% latter is a private preview and is never reused to advance main.
+            erm_work_os:checkpoint(),
             Preview = erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
                         <<"ECAI verification preview for ",Id/binary>>),
+            erm_work_os:checkpoint(),
             erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
             Second = <<Log/binary,".preview.log">>,
             try
@@ -274,13 +341,17 @@ run(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
             end
     end.
 
-finish(S=#{main:=Now,repo:=Repo},Job,Main,Result) ->
-    #{<<"id">>:=Id,<<"candidate">>:=C,<<"auto_job">>:=Lease,<<"auto_profile">>:=Profile,
-      <<"auto_log">>:=Log,<<"branch">>:=Branch,<<"base">>:=Base,<<"path">>:=Path}=Job,
+finish(S,#{<<"id">>:=Id}=Job,Main,Result) ->
     I = erm_work_store:resolve(S,Id),
-    require(maps:with([<<"state">>,<<"candidate">>,<<"auto_job">>,<<"token">>,<<"patch">>],I)
-        =:= maps:with([<<"state">>,<<"candidate">>,<<"auto_job">>,<<"token">>,<<"patch">>],Job)
-        andalso is_binary(Lease),"Verification job changed. Discarding stale result."),
+    case same_attempt(I,Job) of
+        false -> discarded;
+        true when Result =:= aborted -> result(Id,abort(S,I));
+        true -> publish(S,I,Main,Result)
+    end.
+
+publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
+    #{<<"id">>:=Id,<<"candidate">>:=C,<<"auto_profile">>:=Profile,
+      <<"auto_log">>:=Log,<<"branch">>:=Branch,<<"base">>:=Base,<<"path">>:=Path}=I,
     Outcome = case {Result,Now =:= Main} of
         {{passed,_,_},false} -> stale;
         {{passed,_,_},true} ->
@@ -303,7 +374,7 @@ finish(S=#{main:=Now,repo:=Repo},Job,Main,Result) ->
     %% Persist the identity and log pointers with the final event. Retry and
     %% revision actions can reset these on the work item before the next poll.
     Complete = maps:merge(#{<<"preview">>=>null,<<"preview_log">>=>null},Fields),
-    Evidence = Complete#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,Job),
+    Evidence = Complete#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,I),
         <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"preview_main">>=>Main},
     {_,New} = erm_work_store:change(S,I,Action,Evidence),
     result(Id,New).
