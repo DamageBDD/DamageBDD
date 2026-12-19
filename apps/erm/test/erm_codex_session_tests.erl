@@ -67,7 +67,7 @@ fixture(Test) ->
             ?assertEqual(<<>>,git(Path,["status","--porcelain"]))
         end,Items)
     after
-        [catch close(P) || P <- erase(?MODULE),is_process_alive(P)],
+        [try close(P) catch _:_ -> ok end || P <- erase(?MODULE), is_process_alive(P)],
         lists:foreach(fun env/1,Before),
         ok = file:del_dir_r(Root)
     end.
