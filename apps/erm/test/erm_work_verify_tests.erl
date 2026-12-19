@@ -53,6 +53,87 @@ merge_delta_test() ->
     end).
 
 -ifdef(TEST).
+live_output_test() ->
+    with_repo(fun(Root, _) ->
+        Path = join(Root, <<"live.log">>),
+        {ok, Log} = file:open(Path,[raw,binary,write,exclusive]),
+        Write = fun(B,Offset) -> erm_work_verify:diagnostic(Log,B,Offset) end,
+        Opts = #{cwd=>Root,on_data=>Write,max=>128,timeout=>3500},
+        %% The child exits successfully only if its first line is already
+        %% on disk while the parent's command is still running.
+        Eval = "io:put_chars(\"start\\n\"),"
+               "F=fun Wait(0) -> halt(2); Wait(N) -> "
+               "case file:read_file(\"live.log\") of {ok,<<\"start\",10>>} -> ok; "
+               "_ -> timer:sleep(10),Wait(N-1) end end,F(150),"
+               "io:put_chars([27,\"ok\\n\"]),halt().",
+        try
+            ?assertEqual({0,<<>>},erm_work_os:run(os:find_executable("erl"),
+                ["+S","1:1","-noshell","-eval",Eval],Opts)),
+            ?assertEqual({ok,<<"start\n?ok\n">>},file:read_file(Path)),
+            ?assertThrow({work_error,_},erm_work_os:run(os:find_executable("cat"),
+                [Path],Opts#{max:=2}))
+        after file:close(Log) end
+    end).
+
+live_diagnostic_cap_test() ->
+    with_repo(fun(Root, _) ->
+        Path = join(Root, <<"capped.log">>),
+        {ok, Log} = file:open(Path,[raw,binary,write,exclusive]),
+        Limit = 1 bsl 20,
+        try
+            ok = erm_work_verify:diagnostic(Log,<<"a">>,Limit-1),
+            ok = erm_work_verify:diagnostic(Log,<<"b">>,Limit),
+            ok = erm_work_verify:diagnostic(Log,<<"c">>,Limit+1)
+        after file:close(Log) end,
+        ?assertEqual({ok,<<"a\n[diagnostics truncated]\n">>},file:read_file(Path))
+    end).
+
+checkout_hook_test() ->
+    with_repo(fun(Root, _) ->
+        Cache = join(Root, <<"sources">>),
+        App = join(Cache, <<"aebytecode">>),
+        Src = <<"src/aeb_fate_generate_ops.erl">>,
+        ok = filelib:ensure_dir(join(App, Src)),
+        ok = file:write_file(join(App, Src),
+            <<"-module(aeb_fate_generate_ops).\n-export([run/0]).\nrun() -> ok.\n">>),
+        ok = filelib:ensure_path(join(Cache, <<"other/ebin">>)),
+        ok = file:write_file(join(Cache, <<"other/ebin/other.app">>), <<"fixture">>),
+        ok = file:write_file(join(Cache, <<"README">>), <<"fixture">>),
+        Digest = erm_work_deps:fingerprint(Cache),
+        Compile = fun(Dir) ->
+            erm_work_os:run(os:find_executable("erlc"),
+                ["+debug_info", "-o", "ebin/", Src], #{cwd => Dir, timeout => 10000})
+        end,
+        %% A plain source copy reproduces the pre-compile hook failure.
+        Plain = join(Root, <<"plain">>),
+        ok = erm_work_deps:copy_sources(Cache, Plain),
+        {Before, _} = Compile(join(Plain, <<"aebytecode">>)),
+        ?assertNotEqual(0, Before),
+        ok = erm_work_verify:ensure_ebins(Plain),
+        ?assertEqual({0, <<>>}, Compile(join(Plain, <<"aebytecode">>))),
+        %% Exercise the same staging function as the standalone worker.
+        Out = join(Root, <<"build/_checkouts">>),
+        ok = erm_work_verify:stage_checkouts(Cache, Out),
+        Copy = join(Out, <<"aebytecode">>),
+        ?assertEqual({ok, []}, file:list_dir(join(Copy, <<"ebin">>))),
+        ?assertEqual({0, <<>>}, Compile(Copy)),
+        ok = erm_work_verify:ensure_ebins(Out),
+        ?assert(filelib:is_regular(join(Copy, <<"ebin/aeb_fate_generate_ops.beam">>))),
+        ?assertNot(filelib:is_dir(join(Copy, <<"src/ebin">>))),
+        ?assertEqual({ok, <<"fixture">>}, file:read_file(join(Out, <<"other/ebin/other.app">>))),
+        ?assertNot(filelib:is_dir(join(App, <<"ebin">>))),
+        ?assertEqual(Digest, erm_work_deps:fingerprint(Cache))
+    end).
+
+checkout_link_test() ->
+    with_repo(fun(Root, _) ->
+        Cache = join(Root, <<"sources">>),
+        ok = filelib:ensure_path(join(Cache, <<"dep">>)),
+        ok = file:make_symlink(Root, join(Cache, <<"dep/ebin">>)),
+        ?assertException(error, _, erm_work_verify:stage_checkouts(Cache, join(Root, <<"out">>))),
+        ?assertException(error, _, erm_work_verify:ensure_ebins(Cache))
+    end).
+
 snapshot_test() ->
     with_repo(fun(Repo, _) ->
         ok = file:write_file(join(Repo, ".gitattributes"), <<"sample export-ignore\n">>),
@@ -83,6 +164,25 @@ reject_external_link_and_gitlink_test() ->
                      erm_work_verify:snapshot(Repo, git(Repo, ["rev-parse", "HEAD"]), join(Repo, "out2")))
     end).
 
+ca_mount_test() ->
+    with_repo(fun(Root, _) ->
+        Empty = join(Root, "empty"),
+        ok = file:write_file(Empty, <<>>),
+        Missing = join(Root, "missing"),
+        Link = join(Root, "cert.pem"),
+        ok = file:make_symlink("sample", Link),
+        Invalid = [Missing, Root, Empty],
+        ?assertEqual([], erm_work_verify:ca_mount(Invalid)),
+        Target = "/etc/ssl/certs/ca-certificates.crt",
+        ?assertEqual(["--ro-bind", join(Root, "sample"), Target,
+                      "--setenv", "SSL_CERT_FILE", Target],
+                     erm_work_verify:ca_mount(Invalid ++ [Link, join(Root, "sample")]))
+    end).
+
+read_only_binds(["--ro-bind", From, To | Rest]) -> [{From, To} | read_only_binds(Rest)];
+read_only_binds([_ | Rest]) -> read_only_binds(Rest);
+read_only_binds([]) -> [].
+
 isolation_test() ->
     Args = erm_work_verify:sandbox(<<"/snapshot">>, <<"/beam">>, <<"/deps">>),
     lists:foreach(fun(Arg) -> ?assert(lists:member(Arg, Args)) end,
@@ -90,7 +190,15 @@ isolation_test() ->
                    "REBAR_OFFLINE", "ERM_NATIVE_VOICE", "2147483648", "/dependencies"]),
     lists:foreach(fun(Arg) -> ?assertNot(lists:member(Arg, Args)) end,
                   ["--share-net", "--bind", "--dev-bind"]),
-    ?assertEqual(3, length([ok || "--ro-bind" <- Args])),
+    Target = "/etc/ssl/certs/ca-certificates.crt",
+    Sources = [Target, "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+               "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt",
+               "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"],
+    Trust = erm_work_verify:ca_mount(Sources),
+    ?assert(lists:suffix(Trust ++ ["--"], Args)),
+    ?assertEqual([{<<"/snapshot">>, "/input"}, {<<"/beam">>, "/erm_work_verify.beam"},
+                  {<<"/deps">>, "/dependencies"}] ++ read_only_binds(Trust),
+                 read_only_binds(Args)),
     {"/usr/bin/systemd-run", Scope} = erm_work_verify:scoped(true, <<"/beam">>, Args),
     ?assert(lists:member("--property=TasksMax=2048", Scope)),
     ?assert(lists:member("--expand-environment=no", Scope)),

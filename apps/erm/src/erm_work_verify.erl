@@ -1,14 +1,18 @@
 %% Verify the exact Git object under review. No candidate code runs on the host.
 -module(erm_work_verify).
--export([run/4, main/1]).
+-export([run/4, main/1, ensure_ebins/1]).
 -ifdef(TEST).
--export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3]).
+-export([diagnostic/3]).
+-export([ca_mount/1]).
+-export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3, stage_checkouts/2]).
 -endif.
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os, [require/2]).
 
 -define(TASKS, 2048).
+-define(MAX_DIAGNOSTIC, (1 bsl 20)).
 -define(WORKER, "erm_work_verify.beam").
+-define(CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt").
 
 run(Repo, Commit, Profile, LogPath) ->
     require(is_binary(Commit) andalso
@@ -54,7 +58,11 @@ verify(Repo, Commit, Profile, Log) ->
     end.
 
 diagnostic(Log, Out) ->
-    Size = min(1 bsl 20, byte_size(Out)),
+    diagnostic(Log, Out, 0).
+
+diagnostic(_, _, Offset) when Offset > ?MAX_DIAGNOSTIC -> ok;
+diagnostic(Log, Out, Offset) ->
+    Size = min(?MAX_DIAGNOSTIC - Offset, byte_size(Out)),
     Data = binary:part(Out, 0, Size),
     ok = file:write(Log, re:replace(Data, <<"[\\x00-\\x08\\x0b-\\x1f\\x7f]">>, <<"?">>,
                                     [global, {return, binary}])),
@@ -88,6 +96,10 @@ build(Repo, Commit, Profile, Log) ->
                 "Workbench verifier changed during startup. Restart with the current release."),
         ok = file:write_file(Beam, Bytes, [exclusive]),
         Args = sandbox(Input, Beam, Deps),
+        case lists:member("SSL_CERT_FILE", Args) of
+            true -> ok;
+            false -> ok = file:write(Log, "No system CA bundle found for offline HTTP tests.\n")
+        end,
         Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log),
         require(Probe, "Cannot establish isolated Bubblewrap sandbox"),
         snapshot(Repo, Commit, Input),
@@ -154,6 +166,11 @@ sandbox(Input, Beam, Deps) ->
                           || D <- ["bin", "lib", "lib64", "libexec", "include", "share"]]),
     Links = lists:append([["--symlink", "usr/" ++ D, "/" ++ D] || D <- ["bin","lib","lib64"]]),
     Offline = case Deps of undefined -> []; _ -> ["--ro-bind", Deps, "/dependencies"] end,
+    %% httpc can initialise its TLS defaults even for a loopback HTTP request.
+    %% Keep the network namespace isolated and expose just the system CA file.
+    Trust = ca_mount([?CA_BUNDLE, "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+                      "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt",
+                      "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"]),
     ["--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
      "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev",
      "--dir", "/home/builder", "--size", "268435456", "--tmpfs", "/tmp",
@@ -162,7 +179,17 @@ sandbox(Input, Beam, Deps) ->
      "--setenv", "HOME", "/home/builder", "--setenv", "USER", "builder",
      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
      "--setenv", "REBAR_OFFLINE", "1", "--setenv", "ERM_NATIVE_VOICE", "0",
-     "--setenv", "ERL_FLAGS", "+S 4:4"] ++ Binds ++ Links ++ Offline ++ ["--"].
+     "--setenv", "ERL_FLAGS", "+S 4:4"] ++ Binds ++ Links ++ Offline ++ Trust ++ ["--"].
+
+ca_mount([]) -> [];
+ca_mount([Path | Rest]) ->
+    case file:read_file_info(Path) of
+        {ok, #file_info{type = regular, size = Size, access = Access}}
+                when Size > 0, (Access =:= read orelse Access =:= read_write) ->
+            ["--ro-bind", erm_work_os:realpath(Path), ?CA_BUNDLE,
+             "--setenv", "SSL_CERT_FILE", ?CA_BUNDLE];
+        _ -> ca_mount(Rest)
+    end.
 
 %% systemd-run starts the process in a transient user scope. Its trusted BEAM
 %% checks actual cgroup membership before starting Bubblewrap. On a headless
@@ -184,9 +211,9 @@ execute(Beam, Args, Timeout, Log) ->
         true -> "Checking systemd scope (TasksMax=2048).\n";
         false -> "No user manager. Enforcing per-user NPROC limit of 2048.\n"
     end),
-    {Status, Data} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
-                                                timeout => Timeout, max => 8 bsl 20}),
-    diagnostic(Log, Data),
+    Write = fun(Data,Offset) -> diagnostic(Log,Data,Offset) end,
+    {Status, _} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
+                              timeout => Timeout, max => 8 bsl 20, on_data => Write}),
     Status =:= 0.
 
 scoped(UseScope, Beam, Args) ->
@@ -229,7 +256,7 @@ main(["build", Profile, Commit]) when Profile =:= "compile"; Profile =:= "eunit"
     code:del_path("."),
     copy(<<"/input">>, <<"/build">>, true),
     case filelib:is_dir("/dependencies") of
-        true -> copy(<<"/dependencies">>, <<"/build/_checkouts">>, false);
+        true -> stage_checkouts(<<"/dependencies">>, <<"/build/_checkouts">>);
         false -> ok
     end,
     %% Compile hooks query HEAD. Never bind the real object store or git config.
@@ -256,6 +283,32 @@ checked_group(Group, Root, Pid) ->
     catch
         error:_ -> false
     end.
+
+stage_checkouts(Source, Dest) ->
+    ok = copy(Source, Dest, false),
+    ensure_ebins(Dest).
+
+%% The cache strips ebin and compiled artifacts. Some pre-compile hooks
+%% (including aebytecode) run erlc -o ebin/ before Rebar creates it.
+%% Prepare only immediate dependency roots in the disposable writable copy.
+%% This helper must also work in the standalone verifier BEAM.
+ensure_ebins(Checkouts) ->
+    {ok, Names} = file:list_dir_all(Checkouts),
+    lists:foreach(fun(Name) ->
+        App = filename:join(Checkouts, Name),
+        case file:read_link_info(App) of
+            {ok, #file_info{type = directory}} ->
+                Ebin = filename:join(App, <<"ebin">>),
+                case file:make_dir(Ebin) of
+                    ok -> ok;
+                    {error, eexist} ->
+                        {ok, #file_info{type = directory}} = file:read_link_info(Ebin),
+                        ok;
+                    {error, Why} -> error({cannot_create_checkout_ebin, Ebin, Why})
+                end;
+            {ok, #file_info{type = regular}} -> ok
+        end
+    end, Names).
 
 copy(Source, Dest, Links) ->
     {ok, Info} = file:read_link_info(Source),
