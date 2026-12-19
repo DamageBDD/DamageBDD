@@ -2,11 +2,12 @@
 %% private copy of its filtered export. The repository never runs Git in it.
 -module(erm_work_codex).
 -include_lib("kernel/include/file.hrl").
--export([open/2, check/1, submit/1, reset/1]).
+-export([open/2, check/1, submit/1, reset/1, browse/3]).
 -import(erm_work_os,[require/2, mkdir/1, realpath/1, digest/1]).
 -import(erm_work_git,[git/2, checked/3, safe_path/2]).
 
 -define(MAX_PATCH, (16 bsl 20)).
+-define(PAGE, (16 bsl 10)).
 
 open(Repo,Selector) ->
     guard_files(fun() ->
@@ -34,6 +35,54 @@ check(Ctx) ->
         _ = inspect(Ctx),
         ok
     end).
+
+%% A tool argument is a key in the filtered manifest, never a host path,
+%% revision or Git argument. Read the pinned input, not mutable scratch.
+browse(Ctx=#{repo:=Repo},Tool,Args) when is_map(Args) ->
+    Offset = maps:get(<<"offset">>,Args,0),
+    require(is_integer(Offset) andalso Offset >= 0,"Invalid offset"),
+    guard_files(fun() ->
+        {Item,Manifest} = current(Ctx,fun(_,I,M) -> {I,M} end),
+        identity(Ctx),
+        Files = source(Ctx,Manifest,maps:get(<<"candidate">>,Item,null)),
+        browse_page(Tool,Args,Offset,Files,Repo)
+    end);
+browse(_,_,_) -> require(false,"Invalid snapshot request").
+
+browse_page(<<"erm_list_files">>,Args,Offset,Files,_) ->
+    Filter = maps:get(<<"filter">>,Args,<<>>),
+    require(is_binary(Filter) andalso byte_size(Filter) =< 1024 andalso
+            maps:without([<<"filter">>,<<"offset">>],Args) =:= #{},"Invalid list request"),
+    Paths = lists:sort([N || N <- maps:keys(Files), Filter =:= <<>> orelse
+                             binary:match(N,Filter) =/= nomatch]),
+    require(Offset =< length(Paths),"Invalid offset"),
+    {Page,Next} = path_page(lists:nthtail(Offset,Paths),Offset,?PAGE,[]),
+    #{paths=>Page,next_offset=>Next};
+browse_page(<<"erm_read_file">>,#{<<"path">>:=Path}=Args,Offset,Files,Repo) ->
+    require(is_binary(Path) andalso maps:is_key(Path,Files) andalso
+            maps:without([<<"path">>,<<"offset">>],Args) =:= #{},"Unknown snapshot file"),
+    {_,Oid} = maps:get(Path,Files),
+    Size = binary_to_integer(git(Repo,["cat-file","-s",Oid])),
+    require(Offset =< Size andalso Size =< 4 bsl 20,"Invalid offset or file over 4 MiB"),
+    Bytes = erm_work_git:raw(Repo,["cat-file","blob",Oid]),
+    require(byte_size(Bytes) =:= Size andalso binary:match(Bytes,<<0>>) =:= nomatch
+            andalso is_binary(unicode:characters_to_binary(Bytes)),"Expected UTF-8 text"),
+    no_private_key(Bytes),
+    Slice = binary:part(Bytes,Offset,min(?PAGE,Size-Offset)),
+    Text = case unicode:characters_to_binary(Slice) of
+        {incomplete,Good,_} -> Good;
+        {error,_,_} -> require(false,"Use the returned byte offset");
+        Good -> Good
+    end,
+    End = Offset + byte_size(Text),
+    #{text=>binary:copy(Text),next_offset=>case End of Size -> null; _ -> End end};
+browse_page(_,_,_,_,_) -> require(false,"Invalid snapshot request").
+
+path_page([],_,_,Acc) -> {lists:reverse(Acc),null};
+path_page([N|Rest],K,Left,Acc) when Left >= byte_size(N)+1 ->
+    path_page(Rest,K+1,Left-byte_size(N)-1,[N|Acc]);
+path_page(_,_,_,[]) -> require(false,"Snapshot path too long");
+path_page(_,K,_,Acc) -> {lists:reverse(Acc),K}.
 
 %% Only after stopping an interrupted agent. A future successful turn must
 %% never implicitly submit leftover edits from a cancelled or failed turn.

@@ -62,6 +62,14 @@ handle(#{<<"method">>:=<<"account/read">>,<<"id">>:=Id},S=#{dir:=Dir,initialized
         _ -> #{type=><<"chatgpt">>,email=><<"nobody@example.invalid">>,planType=><<"pro">>}
     end,
     reply(Id,#{account=>Account,requiresOpenaiAuth=>true}),S;
+handle(#{<<"method">>:=<<"command/exec">>,<<"id">>:=Id,
+         <<"params">>:=#{<<"cwd">>:=Cwd,<<"permissionProfile">>:=<<"erm-snapshot">>}=Params},
+       S=#{dir:=Dir,cwd:=Cwd}) ->
+    false = maps:is_key(<<"sandboxPolicy">>,Params),
+    case filelib:is_file(filename:join(Dir,"no-shell")) of
+        true -> reply(Id,#{exitCode=>1,stdout=><<>>,stderr=><<"bwrap: private-failure-marker">>});
+        false -> reply(Id,#{exitCode=>0,stdout=><<"erm-ok">>,stderr=><<>>})
+    end,S;
 handle(#{<<"method">>:=<<"thread/start">>,<<"id">>:=Id,<<"params">>:=Params},S=#{initialized:=true}) ->
     T = uuid(),
     Result = thread(T,Params,S),
@@ -86,6 +94,26 @@ handle(#{<<"method">>:=<<"turn/start">>,<<"id">>:=Id,
             notify(<<"turn/started">>,#{threadId=>T,turn=>Turn}),
             turn(Mode,S#{turn=>Turn})
     end;
+handle(#{<<"method">>:=<<"turn/steer">>,<<"id">>:=Id,
+         <<"params">>:=#{<<"threadId">>:=T,<<"expectedTurnId">>:=U,
+             <<"input">>:=[#{<<"type">>:=<<"text">>,<<"text">>:=Text}]}},
+       S=#{thread:=T,turn:=#{id:=U}}) ->
+    case Text of
+        <<"rejected">> -> emit(#{id=>Id,error=>#{code=>-32602,message=><<"Rejected">>}});
+        _ -> reply(Id,#{turnId=>U})
+    end,S;
+handle(#{<<"id">>:=<<"wrong-turn">>,<<"error">>:=_},S) ->
+    ask(<<"files">>,<<"erm_list_files">>,#{},S);
+handle(#{<<"id">>:=<<"files">>,<<"result">>:=#{<<"success">>:=true,
+         <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=List}]}},S) ->
+    #{<<"paths">>:=[<<"apps/erm/example">>]} = json:decode(List),
+    ask(<<"excluded">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>},S);
+handle(#{<<"id">>:=<<"excluded">>,<<"result">>:=#{<<"success">>:=false}},S) ->
+    ask(<<"source">>,<<"erm_read_file">>,#{path=><<"apps/erm/example">>},S);
+handle(#{<<"id">>:=<<"source">>,<<"result">>:=#{<<"success">>:=true,
+         <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=Body}]}},S) ->
+    #{<<"text">>:=<<"before\n">>,<<"next_offset">>:=null} = json:decode(Body),
+    done(<<"completed">>,S);
 handle(#{<<"id">>:=<<"test-approval">>,<<"result">>:=#{<<"decision">>:=<<"decline">>}},
        S=#{approval:=waiting}) ->
     done(<<"completed">>,maps:remove(approval,S));
@@ -109,8 +137,13 @@ thread(T,Params,#{cwd:=Cwd,dir:=Dir}) ->
       sandbox=>#{type=><<"workspaceWrite">>,networkAccess=>filelib:is_file(filename:join(Dir,"unsafe-thread")),
                  writableRoots=>[],excludeSlashTmp=>true,excludeTmpdirEnvVar=>true}}.
 
+ask(Id,Tool,Args,S=#{thread:=T,turn:=#{id:=U}}) ->
+    Turn = case Id of <<"wrong-turn">> -> uuid(); _ -> U end,
+    emit(#{id=>Id,method=><<"item/tool/call">>,
+           params=>#{callId=>uuid(),threadId=>T,turnId=>Turn,tool=>Tool,arguments=>Args}}),S.
+
 mode(Text) ->
-    case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|nochange)">>,[global,{capture,[1],binary}]) of
+    case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|nochange|browse)">>,[global,{capture,[1],binary}]) of
         {match,Matches} -> hd(lists:last(Matches));
         nomatch -> <<"nochange">>
     end.
@@ -136,6 +169,7 @@ turn(Mode,S=#{thread:=T,turn:=#{id:=U}}) ->
     notify(<<"item/agentMessage/delta">>,Delta#{delta=>Mode}),
     case Mode of
         <<"wait">> -> S;
+        <<"browse">> -> ask(<<"wrong-turn">>,<<"erm_list_files">>,#{},S);
         <<"approval">> ->
             emit(#{id=><<"test-approval">>,method=><<"item/commandExecution/requestApproval">>,
                    params=>Delta#{command=><<"echo fixture">>}}),

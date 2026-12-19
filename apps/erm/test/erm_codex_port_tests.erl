@@ -62,6 +62,8 @@ environment(_,#{<<"cwd">>:=Dir,<<"clean">>:=Clean,<<"args">>:=Args}) ->
         <<"permissions.erm-snapshot.filesystem.:tmpdir=\"deny\"">>,
         <<"permissions.erm-snapshot.filesystem.:slash_tmp=\"deny\"">>,
         <<"permissions.erm-snapshot.network.enabled=false">>,
+        <<"shell_environment_policy.inherit=\"none\"">>,
+        <<"shell_environment_policy.set.PATH=\"/usr/bin:/bin\"">>,
         <<"approval_policy=\"never\"">>,<<"features.hooks=false">>,<<"features.plugins=false">>]].
 
 invalid(_,#{<<"cwd">>:=Dir}) ->

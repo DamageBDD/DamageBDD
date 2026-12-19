@@ -16,6 +16,9 @@ sessions_test_() ->
         {"mid-turn failure never queues a partial edit",fun failed/1},
         {"mid-turn process exit never queues a partial edit",fun crashed/1},
         {"interruption cancels a running turn",fun cancel/1},
+        {"updates target one running turn and survive reopening",fun update/1},
+        {"new and resumed threads can read filtered source without a shell",fun browse/1},
+        {"a failed shell probe preserves an older conversation",fun legacy_thread/1},
         {"logged out cannot submit a turn",fun unauthenticated/1},
         {"API-key authentication cannot silently use paid inference",fun api_key/1},
         {"network-enabled profile refuses to launch a turn",fun config/1},
@@ -262,6 +265,68 @@ cancel(Repo) ->
     empty(Repo),
     ok = erm_codex_session:send(P,<<"fixture-nochange">>),
     ?assertMatch({#{<<"type">>:=<<"result">>,<<"status">>:=<<"unchanged">>},_},events(P)),
+    empty(Repo).
+
+update(Repo) ->
+    I = new(Repo,"native settings"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-wait">>),
+    U = receive {erm_codex,P,#{<<"type">>:=<<"status">>,<<"turn_id">>:=Id}} -> Id
+        after ?WAIT -> error(missing_turn) end,
+    ?assertMatch({error,_},erm_codex_session:steer(P,<<"old">>,<<"ignore">>)),
+    ?assertMatch({error,_},erm_codex_session:steer(P,U,<<"  ">>)),
+    ?assertMatch({error,_},erm_codex_session:steer(P,U,<<"rejected">>)),
+    Text = <<"Use native Erlang and GTKGS.">>,
+    ok = erm_codex_session:steer(P,U,Text),
+    ok = erm_codex_session:interrupt(P),
+    {#{<<"type">>:=<<"error">>},Events} = events(P),
+    ?assertEqual([Text],texts(<<"steer">>,Events)),
+    ?assertMatch({error,_},erm_codex_session:steer(P,U,<<"too late">>)),
+    close(P),
+    {_,#{<<"history">>:=History}} = open(Repo,I),
+    ?assertEqual([Text],texts(<<"steer">>,History)),
+    ?assertEqual(2,length(requests(<<"turn/steer">>))),
+    ?assertMatch([_],requests(<<"turn/start">>)),
+    empty(Repo).
+
+browse(Repo) ->
+    mark("no-shell"),
+    I = new(Repo,"read existing settings"),
+    lists:foreach(fun(_) ->
+        {P,#{<<"history">>:=H}} = open(Repo,I),
+        ok = erm_codex_session:send(P,<<"fixture-browse">>),
+        {#{<<"status">>:=<<"unchanged">>},Events} = events(P),
+        ?assert(lists:any(fun(<<"Bubblewrap",_/binary>>) -> true; (_) -> false end,
+                          texts(<<"status">>,Events))),
+        Bytes = term_to_binary({H,Events}),
+        ?assertEqual(nomatch,binary:match(Bytes,<<"private-failure-marker">>)),
+        ?assertEqual(nomatch,binary:match(Bytes,<<"before\n">>)),
+        close(P)
+    end,[first,resume]),
+    [#{<<"params">>:=#{<<"dynamicTools">>:=Tools}}] = requests(<<"thread/start">>),
+    ?assertEqual([<<"erm_list_files">>,<<"erm_read_file">>],[maps:get(<<"name">>,D) || D <- Tools]),
+    ?assertMatch([#{<<"params">>:=#{<<"capabilities">>:=#{<<"experimentalApi">>:=true}}},_],
+                 requests(<<"initialize">>)),
+    ?assertEqual(2,length(requests(<<"command/exec">>))),
+    ?assertMatch([_],requests(<<"thread/resume">>)),
+    empty(Repo).
+
+legacy_thread(Repo) ->
+    #{<<"id">>:=Id} = I = new(Repo,"older thread"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-nochange">>),
+    {#{<<"thread_id">>:=Thread},_} = events(P),
+    close(P),
+    B = erm_codex_store:bind(Repo,Id),
+    _ = erm_codex_store:save(B,maps:remove(source_tools,erm_codex_store:load(B))),
+    mark("no-shell"),
+    {Q,_} = open(Repo,I),
+    ok = erm_codex_session:send(Q,<<"fixture-nochange">>),
+    {#{<<"type">>:=<<"result">>,<<"thread_id">>:=Thread},E} = events(Q),
+    ?assert(lists:any(fun(S) -> binary:match(S,<<"Start a new session">>) =/= nomatch end,
+                      texts(<<"status">>,E))),
+    ?assertMatch([_],requests(<<"thread/start">>)),
+    ?assertMatch([_],requests(<<"thread/resume">>)),
     empty(Repo).
 
 unauthenticated(Repo) -> logged_out(Repo,"no-auth").

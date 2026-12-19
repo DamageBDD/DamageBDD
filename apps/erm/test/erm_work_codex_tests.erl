@@ -1,16 +1,18 @@
 %% Real Git commits and native Workbench ledger. No external model is used.
 -module(erm_work_codex_tests).
 -include_lib("eunit/include/eunit.hrl").
--import(erm_work_codex,[open/2,check/1,submit/1,reset/1]).
+-import(erm_work_codex,[open/2,check/1,submit/1,reset/1,browse/3]).
 -import(erm_work_git,[git/2]).
 -define(SOURCE, <<"apps/erm/example.txt">>).
 -define(CLI, <<"apps/erm/bin/cli">>).
 -define(SECRET, <<"apps/erm/hidden">>).
 -define(NEW, <<"apps/erm/new file.txt">>).
+-define(ASSET, <<"apps/erm/asset.bin">>).
 
 staging_test_() ->
     [{Title,{timeout,30,fun() -> fixture(Test) end}} || {Title,Test} <- [
         {"filtered private snapshots and persistent edits",fun isolation/1},
+        {"read only filtered, pinned source and page UTF-8 candidates",fun browsing/1},
         {"queue exact additions, removals and edits once",fun queue/1},
         {"quarantine interrupted scratch and restore current candidate",fun quarantine/1},
         {"revision is explicit and invalidates prior check evidence",fun revise/1},
@@ -39,7 +41,7 @@ fixture(Fun) ->
             ok = filelib:ensure_dir(Path),
             ok = file:write_file(Path,B)
         end,[{?SOURCE,<<"before\n">>},{?CLI,<<"run\n">>},
-             {<<"apps/damage/example">>,<<"other">>},
+             {<<"apps/damage/example">>,<<"other">>},{?ASSET,<<0,255>>},
              {<<"apps/erm/.env">>,<<"exclude">>},{?SECRET,<<"-----BEGIN PRIVATE KEY-----\n">>},
              {<<"apps/erm/.gitignore">>,<<"new*.txt\n">>}]),
         ok = file:change_mode(filename:join(Repo,?CLI),8#755),
@@ -90,6 +92,32 @@ isolation(R) ->
     ?assertEqual(ok,check(A)),
     ?assertEqual({ok,<<"private\n">>},get_file(open(R,Id),?SOURCE)),
     ?assertEqual({ok,<<"before\n">>},get_file(B,?SOURCE)).
+
+browsing(R) ->
+    C = session(R),
+    List = <<"erm_list_files">>, Read = <<"erm_read_file">>,
+    #{paths:=Paths,next_offset:=null} = browse(C,List,#{}),
+    ?assertEqual(lists:sort([?SOURCE,?CLI,?ASSET]),Paths),
+    ?assertMatch(#{paths:=[?SOURCE]},browse(C,List,#{<<"filter">>=><<"example">>})),
+    ?assertThrow({work_error,_},browse(C,List,#{<<"offset">>=>-1})),
+    Prefix = binary:copy(<<"a">>,16383),
+    Body = <<Prefix/binary,16#20AC/utf8,"\n">>,
+    put_file(C,?SOURCE,Body),
+    put_file(C,?NEW,<<"added\n">>),
+    ok = file:delete(path(C,?CLI)),
+    File = #{<<"path">>=>?SOURCE},
+    ?assertMatch(#{text:=<<"before\n">>},browse(C,Read,File)),
+    [?assertThrow({work_error,_},browse(C,Read,#{<<"path">>=>N})) ||
+        N <- [?NEW,?SECRET,?ASSET,<<"apps/erm/.env">>,<<"apps/damage/example">>,
+              <<"apps/erm/../damage/example">>,path(C,?SOURCE)]],
+    #{<<"status">>:=<<"verification_queued">>} = submit(C),
+    ?assertMatch(#{text:=<<"added\n">>},browse(C,Read,#{<<"path">>=>?NEW})),
+    ?assertThrow({work_error,_},browse(C,Read,#{<<"path">>=>?CLI})),
+    ?assertThrow({work_error,_},browse(C,Read,#{<<"path">>=>?SECRET})),
+    #{text:=Prefix,next_offset:=Next} = browse(C,Read,File),
+    ?assertEqual(byte_size(Prefix),Next),
+    #{text:=Tail,next_offset:=null} = browse(C,Read,File#{<<"offset">>=>Next}),
+    ?assertEqual(Body,<<Prefix/binary,Tail/binary>>).
 
 queue(R) ->
     C = session(R),
@@ -150,11 +178,13 @@ revoke(R) ->
     #{id:=Id} = C = session(R),
     put_file(C,?SOURCE,<<"ignore\n">>),
     run(R,["export",Id]),
+    ?assertThrow({work_error,_},browse(C,<<"erm_list_files">>,#{})),
     ?assertThrow({work_error,_},check(C)),
     ?assertThrow({work_error,_},submit(C)),
     D = open(R,Id),
     ?assertNotEqual(maps:get(dir,C),maps:get(dir,D)),
     ok = erm_work_trust:forget(R),
+    ?assertThrow({work_error,_},browse(D,<<"erm_read_file">>,#{<<"path">>=>?SOURCE})),
     ?assertThrow({work_error,_},check(D)),
     ?assertThrow({work_error,_},submit(D)),
     run(R,["trust",R]),

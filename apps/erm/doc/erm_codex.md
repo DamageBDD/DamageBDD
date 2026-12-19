@@ -54,8 +54,12 @@ the Codex credentials file.
 3. Select **Open in ERM Chat**. Inspect the prefilled request and scope. Edit
    the request if needed. Select **Send to Codex** when ready.
 4. Open a second work item to work in parallel. Each window follows its own
-   messages, provisional diff and verification status. **Stop** interrupts a
-   turn. Closing the last attached window also stops it.
+   messages, provisional diff and verification status. During a turn, type a
+   correction and click **Send update**. ERM checks the active turn ID and
+   records the update after Codex acknowledges it. An unconfirmed update
+   stays in the composer. Check the conversation before sending it again.
+   **Stop** interrupts the turn. Closing the last attached window also stops
+   it. Neither action withdraws a candidate that was already submitted.
 5. Use **Preview diff** to see the latest provisional changes. Review the
    actual queued candidate in Workbench before acceptance. The ERM desktop
    node processes the queue even after you close Workbench.
@@ -69,6 +73,35 @@ thread. Re-exporting starts a separate conversation and invalidates the old
 export. Reopening a failed or interrupted turn never retries the prompt.
 If the original Codex rollout has been removed, keep the local record and
 create a fresh export for the next attempt.
+
+## Read source when the shell fails
+
+New chats register two read-only tools through the experimental Codex App
+Server dynamic tools API. Use **New ChatGPT session** with the same app
+scope to get the tools if your thread predates this update. The previous
+work item and its candidate remain available for review.
+
+Before sending a turn ERM tests a fixed directory listing in the existing
+sandbox. If the command fails, ERM tells Codex to use the snapshot tools.
+The command runs with a fixed system PATH and no inherited shell environment.
+The probe sends no source text and does not change permissions.
+
+- `erm_list_files` returns a page of exported names. Use `filter` to match
+  a literal substring in a path.
+- `erm_read_file` reads an exact listed path as UTF-8 text up to 4 MiB per
+  file. Both tools accept the previous page's `next_offset` as `offset`.
+  A null offset ends the result.
+
+Both tools read pinned Git objects from the filtered export, including the
+prior Codex candidate when revising it. Edits made during the current turn
+appear in the next candidate. Tool results go to the active Codex thread.
+The local ERM history records status and conversation messages without
+copying tool payloads. Shell commands, edits and verification still depend
+on their respective execution environments.
+
+For a native ERM desktop change, specify Erlang/OTP and GTKGS in the
+request. Ask Codex to inspect existing windows and configuration access
+before editing and to report any missing dependencies.
 
 ## Use the standalone CLI
 

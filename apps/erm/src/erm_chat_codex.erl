@@ -24,6 +24,7 @@ init({Repo, Id}) ->
         S = #{repo => Repo, id => Id, window => Window, style => Style, gtk => Monitor,
               session => undefined, opening => idle, monitor => undefined, early => [],
               state => undefined, busy => false, stopping => false, sending => undefined,
+              turn => undefined, steering => undefined, unsent_update => false,
               stream => undefined, draft => <<>>, timer => undefined, intent => undefined,
               changes => false, rows => []},
         {ok, attach(S)}
@@ -50,7 +51,7 @@ handle_cast(_, S) -> {noreply, S}.
 handle_info({gtkgs, cd_window, hidden, _, _}, S) -> {stop, normal, S};
 handle_info({gtkgs, cd_window, destroy, _, _}, S) -> {stop, normal, S#{window := undefined}};
 handle_info({'DOWN', M, process, _, _}, #{gtk := M} = S) -> {stop, normal, S#{window := undefined}};
-handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]}, S) ->
+handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]}, #{unsent_update := false} = S) ->
     {_, Next} = submit(send, Text, S), {noreply, Next};
 handle_info({gtkgs, _, click, {copy, Ref}, _}, S) ->
     case gtkgs:read(Ref, text) of
@@ -65,6 +66,23 @@ handle_info({gtkgs, cd_retry, click, _, _}, #{session := undefined, opening := i
 handle_info({gtkgs, cd_stop, click, _, _}, #{busy := true, stopping := false, session := Pid} = S) ->
     erm_codex_session:interrupt(Pid),
     {noreply, controls(note(<<"Stopping Codex…"/utf8>>, S#{stopping := true}))};
+handle_info({gtkgs, cd_steer, click, _, _},
+            #{busy := true, stopping := false, steering := undefined, turn := Turn,
+              session := Pid} = S) when is_binary(Turn), is_pid(Pid) ->
+    {noreply, steer(Pid, Turn, gtkgs:read(cd_composer, text), S)};
+handle_info({steered, Ref, Result}, #{steering := {Ref, Text}} = S) ->
+    %% Preserve a newer draft or a rejected update, including a race with Stop.
+    Next = S#{steering := undefined},
+    case Result of
+        ok ->
+            Cleared = case gtkgs:read(cd_composer, text) of
+                Text -> set(cd_composer, {text, <<>>}), Next#{unsent_update := false};
+                _ -> Next
+            end,
+            {noreply, controls(Cleared)};
+        {error, Why} ->
+            {noreply, controls(note(Why, Next))}
+    end;
 handle_info({gtkgs, _, click, Action, _}, S)
         when Action =:= send; Action =:= revise; Action =:= diagnostics ->
     {_, Next} = submit(Action, gtkgs:read(cd_composer, text), S),
@@ -121,7 +139,23 @@ disconnected(Why, S) ->
     set(cd_retry, {show, true}),
     finish(Why, S#{session := undefined, monitor := undefined, opening := idle, early := [], state := undefined}).
 
-submit(Action, Text, #{session := Pid, busy := false, state := State, intent := Initial} = S)
+steer(Pid, Turn, Text, S) when is_binary(Text) ->
+    case string:trim(Text) of
+        <<>> -> note(<<"Write an update first.">>, S);
+        _ ->
+            Owner = self(), Ref = make_ref(),
+            spawn(fun() ->
+                process_flag(sensitive, true),
+                Reply = try erm_codex_session:steer(Pid, Turn, Text)
+                        catch _:_ -> {error, <<"Update interrupted. Check history before retrying.">>} end,
+                Owner ! {steered, Ref, Reply}
+            end),
+            controls(note(<<"Sending update…"/utf8>>, S#{steering := {Ref, Text}}))
+    end;
+steer(_, _, _, S) -> note(<<"Cannot read the update.">>, S).
+
+submit(Action, Text, #{session := Pid, busy := false, steering := undefined,
+                       state := State, intent := Initial} = S)
         when is_pid(Pid), is_binary(Text) ->
     case {allowed(Action, State), string:trim(Text)} of
         {false, _} -> {{error, unavailable}, S};
@@ -163,7 +197,8 @@ event(#{<<"type">> := <<"ready">>} = E, S) ->
     State = maps:get(<<"state">>, E, <<"exported">>),
     [gtkgs:destroy(R) || R <- maps:get(rows, S)],
     set(cd_changes, {show, false}), set(cd_diff, {text, <<>>}),
-    S0 = view(false, S#{rows := [], busy := Busy, state := State, intent := undefined}),
+    S0 = view(false, S#{rows := [], busy := Busy, state := State, intent := undefined,
+                        turn := maps:get(<<"turn_id">>, E, undefined)}),
     Recent = lists:nthtail(max(0, length(History) - 96), History),
     S1 = lists:foldl(fun replay/2, S0, Recent),
     S2 = case {History, Busy, State, gtkgs:read(cd_composer, text)} of
@@ -182,7 +217,10 @@ event(#{<<"type">> := <<"user">>, <<"text">> := Text}, S) ->
     %% even if this turn ultimately fails or makes no new changes.
     set(cd_diff, {text, <<>>}),
     set(cd_changes, {show, false}),
-    controls(message(user, Text, view(false, S#{busy := true, intent := undefined})));
+    controls(message(user, Text, view(false, S#{busy := true, intent := undefined,
+                                              unsent_update := false})));
+event(#{<<"type">> := <<"steer">>, <<"text">> := Text}, S) ->
+    note(<<"Update sent.">>, message(steer, Text, S));
 event(#{<<"type">> := <<"delta">>, <<"text">> := Chunk}, S) ->
     delta(Chunk, S);
 event(#{<<"type">> := <<"assistant">>, <<"text">> := Text}, S) ->
@@ -196,6 +234,8 @@ event(#{<<"type">> := <<"diff">>, <<"text">> := Text}, S) ->
     set(cd_diff, {text, display(Text, 262144)}),
     set(cd_changes, {show, Text =/= <<>>}),
     case Text of <<>> -> view(false, S); _ -> S end;
+event(#{<<"type">> := <<"status">>, <<"turn_id">> := Turn, <<"text">> := Text}, S) ->
+    controls(note(Text, S#{turn := Turn}));
 event(#{<<"type">> := <<"status">>, <<"text">> := Text}, S) -> note(Text, S);
 event(#{<<"type">> := <<"state">>, <<"state">> := State} = E, S) ->
     controls(note(maps:get(<<"text">>, E, State), S#{state := State}));
@@ -206,6 +246,7 @@ event(_, S) -> S.
 
 %% Replaying history is display-only. It never resends a prompt or opens a command.
 replay(#{<<"type">> := <<"user">>, <<"text">> := Text}, S) -> message(user, Text, S);
+replay(#{<<"type">> := <<"steer">>, <<"text">> := Text}, S) -> message(steer, Text, S);
 replay(#{<<"type">> := <<"assistant">>, <<"text">> := Text}, S) -> message(assistant, Text, S);
 replay(#{<<"type">> := <<"diff">>} = E, S) -> event(E, S);
 replay(#{<<"type">> := K, <<"text">> := T}, S) when K =:= <<"error">>; K =:= <<"result">> ->
@@ -214,25 +255,36 @@ replay(_, S) -> S.
 
 finish(Text, S) ->
     flush_deltas(S),
-    Ready = S#{busy := false, stopping := false, sending := undefined,
+    %% Enter in an unfinished update must never launch a new turn.
+    Draft = maps:get(unsent_update, S) orelse
+            (is_binary(maps:get(turn, S)) andalso gtkgs:read(cd_composer, text) =/= <<>>),
+    Ready = S#{busy := false, stopping := false, sending := undefined, turn := undefined,
+               unsent_update := Draft,
                stream := undefined, draft := <<>>},
     controls(note(Text, message(outcome, Text, Ready))).
 
 controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     Send = allowed(send, State), Revise = allowed(revise, State),
-    CanWrite = (Send orelse Revise) andalso not Busy,
-    set(cd_composer, [{editable, CanWrite}, {submit_on_enter, Send}]),
-    set(cd_send, {show, Send andalso not Busy}),
-    set(cd_revise, {show, Revise andalso not Busy}),
-    set(cd_diagnostics, {show, allowed(diagnostics, State) andalso not Busy}),
+    Idle = not Busy andalso maps:get(steering, S) =:= undefined,
+    Update = Busy andalso is_binary(maps:get(turn, S)),
+    CanUpdate = Update andalso not Stopping andalso maps:get(steering, S) =:= undefined,
+    CanWrite = CanUpdate orelse (Idle andalso (Send orelse Revise)),
+    Enter = Idle andalso Send andalso not maps:get(unsent_update, S),
+    set(cd_composer, [{editable, CanWrite}, {submit_on_enter, Enter}]),
+    set(cd_send, {show, Send andalso Idle}),
+    set(cd_revise, {show, Revise andalso Idle}),
+    set(cd_diagnostics, {show, allowed(diagnostics, State) andalso Idle}),
+    set(cd_steer, [{show, Update}, {enable, CanUpdate}]),
     set(cd_stop, [{show, Busy}, {enable, not Stopping}]),
     set(cd_state, {label, case State of
         undefined -> <<>>;
         _ -> binary:replace(State, <<"_">>, <<" ">>, [global])
     end}),
     set(cd_hint, {label, case {Busy, Send, Revise} of
+        {true, _, _} when Update -> <<"Send an update to this turn or stop it.">>;
         {true, _, _} -> <<"Closing the last window stops this turn.">>;
-        {_, true, _} -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
+        {_, true, _} when Enter -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
+        {_, true, _} -> <<"Click Send to Codex to start a new turn.">>;
         {_, _, true} -> <<"Revision queues a replacement candidate for verification.">>;
         _ when State =:= <<"verification_queued">> -> <<"Enable matching in Workbench or run erm work watch.">>;
         _ when State =:= <<"auto_verifying">> -> <<"Checking this candidate before the next edit.">>;
@@ -268,6 +320,7 @@ message(Kind, Text, S) -> element(2, bubble(Kind, Text, S)).
 bubble(Kind, Text, #{rows := Rows} = S) ->
     {Role, Class} = case Kind of
         user -> {"You", "chat-message user"};
+        steer -> {"Your update", "chat-message user"};
         assistant -> {"Codex", "chat-message assistant"};
         outcome -> {"Workbench", "chat-message"}
     end,
@@ -327,6 +380,7 @@ build() ->
     label(Bar, cd_hint, "", "chat-hint"),
     button(Bar, cd_retry, "Reconnect", "chat-new", [{show, false}]),
     button(Bar, cd_stop, "Stop", "chat-quiet", [{show, false}]),
+    button(Bar, cd_steer, "Send update", "chat-send", [{show, false}]),
     button(Bar, cd_diagnostics, "Revise with failure", "chat-new", [{show, false},
         {data, diagnostics}, {tooltip, "Include the last short verification error. Logs stay local."}]),
     button(Bar, cd_revise, "Revise", "chat-primary", [{show, false}, {data, revise}]),

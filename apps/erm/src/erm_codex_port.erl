@@ -91,7 +91,9 @@ args() ->
               "features.shell_snapshot=false","features.skill_mcp_dependency_install=false",
               "features.memories=false","features.browser_use=false","features.in_app_browser=false",
               "features.computer_use=false","features.image_generation=false",
-              "analytics.enabled=false","shell_environment_policy.inherit=\"none\""],
+              "analytics.enabled=false","shell_environment_policy.inherit=\"none\"",
+              "shell_environment_policy.set.PATH=\"/usr/bin:/bin\"",
+              "shell_environment_policy.set.LANG=\"C.UTF-8\""],
     ["app-server","--listen","stdio://"|lists:append([["-c",C] || C <- Config])].
 
 handle_call({request,Method,Params,Timeout},From,S=#{next:=Id,pending:=Pending})
