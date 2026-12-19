@@ -50,8 +50,9 @@ handle_cast(_, S) -> {noreply, S}.
 handle_info({gtkgs, cd_window, hidden, _, _}, S) -> {stop, normal, S};
 handle_info({gtkgs, cd_window, destroy, _, _}, S) -> {stop, normal, S#{window := undefined}};
 handle_info({'DOWN', M, process, _, _}, #{gtk := M} = S) -> {stop, normal, S#{window := undefined}};
-handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]}, S) ->
-    {_, Next} = submit(send, Text, S), {noreply, Next};
+handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]}, #{state := State} = S) ->
+    Action = case allowed(revise, State) of true -> revise; false -> send end,
+    {_, Next} = submit(Action, Text, S), {noreply, Next};
 handle_info({gtkgs, _, click, {copy, Ref}, _}, S) ->
     case gtkgs:read(Ref, text) of
         Text when is_binary(Text) -> set(cd_window, {clipboard_text, Text});
@@ -221,7 +222,7 @@ finish(Text, S) ->
 controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     Send = allowed(send, State), Revise = allowed(revise, State),
     CanWrite = (Send orelse Revise) andalso not Busy,
-    set(cd_composer, [{editable, CanWrite}, {submit_on_enter, Send}]),
+    set(cd_composer, [{editable, CanWrite}, {submit_on_enter, CanWrite}]),
     set(cd_send, {show, Send andalso not Busy}),
     set(cd_revise, {show, Revise andalso not Busy}),
     set(cd_diagnostics, {show, allowed(diagnostics, State) andalso not Busy}),
@@ -233,7 +234,7 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     set(cd_hint, {label, case {Busy, Send, Revise} of
         {true, _, _} -> <<"Closing the last window stops this turn.">>;
         {_, true, _} -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
-        {_, _, true} -> <<"Revision queues a replacement candidate for verification.">>;
+        {_, _, true} -> <<"Enter to revise and queue a replacement · Shift+Enter for a new line"/utf8>>;
         _ when State =:= <<"verification_queued">> -> <<"Enable matching in Workbench or run erm work watch.">>;
         _ when State =:= <<"auto_verifying">> -> <<"Checking this candidate before the next edit.">>;
         _ -> <<"Waiting for the work item.">>

@@ -79,7 +79,13 @@ when the old handle expires. Legacy raw DETS cursors are rejected before they
 can send to an old node incarnation. This does not delete receipts, approve
 retries or reset daily budgets.
 
-## Change a daily budget
+## LLM settings
+
+Open **ECAI Operator → LLM settings** to manage the active pool and the
+shared daily recovery budget. The budget applies across the standing grant.
+Selecting a provider only changes which connection you edit.
+
+### Change a daily budget
 
 1. Refresh the live grant and review **used**, **limit**, **remaining** and reset
    time for inference retries and total actions.
@@ -127,12 +133,16 @@ workflow. The desktop panel cannot rewrite that root-owned deployment ceiling.
 See [MAINTENANCE_EXECUTOR.md](MAINTENANCE_EXECUTOR.md). Recovery-only grants do
 not require that external installation.
 
-## Edit a provider
+### Add or remove a provider from the pool
 
-Select an existing connection to inspect its endpoint, model, health and capacity.
-Edit the supported fields: enabled state, default model, model/role selection,
-concurrency, weight and request/connect timeouts. Review and apply the changes
-through the owner dialog.
+Select a configured connection. Set its default model, allowed models and
+roles, then tune concurrency, weight and timeouts. **Add to pool** reviews
+those settings and enables routing in one change. **Review scope and limits**
+updates the settings without changing membership.
+
+To stop future routing, save or reload any draft edits and choose **Remove
+from pool**. Confirm the change in the owner dialog. The disabled connection
+remains available for reuse.
 
 The provider registry validates the edit and checks its revision before saving.
 An outdated form or a temporary recovery drain requires a refresh before another

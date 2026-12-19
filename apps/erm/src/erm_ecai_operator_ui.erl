@@ -36,7 +36,7 @@ init([])->
         {ok,#{window=>Window,tab=>status,snapshot=>undefined,owner=>#{authorized=>false},
             refresh=>undefined,action=>undefined,timer=>undefined,observed_at=>undefined,
             fresh=>false,budget_base=>undefined,provider_base=>undefined,
-            selected_provider=>undefined,connections=>[],provider_ids=>[],draft_enabled=>false,
+            selected_provider=>undefined,connections=>[],provider_ids=>[],pool_enabled=>false,
             budget_stale=>false,provider_stale=>false,preview=>undefined,preview_file=><<>>,
             job_ids=>[],jobs=>[],external_warning=>false}}
     catch
@@ -138,13 +138,14 @@ build()->
     [button(Nav,N,L)||{_,N,L,_}<-tabs()],
     Pages=widget(frame,Root,[{orient,vertical},{expand,true}]),
     status_page(Pages),approval_page(Pages),provider_page(Pages),workflow_page(Pages),
+    label(Root,ecai_ops_external_notice,"",[{wrap,true},{class,"ops_notice"}]),
     label(Root,ecai_ops_result,"Read-only status is available before an owner capability is configured.",
           [{wrap,true},{class,"ops_notice"}]),
     W.
 
 tabs()->[{status,ecai_ops_tab_status,"Status",ecai_ops_page_status},
-         {approvals,ecai_ops_tab_approvals,"Approvals & budget",ecai_ops_page_approvals},
-         {providers,ecai_ops_tab_providers,"Providers",ecai_ops_page_providers},
+         {approvals,ecai_ops_tab_approvals,"Approvals",ecai_ops_page_approvals},
+         {providers,ecai_ops_tab_providers,"LLM settings",ecai_ops_page_providers},
          {workflow,ecai_ops_tab_workflow,"Workflow",ecai_ops_page_workflow}].
 page(Parent,Name,Visible)->widget(scrolled,Name,Parent,[{orient,vertical},{spacing,12},
     {expand,true},{map,Visible},{vscroll,automatic}]).
@@ -165,16 +166,7 @@ approval_page(P)->
     label(Page,ecai_ops_authority_heading,"Standing operator approval",[{class,"ops_heading"}]),
     label(Page,ecai_ops_owner,"Checking owner capability…",[{wrap,true},{class,"ops_muted"}]),
     label(Page,ecai_ops_grant,"No grant loaded.",[{wrap,true},{selectable,true}]),
-    label(Page,ecai_ops_external_notice,"",[{wrap,true},{class,"ops_notice"}]),
     button(Page,ecai_ops_revoke,"Revoke standing grant"),
-    label(Page,ecai_ops_budget_heading,"Daily recovery budget",[{class,"ops_heading"}]),
-    label(Page,ecai_ops_budget_usage,"Usage unavailable.",[{wrap,true}]),
-    B=row(Page),field(B,ecai_ops_retry_limit_label,"Retry reservations / UTC day",ecai_ops_retry_limit,""),
-    field(B,ecai_ops_action_limit_label,"All action reservations / UTC day",ecai_ops_action_limit,""),
-    BA=row(Page),button(BA,ecai_ops_budget_save,"Review budget change"),button(BA,ecai_ops_budget_reload,"Reload live values"),
-    label(Page,ecai_ops_budget_hint,"Changing the daily allowance preserves usage, receipt history and the per-receipt attempt ceiling.",
-        [{wrap,true},{class,"ops_muted"}]),
-    label(Page,ecai_ops_budget_stale,"",[{wrap,true},{class,"ops_notice"}]),
     label(Page,ecai_ops_profile_heading,"Approve a prepared profile",[{class,"ops_heading"}]),
     label(Page,ecai_ops_profile_hint,"Optional: review a local owner-prepared profile before replacing standing permissions.",[{wrap,true}]),
     PR=row(Page),entry(PR,ecai_ops_profile_file,erm_ecai_operator:default_profile()),
@@ -183,12 +175,12 @@ approval_page(P)->
     button(Page,ecai_ops_profile_approve,"Review and authorize this profile").
 provider_page(P)->
     Page=page(P,ecai_ops_page_providers,false),
-    label(Page,ecai_ops_provider_heading,"Provider connections",[{class,"ops_heading"}]),
-    label(Page,ecai_ops_provider_hint,"Edit an existing connection. Discovery probes do not send a generation request.",[{wrap,true},{class,"ops_muted"}]),
+    label(Page,ecai_ops_provider_heading,"LLM provider pool",[{class,"ops_heading"}]),
+    label(Page,ecai_ops_provider_hint,"Select a configured connection. Pool changes affect future routing. Provision new endpoints in the compute dashboard.",[{wrap,true},{class,"ops_muted"}]),
     widget(listbox,ecai_ops_provider_list,Page,[{items,[]},{min_height,125}]),
     label(Page,ecai_ops_provider_endpoint,"Select a provider.",[{wrap,true},{selectable,true}]),
     label(Page,ecai_ops_provider_health,"Live health unavailable.",[{wrap,true},{selectable,true},{class,"ops_muted"}]),
-    button(Page,ecai_ops_provider_enabled,"Disabled"),
+    label(Page,ecai_ops_scope_heading,"Provider scope and request limits",[{class,"ops_heading"}]),
     R1=row(Page),field(R1,ecai_ops_model_label,"Default model",ecai_ops_model,""),
     field(R1,ecai_ops_models_label,"Allowed models: all or comma separated",ecai_ops_models,"all"),
     R2=row(Page),field(R2,ecai_ops_roles_label,"Roles: audit, learning, patch, chat, bdd, synthesis",ecai_ops_roles,""),
@@ -196,12 +188,23 @@ provider_page(P)->
     field(R3,ecai_ops_weight_label,"Routing weight",ecai_ops_weight,"1"),
     R4=row(Page),field(R4,ecai_ops_timeout_label,"Request timeout (ms)",ecai_ops_timeout,"600000"),
     field(R4,ecai_ops_connect_timeout_label,"Connect timeout (ms)",ecai_ops_connect_timeout,"10000"),
-    PA=row(Page),button(PA,ecai_ops_provider_apply,"Review provider change"),
+    Pool=row(Page),button(Pool,ecai_ops_provider_add,"Add to pool"),
+    button(Pool,ecai_ops_provider_remove,"Remove from pool"),
+    button(Pool,ecai_ops_provider_apply,"Review scope and limits"),
+    PA=row(Page),
     button(PA,ecai_ops_provider_reload,"Reload live values"),button(PA,ecai_ops_provider_probe,"Probe discovery"),
     label(Page,ecai_ops_provider_stale,"",[{wrap,true},{class,"ops_notice"}]),
     label(Page,ecai_ops_provider_result,"",[{wrap,true}]),
-    label(Page,ecai_ops_provider_security,"Endpoint and credential settings stay in node configuration. This form preserves existing credentials.",
-        [{wrap,true},{class,"ops_muted"}]).
+    label(Page,ecai_ops_provider_security,"Adding includes your scope and limit edits. Removing preserves the endpoint and credentials. Discovery probes do not send a generation request.",
+        [{wrap,true},{class,"ops_muted"}]),
+    label(Page,ecai_ops_budget_heading,"Shared daily recovery budget",[{class,"ops_heading"}]),
+    label(Page,ecai_ops_budget_usage,"Usage unavailable.",[{wrap,true}]),
+    B=row(Page),field(B,ecai_ops_retry_limit_label,"Retry reservations / UTC day",ecai_ops_retry_limit,""),
+    field(B,ecai_ops_action_limit_label,"All action reservations / UTC day",ecai_ops_action_limit,""),
+    BA=row(Page),button(BA,ecai_ops_budget_save,"Review budget change"),button(BA,ecai_ops_budget_reload,"Reload live values"),
+    label(Page,ecai_ops_budget_hint,"These limits apply across the active grant. Changes preserve usage and per-receipt limits. Review permissions in Approvals.",
+        [{wrap,true},{class,"ops_muted"}]),
+    label(Page,ecai_ops_budget_stale,"",[{wrap,true},{class,"ops_notice"}]).
 workflow_page(P)->
     Page=page(P,ecai_ops_page_workflow,false),
     label(Page,ecai_ops_workflow_heading,"Traceable work",[{class,"ops_heading"}]),
@@ -321,8 +324,8 @@ success(_)->"Operator action accepted.".
 
 click(ecai_ops_budget_reload,S)->reload_budget(S);
 click(ecai_ops_provider_reload,S)->reload_provider(S);
-click(ecai_ops_provider_enabled,S)->
-    case editable_provider(S) of true->set_enabled(not maps:get(draft_enabled,S),S);false->S end;
+click(ecai_ops_provider_add,S)->change_membership(true,S);
+click(ecai_ops_provider_remove,S)->change_membership(false,S);
 click(ecai_ops_profile_preview,S)->
     File=read_text(ecai_ops_profile_file),
     case byte_size(File)>0 of
@@ -333,7 +336,7 @@ click(ecai_ops_profile_approve,S)->approve_profile(S);
 click(ecai_ops_budget_save,S)->save_budget(S);
 click(ecai_ops_provider_apply,S)->save_provider(S);
 click(ecai_ops_provider_probe,S)->
-    case {can_edit(S),maps:get(provider_base,S)} of
+    case {editable_provider(S),maps:get(provider_base,S)} of
         {true,#{id:=Id,revision:=Rev}}->action(probe,fun()->erm_ecai_operator:probe_provider(Id,Rev) end,S);
         _->notice("Select a current provider and configure the local owner capability first."),S
     end;
@@ -376,15 +379,32 @@ save_budget(S)->
             end;
         _->notice("Budget values are stale or read-only. Reload live values before applying."),S
     end.
-save_provider(S)->
+change_membership(Enabled,S)->
+    case editable_provider(S) andalso Enabled=/=maps:get(pool_enabled,S) of
+        false->notice("Select a current connection with the appropriate pool status."),S;
+        true when Enabled->save_provider(S,true);
+        true->
+            case provider_dirty(S) of
+                true->notice("Review or reload your scope and limit edits before removing this provider."),S;
+                false->save_provider(S,false)
+            end
+    end.
+
+save_provider(S)->save_provider(S,maps:get(pool_enabled,S)).
+save_provider(S,Enabled)->
     case {can_edit(S),maps:get(provider_stale,S),maps:get(provider_base,S)} of
         {true,false,#{id:=Id,revision:=Rev,values:=Base}}->
-            case parse_provider(provider_form(S)) of
+            case parse_provider((provider_form(S))#{<<"enabled">>=>Enabled}) of
                 {ok,Base}->notice("Provider settings are unchanged."),S;
                 {ok,New}->
                     Message=format("Connection: ~ts\n~ts\n\nThis changes future routing. It does not cancel requests already in flight. Existing endpoint and credentials are preserved.",
                         [Id,provider_diff(Base,New)]),
-                    case confirm("Apply provider settings",Message) of
+                    Title=case {maps:get(<<"enabled">>,Base),Enabled} of
+                        {false,true}->"Add provider to pool";
+                        {true,false}->"Remove provider from pool";
+                        _->"Apply provider settings"
+                    end,
+                    case confirm(Title,Message) of
                         true->action(provider,fun()->erm_ecai_operator:update_provider(Id,Rev,New) end,S);
                         false->S end;
                 {error,Why}->notice(error_text(Why)),S
@@ -477,7 +497,7 @@ render_budget(S)->case grant(maps:get(snapshot,S)) of
                 label(ecai_ops_budget_stale,"The grant changed while this form was open. Your draft is preserved; reload live values before applying."),
                 S#{budget_stale:=true}
         end;
-    _->S#{budget_stale:=true}
+    _->label(ecai_ops_budget_stale,"No active grant available. Check Approvals before editing the budget."),S#{budget_stale:=true}
 end.
 reload_budget(S)->case grant(maps:get(snapshot,S)) of
     {ok,G}->notice("Loaded the current budget."),gate(load_budget(G,S));
@@ -498,7 +518,7 @@ render_providers(S)->case providers(maps:get(snapshot,S)) of
         case maps:get(provider_base,S1) of
             undefined->case find_provider(Selected,Rows) of
                 {ok,R}->load_provider(R,Rev,S1);
-                _->case Rows of [First|_]->load_provider(First,Rev,S1);[]->S1 end
+                _->case Rows of [First|_]->load_provider(First,Rev,S1);[]->label(ecai_ops_provider_endpoint,"No configured providers. Add a connection in the compute dashboard."),S1 end
             end;
             #{revision:=Rev,id:=Id}->case find_provider(Id,Rows) of
                 {ok,_}->provider_health(Id,Pool),select_index(Id,Ids),label(ecai_ops_provider_stale,""),S1#{provider_stale:=false};
@@ -546,9 +566,8 @@ load_provider(R,Rev,S)->
         [{ecai_ops_inflight,<<"max_inflight">>,1},{ecai_ops_weight,<<"weight">>,1},
          {ecai_ops_timeout,<<"timeout_ms">>,600000},{ecai_ops_connect_timeout,<<"connect_timeout_ms">>,10000}]],
     label(ecai_ops_provider_stale,""),select_index(Id,maps:get(provider_ids,S)),
-    set_enabled(maps:get(<<"enabled">>,R,false),S#{selected_provider:=Id,
-        provider_base:=#{id=>Id,revision=>Rev,values=>Values},provider_stale:=false}).
-set_enabled(B,S)->label(ecai_ops_provider_enabled,case B of true->"Enabled · click to disable";false->"Disabled · click to enable" end),S#{draft_enabled:=B}.
+    S#{selected_provider:=Id,pool_enabled:=maps:get(<<"enabled">>,R,false),
+       provider_base:=#{id=>Id,revision=>Rev,values=>Values},provider_stale:=false}.
 find_provider(Id,Rows)->case [R||R<-Rows,maps:get(<<"id">>,R,undefined)=:=Id] of [R]->{ok,R};_->{error,not_found} end.
 select_index(Id,Ids)->_=gtkgs:config(ecai_ops_provider_list,{selected_index,index(Id,Ids,0)}),ok.
 index(_,[],_)->-1;index(X,[X|_],N)->N;index(X,[_|T],N)->index(X,T,N+1).
@@ -570,11 +589,13 @@ set_tab(Tab,S)->
 
 gate(S)->
     Edit=can_edit(S),Budget=Edit andalso maps:get(budget_base,S)=/=undefined andalso not maps:get(budget_stale,S),
-    Provider=Edit andalso maps:get(provider_base,S)=/=undefined andalso not maps:get(provider_stale,S),
+    Provider=editable_provider(S),
     [enable(N,Edit)||N<-[ecai_ops_pause,ecai_ops_resume,ecai_ops_run]],
     enable(ecai_ops_revoke,Edit andalso is_tuple(grant(maps:get(snapshot,S))) andalso element(1,grant(maps:get(snapshot,S)))=:=ok),
     enable(ecai_ops_budget_save,Budget),
-    [enable(N,Provider)||N<-[ecai_ops_provider_apply,ecai_ops_provider_enabled,ecai_ops_provider_probe]],
+    enable(ecai_ops_provider_add,Provider andalso not maps:get(pool_enabled,S)),
+    enable(ecai_ops_provider_remove,Provider andalso maps:get(pool_enabled,S)),
+    [enable(N,Provider)||N<-[ecai_ops_provider_apply,ecai_ops_provider_probe]],
     enable(ecai_ops_profile_approve,Edit andalso is_map(maps:get(preview,S))),S.
 can_edit(S)->maps:get(fresh,S,false) andalso maps:get(action,S,undefined)=:=undefined andalso
     maps:get(authorized,maps:get(owner,S,#{}),false).
@@ -695,7 +716,7 @@ provider_values(R)->
     V=maps:with(provider_keys(),R),
     lists:foldl(fun(K,A)->case maps:get(K,A,undefined) of L when is_list(L)->A#{K=>lists:usort(L)};_->A end end,V,[<<"roles">>,<<"models">>]).
 provider_keys()->[<<"enabled">>,<<"default_model">>,<<"models">>,<<"roles">>,<<"max_inflight">>,<<"weight">>,<<"timeout_ms">>,<<"connect_timeout_ms">>].
-provider_form(S)->#{<<"enabled">>=>maps:get(draft_enabled,S),<<"default_model">>=>read_text(ecai_ops_model),
+provider_form(S)->#{<<"enabled">>=>maps:get(pool_enabled,S),<<"default_model">>=>read_text(ecai_ops_model),
     <<"models">>=>read_text(ecai_ops_models),<<"roles">>=>read_text(ecai_ops_roles),
     <<"max_inflight">>=>read_text(ecai_ops_inflight),<<"weight">>=>read_text(ecai_ops_weight),
     <<"timeout_ms">>=>read_text(ecai_ops_timeout),<<"connect_timeout_ms">>=>read_text(ecai_ops_connect_timeout)}.

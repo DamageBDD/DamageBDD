@@ -59,7 +59,7 @@ the Codex credentials file.
 5. Use **Preview diff** to see the latest provisional changes. Review the
    actual queued candidate in Workbench before acceptance. The ERM desktop
    node processes the queue even after you close Workbench.
-6. After verification, choose **Revise** to deliberately replace a Codex
+6. Use Shift+Enter for a new line. After verification, press Enter in the composer or choose **Revise** to deliberately replace a Codex
    candidate, or **Revise with failure** to include the latest short failure
    summary. Full build logs are never attached automatically. A changed
    candidate needs fresh verification. The earlier evidence stays in history.

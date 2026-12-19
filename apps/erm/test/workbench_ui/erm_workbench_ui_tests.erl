@@ -232,12 +232,13 @@ codex(WB, Repo, Widgets) ->
     wait(fun() -> gtkgs:read(maps:get(cd_patch,WB2),show) end),
     ?assertMatch(<<"diff --git",_/binary>>,gtkgs:read(maps:get(cd_diff,WB2),text)),
     ?assertMatch({error,_},erm_chat:send(B,<<"do not replace">>)),
-    %% A failed offline check enables only the explicit revision buttons.
+    %% Return now acts as Revise. The ordinary send API still cannot replace a candidate.
     erm_work_auto:once(Repo,<<"eunit">>),
     wait(fun() -> gtkgs:read(maps:get(cd_diagnostics,WB2),show) end),
     ?assertMatch({error,_},erm_chat:send(B,<<"do not replace">>)),
     ok = gtkgs:config(maps:get(cd_composer,WB2),{text,<<"fixture-beta">>}),
-    ok = gtkgs:inject(maps:get(cd_diagnostics,WB2), clicked, #{}),
+    ?assertEqual(true,gtkgs:read(maps:get(cd_composer,WB2),submit_on_enter)),
+    ok = gtkgs:inject(maps:get(cd_composer,WB2), keypress, #{key=>return,text=><<"fixture-beta">>}),
     wait(fun() -> maps:get(state,erm_chat:status(B)) =:= <<"verification_queued">> end),
     {ok, #{<<"diff">>:=Diff}} = erm_work:request(["--repo",Repo,"review",Id]),
     ?assertNotEqual(nomatch,binary:match(Diff,<<"+beta">>)),

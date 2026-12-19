@@ -83,9 +83,31 @@ end).
 read_only_owner_cannot_invoke_mutations_test()->fixture(fun(T,P)->
     putv(T,owner,#{authorized=>false,reason=>owner_capability_required}),refresh(P),
     [click(P,N)||N<-[ecai_ops_pause,ecai_ops_run,ecai_ops_resume,ecai_ops_revoke,
-                      ecai_ops_budget_save,ecai_ops_provider_apply,ecai_ops_provider_probe]],
+                      ecai_ops_budget_save,ecai_ops_provider_add,ecai_ops_provider_remove,ecai_ops_provider_apply,ecai_ops_provider_probe]],
     sync(P),?assertEqual(0,count(T,dialog)),?assertEqual(0,count(T,budget)),
     ?assertEqual(0,count(T,control)),?assertEqual(0,count(T,provider)),?assertEqual(0,count(T,probe))
+end).
+
+pool_removal_preserves_connection_test()->fixture(fun(T,P)->
+    click(P,ecai_ops_provider_remove),
+    wait(fun()->count(T,provider)=:=1 end),wait_action(P),
+    {<<"ollama_pro">>,1,Edits}=getv(T,provider_args),
+    ?assertEqual(false,maps:get(<<"enabled">>,Edits)),
+    ?assertNot(maps:is_key(<<"host">>,Edits)),
+    ?assertEqual(1,count(T,dialog))
+end).
+
+add_to_pool_reviews_scope_test()->fixture(fun(T,P)->
+    Snap=getv(T,snapshot),Registry=maps:get(providers,Snap),
+    Disabled=(provider())#{<<"enabled">>=>false},
+    putv(T,snapshot,Snap#{providers=>Registry#{connections=>[Disabled],revision=>2}}),
+    refresh(P),click(P,ecai_ops_provider_reload),sync(P),
+    settext(T,ecai_ops_roles,<<"chat">>),
+    click(P,ecai_ops_provider_add),
+    wait(fun()->count(T,provider)=:=1 end),wait_action(P),
+    ?assertMatch({<<"ollama_pro">>,2,#{<<"enabled">>:=true,<<"roles">>:=[<<"chat">>]}},
+                 getv(T,provider_args)),
+    ?assertEqual(1,count(T,dialog))
 end).
 
 provider_unchanged_has_no_dialog_and_stale_draft_is_retained_test()->fixture(fun(T,P)->
