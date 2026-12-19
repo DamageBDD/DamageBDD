@@ -4,7 +4,8 @@
 -include_lib("kernel/include/file.hrl").
 -export([prepare/2, lookup/2, validate/1, copy_sources/2]).
 -ifdef(TEST).
--export([collect/4, sandbox/2, fingerprint/1, publish/4, selected/1, inputs/2, cache/2]).
+-export([collect/4, sandbox/2, fingerprint/1, publish/4, selected/1, inputs/2, cache/2,
+         resolution_ok/2]).
 -endif.
 
 -import(erm_work_os, [require/2, realpath/1]).
@@ -41,7 +42,9 @@ prepare(Repo, Fetch) ->
         %% Rebar may write into its checkouts. Never give it writable access
         %% to the sources we will actually publish.
         Check = seed(Tmp, <<"check">>, Inputs),
-        copy_sources(Deps, join(Check, <<"_checkouts">>)),
+        Checkouts = join(Check, <<"_checkouts">>),
+        copy_sources(Deps, Checkouts),
+        ok = erm_work_verify:ensure_ebins(Checkouts),
         resolve(Check, false),
         publish(Base, Tmp, Main, Found)
     after
@@ -131,12 +134,29 @@ seed(Tmp, Name, Inputs) ->
 resolve(Dir, Online) ->
     {Code, Output} = erm_work_os:run(<<"/usr/bin/bwrap">>, sandbox(Dir, Online),
                                      #{cwd => Dir, timeout => 1200000, max => 4 bsl 20}),
-    Bad = binary:match(Output, [<<"Errors loading plugin">>, <<"Failed to update package">>]),
     Size = min(6000, byte_size(Output)),
     Phase = case Online of true -> <<"Isolated dependency fetch">>; false -> <<"Offline dependency check">> end,
-    require(Code =:= 0 andalso Bad =:= nomatch,
+    require(resolution_ok(Code, Output),
             [Phase, <<" failed. The previous selection is unchanged.\n">>,
              binary:part(Output, byte_size(Output), -Size)]).
+
+%% Rebar loads project plugins before dependency verification. During
+%% verification it also tries optional tools declared by third-party apps.
+%% Permit only known non-build tools in that later phase, on success.
+resolution_ok(0, Output) ->
+    [Startup | Later] = re:split(Output, <<"^(?:===> )?Verifying dependencies\\.\\.\\.\\r?$">>,
+                                 [multiline, {parts, 2}, {return, binary}]),
+    Errors = [<<"Errors loading plugin">>, <<"Failed to update package">>],
+    binary:match(Startup, Errors) =:= nomatch andalso
+    binary:match(Output, <<"Package not found in any repo:">>) =:= nomatch andalso
+    lists:all(fun(Log) ->
+        Remaining = re:replace(Log,
+            <<"(?:Errors loading plugin|Failed to update package)\\s+\\{?\\s*"
+              "(?:rebar3_lint|rebar3_hex|eqc_rebar|rebar3_auto|rebar3_run|rebar3_ex_doc|coveralls)"
+              "(?=[\\s,.}]|$)">>, <<>>, [global, {return, binary}]),
+        binary:match(Remaining, Errors) =:= nomatch
+    end, Later);
+resolution_ok(_, _) -> false.
 
 sandbox(Dir, Online) ->
     Sys = lists:append([["--ro-bind-try", P, P] || P <- ["/usr/bin", "/usr/lib", "/usr/lib64",

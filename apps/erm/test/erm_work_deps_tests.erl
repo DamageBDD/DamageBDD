@@ -21,6 +21,34 @@ override_test() ->
     end).
 
 -ifdef(TEST).
+optional_dependency_plugins_test() ->
+    Warnings = <<"Failed to update package rebar3_lint from repo hexpm\n"
+                 "Errors loading plugin {rebar3_lint,\"3.0.1\"}. Run rebar3 with DEBUG=1\n"
+                 "===> Errors loading plugin {eqc_rebar,{git,\"https://example.org/eqc\",\n"
+                 "                                      {branch,\"master\"}}}.\n"
+                 "===> Errors loading plugin rebar3_hex.\n">>,
+    ?assert(erm_work_deps:resolution_ok(0, <<"All up to date\n">>)),
+    ?assertNot(erm_work_deps:resolution_ok(0, Warnings)),
+    ?assertNot(erm_work_deps:resolution_ok(0, <<Warnings/binary, "Verifying dependencies...\n">>)),
+    lists:foreach(fun(Prefix) ->
+        Log = <<Prefix/binary, Warnings/binary>>,
+        ?assert(erm_work_deps:resolution_ok(0, Log)),
+        ?assertNot(erm_work_deps:resolution_ok(1, Log))
+    end, [<<"Verifying dependencies...\n">>, <<"===> Verifying dependencies...\r\n">>]).
+
+required_dependency_failures_test() ->
+    Before = <<"===> Verifying dependencies...\n===> Errors loading plugin coveralls.\n">>,
+    lists:foreach(fun(Error) ->
+        ?assertNot(erm_work_deps:resolution_ok(0, Error)),
+        ?assertNot(erm_work_deps:resolution_ok(0, <<Before/binary, Error/binary>>))
+    end, [<<"===> Errors loading plugin erlfmt. Run rebar3 with DEBUG=1">>,
+          <<"Errors loading plugin {pc,\"1.15.0\"}.">>,
+          <<"===> Errors loading plugin {rebar3_pkg,\n  {git,\"https://example.org/pkg\"}}.">>,
+          <<"Failed to update package meck from repo hexpm">>,
+          <<"===> Failed to update package ct_helper from repo hexpm">>,
+          <<"Package not found in any repo: meck 1.0.0">>,
+          <<"Errors loading plugin rebar3_hex_extra.">>]).
+
 linked_worktree_cache_test() ->
     with_dir(fun(Root) ->
         Repo = join(Root, <<"main">>),
