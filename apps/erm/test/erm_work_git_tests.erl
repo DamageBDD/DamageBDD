@@ -12,6 +12,7 @@ fixture(Fun) ->
         git(Repo, ["init", "-qb", "main"]),
         git(Repo, ["config", "user.name", "Workbench Test"]),
         git(Repo, ["config", "user.email", "test@example.invalid"]),
+        git(Repo, ["config", "--local", "commit.gpgSign", "false"]),
         App = filename:join(Repo, <<"apps/erm">>),
         ok = filelib:ensure_dir(filename:join(App, <<"example">>)),
         lists:foreach(fun({Name, Content}) ->

@@ -12,6 +12,7 @@ branches(Base, Left, Right, Fun) ->
         git(Repo,["init","-qb","main"]),
         git(Repo,["config","user.name","ERM Tests"]),
         git(Repo,["config","user.email","erm@example.invalid"]),
+        git(Repo,["config","--local","commit.gpgSign","false"]),
         File = filename:join(Repo,?PATH),
         ok = filelib:ensure_dir(File),
         Write = fun
