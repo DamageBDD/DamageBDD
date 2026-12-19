@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""ECAI semantic merge command line. The source checkout is never the destination."""
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+from ecai_capsule import encode, decode, digest, MAX_FILE, MAX_CAPSULE
+from ecai_patch_input import parse_patch
+from ecai_store import Store, check_layout, file_path, regular, scan, source_file, tree_id
+
+
+def emit(**record):
+    print(json.dumps(record, sort_keys=True), flush=True)
+
+
+def limited(path):
+    with path.open("rb") as fd:
+        data = fd.read(MAX_CAPSULE + 1)
+    if len(data) > MAX_CAPSULE:
+        raise ValueError(f"oversized input: {path}")
+    return data
+
+
+def session_meta(store, row):
+    return {"revision": row["id"], "root": row["root"],
+            "project": store.project, "target": store.target}
+
+
+def pack(store, args):
+    marker = None
+    if args.folder:
+        try:
+            marker = json.loads(regular(args.folder.resolve(strict=True), ".ecai/session.json", 4096)[0])
+        except FileNotFoundError:
+            pass
+        else:
+            if not isinstance(marker, dict) or not isinstance(marker.get("revision"), str):
+                raise ValueError("invalid session marker")
+            if args.base is None:
+                args.base = marker["revision"]
+    if not args.base or args.base == "HEAD":
+        raise ValueError("pack requires a pinned --base (initial or full revision), or a marked session")
+    row = store.revision(args.base)
+    if marker is not None and marker != session_meta(store, row):
+        raise ValueError("session and requested base, project or target disagree")
+    tree = store.tree(row["root"])
+    changes = {}
+    if args.patch:
+        if args.paths or args.delete:
+            raise ValueError("use either --patch or a file selection")
+        changes = parse_patch(limited(args.patch), lambda p: store.content(tree, file_path(p)))
+    else:
+        root = args.folder.resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("--from needs a directory")
+        for path in args.paths:
+            after = source_file(root, path, limit=MAX_FILE)
+            if after is None:
+                raise ValueError(f"{path}: missing file, use --delete for an intentional deletion")
+            before = store.content(tree, path)
+            if before != after:
+                changes[path] = before, after
+        for path in args.delete:
+            if path in args.paths or file_path(path) not in tree:
+                raise ValueError(f"{path}: conflicting or unknown deletion")
+            changes[path] = store.content(tree, path), None
+    reads = {file_path(p): tree.get(p, [None])[0] for p in args.read}
+    raw = encode(store.project, store.target, args.name, row["root"], changes, reads, args.requires)
+    with args.output.open("xb") as out:
+        out.write(raw)
+    emit(feature=args.name, id=decode(raw)["id"], base=args.base, paths=sorted(changes),
+         output=str(args.output))
+
+
+class Engine:
+    """Compile only the installed merge modules, never modules in a candidate."""
+    def __init__(self, temp):
+        self.home = Path(temp)
+        self.beams = self.home / "beam"
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("ERL_", "ERLZ_"))}
+        self.env.update(HOME=temp, ERL_CRASH_DUMP=os.devnull)
+
+    def compile(self):
+        src = Path(__file__).resolve().parents[1] / "src"
+        files = ["ecai_merge_forms", "ecai_merge_structured", "ecai_merge_clauses", "ecai_semantic_merge"]
+        self.beams.mkdir()
+        result = subprocess.run(["erlc", "-o", str(self.beams),
+                                 *[str(src / (m + ".erl")) for m in files]],
+                                capture_output=True, cwd=self.home, env=self.env, timeout=60)
+        if result.returncode:
+            shutil.rmtree(self.beams)
+            raise ValueError("merge engine failed to compile: " +
+                             (result.stdout + result.stderr)[-1200:].decode(errors="replace"))
+
+    def merge(self, path, before, current, after):
+        if current == after:
+            return current, "identical"
+        if current == before:
+            return after, "fast_forward"
+        if before is None:
+            raise ValueError("add/add conflict")
+        if current is None or after is None:
+            raise ValueError("delete/modify conflict")
+        if not path.endswith(".erl"):
+            raise ValueError("overlapping non-Erlang edits")
+        if not self.beams.exists():
+            self.compile()
+        with tempfile.TemporaryDirectory(dir=self.home) as tmp:
+            d = Path(tmp)
+            for name, data in [("base", before), ("current", current), ("incoming", after)]:
+                (d / name).write_bytes(data)
+            result = subprocess.run(["erl", "+S", "2:2", "+A", "1", "+t", "131072",
+                                     "-noinput", "-noshell", "-no_dot_erlang", "-pa",
+                                     str(self.beams), "-s", "ecai_semantic_merge", "cli"],
+                                    env=self.env, cwd=d, capture_output=True, timeout=30)
+            note = (result.stdout + result.stderr)[:4096].decode(errors="replace").strip()
+            if result.returncode:
+                raise ValueError(note or "Erlang VM failed")
+            return (d / "result").read_bytes(), note
+
+
+def validate(store, cap):
+    if cap["project"] != store.project or cap["target"] != store.target:
+        raise ValueError("project or target mismatch")
+    pinned = store.tree(cap["base_root"])
+    for path, (before, _) in cap["changes"].items():
+        if store.content(pinned, file_path(path)) != before:
+            raise ValueError(f"{path}: before-image differs from the pinned source")
+    for path, expected in cap["reads"].items():
+        if pinned.get(file_path(path), [None])[0] != expected:
+            raise ValueError(f"{path}: invalid read precondition")
+
+
+def propose(engine, store, current, overlay, cap):
+    for path, expected in cap["reads"].items():
+        if current.get(path, [None])[0] != expected:
+            raise ValueError(f"{path}: stale read precondition")
+    candidate = current.copy()
+    new = {}
+    report = {}
+    problems = {}
+    for path, (before, after) in cap["changes"].items():
+        now = store.content(current, path, overlay)
+        try:
+            merged, note = engine.merge(path, before, now, after)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            problems[path] = str(exc)
+            continue
+        report[path] = note
+        if merged is None:
+            candidate.pop(path, None)
+        else:
+            key = digest(merged)
+            new[key] = merged
+            candidate[path] = [key, current.get(path, [None, 0o644])[1]]
+    if problems:
+        raise ValueError(json.dumps(problems, sort_keys=True))
+    check_layout(candidate)
+    return candidate, new, report
+
+
+def verify(store, tree, new, cap, executable, timeout):
+    root = tree_id(tree)
+    env = dict(os.environ, ECAI_MERGE_PARENT=store.head, ECAI_MERGE_ROOT=root,
+               ECAI_MERGE_CAPSULE=cap["id"])
+    verifier_key = digest(executable.read_bytes())
+    # Temporary directories isolate paths, not OS privileges. The operator
+    # chooses a trusted verifier; no command or script is taken from a capsule.
+    with tempfile.TemporaryDirectory(prefix="ecai-verify-") as work:
+        folder = Path(work) / "candidate"
+        store.checkout(tree, folder, new)
+        start = time.monotonic()
+        with tempfile.TemporaryFile() as log:
+            proc = subprocess.Popen([str(executable)], env=env, cwd=folder,
+                                    stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                code = proc.wait(timeout=timeout)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                raise
+            log.seek(0)
+            if code:
+                log.seek(max(0, os.fstat(log.fileno()).st_size - 1600))
+                raise ValueError(f"verification exit {code}: " + log.read().decode(errors="replace"))
+            log_hash = hashlib.sha256()
+            for block in iter(lambda: log.read(65536), b""):
+                log_hash.update(block)
+        if folder.is_symlink() or scan(folder) != tree:
+            raise ValueError("verification modified source or created unexpected files")
+        if digest(executable.read_bytes()) != verifier_key:
+            raise ValueError("verifier changed during execution")
+        return {"root": root, "parent": store.head, "capsule": cap["id"],
+                "verifier_sha256": verifier_key, "exit": code,
+                "elapsed_ms": round(1000 * (time.monotonic() - start)),
+                "output_sha256": log_hash.hexdigest()}
+
+
+def review(store, args):
+    row = store.db.execute("SELECT data,problem FROM inbox WHERE id=?", (args.id,)).fetchone()
+    if row is None:
+        raise ValueError("unknown pending ID")
+    cap = decode(row["data"])
+    validate(store, cap)
+    tree = store.tree(store.revision()["root"])
+    out = args.destination
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    index = {}
+    for path, (before, proposed) in cap["changes"].items():
+        versions = {"base": before, "current": store.content(tree, path), "incoming": proposed}
+        index[path] = {}
+        for side, data in versions.items():
+            index[path][side] = None if data is None else digest(data)
+            if data is not None:
+                file = out / side / path
+                file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with file.open("xb") as fd:
+                    fd.write(data)
+    report = {"id": args.id, "reason": row["problem"], "revision": store.head,
+              "feature": cap["feature"], "requires": cap["requires"], "reads": cap["reads"],
+              "project": store.project, "target": store.target, "paths": index}
+    (out / "review.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    emit(review=str(out), revision=store.head, id=args.id)
+
+
+def integrate(store, args):
+    executable = None
+    if args.verify:
+        executable = args.verify.resolve(strict=True)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError("--verify must name an executable file")
+    accepted = store.accepted()
+    todo = {}
+    failed = False
+    # Persist every valid member before the first verifier runs. Pending
+    # features survive interruption and can be retried with no positional args.
+    if args.capsules:
+        inputs = [(str(p), p) for p in args.capsules]
+    else:
+        inputs = [(row["id"], None) for row in store.pending()]
+    for label, path in inputs:
+        try:
+            if path:
+                data = limited(path)
+            else:
+                row = store.db.execute("SELECT data FROM inbox WHERE id=?", (label,)).fetchone()
+                if row is None:
+                    continue
+                data = row[0]
+            cap = decode(data)
+            validate(store, cap)
+            key = cap["id"]
+            if key in accepted or key in todo:
+                emit(status="duplicate", id=key, feature=cap["feature"])
+                continue
+            if executable:
+                store.enqueue(cap, data)
+            todo[key] = cap
+        except (ValueError, OSError) as exc:
+            emit(status="rejected", input=label, reason=str(exc))
+            failed = True
+    current = store.tree(store.revision()["root"])
+    overlay = {}
+    with tempfile.TemporaryDirectory(prefix="ecai-engine-") as temp:
+        engine = Engine(temp)
+        while todo:
+            ready = [k for k, c in todo.items() if set(c["requires"]) <= accepted]
+            if not ready:
+                for key, cap in todo.items():
+                    reasons = sorted(set(cap["requires"]) - accepted)
+                    reason = "unmet dependencies: " + ", ".join(reasons)
+                    if executable:
+                        store.defer(key, reason)
+                    emit(status="blocked", id=key, feature=cap["feature"], reason=reason)
+                failed = True
+                break
+            for key in ready:
+                cap = todo.pop(key)
+                try:
+                    candidate, new, report = propose(engine, store, current, overlay, cap)
+                    info = {"id": key, "feature": cap["feature"], "paths": report,
+                            "root": tree_id(candidate)}
+                    if executable:
+                        receipt = verify(store, candidate, new, cap, executable, args.timeout)
+                        receipt.update(base_root=cap["base_root"], strategies=report,
+                                       requires=cap["requires"], reads=cap["reads"])
+                        revision = store.promote(cap, candidate, new, receipt)
+                        emit(status="promoted", revision=revision, **info)
+                    else:
+                        overlay.update(new)
+                        emit(status="preview", **info)
+                    current = candidate
+                    accepted.add(key)
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    if executable:
+                        store.defer(key, str(exc))
+                        current = store.refresh()
+                        accepted = store.accepted()
+                    emit(status="review", id=key, feature=cap["feature"], reason=str(exc))
+                    failed = True
+    if executable:
+        current = store.refresh()
+    if args.preview_dir:
+        store.checkout(current, args.preview_dir, overlay)
+    emit(status="complete" if executable else "preview_only", head=store.head,
+         root=tree_id(current), pending=len(store.pending()))
+    return int(failed)
+
+
+def git_blob(data):
+    if data is None:
+        return b"0" * 40
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest().encode()
+
+
+def diff(store, args):
+    original = store.tree(store.revision(args.start)["root"])
+    final = store.tree(store.revision(args.to)["root"])
+    # Buffer the complete patch so an unsupported change cannot emit a prefix.
+    out = io.BytesIO()
+    for path in sorted(original.keys() | final.keys()):
+        if original.get(path) == final.get(path):
+            continue
+        a, b = [store.content(t, path) for t in (original, final)]
+        if b"\0" in (a or b"") or b"\0" in (b or b""):
+            raise ValueError(f"{path}: binary change, use checkout")
+        name = path.encode()
+        left = b"a/" + name
+        right = b"b/" + name
+        out.write(b"diff --git " + left + b" " + right + b"\n")
+        if a is None:
+            out.write(b"new file mode 100644\n")
+        if b is None:
+            mode = b"100755" if original[path][1] & 0o111 else b"100644"
+            out.write(b"deleted file mode " + mode + b"\n")
+        out.write(b"index " + git_blob(a) + b".." + git_blob(b) + b"\n")
+        for line in difflib.diff_bytes(difflib.unified_diff, io.BytesIO(a or b"").readlines(),
+                                       io.BytesIO(b or b"").readlines(),
+                                       left if a is not None else b"/dev/null",
+                                       right if b is not None else b"/dev/null"):
+            out.write(line)
+            if not line.endswith(b"\n"):
+                out.write(b"\n\\ No newline at end of file\n")
+    sys.stdout.buffer.write(out.getvalue())
+
+
+def cli():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--state", type=Path, default=Path(".ecai"), help="private store (default .ecai)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("capture", help="initialize once from a local source directory")
+    c.add_argument("--project", required=True)
+    c.add_argument("--target", default="main")
+    c.add_argument("--source", type=Path, default=Path("."))
+    c = sub.add_parser("pack", help="make a capsule against a named snapshot")
+    c.add_argument("--name", required=True)
+    c.add_argument("--base", help="initial or full revision ID, inferred for a marked session")
+    source = c.add_mutually_exclusive_group(required=True)
+    source.add_argument("--from", type=Path, dest="folder")
+    source.add_argument("--patch", type=Path)
+    c.add_argument("-o", "--output", type=Path, required=True)
+    c.add_argument("--read", action="append", default=[], help="pin a whole-file read")
+    c.add_argument("--requires", action="append", default=[], help="required capsule ID")
+    c.add_argument("--delete", action="append", default=[])
+    c.add_argument("paths", nargs="*", help="edited or new paths relative to --from")
+    c = sub.add_parser("integrate", help="preview, or verify and promote each feature")
+    c.add_argument("capsules", type=Path, nargs="*", help="omit to retry the persisted inbox")
+    mode = c.add_mutually_exclusive_group()
+    mode.add_argument("--verify", type=Path, help="trusted executable in each candidate, NO sandbox")
+    mode.add_argument("--preview-dir", type=Path, help="write preview into a new directory")
+    c.add_argument("--timeout", type=int, default=600)
+    c = sub.add_parser("checkout", help="materialize into a new directory")
+    c.add_argument("destination", type=Path)
+    c.add_argument("--at", default="HEAD")
+    c.add_argument("--session", action="store_true", help="record base in .ecai/session.json")
+    c = sub.add_parser("diff", help="write unified diff to stdout")
+    c.add_argument("--from", dest="start", default="initial")
+    c.add_argument("--to", default="HEAD")
+    c = sub.add_parser("review", help="write base/current/incoming files for a pending item")
+    c.add_argument("id")
+    c.add_argument("destination", type=Path)
+    c = sub.add_parser("dismiss", help="remove one pending item, leave all accepted revisions intact")
+    c.add_argument("id")
+    sub.add_parser("status", help="show private head and pending items")
+    sub.add_parser("log", help="show revision history and verification receipts")
+    args = p.parse_args()
+    os.umask(0o077)
+    if args.cmd == "capture":
+        store = Store(args.state, init=True)
+        try:
+            result = store.capture(args.source, args.project, args.target)
+        except BaseException:
+            store.db.close()
+            (store.directory / "source.sqlite").unlink(missing_ok=True)
+            raise
+        emit(**result)
+        return 0
+    store = Store(args.state)
+    if args.cmd == "pack":
+        pack(store, args)
+    elif args.cmd == "integrate":
+        if args.timeout < 1:
+            raise ValueError("timeout must be positive")
+        return integrate(store, args)
+    elif args.cmd == "status":
+        emit(project=store.project, target=store.target, head=store.head,
+             root=store.revision()["root"], pending=[dict(r) for r in store.pending()])
+    elif args.cmd == "checkout":
+        row = store.revision(args.at)
+        store.checkout(store.tree(row["root"]), args.destination)
+        if args.session:
+            marker = args.destination / ".ecai" / "session.json"
+            marker.parent.mkdir(mode=0o700)
+            with marker.open("x") as fd:
+                json.dump(session_meta(store, row), fd)
+        emit(revision=row["id"], root=row["root"], destination=str(args.destination))
+    elif args.cmd == "diff":
+        diff(store, args)
+    elif args.cmd == "log":
+        for row in store.db.execute("SELECT * FROM history ORDER BY seq"):
+            emit(**{**dict(row), "receipt": json.loads(row["receipt"])})
+    elif args.cmd == "review":
+        review(store, args)
+    elif args.cmd == "dismiss":
+        store.dismiss(args.id)
+        emit(dismissed=args.id)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(cli())
+    except (ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as error:
+        print("ecai-merge:", error, file=sys.stderr)
+        sys.exit(2)

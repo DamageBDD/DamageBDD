@@ -1,0 +1,7 @@
+#!/bin/sh
+# Optional local gate. Review source and build hooks first. Run trusted code only.
+set -eu
+test -n "${ECAI_MERGE_ROOT:-}"
+test -f rebar.config || { echo 'Need the complete source tree with rebar.config' >&2; exit 2; }
+rebar3 compile
+rebar3 eunit

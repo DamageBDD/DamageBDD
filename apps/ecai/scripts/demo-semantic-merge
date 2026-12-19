@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Replay concurrent feature edits and one conflict on a disposable dashboard."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+TOOL = Path(__file__).resolve().with_name("ecai-merge")
+NAME = "apps/damage/src/damage_dashboard.erl"
+SAMPLE = '''-module(damage_dashboard).
+-export([render_component/2]).
+-define(TPL(Name), (filename:join("ui/dashboard", Name))).
+
+render_component(home, Ctx) ->
+    render_tpl(?TPL("home.mustache"), Ctx);
+render_component(_, _) ->
+    <<>>.
+
+render_tpl(Name, Ctx) -> {Name, Ctx}.
+'''
+WALLET = '''render_component(wallet_demo, Ctx) ->
+    render_tpl(?TPL("wallet_demo.mustache"), Ctx);
+'''
+COLLISION = WALLET.replace('"wallet_demo.mustache"', '"old_wallet.mustache"')
+BILLING = '''render_component(billing_demo, #{node_admin := true} = Ctx) ->
+    render_tpl(?TPL("billing_demo.mustache"), Ctx);
+render_component(billing_demo, _Ctx) ->
+    <<>>;
+'''
+ANCHOR = "render_component(_, _) ->"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dashboard", type=Path, help="Optional trusted damage_dashboard.erl")
+    args = parser.parse_args()
+    source = args.dashboard.read_bytes().decode() if args.dashboard else SAMPLE
+    if source.count(ANCHOR) != 1 or "wallet_demo" in source or "billing_demo" in source:
+        raise SystemExit("expected one render_component/2 fallback and no existing demo tabs")
+    with tempfile.TemporaryDirectory(prefix="ecai-demo-") as td:
+        root = Path(td)
+
+        def cli(*cmd, expected=0):
+            proc = subprocess.run([sys.executable, "-B", str(TOOL), *cmd], cwd=root,
+                                  text=True, capture_output=True)
+            if proc.returncode != expected:
+                raise RuntimeError(proc.stdout + proc.stderr)
+            return [json.loads(line) for line in proc.stdout.splitlines()]
+
+        def stage(name, content):
+            path = root / name / NAME
+            path.parent.mkdir(parents=True)
+            path.write_bytes(content.encode())
+
+        stage("base", source)
+        cli("capture", "--source", "base", "--project", "DamageBDD")
+        for name, clause in [("wallet", WALLET), ("collision", COLLISION), ("billing", BILLING)]:
+            stage(name, source.replace(ANCHOR, clause + ANCHOR))
+            cli("pack", "--base", "initial", "--name", name, "--from", name,
+                "-o", name + ".ecai", NAME)
+        checker = root / "verify"
+        checker.write_text("#!/bin/sh\nset -eu\nmkdir -p _build\nerlc -Werror -o _build " + NAME + "\n")
+        checker.chmod(0o700)
+        plan = cli("integrate", "wallet.ecai", "collision.ecai", "billing.ecai",
+                   "--verify", "./verify", expected=1)
+        for row in plan[:-1]:
+            print(row["feature"], row["status"], row.get("reason", ""))
+        if [r["status"] for r in plan[:-1]] != ["promoted", "review", "promoted"]:
+            raise RuntimeError(plan)
+        cli("checkout", "merged")
+        actual = (root / "merged" / NAME).read_bytes()
+        if actual != source.replace(ANCHOR, BILLING + WALLET + ANCHOR).encode():
+            raise RuntimeError("unexpected output bytes")
+        pending = cli("status")[0]["pending"]
+        if len(pending) != 1 or pending[0]["feature"] != "collision":
+            raise RuntimeError("unexpected queue")
+        cli("review", pending[0]["id"], "review")
+        for side, version in [("base", ""), ("current", BILLING + WALLET), ("incoming", COLLISION)]:
+            if (root / "review" / side / NAME).read_bytes() != source.replace(ANCHOR, version + ANCHOR).encode():
+                raise RuntimeError("review side mismatch: " + side)
+        print(f"PASS  {len(actual)} bytes matched. Both accepted revisions compiled.")
+        print("The conflicting wallet tab stayed in review. All demo files are temporary.")
+
+
+if __name__ == "__main__":
+    main()

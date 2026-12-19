@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+scripts=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+app=$(dirname "$scripts")
+bin=$(mktemp -d)
+trap 'rm -rf "$bin"' EXIT
+trap 'exit 1' INT TERM
+cd "$bin"
+erlc -Werror -o "$bin" "$app"/src/ecai_merge_*.erl "$app"/src/ecai_semantic_merge.erl \
+    "$app"/test/ecai_merge_*_tests.erl "$app"/test/ecai_semantic_merge_tests.erl
+erl +S 2:2 -noshell -no_dot_erlang -pa "$bin" -eval '
+    case eunit:test([ecai_merge_forms_tests, ecai_merge_structured_tests,
+                     ecai_merge_clauses_tests, ecai_semantic_merge_tests]) of
+      ok -> halt(0);
+      _ -> halt(1)
+    end.'
+python3 -B -m unittest discover -s "$scripts" -p 'test_ecai_*py'
