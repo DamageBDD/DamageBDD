@@ -222,7 +222,8 @@ the release must bundle that application.
 
 ## Existing user-runtime configuration and bridge
 
-Damage remains the system service. `erm_user` is a separate per-user entry that
+Damage runs separately. See [user-level verification and Damage access](../../doc/erm_work_node.md)
+for a same-user configuration. `erm_user` is a separate per-user entry that
 reuses ERM modules without starting Damage locally. The wrapper sets the scoped
 build context; `erm.app.src.script` removes the system dependency only from that
 standalone build's generated application resource. Ordinary builds preserve the

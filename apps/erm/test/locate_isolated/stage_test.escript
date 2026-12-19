@@ -38,16 +38,94 @@ test_stage(Source, Erm, Release) ->
     Ebin = filename:join(Release, "lib/erm_pkg_graph-0.1.0/ebin"),
     ok = filelib:ensure_path(Ebin),
     {ok, ecai_locate} = compile:file(Client, [{outdir, Ebin}, report_errors, warnings_as_errors]),
+    %% The CLI can work with beams on disk, but a desktop running in
+    %% embedded mode must have the worker supervisor in its boot graph.
+    {1, Incomplete} = Stage(),
+    true = binary:match(Incomplete, <<"work_module_missing_from_boot">>) =/= nomatch,
+    Work = [erm_work_sup,erm_work_control,erm_work_service,erm_work_poller,erm_work_worker],
+    Merge = [ecai_semantic_merge,ecai_merge_forms,ecai_merge_clauses,ecai_merge_structured],
+    lists:foreach(fun(M) ->
+        put_file(Release,"lib/erm_pkg_graph-0.1.0/ebin/" ++ atom_to_list(M) ++ ".beam",<<>>)
+    end,Merge),
+    Boot = {script,{"fixture","1"},[{primLoad,[yamerl_constr,erm_cli] ++ Work ++ Merge}]},
+    put_file(Release,"releases/0.1.0/start.script",io_lib:format("~tp.~n",[Boot])),
     Before = check_stage(Stage, Target, Alias),
+    true = filelib:is_regular(filename:join(Release,"share/erm-user/erm_work_node.md")),
     After = check_stage(Stage, Target, Alias),
     true = Before =/= After,
+    %% An incremental relx build can replace the app's priv tree and
+    %% leave the previously staged command in bin.
+    {ok, Current} = file:read_link(Alias),
+    ok = file:delete(Target),
+    ok = file:del_dir(filename:dirname(Target)),
+    {ok, Current} = file:read_link(Alias),
+    {error, enoent} = file:read_file_info(Alias),
+    Rebuilt = check_stage(Stage, Target, Alias),
+    %% A version bump can also leave a link to a removed ERM app.
+    Previous = "../lib/erm-0.0.9/priv/locate/elocate",
+    ok = file:delete(Alias),
+    ok = file:make_symlink(Previous, Alias),
+    {error, enoent} = file:read_file_info(Alias),
+    %% A failed compile must leave both the old alias and current helper intact.
+    Compiler = os:getenv("CC"),
+    try
+        true = os:putenv("CC", filename:join(Release, "missing-compiler")),
+        {1, Failed} = Stage(),
+        true = binary:match(Failed, <<"native_elocate_build_failed">>) =/= nomatch,
+        {ok, Previous} = file:read_link(Alias),
+        {ok, #file_info{type = regular, inode = Rebuilt}} = file:read_link_info(Target)
+    after
+        case Compiler of
+            false -> os:unsetenv("CC");
+            _ -> os:putenv("CC", Compiler)
+        end
+    end,
+    check_stage(Stage, Target, Alias),
+    check_conflicts(Stage, Release, Alias, Previous),
+    {ok, Current} = file:read_link(Alias),
     ok = file:write_file(Target, <<"unmanaged command">>),
     {1, Refused} = Stage(),
     true = binary:match(Refused, <<"native_elocate_build_failed">>) =/= nomatch,
     {ok, <<"unmanaged command">>} = file:read_file(Target).
 
+check_conflicts(Stage, Release, Alias, Previous) ->
+    {ok, Current} = file:read_link(Alias),
+    %% An identical stale target under a different command is unrelated.
+    refuse_link(Stage, filename:join(Release, "bin/other"), Previous),
+    ok = file:delete(Alias),
+    refuse_link(Stage, Alias, "../lib/other-0.0.9/priv/locate/elocate"),
+    refuse_link(Stage, Alias, "../lib/erm-0.0.9/priv/locate/other"),
+    refuse_link(Stage, Alias, "../lib/erm-0.1.0/priv/menu.css"),
+    Outside = filename:join(filename:dirname(Release), "outside"),
+    ok = file:write_file(Outside, <<"outside">>),
+    ok = file:change_mode(Outside, 8#600),
+    refuse_link(Stage, Alias, "../../outside"),
+    refuse_link(Stage, Alias, Outside),
+    {ok, <<"outside">>} = file:read_file(Outside),
+    {ok, #file_info{mode = Mode}} = file:read_file_info(Outside),
+    8#600 = Mode band 8#777,
+    %% An old alias with a live target still belongs to that installation.
+    Old = "lib/erm-0.0.9/priv/locate/elocate",
+    put_file(Release, Old, <<"old command">>),
+    refuse_link(Stage, Alias, Previous),
+    {ok, <<"old command">>} = file:read_file(filename:join(Release, Old)),
+    ok = file:write_file(Alias, <<"local command">>),
+    {1, _} = Stage(),
+    {ok, <<"local command">>} = file:read_file(Alias),
+    ok = file:delete(Alias),
+    ok = file:make_symlink(Current, Alias).
+
+refuse_link(Stage, Path, Link) ->
+    ok = file:make_symlink(Link, Path),
+    {1, _} = Stage(),
+    {ok, Link} = file:read_link(Path),
+    ok = file:delete(Path).
+
 check_stage(Stage, Target, Alias) ->
-    {0, _} = Stage(),
+    case Stage() of
+        {0, _} -> ok;
+        {Code, Output} -> error({staging_failed, Code, binary_to_list(Output)})
+    end,
     {ok, "../lib/erm-0.1.0/priv/locate/elocate"} = file:read_link(Alias),
     {ok, #file_info{type = regular, mode = Mode, inode = Inode}} = file:read_link_info(Target),
     8#755 = Mode band 8#777,

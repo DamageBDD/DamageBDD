@@ -3,8 +3,46 @@
 %% The host escript locates this release. Its clean, bundled ERTS runs the CLI.
 %% Keep user data in argument vectors, after -extra for the Erlang client.
 
+-ifdef(ERM_WORK_LOCAL).
+-module(erm_work_local).
+-export([main/1]).
+
+%% The optional per-user archive runs Workbench in its own OTP VM. Other
+%% commands still use the installed desktop release and its own ERTS.
+main(["work" | Args]) ->
+    code:del_path("."),
+    {erm_work_verify, Beam, _} = code:get_object_code(erm_work_verify),
+    {ok, {erm_work_verify, Hash}} = beam_lib:md5(Beam),
+    Hash = erm_work_verify:module_info(md5),
+    case Args of
+        ["--version"] ->
+            %% The semantic worker needs the actual trusted BEAMs from this
+            %% archive, including when no source checkout is present.
+            lists:foreach(fun(M) ->
+                {M, Bytes, _} = code:get_object_code(M),
+                {ok,{M, MD5}} = beam_lib:md5(Bytes),
+                MD5 = M:module_info(md5)
+            end, [erm_work_auto, erm_work_watch, erm_work_worker, erm_work_service,
+                  erm_work_poller, erm_work_control, erm_work_sup, erm_work_semantic, erm_work_codex,
+                  erm_codex_port, erm_codex_session, erm_codex_store, erm_codex_sup, ecai_semantic_merge,
+                  ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured]),
+            io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 ~ts~n",
+                      [erlang:system_info(otp_release), escript:script_name()]);
+        _ -> erm_work:main(Args)
+    end;
 main(Args) ->
-    Self = escript:script_name(),
+    case Args =:= ["workbench"] orelse Args =:= ["open", "workbench"] of
+        true ->
+            filelib:wildcard("/opt/erm-user/lib/erm-*/ebin/erm_chat_codex.beam") =/= []
+                orelse fail(69, "Install the matching desktop release for Codex in ERM Chat. The local erm work CLI is available.");
+        false -> ok
+    end,
+    launch("/opt/erm-user/bin/erm", Args).
+-else.
+main(Args) -> launch(escript:script_name(), Args).
+-endif.
+
+launch(Self, Args) ->
     Path = os:getenv("ERM_PATH", os:getenv("PATH", "")),
     true = os:putenv("PATH", Path),
     true = os:putenv("ERM_USER_DESKTOP_PATH", Path),

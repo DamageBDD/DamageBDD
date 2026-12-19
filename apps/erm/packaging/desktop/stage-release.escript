@@ -12,7 +12,10 @@ main([Release0, Source0]) ->
         true = safe_component(Erts), true = safe_component(Vsn),
         %% Validate before writing generated files: no source-tree link or
         %% accidentally retained runtime cookie may become public package data.
-        _ = release_entries(Release),
+        %% relx may refresh lib/erm-*/priv while retaining bin/elocate.
+        %% Only preflight can defer this specific missing build output.
+        Alias = filename:join([Release,"bin","elocate"]),
+        Pending = [Old || {_,missing_elocate,Old} <- release_entries(Release,Alias)],
         required(filename:join([Release, "releases", Vsn, "start_clean.boot"])),
         clean_boot(Release, Vsn),
         required_executable(filename:join([Release, "erts-" ++ Erts, "bin", "erlexec"])),
@@ -110,9 +113,7 @@ main([Release0, Source0]) ->
         %% An ERM-only release has no ecai application. Both the CLI and
         %% the supervised watcher use the same helper under ERM's priv.
         stage_locate(filename:join([Source,"apps","ecai"]), filename:join(Priv,"locate")),
-        relative_link(filename:join(["..","lib",filename:basename(filename:dirname(Priv)),
-                                     "priv","locate","elocate"]),
-                      filename:join([Release,"bin","elocate"])),
+        elocate_link(elocate_target(filename:basename(filename:dirname(Priv))), Alias, Pending),
         copy(filename:join(UserPackage,"install.sh"), filename:join(UserShare,"install.sh"), 8#755),
         lists:foreach(fun(Name) -> copy(filename:join(UserPackage,Name),
             filename:join([UserShare,"systemd","user",Name]),8#644) end,
@@ -149,7 +150,7 @@ main([Release0, Source0]) ->
              filename:join(UserShare,"erm_shop.md"), 8#644),
         lists:foreach(fun(Name) ->
             copy(filename:join([Source,"apps","erm","doc",Name]),filename:join(UserShare,Name),8#644)
-        end, ["erm_workbench.md","erm_work_ecai.md"]),
+        end, ["erm_workbench.md","erm_work_node.md","erm_work_ecai.md","erm_codex.md"]),
         copy(filename:join([Source,"apps","erm","doc","erm_appearance.md"]),
              filename:join(UserShare,"erm_appearance.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","erm_gym.md"]),
@@ -205,7 +206,28 @@ verify_workbench(Ebin, Preloaded) ->
                 ["erm_workbench", "erm_work_ecai", "erm_work", "erm_work_os",
                  "erm_work_git", "erm_work_store", "erm_work_legacy", "erm_work_flow",
                  "erm_work_inbox", "erm_work_info", "erm_work_trust", "erm_work_deps",
-                 "erm_work_verify"]);
+                 "erm_work_verify", "erm_work_semantic", "erm_work_auto", "erm_work_watch",
+                 "erm_work_codex", "erm_codex_port", "erm_codex_session", "erm_codex_sup",
+                 "erm_codex_store", "erm_chat", "erm_chat_codex"]),
+            %% The user's desktop starts embedded. A CLI upgrade alone
+            %% must never disguise a missing node-side supervisor.
+            lists:foreach(fun(M) ->
+                required(filename:join(Ebin, atom_to_list(M) ++ ".beam")),
+                lists:member(M, Preloaded) orelse error({work_module_missing_from_boot,M})
+            end, [erm_work_sup,erm_work_control,erm_work_service,erm_work_poller,erm_work_worker]),
+            %% The CLI and desktop both extract the same trusted merge modules.
+            %% Require a single implementation of each module on the boot path.
+            Lib = filename:dirname(filename:dirname(Ebin)),
+            lists:foreach(fun(M) ->
+                case filelib:wildcard("*/ebin/" ++ atom_to_list(M) ++ ".beam", Lib) of
+                    [_] ->
+                        case lists:member(M, Preloaded) of
+                            true -> ok;
+                            false -> error({merge_module_missing_from_boot, M})
+                        end;
+                    _ -> error({missing_or_ambiguous_merge_module, M})
+                end
+            end, [ecai_semantic_merge, ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured]);
         false -> ok
     end.
 
@@ -310,7 +332,7 @@ release_entries(Release,Path,Relative) ->
             {ok,Names} = file:list_dir(Path),
             [{Path,directory,Mode} | lists:append([
                 release_entries(Release,filename:join(Path,Name),
-                    filename:join(Relative,Name)) || Name <- lists:sort(Names)])];
+                    filename:join(Relative,Name),Recoverable) || Name <- lists:sort(Names)])];
         {ok,#file_info{type=regular,mode=Mode,links=1}} -> [{Path,regular,Mode}];
         {ok,#file_info{type=regular}} -> error({shared_hardlink_in_release,Path});
         {ok,#file_info{type=symlink,mode=Mode}} ->
@@ -321,6 +343,9 @@ release_entries(Release,Path,Relative) ->
                     case file:read_file_info(Path) of
                         {ok,#file_info{type=Type}} when Type =:= regular; Type =:= directory ->
                             [{Path,symlink,Mode}];
+                        {error,enoent} when Path =:= Recoverable ->
+                            managed_elocate(Target) orelse error({invalid_release_symlink,Path}),
+                            [{Path,missing_elocate,Target}];
                         _ -> error({invalid_release_symlink,Path})
                     end;
                 false -> error({external_release_symlink,Path})
