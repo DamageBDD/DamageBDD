@@ -2,10 +2,16 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -ifdef(ERM_WORKBENCH_UI_ISOLATED).
-workbench_test_() -> {timeout, 30, fun workbench/0}.
+workbench_test_() -> {timeout, 65, fun workbench/0}.
 workbench() ->
     Repo = unicode:characters_to_binary(os:getenv("WB_TEST_DIR")),
-    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake, backend => erm_games_ui_fake,
+    Downloads = filename:join(os:getenv("HOME"), "Downloads"),
+    ok = file:make_dir(Downloads),
+    true = os:putenv("ERM_WORK_DOWNLOADS", Downloads),
+    true = os:putenv("ERM_WORK_DEPS", filename:join(os:getenv("HOME"), "missing-deps")),
+    erm_work_git:git(Repo, ["config", "user.name", "Test"]),
+    erm_work_git:git(Repo, ["config", "user.email", "test@example.invalid"]),
+    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake, backend => erm_chat_test_backend,
                                          gs => #{test_mode => true}}),
     unlink(Sup),
     try
@@ -88,6 +94,11 @@ workbench() ->
         ?assertEqual(Repo, gtkgs:read(maps:get(wb_repo, Second), text)),
         ?assertMatch([_], gtkgs:read(maps:get(wb_rows, Second), items)),
         ?assertMatch(<<"Preserve uncommitted", _/binary>>, gtkgs:read(maps:get(wb_hint, Second), label)),
+        {ok, WorkSup} = erm_work_sup:start_link(),
+        unlink(WorkSup),
+        try session(Pid2, Repo, Downloads, Second)
+        after gen_server:stop(WorkSup) end,
+        codex(Pid2, Repo, Second),
         ok = gtkgs:inject(maps:get(wb_forget, Second), clicked, #{}),
         wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> end),
         ?assertEqual([Other], gtkgs:read(maps:get(wb_recent, Second), items)),
@@ -97,6 +108,155 @@ workbench() ->
         erm_workbench:close(), gen_server:stop(Sup)
     end.
 
+session(Pid, Repo, Downloads, Widgets) ->
+    State = fun() -> sys:get_state(Pid) end,
+    W = fun(K) -> maps:get(K, Widgets) end,
+    Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
+    Click = fun(K) -> ok = gtkgs:inject(W(K), clicked, #{}) end,
+    ?assertEqual(true, maps:get(watching, State())),
+    Click(wb_watch),
+    wait(fun() -> maps:get(watching, State()) =:= false andalso maps:get(poll, State()) =:= idle end),
+    PausedCursor = maps:get(cursor, State()),
+    ?assertEqual(<<"Resume updates">>, Read(wb_watch, label)),
+    ok = gtkgs:config(W(wb_query), {text, <<"Parallel wallet tab">>}),
+    Click(wb_session),
+    wait(fun() -> binary:match(Read(wb_note, label), <<"Snapshot ready">>) =/= nomatch end),
+    [#{<<"token">> := Token, <<"base">> := Base, <<"archive">> := Archive, <<"id">> := Id}] =
+        maps:get(rows, State()),
+    ?assert(filelib:is_regular(Archive)),
+    ?assertEqual(<<"Copy archive path">>, Read(wb_copy_extra, label)),
+    Click(wb_copy_extra),
+    wait(fun() -> Read(wb_window, clipboard_text) =:= Archive end),
+    Click(wb_copy_prompt),
+    wait(fun() -> binary:match(Read(wb_note, label), <<"Prompt copied">>) =/= nomatch end),
+    Prompt = Read(wb_window, clipboard_text),
+    ?assertNotEqual(nomatch, binary:match(Prompt, <<"erm-",Token/binary,".patch">>)),
+    ?assertNotEqual(nomatch, binary:match(Prompt, <<"X-ERM-Export: ",Token/binary,"\nX-ERM-Base: ",Base/binary>>)),
+    ?assertEqual(nomatch, binary:match(Prompt, Repo)),
+    %% An active search and a draft for the next task must survive a watcher refresh.
+    ok = gtkgs:config(W(wb_query), {text, <<"Parallel">>}),
+    Click(wb_find),
+    wait(fun() -> element(2, maps:get(view, State())) =:= {find, <<"Parallel">>}
+                 andalso maps:get(job, State()) =:= idle end),
+    ok = gtkgs:config(W(wb_query), {text, <<"My next feature">>}),
+    Patch = filename:join(Downloads, <<"erm-", Token/binary, ".patch">>),
+    ok = file:write_file(Patch, [
+        "X-ERM-Export: ",Token,"\nX-ERM-Base: ",Base,"\n\n",
+        "diff --git a/apps/erm/example.erl b/apps/erm/example.erl\n",
+        "--- a/apps/erm/example.erl\n+++ b/apps/erm/example.erl\n",
+        "@@ -1 +1 @@\n-test\n+example\n"]),
+    %% A paused view cannot pause automatic intake on the ERM node.
+    wait(fun() ->
+        case erm_work:request(["--repo",Repo,"status"]) of
+            {ok,#{<<"items">>:=Rows}} ->
+                lists:any(fun(I) -> maps:get(<<"id">>,I)=:=Id andalso
+                                    maps:get(<<"state">>,I)=:= <<"review">> end, Rows);
+            _ -> false
+        end
+    end),
+    ?assertEqual(PausedCursor, maps:get(cursor, State())),
+    [#{<<"state">> := <<"exported">>}] = maps:get(rows, State()),
+    Click(wb_watch),
+    wait(fun() -> maps:get(watching, State()) end),
+    wait(fun() ->
+        case maps:get(rows, State()) of
+            [#{<<"id">> := Id, <<"patch">> := Digest, <<"state">> := <<"review">>,
+               <<"auto_error">> := Error}] when is_binary(Digest), is_binary(Error) -> true;
+            _ -> false
+        end
+    end),
+    ?assertEqual(<<"My next feature">>, Read(wb_query, text)),
+    ?assertEqual(Id, maps:get(selected, State())),
+    ?assertEqual(undefined, maps:get(prompt, State())),
+    ?assertEqual(<<"Copy log path">>, Read(wb_copy_extra, label)),
+    ?assertEqual(Base, erm_work_git:oid(Repo, <<"refs/heads/main">>)),
+    ?assert(filelib:is_file(Patch)).
+
+%% The GTKGS controller drives the real session, staging and verification
+%% modules. The only Codex binary in this fixture is a local protocol double.
+codex(WB, Repo, Widgets) ->
+    W = fun(N) -> maps:get(N, Widgets) end,
+    Click = fun(N) -> ok = gtkgs:inject(W(N), clicked, #{}) end,
+    State = fun() -> sys:get_state(WB) end,
+    ?assertEqual(false, gtkgs:read(W(wb_codex), show)),
+    Click(wb_watch),
+    wait(fun() -> not maps:get(watching, State()) andalso maps:get(poll, State()) =:= idle end),
+    Session = fun(Text) ->
+        ok = gtkgs:config(W(wb_query), {text, Text}),
+        Click(wb_session),
+        wait(fun() ->
+            case maps:get(rows,State()) of
+                [#{<<"intent">> := Text, <<"state">> := <<"exported">>}] -> true;
+                _ -> false
+            end
+        end),
+        [#{<<"token">> := T, <<"id">> := I}] = maps:get(rows,State()),
+        ?assertEqual(true, gtkgs:read(W(wb_codex), show)),
+        {Repo,I,T}
+    end,
+    Open = fun(K) ->
+        Click(wb_codex),
+        wait(fun() ->
+            P = maps:get(K,maps:get(chats,State()),undefined),
+            is_pid(P) andalso is_process_alive(P) andalso maps:get(job,State()) =:= idle
+        end),
+        P = maps:get(K,maps:get(chats,State())),
+        wait(fun() -> maps:get(state,erm_chat:status(P)) =:= <<"exported">> end),
+        {P,collect(maps:get(window,sys:get_state(P)),#{})}
+    end,
+    K1 = Session(<<"fixture-nochange">>),
+    {A,WA} = Open(K1),
+    K2 = {Repo,Id,_} = Session(<<"fixture-wait">>),
+    {B,WB2} = Open(K2),
+    ?assertNotEqual(A,B),
+    ?assertEqual(<<"fixture-nochange">>,gtkgs:read(maps:get(cd_composer,WA),text)),
+    ?assertEqual(<<"fixture-wait">>,gtkgs:read(maps:get(cd_composer,WB2),text)),
+    ?assertEqual([], filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl"))),
+    ok = gtkgs:inject(maps:get(cd_send,WA), clicked, #{}),
+    ok = gtkgs:inject(maps:get(cd_send,WB2), clicked, #{}),
+    wait(fun() -> lists:member(<<"Fixture wait">>,labels(B)) end),
+    wait(fun() -> lists:member(<<"Fixture nochange">>,labels(A)) andalso
+                  not maps:get(busy,erm_chat:status(A)) end),
+    ?assertNot(lists:member(<<"Fixture wait">>,labels(A))),
+    ?assertNot(lists:member(<<"Fixture nochange">>,labels(B))),
+    ?assertEqual(true,gtkgs:read(maps:get(cd_stop,WB2),show)),
+    ok = gtkgs:inject(maps:get(cd_stop,WB2), clicked, #{}),
+    wait(fun() -> not maps:get(busy,erm_chat:status(B)) end),
+    ?assertEqual(<<>>,gtkgs:read(maps:get(cd_composer,WB2),text)),
+    ok = gtkgs:config(maps:get(cd_composer,WB2), {text,<<"fixture-alpha">>}),
+    ok = gtkgs:inject(maps:get(cd_send,WB2), clicked, #{}),
+    wait(fun() -> maps:get(state,erm_chat:status(B)) =:= <<"verification_queued">> end),
+    ?assertEqual(false,gtkgs:read(maps:get(cd_send,WB2),show)),
+    ?assertEqual(false,gtkgs:read(maps:get(cd_diff,WB2),editable)),
+    ok = gtkgs:inject(maps:get(cd_changes,WB2), clicked, #{}),
+    wait(fun() -> gtkgs:read(maps:get(cd_patch,WB2),show) end),
+    ?assertMatch(<<"diff --git",_/binary>>,gtkgs:read(maps:get(cd_diff,WB2),text)),
+    ?assertMatch({error,_},erm_chat:send(B,<<"do not replace">>)),
+    %% A failed offline check enables only the explicit revision buttons.
+    erm_work_auto:once(Repo,<<"eunit">>),
+    wait(fun() -> gtkgs:read(maps:get(cd_diagnostics,WB2),show) end),
+    ?assertMatch({error,_},erm_chat:send(B,<<"do not replace">>)),
+    ok = gtkgs:config(maps:get(cd_composer,WB2),{text,<<"fixture-beta">>}),
+    ok = gtkgs:inject(maps:get(cd_diagnostics,WB2), clicked, #{}),
+    wait(fun() -> maps:get(state,erm_chat:status(B)) =:= <<"verification_queued">> end),
+    {ok, #{<<"diff">>:=Diff}} = erm_work:request(["--repo",Repo,"review",Id]),
+    ?assertNotEqual(nomatch,binary:match(Diff,<<"+beta">>)),
+    ?assertEqual(nomatch,binary:match(Diff,<<"preview-only">>)),
+    ok = erm_chat:stop(B),
+    ok = erm_chat:stop(A),
+    ?assert(is_process_alive(WB)),
+    ?assertEqual(1,length(gtkgs:stylesheets())),
+    %% Reopening a saved chat restores local history without another turn.
+    Files = filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl")),
+    {_,FirstId,_} = K1,
+    {ok, Reopened} = erm_chat:open_codex(Repo,FirstId),
+    wait(fun() -> lists:member(<<"Fixture nochange">>,labels(Reopened)) end),
+    ?assertEqual(Files,filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl"))),
+    ok = erm_chat:stop(Reopened).
+
+labels(Pid) when is_pid(Pid) -> labels(maps:get(window,sys:get_state(Pid)));
+labels(Ref) ->
+    [gtkgs:read(Ref,text)|lists:append([labels(C) || C <- gtkgs:read(Ref,children)])].
 
 collect(Ref, Acc) ->
     Next = case gtkgs:read(Ref, name) of undefined -> Acc; K -> Acc#{K => Ref} end,

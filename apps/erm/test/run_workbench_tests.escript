@@ -10,13 +10,17 @@ main([]) ->
     try
         ok = file:change_mode(Tmp, 8#700),
         true = code:add_patha(Tmp),
-        Source = [filename:join(App,"src/erm_work.erl") | filelib:wildcard(filename:join(App,"src/erm_work_*.erl"))],
-        Tests = filelib:wildcard(filename:join(App,"test/erm_work*_tests.erl")),
-        Graph = filename:join(filename:dirname(App),"ecai/src/ecai_code_graph.erl"),
+        Files = fun(Pattern) -> filelib:wildcard(filename:join(App, Pattern)) end,
+        Source = [filename:join(App,"src/erm_work.erl")] ++ Files("src/erm_work_*.erl")
+                 ++ Files("src/erm_codex_*.erl"),
+        Tests = Files("test/erm_work*_tests.erl") ++ Files("test/erm_codex*_tests.erl"),
+        Ecai = [filename:join([filename:dirname(App),"ecai","src",M ++ ".erl"]) ||
+                 M <- ["ecai_code_graph","ecai_semantic_merge","ecai_merge_forms",
+                       "ecai_merge_structured","ecai_merge_clauses"]],
         Compile = fun(File) ->
             {ok, Module} = compile:noenv_file(File,[report,warnings_as_errors,{d,'TEST'},{outdir,Tmp}]),
             Module
         end,
-        lists:foreach(Compile, [Graph|Source]),
+        lists:foreach(Compile, Ecai ++ Source),
         ok = eunit:test(lists:map(Compile, Tests), [verbose])
     after file:del_dir_r(Tmp) end.

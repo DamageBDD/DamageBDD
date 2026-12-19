@@ -1,9 +1,15 @@
-%% Native view of the local Workbench ledger. The desktop can request status,
-%% recall and explicit worktree creation. It never executes model suggestions.
+%% Native Workbench and ChatGPT session handoff. Scans never take the
+%% foreground job slot. Approval, integration and deployment remain explicit.
 -module(erm_workbench).
 -behaviour(gen_server).
 -export([show/0, start_link/0, close/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+
+-ifdef(ERM_WORKBENCH_UI_ISOLATED).
+-define(SCAN_MS, 250).
+-else.
+-define(SCAN_MS, erm_work_watch:interval()).
+-endif.
 
 show() ->
     case whereis(?MODULE) of
@@ -38,7 +44,11 @@ init([]) ->
         W = build(Repo),
         reveal(),
         S = #{window => W, monitor => Monitor, job => idle, rows => [], repos => [],
-              path => undefined, command => <<>>, extra => <<>>, selected => undefined},
+              watching => true, target => undefined, cursor => #{}, poll => idle,
+              pending => false, view => {make_ref(), status},
+              path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
+              selected => undefined, chats => #{}},
+        erlang:send_after(?SCAN_MS, self(), poll_downloads),
         {ok, submit(repos, ["repos"], S)}
     catch _:_ ->
         cleanup(),
@@ -57,7 +67,7 @@ handle_info({gtkgs, wb_repo, change, _, _}, #{job := idle} = S) ->
     message("Select a saved checkout or choose Trust & open."),
     set(wb_recent, {selected_index, -1}),
     set(wb_forget, {enable, saved(input(wb_repo), S)}),
-    {noreply, clear(S#{selected := undefined})};
+    {noreply, clear(bind(undefined, S#{selected := undefined}))};
 handle_info({gtkgs, wb_recent, select, _, [I | _]}, #{job := idle, repos := Repos} = S)
         when is_integer(I), I >= 0, I < length(Repos) ->
     #{<<"path">> := Path} = lists:nth(I + 1, Repos),
@@ -72,6 +82,23 @@ handle_info({gtkgs, wb_query, keypress, _, ['Return' | _]}, S) ->
 handle_info({gtkgs, wb_refresh, click, _, _}, S) -> {noreply, request(status, S)};
 handle_info({gtkgs, wb_find, click, _, _}, S) -> {noreply, request(find, S)};
 handle_info({gtkgs, wb_new, click, _, _}, S) -> {noreply, request(new, S)};
+handle_info({gtkgs, wb_session, click, _, _}, S) -> {noreply, request(session, S)};
+handle_info({gtkgs, wb_codex, click, _, _}, S) -> {noreply, open_codex(S)};
+handle_info({gtkgs, wb_watch, click, _, _}, #{watching := On} = S) ->
+    set(wb_watch, {label, case On of true -> "Resume updates"; false -> "Pause updates" end}),
+    %% Only pause display updates. The next tick
+    %% must reconcile an item that completed while the view was paused.
+    S1 = S#{watching := not On, pending := true},
+    watch_note(S1, <<"Watching downloads">>),
+    {noreply, S1};
+handle_info(poll_downloads, S) ->
+    erlang:send_after(?SCAN_MS, self(), poll_downloads),
+    {noreply, poll(S)};
+handle_info({poll_done, Pid, Result}, #{poll := {Pid, Ref, Repo, View}} = S) ->
+    demonitor(Ref, [flush]),
+    {noreply, polled(Repo, View, Result, S#{poll := idle})};
+handle_info({'DOWN', Ref, process, _, _}, #{poll := {_, Ref, Repo, _}} = S) ->
+    {noreply, polled(Repo, undefined, failed, S#{poll := idle})};
 handle_info({gtkgs, wb_rows, select, _, [I | _]}, #{rows := Rows} = S)
         when is_integer(I), I >= 0, I < length(Rows) ->
     {noreply, select(lists:nth(I + 1, Rows), S)};
@@ -84,6 +111,18 @@ handle_info({gtkgs, wb_copy, click, _, _}, #{path := Path} = S) when is_binary(P
 handle_info({gtkgs, wb_copy_extra, click, _, _}, #{extra := Extra} = S) when Extra =/= <<>> ->
     case gtkgs:config(wb_window, {clipboard_text, Extra}) of
         ok -> message("Path copied.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+handle_info({gtkgs, wb_copy_prompt, click, _, _}, #{prompt := {Token, Base}} = S) ->
+    %% Both fields come from the active ledger item, never from a downloaded patch.
+    Text = <<"Read REQUEST.md and ERM-WORKITEM.json in the attached snapshot. "
+             "Implement the request within the exported scope. Return only the patch "
+             "as an attachment named erm-", Token/binary, ".patch. Use a plain Git diff "
+             "with these two exact headers once before the first diff --git line.\n\n"
+             "X-ERM-Export: ", Token/binary, "\nX-ERM-Base: ", Base/binary, "\n">>,
+    case gtkgs:config(wb_window, {clipboard_text, Text}) of
+        ok -> message("Prompt copied. Attach the matching archive in ChatGPT.");
         _ -> message("Clipboard unavailable.")
     end,
     {noreply, S};
@@ -116,16 +155,52 @@ reveal() ->
     set(wb_window, {show, true}),
     set(case input(wb_repo) of <<>> -> wb_repo; _ -> wb_query end, {setfocus, true}).
 
+%% A browser-delivered candidate must never be adopted by a Codex thread.
+%% The session backend separately rechecks the ledger on open and send.
+codex_item(#{<<"state">> := <<"exported">>, <<"token">> := Token}) -> is_binary(Token);
+codex_item(#{<<"state">> := State, <<"token">> := Token, <<"codex_token">> := Token}) ->
+    is_binary(Token) andalso lists:member(State, [<<"verification_queued">>, <<"auto_verifying">>,
+                                                 <<"review">>, <<"checked">>, <<"verified">>]);
+codex_item(_) -> false.
+
+open_codex(#{job := idle, target := Repo, selected := Id, rows := Rows, chats := Chats} = S)
+        when is_binary(Repo), is_binary(Id) ->
+    Match = [Token || Row = #{<<"id">> := K, <<"token">> := Token} <- Rows,
+                      K =:= Id, codex_item(Row)],
+    case {input(wb_repo), saved(Repo, S), Match} of
+        {Repo, true, [Token]} ->
+            Key = {Repo, Id, Token},
+            Live = maps:filter(fun(_, P) -> is_process_alive(P) end, Chats),
+            case maps:find(Key, Live) of
+                {ok, P} -> gen_server:cast(P, show), S#{chats := Live};
+                error ->
+                    Owner = self(),
+                    controls(false),
+                    set(wb_forget, {enable, false}),
+                    message("Opening ERM Chat…"),
+                    {Pid, Ref} = spawn_monitor(fun() ->
+                        Result = try erm_chat:open_codex(Repo, Id)
+                                 catch _:_ -> {error, chat_unavailable} end,
+                        Owner ! {work_done, self(), Result}
+                    end),
+                    S#{job := {Pid, Ref, {chat, Key}}, chats := Live}
+            end;
+        _ -> message("Refresh and select a current snapshot."), S
+    end;
+open_codex(S) -> S.
+
 request(_, #{job := Job} = S) when Job =/= idle -> S;
 request(Kind, S) ->
     Repo = input(wb_repo),
     Query = string:trim(input(wb_query)),
     Scope = string:trim(input(wb_scope)),
     case {filename:pathtype(Repo), Kind, Query, Scope} of
-        {absolute, trust, _, _} -> submit(trust, ["trust", Repo], S);
-        {absolute, forget, _, _} -> submit(forget, ["forget", Repo], S);
-        {absolute, new, <<>>, _} -> message("Describe the new work first."), S;
-        {absolute, new, _, <<>>} -> message("Set the source scope first."), S;
+        {absolute, trust, _, _} -> submit(trust, ["trust", Repo], bind(undefined, S));
+        {absolute, forget, _, _} -> submit(forget, ["forget", Repo], bind(undefined, S));
+        {absolute, K, <<>>, _} when K =:= new; K =:= session ->
+            message("Describe the new work first."), S;
+        {absolute, K, _, <<>>} when K =:= new; K =:= session ->
+            message("Set the source scope first."), S;
         {absolute, find, <<>>, _} -> request(status, S);
         {absolute, _, <<"-", _/binary>>, _} when Kind =/= status ->
             message("Start the description with a word."), S;
@@ -133,24 +208,97 @@ request(Kind, S) ->
             Args = case Kind of
                 status -> ["status"];
                 find -> ["find", Query];
-                new -> ["new", Query, "--scope", Scope]
+                new -> ["new", Query, "--scope", Scope];
+                session -> ["session", Query, "--scope", Scope]
             end,
             case saved(Repo, S) of
-                true -> submit(Kind, ["--repo", Repo | Args], S);
+                true ->
+                    View = case Kind of find -> {find, Query}; _ -> status end,
+                    submit(Kind, ["--repo", Repo | Args], (bind(Repo, S))#{view := {make_ref(), View}});
                 false ->
                     message("Inspect this checkout, then choose Trust & open."),
-                    clear(S)
+                    clear(bind(undefined, S))
             end;
-        _ -> message("Enter the absolute path of a trusted Git checkout."), clear(S)
+        _ -> message("Enter the absolute path of a trusted Git checkout."), clear(bind(undefined, S))
     end.
 
 saved(Path, S) ->
     lists:any(fun(#{<<"path">> := P}) -> P =:= Path end, maps:get(repos, S)).
 
+%% Only an explicitly opened, saved checkout is a target. A scan cannot
+%% redirect a reply based on the selected row, current query or active window.
+bind(Repo, #{target := Repo} = S) -> S;
+bind(Repo, S) ->
+    New = S#{target := Repo, cursor := #{}, pending := false},
+    watch_note(New, <<"Watching downloads">>),
+    New.
+
+watch_note(S, Text) ->
+    Note = case S of
+        #{watching := false, poll := idle} -> "Updates paused. Verification continues.";
+        #{watching := false} -> "Updates paused. Verification continues.";
+        #{target := undefined} -> "Open a trusted checkout to match downloads";
+        _ -> erm_work_info:display(line(Text), 160)
+    end,
+    set(wb_watch_note, {label, Note}).
+
+poll(#{job := idle, poll := idle, target := Repo, cursor := Cursor, watching := true,
+       pending := Pending, view := {_, Mode} = View} = S) when is_binary(Repo) ->
+    case input(wb_repo) =:= Repo andalso saved(Repo, S) of
+        false -> bind(undefined, S);
+        true ->
+            Owner = self(),
+            {Pid, Ref} = spawn_monitor(fun() ->
+                process_flag(sensitive, true),
+                Result = try
+                    {Summary, Next} = erm_work_auto:observe(Repo, Cursor),
+                    Refresh = Pending orelse maps:get(<<"changed">>, Summary, false),
+                    Reply = case {Refresh, Mode} of
+                        {false, _} -> unchanged;
+                        {true, {find, Q}} -> run(["--repo", Repo, "find", Q]);
+                        {true, status} -> run(["--repo", Repo, "status"])
+                    end,
+                    {Summary, Next, Reply}
+                catch throw:{work_error, Why} -> {error, iolist_to_binary(Why)};
+                      _:_ -> failed
+                end,
+                Owner ! {poll_done, self(), Result}
+            end),
+            S#{poll := {Pid, Ref, Repo, View}}
+    end;
+poll(S) -> S.
+
+polled(Repo, _, _, #{target := Other} = S) when Repo =/= Other -> S;
+polled(_, _, _, #{watching := false} = S) ->
+    watch_note(S, <<>>), S#{pending := true};
+polled(_, _, failed, S) ->
+    watch_note(S, <<"Updates unavailable. Retrying automatically.">>), S#{pending := true};
+polled(_, _, {error, Why}, S) ->
+    watch_note(S, Why), S;
+polled(Repo, View, {Summary, Next, Reply}, S = #{job := Job, view := Current}) ->
+    S1 = S#{cursor := Next},
+    watch_note(S1, maps:get(<<"message">>, Summary, <<"Watching downloads">>)),
+    case Reply of
+        unchanged -> S1;
+        _ when Job =/= idle; View =/= Current -> S1#{pending := true};
+        {error, Reason} -> watch_note(S1, Reason), S1#{pending := true};
+        _ ->
+            case input(wb_repo) =:= Repo of
+                true ->
+                    Kind = case View of {_, {find, _}} -> find; {_, status} -> status end,
+                    render(Kind, Reply, S1#{pending := false});
+                false -> bind(undefined, S1)
+            end
+    end.
+
 submit(Kind, Args, S) ->
     controls(false),
     set(wb_forget, {enable, false}),
-    message(case Kind of new -> "Creating a worktree…"; _ -> "Loading work…" end),
+    message(case Kind of
+        new -> "Creating a worktree…";
+        session -> "Preparing a ChatGPT snapshot…";
+        _ -> "Loading work…"
+    end),
     Owner = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
         process_flag(sensitive, true),
@@ -166,6 +314,11 @@ run(Args) ->
         {error, Reason} -> {error, line(Reason)}
     end.
 
+render({chat, Key}, {ok, Pid}, #{chats := Chats} = S) when is_pid(Pid) ->
+    message("Opened in ERM Chat. Review the request before sending."),
+    S#{chats := Chats#{Key => Pid}};
+render({chat, _}, _, S) ->
+    message("Could not open ERM Chat. Check the desktop and GTKGS installation."), S;
 render(_, {error, Text}, S) ->
     set(wb_forget, {enable, saved(input(wb_repo), S)}),
     message(Text), S;
@@ -187,6 +340,10 @@ render(Kind, #{<<"repos">> := Repos} = Data, S) ->
         {_, _, false} -> message("Inspect this checkout, then choose Trust & open."), S1;
         _ -> request(status, S1)
     end;
+render(session, #{<<"archive">> := Archive} = Item, S) when is_binary(Archive) ->
+    set(wb_query, {text, <<>>}),
+    message("Snapshot ready. Open ERM Chat or attach the archive to ChatGPT."),
+    rows([Item#{<<"detail">> => Archive}], S);
 render(new, #{<<"title">> := Title, <<"path">> := _} = Item, S) when is_binary(Title) ->
     set(wb_query, {text, <<>>}),
     message("Worktree created. Refresh to show all work."),
@@ -253,17 +410,23 @@ rows(Rows, S) ->
             set(wb_rows, [{items, []}, {selected_index, -1}]),
             set(wb_detail, {label, "Select a work item to see its scope and worktree."}),
             set(wb_copy, {enable, false}),
+            set(wb_copy_prompt, {show, false}),
+            set(wb_codex, {show, false}),
             set(wb_copy_extra, {show, false}),
             set(wb_copy_command, {enable, false}),
             set(wb_hint, {label, "Select a work item for guidance."}),
             set(wb_command, {label, <<>>}),
-            S1#{path := undefined, command := <<>>, extra := <<>>};
+            S1#{path := undefined, command := <<>>, extra := <<>>, prompt := undefined};
         [_ | _] ->
             I = index_of(maps:get(selected, S1), [maps:get(<<"id">>, R) || R <- Rows], 0),
             set(wb_rows, [{items, Labels}, {selected_index, I}]),
             select(lists:nth(I + 1, Rows), S1)
     end.
 
+row_label(#{<<"title">> := T, <<"state">> := <<"verification_queued">>}) ->
+    <<(line(T))/binary, "  ·  Queued for verification"/utf8>>;
+row_label(#{<<"title">> := T, <<"state">> := <<"auto_verifying">>}) ->
+    <<(line(T))/binary, "  ·  Verifying"/utf8>>;
 row_label(#{<<"title">> := Title, <<"state">> := State}) when is_binary(Title), is_binary(State) ->
     Label = binary:replace(line(State), <<"_">>, <<" ">>, [global]),
     <<(line(Title))/binary, "  ·  "/utf8, Label/binary>>;
@@ -285,19 +448,37 @@ select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path
         _ -> "Copy location"
     end,
     set(wb_copy_extra, [{label, ExtraLabel}, {show, Extra =/= <<>> andalso Extra =/= Path}]),
+    Prompt = prompt_identity(Row, filename:extension(Extra)),
+    set(wb_copy_prompt, {show, Prompt =/= undefined}),
+    set(wb_codex, {show, codex_item(Row)}),
     set(wb_hint, {label, Detail}),
     set(wb_command, {label, line(Cmd)}),
     set(wb_copy_command, {enable, Cmd =/= <<>>}),
-    S#{path := Path, selected := maps:get(<<"id">>, Row), command := Cmd, extra := Extra};
+    S#{path := Path, selected := maps:get(<<"id">>, Row), command := Cmd, extra := Extra,
+       prompt := Prompt};
 select(_, S) ->
     set(wb_detail, {label, "No worktree recorded."}),
     set(wb_copy, {enable, false}),
-    S#{path := undefined}.
+    set(wb_copy_prompt, {show, false}),
+    set(wb_codex, {show, false}),
+    S#{path := undefined, prompt := undefined}.
 
-line(B) -> re:replace(B, <<"[\\x00-\\x1f\\x7f]">>, <<" "/utf8>>, [global, {return, binary}]).
+prompt_identity(#{<<"state">> := <<"exported">>, <<"token">> := Token, <<"base">> := Base},
+                <<".gz">>) when is_binary(Token), is_binary(Base) ->
+    case re:run(Token, <<"^[0-9a-f]{32}\\z">>, [{capture,none}]) =:= match andalso
+         re:run(Base, <<"^[0-9a-f]{40}(?:[0-9a-f]{24})?\\z">>, [{capture,none}]) =:= match of
+        true -> {Token, Base};
+        false -> undefined
+    end;
+prompt_identity(_, _) -> undefined.
+
+line(B) when is_binary(B) ->
+    re:replace(B, <<"[\\x00-\\x1f\\x7f]">>, <<" "/utf8>>, [global, {return, binary}]);
+line(_) -> <<>>.
 
 controls(On) ->
-    [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_scope, wb_new, wb_find]].
+    [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query,
+                                  wb_scope, wb_new, wb_session, wb_find, wb_codex]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) -> set(wb_note, {label, unicode:characters_to_binary(T)}).
 set(N, Options) -> ok = gtkgs:config(N, Options).
@@ -320,14 +501,24 @@ build(Repo) ->
     button(RepoRow, wb_forget, "Forget", [{enable, false}, {tooltip, "Remove the saved path and preserve all work"}]),
     Search = row(Root),
     entry(Search, wb_query, "Describe your work. Press Enter to find it.", []),
-    button(Search, wb_find, "Find", [{class, "wb_primary"}]),
+    button(Search, wb_find, "Find", []),
     widget(label, undefined, Search, [{label, "Scope"}]),
     entry(Search, wb_scope, "New work scope", [{text, "apps/erm"}, {hexpand, false}, {width_chars, 12}]),
-    button(Search, wb_new, "Create worktree", [{tooltip, "Create a branch and worktree for this description"}]),
+    Actions = row(Root),
+    button(Actions, wb_session, "New ChatGPT session", [{class, "wb_primary"},
+        {tooltip, "Prepare a private snapshot for Codex or ChatGPT. No files are sent."}]),
+    button(Actions, wb_new, "Create worktree", [{tooltip, "Create a local branch and worktree"}]),
+    label(Actions, wb_watch_note, "Open a trusted checkout to match downloads", "wb_note"),
+    button(Actions, wb_watch, "Pause updates", [
+        {tooltip, "Pause new scans in this window. A running check can finish."}]),
     label(Root, undefined, "Work items", "wb_section"),
     widget(listbox, wb_rows, Root, [{items, []}, {expand, true}, {min_height, 120}, {accessible_label, "Work items"}]),
     Details = row(Root),
     label(Details, wb_detail, "Select a work item to see its scope and worktree.", "wb_path"),
+    button(Details, wb_codex, "Open in ERM Chat", [{show, false}, {class, "wb_primary"},
+        {tooltip, "View the Codex thread for this work item. Sending a request is a separate action."}]),
+    button(Details, wb_copy_prompt, "Copy ChatGPT prompt", [{show, false},
+        {tooltip, "Copy instructions that identify this snapshot and its expected reply"}]),
     button(Details, wb_copy, "Copy path", [{enable, false}]),
     Next = row(Root),
     label(Next, undefined, "Next step", "wb_section"),

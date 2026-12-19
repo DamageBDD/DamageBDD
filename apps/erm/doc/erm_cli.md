@@ -20,6 +20,12 @@ gate skipped startup. `erm APP` does not start or restart the service, and
 reports a useful error when it is absent. For a fresh installation the normal
 graphical autostart hook already starts the service.
 
+The [verification worker](erm_work_node.md) starts inside the desktop node
+for available, trusted checkouts. Upgrading from v3 requires draining any
+old standalone worker before installing the new release. See
+[Migrate existing tasks](erm_workbench.md#migrate-existing-tasks).
+Updating the optional per-user CLI alone leaves the node unchanged.
+
 | Command | Effect |
 | --- | --- |
 | `erm apps` | List the packaged app catalog, even with the service stopped |
@@ -27,6 +33,14 @@ graphical autostart hook already starts the service.
 | `erm lens` / `erm open lens` | Reveal or launch the Lens feed |
 | `erm workbench` | Open the native [Workbench](erm_workbench.md) dashboard |
 | `erm work trust` / `erm work repos` | Remember this checkout root or list saved repositories |
+| `erm work session "task" --app damage` | Export a private snapshot for one ChatGPT conversation |
+| `erm work codex ITEM` | Send the exported request to [Codex in ERM Chat](erm_codex.md) |
+| `erm work codex ITEM --history` | Show local Codex history without making a model request |
+| `erm work watch` | Observe verification on the running ERM node. Ctrl+C disconnects the observer. |
+| `erm work watch --once` | Read one live snapshot. Both watch modes report an offline worker and leave the queue unchanged. |
+| `erm work worker start` / `status` / `stop` | Enable automatic processing, inspect the worker, or drain and disable it for this repository. |
+| `erm work scan` | Match downloaded replies and queue them once. |
+| `erm work review ITEM --preview` | Review the semantic merge against current main |
 | `erm work hint "task title"` | Show the next step and a command for a specific work item |
 | `erm work --help` | Manage work in a trusted checkout through the native Erlang CLI |
 | `erm chat` | Open ECAI conversations |
