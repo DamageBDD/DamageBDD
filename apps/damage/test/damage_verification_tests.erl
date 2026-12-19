@@ -85,13 +85,14 @@ authorization_and_origin_test() ->
          <<"https://example.test/path">>,<<"null">>]).
 
 formatter_emits_only_line_and_status_test() ->
-    C=#{phase=>execute,sink=>self(),job_id=><<"job">>},
+    Id=make_ref(),
+    C=#{phase=>execute,sink=>self(),job_id=>Id},
     ok=verification_formatter:format(C,step,{<<"When">>,8,<<"secret body">>,
         [<<"secret arg">>],#{password=><<"secret">>},success}),
-    receive M->?assertEqual({verification_progress,<<"job">>,#{line=>8,state=>passed}},M)
+    receive {verification_progress,Id,Event}->?assertEqual(#{line=>8,state=>passed},Event)
     after 1000->?assert(false) end,
     ok=verification_formatter:format(C#{phase=>preview},step,{<<"When">>,8,<<>>,[],#{},success}),
-    receive {verification_progress,_,_}->?assert(false) after 10->ok end.
+    receive {verification_progress,Id,_}->?assert(false) after 10->ok end.
 
 synthetic_session_rehearsal_test() ->
     R=damage_verification_checks:session_revocation(),
@@ -114,15 +115,19 @@ real_parser_and_registered_signatures_test() ->
     %% never substitute a regex parser or make unknown steps succeed.
     Paths=filelib:wildcard(filename:join([code:priv_dir(damage),"features","verification","*.feature"])),
     ?assert(length(Paths)>=3),
-    {steps_verification,Beam,_}=code:get_object_code(steps_verification),
-    {ok,{steps_verification,[{abstract_code,{raw_abstract_v1,Forms}}]}}=beam_lib:chunks(Beam,[abstract_code]),
-    Steps=damage_bdd_catalog:from_forms(<<"steps_verification">>,<<"test-md5">>,Forms),
+    Steps=lists:flatmap(fun verification_steps/1,[steps_verification,steps_fail2ban_sshd]),
     Cat=#{revision=><<"test">>,steps=>Steps},
     lists:foreach(fun(Path)->
         {ok,Source}=file:read_file(Path),
         ?assertMatch({ok,_},damage_verification_catalog:parse(<<"fixture">>,Source)),
         ?assertMatch(#{valid:=true},damage_bdd_validator:validate(Source,Cat))
     end,Paths).
+
+verification_steps(Module) ->
+    {Module,Beam,_}=code:get_object_code(Module),
+    {ok,{Module,Md5}}=beam_lib:md5(Beam),
+    {ok,{Module,[{abstract_code,{raw_abstract_v1,Forms}}]}}=beam_lib:chunks(Beam,[abstract_code]),
+    damage_bdd_catalog:from_forms(atom_to_binary(Module,utf8),Md5,Forms).
 
 owner_isolation_and_repeated_approval_test() ->
     Owner= <<"account-a">>, Other= <<"account-b">>, Now=erlang:monotonic_time(millisecond),
