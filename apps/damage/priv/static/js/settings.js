@@ -68,19 +68,6 @@ import {initEvaluationAccountSettings} from "/static/js/evaluation-account-setti
     return date.toLocaleString();
   }
 
-  function formatAtomic(entry) {
-    if (!entry || entry.available !== true) return 'Unavailable';
-    if (entry.amount_sat != null) return `${entry.amount_sat} sat`;
-    const raw = String(entry.amount ?? '0');
-    if (!/^\d+$/.test(raw)) return raw;
-    const decimals = Math.max(0, Number(entry.decimals || 0));
-    if (decimals === 0) return `${raw} ${entry.symbol || ''}`.trim();
-    const padded = raw.padStart(decimals + 1, '0');
-    const whole = padded.slice(0, -decimals);
-    const fraction = padded.slice(-decimals).replace(/0+$/, '').slice(0, 8);
-    return `${fraction ? `${whole}.${fraction}` : whole} ${entry.symbol || ''}`.trim();
-  }
-
   function renderSession() {
     const s = session();
     const address = s?.address || window.TokenManager?.getAddress?.() || null;
@@ -131,39 +118,15 @@ import {initEvaluationAccountSettings} from "/static/js/evaluation-account-setti
     }
   }
 
-  async function loadWallet() {
-    const badge = $('account-wallet-status');
-    badge.textContent = 'Loading…';
-    delete badge.dataset.tone;
-    try {
-      const data = await api('/accounts/wallet');
-      const balances = data?.balances || {};
-      $('account-balance-damage').textContent = formatAtomic(balances.damage);
-      $('account-balance-ae').textContent = formatAtomic(balances.ae);
-      $('account-balance-sats').textContent = formatAtomic(balances.lightning);
-      $('account-nwc-count').textContent = String(balances.lightning?.session_count ?? 0);
-      badge.textContent = data?.status === 'ok' ? 'current' : 'partial';
-      badge.dataset.tone = data?.status === 'ok' ? 'success' : 'warning';
-    } catch (error) {
-      badge.textContent = 'unavailable';
-      badge.dataset.tone = 'warning';
-      $('account-balance-damage').textContent = '—';
-      $('account-balance-ae').textContent = '—';
-      $('account-balance-sats').textContent = '—';
-      $('account-nwc-count').textContent = '—';
-      throw error;
-    }
-  }
-
   const evaluationSettings = initEvaluationAccountSettings({api,
     getToken: () => window.TokenManager?.getToken?.(), session});
 
-  async function refreshAccount() {
+  async function refreshAccount({force = false} = {}) {
     void evaluationSettings.refresh();
     renderSession();
     setStatus(accountStatus, 'Refreshing account…');
     try {
-      await loadWallet();
+      if (force) void window.updateDashboardBalances?.({force: true});
       if (window.TokenManager?.can?.('account_context')) {
         await Promise.allSettled([loadDomains(), loadWebhooks()]);
       } else {
@@ -388,14 +351,13 @@ import {initEvaluationAccountSettings} from "/static/js/evaluation-account-setti
     setStatus(accountStatus, 'Refreshing browser session…');
     try {
       await window.TokenManager?.refreshSession?.();
-      await refreshAccount();
     } catch (error) {
       setStatus(accountStatus, error.message, 'error');
     }
   }
 
   function bindAccountUi() {
-    $('account-settings-refresh')?.addEventListener('click', refreshAccount);
+    $('account-settings-refresh')?.addEventListener('click', () => refreshAccount({force: true}));
     $('account-session-refresh')?.addEventListener('click', refreshSession);
     $('account-copy-address')?.addEventListener('click', (event) => copyText(window.TokenManager?.getAddress?.(), event.currentTarget));
     $('account-password-recovery')?.addEventListener('click', requestPasswordRecovery);

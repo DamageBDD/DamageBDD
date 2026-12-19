@@ -7,9 +7,8 @@ const state = {
   lastReceipt: null,
   paymentReview: null,
   withdrawalReview: null,
-  summaryPromise: null,
-  damageRequest: null,
-  activityPromise: null
+  reads: new Map(),
+  readsBlocked: false
 };
 
 function byId(id) {
@@ -32,15 +31,15 @@ function escapeHtml(value) {
 
 function valueOfAmount(value) {
   if (value === null || value === undefined || value === "") return null;
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "number" && !Number.isSafeInteger(value)) return null;
   if (typeof value === "object") {
     for (const key of ["msat", "millisatoshis", "amount_msat", "amount", "value"]) {
       if (value[key] !== undefined) return valueOfAmount(value[key]);
     }
     return null;
   }
-  const parsed = Number(String(value).replace(/msat$/i, "").trim());
-  return Number.isFinite(parsed) ? parsed : null;
+  const digits = String(value).replace(/msat$/i, "");
+  return /^\d{1,22}$/.test(digits) ? digits : null;
 }
 
 export function formatSats(value, { unknown = "Unknown" } = {}) {
@@ -52,12 +51,16 @@ export function formatSats(value, { unknown = "Unknown" } = {}) {
 
 export function formatMsatAsSats(value, options = {}) {
   const msat = valueOfAmount(value);
-  return msat === null ? (options.unknown || "Unknown") : formatSats(msat / 1000, options);
+  return msat === null ? (options.unknown || "Unknown") : `${formatUnits(msat, 3)} sats`;
 }
 
 // The wallet API returns raw AEX-9 units as a string to preserve every digit.
 export function formatDamage(raw, decimals) {
   if (decimals !== 8 || typeof raw !== "string" || !/^\d+$/.test(raw)) return null;
+  return formatUnits(raw, decimals);
+}
+
+function formatUnits(raw, decimals) {
   const digits = raw.padStart(decimals + 1, "0");
   const whole = BigInt(digits.slice(0, -decimals)).toLocaleString("en-US");
   const fraction = digits.slice(-decimals).replace(/0+$/, "");
@@ -102,6 +105,7 @@ async function fetchJson(path, options = {}) {
   const response = await fetch(path, {
     method: options.method || "GET",
     credentials: "same-origin",
+    ...(options.signal ? { signal: options.signal, cache: "no-store", redirect: "error" } : {}),
     headers: {
       accept: "application/json",
       ...(options.body ? { "content-type": "application/json" } : {}),
@@ -223,6 +227,7 @@ function renderSummary(summary) {
   if (observedEl) {
     observedEl.textContent = observed ? timestamp(observed) : "Unknown";
     if (observed) observedEl.dateTime = observed;
+    else observedEl.removeAttribute("datetime");
   }
 
   const node = summary.node || {};
@@ -234,12 +239,14 @@ function renderSummary(summary) {
   const onchain = summary.balances?.onchain || {};
   const lightning = summary.balances?.lightning || {};
   text("node-wallet-onchain-spendable", onchain.source_available ? formatSats(onchain.confirmed_spendable_sats) : "Unknown");
-  const pendingParts = [onchain.reserved_sats, onchain.unconfirmed_sats, onchain.immature_sats]
-    .map(Number)
-    .filter(Number.isFinite);
-  text("node-wallet-onchain-pending", onchain.source_available ? formatSats(pendingParts.reduce((sum, value) => sum + value, 0)) : "Unknown");
-  text("node-wallet-lightning-spendable", lightning.source_available ? formatSats(lightning.spendable_sats) : "Unknown");
-  text("node-wallet-lightning-receivable", lightning.source_available ? formatSats(lightning.receivable_sats) : "Unknown");
+  const pendingParts = [onchain.reserved_sats, onchain.unconfirmed_sats, onchain.immature_sats];
+  const pendingKnown = onchain.source_available && pendingParts.every(n => Number.isSafeInteger(n) && n >= 0);
+  text("node-wallet-onchain-pending", pendingKnown ? formatSats(pendingParts.reduce((sum, value) => sum + value, 0)) : "Unknown");
+  for (const key of ["spendable", "receivable"]) {
+    const msat = lightning[`${key}_msat`];
+    const amount = msat === undefined ? formatSats(lightning[`${key}_sats`]) : formatMsatAsSats(msat);
+    text(`node-wallet-lightning-${key}`, lightning.source_available ? amount : "Unknown");
+  }
   text("node-wallet-lightning-spendable-note", lightning.spendable_complete ? "Estimated sum across connected, normal channels" : "Partial or unavailable channel estimate");
   text("node-wallet-lightning-receivable-note", lightning.receivable_complete ? "Estimated sum across connected, normal channels" : "Partial or unavailable channel estimate");
 
@@ -313,52 +320,75 @@ function renderNodeDamage(label, snapshot = null) {
   time.textContent = observed ? timestamp(observed) : "";
 }
 
-async function loadNodeDamage() {
-  if (state.damageRequest || !byId("node-wallet-damage-value")) return;
-  const request = fetchJson(`${API_BASE}/damage`);
-  state.damageRequest = request;
-  const button = byId("node-wallet-damage-refresh");
-  button.disabled = true;
-  renderNodeDamage("Loading…");
-  try {
-    const snapshot = await request;
-    if (state.damageRequest === request) renderNodeDamage("Unavailable", snapshot);
-  } catch (error) {
-    if (state.damageRequest === request) renderNodeDamage("Unavailable", error.data);
-  } finally {
-    if (state.damageRequest === request) {
-      state.damageRequest = null;
-      button.disabled = false;
-    }
-  }
-}
-
-function refreshWallet() {
-  loadNodeDamage();
-  loadSummary().catch(() => {});
-}
-
-async function loadSummary({ force = false } = {}) {
-  if (state.summaryPromise) return state.summaryPromise;
-  const button = byId("node-wallet-refresh");
-  setBusy(button, true, "Refreshing…");
-  state.summaryPromise = fetchJson(`${API_BASE}/summary`)
-    .then((summary) => {
-      renderSummary(summary);
-      return summary;
+// Only idempotent GETs use this path. Ordinary refreshes join the current read.
+// A post-operation refresh supersedes a read started before the operation.
+function walletRead(path, buttonId, force, render, fail) {
+  if (state.readsBlocked) return Promise.resolve();
+  const pending = state.reads.get(buttonId);
+  if (pending && !force) return pending.promise;
+  const button = byId(buttonId);
+  if (pending) pending.controller.abort();
+  else setBusy(button, true, "Refreshing…");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  const request = { controller };
+  state.reads.set(buttonId, request);
+  const current = () => state.reads.get(buttonId) === request;
+  request.promise = fetchJson(`${API_BASE}/${path}`, {signal: controller.signal})
+    .then(data => {
+      if (current()) render(data);
     })
-    .catch((error) => {
-      // A failed refresh invalidates capabilities; old numbers must not look current.
-      renderSummary({wallet_state: "unavailable", status_label: "Refresh failed", sources: {},
-        balances: {}, capabilities: {}, observed_at: null});
-      renderFatal(error, "node wallet");
-      throw error;
+    .catch(error => {
+      if (!current()) return;
+      if (error.status === 401 || error.status === 403) {
+        clearWalletReads();
+        setNotice("Check your node administrator session and refresh the wallet.", "bad");
+        return;
+      }
+      fail(controller.signal.aborted ? new Error("Read timed out. Refresh to retry.") : error);
     })
     .finally(() => {
-      state.summaryPromise = null;
-      setBusy(button, false);
+      clearTimeout(timer);
+      if (current()) {
+        state.reads.delete(buttonId);
+        setBusy(button, false);
+      }
     });
-  return state.summaryPromise;
+  return request.promise;
+}
+
+function clearWalletReads() {
+  for (const [id, read] of state.reads) {
+    read.controller.abort();
+    setBusy(byId(id), false);
+  }
+  state.reads.clear();
+  if (byId("node-wallet-damage-value")) renderNodeDamage("Unavailable");
+  renderSummary({wallet_state: "unavailable", status_label: "Unavailable"});
+  renderActivity({});
+  state.activity = null;
+}
+
+function loadNodeDamage() {
+  if (state.readsBlocked || !byId("node-wallet-damage-value")) return;
+  if (byId("node-wallet-damage-unit").hidden) renderNodeDamage("Loading…");
+  return walletRead("damage", "node-wallet-damage-refresh", false,
+    snapshot => renderNodeDamage("Unavailable", snapshot),
+    error => renderNodeDamage("Unavailable", error.status === 503 ? error.data : null));
+}
+
+function refreshWallet({ force = false } = {}) {
+  loadNodeDamage();
+  loadSummary({ force });
+}
+
+function loadSummary({ force = false } = {}) {
+  return walletRead("summary", "node-wallet-refresh", force, renderSummary, error => {
+    // A failed refresh invalidates capabilities; old numbers must not look current.
+    renderSummary({wallet_state: "unavailable", status_label: "Refresh failed", sources: {},
+      balances: {}, capabilities: {}, observed_at: null});
+    renderFatal(error, "node wallet");
+  });
 }
 
 function makeQr(mount, value) {
@@ -759,25 +789,10 @@ function renderActivity(activity) {
   renderSourceHealth();
 }
 
-async function loadActivity({ force = false } = {}) {
-  if (state.activityPromise && !force) return state.activityPromise;
+function loadActivity({ force = false } = {}) {
   const limit = Number(byId("node-wallet-activity-limit")?.value || 50);
-  const button = byId("node-wallet-refresh-activity");
-  setBusy(button, true, "Refreshing…");
-  state.activityPromise = fetchJson(`${API_BASE}/activity?limit=${encodeURIComponent(limit)}`)
-    .then((activity) => {
-      renderActivity(activity);
-      return activity;
-    })
-    .catch((error) => {
-      renderFatal(error, "wallet activity");
-      throw error;
-    })
-    .finally(() => {
-      state.activityPromise = null;
-      setBusy(button, false);
-    });
-  return state.activityPromise;
+  return walletRead(`activity?limit=${encodeURIComponent(limit)}`, "node-wallet-refresh-activity",
+    force, renderActivity, error => renderFatal(error, "wallet activity"));
 }
 
 function renderReceiptJson() {
@@ -823,7 +838,7 @@ function selectWalletTab(name, { focus = true } = {}) {
     if (active && focus) tab.focus();
   }
   for (const panel of panels) panel.hidden = panel.dataset.nodeWalletPanel !== name;
-  if (name === "activity" && !state.activity) loadActivity().catch(() => {});
+  if (name === "activity" && !state.activity) loadActivity();
   if (name === "inspect") {
     renderSourceHealth();
     renderReceiptJson();
@@ -859,12 +874,13 @@ function bindEvents() {
   byId("node-wallet-withdraw")?.addEventListener("click", sendWithdrawal);
   byId("node-wallet-payment-confirm")?.addEventListener("change", refreshConfirmationGates);
   byId("node-wallet-withdrawal-confirm")?.addEventListener("change", refreshConfirmationGates);
-  byId("node-wallet-refresh-activity")?.addEventListener("click", () => loadActivity({ force: true }).catch(() => {}));
+  byId("node-wallet-refresh-activity")?.addEventListener("click", () => loadActivity());
   byId("node-wallet-refresh-invoice-status")?.addEventListener("click", () => {
+    loadActivity({ force: true });
     selectWalletTab("activity", { focus: false });
-    loadActivity({ force: true }).catch(() => {});
+    loadSummary({ force: true });
   });
-  byId("node-wallet-activity-limit")?.addEventListener("change", () => loadActivity({ force: true }).catch(() => {}));
+  byId("node-wallet-activity-limit")?.addEventListener("change", () => loadActivity({ force: true }));
   byId("node-wallet-copy-inspection")?.addEventListener("click", (event) => copyText(json(inspectionBundle()), event.currentTarget));
 
   const paymentInputs = ["node-wallet-send-invoice", "node-wallet-send-amount", "node-wallet-maxfee", "node-wallet-retry-for", "node-wallet-maxdelay"];
@@ -903,21 +919,28 @@ function panelIsVisible() {
   return Boolean(panel && !panel.hidden);
 }
 
+function readsBlocked(detail) {
+  return (detail?.authenticated ?? window.TokenManager?.isAuthenticated?.()) === false ||
+    (detail?.mode ?? window.TokenManager?.getMode?.()) === "extension";
+}
+
 export function initNodeWallet() {
   if (typeof document === "undefined" || state.initialized) return false;
   const root = document.querySelector("[data-node-wallet-root]");
   if (!root) return false;
   state.initialized = true;
+  state.readsBlocked = readsBlocked();
   bindTabs();
   bindEvents();
   document.addEventListener("damage:wallet-tab", (event) => selectWalletTab(event.detail?.tab, {focus: false}));
-  document.addEventListener("damage:walletrefresh", refreshWallet);
+  document.addEventListener("damage:walletrefresh", () => refreshWallet({ force: true }));
   document.addEventListener("auth:changed", (event) => {
-    if (!byId("node-wallet-damage-value")) return;
-    state.damageRequest = null;
-    renderNodeDamage("Unavailable");
-    byId("node-wallet-damage-refresh").disabled = false;
-    if (event.detail?.authenticated !== false && panelIsVisible()) loadNodeDamage();
+    state.readsBlocked = readsBlocked(event.detail);
+    clearWalletReads();
+    if (!state.readsBlocked && panelIsVisible()) {
+      refreshWallet();
+      if (!byId("node-wallet-panel-activity")?.hidden) loadActivity();
+    }
   });
   selectWalletTab(window.__damageWalletTab || "overview", {focus: false});
   delete window.__damageWalletTab;

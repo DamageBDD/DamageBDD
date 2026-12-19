@@ -75,7 +75,7 @@ def run(out: Path, chromium: str) -> None:
         active(page, 'execution-tab')
         assert page.locator('.tabsbar, [data-tabs]').count() == 0
         assert page.locator('#dashboard-navigation [role="tab"]').count() == 0
-        assert page.locator('[data-dashboard-panel]').count() == 11
+        assert page.locator('[data-dashboard-panel]').count() == 12
         assert page.locator('#dashboard-sidebar').is_visible()
         assert page.locator('.dashboard-main').bounding_box()['x'] >= 216
         passed('native grouped sidebar replaces primary tabs and reserves desktop content space')
@@ -118,6 +118,10 @@ def run(out: Path, chromium: str) -> None:
         active(page, 'execution-tab')
         page.keyboard.press('Enter'); active(page, 'agents-tab')
         page.locator('#dashboard-link-ecai-jobs').focus(); page.keyboard.press('ArrowDown')
+        assert page.locator('#dashboard-link-my-exchange').evaluate('(e) => e === document.activeElement')
+        page.keyboard.press('ArrowDown')
+        assert page.locator('#dashboard-link-ecai-paper').evaluate('(e) => e === document.activeElement')
+        page.keyboard.press('ArrowDown')
         assert page.locator('#dashboard-link-settings').evaluate('(e) => e === document.activeElement')
         page.keyboard.press('Home')
         assert page.locator('#dashboard-link-verification').evaluate('(e) => e === document.activeElement')
@@ -172,7 +176,7 @@ def run(out: Path, chromium: str) -> None:
 
         page2 = load(context, '/admin#node-cln-admin-tab')
         active(page2, 'node-cln-admin-tab')
-        assert page2.locator('[data-dashboard-panel]').count() == 17
+        assert page2.locator('[data-dashboard-panel]').count() == 21
         assert page2.locator('#dashboard-link-node-channels').count() == 0
         assert page2.locator('#dashboard-navigation #dashboard-group-node').count() == 1
         assert page2.locator('#dashboard-link-node-settings').get_attribute('href') == '/dashboard/node/settings'
@@ -244,10 +248,13 @@ def run(out: Path, chromium: str) -> None:
         for width in [320, 390, 768, 900, 901, 1024, 1440]:
             page2.set_viewport_size({'width': width, 'height': 950})
             for id_ in ['execution-tab', 'activity-tab', 'analytics-tab', 'schedules-tab', 'settings-tab',
-                        'swap-options-tab', 'ecai-jobs-tab', 'node-context-tab', 'node-transactions-tab', 'node-wallet-admin-tab', 'node-cln-admin-tab', 'node-tax-reports-tab']:
+                        'wallet-tab', 'swap-options-tab', 'ecai-jobs-tab', 'node-context-tab', 'node-transactions-tab', 'node-wallet-admin-tab', 'node-cln-admin-tab', 'node-tax-reports-tab']:
                 page2.evaluate('(id) => window.dashboardNavigation.navigate(id, {focus: false})', id_)
                 assert page2.evaluate('document.documentElement.scrollWidth <= innerWidth'), (width, id_)
-            passed(f'no document horizontal overflow across eleven panels at {width}px')
+                if id_ == 'wallet-tab':
+                    assert page2.locator('#balanceRefreshBtn').is_visible()
+                    assert page2.locator('#wallet-page-refresh').is_visible()
+            passed(f'no document horizontal overflow across thirteen panels at {width}px')
         page2.close()
 
         page.locator('#dashboard-link-execution').click()

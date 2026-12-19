@@ -35,31 +35,33 @@
 
           <div class="wallet-section">
             <h3>Balances</h3>
+            <button type="button" class="workspace-button" id="node-wallet-modal-refresh">Refresh balances</button>
+            <p id="node-wallet-modal-status" role="status"></p>
 
             <div class="wallet-stats-grid">
               <div class="wallet-stat-card">
                 <div class="wallet-stat-label">DAMAGE</div>
-                <div class="wallet-stat-value" id="node-wallet-damage-balance">0</div>
+                <div class="wallet-stat-value" id="node-wallet-damage-balance">—</div>
               </div>
 
               <div class="wallet-stat-card">
                 <div class="wallet-stat-label">AE</div>
-                <div class="wallet-stat-value" id="node-wallet-ae-balance">0</div>
+                <div class="wallet-stat-value" id="node-wallet-ae-balance">—</div>
               </div>
 
               <div class="wallet-stat-card">
                 <div class="wallet-stat-label">BTC Onchain</div>
-                <div class="wallet-stat-value" id="node-wallet-btc-onchain">0 sats</div>
+                <div class="wallet-stat-value" id="node-wallet-btc-onchain">—</div>
               </div>
 
               <div class="wallet-stat-card">
                 <div class="wallet-stat-label">BTC Channels</div>
-                <div class="wallet-stat-value" id="node-wallet-btc-channels">0 sats</div>
+                <div class="wallet-stat-value" id="node-wallet-btc-channels">—</div>
               </div>
 
               <div class="wallet-stat-card wallet-stat-card--wide">
                 <div class="wallet-stat-label">BTC Total</div>
-                <div class="wallet-stat-value" id="node-wallet-btc-total">0 sats</div>
+                <div class="wallet-stat-value" id="node-wallet-btc-total">—</div>
               </div>
             </div>
           </div>

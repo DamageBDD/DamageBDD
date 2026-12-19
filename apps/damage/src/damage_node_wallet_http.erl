@@ -8,7 +8,7 @@
 -export([from_json/2, to_json/2, allowed_methods/2, is_authorized/2]).
 -export([trails/0]).
 -ifdef(TEST).
--export([wallet_balances/2, probe/2]).
+-export([wallet_balances/2, probe/2, wallet_get_summary/1]).
 -endif.
 
 -include_lib("kernel/include/logger.hrl").
@@ -19,6 +19,7 @@
 -define(OPS_TABLE, damage_node_wallet_operations).
 -define(DEFAULT_ACTIVITY_LIMIT, 50).
 -define(MAX_ACTIVITY_LIMIT, 200).
+-define(WALLET_READ_TIMEOUT_MS, 10000).
 -define(MAX_INVOICE_BYTES, 8192).
 -define(MAX_DESCRIPTION_BYTES, 2048).
 -define(MAX_SATS, 2100000000000000).
@@ -113,7 +114,7 @@ is_authorized(Req, State) ->
 %% ------------------------------------------------------------------
 
 to_json(Req, #{action := wallet_summary} = State) ->
-    safe_json(Req, State, wallet_summary());
+    safe_json(Req, State, wallet_get_summary(?WALLET_READ_TIMEOUT_MS));
 to_json(Req, #{action := wallet_damage} = State) ->
     {Status, Balance} = wallet_damage(),
     reply_json(Status, Req, State, Balance#{observed_at => observed_at()});
@@ -140,6 +141,34 @@ wallet_damage() ->
         _:_ -> {503, Unknown}
     end.
 
+%% GET reads share a deadline. A timeout stops waiting for the RPC, not
+%% the underlying CLN pool worker. Keep all spend preflights sequential.
+wallet_get_summary(Timeout) ->
+    ObservedAt = observed_at(),
+    #{manager := Manager, getinfo := Info, listfunds := Funds,
+        listpeerchannels := PeerChannels, feerates := Fees} = read_probes(#{
+        manager => fun safe_manager_status/0,
+        getinfo => fun damage_cln:getinfo/0,
+        listfunds => fun damage_cln:list_funds/0,
+        listpeerchannels => fun damage_cln:list_peerchannels/0,
+        feerates => fun damage_cln:feerates/0
+    }, Timeout),
+    summary_result(ObservedAt, Manager, Info, Funds, PeerChannels, Fees).
+
+read_probes(Calls, Timeout) ->
+    Reads = maps:map(fun
+        (manager, Read) -> Read;
+        (Name, Read) -> fun() -> probe(Name, Read) end
+    end, Calls),
+    Results = damage_wallet_reads:run(Reads, Timeout),
+    maps:map(fun(Name, _) ->
+        maps:get(Name, Results, missing_probe(Name))
+    end, Calls).
+
+missing_probe(manager) -> #{manager => timeout, error => <<"CLN status did not complete.">>};
+missing_probe(Name) ->
+    #{name => Name, ok => false, kind => transport, error => <<"CLN read did not complete.">>}.
+
 wallet_summary() ->
     ObservedAt = observed_at(),
     Manager = safe_manager_status(),
@@ -147,6 +176,9 @@ wallet_summary() ->
     Funds = probe(listfunds, fun damage_cln:list_funds/0),
     PeerChannels = probe(listpeerchannels, fun damage_cln:list_peerchannels/0),
     Fees = probe(feerates, fun damage_cln:feerates/0),
+    summary_result(ObservedAt, Manager, Info, Funds, PeerChannels, Fees).
+
+summary_result(ObservedAt, Manager, Info, Funds, PeerChannels, Fees) ->
     WalletState = classify_wallet_state(Manager, Info, Funds, PeerChannels, Fees),
     Balances = wallet_balances(Funds, PeerChannels),
     Node = node_snapshot(Info),
@@ -176,11 +208,14 @@ wallet_summary() ->
     }.
 
 wallet_activity(Limit) ->
-    Transactions = probe(listtransactions, fun damage_cln:list_transactions/0),
-    Pays = probe(listpays, fun damage_cln:list_pays/0),
-    Invoices = probe(listinvoices, fun() ->
-        damage_cln:list_all_invoices(#{page_limit => Limit, order => desc})
-    end),
+    #{listtransactions := Transactions, listpays := Pays, listinvoices := Invoices} =
+        read_probes(#{
+            listtransactions => fun damage_cln:list_transactions/0,
+            listpays => fun damage_cln:list_pays/0,
+            listinvoices => fun() ->
+                damage_cln:list_all_invoices(#{page_limit => Limit, order => desc})
+            end
+        }, ?WALLET_READ_TIMEOUT_MS),
     #{
         ok => probe_ok(Transactions) orelse probe_ok(Pays) orelse probe_ok(Invoices),
         observed_at => observed_at(),
@@ -675,7 +710,7 @@ execute_withdrawal(Destination, Amount, Feerate, MinConf, IdempotencyKey, Req, S
 %% Payment validation and reconciliation
 %% ------------------------------------------------------------------
 
-decode_for_review(Invoice, AmountOverride) when not is_binary(Invoice); byte_size(Invoice) =:= 0 ->
+decode_for_review(Invoice, _AmountOverride) when not is_binary(Invoice); byte_size(Invoice) =:= 0 ->
     {error, missing_invoice, <<"Paste a Lightning BOLT11 invoice first.">>, #{}};
 decode_for_review(Invoice, _AmountOverride) when byte_size(Invoice) > ?MAX_INVOICE_BYTES ->
     {error, invoice_too_large, <<"The invoice is larger than the supported limit.">>, #{}};
@@ -699,7 +734,7 @@ decode_for_review(Invoice, AmountOverride) ->
             {error, decode_failed, <<"Core Lightning could not decode this invoice.">>, #{reason => Reason}}
     end.
 
-decode_for_payment(Invoice, AmountOverride) when not is_binary(Invoice); byte_size(Invoice) =:= 0 ->
+decode_for_payment(Invoice, _AmountOverride) when not is_binary(Invoice); byte_size(Invoice) =:= 0 ->
     {error, missing_invoice, <<"Paste a Lightning BOLT11 invoice first.">>, #{}};
 decode_for_payment(Invoice, _AmountOverride) when byte_size(Invoice) > ?MAX_INVOICE_BYTES ->
     {error, invoice_too_large, <<"The invoice is larger than the supported limit.">>, #{}};
@@ -956,7 +991,6 @@ ensure_wallet_capability(Capability) ->
     end.
 
 capability_error_reply(Capability, Summary, Req, State) ->
-    Capabilities = maps:get(capabilities, Summary, #{}),
     reply_json(409, Req, State, #{
         ok => false,
         state => maps:get(wallet_state, Summary, unavailable),
@@ -1002,6 +1036,7 @@ safe_manager_status() ->
         Class:Reason -> #{manager => down, error => normalize_error({Class, Reason})}
     end.
 
+classify_wallet_state(#{manager := timeout}, _, _, _, _) -> unavailable;
 classify_wallet_state(Manager, Info, Funds, PeerChannels, Fees) ->
     Enabled = map_value(enabled, Manager, false),
     Configured = map_value(core_configured, Manager, false),

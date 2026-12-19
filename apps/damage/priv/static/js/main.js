@@ -5,7 +5,6 @@ import { showLightningQR } from '/static/js/damage-lightning-ui.js';
 import { updateSchedulesTable } from '/static/js/schedules-v2.js';
 import { initDamageBDDPicker, rememberRecentFeature } from "./featurePicker.js";
 import { createIpfsFilePicker } from "/static/js/ipfs-filepicker.js";
-import "/static/js/balances.js";
 
 
 
@@ -235,51 +234,31 @@ function wrapApiForm(form, button, handler) {
     }
   });
 }
-function getCurrentDashboardAddress() {
-	try {
-		const address = window.TokenManager?.getAddress?.();
-		if (address && address.startsWith("ak_")) return address;
-	} catch (_e) {}
-
-	const balanceAddress = document.getElementById("balanceAddress");
-	const fromDataset = balanceAddress?.dataset?.pubkey;
-	const fromTitle = balanceAddress?.title;
-
-	if (fromDataset && fromDataset.startsWith("ak_")) return fromDataset;
-	if (fromTitle && fromTitle.startsWith("ak_")) return fromTitle;
-
-	return null;
+const nodeReads = new Map();
+function loadNodeStatus({statusOnly = false, refresh = false} = {}) {
+    const query = statusOnly ? "?status_only=true" : refresh ? "?refresh=true" : "";
+    if (nodeReads.has(query)) return nodeReads.get(query);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    const request = requestNodeStatus(query, controller.signal).finally(() => {
+        clearTimeout(timer);
+        nodeReads.delete(query);
+    });
+    nodeReads.set(query, request);
+    return request;
 }
 
-async function refreshDashboardBalances() {
-	const address = getCurrentDashboardAddress();
-
-	if (!address) {
-		console.debug("Dashboard balance refresh skipped: no ak_ address");
-		return { ok: false, error: "missing_address" };
-	}
-
-	if (typeof window.updateAllBalances !== "function") {
-		console.warn("balances.js not loaded: window.updateAllBalances missing");
-		return { ok: false, error: "balances_js_missing" };
-	}
-
-	return window.updateAllBalances(address, {
-		preserveAddressText: false
-	});
-}
-
-window.refreshDashboardBalances = refreshDashboardBalances;
-
-async function loadNodeStatus() {
+async function requestNodeStatus(query, signal) {
     const [versionResponse, balancesResponse] = await Promise.all([
         fetch("/api/version", {
+            signal,
             method: "GET",
             credentials: "include",
             headers: { accept: "application/json" },
             cache: "no-store"
         }),
-        fetch("/api/node/balances", {
+        fetch("/api/node/balances" + query, {
+            signal,
             method: "GET",
             credentials: "include",
             headers: { accept: "application/json" },
@@ -378,7 +357,7 @@ async function waitForNodeReady({ attempts = 20, delayMs = 250 } = {}) {
 
     for (let attempt = 0; attempt < attempts; attempt += 1) {
         try {
-            const status = await loadNodeStatus();
+            const status = await loadNodeStatus({statusOnly: true});
             lastStatus = status;
             if (status?.ok === true) return status;
 
@@ -501,24 +480,21 @@ function restoreFeatureDraftFromShareLink() {
 			wrapApiButton(el, async (event) => {
 				event.preventDefault();
 				await openNodeWalletDialog(el);
-			});
+			}, 0);
 		});
+		wrapApiButton(document.getElementById("node-wallet-modal-refresh"), async () => {
+			await refreshNodeWalletModal(true);
+		}, 0);
 	});
 
 	document.addEventListener("auth:changed", async () => {
         if (!window.TokenManager?.isAuthenticated?.()) return;
-        if (window.TokenManager.getMode() === "extension") {
-            await refreshDashboardBalances();
-            return;
-        }
+        if (window.TokenManager.getMode() === "extension") return;
 		try {
-            const data = await loadNodeStatus();
+            const data = await loadNodeStatus({statusOnly: true});
 
 			if (data && data.ok === true) {
 				renderNodeFooter(data);
-				if (typeof renderNodeWalletModal === "function") {
-					renderNodeWalletModal(data);
-				}
 			} else if (handleNodeUnavailableStatus(data)) {
 				return;
 			}
@@ -529,11 +505,6 @@ function restoreFeatureDraftFromShareLink() {
 			console.warn("auth-changed node status refresh failed:", err);
 		}
 
-		try {
-			await refreshDashboardBalances();
-		} catch (err) {
-			console.warn("auth-changed balance refresh failed:", err);
-		}
 		try {
 			if (window.TokenManager.can("schedules")) {
 				updateSchedulesTable();
@@ -720,9 +691,8 @@ function restoreFeatureDraftFromShareLink() {
 		showHideLoginButton();
 
 		setTimeout(() => {
-			refreshDashboardBalances();
 			document.dispatchEvent(new CustomEvent("damage:dashboard-loaded", {
-				detail: { address: getCurrentDashboardAddress() }
+				detail: { address: window.TokenManager?.getAddress?.() }
 			}));
 		}, 0);
 
@@ -747,7 +717,7 @@ function restoreFeatureDraftFromShareLink() {
 				await generateLedgerInvoice();
 			}
 		);
-        if (window.TokenManager.getMode() !== "extension") loadNodeStatus()
+        if (window.TokenManager.getMode() !== "extension") loadNodeStatus({statusOnly: true})
 			.then(data => {
 				if (data.ok === true) {
 					renderNodeFooter(data);
@@ -782,15 +752,6 @@ function restoreFeatureDraftFromShareLink() {
 			});
 		}
 
-		const balanceRefreshBtn = document.getElementById("balanceRefreshBtn");
-		if (balanceRefreshBtn) {
-			wrapApiButton(balanceRefreshBtn, async (event) => {
-				event.preventDefault();
-				await refreshDashboardBalances();
-			}, 0);
-		}
-
-		
 		const contentDiv = document.getElementById("content");
 		if(!contentDiv){
 			showLoginButton();
@@ -1207,7 +1168,6 @@ function restoreFeatureDraftFromShareLink() {
 			passwordInput.value = "";
 			if (window.MicroModal) MicroModal.close("node-unlock-modal");
 			renderNodeFooter(status);
-			if (typeof renderNodeWalletModal === "function") renderNodeWalletModal(status);
 			document.dispatchEvent(new CustomEvent("node:unlocked", { detail: status }));
 			document.dispatchEvent(new Event("auth:changed"));
 		} catch (err) {
@@ -2006,7 +1966,7 @@ function restoreFeatureDraftFromShareLink() {
 			if (featureCid) {
 				rememberRecentFeature({ cid: featureCid, source: "ipfs-picker" });
 			}
-			await refreshDashboardBalances();
+			document.dispatchEvent(new Event("balance:refresh"));
 		} catch (err) {
 			console.error("Error streaming response to DOM:", err);
 			reportElement.innerText =
@@ -2018,36 +1978,6 @@ function restoreFeatureDraftFromShareLink() {
         reportElement.textContent = window.TokenManager.capabilities().reason ||
             "Wallet execution requires a verified payment-authorisation flow. No transaction was requested.";
     }
-
-	function resetPostLogoutUi() {
-		const damageAmount = document.getElementById("balanceAmount");
-		if (damageAmount) damageAmount.textContent = "";
-
-		const aeBalance = document.getElementById("aeBalance");
-		if (aeBalance) aeBalance.textContent = "";
-
-		const balanceAddress = document.getElementById("balanceAddress");
-		if (balanceAddress) balanceAddress.textContent = "ak_...";
-
-		const nodeWalletPk = document.getElementById("node-wallet-public-key");
-		if (nodeWalletPk) nodeWalletPk.value = "";
-
-		const nodeWalletDamage = document.getElementById("node-wallet-damage-balance");
-		if (nodeWalletDamage) nodeWalletDamage.textContent = "0";
-
-		const nodeWalletAe = document.getElementById("node-wallet-ae-balance");
-		if (nodeWalletAe) nodeWalletAe.textContent = "0";
-
-		const nodeWalletBtcOnchain = document.getElementById("node-wallet-btc-onchain");
-		if (nodeWalletBtcOnchain) nodeWalletBtcOnchain.textContent = "0 sats";
-
-		const nodeWalletBtcChannels = document.getElementById("node-wallet-btc-channels");
-		if (nodeWalletBtcChannels) nodeWalletBtcChannels.textContent = "0 sats";
-
-		const nodeWalletBtcTotal = document.getElementById("node-wallet-btc-total");
-		if (nodeWalletBtcTotal) nodeWalletBtcTotal.textContent = "0 sats";
-	}
-
 
 	function validateEmail(email) {
 		const regex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -2061,53 +1991,8 @@ function restoreFeatureDraftFromShareLink() {
 		return btcAmount;
 	}
 	function renderNodeFooter(resp) {
-		// schema:
-		// {
-		//   ok:true,
-		//   public_key,
-		//   damage_balance,
-		//   ae_balance,
-		//   btc_balance {
-		//     onchain_sats,
-		//     channel_sats,
-		//     total_sats,
-		//     onchain_msat,
-		//     channel_msat,
-		//     total_msat
-		//   },
-		//   version:{...}
-		// }
 		if (!resp || resp.ok !== true) return;
-
 		const pk = resp.public_key ?? "unknown";
-		const damage = Number(resp.damage_balance ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 });
-		const ae     = Number(resp.ae_balance ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 });
-		const btcObj = resp.btc_balance;
-
-		const fmtInt = (n) => Number(n ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 });
-		const fmtMsat = (msat) => {
-			// show sats with 3 decimals from msat
-			const sats = Number(msat ?? 0) / 1000;
-			return sats.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 3 });
-		};
-
-		let btcLine = "";
-		if (btcObj) {
-			const onchainSats  = btcObj.onchain_sats  ?? (btcObj.onchain_msat != null ? Math.floor(Number(btcObj.onchain_msat) / 1000) : 0);
-			const channelSats  = btcObj.channel_sats  ?? (btcObj.channel_msat != null ? Math.floor(Number(btcObj.channel_msat) / 1000) : 0);
-			const totalSats    = btcObj.total_sats    ?? (btcObj.total_msat   != null ? Math.floor(Number(btcObj.total_msat)   / 1000) : (Number(onchainSats) + Number(channelSats)));
-
-			// If you want some extra precision, also show sats from msat as decimals:
-			const onchainSatsPrec = btcObj.onchain_msat != null ? fmtMsat(btcObj.onchain_msat) : fmtInt(onchainSats);
-			const channelSatsPrec = btcObj.channel_msat != null ? fmtMsat(btcObj.channel_msat) : fmtInt(channelSats);
-			const totalSatsPrec   = btcObj.total_msat   != null ? fmtMsat(btcObj.total_msat)   : fmtInt(totalSats);
-
-			btcLine = `BTC — onchain ${onchainSatsPrec} sats | channels ${channelSatsPrec} sats | total ${totalSatsPrec} sats`;
-		} else {
-			const btcLegacy = fmtInt(resp.btc_balance ?? 0); // sats as provided
-			btcLine = `BTC — total ${btcLegacy} sats`;
-		}
-
 		const build = resp.version ?? "unknown";
 
 		const shaFull  = build.git_sha ?? "unknown";
@@ -2125,12 +2010,6 @@ function restoreFeatureDraftFromShareLink() {
 		if (auth_pkEl) {
 			auth_pkEl.textContent = pk; // copyToClipboard reads textContent
 			auth_pkEl.title = "Click 📋 to copy";
-		}
-
-		// Balances + version (now with BTC details)
-		const balEl = document.getElementById("node-balances");
-		if (balEl) {
-			balEl.textContent = `Balances — DAMAGE ${damage} | AE ${ae} | ${btcLine}`;
 		}
 
 		// Copyable commit hash target (copy full hash using existing helper)
@@ -2281,32 +2160,10 @@ function restoreFeatureDraftFromShareLink() {
 		if (!resp || resp.ok !== true) return;
 
 		const pk = resp.public_key ?? "unknown";
-		const damage = Number(resp.damage_balance ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 });
-		const ae = Number(resp.ae_balance ?? 0).toLocaleString(undefined, { maximumFractionDigits: 4 });
-		const btcObj = resp.btc_balance || null;
 		const build = resp.version ?? {};
-
-		const fmtInt = (n) => Number(n ?? 0).toLocaleString(undefined, { maximumFractionDigits: 0 });
-		const fmtMsat = (msat) => (Number(msat ?? 0) / 1000).toLocaleString(undefined, {
-			minimumFractionDigits: 0,
-			maximumFractionDigits: 3
-		});
-
-		let onchainText = "0 sats";
-		let channelText = "0 sats";
-		let totalText = "0 sats";
-		let summaryText = "BTC wallet data unavailable.";
-
-		if (btcObj) {
-			const onchain = btcObj.onchain_msat != null ? fmtMsat(btcObj.onchain_msat) : fmtInt(btcObj.onchain_sats);
-			const channel = btcObj.channel_msat != null ? fmtMsat(btcObj.channel_msat) : fmtInt(btcObj.channel_sats);
-			const total = btcObj.total_msat != null ? fmtMsat(btcObj.total_msat) : fmtInt(btcObj.total_sats);
-
-			onchainText = `${onchain} sats`;
-			channelText = `${channel} sats`;
-			totalText = `${total} sats`;
-			summaryText = `BTC — onchain ${onchain} sats | channels ${channel} sats | total ${total} sats`;
-		}
+		const {damage, ae, onchain, channel, total} = window.nodeBalanceLabels(resp);
+		const message = document.getElementById("node-wallet-modal-status");
+		if (message) message.textContent = resp.stale ? "Chain balances may be stale. Refresh to retry." : "";
 
 		const shaFull = build.git_sha ?? "unknown";
 		const shaShort = build.git_sha_short ?? (shaFull !== "unknown" ? shaFull.slice(0, 7) : "unknown");
@@ -2323,13 +2180,13 @@ function restoreFeatureDraftFromShareLink() {
 		if (aeEl) aeEl.textContent = ae;
 
 		const btcOnchainEl = document.getElementById("node-wallet-btc-onchain");
-		if (btcOnchainEl) btcOnchainEl.textContent = onchainText;
+		if (btcOnchainEl) btcOnchainEl.textContent = onchain;
 
 		const btcChannelsEl = document.getElementById("node-wallet-btc-channels");
-		if (btcChannelsEl) btcChannelsEl.textContent = channelText;
+		if (btcChannelsEl) btcChannelsEl.textContent = channel;
 
 		const btcTotalEl = document.getElementById("node-wallet-btc-total");
-		if (btcTotalEl) btcTotalEl.textContent = totalText;
+		if (btcTotalEl) btcTotalEl.textContent = total;
 
 		const buildShaEl = document.getElementById("node-wallet-build-sha");
 		if (buildShaEl) buildShaEl.value = shaFull;
@@ -2338,7 +2195,7 @@ function restoreFeatureDraftFromShareLink() {
 		if (buildMetaEl) buildMetaEl.textContent = `Build: ${env} · ${shaShort} · ${time}`;
 
 		const summaryEl = document.getElementById("node-liquidity-summary");
-		if (summaryEl) summaryEl.textContent = summaryText;
+		if (summaryEl) summaryEl.textContent = `BTC — onchain ${onchain} | channels ${channel} | total ${total}`;
 	}
 
 	async function loadNodeLiquidityAddress() {
@@ -2470,18 +2327,25 @@ function restoreFeatureDraftFromShareLink() {
 		if (!el) return;
 		navigator.clipboard.writeText(el.value || "").catch(() => {});
 	}
-	async function refreshNodeWalletModal() {
-		const resp = await loadNodeStatus();
-		if (!resp || resp.ok !== true) {
-			handleNodeUnavailableStatus(resp);
+	async function refreshNodeWalletModal(refresh = false) {
+		const message = document.getElementById("node-wallet-modal-status");
+		if (message) message.textContent = "Refreshing balances…";
+		try {
+			const resp = await loadNodeStatus({refresh});
+			if (!resp || resp.ok !== true) {
+				if (refresh) window.MicroModal?.close("node-wallet-modal");
+				handleNodeUnavailableStatus(resp);
+				return false;
+			}
+			renderNodeFooter(resp);
+			renderNodeWalletModal(resp);
+			return true;
+		} catch (error) {
+			if (!refresh) throw error;
+			if (message) message.textContent = "Refresh failed. Showing last known balances.";
 			return false;
 		}
-		renderNodeFooter(resp);
-		renderNodeWalletModal(resp);
-		return true;
 	}
-
-
 
 	async function openNodeWalletDialog(triggerEl = null) {
 		const btn = triggerEl || document.getElementById("open-node-wallet-btn");

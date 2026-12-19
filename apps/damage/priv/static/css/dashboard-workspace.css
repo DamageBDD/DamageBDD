@@ -223,7 +223,6 @@
 .damage-dashboard #balanceRefreshBtn { display: inline-flex; width: 32px; min-width: 32px; }
 .damage-dashboard .wallet-toolbar-actions { width: auto; min-width: 0; flex: 0 0 auto; }
 .damage-dashboard #bdd-composer-title { padding: 0; }
-@media (max-width: 900px) { .damage-dashboard #balanceRefreshBtn { display: none; } }
 @media (max-width: 620px) {
   .damage-dashboard .topbar .toolbar-items { flex-direction: row; flex-wrap: wrap; }
   .damage-dashboard .wallet-toolbar-card { width: 100%; }

@@ -4,7 +4,7 @@
     <div>
       <p class="wallet-eyebrow">Assets</p>
       <h1 id="wallet-workspace-title">Wallet</h1>
-      <p class="wallet-workspace-lead">Balances, money movement and wallet permissions in one place.</p>
+      <p id="wallet-balance-status" class="wallet-workspace-lead" role="status">Loading balances…</p>
     </div>
     <button id="wallet-page-refresh" type="button" class="wallet-icon-button wallet-refresh-button" aria-label="Refresh wallet data" title="Refresh wallet data">
       <span aria-hidden="true">↻</span>
@@ -52,26 +52,26 @@
       <div class="wallet-flow-title-row">
         <div>
           <h2 id="wallet-flow-title">Funds in &amp; out</h2>
-          <p>Observed Lightning ledger activity from the connections loaded below.</p>
+          <p>Lightning balances and activity use the latest 200 ledger events.</p>
         </div>
-        <span class="wallet-live-pill"><i aria-hidden="true"></i> Live ledger</span>
+        <span class="wallet-live-pill"><i aria-hidden="true"></i> Recent activity</span>
       </div>
       <div class="wallet-flow-stats">
         <div class="wallet-flow-stat wallet-flow-stat--in">
           <span class="wallet-flow-stat-icon" aria-hidden="true">↙</span>
-          <div><small>Funds in</small><strong><span data-flow-stat="in">0</span> sats</strong></div>
+          <div><small>Funds in</small><strong><span data-flow-stat="in">—</span> sats</strong></div>
         </div>
         <div class="wallet-flow-stat wallet-flow-stat--out">
           <span class="wallet-flow-stat-icon" aria-hidden="true">↗</span>
-          <div><small>Funds out</small><strong><span data-flow-stat="out">0</span> sats</strong></div>
+          <div><small>Funds out</small><strong><span data-flow-stat="out">—</span> sats</strong></div>
         </div>
         <div class="wallet-flow-stat wallet-flow-stat--net">
           <span class="wallet-flow-stat-icon" aria-hidden="true">≈</span>
-          <div><small>Net flow</small><strong><span data-flow-stat="net">0</span> sats</strong></div>
+          <div><small>Net flow</small><strong><span data-flow-stat="net">—</span> sats</strong></div>
         </div>
         <div class="wallet-flow-stat">
           <span class="wallet-flow-stat-icon" aria-hidden="true">≡</span>
-          <div><small>Movements</small><strong><span data-flow-stat="count">0</span></strong></div>
+          <div><small>Movements</small><strong><span data-flow-stat="count">—</span></strong></div>
         </div>
       </div>
     </div>

@@ -51,7 +51,7 @@ invalidate(Key0) ->
     ok = start(),
     Key = cache_key(Key0),
     ets:delete(?TABLE, Key),
-    ok.
+    damage_balance_cache:invalidate_wallet(Key).
 
 ttl_ms() ->
     pos_int(application:get_env(damage, nwc_balance_cache_ttl_ms), ?DEFAULT_TTL_MS).

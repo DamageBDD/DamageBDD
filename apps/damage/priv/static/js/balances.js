@@ -1,304 +1,305 @@
-// balances.js
+// One account read and one writer for the toolbar, Wallet and Settings.
 (function (g) {
   'use strict';
 
-  const DEFAULTS = {
-    apiBase: '',
-    timeoutMs: 10000,
-    credentials: 'include',
-    preserveAddressText: false,
-    autoFetch: true
-  };
+  const $ = id => document.getElementById(id);
+  const assets = [
+    ['damage', 'balanceAmount', 'DAMAGE'],
+    ['ae', 'aeBalance', 'AE'],
+    ['sats', 'satsBalance', 'sat']
+  ];
+  const session = () => g.TokenManager?.session?.() || null;
+  const walletOpen = () => (g.dashboardNavigation?.activePanel || g.location.hash.slice(1)) === 'wallet-tab';
+  const wantsSessions = () => walletOpen() && g.TokenManager?.can?.('nwc') === true;
+  let owner = null;
+  let pending = null;
+  let last = null;
+  let retryTimer;
 
-  const AE_DECIMALS = 18;
-  const DAMAGE_DECIMALS = 8;
-  const MSATS_DECIMALS = 3;
+  // Never round a JSON number which has already lost precision. Prefer the
+  // server's exact atomic strings, including for fractions of one satoshi.
+  function integer(value) {
+    if (typeof value !== 'string' && !Number.isSafeInteger(value)) return null;
+    return /^\d+$/.test(String(value)) ? BigInt(value).toString() : null;
+  }
 
-  async function fetchT(url, init = {}, timeoutMs = DEFAULTS.timeoutMs) {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  function units(raw, decimals) {
+    if (raw == null) return null;
+    const padded = raw.padStart(decimals + 1, '0');
+    const whole = padded.slice(0, -decimals);
+    const fraction = padded.slice(-decimals).replace(/0+$/, '');
+    return fraction ? whole + '.' + fraction : whole;
+  }
 
+  // The public Node Wallet dialog is independent of the signed-in account.
+  // Older nodes send human-readable AE and DAMAGE without atomic strings.
+  function nodeBalanceLabels(data) {
+    const decimal = (amount, digits) => typeof amount === 'number' &&
+      Number.isFinite(amount) && amount >= 0
+      ? amount.toLocaleString(undefined, {maximumFractionDigits: digits}) : 'Unavailable';
+    const asset = (key, digits) => key + '_raw' in data
+      ? units(integer(data[key + '_raw']), digits) ?? 'Unavailable'
+      : decimal(data[key + '_balance'], digits);
+    const btc = data.btc_balance;
+    const sats = key => {
+      if (btc == null || btc.available === false) return 'Unavailable';
+      const amount = units(integer(btc[key + '_msat']), 3) ??
+        integer(btc[key + '_sats'] ?? (key === 'total' ? btc : null));
+      return amount == null ? 'Unavailable' : amount + ' sats';
+    };
+    return {damage: asset('damage', 8), ae: asset('ae', 18),
+      onchain: sats('onchain'), channel: sats('channel'), total: sats('total')};
+  }
+
+  function normalise(body, address) {
+    if (!body || (body.status && !['ok', 'partial'].includes(body.status))) {
+      throw new Error('Balance request failed');
+    }
+    if ((body.address ?? body.id) !== address) {
+      throw Object.assign(new Error('Balance account mismatch'), {type: 'identity'});
+    }
+    const damageRaw = body.damage_available === false ? null :
+      integer(body.damage_raw ?? body.damage ?? body.amount ?? body.hits);
+    const aeRaw = body.ae_available === false ? null :
+      integer(body.ae_raw ?? body.ae ?? body.aettos ?? body.ae_amount);
+    const msats = body.sats_available === false ? null :
+      integer(body.balance_msat_raw ?? body.balance_msat ?? body.msats ?? body.ledger?.balance_msat);
+    return {
+      pubkey: address, damageRaw, aeRaw, msats,
+      damage: units(damageRaw, 8), ae: units(aeRaw, 18), sats: units(msats, 3),
+      stale: body.stale === true, source: body.source, ageMs: body.age_ms,
+      cachedAtMs: body.cached_at_ms, updatedAtMs: body.updated_at_ms, raw: body
+    };
+  }
+
+  async function getJson(path, opts) {
+    const controller = opts.controller || new AbortController();
+    const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10000);
     try {
-      const r = await fetch(url, { ...init, signal: ctrl.signal });
-      if (!r.ok) {
-        throw new Error(`${url} → ${r.status} ${r.statusText}`);
-      }
-      return r;
+      const base = String(opts.apiBase || '').replace(/\/$/, '');
+      const response = await fetch(base + path, {
+        method: 'GET', credentials: opts.credentials || 'include', cache: 'no-store',
+        mode: 'same-origin', redirect: 'error', signal: controller.signal,
+        headers: {Accept: 'application/json', ...opts.headers}
+      });
+      if (!response.ok) throw Object.assign(new Error('HTTP ' + response.status), {status: response.status});
+      return await response.json(); // Keep the deadline active through the body read.
     } finally {
-      clearTimeout(t);
+      clearTimeout(timer);
     }
   }
 
-  function formatUnitsString(value, decimals) {
-    if (value == null) return '0';
-
-    const neg = String(value)[0] === '-';
-    let s = neg ? String(value).slice(1) : String(value);
-
-    if (!/^\d+$/.test(s)) {
-      s = String(s || '0').replace(/\D/g, '') || '0';
-    }
-
-    const d = Math.max(0, Number(decimals || 0));
-    if (d === 0) return (neg ? '-' : '') + s;
-
-    if (s.length <= d) {
-      s = '0'.repeat(d - s.length + 1) + s;
-    }
-
-    const i = s.slice(0, s.length - d);
-    let f = s.slice(s.length - d).replace(/0+$/, '');
-
-    return (neg ? '-' : '') + (f ? `${i}.${f}` : i);
-  }
-
-  function toIntegerString(x) {
-    if (typeof x === 'bigint') return x.toString(10);
-    if (typeof x === 'number') return BigInt(Math.trunc(x)).toString(10);
-    if (typeof x === 'string') return x;
-    if (x == null) return '0';
-    return String(x);
-  }
-
-  function displayValue(rawValue, displayValue, decimals) {
-    if (displayValue !== undefined && displayValue !== null && displayValue !== '') {
-      return String(displayValue);
-    }
-    return formatUnitsString(toIntegerString(rawValue), decimals);
-  }
-
-  function normalizeError(err) {
-    if (!err) return { type: 'unknown', message: 'Unknown error' };
-    if (typeof err === 'string') return { type: 'string-error', message: err };
-    if (err.name === 'AbortError') return { type: 'timeout', message: 'Request timed out' };
-
-    return {
-      type: err.type || 'exception',
-      message: err.message || String(err),
-      stack: err.stack
-    };
-  }
-
-  const safe = (fn) => async (...args) => {
+  const safe = fn => async (...args) => {
     try {
-      return { ok: true, value: await fn(...args) };
-    } catch (err) {
-      return { ok: false, error: normalizeError(err) };
+      return {ok: true, value: await fn(...args)};
+    } catch (error) {
+      const timeout = error.name === 'AbortError';
+      return {ok: false, error: {
+        type: timeout ? 'timeout' : error.type || 'request', status: error.status,
+        message: timeout ? 'Balance request timed out' : error.message
+      }};
     }
   };
 
-  function compactAddress(addr) {
-    if (!addr) return 'ak_...';
-    return addr.length > 18 ? `${addr.slice(0, 8)}...${addr.slice(-6)}` : addr;
+  const fetchAllBalances = safe(async (address, opts = {}) => {
+    if (!address || address === 'ak_...') throw new Error('Account required');
+    const query = new URLSearchParams();
+    if (opts.force) query.set('refresh', 'true');
+    if (opts.includeSessions) query.set('include_sessions', 'true');
+    const body = await getJson('/accounts/balance' + (query.size ? '?' + query : ''), opts);
+    const value = normalise(body, address);
+    if (value.damage == null && value.ae == null && value.sats == null) {
+      throw new Error('No wallet source is available');
+    }
+    return value;
+  });
+
+  function setAddress(address, preserve) {
+    const el = $('balanceAddress');
+    if (!el) return;
+    if (!address) {
+      delete el.dataset.pubkey;
+      el.textContent = '—';
+      el.title = '';
+      return;
+    }
+    el.title = el.dataset.pubkey = address;
+    if (!preserve) el.textContent = el.dataset.keepFullAddress || address.length <= 18
+      ? address : address.slice(0, 8) + '…' + address.slice(-6);
   }
 
-  function getDashboardPubkey() {
-    const el = document.getElementById('balanceAddress');
-    const fromDataset = el?.dataset?.pubkey;
-    const fromTitle = el?.title;
-    const fromGlobal =
-					g.damagePublicKey ||
-					g.aePublicKey ||
-					g.walletPublicKey ||
-					g.currentPublicKey;
-
-    const fromStorage =
-					localStorage.getItem('damage_public_key') ||
-					localStorage.getItem('damage_pubkey') ||
-					localStorage.getItem('ae_public_key');
-
-    const candidates = [
-      fromDataset,
-      fromTitle,
-      fromGlobal,
-      fromStorage
-    ].filter(Boolean);
-
-    return candidates.find((v) => /^ak_/.test(String(v))) || null;
+  function setBusy(busy) {
+    for (const id of ['balanceRefreshBtn', 'wallet-page-refresh']) {
+      const button = $(id);
+      if (!button) continue;
+      button.disabled = busy;
+      if (busy) button.setAttribute('aria-busy', 'true');
+      else button.removeAttribute('aria-busy');
+    }
   }
 
-  const _fetchAllBalances = async (pubkey, opts = {}) => {
-    const {
-      apiBase = DEFAULTS.apiBase,
-      timeoutMs = DEFAULTS.timeoutMs,
-      credentials = DEFAULTS.credentials,
-      headers = {}
-    } = opts;
-
-    if (!pubkey || pubkey === 'ak_...') {
-      throw new Error('pubkey required');
-    }
-
-    const base = String(apiBase).replace(/\/$/, '');
-    const url = `${base}/accounts/balance?pubkey=${encodeURIComponent(pubkey)}`;
-
-    const r = await fetchT(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        ...headers
-      },
-      credentials
-    }, timeoutMs);
-
-    const j = await r.json();
-
-    if (j?.status && j.status !== 'ok') {
-      throw new Error(j?.reason || j?.error || 'balance fetch failed');
-    }
-
-    const account = j.address || j.id || pubkey;
-
-    // Current /accounts/balance shape.
-    const damageRaw = toIntegerString(j.damage ?? j.amount ?? j.hits ?? '0');
-    const aeRaw = toIntegerString(j.ae ?? j.aettos ?? j.ae_amount ?? '0');
-    const msatsRaw = toIntegerString(j.balance_msat ?? j.msats ?? j?.ledger?.balance_msat ?? '0');
-
-    return {
-      pubkey: account,
-
-      damageRaw,
-      damage: displayValue(damageRaw, j.damage_display, DAMAGE_DECIMALS),
-
-      aeRaw,
-      ae: displayValue(aeRaw, j.ae_display, AE_DECIMALS),
-
-      msats: msatsRaw,
-      sats: displayValue(msatsRaw, j.sats_display ?? j.sats, MSATS_DECIMALS),
-
-      stale: Boolean(j.stale),
-      source: j.source || 'unknown',
-      cachedAtMs: j.cached_at_ms,
-      updatedAtMs: j.updated_at_ms,
-      ageMs: j.age_ms,
-
-      raw: j
-    };
-  };
-
-  const fetchAllBalances = safe(_fetchAllBalances);
-
-  const _fetchNodeBalances = async (opts = {}) => {
-    const {
-      apiBase = DEFAULTS.apiBase,
-      timeoutMs = DEFAULTS.timeoutMs,
-      credentials = DEFAULTS.credentials,
-      headers = {}
-    } = opts;
-
-    const base = String(apiBase).replace(/\/$/, '');
-    const url = `${base}/api/node/balances`;
-
-    const r = await fetchT(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        ...headers
-      },
-      credentials
-    }, timeoutMs);
-
-    return r.json();
-  };
-
-  const fetchNodeBalances = safe(_fetchNodeBalances);
-
-  async function updateAllBalances(pubkey, opts = {}) {
-    const {
-      preserveAddressText = DEFAULTS.preserveAddressText
-    } = opts;
-
-    const pubkeyEl = document.getElementById('balanceAddress');
-    const aeEl = document.getElementById('aeBalance');
-    const damageEl = document.getElementById('balanceAmount');
-    const satsEl = document.getElementById('satsBalance');
-
-    const resolvedPubkey = pubkey || getDashboardPubkey();
-
-    if (!resolvedPubkey || resolvedPubkey === 'ak_...') {
-      return {
-        ok: false,
-        error: { type: 'input', message: 'pubkey missing' }
-      };
-    }
-
-    if (aeEl) aeEl.textContent = '...';
-    if (damageEl) damageEl.textContent = '...';
-    if (satsEl) satsEl.textContent = '...';
-
-    const result = await fetchAllBalances(resolvedPubkey, opts);
-
-    if (!result.ok) {
-      if (aeEl) aeEl.textContent = 'Unavailable';
-      if (damageEl) damageEl.textContent = 'Unavailable';
-      if (satsEl) satsEl.textContent = 'Unavailable';
-      console.warn('updateAllBalances failed:', result.error);
-      return result;
-    }
-
-    const { value } = result;
-
-    if (aeEl) aeEl.textContent = value.raw.ae_available === false ? "Unavailable" : value.ae;
-    if (damageEl) damageEl.textContent = value.raw.damage_available === false ? "Unavailable" : value.damage;
-    if (satsEl) satsEl.textContent = value.raw.sats_available === false ? "Unavailable" : value.sats;
-
-    if (pubkeyEl) {
-      const full = value.pubkey;
-
-      if (full && !preserveAddressText && !pubkeyEl.dataset.keepFullAddress) {
-        pubkeyEl.textContent = compactAddress(full);
+  function render(value, failed = false) {
+    const stale = value && (failed || value.stale);
+    const ledgerExpected = owner?.capabilities.nwc && value?.raw.configured !== false;
+    const partial = value && (value.damage == null || value.ae == null || (ledgerExpected && value.sats == null));
+    const when = value?.updatedAtMs ? new Date(value.updatedAtMs).toLocaleTimeString() : '';
+    const state = stale ? 'stale' : failed ? 'unavailable' : !value ? 'pending' : partial ? 'partial' : 'current';
+    const message = stale ? 'Showing last known balances. Refresh to retry.' :
+      failed ? 'Balances unavailable. Refresh to retry.' :
+      partial ? 'Some balances are unavailable.' : '';
+    for (const [name, id, symbol] of assets) {
+      const amount = value?.[name];
+      const text = amount ?? (value || failed ? 'Unavailable' : '—');
+      const full = amount == null ? text : text + ' ' + symbol;
+      const card = document.querySelector(`[data-wallet-balance="${name}"]`);
+      card?.classList.toggle('long-amount', text.length > 12);
+      for (const el of [$(id), card, $('account-balance-' + name)]) {
+        if (!el) continue;
+        el.textContent = el.id === 'account-balance-' + name ? full : text;
+        el.title = stale && amount != null ? full + ' · Last known ' + when : full;
+        el.classList.toggle('is-stale', Boolean(stale && amount != null));
       }
+    }
+    if ($('balanceDiv')) $('balanceDiv').dataset.state = state;
+    const status = $('wallet-balance-status');
+    if (status) {
+      status.textContent = message || (when ? 'Updated ' + when : owner ? 'Loading balances…' : '');
+      status.dataset.state = state;
+    }
+    const badge = $('account-wallet-status');
+    if (badge) {
+      badge.textContent = state;
+      badge.dataset.tone = state === 'current' ? 'success' : 'warning';
+    }
+    const count = value?.raw.session_count;
+    if ($('account-nwc-count')) $('account-nwc-count').textContent = count ?? '—';
+    const summary = $('wallet-nwc-summary');
+    if (summary) summary.textContent = !owner ? '—' : !owner.capabilities.nwc ? 'Managed account required for NWC' :
+      value?.raw.configured === false ? 'NWC ledger not configured' :
+      !value && !failed ? 'Checking NWC…' : count == null ? 'NWC ledger unavailable' :
+      count + ' NWC connection' + (count === 1 ? '' : 's');
+  }
 
-      pubkeyEl.title = full;
-      pubkeyEl.dataset.pubkey = full;
+  function reset(next) {
+    pending?.controller.abort();
+    clearTimeout(retryTimer);
+    pending = last = null;
+    owner = next;
+    setBusy(false);
+    setAddress(next?.address);
+    render(null);
+    document.dispatchEvent(new Event('damage:balances-cleared'));
+  }
+
+  async function updateAllBalances(address, opts = {}) {
+    const current = session();
+    if (owner !== current) reset(current);
+    if (!current || (address && address !== current.address)) {
+      return {ok: false, error: {type: 'identity', message: 'No matching signed-in account'}};
     }
 
-    document.dispatchEvent(new CustomEvent('damage:balances-updated', {
-      detail: value
-    }));
+    const includeSessions = wantsSessions();
+    if (pending) {
+      // A settlement that arrived during a read needs a new observation.
+      if (opts.afterMutation || (opts.force && !pending.force)) pending.forceNext = true;
+      return pending.promise;
+    }
+    if (!opts.force && !opts.afterMutation && last && Date.now() - last.at < 4000 &&
+        (!includeSessions || last.includeSessions)) return last.result;
 
-    return { ok: true, value };
+    clearTimeout(retryTimer);
+    const job = {controller: new AbortController(), force: Boolean(opts.force || opts.afterMutation), includeSessions};
+    pending = job;
+    setAddress(current.address, opts.preserveAddressText);
+    setBusy(true);
+    job.promise = (async () => {
+      try {
+        for (;;) {
+          const result = await fetchAllBalances(current.address, {...opts, ...job});
+          if (pending !== job || session() !== current) {
+            if (pending === job) reset(session());
+            return {ok: false, error: {type: 'superseded'}};
+          }
+          const denied = !result.ok && (result.error.type === 'identity' ||
+            [401, 403].includes(result.error.status));
+          if (job.forceNext && !denied) {
+            job.forceNext = false;
+            job.force = true;
+            job.includeSessions = wantsSessions();
+            job.controller = new AbortController();
+            continue;
+          }
+          if (!result.ok) {
+            if (denied) reset(current);
+            else if (last) last.at = 0;
+            render(last?.result.value, true);
+            document.dispatchEvent(new Event('damage:balances-failed'));
+            return result;
+          }
+          const {value} = result;
+          const age = Math.max(0, Number(value.ageMs) || 0);
+          last = {at: value.stale ? 0 : Date.now() - age, result, includeSessions: job.includeSessions};
+          render(value);
+          document.dispatchEvent(new CustomEvent('damage:balances-updated', {detail: value}));
+          // A tab opened during the toolbar read. Paint balances immediately,
+          // then request the already-cached session details for that panel.
+          if (!job.includeSessions && wantsSessions() && pending === job) {
+            job.includeSessions = true;
+            job.force = false;
+            continue;
+          }
+          // The server can invalidate an in-flight observation on debit/credit.
+          if (value.stale && !opts.retried) {
+            retryTimer = setTimeout(() => updateAllBalances(current.address, {force: true, retried: true}), 500);
+          }
+          return result;
+        }
+      } finally {
+        if (pending === job) {
+          pending = null;
+          setBusy(false);
+        }
+      }
+    })();
+    return job.promise;
   }
 
-  async function updateDashboardBalances(opts = {}) {
-    return updateAllBalances(getDashboardPubkey(), opts);
-  }
-
+  const updateDashboardBalances = (opts = {}) => updateAllBalances(null, opts);
+  const refresh = () => updateDashboardBalances({force: true});
+  const afterMutation = () => updateDashboardBalances({afterMutation: true});
   function bootDashboardBalanceFetch() {
     if (bootDashboardBalanceFetch.started) return;
     bootDashboardBalanceFetch.started = true;
-
     const run = () => {
-      const pubkey = getDashboardPubkey();
-      if (pubkey) {
-        updateAllBalances(pubkey).catch((err) => {
-          console.warn('dashboard balance boot fetch failed:', err);
-        });
-      }
+      if (owner !== session()) reset(session());
+      if (owner && !document.hidden) void updateDashboardBalances();
     };
-
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', run, { once: true });
-    } else {
+    function bind() {
+      if (!$('balanceAmount') && !$('wallet-tab') && !$('account-wallet-status')) return;
+      $('balanceRefreshBtn')?.addEventListener('click', refresh);
+      $('wallet-page-refresh')?.addEventListener('click', refresh);
+      for (const event of ['auth:changed', 'damage:dashboard-loaded', 'damage:wallet-connected']) {
+        document.addEventListener(event, run);
+      }
+      document.addEventListener('damage:panelchange', event => {
+        if (['wallet-tab', 'settings-tab'].includes(event.detail?.id)) run();
+      });
+      document.addEventListener('balance:refresh', afterMutation);
+      document.addEventListener('visibilitychange', run);
+      g.addEventListener('pageshow', run);
+      g.setInterval(() => { if (walletOpen()) run(); }, 30000);
       run();
     }
-
-    // Browser back/forward cache and SPA/tab reloads.
-    window.addEventListener('pageshow', run);
-    document.addEventListener('damage:dashboard-loaded', run);
-    document.addEventListener('damage:wallet-connected', function (ev) {
-      const pubkey = ev?.detail?.pubkey || ev?.detail?.address || getDashboardPubkey();
-      if (pubkey) updateAllBalances(pubkey);
-    });
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bind, {once: true});
+    else bind();
   }
 
   g.fetchAllBalances = fetchAllBalances;
-  g.fetchNodeBalances = fetchNodeBalances;
+  g.fetchNodeBalances = safe((opts = {}) => getJson('/api/node/balances', opts));
+  g.nodeBalanceLabels = nodeBalanceLabels;
   g.updateAllBalances = updateAllBalances;
   g.updateDashboardBalances = updateDashboardBalances;
+  g.refreshDashboardBalances = refresh;
   g.bootDashboardBalanceFetch = bootDashboardBalanceFetch;
-
-  if (DEFAULTS.autoFetch) {
-    bootDashboardBalanceFetch();
-  }
-})(typeof globalThis !== 'undefined' ? globalThis : window);
+  bootDashboardBalanceFetch();
+})(window);

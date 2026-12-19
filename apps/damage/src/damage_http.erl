@@ -2650,20 +2650,17 @@ to_json(Req, #{action := node_balances} = State) ->
         #{public_key := PubKey, private_key := _NodePrivateKey} ->
             %% A usable keypair is the readiness signal. Individual balance
             %% providers can be degraded without making the node "locked".
-            NodeDamageBalance = safe_json_call(fun damage_ae:node_damage_balance/0),
-            NodeAeBalance = safe_json_call(fun damage_ae:node_ae_balance/0),
-            NodeBtcBalance = safe_json_call(fun damage_cln:get_node_balance/0),
-            {
-                jsx:encode(#{
-                    ok => true,
-                    public_key => to_bin(PubKey),
-                    damage_balance => NodeDamageBalance,
-                    ae_balance => NodeAeBalance,
-                    btc_balance => NodeBtcBalance
-                }),
-                Req,
-                State
-            };
+            Account = to_bin(PubKey),
+            Query = cowboy_req:parse_qs(Req),
+            Status = #{ok => true, public_key => Account},
+            Response = case proplists:get_value(<<"status_only">>, Query) of
+                <<"true">> -> Status;
+                _ ->
+                    Refresh = proplists:get_value(<<"refresh">>, Query) =:= <<"true">>,
+                    maps:merge(Status, node_wallet_amounts(Account, Refresh))
+            end,
+            {jsx:encode(Response), cowboy_req:set_resp_header(
+                <<"cache-control">>, <<"no-store">>, Req), State};
         {error, Error} ->
             Body = jsx:encode(#{
                 ok => false,
@@ -2699,6 +2696,23 @@ to_text(Req, #{action := version} = State) ->
     to_json(Req, State);
 to_text(Req, State) ->
     {<<"REST Hello World as text!">>, Req, State}.
+
+%% Preserve the public node response shape. Only read public chain amounts
+%% here, never the node operator's managed account or private NWC sessions.
+node_wallet_amounts(Account, Refresh) ->
+    Reads = damage_wallet_reads:run(#{
+        chain => fun() -> damage_balance_cache:wallet_snapshot(Account, public, Refresh) end,
+        btc => fun() -> safe_json_call(fun damage_cln:get_node_balance/0) end
+    }, 7500),
+    Chain = maps:get(chain, Reads, #{}),
+    #{
+        damage_balance => maps:get(damage_display, Chain, null),
+        damage_raw => maps:get(damage_raw, Chain, null),
+        ae_balance => maps:get(ae_display, Chain, null),
+        ae_raw => maps:get(ae_raw, Chain, null),
+        btc_balance => maps:get(btc, Reads, #{available => false}),
+        stale => maps:get(stale, Chain, false)
+    }.
 
 safe_json_call(Fun) when is_function(Fun, 0) ->
     try Fun() of

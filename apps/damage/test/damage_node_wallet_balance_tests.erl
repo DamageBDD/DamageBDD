@@ -104,3 +104,53 @@ admin_required() ->
     meck:expect(damage_http, is_authorized, fun(Req, S) -> {true, Req, S} end),
     ?assertMatch({{false, _}, _, _}, damage_node_wallet_http:is_authorized(#{}, State)),
     ?assertMatch({true, _, _}, damage_node_wallet_http:is_authorized(#{}, State#{node_admin => true})).
+
+cln_read_deadline_test() ->
+    meck:new(damage_cln, [non_strict]),
+    try
+        meck:expect(damage_cln, status, fun() ->
+            #{enabled => true, core_configured => true, cln_pool => true}
+        end),
+        meck:expect(damage_cln, getinfo, fun() -> #{alias => <<"Node">>} end),
+        meck:expect(damage_cln, list_funds, fun() ->
+            #{outputs => [#{amount_msat => 42000, reserved => false, status => <<"confirmed">>}],
+                channels => []}
+        end),
+        meck:expect(damage_cln, list_peerchannels, fun() -> #{channels => []} end),
+        meck:expect(damage_cln, feerates, fun() -> timer:sleep(1500), #{} end),
+        ?assertMatch(#{wallet_state := degraded, fee_estimates := null,
+            balances := #{onchain := #{source_available := true, confirmed_spendable_sats := 42}},
+            sources := #{feerates := #{ok := false, kind := transport}},
+            health_issues := [#{source := <<"feerates">>, code := transport}]},
+            damage_node_wallet_http:wallet_get_summary(300)),
+        meck:expect(damage_cln, feerates, fun() -> #{} end),
+        meck:expect(damage_cln, list_funds, fun() -> timer:sleep(1500), #{} end),
+        ?assertMatch(#{wallet_state := degraded, capabilities := #{send_onchain := false},
+            balances := #{onchain := #{source_available := false}, lightning := #{source_available := true}}},
+            damage_node_wallet_http:wallet_get_summary(300))
+    after
+        meck:unload(damage_cln)
+    end.
+
+cln_activity_partial_test() ->
+    Mods = [damage_cln, cowboy_req],
+    lists:foreach(fun(M) -> meck:new(M, [non_strict]) end, Mods),
+    try
+        meck:expect(cowboy_req, parse_qs, fun(_) -> [{<<"limit">>, <<"1">>}] end),
+        meck:expect(cowboy_req, set_resp_header, fun(K, V, Req) -> Req#{K => V} end),
+        meck:expect(damage_cln, list_transactions, fun() -> #{transactions => [#{txid => <<"t">>}]} end),
+        meck:expect(damage_cln, list_pays, fun() -> #{code => 1502, message => <<"Denied">>} end),
+        meck:expect(damage_cln, list_all_invoices, fun(#{page_limit := 1, order := desc}) ->
+            {ok, [#{label => <<"first">>}, #{label => <<"second">>}]}
+        end),
+        State = #{action => wallet_activity, node_admin => true},
+        {Json, Req, State} = damage_node_wallet_http:to_json(#{}, State),
+        ?assertEqual(<<"private, no-store">>, maps:get(<<"cache-control">>, Req)),
+        ?assertMatch(#{<<"ok">> := true, <<"onchain">> := [#{<<"txid">> := <<"t">>}],
+            <<"incoming_invoices">> := [#{<<"label">> := <<"first">>}],
+            <<"sources">> := #{<<"listpays">> := #{<<"ok">> := false, <<"kind">> := <<"rpc">>}}},
+            jsx:decode(Json, [return_maps])),
+        ?assertEqual(1, meck:num_calls(damage_cln, list_pays, 0))
+    after
+        lists:foreach(fun meck:unload/1, Mods)
+    end.

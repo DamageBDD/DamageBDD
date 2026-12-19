@@ -1,11 +1,8 @@
 %%%-------------------------------------------------------------------
 %%% damage_balance_cache.erl
-%%% Fast dashboard balances using Aeternity Middleware + SWR cache.
-%%%
-%%% Dashboard rule:
-%%%   - return cached balance immediately when possible
-%%%   - refresh in background when stale
-%%%   - never mine a contract tx just to read a token balance
+%%% The execution cache uses stale-while-revalidate. Dashboard reads
+%%% use a separate short-lived cache with per-source availability and a
+%%% shared deadline. Neither path should mine a transaction to read a balance.
 %%%-------------------------------------------------------------------
 -module(damage_balance_cache).
 
@@ -29,6 +26,8 @@
 -export([
     snapshot/1,
     public_snapshot/1,
+    wallet_snapshot/3,
+    invalidate_wallet/1,
     read_token_balance/1,
     snapshot/2,
     damage_balance/1,
@@ -52,6 +51,7 @@
 -define(DEFAULT_HARD_MS, 300000).
 -define(DEFAULT_REQUEST_TIMEOUT_MS, 60000).
 -define(DEFAULT_REFRESH_DELAY_MS, 2500).
+-define(WALLET_TIMEOUT_MS, 6000).
 
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -60,12 +60,53 @@ init([]) ->
     create_table(),
     {ok, #{}}.
 
+%% Only the display cache uses this server's state. Never feed a partial
+%% dashboard read into execution billing, or a managed ledger to a public read.
+handle_call({wallet, Key, Force}, From, State) ->
+    Now = erlang:monotonic_time(millisecond),
+    case maps:get(Key, State, undefined) of
+        {cached, _, Until, Snap} when not Force, Now < Until ->
+            {reply, annotate(Snap, false, maps:get(updated_at_ms, Snap)), State};
+        Ref when is_reference(Ref) ->
+            {Key, Waiting} = maps:get(Ref, State),
+            {noreply, State#{Ref := {Key, [From | Waiting]}}};
+        _ ->
+            {_, Ref} = spawn_monitor(fun() -> exit({wallet_result, read_wallet(Key, Force)}) end),
+            {noreply, State#{Key => Ref, Ref => {Key, [From]}}}
+    end;
 handle_call(_Call, _From, State) ->
     {reply, ok, State}.
 
+handle_cast({invalidate_wallet, Account}, State) ->
+    %% Removing the current generation detaches pending reads as well. Their
+    %% callers still get a labelled reply, but they cannot refill the cache.
+    {noreply, maps:without([wallet_key(Account, public), wallet_key(Account, managed)], State)};
 handle_cast(_Cast, State) ->
     {noreply, State}.
 
+handle_info({'DOWN', Ref, process, _Pid, Reason}, State) when is_map_key(Ref, State) ->
+    {{Key, Waiting}, Rest} = maps:take(Ref, State),
+    Current = maps:get(Key, Rest, undefined) =:= Ref,
+    Snap = case Reason of
+        {wallet_result, Result} -> Result;
+        _ -> wallet_result(Key, #{})
+    end,
+    Reply = annotate(Snap, not Current, maps:get(updated_at_ms, Snap)),
+    lists:foreach(fun(From) -> gen_server:reply(From, Reply) end, Waiting),
+    case Current of
+        true ->
+            Ttl = max(0, min(fresh_ms(), ?DEFAULT_FRESH_MS)),
+            Until = erlang:monotonic_time(millisecond) + Ttl,
+            erlang:send_after(Ttl, self(), {expire_wallet, Key, Ref}),
+            {noreply, Rest#{Key := {cached, Ref, Until, Snap}}};
+        false ->
+            {noreply, Rest}
+    end;
+handle_info({expire_wallet, Key, Ref}, State) ->
+    case maps:get(Key, State, undefined) of
+        {cached, Ref, _, _} -> {noreply, maps:remove(Key, State)};
+        _ -> {noreply, State}
+    end;
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -224,6 +265,7 @@ warm(Account) ->
 
 invalidate(AeAccount0) ->
     AeAccount = normalize_account(AeAccount0),
+    invalidate_wallet(AeAccount),
     ensure_table(),
     ets:delete(?TAB, {snapshot, AeAccount}),
     ets:delete(?TAB, {refreshing, AeAccount}),
@@ -232,6 +274,7 @@ invalidate(AeAccount0) ->
 %% Keep old value visible, force next read to return stale and refresh.
 mark_dirty(AeAccount0) ->
     AeAccount = normalize_account(AeAccount0),
+    invalidate_wallet(AeAccount),
     ensure_table(),
     Now = now_ms(),
     case ets:lookup(?TAB, {snapshot, AeAccount}) of
@@ -250,12 +293,14 @@ mark_dirty(AeAccount0) ->
 
 debit_damage(AeAccount0, Amount0) ->
     AeAccount = normalize_account(AeAccount0),
+    invalidate_wallet(AeAccount),
     Amount = to_integer(Amount0),
     optimistic_damage_delta(AeAccount, -Amount),
     delayed_refresh(AeAccount, refresh_delay_ms()).
 
 credit_damage(AeAccount0, Amount0) ->
     AeAccount = normalize_account(AeAccount0),
+    invalidate_wallet(AeAccount),
     Amount = to_integer(Amount0),
     optimistic_damage_delta(AeAccount, Amount),
     delayed_refresh(AeAccount, refresh_delay_ms()).
@@ -295,47 +340,100 @@ fetch_with_timeout(AeAccount, TimeoutMs, ForceTop) ->
         {error, timeout}
     end.
 
-%% Wallet-only reads never call the composite cache or NWC/identity resolvers.
-%% Do not convert an upstream failure into a displayed zero balance.
-public_snapshot(AeAccount) when is_binary(AeAccount) ->
-    Damage =
-        try
-            Contract = token_contract(),
-            case
-                mdw_get_json(fun(Prefix) ->
-                    Prefix ++ "v3/aex9/" ++ Contract ++
-                        "/balances/" ++ binary_to_list(AeAccount)
-                end)
-            of
-                {ok, Json} -> extract_damage_amount(Json, Contract);
-                _ -> null
-            end
-        catch
-            _:_ -> null
+%% The two dashboard routes share a short-lived snapshot, including the
+%% already-read session records for the managed wallet's activity view.
+%% The HTTP layer selects which fields to expose on each route.
+public_snapshot(Account) ->
+    wallet_snapshot(Account, public, false).
+
+-spec wallet_snapshot(binary(), public | managed, boolean()) -> map().
+wallet_snapshot(Account, Mode, Force) when
+    is_binary(Account), (Mode =:= managed orelse Mode =:= public), is_boolean(Force)
+->
+    Key = wallet_key(Account, Mode),
+    case whereis(?MODULE) of
+        undefined ->
+            %% Allow a read during application startup without creating a
+            %% process-owned ETS table in the short-lived HTTP handler.
+            Snap = read_wallet(Key, Force),
+            annotate(Snap, false, maps:get(updated_at_ms, Snap));
+        Pid ->
+            gen_server:call(Pid, {wallet, Key, Force}, ?WALLET_TIMEOUT_MS + 1000)
+    end.
+
+wallet_key(Account, Mode) ->
+    {Account, Mode, token_contract()}.
+
+invalidate_wallet(Account) ->
+    gen_server:cast(?MODULE, {invalidate_wallet, normalize_account(Account)}).
+
+read_wallet({Account, Mode, Contract} = Key, Force) ->
+    Sources = #{
+        damage => fun() ->
+            {ok, N} = read_token_balance(Account, list_to_binary(Contract), mdw_top_query(Force)),
+            N
         end,
-    Ae =
-        try damage_ae:get_ae_balance(AeAccount) of
-            #{balance := B} when is_integer(B), B >= 0 -> B;
-            #{<<"balance">> := B} when is_integer(B), B >= 0 -> B;
-            _ -> null
-        catch
-            _:_ -> null
-        end,
-    #{
-        status => <<"ok">>,
-        address => AeAccount,
-        damage => Damage,
-        ae => Ae,
+        ae => fun() -> wallet_ae(Account) end
+    },
+    Reads = case Mode of
+        public -> Sources;
+        managed -> Sources#{ledger => fun() -> wallet_ledger(Account) end}
+    end,
+    Budget = max(0, min(?WALLET_TIMEOUT_MS, request_timeout_ms())),
+    wallet_result(Key, damage_wallet_reads:run(Reads, Budget)).
+
+wallet_ae(Account) ->
+    Result = damage_ae:get_ae_balance(Account),
+    Account = maps:get(id, Result, maps:get(<<"id">>, Result, Account)),
+    wallet_amount(maps:get(balance, Result, maps:get(<<"balance">>, Result, null))).
+
+wallet_ledger(Account) ->
+    %% An AE address is not an NWC client key. Use the wallet's established
+    %% account total over the same session window as /api/nwc/sessions.
+    case damage_nwc_http:resolve_user_ledger_ct(Account) of
+        {ok, Ct} ->
+            LedgerCt = iolist_to_binary(Ct),
+            {ok, Sessions} = damage_nwc_ledger_events:sessions(LedgerCt, 200),
+            Total = lists:sum([
+                wallet_amount(maps:get(balance_msat, S, maps:get(<<"balance_msat">>, S, null)))
+             || S <- Sessions
+            ]),
+            #{configured => true, session_count => length(Sessions), ledger_ct => LedgerCt,
+                balance_msat => Total, nwc_sessions => Sessions};
+        {error, account_registry_absent} -> #{configured => false};
+        {error, {ledger_absent, _}} -> #{configured => false};
+        _ -> unavailable
+    end.
+
+wallet_amount(N) when is_integer(N), N >= 0 -> N;
+wallet_amount(B) when is_binary(B) -> wallet_amount(binary_to_integer(B));
+wallet_amount(L) when is_list(L) -> wallet_amount(list_to_integer(L)).
+
+wallet_result({Account, Mode, _}, Values) ->
+    Damage = maps:get(damage, Values, null),
+    Ae = maps:get(ae, Values, null),
+    Ledger = maps:get(ledger, Values, #{}),
+    Msats = maps:get(balance_msat, Ledger, null),
+    Source = case Mode of public -> <<"public_chain_reads">>; managed -> <<"wallet_reads">> end,
+    Ledger#{
+        status => <<"ok">>, address => Account, id => Account,
+        source => Source, updated_at_ms => now_ms(),
+        amount => Damage, damage => Damage, ae => Ae, balance_msat => Msats,
+        sats => case Msats of null -> null; _ -> Msats div 1000 end,
         damage_available => is_integer(Damage),
         ae_available => is_integer(Ae),
+        sats_available => is_integer(Msats),
+        damage_raw => wallet_raw(Damage),
+        ae_raw => wallet_raw(Ae),
+        balance_msat_raw => wallet_raw(Msats),
         damage_display => public_units(Damage, ?DAMAGE_DECIMALS),
-        ae_display => public_units(Ae, ?AE_DECIMALS),
-        balance_msat => null,
-        sats => null,
-        sats_available => false,
-        source => <<"public_chain_reads">>,
-        updated_at_ms => now_ms()
+        ae_display => public_units(Ae, ?AE_DECIMALS)
     }.
+
+%% Keep the legacy numeric fields alongside lossless atomic strings.
+wallet_raw(null) -> null;
+wallet_raw(Amount) -> integer_to_binary(Amount).
+
 public_units(null, _) -> null;
 public_units(Amount, Decimals) -> units(Amount, Decimals).
 
@@ -375,10 +473,12 @@ fetch_snapshot(AeAccount, ForceTop) ->
 %% missing data by returning zero. Here both identity and amount must match.
 -spec read_token_balance(binary()) -> {ok, non_neg_integer()} | unavailable.
 read_token_balance(<<"ak_", _/binary>> = Account) ->
-    Contract = list_to_binary(token_contract()),
+    read_token_balance(Account, list_to_binary(token_contract()), "").
+
+read_token_balance(Account, Contract, Query) ->
     Indexed = try
         mdw_get_json(fun(Prefix) ->
-            [Prefix, "v3/aex9/", Contract, "/balances/", Account]
+            [Prefix, "v3/aex9/", Contract, "/balances/", Account, Query]
         end, erlang:min(5000, request_timeout_ms()))
     catch
         _:_ -> unavailable

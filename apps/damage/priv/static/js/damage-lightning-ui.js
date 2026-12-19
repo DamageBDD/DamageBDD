@@ -11,7 +11,7 @@ function invoicePolling() {
         .then(res => res.json())
         .then(data => {
             if (data.status === "paid") {
-                console.log("✅ Invoice paid");
+                document.dispatchEvent(new Event("balance:refresh"));
 
                 // Hide the entire lightning QR section
                 const qrSection = document.getElementById("lnqr");
