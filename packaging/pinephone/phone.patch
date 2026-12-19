@@ -1,0 +1,414 @@
+diff --git a/apps/damage/src/damage_app.erl b/apps/damage/src/damage_app.erl
+index 2ea1ae5..50f48ee 100644
+--- a/apps/damage/src/damage_app.erl
++++ b/apps/damage/src/damage_app.erl
+@@ -215,5 +215,8 @@ run_start_phase(start_trails_http, _StartType, []) ->
+     ],
+     Smtp = gen_smtp_server:child_spec(gen_smtp_server, damage_smtp_server, SmtpOptions),
+-    {ok, _} = supervisor:start_child(damage_sup, Smtp),
++    case application:get_env(damage, smtp_server_enabled, false) of
++        true -> {ok, _} = supervisor:start_child(damage_sup, Smtp);
++        false -> ok
++    end,
+     Dispatch = get_trails(),
+     damage_metrics:init(),
+@@ -224,6 +227,9 @@ run_start_phase(damage, _StartType, []) ->
+     ?LOG_INFO("Started Damage.");
+ run_start_phase(register_node, _StartType, []) ->
+-    ?LOG_INFO("registering node."),
+-    case ensure_distribution() of
++    Distribution = case application:get_env(damage, phone_distribution, false) of
++        true -> ensure_distribution();
++        false -> {ok, nonode@nohost, none, disabled}
++    end,
++    case Distribution of
+         {ok, NodeName, NameDomain, StartState} ->
+             ?LOG_INFO("Erlang distribution ~p as ~p using ~p", [
+@@ -254,6 +260,9 @@ run_start_phase(init_chain, _StartType, []) ->
+ %% --- Essentials setup phase (parity with setup.sh) --------------------------
+ run_start_phase(setup_essentials, _StartType, []) ->
+-    ?LOG_INFO("setup_essentials: scheduling async setup."),
+-    spawn(fun ensure_lightpanda_asset/0),
++    %% Never fetch an x86 browser on ARM.
++    case application:get_env(damage, setup_lightpanda, false) of
++        true -> spawn(fun ensure_lightpanda_asset/0);
++        false -> ok
++    end,
+     ok.
+
+@@ -286,4 +295,10 @@ maybe_bootstrap_node_contracts() ->
+
+ run_node_bootstrap() ->
++    case application:get_env(damage, phone_auto_contracts, false) of
++        false -> deferred;
++        true -> run_enabled_bootstrap()
++    end.
++
++run_enabled_bootstrap() ->
+     %% Compatibility bridge for older damage_contract_bootstrap revisions that
+     %% call dets:lookup/2 directly using the secrets DETS table name.  Opening
+@@ -327,7 +342,7 @@ ensure_secret_store_open() ->
+
+ maybe_load_schedules() ->
+-    case node_unlocked() of
++    case application:get_env(damage, phone_auto_contracts, false) andalso node_unlocked() of
+         false ->
+-            ?LOG_INFO("Schedule loading deferred until secrets are unlocked.", []),
++            ?LOG_INFO("Schedule loading needs an unlocked node and phone_auto_contracts.", []),
+             deferred;
+         true ->
+diff --git a/apps/damage/src/damage_sup.erl b/apps/damage/src/damage_sup.erl
+index a3598ce..5019687 100644
+--- a/apps/damage/src/damage_sup.erl
++++ b/apps/damage/src/damage_sup.erl
+@@ -410,3 +410,14 @@ damage_mm_original_init(Args) ->
+ %% DAMAGE_MM_DURABLE_BOOT_V1
+ init(Args) ->
+-    damage_mm_sup:with_child(damage_mm_original_init(Args)).
++    {ok, {Flags, Children}} = damage_mm_sup:with_child(damage_mm_original_init(Args)),
++    %% Drop server-only background workers, retaining verification, local
++    %% accounts, the locked wallet, HTTP, storage and the execution pools.
++    Omit = [nostr_pool, damage_aemdw, damage_analytics_indexer, damage_hwmon,
++            damage_ssh_tunnel_listener, damage_ssh_git_listener, damage_nostr,
++            damage_nwc_listener, damage_nwc_invoice_watch_sup, damage_mm_sup,
++            ecai_mm_control, ecai_mm_price_cache, liquidity_ltr_server,
++            damage_nsecbunker_sup, damage_nsecbunker_handoff],
++    {ok, {Flags, [C || C <- Children, not lists:member(phone_id(C), Omit)]}}.
++
++phone_id(#{id := Id}) -> Id;
++phone_id({Id, _, _, _, _, _}) -> Id.
+diff --git a/apps/damage/src/price_feed.erl b/apps/damage/src/price_feed.erl
+index c0e3a21..c895fcc 100644
+--- a/apps/damage/src/price_feed.erl
++++ b/apps/damage/src/price_feed.erl
+@@ -161,5 +161,8 @@ damage_to_sats(Damage0) ->
+
+ init([]) ->
+-    self() ! fetch,
++    case application:get_env(damage, phone_price_feed, false) of
++        true -> self() ! fetch;
++        false -> ok
++    end,
+     {ok, #state{}}.
+
+diff --git a/apps/ecai/src/ecai_sup.erl b/apps/ecai/src/ecai_sup.erl
+index 97d5523..8ee6533 100644
+--- a/apps/ecai/src/ecai_sup.erl
++++ b/apps/ecai/src/ecai_sup.erl
+@@ -115,5 +115,13 @@ init([]) ->
+             PoolSpecs,
+     ?LOG_DEBUG("Worker definitions ~p~n", [PoolSpecs0]),
+-    {ok, {SupFlags, PoolSpecs0}}.
++    Workers = case application:get_env(ecai, phone_background_workers, false) of
++        true -> PoolSpecs0;
++        false -> [C || C <- PoolSpecs0, phone_worker(C)]
++    end,
++    {ok, {SupFlags, Workers}}.
++
++phone_worker(#{id := Id}) ->
++    not lists:member(Id, [ecai_blender, wikipedia_loader, ecai_aws_setup_sup, ecai_eval_sup]);
++phone_worker(_) -> true.
+
+ conversation_history_specs() ->
+@@ -211,5 +219,13 @@ code_security_specs() ->
+             ];
+         false ->
+-            [];
++            %% Keep the chat backend independent of the code learner.
++            case application:get_env(ecai, phone_chat_pool, false) of
++                true ->
++                    [ecai_llm_settings:child_spec(), ecai_model_internals:child_spec(),
++                     #{id => ecai_ollama_pool, start => {ecai_ollama_pool, start_link, [#{state_root => ecai_paths:state_dir()}]},
++                       restart => permanent, shutdown => 5000, type => worker,
++                       modules => [ecai_ollama_pool]}];
++                false -> []
++            end;
+         Invalid ->
+             erlang:error({invalid_configuration, code_security_enabled, Invalid})
+@@ -225,5 +241,5 @@ vulnerability_monitor_specs() ->
+             rescan_unchanged => RescanUnchanged
+         })
+-     || App <- [damage, ecai, erm]
++     || App <- application:get_env(ecai, phone_monitor_apps, [])
+     ].
+
+diff --git a/apps/erm/priv/chat/chat.css b/apps/erm/priv/chat/chat.css
+index 11b6973..9028c5a 100644
+--- a/apps/erm/priv/chat/chat.css
++++ b/apps/erm/priv/chat/chat.css
+@@ -73,2 +73,14 @@ window.erm-chat-login { background: #242424; color: #ececec; font-family: "Inter
+ .erm-chat-login .chat-primary { background: #b2d7ca; color: #15221d; font-weight: 600; }
+ .erm-chat-login .chat-login-buttons { padding-top: 6px; }
++
++/* PinePhone portrait, including the 2x scale used by mobile shells. */
++.erm-chat .chat-header, .erm-chat .chat-sidebar, .erm-chat .chat-transcript,
++.erm-chat .chat-composer-wrap { padding: 6px; }
++.erm-chat .chat-composer-card, .erm-chat .chat-message { padding: 6px; }
++.erm-chat .chat-welcome { margin: 8px; }
++.erm-chat .chat-welcome-title { font-size: 22px; }
++.erm-chat .chat-suggestion, .erm-chat .chat-panel { margin: 4px; padding: 8px; }
++.erm-chat .chat-brand, .erm-chat .chat-history { padding: 4px; }
++.erm-chat .chat-search { margin-bottom: 4px; }
++.erm-chat button, .erm-chat-login button { min-height: 32px; padding: 6px 8px; }
++.erm-chat-login .chat-login-panel { min-width: 0; padding: 12px; }
+diff --git a/apps/erm/src/erm.app.src b/apps/erm/src/erm.app.src
+index a48080a..d2beee5 100644
+--- a/apps/erm/src/erm.app.src
++++ b/apps/erm/src/erm.app.src
+@@ -25,6 +25,5 @@
+                 cowboy_swagger,
+                 gproc,
+-                erlexec,
+-                damage
++                erlexec
+             ]
+         },
+diff --git a/apps/erm/src/erm_app.erl b/apps/erm/src/erm_app.erl
+index c57671e..7231180 100644
+--- a/apps/erm/src/erm_app.erl
++++ b/apps/erm/src/erm_app.erl
+@@ -19,5 +19,9 @@
+
+ start(_StartType, _StartArgs) ->
+-    erm_sup:start_link().
++    %% OTP has read the isolated C-node cookie. Restore the login home
++    %% before ERM starts GTK or reads user preferences.
++    true = os:putenv("HOME", os:getenv("ERM_PHONE_HOME")),
++    true = os:unsetenv("ERM_PHONE_HOME"),
++    erm_sup:start_link(userspace).
+
+ get_trails() ->
+diff --git a/apps/erm/src/erm_chat.erl b/apps/erm/src/erm_chat.erl
+index c2869fd..27e83ef 100644
+--- a/apps/erm/src/erm_chat.erl
++++ b/apps/erm/src/erm_chat.erl
+@@ -16,5 +16,5 @@
+                 chats = #{}, order = [], active, jobs = #{}, sidebar_epoch = 0,
+                 view_epoch = 0, personalities = [], projects = [],
+-                sidebar = true, connection = false, selectors = false,
++                sidebar = false, connection = false, selectors = false,
+                 login = undefined, login_open = false,
+                 delete_confirm = undefined, notice = <<"Ready">>, visible = true}).
+@@ -359,5 +359,5 @@ result(#{kind := personalities}, {ok, P}, S) ->
+     Name = personality_name(maps:get(<<"personality_ref">>,
+              maps:get(conversation, active_chat(S)), <<"default">>), Items),
+-    ui(w(personality, S), {label, <<Name/binary, "  ▾"/utf8>>}),
++    ui(w(personality, S), {label, <<(truncate(Name, 16))/binary, "  ▾"/utf8>>}),
+     S#state{personalities = Items};
+ result(#{kind := projects}, {ok, P}, S) ->
+@@ -548,5 +548,5 @@ search(Text, S) ->
+     end.
+
+-action(new, S) -> new_chat(save_draft(S));
++action(new, S) -> new_chat(save_draft(phone_main(S)));
+ action(Action, S) when Action =:= new_window; Action =:= open_in_new_window ->
+     case start_window(Action, S) of
+@@ -564,5 +564,5 @@ action({direct, Direct}, S) ->
+         {false, _} -> <<"New messages will use your configured knowledge indexes.">>
+     end, Next);
+-action({open, Id}, S) -> open_chat(Id, save_draft(S));
++action({open, Id}, S) -> open_chat(Id, save_draft(phone_main(S)));
+ action({earlier, Id}, #state{active = Id} = S0) ->
+     S = save_draft(S0), C = active_chat(S),
+@@ -585,5 +585,7 @@ action(refresh, S) ->
+     end;
+ action(sidebar, S) ->
+-    Show = not S#state.sidebar, ui(w(sidebar, S), {show, Show}), S#state{sidebar = Show};
++    Show = not S#state.sidebar,
++    ui(w(sidebar, S), {show, Show}), ui(w(main, S), {show, not Show}),
++    S#state{sidebar = Show};
+ action(auth_button, S) ->
+     case maps:get(token, S#state.config, <<>>) of
+@@ -594,8 +596,9 @@ action(login_submit, S) -> start_login(S);
+ action(login_cancel, S) -> close_login(S);
+ action(login_bearer, S) ->
+-    S1 = close_login(S),
++    S1 = phone_main(close_login(S)),
+     ui(w(connection, S1), {show, true}),
+     S1#state{connection = true};
+-action(connection, S) ->
++action(connection, S0) ->
++    S = phone_main(S0),
+     Show = not S#state.connection, ui(w(connection, S), {show, Show}),
+     S#state{connection = Show};
+@@ -719,9 +722,11 @@ open_login(Message, #state{login = undefined} = S0) ->
+     try
+         LoginWindow = create(window, erm_chat_login_window, gtkgs:server(),
+-            [{title, <<"Sign in to ECAI">>}, {width, 480}, {height, 490},
+-             {min_width, 400}, {class, "erm-chat-login"},
++            [{title, <<"Sign in to ECAI">>}, {width, 340}, {height, 570}, {min_height, 240},
++             {min_width, 300}, {class, "erm-chat-login"},
+              {window_role, "chat-login"}, {modal, true},
+              {transient_for_class, S0#state.instance}]),
+-        Box = frame(LoginWindow, vertical, "chat-login-panel", [{spacing, 12}]),
++        LoginScroll = create(scrolled, erm_chat_login_scroll, LoginWindow,
++            [{expand, true}, {hscroll, never}, {vscroll, automatic}]),
++        Box = frame(LoginScroll, vertical, "chat-login-panel", [{spacing, 6}]),
+         _ = label(Box, <<"Sign in to ECAI">>, "chat-login-title", []),
+         _ = label(Box, <<"Your account credentials stay in memory and are sent to the configured ECAI server.">>,
+@@ -738,5 +743,5 @@ open_login(Message, #state{login = undefined} = S0) ->
+              {data, {action, login_submit}}]),
+         Status = label(Box, Message, "chat-login-status", [{wrap, true}]),
+-        Buttons = frame(Box, horizontal, "chat-login-buttons", [{spacing, 8}]),
++        Buttons = frame(Box, vertical, "chat-login-buttons", [{spacing, 4}]),
+         _ = button(Buttons, <<"Use bearer token">>, login_bearer, "chat-quiet"),
+         _ = button(Buttons, <<"Cancel">>, login_cancel, "chat-quiet"),
+@@ -839,14 +844,20 @@ update_auth_control(S) ->
+     ui(w(auth_button, S), {label, Label}).
+
++phone_main(#state{sidebar = true} = S) -> action(sidebar, S);
++phone_main(S) -> S.
++
+ %% Native layout. All dynamic server IDs remain data, never atoms.
+ build_ui(Config, Options, Instance) ->
+     Server = gtkgs:server(),
+     Window = create(window, erm_chat_window, Server,
+-        [{title, <<"ECAI · ERM Chat"/utf8>>}, {width, maps:get(width, Options, 1180)},
+-         {height, maps:get(height, Options, 820)}, {min_width, 640}, {min_height, 480}, {wm_class, "erm_chat"},
++        [{title, <<"ECAI · ERM Chat"/utf8>>}, {width, maps:get(width, Options, 360)},
++         {height, maps:get(height, Options, 640)}, {min_width, 300}, {min_height, 260}, {wm_class, "erm_chat"},
+          {wm_instance, "erm_chat"}, {window_role, "chat"}, {class, <<"erm-chat ", Instance/binary>>},
+          {chat_shortcuts, true}, {data, {action, shortcuts}}]),
+     Root = frame(Window, horizontal, "chat-root", [{expand, true}]),
+-    Sidebar = frame(Root, vertical, "chat-sidebar", [{width, 252}, {vexpand, true}]),
++    SidebarPage = create(scrolled, erm_chat_sidebar_scroll, Root,
++        [{expand, true}, {show, false}, {hscroll, never}, {vscroll, automatic}]),
++    Sidebar = frame(SidebarPage, vertical, "chat-sidebar", [{expand, true}]),
++    _ = button(Sidebar, <<"Back to chat">>, sidebar, "chat-new"),
+     _ = label(Sidebar, <<"E C A I">>, "chat-brand", []),
+     _ = button(Sidebar, <<"＋  New chat"/utf8>>, new, "chat-new"),
+@@ -856,5 +867,5 @@ build_ui(Config, Options, Instance) ->
+     _ = label(Sidebar, <<"CONVERSATIONS">>, "chat-section", []),
+     History = create(scrolled, erm_chat_history, Sidebar,
+-        [{vexpand, true}, {hscroll, never}, {vscroll, automatic}]),
++        [{height, 150}, {vexpand, true}, {hscroll, never}, {vscroll, automatic}]),
+     _ = button(Sidebar, <<"↻  Refresh history"/utf8>>, refresh, "chat-sidebar-button"),
+     _ = button(Sidebar, <<"Connection">>, connection, "chat-sidebar-button"),
+@@ -863,14 +874,14 @@ build_ui(Config, Options, Instance) ->
+     _ = label(Sidebar, <<"ERM  /  Native GTK">>, "chat-muted", []),
+     Main = frame(Root, vertical, "chat-main", [{expand, true}]),
+-    Header = frame(Main, horizontal, "chat-header", [{hexpand, true}, {spacing, 10}]),
++    Header = frame(Main, horizontal, "chat-header", [{hexpand, true}, {spacing, 4}]),
+     _ = button(Header, <<"☰"/utf8>>, sidebar, "chat-icon"),
+     Personality = button(Header, <<"ECAI  ▾"/utf8>>, selectors, "chat-personality"),
+-    Title = create(entry, erm_chat_title, Header, [{text, "New chat"},
++    Title = create(entry, erm_chat_title, Sidebar, [{text, "New chat"},
+         {class, "chat-title"}, {hexpand, true}, {data, {action, rename}},
+         {tooltip, "Rename conversation: edit the title and press Enter"}]),
+-    Popout = button(Header, <<"↗"/utf8>>, open_in_new_window, "chat-icon"),
++    Popout = button(Sidebar, <<"↗"/utf8>>, open_in_new_window, "chat-icon"),
+     ui(Popout, [{tooltip, "Open in new window"}, {show, false}]),
+-    Pin = button(Header, <<"Pin">>, pin, "chat-quiet"),
+-    _ = button(Header, <<"Delete">>, delete, "chat-quiet"),
++    Pin = button(Sidebar, <<"Pin">>, pin, "chat-quiet"),
++    _ = button(Sidebar, <<"Delete">>, delete, "chat-quiet"),
+     Connection = frame(Main, vertical, "chat-panel", [{spacing, 8}, {show, false}]),
+     _ = label(Connection, <<"Connect to ECAI">>, "chat-panel-title", []),
+@@ -901,5 +912,6 @@ build_ui(Config, Options, Instance) ->
+         [{wrap, true}, {editable, true}, {submit_on_enter, true}, {hexpand, true},
+          {class, "chat-composer"}, {data, {action, submit}}]),
+-    Controls = frame(ComposerCard, horizontal, "chat-composer-controls", [{spacing, 10}]),
++    Controls = frame(ComposerCard, horizontal, "chat-composer-controls", [{spacing, 4}]),
++    Recovery = frame(ComposerCard, vertical, "chat-recovery", [{spacing, 2}]),
+     Modes = frame(Controls, horizontal, "chat-modes", [{spacing, 2}]),
+     Indexed = button(Modes, <<"Indexed">>, {direct, false}, "chat-mode"),
+@@ -907,9 +919,7 @@ build_ui(Config, Options, Instance) ->
+     ui(Indexed, {tooltip, "Search knowledge indexes before answering"}),
+     ui(Direct, {tooltip, "Chat with the model directly, without a knowledge index"}),
+-    _ = label(Controls, <<"Enter to send · Shift+Enter for a new line"/utf8>>,
+-              "chat-hint", [{hexpand, true}, {wrap, true}]),
+-    Check = button(Controls, <<"Check reply">>, refresh, "chat-quiet"),
+-    Recover = button(Controls, <<"Try in new chat">>, recover_draft, "chat-quiet"),
+-    Stop = button(Controls, <<"Stop waiting">>, stop_waiting, "chat-quiet"),
++    Check = button(Recovery, <<"Check reply">>, refresh, "chat-quiet"),
++    Recover = button(Recovery, <<"Try in new chat">>, recover_draft, "chat-quiet"),
++    Stop = button(Recovery, <<"Stop waiting">>, stop_waiting, "chat-quiet"),
+     Send = button(Controls, <<"Send  ↑"/utf8>>, submit, "chat-send"),
+     Status = label(ComposerWrap, <<"Ready">>, "chat-status", [{wrap, true}, {hexpand, true}]),
+@@ -918,5 +928,5 @@ build_ui(Config, Options, Instance) ->
+     ui(Stop, {show, false}), ui(Check, {show, false}), ui(Recover, {show, false}),
+     ui(Window, {show, true}), ui(Composer, {focus, true}),
+-    {Window, #{sidebar => Sidebar, history => History, title => Title,
++    {Window, #{main => Main, sidebar => SidebarPage, history => History, title => Title,
+         personality => Personality, pin => Pin, popout => Popout, connection => Connection,
+         indexed => Indexed, direct => Direct,
+@@ -931,5 +941,5 @@ render_sidebar(S) ->
+             {ok, C} ->
+                 Meta = maps:get(conversation, C),
+-                Title = truncate(maps:get(<<"title">>, Meta, <<"New chat">>), 29),
++                Title = truncate(maps:get(<<"title">>, Meta, <<"New chat">>), 20),
+                 Pin = case maps:get(<<"pinned">>, Meta, false) of true -> <<"• "/utf8>>; _ -> <<>> end,
+                 Class = case Id =:= S#state.active of true -> "chat-history active";
+@@ -952,5 +962,5 @@ render_active(S, Scroll) ->
+     Ref = maps:get(<<"personality_ref">>, Meta, <<"default">>),
+     Name = personality_name(Ref, S#state.personalities),
+-    ui(w(personality, S), {label, <<Name/binary, "  ▾"/utf8>>}),
++    ui(w(personality, S), {label, <<(truncate(Name, 16))/binary, "  ▾"/utf8>>}),
+     ui(w(pin, S), {label, case maps:get(<<"pinned">>, Meta, false) of
+                                     true -> <<"Unpin">>; _ -> <<"Pin">> end}),
+diff --git a/apps/erm/src/erm_cli_apps.erl b/apps/erm/src/erm_cli_apps.erl
+index 8b61107..f507364 100644
+--- a/apps/erm/src/erm_cli_apps.erl
++++ b/apps/erm/src/erm_cli_apps.erl
+@@ -20,4 +20,5 @@ open(Name) -> open_with(Name, fun erlang:apply/3).
+ catalog() ->
+     [
++        {"home", "PinePhone home", home},
+         {"lens", "Short video and photo feed", lens},
+         {"chat", "ECAI conversations", chat},
+@@ -122,4 +123,5 @@ launch(App, Call, Retries) ->
+     end.
+
++dispatch(home, Call) -> Call(erm_pinephone, show, []);
+ dispatch(lens, Call) -> Call(erm_lens, show, []);
+ dispatch(chat, Call) -> Call(erm_chat, show, []);
+diff --git a/apps/erm/src/erm_locate_schedule.erl b/apps/erm/src/erm_locate_schedule.erl
+index 7e8ec81..baacb66 100644
+--- a/apps/erm/src/erm_locate_schedule.erl
++++ b/apps/erm/src/erm_locate_schedule.erl
+@@ -5,5 +5,5 @@
+ -export([defaults/0, load/0, save/1, path/0]).
+
+-defaults() -> #{enabled => true, interval => 300, rescan_at => <<>>}.
++defaults() -> #{enabled => false, interval => 300, rescan_at => <<>>}.
+
+ path() ->
+diff --git a/apps/erm/src/erm_node_unlock.erl b/apps/erm/src/erm_node_unlock.erl
+index 7ed2b17..ff7a8ae 100644
+--- a/apps/erm/src/erm_node_unlock.erl
++++ b/apps/erm/src/erm_node_unlock.erl
+@@ -72,11 +72,11 @@ init([]) ->
+
+ tree() ->
+-    [{window, node_unlock_window, [{title, "Unlock DamageBDD node"}, {width, 430},
+-        {height, 220}, {show, false}, {wm_class, "erm_node_unlock"}], [
++    [{window, node_unlock_window, [{title, "Unlock DamageBDD node"}, {width, 340}, {min_width, 300},
++        {height, 360}, {show, false}, {wm_class, "erm_node_unlock"}], [
+         {frame, [{orient, vertical}, {spacing, 12}, {margin, 18}], [
+             {label, node_unlock_status, [{text, "Checking local node status..."}, {wrap, true}]},
+             {entry, node_unlock_password, [{secret, true}, {enable, false},
+                 {placeholder, "Node password"}, {hexpand, true}]},
+-            {frame, [{orient, horizontal}, {spacing, 8}], [
++            {frame, [{orient, vertical}, {spacing, 8}], [
+                 {button, node_unlock_submit, [{label, "Unlock"}, {enable, false}]},
+                 {button, node_unlock_check, [{label, "Check status"}, {enable, false}]},
+@@ -148,5 +148,5 @@ finish(checking, {ok, unlocked}, S) ->
+     render(unlocked, "The local node is already unlocked.", S);
+ finish(checking, {ok, uninitialized}, S) ->
+-    render(unknown, "Initialize the node wallet in DamageBDD, then check status.", S);
++    render(unknown, "Run ~/.local/bin/erm-phone init as the phone owner, then check status.", S);
+ finish(unlocking, ok, S) ->
+     render(unlocked, "DamageBDD node unlocked.", S);
+@@ -156,9 +156,9 @@ finish(unlocking, {error, password_required}, S) ->
+     render(locked, "Enter the node password.", S);
+ finish(unlocking, {error, not_initialized}, S) ->
+-    render(unknown, "The node wallet needs to be initialized in DamageBDD.", S);
++    render(unknown, "Run ~/.local/bin/erm-phone init as the phone owner.", S);
+ finish(_, {error, forbidden}, S) ->
+-    render(unknown, "Ask the node operator to grant this desktop the node_unlock permission.", S);
++    render(unknown, "Only the provisioned phone owner can unlock this node.", S);
+ finish(_, {error, unauthorized}, S) ->
+-    render(unknown, "The node rejected this desktop credential. Reconnect the ERM bridge.", S);
++    render(unknown, "The local node could not verify the phone owner.", S);
+ finish(_, {error, invalid_config}, S) ->
+     render(unknown, "Check the DamageBDD bridge settings in ERM.", S);

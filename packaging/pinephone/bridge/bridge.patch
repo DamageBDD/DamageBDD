@@ -1,0 +1,310 @@
+--- a/apps/damage/src/damage_erm_bridge.erl
++++ b/apps/damage/src/damage_erm_bridge.erl
+@@ -8,7 +8,7 @@
+ -export([serve/2, configure/1, handle_frame/2]).
+ -endif.
+ -define(MAX_FRAME, 65536).
+--define(OPS, [<<"ping">>, <<"status">>, <<"capabilities">>, <<"node_unlock">>]).
++-define(MAX_PASSWORD, 4096).
+
+ child_spec() ->
+     #{id => ?MODULE, start => {?MODULE, start_link, []}, restart => permanent,
+@@ -67,16 +67,15 @@
+
+ configure(C) ->
+     Socket = maps:get(socket, C, "/run/damage-erm/bridge.sock"),
+-    Grants = maps:get(grants_file, C, "/etc/damage/erm-users.config"),
+     Count = maps:get(max_clients, C, 8),
+     Timeout = maps:get(request_timeout_ms, C, 3000),
+-    case valid_path(Socket) andalso valid_path(Grants) andalso
++    case valid_path(Socket) andalso
+          is_integer(Count) andalso Count >= 1 andalso Count =< 32 andalso
+          is_integer(Timeout) andalso Timeout >= 100 andalso Timeout =< 3000 of
+         true ->
+             case own_uid() of
+                 {ok, Uid} ->
+-                    {ok, #{socket => path(Socket), grants_file => path(Grants),
++                    {ok, #{socket => path(Socket),
+                            max_clients => Count, request_timeout_ms => Timeout, uid => Uid}};
+                 _ -> {error, uid_unavailable}
+             end;
+@@ -126,7 +125,7 @@
+     end.
+
+ ensure_socket_directory(Dir, Uid) ->
+-    case protected_grants_directory(filename:dirname(Dir), Uid) of
++    case protected_directory(filename:dirname(Dir), Uid) of
+         ok -> ensure_owned_socket_directory(Dir, Uid);
+         Error -> Error
+     end.
+@@ -191,7 +190,7 @@
+     process_flag(sensitive, true),
+     case gen_tcp:recv(Socket, 0, maps:get(request_timeout_ms, C)) of
+         {ok, Frame} when byte_size(Frame) =< ?MAX_FRAME ->
+-            Reply = try handle_frame(Frame, C) catch _:_ -> failure(<<"invalid_request">>) end,
++            Reply = try handle_frame(Frame, peer_role(Socket)) catch _:_ -> failure(<<"invalid_request">>) end,
+             Encoded = jsx:encode(Reply),
+             case byte_size(Encoded) =< ?MAX_FRAME of
+                 true -> gen_tcp:send(Socket, Encoded);
+@@ -199,64 +198,84 @@
+             end;
+         _ -> ok
+     end.
+-handle_frame(Frame, C) ->
+-    Request = jsx:decode(Frame, [return_maps]),
+-    case valid_request(Request) of
+-        true ->
+-            Token = maps:get(<<"token">>, Request), Op = maps:get(<<"op">>, Request),
+-            case authenticate(Token, C) of
+-                {ok, Principal} ->
+-                    case lists:member(Op, maps:get(operations, Principal)) of
+-                        true -> authorized_reply(Op, Request, Principal);
+-                        false -> failure(<<"forbidden">>)
+-                    end;
+-                {error, Code} -> failure(Code)
+-            end;
+-        false -> failure(<<"invalid_request">>)
+-    end.
+-%% Only the unlock operation accepts a password. The frame limit bounds
+-%% all decoded fields and callers cannot add arguments to other operations.
+-valid_request(#{<<"v">> := 1, <<"token">> := Token, <<"op">> := <<"node_unlock">>,
+-                <<"password">> := Password} = Request) ->
+-    map_size(Request) =:= 4 andalso hex64(Token) andalso is_binary(Password);
+-valid_request(#{<<"v">> := 1, <<"token">> := Token, <<"op">> := Op} = Request) ->
+-    map_size(Request) =:= 3 andalso hex64(Token) andalso
+-    is_binary(Op) andalso byte_size(Op) > 0 andalso byte_size(Op) =< 64;
+-valid_request(_) -> false.
+-
+-authorized_reply(<<"node_unlock">>, #{<<"password">> := Password}, _) ->
+-    case damage_node_unlock:unlock(Password) of
++%% This overlay is built into the split phone release only. Never accept
++%% a token, role, username or uid in the request. The server is authoritative.
++%% Linux SO_PEERCRED, struct ucred {pid_t pid, uid_t uid, gid_t gid}.
++peer_role(Socket) ->
++    case {inet:getopts(Socket, [{raw, 1, 17, 12}]), application:get_env(damage, phone_owner)} of
++        {{ok, [{raw, 1, 17, <<Pid:32/native-signed, Uid:32/native, _:32>>}]},
++         {ok, {Uid, Name}}} when Pid > 0, Uid > 0, is_list(Name), Name =/= [] ->
++            case owner_exists(Uid, list_to_binary(Name)) of
++                true -> owner;
++                false -> session
++            end;
++        _ -> session
++    end.
++
++%% Recheck the provisioned name to fail closed on deletion or UID reuse.
++owner_exists(Uid, User) ->
++    case file:read_file("/etc/passwd") of
++        {ok, Data} ->
++            Id = integer_to_binary(Uid),
++            Matches = [{Name, Number} ||
++                Line <- binary:split(Data, <<"\n">>, [global]),
++                [Name, _, Number, _, _, _, _] <- [binary:split(Line, <<":">>, [global])],
++                Name =:= User orelse Number =:= Id],
++            Matches =:= [{User, Id}];
++        _ -> false
++    end.
++
++handle_frame(Frame, Role) ->
++    case jsx:decode(Frame, [return_maps]) of
++        #{<<"v">> := 1, <<"op">> := <<"role">>} = R when map_size(R) =:= 2 ->
++            Value = case Role of owner -> <<"owner">>; _ -> <<"session">> end,
++            success(#{<<"role">> => Value});
++        _ when Role =/= owner -> failure(<<"forbidden">>);
++        #{<<"v">> := 1, <<"op">> := <<"node_unlock">>} = R when map_size(R) =:= 2 ->
++            case damage_node_unlock:status() of
++                {ok, State} -> success(#{<<"state">> => atom_to_binary(State, utf8)});
++                _ -> failure(<<"unavailable">>)
++            end;
++        #{<<"v">> := 1, <<"op">> := Op, <<"password">> := Pw} = R
++                when map_size(R) =:= 3, is_binary(Pw), byte_size(Pw) =< ?MAX_PASSWORD ->
++            wallet(Op, Pw);
++        _ -> failure(<<"invalid_request">>)
++    end.
++
++wallet(<<"node_unlock">>, Pw) ->
++    case damage_node_unlock:unlock(Pw) of
+         ok -> success(#{<<"state">> => <<"unlocked">>});
+         {error, Reason} -> failure(atom_to_binary(Reason, utf8))
+     end;
+-authorized_reply(<<"node_unlock">>, _, _) ->
++wallet(<<"node_init">>, <<>>) -> failure(<<"password_required">>);
++wallet(<<"node_init">>, Pw) ->
++    %% The lock covers both the status check and the first password set.
++    %% The secrets process also creates the keystore with O_EXCL.
++    try global:trans({{?MODULE, node_init}, self()}, fun() -> initialize(Pw) end, [node()], 0) of
++        aborted -> failure(<<"busy">>);
++        Result -> Result
++    catch _:_ -> failure(<<"unavailable">>)
++    end;
++wallet(_, _) -> failure(<<"invalid_request">>).
++
++initialize(Pw) ->
+     case damage_node_unlock:status() of
+-        {ok, State} -> success(#{<<"state">> => atom_to_binary(State, utf8)});
+-        {error, unavailable} -> failure(<<"unavailable">>)
+-    end;
+-authorized_reply(Op, _, Principal) ->
+-    success(dispatch(Op, Principal)).
+-
+-authenticate(Token, C) ->
+-    case read_grants(maps:get(grants_file, C), maps:get(uid, C)) of
+-        {ok, Grants} ->
+-            Hash = hex(crypto:hash(sha256, Token)),
+-            Matches = [G || G <- Grants, crypto:hash_equals(Hash, maps:get(token_sha256, G))],
+-            case Matches of [G] -> {ok, G}; _ -> {error, <<"unauthorized">>} end;
+-        _ -> {error, <<"authorization_unavailable">>}
+-    end.
+-read_grants(P, Uid) ->
+-    case {protected_grants_directory(filename:dirname(P), Uid), file:read_link_info(P)} of
+-        {ok, {ok, #file_info{type = regular, uid = Owner, mode = Mode, size = Size}}}
+-          when (Owner =:= 0 orelse Owner =:= Uid), Mode band 8#027 =:= 0,
+-               Size =< ?MAX_FRAME ->
+-            case file:read_file(P) of
+-                {ok, Data} when byte_size(Data) =< ?MAX_FRAME -> parse_grants(Data);
+-                _ -> {error, invalid_grants}
+-            end;
+-        _ -> {error, unsafe_grants}
+-    end.
+-protected_grants_directory(Dir, Uid) ->
++        {ok, uninitialized} ->
++            case damage_accounts:validate_password(Pw) of
++                true ->
++                    %% secrets:set_node_password validates and caches the keys.
++                    %% Do not retrieve private or recovery material into the bridge.
++                    ok = secrets:set_node_password(Pw),
++                    {ok, unlocked} = damage_node_unlock:status(),
++                    ok = damage_node_unlock:resume_after_unlock(),
++                    success(#{<<"state">> => <<"unlocked">>});
++                _ -> failure(<<"invalid_password">>)
++            end;
++        {ok, _} -> failure(<<"already_initialized">>);
++        _ -> failure(<<"unavailable">>)
++    end.
++
++protected_directory(Dir, Uid) ->
+     case file:read_link_info(Dir) of
+         {ok, #file_info{type = directory, uid = Owner, mode = Mode}}
+           when (Owner =:= 0 orelse Owner =:= Uid), Mode band 8#022 =:= 0 ->
+@@ -265,49 +284,9 @@
+         %% entries from replacement. Every following component is still checked.
+         {ok, #file_info{type = directory, uid = 0, mode = Mode}}
+           when Mode band 8#1000 =/= 0 -> protected_parent(Dir, Uid);
+-        _ -> {error, unsafe_grants_directory}
++        _ -> {error, unsafe_parent_directory}
+     end.
+ protected_parent("/", _) -> ok;
+-protected_parent(Dir, Uid) -> protected_grants_directory(filename:dirname(Dir), Uid).
+-parse_grants(Data) ->
+-    %% This file is trusted administrator configuration, never wire input.
+-    case erl_scan:string(binary_to_list(Data)) of
+-        {ok, Tokens, _} ->
+-            case erl_parse:parse_term(Tokens) of
+-                {ok, Grants} when is_list(Grants), length(Grants) =< 256 ->
+-                    case lists:all(fun valid_grant/1, Grants) andalso unique_grants(Grants) of
+-                        true -> {ok, Grants};
+-                        false -> {error, invalid_grants}
+-                    end;
+-                _ -> {error, invalid_grants}
+-            end;
+-        _ -> {error, invalid_grants}
+-    end.
+-valid_grant(#{id := Id, token_sha256 := Hash, operations := Ops} = G) ->
+-    map_size(G) =:= 3 andalso is_binary(Id) andalso byte_size(Id) > 0 andalso
+-    byte_size(Id) =< 128 andalso hex64(Hash) andalso is_list(Ops) andalso
+-    length(Ops) =< length(?OPS) andalso lists:all(fun(Op) -> lists:member(Op, ?OPS) end, Ops);
+-valid_grant(_) -> false.
+-unique_grants(Grants) ->
+-    Ids = [maps:get(id, G) || G <- Grants],
+-    Hashes = [maps:get(token_sha256, G) || G <- Grants],
+-    length(lists:usort(Ids)) =:= length(Ids) andalso
+-    length(lists:usort(Hashes)) =:= length(Hashes).
+-hex64(B) when is_binary(B), byte_size(B) =:= 64 ->
+-    lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
+-              binary_to_list(B));
+-hex64(_) -> false.
+-hex(B) -> << <<(digit(H)), (digit(L))>> || <<H:4,L:4>> <= B >>.
+-digit(N) when N < 10 -> $0 + N;
+-digit(N) -> $a + N - 10.
+-
++protected_parent(Dir, Uid) -> protected_directory(filename:dirname(Dir), Uid).
+ success(Result) -> #{<<"v">> => 1, <<"ok">> => true, <<"result">> => Result}.
+ failure(Code) -> #{<<"v">> => 1, <<"ok">> => false, <<"error">> => Code}.
+-dispatch(<<"ping">>, _) -> #{<<"pong">> => true};
+-dispatch(<<"capabilities">>, G) ->
+-    #{<<"principal">> => maps:get(id, G), <<"operations">> => maps:get(operations, G)};
+-dispatch(<<"status">>, _) ->
+-    Running = application:which_applications(),
+-    #{<<"damage_started">> => lists:keymember(damage, 1, Running),
+-      <<"damage_supervised">> => is_pid(whereis(damage_sup)),
+-      <<"ecai_started">> => lists:keymember(ecai, 1, Running)}.
+--- a/apps/damage/src/damage_http_unlock.erl
++++ b/apps/damage/src/damage_http_unlock.erl
+@@ -57,7 +57,11 @@
+         )
+     ].
+
+-init(Req, Opts) -> {cowboy_rest, Req, Opts}.
++%% In the phone build all local logins can reach localhost. Deny both
++%% routes before reading any request body or entering Cowboy REST.
++init(Req, Opts) ->
++    {ok, cowboy_req:reply(403, #{<<"content-type">> => <<"text/plain">>},
++                          <<"Use the phone owner account through ERM.">>, Req), Opts}.
+
+ allowed_methods(Req, State) -> {[<<"GET">>, <<"POST">>], Req, State}.
+
+--- a/apps/erm/src/erm_node_unlock_client.erl
++++ b/apps/erm/src/erm_node_unlock_client.erl
+@@ -1,5 +1,4 @@
+-%% Only a desktop worker in the Damage VM can use the embedded service.
+-%% The packaged user session always goes through its scoped local bridge.
++%% PinePhone uses the service account's verified Unix socket exclusively.
+ -module(erm_node_unlock_client).
+ -export([status/0, unlock/1]).
+
+@@ -12,32 +11,7 @@
+ unlock(_) -> {error, invalid_password}.
+
+ request(Operation) ->
+-    WasSensitive = process_flag(sensitive, true),
+-    try
+-        case {whereis(erm_user_sup), whereis(damage_sup)} of
+-            {undefined, Damage} when is_pid(Damage) -> embedded(Operation);
+-            _ -> bridge(Operation)
+-        end
+-    catch
+-        _:_ -> {error, unavailable}
+-    after
+-        process_flag(sensitive, WasSensitive)
+-    end.
+-
+-embedded(node_unlock_status) ->
+-    case damage_node_unlock:status() of
+-        {ok, State} when State =:= locked; State =:= unlocked; State =:= uninitialized ->
+-            {ok, State};
+-        Other -> failure(Other)
+-    end;
+-embedded({node_unlock, Password}) ->
+-    case damage_node_unlock:unlock(Password) of
+-        ok -> ok;
+-        Other -> failure(Other)
+-    end.
+-
+-bridge(Operation) ->
+-    case erm_user_bridge:request(Operation) of
++    case erm_phone_bridge:request(Operation) of
+         {ok, #{<<"state">> := <<"locked">>}} when Operation =:= node_unlock_status ->
+             {ok, locked};
+         {ok, #{<<"state">> := <<"uninitialized">>}} when Operation =:= node_unlock_status ->
+@@ -53,11 +27,6 @@
+ failure({error, R}) when R =:= password_required; R =:= invalid_password; R =:= forbidden;
+                          R =:= unauthorized; R =:= busy; R =:= timeout; R =:= invalid_response ->
+     {error, R};
+-failure({error, R}) when R =:= unsafe_credential; R =:= credential_unreadable;
+-                         R =:= invalid_credential -> {error, unauthorized};
+-failure({error, R}) when R =:= unsupported_operation; R =:= invalid_bridge_configuration;
+-                         R =:= unknown_bridge_server_user; R =:= untrusted_socket;
+-                         R =:= unsafe_socket_directory; R =:= unsafe_socket_path ->
+-    {error, invalid_config};
++failure({error, untrusted_socket}) -> {error, invalid_config};
+ failure({error, _}) -> {error, unavailable};
+ failure(_) -> {error, invalid_response}.

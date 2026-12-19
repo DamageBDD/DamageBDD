@@ -1,0 +1,18 @@
+pkgname=damage-pinephone-node
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc='Headless DamageBDD and ECAI with PinePhone defaults and local ERM bridge'
+arch=('aarch64')
+url='https://damagebdd.com'
+license=('Apache-2.0')
+depends=('bash' 'coreutils' 'glibc' 'openssl' 'ncurses' 'zlib' 'gmp' 'libsodium'
+         'systemd' 'python' 'ca-certificates' 'gcc-libs')
+optdepends=('liboqs: optional post-quantum backend' 'ollama: optional local chat inference')
+conflicts=('damage')
+backup=('etc/damage-pinephone/sys.config')
+options=('!strip' '!debug')
+# The builder has already checked and booted this staged payload.
+package() {
+    cp -a -- "$startdir/payload/." "$pkgdir/"
+    chown -R 0:0 "$pkgdir"
+}

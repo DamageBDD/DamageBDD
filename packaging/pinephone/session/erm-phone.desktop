@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=ERM
+GenericName=DamageBDD and ECAI
+Comment=Open your ERM session on PinePhone
+Exec="@HOME@/.local/bin/erm-phone" open home
+Icon=@HOME@/.local/opt/erm-phone/current/erm.png
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-Purism-FormFactor=Workstation;Mobile;
+X-KDE-FormFactors=desktop;handset;
+Actions=Chat;Dashboard;Stop;
+
+[Desktop Action Chat]
+Name=ECAI Chat
+Exec="@HOME@/.local/bin/erm-phone" open chat
+
+[Desktop Action Dashboard]
+Name=DamageBDD dashboard
+Exec="@HOME@/.local/bin/erm-phone" dashboard
+
+[Desktop Action Stop]
+Name=Stop ERM
+Exec="@HOME@/.local/bin/erm-phone" stop

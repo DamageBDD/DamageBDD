@@ -50,6 +50,8 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
     # Fail before spending time compiling an OTP release if native libs are missing.
     damage-builder-check
     pkg-config --print-errors --exists gtk4 shumate-1.0 liboqs
+    # Fail before releasing if this checkout is missing the paired mobile build.
+    bash packaging/pinephone/build.sh check
 
     case "$(uname -m)" in
         aarch64|arm64) ;;
@@ -167,6 +169,19 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
 
     NFT_DIR="$PWD/nft"
     mkdir -p "$NFT_DIR"
+    # Assemble both PinePhone releases at the same commit in a clean checkout.
+    # The canonical Damage package and its single-asset manifest stay intact.
+    (
+        cd /opt/workspace
+        PHONE_COMMIT="$GIT_SHA" PHONE_RELEASE="$RELEASE_VSN" PHONE_OUT="$NFT_DIR" \
+            bash packaging/pinephone/build.sh build
+        git diff --exit-code HEAD -- rebar.lock
+        cd "$NFT_DIR"
+        test -s damage-pinephone-node.pkg.tar.zst
+        test -s erm-phone-aarch64.run
+        test -s pinephone.json
+        sha256sum --check SHA256SUMS.pinephone
+    )
     install -m 0644 "$PACKAGE" "$NFT_DIR/damage.pkg.tar.zst"
     cp PKGBUILD "$NFT_DIR/PKGBUILD"
     makepkg --printsrcinfo > "$NFT_DIR/.SRCINFO"
@@ -204,6 +219,9 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
       "platform": "manjaro-arm-aarch64",
       "package_path": "damage.pkg.tar.zst",
       "artifact_type": "arch_package",
+      "pinephone_manifest": "pinephone.json",
+      "pinephone_node": "damage-pinephone-node.pkg.tar.zst",
+      "pinephone_session": "erm-phone-aarch64.run",
       "package_format": "pkg.tar.zst",
       "architecture": "aarch64",
       "build_system": "docker + rebar3 + makepkg",
@@ -218,6 +236,7 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         "arm64",
         "aarch64",
         "manjaro-arm",
+        "pinephone",
         "supply-chain",
         "verifiable-artifacts"
       ]

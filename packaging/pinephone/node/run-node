@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root=$(dirname -- "$(readlink -f -- "$0")")
+[[ $EUID != 0 ]] || exit 64
+case ${1:-service} in
+    service)
+        [[ $(id -un) == damage && $root == /opt/damage-pinephone && $# == 0 ]] || exit 64
+        state=/var/lib/damage-pinephone
+        config=/etc/damage-pinephone
+        finish='io:format("Damage and ECAI are ready.~n").' ;;
+    smoke)
+        [[ $# == 2 && $2 == /tmp/pp.???????? && -O $2 && ! -L $2 ]] || exit 64
+        state=$2/state
+        config=$2
+        finish='false = is_pid(whereis(ecai_code_security_sup)),
+                false = is_pid(whereis(damage_mm_sup)),
+                true = is_pid(whereis(ecai_ollama_pool)),
+                io:format("Node boot smoke passed.~n"), init:stop().' ;;
+    *) exit 64 ;;
+esac
+unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_INETRC ERL_ROOTDIR ERL_EPMD_PORT \
+    DAMAGE_SECRET_KEY DAMAGE_SETTINGS_OVERLAY DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
+for opt in ${!ERL_OTP@}; do [[ $opt =~ ^ERL_OTP[0-9]+_FLAGS$ ]] && unset "$opt"; done
+read -r erts vsn rest < "$root/releases/start_erl.data" || :
+[[ $erts =~ ^[0-9.]+$ && $vsn =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && -z $rest ]] || exit 65
+export HOME="$state" XDG_STATE_HOME="$state/.local/state" XDG_CONFIG_HOME="$state/.config"
+export XDG_CACHE_HOME="$state/.cache" XDG_DATA_HOME="$state/.local/share"
+export DAMAGE_SYS_CONFIG="$config/sys.config" DAMAGE_CONFIG_FILE="$state/damage.config"
+export BINDIR="$root/erts-$erts/bin" ROOTDIR="$root" EMU=beam PROGNAME=erl ERL_CRASH_DUMP=/dev/null
+mkdir -p "$state"/runtime/{runs,data,ipfs,ecai/state} "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
+cd "$state"
+exec "$BINDIR/erlexec" +S 2:2 +A 2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none \
+    -boot "$root/releases/$vsn/start" -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
+    -mode interactive -noshell -noinput -start_epmd false \
+    -config "$DAMAGE_SYS_CONFIG" -config "$config/owner.config" -eval '
+        Apps = application:which_applications(),
+        [true,true,false] = [lists:keymember(A,1,Apps) || A <- [damage,ecai,erm]],
+        nonode@nohost = node(),
+        [Address] = application:get_env(damage, node_admins, []),
+        true = damage_browser_auth:valid_address(Address),
+        true = damage_auth:is_node_admin_account(Address),
+        false = damage_auth:is_node_admin_account(<<"">>),
+        {ok, {OwnerUid, OwnerName}} = application:get_env(damage, phone_owner),
+        true = is_integer(OwnerUid) andalso OwnerUid > 0 andalso is_list(OwnerName),
+        true = is_pid(whereis(damage_erm_bridge)),
+        {X,Y,N} = ecai:hash_to_curve("pinephone"),
+        true = is_binary(X) andalso is_binary(Y) andalso is_integer(N),
+        {{127,0,0,1},_} = ranch:get_addr(http),
+        {{127,0,0,1},_} = ranch:get_addr(http_ecai),
+        '"$finish"

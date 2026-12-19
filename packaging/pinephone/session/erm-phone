@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+fail() { echo "$2" >&2; exit "$1"; }
+[[ $EUID != 0 ]] || fail 64 'Run under your phone login.'
+root=$(dirname -- "$(readlink -f -- "$0")")
+base="$HOME/.local/opt/erm-phone"
+unit=erm-phone.service
+state=${XDG_STATE_HOME:-$HOME/.local/state}/erm-phone
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/erm-phone
+runtime=${XDG_RUNTIME_DIR:-$state/run}/erm-phone
+export ERM_USER_RUNTIME_DIR="$runtime"
+export ERM_LAYOUT_PROFILE=pinephone ECAI_API_URL=http://127.0.0.1:9003
+cfg="$runtime/sys.config"
+unset DAMAGE_SYS_CONFIG DAMAGE_CONFIG_FILE ECAI_API_TOKEN ERM_PHONE_ROLE
+export ERL_CRASH_DUMP=/dev/null
+unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_INETRC ERL_EPMD_PORT \
+  ERL_ROOTDIR ESCRIPT_EMULATOR ERLC_EMULATOR DAMAGE_SECRET_KEY DAMAGE_SETTINGS_OVERLAY \
+  ERM_USERSPACE_BUILD ERM_USER_RELEASE GTKNODE4_COOKIE
+for opt in ${!ERL_OTP@}; do [[ $opt =~ ^ERL_OTP[0-9]+_FLAGS$ ]] && unset "$opt"; done
+export ERL_EPMD_ADDRESS=127.0.0.1
+read -r erts vsn trailing < "$root/releases/start_erl.data" || :
+for v in "$erts" "$vsn"; do
+    [[ $v =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || fail 65 'Invalid release metadata.'
+done
+[[ -z $trailing ]] || fail 65 'Unexpected release metadata.'
+rel="$root/releases/$vsn"
+export BINDIR="$root/erts-$erts/bin" ROOTDIR="$root" EMU=beam PROGNAME=erl
+[[ -x $BINDIR/erlexec && -f $rel/start.boot && -f $rel/start_clean.boot ]] || fail 66 'Incomplete Erlang release.'
+boot=(-boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" -noshell)
+clean=("$BINDIR/erlexec" +S 1:1 +A 1 +SDio 1 -boot "$rel/start_clean" "${boot[@]}" \
+       -mode interactive -pa "$root"/lib/*/ebin -start_epmd false)
+private_dir() {
+    [[ $1 == /* && ! -L $1 ]] || fail 65 "Invalid private directory $1"
+    mkdir -p -- "$1"
+    [[ -O $1 && $(stat -c '%a' "$1") == 700 ]] || fail 65 "Require an owned mode 0700 directory at $1"
+}
+make_config() {
+    local line tmp
+    for value in "$state" "$root"; do
+        [[ $value != *['"@\']* && $value != *[[:cntrl:]]* ]] || fail 65 'Unsupported path in phone configuration.'
+    done
+    tmp=$(mktemp "$runtime/sys.XXXXXXXX")
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line//@STATE@/"$state"}
+        line=${line//@UID@/"$UID"}
+        printf '%s\n' "$line"
+    done < "$root/sys.config.template" > "$tmp"
+    mv -fT "$tmp" "$cfg"
+}
+ready() {
+    local pid
+    [[ -S $runtime/cli.sock && -f $runtime/ready ]] && read -r pid < "$runtime/ready" &&
+        [[ $pid =~ ^[0-9]+$ && -d /proc/$pid && /proc/$pid/exe -ef $BINDIR/beam.smp ]]
+}
+probe() {
+    ready || return 1
+    "${clean[@]}" -eval '{ok, <<"ok">>} = erm_cli:request(<<"ping">>), halt(0).' || return 1
+    echo "ERM session ready."
+}
+start_service() {
+    if ! ready; then
+        local vars=() key
+        for key in DISPLAY WAYLAND_DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GDK_BACKEND; do
+            [[ -z ${!key:-} ]] || vars+=("$key")
+        done
+        if ((${#vars[@]})); then systemctl --user import-environment "${vars[@]}"; fi
+        systemctl --user start "$unit"
+        for ((i=0;i<120;i++)); do
+            ready && return 0
+            systemctl --user is-active --quiet "$unit" || break
+            sleep 1
+        done
+        fail 69 'Startup failed or timed out. See erm-phone logs.'
+    fi
+}
+case ${1:-open} in
+    foreground|smoke)
+        private_dir "$state"
+        private_dir "$conf"
+        private_dir "$runtime"
+        exec 9>"$runtime/lock"
+        flock -n 9 || fail 75 'This phone runtime is already running.'
+        private_dir "$runtime/otp"
+        # A real cookie in the bootstrap home takes precedence over the
+        # user's XDG Erlang cookie. The GTK peer receives it via its own port.
+        cookie=$(mktemp "$runtime/otp/.cookie.XXXXXXXX")
+        od -An -N32 -tx1 /dev/urandom | tr -d ' \n' > "$cookie"
+        [[ $(stat -c %s "$cookie") == 64 ]] || fail 69 'Cookie generation failed.'
+        chmod 400 "$cookie"
+        mv -fT "$cookie" "$runtime/otp/.erlang.cookie"
+        export GSK_RENDERER=${GSK_RENDERER:-cairo}
+        mkdir -p "$state/runtime/models"
+        make_config
+        cd "$state"
+        rm -f -- "$runtime/ready"
+        export ERM_PHONE_HOME="$HOME" HOME="$runtime/otp"
+        name=erm_phone_${UID}
+        case "$1" in
+            smoke)
+                [[ ${PHONE_BUILD_TEST:-} == 1 ]] || fail 64 'This action is for a private build test only.'
+                name=erm_smoke_${UID}_$$
+                unset DISPLAY WAYLAND_DISPLAY MIR_SOCKET
+                finish='io:format("ERM boot smoke passed.~n"), init:stop().' ;;
+            foreground)
+                finish='ok = file:write_file(filename:join(os:getenv("ERM_USER_RUNTIME_DIR"),"ready"),[os:getpid(),10]).' ;;
+        esac
+        exec "$BINDIR/erlexec" +S 2:2 +A 2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none \
+            -boot "$rel/start" "${boot[@]}" -noinput -mode interactive -config "$cfg" \
+            -name "$name@127.0.0.1" -eval '
+                Apps = application:which_applications(),
+                [false,false,true] = [lists:keymember(A,1,Apps) || A <- [damage,ecai,erm]],
+                true = is_pid(whereis(erm_cli_server)),
+                {ok, <<"ok">>} = erm_cli:request(<<"ping">>),
+                {ok, _, [phone_chat,phone_damage,phone_ecai]} = erm_pinephone:layout(session),
+                {ok, _, [phone_chat,phone_unlock,phone_damage,phone_ecai]} = erm_pinephone:layout(owner),
+                '"$finish" ;;
+    init)
+        set +x
+        unset first again
+        [[ -t 0 && $# == 1 ]] || fail 64 'Use erm-phone init from an interactive terminal.'
+        "${clean[@]}" -eval '
+            Check = fun Await(N) ->
+                case erm_phone_bridge:request(role) of
+                    {ok, #{<<"role">> := <<"owner">>}} -> halt(0);
+                    {ok, _} -> halt(77);
+                    {error, unavailable} when N > 0 -> timer:sleep(500), Await(N-1);
+                    _ -> halt(69)
+                end
+            end, Check(40).' || {
+                rc=$?
+                if [[ $rc == 77 ]]; then fail 77 'Only the provisioned phone owner can initialize the node.'; fi
+                fail 69 'Check the local damage-pinephone-node service and its bridge.'
+            }
+        IFS= read -rs -p 'New node password: ' first
+        printf '\n'
+        IFS= read -rs -p 'Confirm password: ' again
+        printf '\n'
+        [[ -n $first && $first == "$again" ]] || fail 64 'Enter two matching nonempty passwords.'
+        printf '%s\n' "$first" | "${clean[@]}" -s erm_phone_bridge main
+        ;;
+    doctor)
+        for f in "$BINDIR"/{beam.smp,erlexec,epmd} "$root"/lib/{erm-*/priv/bin/gtknode4,erm-*/priv/erm_dpms_nif.so}; do
+            [[ -s $f ]] || fail 66 "Missing $f"
+            deps=$(LC_ALL=C ldd "$f" 2>&1) || fail 69 "$deps"
+            if [[ $deps == *"not found"* ]]; then fail 69 "$deps"; fi
+        done
+        "${clean[@]}" -eval '
+            {ok,_} = application:ensure_all_started(crypto),
+            non_existing = code:which(damage_sup),
+            non_existing = code:which(ecai_sup),
+            {ok, _, [phone_chat,phone_damage,phone_ecai]} = erm_pinephone:layout(session),
+            {ok, _, [phone_chat,phone_unlock,phone_damage,phone_ecai]} = erm_pinephone:layout(owner),
+            true = lists:keymember("home",1,erm_cli_apps:list()),
+            io:format("Bundled OTP ~s, PinePhone layout and ERM catalog OK.~n",[erlang:system_info(otp_release)]),halt(0).' ;;
+    start) start_service; probe ;;
+    check) probe || fail 69 'Runtime check failed. See erm-phone logs.' ;;
+    apps) exec "${clean[@]}" -run erm_cli main -extra apps ;;
+    open)
+        [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]] || fail 69 'Open ERM from the graphical session.'
+        start_service
+        exec "${clean[@]}" -run erm_cli main -extra open "${2:-home}" ;;
+    dashboard|ecai)
+        start_service
+        if [[ $1 == dashboard ]]; then exec xdg-open http://127.0.0.1:4888/; fi
+        exec xdg-open http://127.0.0.1:9003/dashboard ;;
+    status) exec systemctl --user --no-pager status "$unit" ;;
+    logs) exec journalctl --user -u "$unit" -n 100 --no-pager ;;
+    stop) exec systemctl --user stop "$unit" ;;
+    version) cat "$root/BUILD" ;;
+    *) fail 64 'Usage: erm-phone {init|start|stop|status|check|doctor|open [APP]|apps|dashboard|ecai|foreground|logs|version}' ;;
+esac

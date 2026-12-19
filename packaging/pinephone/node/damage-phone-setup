@@ -1,0 +1,180 @@
+#!/usr/bin/python3 -I
+"""Bind the PinePhone's first local owner to a single Damage administrator."""
+
+import argparse
+import grp
+import hashlib
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import sys
+import tempfile
+
+
+CONFIG = Path("/etc/damage-pinephone")
+PASSWD = Path("/etc/passwd")
+LOGIN_DEFS = Path("/etc/login.defs")
+OWNER = "owner.config"
+ROOT_UID = 0
+BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def validate_address(address):
+    if not address.startswith("ak_") or not 36 <= len(address[3:]) <= 50:
+        raise ValueError("expected an ak_ account address")
+    digits = address[3:]
+    n = 0
+    for char in digits:
+        if char not in BASE58:
+            raise ValueError("invalid account address alphabet")
+        n = n * 58 + BASE58.index(char)
+    zeros = len(digits) - len(digits.lstrip("1"))
+    raw = bytes(zeros) + n.to_bytes((n.bit_length() + 7) // 8, "big")
+    if len(raw) != 36:
+        raise ValueError("expected a 32-byte account public key and checksum")
+    digest = hashlib.sha256(hashlib.sha256(raw[:32]).digest()).digest()
+    if raw[32:] != digest[:4]:
+        raise ValueError("invalid account address checksum")
+
+
+def local_owner(username, uid=None):
+    if username is not None and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,31}", username):
+        raise ValueError("invalid local username")
+    if uid is None and username is None:
+        value = os.environ.get("SUDO_UID", "")
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+            raise ValueError("run via sudo from the owner's login or specify USERNAME")
+        uid = int(value)
+    limits = {"UID_MIN": 1000, "UID_MAX": 60000}
+    try:
+        lines = LOGIN_DEFS.read_bytes().splitlines()
+    except FileNotFoundError:
+        lines = []
+    for line in lines:
+        fields = line.partition(b"#")[0].split()
+        if fields and fields[0] in (b"UID_MIN", b"UID_MAX"):
+            if len(fields) != 2 or not fields[1].isdigit():
+                raise ValueError("invalid UID range in login.defs")
+            limits[fields[0].decode()] = int(fields[1])
+
+    # Require a unique local passwd entry and agreement with both NSS lookups.
+    entries = []
+    for line in PASSWD.read_bytes().splitlines():
+        fields = line.split(b":")
+        if len(fields) == 7 and fields[2].isdigit():
+            entries.append((os.fsdecode(fields[0]), int(fields[2]), fields[6]))
+    matches = [row for row in entries if row[0] == username or row[1] == uid]
+    if len(matches) != 1:
+        raise ValueError("owner must be an existing, unique local account")
+    name, number, shell = matches[0]
+    if (username is not None and username != name) or (uid is not None and uid != number):
+        raise ValueError("owner UID or username changed")
+    if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_.-]{0,31}", name)
+            or name in ("root", "damage", "nobody") or number == 0
+            or not limits["UID_MIN"] <= number <= limits["UID_MAX"]
+            or os.path.basename(shell) in (b"nologin", b"false")
+            or sum(n == name or u == number for n, u, _ in entries) != 1
+            or pwd.getpwuid(number).pw_name != name or pwd.getpwnam(name).pw_uid != number):
+        raise ValueError("owner must be a regular local login with a unique name and UID")
+    return name, number
+
+
+def config_text(name, uid, address):
+    return ('[{damage,[{phone_owner,{%d,"%s"}},{node_admins,[<<"%s">>]}]}].\n'
+            % (uid, name, address)).encode("ascii")
+
+
+def directory(gid, create):
+    created = False
+    if create:
+        try:
+            CONFIG.mkdir(mode=0o750)
+            created = True
+        except FileExistsError:
+            pass
+    fd = os.open(CONFIG, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if created:
+            os.fchown(fd, ROOT_UID, gid)
+            os.fchmod(fd, 0o750)
+        info = os.fstat(fd)
+        access = 0o050 if info.st_gid == gid else 0o005
+        if info.st_uid != ROOT_UID or info.st_mode & 0o022 or info.st_mode & access != access:
+            raise ValueError("config directory must be root-owned, protected and readable by damage")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def publish(fd, gid, data):
+    # Publish only fully written data. link(2) fails if a competing setup won,
+    # even if the existing target is an invalid file or a dangling symlink.
+    with tempfile.NamedTemporaryFile(dir=CONFIG, prefix=".owner-", delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fchown(tmp.fileno(), ROOT_UID, gid)
+            os.fchmod(tmp.fileno(), 0o640)
+            os.fsync(tmp.fileno())
+            try:
+                os.link(tmp.name, OWNER, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                raise ValueError("owner.config already exists. Refusing to rebind") from None
+        finally:
+            os.unlink(tmp.name)
+    os.fsync(fd)
+
+
+def check(fd, gid):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(OWNER, flags, dir_fd=fd), "rb") as owner:
+        info = os.fstat(owner.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
+                or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o640):
+            raise ValueError("owner.config must be a regular root:damage file with mode 0640")
+        data = owner.read(513)
+    match = re.fullmatch(
+        rb'\[\{damage,\[\{phone_owner,\{([0-9]{1,10}),"([^"]+)"\}\},'
+        rb'\{node_admins,\[<<"([^"]+)">>\]\}\]\}\]\.\n', data)
+    if not match:
+        raise ValueError("malformed owner.config")
+    uid, name, address = (x.decode("ascii") for x in match.groups())
+    local_owner(name, int(uid))
+    validate_address(address)
+    if data != config_text(name, int(uid), address):
+        raise ValueError("noncanonical owner.config")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="verify the existing binding")
+    parser.add_argument("address", nargs="?", metavar="ak_ADDRESS")
+    parser.add_argument("username", nargs="?", metavar="USERNAME")
+    args = parser.parse_args(argv)
+    if args.check == (args.address is not None):
+        parser.error("supply ak_ADDRESS [USERNAME] or --check")
+    if os.geteuid() != ROOT_UID and not (args.check and os.geteuid() == pwd.getpwnam("damage").pw_uid):
+        raise PermissionError("setup requires root. Only root and damage may run --check")
+    gid = grp.getgrnam("damage").gr_gid
+    if not args.check:
+        validate_address(args.address)
+        name, uid = local_owner(args.username)
+    fd = directory(gid, create=not args.check)
+    try:
+        if args.check:
+            check(fd, gid)
+        else:
+            publish(fd, gid, config_text(name, uid, args.address))
+            print(f"Bound Damage administrator to {name} (UID {uid}).")
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError) as err:
+        sys.exit(f"damage-phone-setup: {err}")

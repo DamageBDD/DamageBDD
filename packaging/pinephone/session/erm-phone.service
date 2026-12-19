@@ -1,0 +1,24 @@
+[Unit]
+Description=ERM login session for PinePhone
+PartOf=graphical-session.target
+ConditionEnvironment=|WAYLAND_DISPLAY
+ConditionEnvironment=|DISPLAY
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/erm-phone foreground
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=64 65 66 69 75
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+TimeoutStopSec=35
+KillMode=mixed
+RuntimeDirectory=erm-phone
+RuntimeDirectoryMode=0700
+
+[Install]
+WantedBy=graphical-session.target

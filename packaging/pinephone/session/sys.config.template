@@ -1,0 +1,37 @@
+%% One VM for the logged-in user. The launcher supplies the private state
+%% directory, distribution cookie and ERM_USER_RUNTIME_DIR for cli.sock.
+[
+    {kernel, [
+        {inet_dist_use_interface, {127,0,0,1}},
+        {logger_level, notice},
+        {shell_history, disabled}
+    ]},
+    {erm, [
+        {enabled, true},
+        {http_enabled, false},
+        {userspace_hlwm_enabled, false},
+        {display_manager, [{mode, disabled}]},
+        {display, [{enabled, false}]},
+        %% Inherit the active Wayland or X11 session. GTK starts only when
+        %% a display exists. The native port resolves under code:priv_dir(erm).
+        {gtknode4, [
+            {enabled, true},
+            {allow_headless, false},
+            {mode, local_cnode},
+            {port, [
+                {cnode_node, "gtknode4_@UID@@127.0.0.1"},
+                {use_erm_display, false},
+                {handshake_timeout, 15000}
+            ]},
+            {gs, [{event_log_limit, 128}]}
+        ]},
+        {media_enabled, false},
+        {tmux, [{enabled, false}, {launch_terminals, false}]},
+        {lens, [{enabled, false}]},
+        {share, [{enabled, false}]},
+        {dev_reload, [{enabled, false}]},
+        {tts, [{enabled, false}, {auto_pull, false}]},
+        {whisper_trigger, [{enabled, false}]},
+        {model_pull, [{cache_dir, "@STATE@/runtime/models"}]}
+    ]}
+].

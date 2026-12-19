@@ -1,0 +1,59 @@
+%% Evaluated only inside the temporary checkout. Use the actual umbrella's
+%% dependencies, locks, build hooks and plugins without its system overlays.
+{ok, Root} = file:get_cwd(),
+Parent = rebar_config:consult_file(filename:join(Root, "rebar.config")),
+Profiles = proplists:get_value(profiles, Parent, []),
+Prod = proplists:get_value(prod, Profiles, []),
+Releases = proplists:get_all_values(relx, Parent ++ Prod),
+GoalLists = [Gs || Entries <- Releases, {release, {damage, _}, Gs} <- Entries],
+Name = fun
+    (Atom) when is_atom(Atom) -> Atom;
+    (Tuple) when is_tuple(Tuple) -> element(1, Tuple)
+end,
+%% Keep the application's non-OTP runtime libraries, including dynamically
+%% invoked step dependencies. Never launch the other umbrella services.
+Required = [kernel, stdlib, sasl, crypto, public_key, ssl, inets, os_mon,
+            compiler, syntax_tools, ssh, base58, getopt, eblake2,
+            aeserialization, aebytecode, ec_utils, aesophia, vanillae, gun,
+            yamerl, prometheus_cowboy, cowboy_telemetry, throttle, gen_smtp,
+            egherkin, bbmustache, jsx, gproc, erlexec, poolboy],
+Exclude = [damage, ecai, erm, erm_user, erm_pkg_graph, bop, nosternity, wx, observer, sync],
+Extra = lists:foldl(fun(G, Acc) ->
+    Id = Name(G),
+    case lists:member(Id, Required ++ Exclude) orelse lists:any(fun(E) -> Name(E) =:= Id end, Acc) of
+        true -> Acc;
+        false -> Acc ++ [G]
+    end
+end, [], lists:append(GoalLists)),
+Library = case filelib:is_regular("apps/nosternity/src/nosternity.app.src") of
+    true -> [{nosternity, load}];
+    false -> []
+end,
+Node = Required ++ Extra ++ [damage, ecai] ++ Library,
+Session = [kernel, stdlib, sasl, erm, {yamerl, load}],
+Version = os:getenv("PHONE_VERSION"),
+Relx = [{release, {damage_phone_node, Version}, Node},
+        {release, {erm_phone, Version}, Session},
+        {dev_mode, false}, {mode, prod}, {include_erts, true}, {include_src, false},
+        {sys_config, false}, {vm_args, false}, {generate_start_script, false}],
+%% GTK, XCB and ECAI are built explicitly from source with the same OTP.
+%% Keep unrelated port specs used by other umbrella applications.
+KeepPort = fun(Spec) ->
+    Target = case tuple_size(Spec) of
+        4 -> element(2, Spec);
+        3 -> case is_list(element(2, Spec)) andalso is_integer(hd(element(2, Spec))) of
+                 true -> element(2, Spec); false -> element(1, Spec) end;
+        _ -> element(1, Spec)
+    end,
+    not lists:any(fun(Prefix) -> lists:prefix(Prefix, Target) end,
+                  ["apps/erm/", "apps/ecai/", "apps/damage/priv/secrets_pqc_oqs_nif"])
+end,
+Clean = fun(Opts) ->
+    [case K of
+        port_specs -> {K, lists:filter(KeepPort, V)};
+        plugins -> {K, [P || P <- V, not lists:member(Name(P), [rebar3_pkg, erlfmt])]};
+        project_plugins -> {K, [P || P <- V, not lists:member(Name(P), [rebar3_pkg, erlfmt])]};
+        _ -> Entry
+    end || Entry = {K,V} <- Opts, not lists:member(K, [relx, profiles, pkg])]
+end,
+[{relx, Relx}, {profiles, [{P, Clean(Opts)} || {P,Opts} <- Profiles]} | Clean(Parent)].
