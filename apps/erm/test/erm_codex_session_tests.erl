@@ -1,0 +1,300 @@
+%% Full local session boundary. Separate BEAMs speak newline-delimited JSON.
+%% An explicit executable override and isolated profile keep this suite offline.
+-module(erm_codex_session_tests).
+-include_lib("eunit/include/eunit.hrl").
+-import(erm_work_git,[git/2,oid/2]).
+-define(FILEPATH, <<"apps/erm/example">>).
+-define(WAIT, 15000).
+
+sessions_test_() ->
+    [{Title,{timeout,45,fun() -> fixture(Test) end}} || {Title,Test} <- [
+        {"two concurrent chats stage distinct verification candidates",fun parallel/1},
+        {"follow-ups reopen the same durable thread",fun resume/1},
+        {"explicit revision keeps the thread and prior verification evidence",fun revise/1},
+        {"a rejected first turn has no rollout to resume",fun rejected/1},
+        {"a re-export invalidates an open chat",fun stale/1},
+        {"mid-turn failure never queues a partial edit",fun failed/1},
+        {"mid-turn process exit never queues a partial edit",fun crashed/1},
+        {"interruption cancels a running turn",fun cancel/1},
+        {"logged out cannot submit a turn",fun unauthenticated/1},
+        {"API-key authentication cannot silently use paid inference",fun api_key/1},
+        {"network-enabled profile refuses to launch a turn",fun config/1},
+        {"server sandbox downgrade refuses to launch a turn",fun unsafe_thread/1},
+        {"unexpected command approval request is declined",fun approval/1},
+        {"other thread and turn events stay out of a chat",fun foreign/1}
+    ]].
+
+fixture(Test) ->
+    Root = <<"/tmp/erm session ",(erm_work_os:key())/binary>>,
+    Repo = filename:join(Root,<<"main checkout">>),
+    Profile = filename:join(Root,<<"profile">>),
+    Executable = filename:join([filename:dirname(filename:absname(?FILE)),
+                                "codex_isolated","fake-codex.escript"]),
+    true = filelib:is_regular(Executable),
+    Env = [{"HOME",Root},{"XDG_STATE_HOME",filename:join(Root,<<"state">>)},
+           {"XDG_CONFIG_HOME",filename:join(Root,<<"cfg">>)},
+           {"ERM_WORK_ECAI",filename:join(Root,<<"missing-snapshot">>)},
+           {"ERM_WORK_MODEL",false},{"ERM_WORK_DOWNLOADS",filename:join(Root,<<"downloads">>)},
+           {"ERM_CODEX_BIN",Executable},{"CODEX_HOME",Profile},
+           {"CODEX_API_KEY",false},{"OPENAI_API_KEY",false}],
+    Before = [{K,os:getenv(K)} || {K,_} <- Env],
+    ok = erm_work_os:mkdir(Root),
+    put(?MODULE,[]),
+    try
+        lists:foreach(fun env/1,Env),
+        ok = erm_work_os:mkdir(Profile),
+        mark("erm-test-fixture"),
+        ok = file:make_dir(Repo),
+        git(Repo,["init","-qb","main"]),
+        git(Repo,["config","user.name","ERM test"]),
+        git(Repo,["config","user.email","nobody@example.invalid"]),
+        git(Repo,["config","commit.gpgsign","false"]),
+        lists:foreach(fun(Name) ->
+            Path = filename:join(Repo,Name),
+            ok = filelib:ensure_dir(Path),
+            ok = file:write_file(Path,<<"before\n">>)
+        end,[?FILEPATH,<<"apps/erm/.env">>,<<"apps/damage/another">>]),
+        git(Repo,["add","-f","apps"]),
+        git(Repo,["commit","-qm","baseline"]),
+        Base = oid(Repo,<<"HEAD">>),
+        {ok,#{<<"trusted">>:=Repo}} = erm_work:request(["trust",Repo]),
+        Test(Repo),
+        ?assertEqual(Base,oid(Repo,<<"HEAD">>)),
+        ?assertEqual(<<>>,git(Repo,["status","--porcelain"])),
+        #{<<"items">>:=Items} = run(Repo,["status"]),
+        lists:foreach(fun(#{<<"path">>:=Path}) ->
+            ?assertEqual(Base,oid(Path,<<"HEAD">>)),
+            ?assertEqual(<<>>,git(Path,["status","--porcelain"]))
+        end,Items)
+    after
+        [catch close(P) || P <- erase(?MODULE),is_process_alive(P)],
+        lists:foreach(fun env/1,Before),
+        ok = file:del_dir_r(Root)
+    end.
+
+env({K,false}) -> os:unsetenv(K);
+env({K,V}) -> os:putenv(K,unicode:characters_to_list(V)).
+
+mark(Name) -> ok = file:write_file(filename:join(os:getenv("CODEX_HOME"),Name),<<>>).
+
+requests(Method) ->
+    Files = filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl")),
+    lists:flatmap(fun(F) ->
+        {ok,Bytes} = file:read_file(F),
+        [Req || Line <- binary:split(Bytes,<<"\n">>,[global,trim]),
+                Req=#{<<"method">>:=M} <- [json:decode(Line)],M =:= Method]
+    end,Files).
+
+run(Repo,Args) ->
+    {ok,R} = erm_work:request(["--repo",Repo | Args]),
+    R.
+
+new(Repo,Title) -> run(Repo,["session",Title,"--app","erm"]).
+
+open(Repo,#{<<"id">>:=Id}) ->
+    {ok,P} = erm_codex_session:open(Repo,Id,self()),
+    put(?MODULE,[P|get(?MODULE)]),
+    receive
+        {erm_codex,P,#{<<"type">>:=<<"ready">>,<<"scope">>:=<<"apps/erm">>,<<"busy">>:=false}=Ready} ->
+            {P,Ready};
+        {erm_codex,P,#{<<"type">>:=<<"error">>}=Failure} -> error({failed_to_open,Failure})
+    after ?WAIT -> error(ready_timeout)
+    end.
+
+close(P) ->
+    Monitor = monitor(process,P),
+    ok = erm_codex_session:detach(P),
+    receive {'DOWN',Monitor,process,P,_} -> ok
+    after 6000 -> error(detach_timeout)
+    end.
+
+events(P) -> events(P,[]).
+
+events(P,Acc) ->
+    receive
+        {erm_codex,P,#{<<"type">>:=Kind}=Event} ->
+            case Kind of
+                <<"result">> -> {Event,lists:reverse(Acc)};
+                <<"error">> -> {Event,lists:reverse(Acc)};
+                _ -> events(P,[Event|Acc])
+            end
+    after ?WAIT -> error({missing_terminal_event,lists:reverse(Acc)})
+    end.
+
+texts(Type,Events) -> [Text || #{<<"type">>:=K,<<"text">>:=Text} <- Events, K =:= Type].
+
+failure(P,Text) ->
+    case erm_codex_session:send(P,Text) of
+        ok ->
+            {#{<<"type">>:=<<"error">>,<<"text">>:=Why},_} = events(P),
+            ?assert(byte_size(Why) > 0);
+        {error,Why} -> ?assert(byte_size(Why) > 0)
+    end.
+
+empty(Repo) ->
+    #{<<"verification">>:=[],<<"items">>:=Items} = run(Repo,["status"]),
+    [?assertMatch(#{<<"state">>:=<<"exported">>,<<"candidate">>:=null},I) || I <- Items].
+
+parallel(Repo) ->
+    A = new(Repo,"same request"),
+    B = new(Repo,"same request"),
+    {P,_} = open(Repo,A),
+    {Q,_} = open(Repo,B),
+    ?assertNotEqual(P,Q),
+    ?assertEqual([],requests(<<"turn/start">>)),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    ok = erm_codex_session:send(Q,<<"fixture-beta">>),
+    TA = queued(Repo,A,P,<<"alpha">>),
+    TB = queued(Repo,B,Q,<<"beta">>),
+    ?assertNotEqual(TA,TB),
+    #{<<"verification">>:=Queue} = run(Repo,["status"]),
+    ?assertEqual(2,length(Queue)),
+    [close(X) || X <- [P,Q]],
+    Paths = lists:usort([Path || #{<<"params">>:=#{<<"cwd">>:=Path}} <- requests(<<"thread/start">>)]),
+    ?assertEqual(2,length(Paths)),
+    lists:foreach(fun(Path) ->
+        ?assertNotEqual(Repo,Path),
+        [?assertNot(filelib:is_file(filename:join(Path,Private))) ||
+            Private <- [<<".git">>,<<"apps/erm/.env">>,<<"apps/damage/another">>]]
+    end,Paths).
+
+queued(Repo,#{<<"id">>:=Id},P,Expected) ->
+    {#{<<"type">>:=<<"result">>,<<"status">>:=<<"verification_queued">>,<<"thread_id">>:=Thread},
+     Events} = events(P),
+    ?assert(is_binary(Thread)),
+    ?assertEqual(<<"Fixture ",Expected/binary>>,iolist_to_binary(texts(<<"delta">>,Events))),
+    ?assertEqual([<<"Fixture ",Expected/binary>>],texts(<<"assistant">>,Events)),
+    ?assertNotEqual([],texts(<<"diff">>,Events)),
+    #{<<"diff">>:=Diff} = run(Repo,["review",Id]),
+    ?assert(lists:member(<<"+",Expected/binary>>,binary:split(Diff,<<"\n">>,[global]))),
+    ?assertEqual(nomatch,binary:match(Diff,<<"preview-only">>)),
+    Thread.
+
+resume(Repo) ->
+    I = new(Repo,"fixture-nochange"),
+    {P,#{<<"thread_id">>:=null}} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<>>),
+    {#{<<"type">>:=<<"result">>,<<"thread_id">>:=Thread},_} = events(P),
+    empty(Repo),close(P),
+    {Q,#{<<"thread_id">>:=Thread,<<"history">>:=History}} = open(Repo,I),
+    ?assertNotEqual(P,Q),
+    ?assert(lists:member(<<"Fixture nochange">>,texts(<<"assistant">>,History))),
+    ok = erm_codex_session:send(Q,<<"fixture-beta">>),
+    ?assertEqual(Thread,queued(Repo,I,Q,<<"beta">>)),
+    close(Q),
+    ?assertMatch([_],requests(<<"thread/start">>)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=Thread}}],requests(<<"thread/resume">>)),
+    ?assertEqual(2,length(requests(<<"turn/start">>))).
+
+revise(Repo) ->
+    I = #{<<"id">>:=Id} = new(Repo,"revise after check"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    Thread = queued(Repo,I,P,<<"alpha">>),
+    #{<<"results">>:=[#{<<"state">>:=<<"checked">>,<<"log">>:=Log,
+                         <<"candidate">>:=Old}]} = erm_work_auto:once(Repo,<<"check">>),
+    ?assertMatch({error,_},erm_codex_session:send(P,<<"fixture-beta">>)),
+    ?assertEqual(1,length(requests(<<"turn/start">>))),
+    close(P),
+    #{<<"thread_id">>:=Thread,<<"status">>:=<<"verification_queued">>} =
+        run(Repo,["codex",Id,"--message","fixture-beta","--revise","--json"]),
+    #{<<"verification">>:=[#{<<"id">>:=Id,<<"candidate">>:=New}],
+      <<"items">>:=[#{<<"profile">>:=null,<<"preview">>:=null,<<"auto_log">>:=null}]} =
+        run(Repo,["status"]),
+    ?assertNotEqual(Old,New),
+    ?assertEqual(<<"alpha">>,git(Repo,["show",<<Old/binary,":",(?FILEPATH)/binary>>])),
+    ?assertEqual(<<"beta">>,git(Repo,["show",<<New/binary,":",(?FILEPATH)/binary>>])),
+    #{<<"events">>:=Events} = run(Repo,["history",Id]),
+    [_,#{<<"previous">>:=#{<<"candidate">>:=Old,<<"profile">>:=<<"check">>,
+                            <<"auto_log">>:=Log}}] =
+        [json:decode(D) || #{<<"action">>:=<<"codex_submission">>,<<"detail">>:=D} <- Events],
+    ?assert(filelib:is_regular(Log)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=Thread}}],requests(<<"thread/resume">>)).
+
+rejected(Repo) ->
+    I = new(Repo,"first turn rejected"),
+    {P,_} = open(Repo,I),
+    failure(P,<<"fixture-earlyreject">>),
+    empty(Repo),
+    ?assertEqual(1,length(requests(<<"turn/start">>))),
+    close(P),
+    {Q,#{<<"thread_id">>:=null}} = open(Repo,I),
+    ok = erm_codex_session:send(Q,<<"fixture-alpha">>),
+    _ = queued(Repo,I,Q,<<"alpha">>),
+    ?assertEqual(2,length(requests(<<"thread/start">>))),
+    ?assertEqual(2,length(requests(<<"turn/start">>))),
+    ?assertEqual([],requests(<<"thread/resume">>)).
+
+stale(Repo) ->
+    #{<<"id">>:=Id,<<"token">>:=Token} = I = new(Repo,"stale"),
+    {P,_} = open(Repo,I),
+    New = run(Repo,["export",Id]),
+    ?assertNotEqual(Token,maps:get(<<"token">>,New)),
+    failure(P,<<"fixture-alpha">>),
+    ?assertEqual([],requests(<<"turn/start">>)),
+    empty(Repo).
+
+failed(Repo) -> incomplete(Repo,<<"fixture-fail">>).
+crashed(Repo) -> incomplete(Repo,<<"fixture-crash">>).
+
+incomplete(Repo,Prompt) ->
+    I = new(Repo,"stop"),
+    {P,_} = open(Repo,I),
+    failure(P,Prompt),
+    ?assertMatch([_],requests(<<"turn/start">>)),
+    empty(Repo),
+    close(P),
+    {Q,_} = open(Repo,I),
+    ok = erm_codex_session:send(Q,<<"fixture-nochange">>),
+    ?assertMatch({#{<<"type">>:=<<"result">>,<<"status">>:=<<"unchanged">>},_},events(Q)),
+    empty(Repo).
+
+cancel(Repo) ->
+    {P,_} = open(Repo,new(Repo,"cancel")),
+    ok = erm_codex_session:send(P,<<"fixture-wait">>),
+    receive {erm_codex,P,#{<<"type">>:=<<"delta">>}} -> ok
+    after ?WAIT -> error(wait_timeout)
+    end,
+    ?assertMatch({error,_},erm_codex_session:send(P,<<"another turn">>)),
+    ok = erm_codex_session:interrupt(P),
+    ?assertMatch({#{<<"type">>:=<<"error">>},_},events(P)),
+    ?assertMatch([_],requests(<<"turn/interrupt">>)),
+    empty(Repo),
+    ok = erm_codex_session:send(P,<<"fixture-nochange">>),
+    ?assertMatch({#{<<"type">>:=<<"result">>,<<"status">>:=<<"unchanged">>},_},events(P)),
+    empty(Repo).
+
+unauthenticated(Repo) -> logged_out(Repo,"no-auth").
+api_key(Repo) -> logged_out(Repo,"api-auth").
+
+config(Repo) -> unsafe(Repo,"unsafe-config").
+unsafe_thread(Repo) -> unsafe(Repo,"unsafe-thread").
+
+unsafe(Repo,Marker) ->
+    mark(Marker),
+    {P,_} = open(Repo,new(Repo,"unsafe")),
+    failure(P,<<"fixture-alpha">>),
+    ?assertMatch([_],requests(<<"config/read">>)),
+    ?assertEqual([],requests(<<"turn/start">>)),
+    empty(Repo).
+
+approval(Repo) ->
+    {P,_} = open(Repo,new(Repo,"approval")),
+    ok = erm_codex_session:send(P,<<"fixture-approval">>),
+    ?assertMatch({#{<<"type">>:=<<"result">>},_},events(P)),
+    empty(Repo).
+
+logged_out(Repo,Marker) ->
+    mark(Marker),
+    {P,_} = open(Repo,new(Repo,"sign in")),
+    failure(P,<<"fixture-alpha">>),
+    ?assertMatch([_],requests(<<"account/read">>)),
+    ?assertEqual([],requests(<<"turn/start">>)),
+    empty(Repo).
+
+foreign(Repo) ->
+    {P,_} = open(Repo,new(Repo,"foreign notifications")),
+    ok = erm_codex_session:send(P,<<"fixture-foreign">>),
+    {#{<<"type">>:=<<"result">>},Events} = events(P),
+    ?assertEqual(<<"Fixture foreign">>,iolist_to_binary(texts(<<"delta">>,Events))),
+    empty(Repo).

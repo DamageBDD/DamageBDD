@@ -1,0 +1,179 @@
+# Codex in ERM Chat
+
+An ERM work item can run a Codex coding session using your ChatGPT sign-in.
+Each export has an independent thread, filtered source tree and verification
+record. ERM owns the patch and queue. The native bridge speaks JSON-RPC over
+the official Codex executable's standard input and output.
+
+An existing chat on chatgpt.com stays in the browser. Use the existing archive
+and Downloads workflow for those chats. ERM Chat opens Codex threads created
+by this bridge. ECAI conversations and Direct mode keep their existing backend.
+
+## Set up
+
+Use Linux, a configured Git identity, Git 2.38+, a committed local main, OTP
+27+ with development tools and a current native Codex CLI that supports the
+App Server permission profile below. The Workbench installer needs no API key.
+Check your login as the desktop user before sending the first message.
+
+```sh
+codex --version
+codex login status
+```
+
+If needed, run `codex login` and sign in with ChatGPT. This integration
+refuses API-key sessions. Model use is subject to your account's permissions
+and usage limits. Opening a work item, looking at history and running the
+offline tests require no inference. Sending a message shares your prompt and
+relevant source context with OpenAI. Inspect the export before sharing it.
+The export filter cannot detect every secret.
+
+If the desktop cannot find the binary, set `ERM_CODEX_BIN` to its absolute
+path in the ERM service environment. This variable selects a trusted local
+executable. Use an official installation. If your profile enables extra MCP
+servers or an incompatible legacy sandbox mode, use a dedicated Codex home
+for both login and ERM. Set these in your shell before launching ERM or
+provide the same variables to the desktop service.
+
+```sh
+export CODEX_HOME="$HOME/.local/state/erm-codex-login"
+mkdir -p -m 700 "$CODEX_HOME"
+codex login
+codex login status
+```
+
+Keep that home outside your repository and exported scratch folders. Use
+the same profile when reopening a saved thread. ERM never reads or copies
+the Codex credentials file.
+
+## Use the native window
+
+1. Open **Codex work items** in ERM Chat or open **Workbench**.
+2. Choose **Trust & open** for a checkout you control. Describe your task,
+   select one application scope such as `apps/damage`, and select **New ChatGPT session**.
+3. Select **Open in ERM Chat**. Inspect the prefilled request and scope. Edit
+   the request if needed. Select **Send to Codex** when ready.
+4. Open a second work item to work in parallel. Each window follows its own
+   messages, provisional diff and verification status. **Stop** interrupts a
+   turn. Closing the last attached window also stops it.
+5. Use **Preview diff** to see the latest provisional changes. Review the
+   actual queued candidate in Workbench before acceptance. The ERM desktop
+   node processes the queue even after you close Workbench.
+6. After verification, choose **Revise** to deliberately replace a Codex
+   candidate, or **Revise with failure** to include the latest short failure
+   summary. Full build logs are never attached automatically. A changed
+   candidate needs fresh verification. The earlier evidence stays in history.
+
+Opening a conversation reads local history. A new message resumes its saved
+thread. Re-exporting starts a separate conversation and invalidates the old
+export. Reopening a failed or interrupted turn never retries the prompt.
+If the original Codex rollout has been removed, keep the local record and
+create a fresh export for the next attempt.
+
+## Use the standalone CLI
+
+Follow the [migration steps](erm_workbench.md#migrate-existing-tasks) before
+upgrading. For automatic verification install the matching ERM desktop node
+as well as the CLI. From the trusted checkout root, run the following commands.
+
+```sh
+ERM="$HOME/.local/lib/erm-work/bin/erm"
+"$ERM" work --version
+"$ERM" work trust
+"$ERM" work session "Fix the wallet balance display" --app damage
+```
+
+Copy the printed ID into ITEM. Before the first automatic build, stage
+trusted Rebar dependencies using `"$ERM" work deps` or explicitly fetch
+them with `"$ERM" work deps --fetch`. The Codex command sends the work
+item's request, streams text to the terminal and queues any valid file edits.
+With `--json`, stdout contains a single final result including the thread
+ID, answer and submission status.
+
+```sh
+ITEM='replace-with-the-work-item-id'
+"$ERM" work codex "$ITEM"
+"$ERM" work codex "$ITEM" --history --json
+"$ERM" work status --json
+```
+
+For a follow-up before a candidate exists, run
+`"$ERM" work codex "$ITEM" --message "Explain the affected functions"`.
+A subsequent request on a saved thread requires a message or an explicit
+revision. Run `"$ERM" work watch` to follow verification or add `--once`
+to read a single live snapshot. Ctrl+C detaches the observer. Both modes
+require an active worker. Use `"$ERM" work worker status` to inspect the
+queue, `"$ERM" work worker stop` to drain the active job and disable intake,
+and `"$ERM" work worker start` to re-enable it. See
+[Persistent verification](erm_workbench.md#persistent-verification) for
+profile changes.
+
+```sh
+"$ERM" work review "$ITEM"
+"$ERM" work review "$ITEM" --preview
+"$ERM" work history "$ITEM"
+```
+
+Use the preview command after a successful preview is recorded. When main
+has advanced, the ECAI engine reconciles overlapping Erlang changes. An
+overlapping clause can still require manual review. A stale preview cannot
+be used as a current diff. To retry unchanged bytes after fixing dependencies,
+run `"$ERM" work retry "$ITEM"`. To change the candidate and include an
+available automatic failure summary, run the following command.
+
+```sh
+"$ERM" work codex "$ITEM" --revise --diagnostics --message "Fix the reported failure"
+```
+
+Omit `--diagnostics` if no automatic failure was recorded. Acceptance,
+integration queueing and merging are explicit, separate operations. No
+automatic push, installation, deployment or learning run occurs.
+
+## Boundaries and recovery
+
+- Only regular files listed by the pinned export are materialized. ERM
+  reconstructs them from Git objects. There is no managed working tree,
+  `.git` directory or repository credential in the agent workspace by design.
+- Local execution uses a restricted Codex profile. The export is the only
+  writable workspace. Minimal platform reads are allowed. Tool networking,
+  extra approvals and enabled MCP servers are refused. The Codex client
+  itself needs a connection to OpenAI. An incompatible client stops the turn.
+- The bridge uses a temporary supervised worker per export with a cross-process
+  lease. A single export can be active in one ERM process at a time. CLI
+  history remains readable. Different exports can run concurrently.
+- Session records are private, atomically replaced ETF files named
+  `codex-<token>.etf` under the repository's Git common directory in
+  `erm-work/`. They include prompts, responses, preview excerpts and
+  identifiers. Recent history is capped at 256 events and about 6 MiB.
+  The Codex CLI keeps its own thread data in its profile.
+- Scratch copies live beneath `$XDG_STATE_HOME/erm/codex/<token>/`, normally
+  under `~/.local/state`. Following a failed turn, the next request moves
+  partial edits into a private `interrupted-*` sibling and reconstructs the
+  pinned source plus any current candidate. These copies are retained for
+  inspection. Treat them as confidential source.
+- Each turn has a one-hour timeout. ERM records only final assistant messages,
+  a bounded provisional diff and local outcomes. It reconstructs the entire
+  candidate from file bytes, validates the root and export, rejects links,
+  executable changes, unsafe or out-of-scope paths and binary patches, and
+  enforces the 16 MiB patch limit. A rejected turn cannot silently replace a
+  verified candidate. The original checkout and main do not move.
+- Automatic verification needs the existing Workbench sandbox, Bubblewrap,
+  Linux namespaces, prlimit, Rebar3 and project dependencies. Failure goes
+  to review. See [erm_workbench.md](erm_workbench.md) for setup and recovery.
+
+## Offline checks
+
+The Workbench tests compile the bridge with warnings treated as errors.
+Their executable Erlang fixture implements the App Server protocol locally.
+The separate UI suite exercises the real controllers with a simulated GTKGS
+driver. Neither test command sends an inference request.
+
+```sh
+escript apps/erm/test/run_workbench_tests.escript
+escript apps/erm/test/workbench_ui/run.escript
+sh apps/erm/test/chat_isolated/run.sh
+```
+
+Protocol references include [Codex App Server](https://learn.chatgpt.com/docs/app-server),
+[authentication](https://learn.chatgpt.com/docs/auth) and
+[permission profiles](https://learn.chatgpt.com/docs/permissions).

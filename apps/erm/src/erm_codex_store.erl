@@ -1,0 +1,104 @@
+%% One atomic, private journal per export. Multiple CLI/desktop instances can
+%% work on unrelated exports concurrently. No credentials or raw RPC frames.
+-module(erm_codex_store).
+-include_lib("kernel/include/file.hrl").
+-export([bind/2,item/1,lease/1,release/1,load/1,save/2,append/2,summary/1]).
+-import(erm_work_os,[require/2]).
+-define(MAX, 8 bsl 20).
+
+bind(Repo,Selector) ->
+    erm_work_store:with(erm_work_trust:validate(Repo),true,fun(S) ->
+        I = erm_work_store:resolve(S,Selector),
+        Id = maps:get(<<"id">>,I),
+        Token = maps:get(<<"token">>,I,null),
+        require(is_binary(Token) andalso
+            re:run(Token,<<"^[0-9a-f]{32}\\z">>,[{capture,none}])=:=match,
+            "Create a session or export this item first"),
+        #{repo=>Repo,home=>maps:get(home,S),id=>Id,token=>Token,
+          scope=>maps:get(<<"scope">>,I),base=>maps:get(<<"base">>,I)}
+    end).
+
+item(#{repo:=Repo,home:=H,id:=Id,token:=T,base:=Base,scope:=Scope}) ->
+    erm_work_store:with(erm_work_trust:validate(Repo),true,fun(S) ->
+        I = erm_work_store:resolve(S,Id),
+        require(maps:get(home,S)=:=H andalso maps:get(<<"id">>,I)=:=Id andalso
+                maps:get(<<"token">>,I,null)=:=T andalso maps:get(<<"base">>,I)=:=Base
+                andalso maps:get(<<"scope">>,I)=:=Scope,
+                "The export changed. Reopen the work item."),
+        I
+    end).
+
+path(#{home:=H,token:=T}) -> filename:join(H,<<"codex-",T/binary,".etf">>).
+
+%% Hold the native cross-VM lock for the life of this session, never the
+%% repository ledger lock. A monitor also frees it on an untrappable kill.
+lease(B) ->
+    Owner = self(),
+    {Pid,Ref} = spawn_monitor(fun() ->
+        Parent = monitor(process,Owner),
+        try erm_work_os:lock(<<(path(B))/binary,".lock">>,fun() ->
+            Owner ! {locked,self()},
+            receive
+                {release,Owner} -> ok;
+                {'DOWN',Parent,process,Owner,_} -> ok
+            end
+        end) catch throw:{work_error,_} -> ok end
+    end),
+    receive
+        {locked,Pid} -> {Pid,Ref};
+        {'DOWN',Ref,process,Pid,_} ->
+            throw({work_error,<<"This session is busy in another ERM process. Close it there first.">>})
+    after 5000 ->
+        Pid ! {release,Owner},
+        throw({work_error,<<"Timed out opening the session">>})
+    end.
+
+release({Pid,Ref}) ->
+    Pid ! {release,self()},
+    receive {'DOWN',Ref,process,Pid,_} -> ok after 3000 -> ok end;
+release(_) -> ok.
+
+load(#{id:=Id,token:=T,base:=Base}=B) ->
+    P = path(B),
+    Uid = erm_work_os:uid(),
+    case file:read_link_info(P) of
+        {error,enoent} -> #{version=>1,id=>Id,token=>T,base=>Base,
+                            thread=>null,account=>null,history=>[],active=>false};
+        {ok,#file_info{type=regular,mode=M,uid=Uid,size=Size}} when
+                M band 8#077 =:= 0, Size =< ?MAX + 64 ->
+            try
+                {ok,<<"ERMC",1,H:32/binary,Bytes/binary>>} = file:read_file(P),
+                H = crypto:hash(sha256,Bytes),
+                #{version:=1,id:=Id,token:=T,base:=Base,thread:=Thread,history:=Hist,
+                  active:=Active}=D = binary_to_term(Bytes,[safe]),
+                true = (Thread=:=null orelse is_binary(Thread)) andalso
+                    is_list(Hist) andalso is_boolean(Active),
+                D
+            catch _:_ -> throw({work_error,<<"Invalid Codex history. Inspect it before retrying.">>}) end;
+        _ -> throw({work_error,<<"Unsafe or oversized Codex history file">>})
+    end.
+
+save(B,D) ->
+    Bin = term_to_binary(D),
+    require(byte_size(Bin)=< ?MAX,"Codex history too large"),
+    ok = erm_work_os:atomic_write(path(B),[<<"ERMC",1>>,crypto:hash(sha256,Bin),Bin]),
+    D.
+
+append(#{history:=Rows}=D,E) ->
+    %% Only final messages and state transitions are persisted. Keep recent
+    %% turns bounded while the Codex server keeps its own resumable rollout.
+    Recent = trim([E|lists:reverse(Rows)],256,6 bsl 20,[]),
+    D#{history:=Recent}.
+
+trim([],_,_,Acc) -> Acc;
+trim(_,0,_,Acc) -> Acc;
+trim([E|Tail],N,Left,Acc) ->
+    case Left-erlang:external_size(E) of
+        Size when Size >= 0 -> trim(Tail,N-1,Size,[E|Acc]);
+        _ -> Acc
+    end.
+
+summary(B) ->
+    D = load(B),
+    #{<<"id">>=>maps:get(id,B),<<"thread_id">>=>maps:get(thread,D),
+      <<"history">>=>maps:get(history,D),<<"incomplete">>=>maps:get(active,D)}.

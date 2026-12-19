@@ -7,7 +7,7 @@
 -export([start/0, start/1, start_link/0, start_link/1, child_spec/1,
          show/0, hide/0, stop/0, status/0, new/0, open/1, send/1,
          new_window/0, open_in_new_window/0, status/1, stop/1, open/2, send/2,
-         refresh/0, stop_waiting/0, configure/1]).
+         refresh/0, stop_waiting/0, configure/1, open_codex/2, install_stylesheet/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3, format_status/1]).
 
@@ -50,6 +50,17 @@ child_spec(Options) ->
 show() -> case whereis(?MODULE) of undefined -> start(); _ -> call(show) end.
 new_window() -> case whereis(?MODULE) of undefined -> start(); _ -> call(new_window) end.
 open_in_new_window() -> call(open_in_new_window).
+%% Workbench threads have their own transport, lifecycle and GTK owner.
+%% They never reuse an ECAI account token or submit to /ecai/conversations.
+open_codex(Repo, Id) when is_binary(Repo), is_binary(Id) ->
+    case ensure_backend() of
+        ok ->
+            case require_backend() of
+                ok -> erm_chat_codex:start(Repo, Id);
+                Error -> Error
+            end;
+        Error -> Error
+    end.
 hide() -> call(hide).
 stop() -> case whereis(?MODULE) of undefined -> ok; _ -> gen_server:stop(?MODULE) end.
 stop(Pid) when is_pid(Pid) -> gen_server:stop(Pid).
@@ -148,6 +159,8 @@ handle_info({bootstrap, Id}, S) ->
     end;
 handle_info({gtkgs, _, click, {action, Action}, _}, S) ->
     {noreply, action(Action, S)};
+handle_info(workbench_unavailable, S) ->
+    {noreply, notice(<<"Could not open Workbench. Check the ERM desktop installation.">>, S)};
 handle_info({gtkgs, _, keypress, {action, submit}, ['Return', Text]}, S) ->
     {_, Next} = submit(Text, S), {noreply, Next};
 handle_info({gtkgs, _, keypress, {action, search}, ['Return', Text]}, S) ->
@@ -547,6 +560,18 @@ search(Text, S) ->
             {_, S1} = job(search, Epoch, search, [Query], S#state{sidebar_epoch = Epoch}), S1
     end.
 
+action(workbench, S) ->
+    Owner = self(),
+    spawn(fun() ->
+        try erm_workbench:show() of
+            {ok, _} -> ok;
+            ok -> ok;
+            _ -> Owner ! workbench_unavailable
+        catch
+            _:_ -> Owner ! workbench_unavailable
+        end
+    end),
+    S;
 action(new, S) -> new_chat(save_draft(S));
 action(Action, S) when Action =:= new_window; Action =:= open_in_new_window ->
     case start_window(Action, S) of
@@ -851,6 +876,7 @@ build_ui(Config, Options, Instance) ->
     _ = label(Sidebar, <<"E C A I">>, "chat-brand", []),
     _ = button(Sidebar, <<"＋  New chat"/utf8>>, new, "chat-new"),
     _ = button(Sidebar, <<"New window">>, new_window, "chat-new-window"),
+    _ = button(Sidebar, <<"Codex work items">>, workbench, "chat-sidebar-button"),
     _ = create(entry, erm_chat_search, Sidebar, [{placeholder, "Search conversations"},
         {class, "chat-search"}, {data, {action, search}}]),
     _ = label(Sidebar, <<"CONVERSATIONS">>, "chat-section", []),

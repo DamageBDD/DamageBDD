@@ -1,0 +1,299 @@
+%% Keep the agent out of the managed checkout. A session can write only a
+%% private copy of its filtered export. The repository never runs Git in it.
+-module(erm_work_codex).
+-include_lib("kernel/include/file.hrl").
+-export([open/2, check/1, submit/1, reset/1]).
+-import(erm_work_os,[require/2, mkdir/1, realpath/1, digest/1]).
+-import(erm_work_git,[git/2, checked/3, safe_path/2]).
+
+-define(MAX_PATCH, (16 bsl 20)).
+
+open(Repo,Selector) ->
+    guard_files(fun() ->
+        {C,Item,Manifest} = trusted(Repo,fun(S) ->
+            I = erm_work_store:resolve(S,Selector),
+            {Ctx,M} = context(S,I),
+            {Ctx,I,M}
+        end),
+        Parent = root(C),
+        mkdir(Parent),
+        stage_lock(Parent,fun() ->
+            case file:read_link_info(active(Parent)) of
+                {error,enoent} -> install(C,Item,Manifest,false);
+                _ -> identity(C)
+            end
+        end),
+        C
+    end).
+
+%% Called before starting app-server and again before sending a turn.
+check(Ctx) ->
+    guard_files(fun() ->
+        current(Ctx,fun(_,_,_) -> ok end),
+        identity(Ctx),
+        _ = inspect(Ctx),
+        ok
+    end).
+
+%% Only after stopping an interrupted agent. A future successful turn must
+%% never implicitly submit leftover edits from a cancelled or failed turn.
+reset(Ctx) ->
+    guard_files(fun() ->
+        Parent = root(Ctx),
+        stage_lock(Parent,fun() ->
+            {Item,Manifest} = current(Ctx,fun(_,I,M) -> {I,M} end),
+            identity(Ctx),
+            install(Ctx,Item,Manifest,true)
+        end)
+    end).
+
+submit(Ctx=#{id:=Id,repo:=Repo,base:=Base,token:=Token,home:=Home}) ->
+    %% Reject stale bindings outright. A bad working copy only holds this
+    %% submission. It never invalidates an earlier verified candidate.
+    {Item,Manifest} = current(Ctx,fun(_,I,M) -> {I,M} end),
+    try guard_files(fun() ->
+        identity(Ctx),
+        Files = source(Ctx,Manifest,null),
+        Diff = erm_work_git:private_dir(Home,fun(Tmp) -> build(Ctx,Files,Tmp) end),
+        identity(Ctx),
+        current(Ctx,fun(S,Now,_) ->
+            require(maps:get(<<"candidate">>,Now) =:= maps:get(<<"candidate">>,Item),
+                    "Candidate changed during submission"),
+            case Diff of
+                none ->
+                    require(maps:get(<<"candidate">>,Now) =:= null,
+                            "All edits were reverted in Codex. The prior Workbench candidate is still active."),
+                    #{<<"status">>=><<"unchanged">>,<<"id">>=>Id};
+                {Tree,Body} ->
+                    require(erm_work_git:oid(Repo,Base) =:= Base,"Missing pinned base"),
+                    Patch = <<"X-ERM-Export: ",Token/binary,"\nX-ERM-Base: ",Base/binary,
+                              "\n\n",Body/binary>>,
+                    erm_work_inbox:codex(S,Now,Patch,Tree,maps:get(revise,Ctx,false))
+            end
+        end)
+    end) catch
+        throw:{work_error,Why} ->
+            #{<<"status">>=><<"held">>,<<"id">>=>Id,<<"reason">>=>erm_work_info:display(Why,600)}
+    end.
+
+guard_files(Fun) ->
+    try Fun()
+    catch
+        error:{badmatch,{error,Reason}} when is_atom(Reason) ->
+            require(false,["Codex workspace error ",file:format_error(Reason)]);
+        error:{badmatch,_} -> require(false,"The Codex workspace changed or is unsafe")
+    end.
+
+trusted(Repo,Fun) ->
+    erm_work_store:with(erm_work_trust:validate(Repo),true,Fun).
+
+current(Ctx=#{repo:=Repo,id:=Id},Fun) ->
+    trusted(Repo,fun(S) ->
+        Item = erm_work_store:resolve(S,Id),
+        {Fresh,M} = context(S,Item),
+        Keys = [repo,id,token,home,base,scope,dir,manifest],
+        require(maps:with(Keys,Ctx) =:= maps:with(Keys,Fresh),
+                "The Codex export has been superseded. Open the new snapshot."),
+        Fun(S,Item,M)
+    end).
+
+context(#{repo:=Repo,home:=Home,exports:=Rows}=S,
+        #{<<"id">>:=Id,<<"state">>:=State,<<"title">>:=Title,<<"base">>:=Base,
+          <<"scope">>:=Scope,<<"token">>:=Token}=I) ->
+    Editable = [<<"verification_queued">>,<<"auto_verifying">>,<<"review">>,
+                <<"checked">>,<<"verified">>],
+    require(State =:= <<"exported">> orelse
+            (lists:member(State,Editable) andalso erm_work_inbox:from_codex(S,I)),
+            "Choose an exported work item or an open Codex candidate"),
+    require(is_binary(Token) andalso re:run(Token,<<"\\A[a-f0-9]{32}\\z">>,[{capture,none}]) =:= match,
+            "Invalid export token"),
+    Matches = [M || #{<<"token">>:=T,<<"item">>:=K,<<"manifest">>:=M} <- Rows,
+                    T =:= Token,K =:= Id],
+    require(length(Matches) =:= 1,"Missing or ambiguous Codex export"),
+    [Bytes] = Matches,
+    M = json:decode(Bytes),
+    require(maps:get(<<"base">>,M,null) =:= Base andalso maps:get(<<"scope">>,M,null) =:= Scope
+            andalso maps:get(<<"token">>,M,null) =:= Token andalso maps:get(<<"item">>,M,Id) =:= Id
+            andalso maps:get(<<"target">>,M,<<"main">>) =:= <<"main">>
+            andalso is_map(maps:get(<<"files">>,M,null)),"Export manifest mismatch"),
+    Top = filename:join(erm_work_os:state(),<<"erm/codex">>),
+    mkdir(Top),
+    Canon = realpath(Top),
+    require(not lists:prefix(filename:split(Repo),filename:split(Canon)) andalso
+            not lists:prefix(filename:split(Home),filename:split(Canon)),
+            "Keep Codex workspaces outside the repository"),
+    Dir = filename:join([Canon,Token,<<"active">>,<<"workspace">>]),
+    {#{repo=>Repo,home=>Home,id=>Id,token=>Token,base=>Base,scope=>Scope,
+       intent=>maps:get(<<"intent">>,M),title=>Title,state=>State,dir=>Dir,manifest=>digest(Bytes)},M}.
+
+root(#{dir:=Dir}) -> filename:dirname(filename:dirname(Dir)).
+active(Parent) -> filename:join(Parent,<<"active">>).
+stage_lock(Parent,Fun) ->
+    require(realpath(Parent) =:= Parent,"Unsafe Codex staging path"),
+    erm_work_os:lock(filename:join(Parent,<<"stage.lock">>),Fun).
+
+%% The identity witness and all other session metadata stay outside the
+%% writable workspace. A reused path cannot silently inherit another chat.
+witness(Ctx,Dir) ->
+    Uid = erm_work_os:uid(),
+    {ok,#file_info{type=directory,uid=Uid,mode=Mode,major_device=Dev,inode=Ino}} =
+        file:read_link_info(Dir),
+    require(Mode band 8#077 =:= 0,"Codex workspace permissions changed"),
+    digest(term_to_binary({maps:with([id,token,base,manifest,home],Ctx),Dev,Ino},[deterministic])).
+
+identity(#{dir:=Dir}=Ctx) ->
+    require(realpath(Dir) =:= Dir,"Unsafe Codex workspace path"),
+    Marker = filename:join(filename:dirname(Dir),<<"identity">>),
+    {ok,#file_info{type=regular,size=64,links=1}} = file:read_link_info(Marker),
+    {ok,Hash} = file:read_file(Marker),
+    require(witness(Ctx,Dir) =:= Hash,"Codex workspace identity changed").
+
+install(#{repo:=Repo}=Ctx,Item,Manifest,Replace) ->
+    Files = source(Ctx,Manifest,maps:get(<<"candidate">>,Item,null)),
+    Parent = root(Ctx),
+    Active = active(Parent),
+    erm_work_git:private_dir(Parent,fun(Tmp) ->
+        Scratch = filename:join(Tmp,<<"workspace">>),
+        mkdir(Scratch),
+        erm_work_git:with_blobs(Repo,fun(Read) ->
+            maps:foreach(fun(Name,{Mode,Oid}) ->
+                Path = filename:join(Scratch,Name),
+                ok = filelib:ensure_dir(Path),
+                Data = Read(Oid),
+                no_private_key(Data),
+                ok = file:write_file(Path,Data,[exclusive]),
+                ok = file:change_mode(Path,case Mode of <<"100755">> -> 8#755; _ -> 8#644 end)
+            end,Files)
+        end),
+        ok = erm_work_os:atomic_write(filename:join(Tmp,<<"identity">>),witness(Ctx,Scratch)),
+        case Replace of
+            false -> ok = file:rename(Tmp,Active);
+            true ->
+                identity(Ctx),
+                Old = filename:join(Parent,<<"interrupted-",(erm_work_os:key())/binary>>),
+                ok = file:rename(Active,Old),
+                case file:rename(Tmp,Active) of
+                    ok -> ok;
+                    Error -> ok = file:rename(Old,Active), ok = Error
+                end
+        end
+    end),
+    identity(Ctx).
+
+%% Read the pinned Git blobs, never extract paths out of a downloaded tar.
+%% A reset includes only original exported paths and newly added candidate files.
+source(#{repo:=Repo,scope:=Scope,base:=Base},#{<<"files">>:=Allowed},Candidate) ->
+    Full = listing(Repo,Base,Scope),
+    Original = maps:with(maps:keys(Allowed),Full),
+    require(map_size(Allowed)>0 andalso maps:map(fun(_,{_,Oid}) -> Oid end,Original) =:= Allowed,
+            "Exported Git blobs do not match the pinned tree"),
+    Files = case Candidate of
+        null -> Original;
+        _ ->
+            require(git(Repo,["rev-list","--parents","-1",Candidate]) =:=
+                    <<Candidate/binary," ",Base/binary>>,"Unexpected Codex candidate ancestry"),
+            maps:filter(fun(N,_) -> maps:is_key(N,Allowed) orelse not maps:is_key(N,Full) end,
+                        listing(Repo,Candidate,Scope))
+    end,
+    maps:foreach(fun(N,{Mode,_}) ->
+        require(permitted(N,Scope) andalso lists:member(Mode,[<<"100644">>,<<"100755">>]),
+                "Unsafe file in the Codex export")
+    end,Files),
+    Files.
+
+listing(Repo,Commit,Scope) ->
+    Raw = erm_work_git:raw(Repo,["ls-tree","-rz","--full-tree",Commit,"--",Scope]),
+    maps:from_list([begin
+        [Meta,N] = binary:split(Row,<<"\t">>),
+        [Mode,_,Oid] = binary:split(Meta,<<" ">>,[global]),
+        {N,{Mode,Oid}}
+    end || Row <- binary:split(Raw,<<0>>,[global,trim])]).
+
+permitted(Name,Scope) ->
+    safe_path(Name,Scope) andalso not lists:member(<<".codex">>,filename:split(Name)).
+
+no_private_key(B) ->
+    require(re:run(B,<<"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----">>,[{capture,none}]) =:= nomatch,
+            "Private key detected in Codex workspace").
+
+inspect(#{scope:=Scope,dir:=Dir}) ->
+    walk(Dir,<<>>,Scope,erm_work_os:uid(),#{}).
+
+walk(Dir,Prefix,Scope,Uid,Acc) ->
+    require(realpath(Dir) =:= Dir,"Directory changed while inspecting Codex files"),
+    {ok,Names} = file:list_dir_all(Dir),
+    lists:foldl(fun(Name,Files) ->
+        N = unicode:characters_to_binary(Name),
+        require(is_binary(N),"Invalid filename encoding"),
+        Rel = case Prefix of <<>> -> N; _ -> filename:join(Prefix,N) end,
+        Path = filename:join(Dir,N),
+        {ok,Info} = file:read_link_info(Path,[{time,posix}]),
+        case Info of
+            #file_info{type=directory,uid=Uid} ->
+                require(Rel =:= <<"apps">> orelse Rel =:= Scope orelse permitted(<<Rel/binary,"/_">>,Scope),
+                        "Directory outside the Codex snapshot scope"),
+                walk(Path,Rel,Scope,Uid,Files);
+            #file_info{type=regular,uid=Uid,links=1,size=Size,mode=Mode} ->
+                require(permitted(Rel,Scope) andalso Size =< 512 bsl 20 andalso Mode band 8#7000 =:= 0,
+                        "Unsafe or out-of-scope file in the Codex workspace"),
+                Files#{Rel=>stamp(Info)};
+            _ -> require(false,"Links and special files are not allowed in Codex workspaces")
+        end
+    end,Acc,Names).
+
+stamp(#file_info{type=regular,links=1,major_device=D,inode=I,size=S,mode=M,mtime=T,ctime=C}) ->
+    {D,I,S,M,T,C};
+stamp(_) -> invalid.
+
+read(Path,Expected={_,_,Size,Mode,_,_}) ->
+    require(realpath(Path) =:= Path,"Codex workspace path changed"),
+    {ok,F} = file:open(Path,[raw,binary,read]),
+    try
+        {ok,Before} = file:read_file_info(F,[{time,posix}]),
+        Expected = stamp(Before),
+        Bytes = case file:read(F,Size+1) of eof -> <<>>; {ok,B} -> B end,
+        Size = byte_size(Bytes),
+        {ok,After} = file:read_file_info(F,[{time,posix}]),
+        Expected = stamp(After),
+        {case Mode band 8#111 of 0 -> <<"100644">>; _ -> <<"100755">> end,Bytes}
+    after file:close(F) end.
+
+%% Build a complete Git tree in a disposable index. Only bytes already
+%% checked by ERM enter Git. Ignore rules, text filters and the agent's own
+%% progress notifications cannot decide which files become a candidate.
+build(#{repo:=Repo,dir:=Dir,base:=Base,scope:=Scope}=Ctx,Files,Tmp) ->
+    Index = [{"GIT_INDEX_FILE",filename:join(Tmp,<<"index">>)}],
+    _ = checked(Repo,["read-tree",Base],Index),
+    Seen = inspect(Ctx),
+    Removed = maps:keys(maps:without(maps:keys(Seen),Files)),
+    lists:foreach(fun(N) ->
+        checked(Repo,["update-index","--force-remove","--",N],Index)
+    end,Removed),
+    Blob = filename:join(Tmp,<<"blob">>),
+    Algo = case byte_size(Base) of 40 -> sha; 64 -> sha256 end,
+    maps:foreach(fun(N,Meta) ->
+        {Mode,Data} = read(filename:join(Dir,N),Meta),
+        Hash = crypto:hash(Algo,[<<"blob ">>,integer_to_binary(byte_size(Data)),0,Data]),
+        Oid = binary:encode_hex(Hash,lowercase),
+        case maps:get(N,Files,missing) of
+            {Mode,Oid} -> ok;
+            _ ->
+                require(byte_size(Data) =< ?MAX_PATCH andalso binary:match(Data,<<0>>) =:= nomatch,
+                        "Expected a plain text Codex change up to 16 MiB"),
+                no_private_key(Data),
+                ok = file:write_file(Blob,Data),
+                Oid = git(Repo,["hash-object","-w","--no-filters","--",Blob]),
+                checked(Repo,["update-index","--add","--cacheinfo",Mode,Oid,N],Index)
+        end
+    end,Seen),
+    require(Seen =:= inspect(Ctx),"Workspace changed during capture"),
+    Tree = string:trim(checked(Repo,["write-tree"],Index)),
+    case git(Repo,["rev-parse",<<Base/binary,"^{tree}">>]) of
+        Tree -> none;
+        _ ->
+            _ = erm_work_git:validate_delta(Repo,Base,Tree,Scope),
+            Patch = erm_work_git:raw(Repo,["diff-tree","-r","-p","--full-index","--no-commit-id",
+                "--no-renames","--no-color","--no-ext-diff","--no-textconv","--binary",
+                "--src-prefix=a/","--dst-prefix=b/",Base,Tree,"--"]),
+            {Tree,Patch}
+    end.

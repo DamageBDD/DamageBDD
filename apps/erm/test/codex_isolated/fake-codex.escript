@@ -1,0 +1,162 @@
+#!/usr/bin/env escript
+%%! +S 1:1 +A 1 -start_epmd false -no_dot_erlang
+%% Offline protocol fixture. Only run with a disposable CODEX_HOME and scratch.
+-mode(compile).
+-define(FILEPATH, "apps/erm/example").
+
+main(["app-server"|_]) ->
+    Dir = os:getenv("CODEX_HOME"),
+    true = filelib:is_regular(filename:join(Dir,"erm-test-fixture")),
+    false = filelib:is_dir(".git"),
+    ok = io:setopts(standard_io,[binary,{encoding,unicode}]),
+    {ok,Cwd} = file:get_cwd(),
+    Log = filename:join(Dir,"requests-" ++ os:getpid() ++ ".jsonl"),
+    loop(#{dir=>Dir,log=>Log,cwd=>unicode:characters_to_binary(Cwd)}).
+
+loop(S=#{log:=Log}) ->
+    case io:get_line(standard_io,"") of
+        eof -> ok;
+        Bin when is_binary(Bin) ->
+            ok = file:write_file(Log,Bin,[append]),
+            Request = json:decode(Bin),
+            Next = try handle(Request,S)
+                   catch error:function_clause ->
+                       emit(#{id=>maps:get(<<"id">>,Request,null),
+                              error=>#{code=>-32601,message=><<"Unrecognized fixture method">>}}),
+                       S
+                   end,
+            loop(Next)
+    end.
+
+emit(Map) -> io:put_chars([json:encode(Map),"\n"]).
+notify(Method,Params) -> emit(#{method=>Method,params=>Params}).
+reply(Id,Result) -> emit(#{id=>Id,result=>Result}).
+uuid() ->
+    <<A:8/binary,B:4/binary,C:4/binary,D:4/binary,E/binary>> =
+        binary:encode_hex(crypto:strong_rand_bytes(16),lowercase),
+    <<A/binary,"-",B/binary,"-",C/binary,"-",D/binary,"-",E/binary>>.
+
+handle(#{<<"method">>:=<<"initialize">>,<<"id">>:=Id},S=#{dir:=Dir}) ->
+    reply(Id,#{userAgent=><<"erm-protocol-test/1">>,codexHome=>unicode:characters_to_binary(Dir),
+               platformFamily=><<"unix">>,platformOs=><<"linux">>}),
+    S#{initialized=>false};
+handle(#{<<"method">>:=<<"initialized">>},S=#{initialized:=false}) ->
+    S#{initialized:=true};
+handle(#{<<"method">>:=<<"config/read">>,<<"id">>:=Id},S=#{initialized:=true,dir:=Dir}) ->
+    Profile = #{extends=><<":workspace">>,workspace_roots=>null,
+                filesystem=>#{<<":root">>=><<"deny">>,<<":minimal">>=><<"read">>,
+                              <<":tmpdir">>=><<"deny">>,<<":slash_tmp">>=><<"deny">>},
+                network=>#{enabled=>filelib:is_file(filename:join(Dir,"unsafe-config"))}},
+    Features = maps:from_keys([apps,browser_use,computer_use,hooks,image_generation,
+                               in_app_browser,memories,multi_agent_v2,plugins,remote_plugin,
+                               shell_snapshot,skill_mcp_dependency_install],false),
+    Config = #{sandbox_mode=>null,sandbox_workspace_write=>null,
+               default_permissions=><<"erm-snapshot">>,permissions=>#{<<"erm-snapshot">>=>Profile},
+               features=>Features,agents=>#{enabled=>false},approval_policy=><<"never">>,mcp_servers=>#{}},
+    reply(Id,#{config=>Config,origins=>#{}}), S;
+handle(#{<<"method">>:=<<"account/read">>,<<"id">>:=Id},S=#{dir:=Dir,initialized:=true}) ->
+    Account = case {filelib:is_file(filename:join(Dir,"no-auth")),
+                    filelib:is_file(filename:join(Dir,"api-auth"))} of
+        {true,_} -> null;
+        {_,true} -> #{type=><<"apiKey">>};
+        _ -> #{type=><<"chatgpt">>,email=><<"nobody@example.invalid">>,planType=><<"pro">>}
+    end,
+    reply(Id,#{account=>Account,requiresOpenaiAuth=>true}),S;
+handle(#{<<"method">>:=<<"thread/start">>,<<"id">>:=Id,<<"params">>:=Params},S=#{initialized:=true}) ->
+    T = uuid(),
+    Result = thread(T,Params,S),
+    %% A failing permission check can immediately close the pipe. Deliver
+    %% both records together before that first response is consumed.
+    io:put_chars([json:encode(#{id=>Id,result=>Result}),"\n",
+                  json:encode(#{method=><<"thread/started">>,params=>maps:with([thread],Result)}),"\n"]),
+    S#{thread=>T};
+handle(#{<<"method">>:=<<"thread/resume">>,<<"id">>:=Id,<<"params">>:=Params},S=#{initialized:=true}) ->
+    T = maps:get(<<"threadId">>,Params),
+    reply(Id,thread(T,Params,S)),S#{thread=>T};
+handle(#{<<"method">>:=<<"turn/start">>,<<"id">>:=Id,
+         <<"params">>:=#{<<"threadId">>:=T,<<"input">>:=Input}},S=#{thread:=T}) ->
+    Text = iolist_to_binary([B || #{<<"text">>:=B} <- Input]),
+    case mode(Text) of
+        <<"earlyreject">> ->
+            emit(#{id=>Id,error=>#{code=>-32602,message=><<"First turn rejected before rollout">>}}),
+            S;
+        Mode ->
+            Turn = #{id=>uuid(),items=>[],status=><<"inProgress">>},
+            reply(Id,#{turn=>Turn}),
+            notify(<<"turn/started">>,#{threadId=>T,turn=>Turn}),
+            turn(Mode,S#{turn=>Turn})
+    end;
+handle(#{<<"id">>:=<<"test-approval">>,<<"result">>:=#{<<"decision">>:=<<"decline">>}},
+       S=#{approval:=waiting}) ->
+    done(<<"completed">>,maps:remove(approval,S));
+handle(#{<<"id">>:=<<"test-approval">>},S=#{approval:=waiting}) ->
+    done(<<"failed">>,maps:remove(approval,S));
+handle(#{<<"method">>:=<<"turn/interrupt">>,<<"id">>:=Id,
+         <<"params">>:=#{<<"threadId">>:=T,<<"turnId">>:=U}},S=#{thread:=T,turn:=#{id:=U}}) ->
+    reply(Id,#{}),done(<<"interrupted">>,S);
+handle(#{<<"method">>:=<<"thread/unsubscribe">>,<<"id">>:=Id},S) ->
+    reply(Id,#{status=><<"unsubscribed">>}),S.
+
+thread(T,Params,#{cwd:=Cwd,dir:=Dir}) ->
+    Cwd = maps:get(<<"cwd">>,Params,Cwd),
+    Time = erlang:system_time(second),
+    #{thread=>#{id=>T,sessionId=>T,cwd=>Cwd,projectId=>null,turns=>[],ephemeral=>false,
+                createdAt=>Time,updatedAt=>Time,source=><<"vscode">>,preview=><<>>,
+                status=>#{type=><<"idle">>},modelProvider=><<"openai">>,cliVersion=><<"0.172.0">>},
+      cwd=>Cwd,modelProvider=><<"openai">>,model=><<"fixture">>,approvalsReviewer=><<"user">>,
+      activePermissionProfile=>#{id=><<"erm-snapshot">>,extends=><<":workspace">>},
+      runtimeWorkspaceRoots=>[Cwd],approvalPolicy=><<"never">>,
+      sandbox=>#{type=><<"workspaceWrite">>,networkAccess=>filelib:is_file(filename:join(Dir,"unsafe-thread")),
+                 writableRoots=>[],excludeSlashTmp=>true,excludeTmpdirEnvVar=>true}}.
+
+mode(Text) ->
+    case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|nochange)">>,[global,{capture,[1],binary}]) of
+        {match,Matches} -> hd(lists:last(Matches));
+        nomatch -> <<"nochange">>
+    end.
+
+turn(Mode,S=#{thread:=T,turn:=#{id:=U}}) ->
+    Changes = lists:member(Mode,[<<"alpha">>,<<"beta">>,<<"wait">>,<<"fail">>,<<"crash">>]),
+    case Changes of
+        true ->
+            {ok,_} = file:read_file(?FILEPATH),
+            ok = file:write_file(?FILEPATH,<<Mode/binary,"\n">>);
+        false -> ok
+    end,
+    Ident = #{threadId=>T,turnId=>U},
+    ItemId = uuid(),
+    Delta = Ident#{itemId=>ItemId},
+    case Mode of
+        <<"foreign">> ->
+            notify(<<"item/agentMessage/delta">>,Delta#{threadId=>uuid(),delta=><<"wrong thread">>}),
+            notify(<<"item/agentMessage/delta">>,Delta#{turnId=>uuid(),delta=><<"wrong turn">>});
+        _ -> ok
+    end,
+    notify(<<"item/agentMessage/delta">>,Delta#{delta=><<"Fixture ">>}),
+    notify(<<"item/agentMessage/delta">>,Delta#{delta=>Mode}),
+    case Mode of
+        <<"wait">> -> S;
+        <<"approval">> ->
+            emit(#{id=><<"test-approval">>,method=><<"item/commandExecution/requestApproval">>,
+                   params=>Delta#{command=><<"echo fixture">>}}),
+            S#{approval=>waiting};
+        <<"crash">> -> halt(34);
+        <<"fail">> -> done(<<"failed">>,S);
+        _ ->
+            Item = #{type=><<"agentMessage">>,id=>ItemId,text=><<"Fixture ",Mode/binary>>,phase=><<"final_answer">>},
+            notify(<<"item/completed">>,Ident#{item=>Item,completedAtMs=>erlang:system_time(millisecond)}),
+            case Changes of
+                true ->
+                    %% A preview can disagree with disk. Only actual staged bytes may be submitted.
+                    Diff = <<"diff --git a/apps/erm/example b/apps/erm/example\n--- a/apps/erm/example\n"
+                             "+++ b/apps/erm/example\n@@ -1 +1 @@\n-before\n+preview-only\n">>,
+                    notify(<<"turn/diff/updated">>,Ident#{diff=>Diff});
+                false -> ok
+            end,
+            done(<<"completed">>,S)
+    end.
+
+done(Status,S=#{thread:=T,turn:=Turn}) ->
+    Error = case Status of <<"failed">> -> #{message=><<"Fixture stopped before completion">>}; _ -> null end,
+    notify(<<"turn/completed">>,#{threadId=>T,turn=>Turn#{status:=Status,error=>Error}}),
+    maps:remove(turn,S).

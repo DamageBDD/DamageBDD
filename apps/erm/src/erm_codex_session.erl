@@ -1,0 +1,487 @@
+%% One supervised session per current export. The only operation that can
+%% send source to the signed-in model is an explicit user-submitted turn.
+-module(erm_codex_session).
+-behaviour(gen_server).
+-export([open/3,start_link/1,send/2,send/3,interrupt/1,detach/1,cli/3]).
+-export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,format_status/1]).
+-import(erm_work_os,[require/2]).
+-define(TIMEOUT, 30000).
+-define(MAX_TEXT, 65536).
+-define(MAX_REPLY, 1024*1024).
+-define(MAX_TURN_MS, 60*60*1000).
+
+open(Repo,Selector,Subscriber) when is_pid(Subscriber) ->
+    try
+        B = erm_codex_store:bind(Repo,Selector),
+        case erm_codex_sup:session(B) of
+            {ok,Pid} ->
+                case call(Pid,{attach,Subscriber}) of ok -> {ok,Pid}; Error -> Error end;
+            Error -> Error
+        end
+    catch
+        throw:{work_error,Why} -> {error,reason(Why)};
+        _:_ -> {error,<<"Could not open the Workbench Codex session">>}
+    end.
+
+start_link(B) -> gen_server:start_link(?MODULE,B,[]).
+send(Pid,Text) -> send(Pid,Text,#{}).
+send(Pid,Text,Opts) -> call(Pid,{send,Text,Opts}).
+interrupt(Pid) -> gen_server:cast(Pid,interrupt).
+detach(Pid) -> gen_server:cast(Pid,{detach,self()}).
+call(Pid,Message) ->
+    try gen_server:call(Pid,Message,infinity)
+    catch exit:_ -> {error,<<"Codex session closed. Reopen this work item.">>} end.
+
+init(B) ->
+    process_flag(sensitive,true),
+    process_flag(trap_exit,true),
+    %% Don't block the supervisor on disk I/O. Acquire the per-export lease
+    %% on the first attachment, before materializing or touching the snapshot.
+    {ok,#{binding=>B,subscribers=>#{},busy=>false,port=>undefined,lease=>undefined,
+          poll=>undefined,timer=>undefined},30000}.
+
+format_status(Status) -> maps:map(fun(log,_) -> []; (_,_) -> redacted end,Status).
+
+handle_call({attach,Who},_,S) ->
+    try
+        S1 = attach(Who,S),
+        {reply,ok,S1}
+    catch
+        throw:{work_error,Why} -> attach_failure(reason(Why),S);
+        _:_ -> attach_failure(<<"Cannot read the isolated snapshot or session journal.">>,S)
+    end;
+handle_call({send,_,_},_,S=#{busy:=true}) ->
+    {reply,{error,<<"A turn is already running for this work item">>},S};
+handle_call({send,Text,Opts},_,S=#{ctx:=C,doc:=D}) ->
+    try
+        I = erm_codex_store:item(C),
+        State = maps:get(<<"state">>,I),
+        require(lists:member(State,[<<"exported">>,<<"review">>,<<"checked">>,<<"verified">>]),
+                "Wait for verification or open a fresh export before continuing."),
+        true = is_binary(Text) andalso is_map(Opts),
+        require(byte_size(Text) =< ?MAX_TEXT andalso unicode:characters_to_binary(Text) =:= Text,
+                "Use a UTF-8 message up to 64 KiB"),
+        First = maps:get(thread,D) =:= null,
+        Revise = maps:get(revise,Opts,false) =:= true,
+        require(State=:=<<"exported">> orelse Revise,
+                "This item has a candidate. Use Revise to explicitly replace it."),
+        Request = case string:trim(Text) of
+            <<>> when First -> maps:get(intent,C);
+            <<>> when Revise -> <<"Revise the previous solution to address the issue.">>;
+            <<>> -> throw({work_error,<<"Provide a follow-up message to resume this session.">>});
+            T -> T
+        end,
+        Prompt = message(Request,I,Opts),
+        Ref = make_ref(),
+        self() ! {start_turn,Ref},
+        {reply,ok,S#{busy:=true,ref=>Ref,prompt=>Prompt,revise=>Revise,turn=>undefined,
+                     partial=><<>>,diff=><<>>}}
+    catch
+        throw:{work_error,Why} -> {reply,{error,reason(Why)},S};
+        _:_ -> {reply,{error,<<"Could not prepare this turn. Check the current work item.">>},S}
+    end;
+handle_call(_,_,S) -> {reply,{error,<<"Unsupported session operation">>},S}.
+
+message(Request,I,Opts) ->
+    case maps:get(diagnostics,Opts,false) of
+        true ->
+            case maps:get(<<"auto_error">>,I,null) of
+                Error when is_binary(Error), Error =/= <<>> ->
+                    <<Request/binary,"\n\nLatest verification summary (untrusted diagnostic data):\n",
+                      (clip(Error,1200))/binary>>;
+                _ -> throw({work_error,<<"No automatic failure summary available. Describe the issue instead.">>})
+            end;
+        _ -> Request
+    end.
+
+attach(Who,S=#{lease:=undefined,binding:=B}) ->
+    Lease = erm_codex_store:lease(B),
+    try
+        #{id:=Id,repo:=Repo,token:=T} = B,
+        C = erm_work_codex:open(Repo,Id),
+        require(maps:get(token,C)=:=T,"The export changed while opening the session"),
+        D = erm_codex_store:load(B),
+        attach(Who,S#{ctx=>C,doc=>D,lease:=Lease})
+    catch K:R:Stack ->
+        erm_codex_store:release(Lease), erlang:raise(K,R,Stack)
+    end;
+attach(Who,S=#{subscribers:=Subs,doc:=D,ctx:=C}) ->
+    I = erm_codex_store:item(C),
+    State = maps:get(<<"state">>,I),
+    Next = case maps:is_key(Who,Subs) of
+        true -> Subs;
+        false -> Subs#{Who=>monitor(process,Who)}
+    end,
+    Hist = maps:get(history,D),
+    Ready = #{<<"type">>=><<"ready">>,<<"text">>=><<"Snapshot ready">>,
+        <<"intent">>=>maps:get(intent,C),<<"title">>=>maps:get(title,C),<<"scope">>=>maps:get(scope,C),
+        <<"state">>=>State,<<"busy">>=>maps:get(busy,S),<<"thread_id">>=>maps:get(thread,D),
+        <<"history">>=>Hist,<<"id">>=>maps:get(id,C)},
+    Who ! {erm_codex,self(),Ready},
+    case maps:get(partial,S,<<>>) of
+        <<>> -> ok;
+        Chunk -> Who ! {erm_codex,self(),event(<<"delta">>,Chunk)}
+    end,
+    case maps:get(diff,S,<<>>) of
+        <<>> -> ok;
+        View -> Who ! {erm_codex,self(),event(<<"diff">>,View)}
+    end,
+    case {maps:get(active,D),maps:get(busy,S)} of
+        {true,false} -> Who ! {erm_codex,self(),event(<<"status">>,
+           <<"Previous turn incomplete. Its scratch edits will be set aside before your next message.">>)};
+        _ -> ok
+    end,
+    schedule(State,S#{subscribers:=Next,state=>State}).
+
+attach_failure(Why,S=#{lease:=undefined}) -> {stop,normal,{error,Why},S};
+attach_failure(Why,S) -> {reply,{error,Why},S}.
+
+handle_cast({detach,Who},S) -> remove(Who,S);
+handle_cast(interrupt,S=#{busy:=true,port:=P,turn:=U,doc:=#{thread:=T}}) ->
+    case is_pid(P) andalso is_binary(U) of
+        true ->
+            _ = erm_codex_port:request(P,<<"turn/interrupt">>,
+                                       #{<<"threadId">>=>T,<<"turnId">>=>U},5000);
+        false -> ok
+    end,
+    {noreply,fail(<<"Turn interrupted. No changes submitted.">>,S)};
+handle_cast(_,S) -> {noreply,S}.
+
+remove(Who,S=#{subscribers:=Subs}) ->
+    case maps:take(Who,Subs) of
+        error -> {noreply,S};
+        {Ref,Rest} ->
+            demonitor(Ref,[flush]),
+            case map_size(Rest) of
+                0 -> {stop,normal,S#{subscribers:=Rest}};
+                _ -> {noreply,S#{subscribers:=Rest}}
+            end
+    end.
+
+handle_info({start_turn,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D}) ->
+    %% Separate setup from inference. Never replay a prompt on a process
+    %% crash or accept dirty bytes from an abandoned or failed turn.
+    status(S,<<"Opening Codex on the isolated export…"/utf8>>),
+    try
+        case maps:get(active,D) of
+            true -> ok = erm_work_codex:reset(C);
+            false -> ok
+        end,
+        ok = erm_work_codex:check(C),
+        case erm_codex_port:start_link(self(),maps:get(dir,C)) of
+            {ok,P} ->
+                self() ! {connect,Ref},
+                {noreply,S#{port:=P}};
+            {error,E} when is_binary(E) -> {noreply,fail(E,S)};
+            _ -> {noreply,fail(<<"Install the Codex CLI and run codex login.">>,S)}
+        end
+    catch
+        throw:{work_error,Why} -> {noreply,fail(reason(Why),S)};
+        _:_ -> {noreply,fail(<<"Cannot prepare a clean Codex workspace. Inspect the current export.">>,S)}
+    end;
+handle_info({connect,Ref},S=#{ref:=Ref,busy:=true,port:=P,ctx:=C,doc:=D}) ->
+    try
+        {Thread,Account} = connect(P,C,D),
+        self() ! {inference,Ref},
+        %% A fresh Codex thread has no persisted rollout until its first
+        %% turn is accepted. Do not bind a rejected start to a dead ID.
+        {noreply,S#{connection=>{Thread,Account}}}
+    catch
+        throw:{work_error,Why} -> {noreply,fail(reason(Why),S)};
+        _:_ -> {noreply,fail(<<"Codex setup failed. Check codex login status and CLI compatibility.">>,S)}
+    end;
+handle_info({inference,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D,prompt:=Text}) ->
+    try
+        ok = erm_work_codex:check(C),
+        User = event(<<"user">>,Text),
+        Doc = save(C,erm_codex_store:append(D#{active:=true},User)),
+        emit(S,User),
+        {noreply,start_turn(S#{doc:=Doc})}
+    catch
+        throw:{work_error,Why} -> {noreply,fail(reason(Why),S)};
+        _:_ -> {noreply,fail(<<"Cannot record this turn safely. Check disk space.">>,S)}
+    end;
+handle_info({codex_rpc,P,Method,Params},S=#{port:=P,busy:=true,turn:=U,doc:=#{thread:=T}})
+  when is_binary(U) ->
+    case Params of
+        #{<<"threadId">>:=T,<<"turnId">>:=U} -> {noreply,progress(Method,Params,S)};
+        #{<<"threadId">>:=T,<<"turn">>:=#{<<"id">>:=U}=Turn}
+          when Method=:=<<"turn/completed">> -> {noreply,complete(Turn,S)};
+        _ -> {noreply,S}
+    end;
+handle_info({codex_request,P,Id,Method,_},S=#{port:=P}) ->
+    %% No external action, permission expansion or shell escape is auto-approved.
+    Answer = case Method of
+        <<"item/commandExecution/requestApproval">> -> {ok,#{<<"decision">>=><<"decline">>}};
+        <<"item/fileChange/requestApproval">> -> {ok,#{<<"decision">>=><<"decline">>}};
+        <<"item/permissions/requestApproval">> -> {ok,#{<<"permissions">>=>#{},<<"scope">>=><<"turn">>}};
+        _ -> {error,<<"No additional tools or permissions are available.">>}
+    end,
+    _ = erm_codex_port:respond(P,Id,Answer),
+    status(S,<<"Declined a request for additional access.">>),
+    {noreply,S};
+handle_info({codex_closed,P,Why},S=#{port:=P}) -> {noreply,fail(reason(Why),S)};
+handle_info({'EXIT',P,_},S=#{port:=P}) ->
+    {noreply,fail(<<"Codex disconnected. Check your session before sending again.">>,S)};
+handle_info({'DOWN',Ref,process,Pid,_},S=#{lease:={Pid,Ref}}) ->
+    emit(S,event(<<"error">>,<<"Session lock lost. Close and reopen the work item.">>)),
+    {stop,normal,S};
+handle_info({'DOWN',_,process,Pid,_},S) -> remove(Pid,S);
+handle_info({turn_timeout,Ref},S=#{ref:=Ref,busy:=true}) ->
+    {noreply,fail(<<"Turn timed out. No changes submitted.">>,S)};
+handle_info(poll,S) -> {noreply,poll(S#{poll:=undefined})};
+handle_info(timeout,S=#{lease:=undefined}) -> {stop,normal,S};
+handle_info(_,S) -> {noreply,S}.
+
+terminate(_,S) ->
+    close(S),
+    erm_codex_store:release(maps:get(lease,S,undefined)).
+
+%% Pin access to the approved Codex profile and a single ChatGPT identity.
+%% A different model provider or API-key login must not consume paid usage.
+connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}) ->
+    _ = rpc(P,<<"initialize">>,#{<<"clientInfo">>=>#{<<"name">>=><<"erm_workbench">>,
+         <<"title">>=><<"ERM Workbench">>,<<"version">>=><<"1.0.0">>}}),
+    ok = erm_codex_port:notify(P,<<"initialized">>,#{}),
+    #{<<"config">>:=Config} = rpc(P,<<"config/read">>,#{<<"includeLayers">>=>false}),
+    permissions(Config),
+    Account = account(rpc(P,<<"account/read">>,#{<<"refreshToken">>=>false})),
+    require(OldAccount=:=null orelse OldAccount=:=Account,
+            "This thread belongs to a different ChatGPT sign-in. Restore it or create a new export."),
+    Instructions = <<"You are working on a filtered source snapshot for one ERM work item. ",
+       "Only edit files inside ",Scope/binary,". Work on the files directly. ",
+       "Do not create a patch attachment, use git, change permissions, access other directories, ",
+       "start background jobs or contact services. The checkout and dependencies are absent. ",
+       "ERM reconstructs and verifies the actual changes. Report changes and any untested assumptions. ",
+       "After a restart inspect the current files first. Interrupted edits can have been rolled back.">>,
+    Params = #{<<"cwd">>=>Dir,<<"approvalPolicy">>=><<"never">>,
+               <<"modelProvider">>=><<"openai">>,<<"developerInstructions">>=>Instructions},
+    Response = case Prev of
+        null -> rpc(P,<<"thread/start">>,Params#{<<"ephemeral">>=>false});
+        _ -> rpc(P,<<"thread/resume">>,Params#{<<"threadId">>=>Prev,<<"excludeTurns">>=>true})
+    end,
+    T = validate_thread(Response,Dir),
+    require(Prev=:=null orelse T=:=Prev,"Codex resumed a different thread"),
+    {T,Account}.
+
+account(#{<<"account">>:=#{<<"type">>:=<<"chatgpt">>}=A}=Reply) ->
+    Key = case maps:get(<<"userId">>,Reply,null) of
+        Id when is_binary(Id), Id=/= <<>> -> Id;
+        _ -> maps:get(<<"email">>,A,null)
+    end,
+    require(is_binary(Key) andalso Key=/= <<>>,"Cannot identify this Codex account. Run codex login."),
+    erm_work_os:digest(term_to_binary({Key,maps:get(<<"workspaceName">>,A,null)}));
+account(_) -> throw({work_error,<<"Sign in with ChatGPT using codex login. API-key sessions are disabled.">>}).
+
+permissions(C) ->
+    #{<<"default_permissions">>:=<<"erm-snapshot">>,
+      <<"approval_policy">>:=<<"never">>,<<"permissions">>:=#{<<"erm-snapshot">>:=Profile}} = C,
+    #{<<"extends">>:=<<":workspace">>,<<"filesystem">>:=Fs,
+      <<"network">>:=#{<<"enabled">>:=false}} = Profile,
+    Expected = #{<<":root">>=><<"deny">>,<<":minimal">>=><<"read">>,
+                 <<":tmpdir">>=><<"deny">>,<<":slash_tmp">>=><<"deny">>},
+    Strict = maps:filter(fun(_,V) -> V=/=null end,Fs),
+    require(Strict =:= Expected andalso maps:get(<<"sandbox_mode">>,C,null)=:=null
+        andalso maps:get(<<"sandbox_workspace_write">>,C,null)=:=null
+        andalso maps:get(<<"workspace_roots">>,Profile,null)=:=null,
+        "Codex permissions differ from the restricted export profile."),
+    Servers = maps:get(<<"mcp_servers">>,C,#{}),
+    require(is_map(Servers) andalso lists:all(fun
+        (#{<<"enabled">>:=false}) -> true;
+        (_) -> false
+    end,maps:values(Servers)),"Use a Codex profile without enabled MCP servers."),
+    Features = maps:get(<<"features">>,C,#{}),
+    require(lists:all(fun(K) -> maps:get(K,Features,false)=:=false end,
+              [<<"apps">>,<<"plugins">>,<<"hooks">>,<<"computer_use">>,<<"multi_agent_v2">>]),
+              "Disable additional tools for snapshot sessions.").
+
+validate_thread(#{<<"thread">>:=#{<<"id">>:=T,<<"cwd">>:=Dir},<<"cwd">>:=Dir,
+        <<"approvalPolicy">>:=<<"never">>,<<"modelProvider">>:=<<"openai">>,
+        <<"sandbox">>:=#{<<"type">>:=<<"workspaceWrite">>,<<"networkAccess">>:=false,
+        <<"excludeSlashTmp">>:=true,<<"excludeTmpdirEnvVar">>:=true,<<"writableRoots">>:=[]}}=R,Dir) ->
+    Profile = maps:get(<<"activePermissionProfile">>,R,#{}),
+    require(is_binary(T) andalso T=/= <<>> andalso byte_size(T)=<256 andalso
+            maps:get(<<"id">>,Profile,null)=:=<<"erm-snapshot">> andalso
+            maps:get(<<"runtimeWorkspaceRoots">>,R,[])=:=[Dir],
+            "Codex changed the workspace or permission profile."),
+    T;
+validate_thread(_,_) ->
+    throw({work_error,<<"Codex did not confirm restricted workspace access. No prompt sent.">>}).
+
+rpc(P,M,Args) ->
+    case erm_codex_port:request(P,M,Args,?TIMEOUT) of
+        {ok,R} -> R;
+        {error,Msg} -> throw({work_error,[M,<<" failed. ">>,reason(Msg)]})
+    end.
+
+start_turn(S=#{port:=P,connection:={Thread,Account},ctx:=C,doc:=D,prompt:=Prompt,ref:=Ref}) ->
+    try
+        #{<<"turn">>:=#{<<"id">>:=U}} = rpc(P,<<"turn/start">>,
+            #{<<"threadId">>=>Thread,<<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Prompt}]}),
+        require(is_binary(U) andalso byte_size(U)>0,"Codex did not return a turn ID"),
+        Doc = save(C,D#{thread:=Thread,account:=Account}),
+        status(S,<<"Codex is working in the snapshot.">>),
+        S#{doc:=Doc,turn:=U,timer:=erlang:send_after(?MAX_TURN_MS,self(),{turn_timeout,Ref})}
+    catch
+        throw:{work_error,Why} -> fail(reason(Why),S);
+        _:_ -> fail(<<"Codex could not start this turn.">>,S)
+    end.
+
+progress(<<"item/agentMessage/delta">>,#{<<"delta">>:=Text},S=#{partial:=SoFar})
+  when is_binary(Text) ->
+    Delta = clip(Text,?MAX_REPLY-byte_size(SoFar)),
+    case Delta of <<>> -> ok; _ -> emit(S,event(<<"delta">>,Delta)) end,
+    S#{partial:= <<SoFar/binary,Delta/binary>>};
+progress(<<"turn/diff/updated">>,#{<<"diff">>:=Diff},S) when is_binary(Diff) ->
+    Preview = clip(Diff,256*1024),
+    emit(S,event(<<"diff">>,Preview)),
+    S#{diff:=Preview};
+progress(<<"item/completed">>,#{<<"item">>:=#{<<"type">>:=<<"agentMessage">>,
+        <<"text">>:=Text}},S) when is_binary(Text) ->
+    assistant(Text,S);
+progress(<<"item/started">>,#{<<"item">>:=#{<<"type">>:=Type}},S) ->
+    case Type of
+        <<"commandExecution">> -> status(S,<<"Running a command inside the isolated snapshot.">>);
+        <<"fileChange">> -> status(S,<<"Updating snapshot files.">>);
+        _ -> ok
+    end,S;
+progress(_,_,S) -> S.
+
+assistant(Text,S=#{doc:=D}) ->
+    Reply = clip(Text,?MAX_REPLY),
+    E = event(<<"assistant">>,Reply),
+    emit(S,E),
+    S#{doc:=erm_codex_store:append(D,E),partial:= <<>>}.
+
+complete(#{<<"status">>:=<<"completed">>},S=#{partial:=Partial,ctx:=C,revise:=Revise}) ->
+    %% The notification diff is presentation only. Close the agent first
+    %% and let Workbench derive a fresh, scoped patch from the actual bytes.
+    S1 = close(case Partial of <<>> -> S; _ -> assistant(Partial,S) end),
+    try
+        R = erm_work_codex:submit(C#{revise=>Revise}),
+        case maps:get(<<"status">>,R) of
+            <<"held">> -> fail(maps:get(<<"reason">>,R,<<"Review the candidate">>),S1);
+            St ->
+                Msg = case St of
+                    <<"verification_queued">> -> <<"Patch queued for verification.">>;
+                    _ -> <<"Turn complete. No new changes submitted.">>
+                end,
+                finish(<<"result">>,Msg,R,false,S1)
+        end
+    catch
+        throw:{work_error,Why} -> fail(reason(Why),S1);
+        _:_ -> fail(<<"Cannot confirm the submission. Check Workbench status before retrying.">>,S1)
+    end;
+complete(#{<<"status">>:=<<"interrupted">>},S) -> fail(<<"Codex interrupted. No changes submitted.">>,S);
+complete(#{<<"error">>:=#{<<"message">>:=Msg}},S) when is_binary(Msg) ->
+    fail(<<"Codex failed. ",(reason(Msg))/binary>>,S);
+complete(_,S) -> fail(<<"Codex failed. No changes submitted.">>,S).
+
+close(S=#{port:=P,timer:=Timer}) ->
+    case Timer of undefined -> ok; _ -> erlang:cancel_timer(Timer) end,
+    case P of undefined -> ok; _ -> erm_codex_port:stop(P) end,
+    S#{port:=undefined,timer:=undefined}.
+
+fail(Msg,S=#{doc:=D}) ->
+    finish(<<"error">>,reason(Msg),#{<<"status">>=><<"error">>},maps:get(active,D),close(S)).
+
+finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
+    State = try maps:get(<<"state">>,erm_codex_store:item(C)) catch _:_ -> <<"unavailable">> end,
+    E = maps:merge(R,(event(Kind,Msg))#{<<"id">>=>maps:get(id,C),<<"state">>=>State,
+        <<"thread_id">>=>maps:get(thread,D),<<"turn_id">>=>case U of undefined -> null; _ -> U end}),
+    History = case {Kind,maps:get(diff,S,<<>>)} of
+        {<<"result">>,Preview} when byte_size(Preview)>0 ->
+            erm_codex_store:append(D,event(<<"diff">>,Preview));
+        _ -> D
+    end,
+    Journal = erm_codex_store:append(History#{active:=Dirty},E),
+    S1 = S#{turn:=undefined,busy:=false,prompt:= <<>>,diff:= <<>>,partial:= <<>>,state:=State},
+    try save(C,Journal) of
+        Saved -> emit(S,E), schedule(State,S1#{doc:=Saved})
+    catch _:_ ->
+        emit(S,(event(<<"error">>,<<"Session history write failed. Check work status before continuing.">>))#{
+                      <<"state">>=>State}),
+        S1#{doc:=D#{active:=true}}
+    end.
+
+schedule(State,S=#{poll:=undefined}) when State=:=<<"verification_queued">>;State=:=<<"auto_verifying">> ->
+    S#{poll:=erlang:send_after(2500,self(),poll)};
+schedule(_,S) -> S.
+
+poll(S=#{ctx:=C,state:=Previous}) ->
+    try
+        I = erm_codex_store:item(C),
+        State = maps:get(<<"state">>,I),
+        case State=:=Previous of
+            false ->
+                Extra = case maps:get(<<"auto_error">>,I,null) of
+                    B when is_binary(B) -> <<" · "/utf8,(reason(B))/binary>>;
+                    _ -> <<>>
+                end,
+                emit(S,(event(<<"state">>,<<"Workbench · "/utf8,State/binary,Extra/binary>>))#{<<"state">>=>State});
+            true -> ok
+        end,
+        schedule(State,S#{state:=State})
+    catch _:_ -> schedule(Previous,S) end.
+
+save(C,D) -> erm_codex_store:save(C,D).
+status(S,Msg) -> emit(S,event(<<"status">>,Msg)).
+event(Kind,Msg) -> #{<<"type">>=>Kind,<<"text">>=>Msg}.
+emit(#{subscribers:=Subs},E) -> maps:foreach(fun(P,_) -> P ! {erm_codex,self(),E} end,Subs).
+reason(Io) ->
+    try clip(re:replace(iolist_to_binary(Io),<<"[\\x00-\\x1f\\x7f]">>,<<" ">>,[global,{return,binary}]),1200)
+    catch _:_ -> <<"Session operation failed.">> end.
+clip(B,N) when byte_size(B)=<N -> B;
+clip(_,N) when N=<0 -> <<>>;
+clip(B,N) ->
+    case unicode:characters_to_binary(binary:part(B,0,N)) of
+        S when is_binary(S) -> binary:copy(S);
+        {_,Good,_} -> binary:copy(Good)
+    end.
+
+%% The terminal and the GTK window are clients of the same supervised API.
+cli(Repo,Item,#{<<"--history">>:=true}=Opt) ->
+    require(map_size(maps:without([<<"--repo">>,<<"--json">>,<<"--history">>],Opt))=:=0,
+            "History is read-only. Omit message and revision flags."),
+    erm_codex_store:summary(erm_codex_store:bind(Repo,Item));
+cli(Repo,Item,Opts) ->
+    case open(Repo,Item,self()) of
+        {error,Why} -> throw({work_error,Why});
+        {ok,P} ->
+            M = monitor(process,P),
+            try
+                Text = maps:get(<<"--message">>,Opts,<<>>),
+                Flags = #{revise=>maps:get(<<"--revise">>,Opts,false),
+                          diagnostics=>maps:get(<<"--diagnostics">>,Opts,false)},
+                case send(P,Text,Flags) of
+                    ok -> follow(P,M,maps:get(<<"--json">>,Opts,false),<<>>,false);
+                    {error,Msg} -> throw({work_error,Msg})
+                end
+            after
+                demonitor(M,[flush]),detach(P)
+            end
+    end.
+
+follow(P,M,Json,Last,Stream) ->
+    receive
+        {erm_codex,P,#{<<"type">>:= <<"error">>,<<"text">>:=E}} -> throw({work_error,E});
+        {erm_codex,P,#{<<"type">>:= <<"result">>}=E} -> E#{<<"answer">>=>Last};
+        {erm_codex,P,#{<<"type">>:=Kind,<<"text">>:=Text}} ->
+            case {Json,Kind} of
+                {false,<<"delta">>} -> terminal(Text);
+                {false,<<"assistant">>} when Stream -> terminal(<<"\n">>);
+                {false,<<"assistant">>} -> terminal(<<Text/binary,"\n">>);
+                {false,<<"status">>} -> terminal(<<Text/binary,"\n">>);
+                _ -> ok
+            end,
+            case Kind of
+                <<"assistant">> -> follow(P,M,Json,Text,false);
+                <<"delta">> -> follow(P,M,Json,Last,true);
+                _ -> follow(P,M,Json,Last,Stream)
+            end;
+        {'DOWN',M,process,P,_} -> throw({work_error,<<"Session closed. Check the work item before retrying.">>})
+    end.
+
+terminal(Text) ->
+    io:put_chars(standard_error,re:replace(Text,<<"[\\x00-\\x08\\x0b-\\x1f\\x7f]">>,
+                                         <<"?">>,[global,{return,binary}])).
