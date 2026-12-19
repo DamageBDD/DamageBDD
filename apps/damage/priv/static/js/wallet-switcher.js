@@ -96,30 +96,10 @@ try {
 window.notifyDamageSessionChange = () => channel?.postMessage({type: 'changed'});
 
 export async function updateWalletSummary() {
-  const account = TokenManager.getAddress();
-  for (const id of ['balanceAddress', 'damage-address']) {
-    const el = document.getElementById(id);
-    if (el) { if ('value' in el) el.value = account || ''; else el.textContent = account || '—'; }
-  }
-  if (!account) return;
-  const response = await fetch('/accounts/balance', {credentials: 'include', cache: 'no-store', mode: 'same-origin', redirect: 'error',
-    headers: {Accept: 'application/json'}});
-  if (!response.ok) return;
-  const body = await response.json();
-  if (account !== TokenManager.getAddress()) return; // Discard stale account responses.
-  const put = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value ?? '—'; };
-  const putAll = (name, value) => {
-    for (const el of document.querySelectorAll(`[data-wallet-balance="${name}"]`)) el.textContent = value ?? '—';
-  };
-  const damageValue = body.damage_display ?? '—';
-  const aeValue = body.ae_display ?? '—';
-  const satsValue = body.sats_available === false ? 'Unavailable' : (body.sats ?? '—');
-  put('balanceAmount', damageValue); putAll('damage', damageValue);
-  put('aeBalance', aeValue); putAll('ae', aeValue);
-  put('satsBalance', satsValue); putAll('sats', satsValue);
+  return window.updateDashboardBalances?.({force: true});
 }
 window.updateWalletSummary = updateWalletSummary;
-window.refreshAfterAuthChange = async () => { await updateWalletSummary(); document.dispatchEvent(new Event('balance:refresh')); };
+window.refreshAfterAuthChange = updateWalletSummary;
 function bind() {
   // Capture submit/click events as well as disabling visible buttons. Backend
   // authorization is still authoritative; this only avoids misleading UI work.
@@ -133,12 +113,6 @@ function bind() {
   document.addEventListener('click', guard, true);
   const selector = document.getElementById('walletSelector');
   if (selector) selector.hidden = true;
-  document.getElementById('balanceRefreshBtn')?.addEventListener('click', async event => {
-    const button = event.currentTarget;
-    if (button.getAttribute('aria-busy') === 'true') return;
-    button.setAttribute('aria-busy', 'true');
-    try { await updateWalletSummary(); } finally { button.removeAttribute('aria-busy'); }
-  });
   applyCapabilities();
 }
 TokenManager.ready = TokenManager.refreshSession().catch(() => { TokenManager.logout(); return null; });

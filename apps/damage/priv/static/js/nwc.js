@@ -266,6 +266,7 @@ export async function mintNwc() {
 
 		hydrateConnection(data);
 		storeLastConnection(data);
+		document.dispatchEvent(new Event("balance:refresh"));
 		setStatus("Minted. Scan the QR or copy the URI into your wallet client.", "success");
 	} finally {
 		setMintBusy(false);
@@ -294,6 +295,7 @@ export async function revokeNwc() {
 	clearLastConnection();
 	clearConnectionView();
 	setStatus("Revoked.", "success");
+	document.dispatchEvent(new Event("balance:refresh"));
 }
 
 export async function copyUri() {

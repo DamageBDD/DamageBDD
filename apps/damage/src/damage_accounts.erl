@@ -79,7 +79,7 @@ trails() ->
                 get =>
                     #{
                         tags => ?TRAILS_TAG,
-                        description => "do some action ",
+                        description => "Authenticated balances. Use refresh=true for a fresh read.",
                         produces => ["text/html", "application/json", "application/x-yaml"]
                     }
             }
@@ -352,14 +352,18 @@ to_json(Req, #{action := confirm} = State) ->
     to_html(Req, State);
 to_json(Req, #{action := rate} = State) ->
     {jsx:encode(#{price => price_feed:get_prices()}), Req, State};
-to_json(Req, #{action := balance, public_key := AeAccount, auth_mode := wallet} = State) ->
-    {jsx:encode(damage_balance_cache:public_snapshot(AeAccount)), no_store_req(Req), State};
-to_json(Req, #{action := balance, public_key := AeAccount} = State) ->
-    Req1 = no_store_req(Req),
-    {jsx:encode(balance(AeAccount)), Req1, State};
-to_json(Req, #{action := wallet, public_key := AeAccount} = State) ->
-    Req1 = no_store_req(Req),
-    {jsx:encode(wallet_snapshot_for(State, AeAccount)), Req1, State};
+to_json(Req, #{action := Action, public_key := Account} = State) when
+    Action =:= balance; Action =:= wallet
+->
+    Query = cowboy_req:parse_qs(Req),
+    Mode = wallet_mode(State),
+    Refresh = proplists:get_value(<<"refresh">>, Query) =:= <<"true">>,
+    Snapshot = damage_balance_cache:wallet_snapshot(Account, Mode, Refresh),
+    Body = case Action of
+        balance -> dashboard_balance(Snapshot, State, Query);
+        wallet -> wallet_response(Snapshot, Mode)
+    end,
+    {jsx:encode(Body), no_store_req(Req), State};
 to_json(Req, State) ->
     Body = #{
         status => <<"failed">>,
@@ -1132,223 +1136,81 @@ delete_resource(Req, #{action := invoices} = State) ->
             }
     end.
 
-balance(AeAccount) ->
-    damage_balance_cache:snapshot(AeAccount).
+%% Both representations are scoped by the authenticated identity. A wallet
+%% login or a self-signed agent must never consult a managed ledger.
+wallet_mode(#{auth_mode := wallet}) -> public;
+wallet_mode(#{access_token := <<"ae1.", _/binary>>} = State)
+        when not is_map_key(private_key, State) -> public;
+wallet_mode(_) -> managed.
 
-%% Return atomic values as decimal strings so mobile/web clients do not lose
-%% precision when balances exceed JavaScript's safe integer range.
-wallet_snapshot_for(#{access_token := <<"ae1.", _/binary>>} = State, AeAccount)
-        when not is_map_key(private_key, State) ->
-    %% A self-signed agent has no managed Lightning ledger.
-    wallet_snapshot_for(#{auth_mode => wallet}, AeAccount);
-wallet_snapshot_for(#{auth_mode := wallet}, AeAccount) ->
-    Public = damage_balance_cache:public_snapshot(AeAccount),
-    #{
-        status => <<"partial">>,
-        address => AeAccount,
-        updated_at => erlang:system_time(second),
-        balances => #{
-            ae => public_balance(Public, ae, ?AE_DECIMALS, <<"AE">>),
-            damage => public_balance(Public, damage, ?DAMAGE_DECIMALS, <<"DAMAGE">>),
-            lightning => #{
-                available => false,
-                configured => false,
-                symbol => <<"sat">>,
-                amount => null,
-                reason => <<"Wallet-only NWC ledger lookup is not implemented without custody.">>
-            }
-        }
-    };
-wallet_snapshot_for(_, AeAccount) ->
-    wallet_snapshot(AeAccount).
-public_balance(Snapshot, Key, Decimals, Symbol) ->
-    case maps:get(Key, Snapshot, null) of
-        N when is_integer(N), N >= 0 ->
-            wallet_atomic_balance(N, Decimals, Symbol, <<"public_chain">>);
-        _ ->
-            #{
-                available => false,
-                amount => null,
-                decimals => Decimals,
-                symbol => Symbol,
-                source => <<"public_chain">>
-            }
+%% Reuse the event read for the open Wallet panel only. Other consumers of
+%% the flat balance endpoint do not receive the user's ledger history.
+dashboard_balance(Snapshot, State, Query) ->
+    Balance = (maps:without([nwc_sessions, ledger_ct], Snapshot))#{
+        damage_decimals => ?DAMAGE_DECIMALS
+    },
+    case {State, proplists:get_value(<<"include_sessions">>, Query), Snapshot} of
+        {#{auth_type := browser_session, auth_mode := custodial}, <<"true">>,
+            #{nwc_sessions := Sessions}} when is_list(Sessions) ->
+            Balance#{sessions => [session_amount(S) || S <- Sessions]};
+        _ -> Balance
     end.
 
+session_amount(#{balance_msat := N} = Session) when is_integer(N) ->
+    Session#{balance_msat => integer_to_binary(N)};
+session_amount(Session) -> Session.
+
 -spec wallet_snapshot(binary()) -> map().
-wallet_snapshot(AeAccount) ->
+wallet_snapshot(Account) ->
+    wallet_response(damage_balance_cache:wallet_snapshot(Account, managed, false), managed).
+
+%% Nested wallet clients receive decimal strings, even above 2^53.
+wallet_response(Snapshot, Mode) ->
     Balances = #{
-        lightning => wallet_lightning_balance(AeAccount),
-        ae => wallet_ae_balance(AeAccount),
-        damage => wallet_damage_balance(AeAccount)
+        lightning => wallet_lightning(Snapshot, Mode),
+        ae => wallet_asset(maps:get(ae, Snapshot), ?AE_DECIMALS, <<"AE">>,
+            asset_source(Mode, <<"aeternity_node">>)),
+        damage => wallet_asset(maps:get(damage, Snapshot), ?DAMAGE_DECIMALS, <<"DAMAGE">>,
+            asset_source(Mode, <<"damage_token">>))
     },
-    Status =
-        case lists:all(fun wallet_balance_available/1, maps:values(Balances)) of
-            true -> <<"ok">>;
-            false -> <<"partial">>
-        end,
+    Complete = lists:all(fun(Asset) -> maps:get(available, Asset) end, maps:values(Balances)),
     #{
-        status => Status,
-        address => AeAccount,
-        updated_at => erlang:system_time(second),
+        status => case Complete of true -> <<"ok">>; false -> <<"partial">> end,
+        address => maps:get(address, Snapshot),
+        updated_at => maps:get(updated_at_ms, Snapshot) div 1000,
+        stale => maps:get(stale, Snapshot, false),
         balances => Balances
     }.
 
-wallet_balance_available(#{available := true}) -> true;
-wallet_balance_available(_) -> false.
+asset_source(public, _) -> <<"public_chain">>;
+asset_source(managed, Source) -> Source.
 
-wallet_damage_balance(AeAccount) ->
-    try damage_ae:balance(AeAccount) of
-        Amount when is_integer(Amount), Amount >= 0 ->
-            wallet_atomic_balance(Amount, ?DAMAGE_DECIMALS, <<"DAMAGE">>, <<"damage_token">>);
-        {error, Reason} ->
-            wallet_unavailable_balance(
-                ?DAMAGE_DECIMALS, <<"DAMAGE">>, <<"damage_token">>, Reason
-            );
-        Other ->
-            wallet_unavailable_balance(
-                ?DAMAGE_DECIMALS,
-                <<"DAMAGE">>,
-                <<"damage_token">>,
-                {unexpected_damage_balance, Other}
-            )
-    catch
-        Class:Reason ->
-            wallet_unavailable_balance(
-                ?DAMAGE_DECIMALS, <<"DAMAGE">>, <<"damage_token">>, {Class, Reason}
-            )
+wallet_asset(Amount, Decimals, Symbol, Source) ->
+    Asset = #{decimals => Decimals, symbol => Symbol, source => Source},
+    case Amount of
+        N when is_integer(N), N >= 0 ->
+            Asset#{available => true, amount => integer_to_binary(N)};
+        _ ->
+            Asset#{available => false, amount => null, reason => <<"Balance unavailable">>}
     end.
 
-wallet_ae_balance(AeAccount) ->
-    try damage_ae:get_ae_balance(AeAccount) of
-        Account when is_map(Account) ->
-            case wallet_map_get([balance, <<"balance">>], Account, undefined) of
-                Amount when is_integer(Amount), Amount >= 0 ->
-                    wallet_atomic_balance(Amount, ?AE_DECIMALS, <<"AE">>, <<"aeternity_node">>);
-                Other ->
-                    wallet_unavailable_balance(
-                        ?AE_DECIMALS,
-                        <<"AE">>,
-                        <<"aeternity_node">>,
-                        {unexpected_ae_balance, Other}
-                    )
-            end;
-        {error, Reason} ->
-            wallet_unavailable_balance(?AE_DECIMALS, <<"AE">>, <<"aeternity_node">>, Reason);
-        Other ->
-            wallet_unavailable_balance(
-                ?AE_DECIMALS,
-                <<"AE">>,
-                <<"aeternity_node">>,
-                {unexpected_ae_account, Other}
-            )
-    catch
-        Class:Reason ->
-            wallet_unavailable_balance(
-                ?AE_DECIMALS, <<"AE">>, <<"aeternity_node">>, {Class, Reason}
-            )
+wallet_lightning(_, public) ->
+    #{available => false, configured => false, symbol => <<"sat">>, amount => null,
+        reason => <<"A managed account is required for Lightning balances.">>};
+wallet_lightning(Snapshot, managed) ->
+    Msat = maps:get(balance_msat, Snapshot),
+    Asset = maps:merge(wallet_asset(Msat, 3, <<"sat">>, <<"nwc_ledger">>),
+        maps:with([configured, ledger_ct, session_count], Snapshot)),
+    case Asset of
+        #{available := true, amount := Amount} ->
+            Asset#{amount_msat => Amount, amount_sat => integer_to_binary(Msat div 1000)};
+        _ -> Asset
     end.
-
-wallet_lightning_balance(AeAccount) ->
-    try damage_nwc_http:resolve_user_ledger_ct(AeAccount) of
-        {ok, LedgerCt0} ->
-            LedgerCt = wallet_to_binary(LedgerCt0),
-            case damage_nwc_ledger_events:sessions(LedgerCt, 200) of
-                {ok, Sessions} when is_list(Sessions) ->
-                    AmountMsat = lists:sum([wallet_session_balance_msat(S) || S <- Sessions]),
-                    #{
-                        available => true,
-                        amount => integer_to_binary(AmountMsat),
-                        amount_msat => integer_to_binary(AmountMsat),
-                        amount_sat => integer_to_binary(AmountMsat div 1000),
-                        decimals => 3,
-                        symbol => <<"sat">>,
-                        source => <<"nwc_ledger">>,
-                        ledger_ct => LedgerCt,
-                        session_count => length(Sessions)
-                    };
-                {error, Reason} ->
-                    wallet_unavailable_balance(3, <<"sat">>, <<"nwc_ledger">>, Reason);
-                Other ->
-                    wallet_unavailable_balance(
-                        3, <<"sat">>, <<"nwc_ledger">>, {unexpected_nwc_sessions, Other}
-                    )
-            end;
-        {error, Reason} ->
-            maps:merge(
-                wallet_unavailable_balance(3, <<"sat">>, <<"nwc_ledger">>, Reason),
-                #{configured => false, session_count => 0}
-            );
-        Other ->
-            wallet_unavailable_balance(
-                3, <<"sat">>, <<"nwc_ledger">>, {unexpected_nwc_ledger, Other}
-            )
-    catch
-        Class:Reason ->
-            wallet_unavailable_balance(3, <<"sat">>, <<"nwc_ledger">>, {Class, Reason})
-    end.
-
-wallet_atomic_balance(Amount, Decimals, Symbol, Source) ->
-    #{
-        available => true,
-        amount => integer_to_binary(Amount),
-        decimals => Decimals,
-        symbol => Symbol,
-        source => Source
-    }.
-
-wallet_unavailable_balance(Decimals, Symbol, Source, Reason) ->
-    #{
-        available => false,
-        amount => <<"0">>,
-        decimals => Decimals,
-        symbol => Symbol,
-        source => Source,
-        reason => wallet_reason(Reason)
-    }.
-
-wallet_session_balance_msat(Session) when is_map(Session) ->
-    wallet_to_non_neg_integer(
-        wallet_map_get([balance_msat, <<"balance_msat">>], Session, 0)
-    );
-wallet_session_balance_msat(_) ->
-    0.
-
-wallet_map_get([Key | Rest], Map, Default) ->
-    case maps:find(Key, Map) of
-        {ok, Value} -> Value;
-        error -> wallet_map_get(Rest, Map, Default)
-    end;
-wallet_map_get([], _Map, Default) ->
-    Default.
-
-wallet_to_non_neg_integer(Value) when is_integer(Value), Value >= 0 ->
-    Value;
-wallet_to_non_neg_integer(Value) when is_binary(Value) ->
-    try binary_to_integer(Value) of
-        Integer when Integer >= 0 -> Integer;
-        _ -> 0
-    catch
-        _:_ -> 0
-    end;
-wallet_to_non_neg_integer(Value) when is_list(Value) ->
-    try list_to_integer(Value) of
-        Integer when Integer >= 0 -> Integer;
-        _ -> 0
-    catch
-        _:_ -> 0
-    end;
-wallet_to_non_neg_integer(_) ->
-    0.
 
 wallet_to_binary(Value) when is_binary(Value) -> Value;
 wallet_to_binary(Value) when is_list(Value) -> unicode:characters_to_binary(Value);
 wallet_to_binary(Value) when is_atom(Value) -> atom_to_binary(Value, utf8);
 wallet_to_binary(Value) -> iolist_to_binary(io_lib:format("~p", [Value])).
-
-wallet_reason(Reason) when is_binary(Reason) -> Reason;
-wallet_reason(Reason) when is_atom(Reason) -> atom_to_binary(Reason, utf8);
-wallet_reason(Reason) -> iolist_to_binary(io_lib:format("~p", [Reason])).
 
 delete_account(Email) ->
     case damage_ae:delete_account(Email) of

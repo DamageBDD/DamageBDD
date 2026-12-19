@@ -1,7 +1,6 @@
 // Integrated DamageBDD wallet workspace.
 // Presentation lives here; wallet/auth modules remain responsible for credentials and signing.
-let walletSnapshot = null;
-let sessionsSnapshot = null;
+let damageDecimals = null;
 let pendingTransfer = null;
 
 const $ = id => document.getElementById(id);
@@ -35,42 +34,20 @@ async function jsonRequest(url, options = {}) {
   return body || {};
 }
 
-function displayAtomic(balance) {
-  if (!balance || balance.available === false) return 'Unavailable';
-  const raw = String(balance.amount ?? '0');
-  const decimals = Number(balance.decimals || 0);
-  if (!/^\d+$/.test(raw)) return raw;
-  if (!decimals) return BigInt(raw).toLocaleString();
-  const padded = raw.padStart(decimals + 1, '0');
-  const whole = padded.slice(0, -decimals);
-  const fraction = padded.slice(-decimals).replace(/0+$/, '').slice(0, 6);
-  const wholeFormatted = BigInt(whole || '0').toLocaleString();
-  return fraction ? `${wholeFormatted}.${fraction}` : wholeFormatted;
-}
-
-function setBalance(name, value) {
-  document.querySelectorAll(`[data-wallet-balance="${name}"]`).forEach(el => {
-    el.textContent = value;
-    el.classList.remove('is-updating');
-    // Re-trigger the small value reveal without changing number formatting.
-    void el.offsetWidth;
-    el.classList.add('is-updating');
-  });
-}
-
 function prefersReducedMotion() {
   return window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
 }
 
 function formatSats(value, signed = false) {
-  const number = Math.round(Number(value || 0));
+  const number = Number(value || 0);
   const prefix = signed && number > 0 ? '+' : '';
-  return `${prefix}${number.toLocaleString()}`;
+  return `${prefix}${number.toLocaleString(undefined, {maximumFractionDigits: 3})}`;
 }
 
 function animateInteger(el, target, {signed = false, duration = 620} = {}) {
   if (!el) return;
-  const end = Math.round(Number(target || 0));
+  cancelAnimationFrame(el.flowFrame);
+  const end = Number(target || 0);
   if (!Number.isFinite(end) || prefersReducedMotion()) {
     el.textContent = formatSats(end, signed);
     return;
@@ -81,12 +58,12 @@ function animateInteger(el, target, {signed = false, duration = 620} = {}) {
   const ease = t => 1 - Math.pow(1 - t, 3);
   const frame = now => {
     const progress = Math.min(1, (now - startTime) / duration);
-    const current = start + (end - start) * ease(progress);
+    const current = Math.round(start + (end - start) * ease(progress));
     el.textContent = formatSats(current, signed);
-    if (progress < 1) requestAnimationFrame(frame);
+    if (progress < 1) el.flowFrame = requestAnimationFrame(frame);
     else el.textContent = formatSats(end, signed);
   };
-  requestAnimationFrame(frame);
+  el.flowFrame = requestAnimationFrame(frame);
 }
 
 function flowEvents(sessions) {
@@ -125,27 +102,12 @@ function renderFlowStats(sessions) {
   if (outBar) outBar.style.width = `${Math.max(outgoing > 0 ? 8 : 0, (outgoing / max) * 100)}%`;
 }
 
-function renderWalletSnapshot(snapshot) {
-  walletSnapshot = snapshot;
-  const balances = snapshot?.balances || {};
-  setBalance('damage', displayAtomic(balances.damage));
-  setBalance('ae', displayAtomic(balances.ae));
-  const sats = balances.lightning?.amount_sat ?? (balances.lightning?.available ? '0' : null);
-  setBalance('sats', sats == null ? 'Unavailable' : Number(sats).toLocaleString());
-  const summary = $('wallet-nwc-summary');
-  if (summary) {
-    const count = Number(balances.lightning?.session_count || 0);
-    summary.textContent = balances.lightning?.available === false
-      ? 'NWC ledger unavailable'
-      : `${count} NWC connection${count === 1 ? '' : 's'}`;
-  }
-}
-
 function renderQr() {
   const mount = $('qrcode-damage');
   const address = window.TokenManager?.getAddress?.();
-  if (!mount || !address || typeof window.QRCode === 'undefined') return;
+  if (!mount) return;
   mount.replaceChildren();
+  if (!address || typeof window.QRCode === 'undefined') return;
   // eslint-disable-next-line no-undef
   new QRCode(mount, {text: address, width: 160, height: 160, correctLevel: QRCode.CorrectLevel.M});
 }
@@ -164,12 +126,23 @@ function sessionStatus(session) {
   return session?.revoked ? 'revoked' : 'active';
 }
 
-function renderSessions(payload) {
-  sessionsSnapshot = payload;
+function renderSessions(sessions) {
   const target = $('wallet-connections');
   const activity = $('wallet-recent-activity');
   if (!target || !activity) return;
-  const sessions = Array.isArray(payload?.sessions) ? payload.sessions : [];
+  if (!Array.isArray(sessions)) {
+    const message = !window.TokenManager?.isAuthenticated?.() ? 'Sign in to view wallet activity.' :
+      !can('nwc') ? 'Managed account required for NWC.' :
+      sessions === null ? 'NWC activity unavailable.' : 'Loading…';
+    target.textContent = activity.textContent = message;
+    for (const el of document.querySelectorAll('[data-flow-stat]')) {
+      cancelAnimationFrame(el.flowFrame);
+      delete el.dataset.flowValue;
+      el.textContent = '—';
+    }
+    for (const bar of document.querySelectorAll('[data-flow-bar]')) bar.style.width = '0%';
+    return;
+  }
   if (!sessions.length) {
     target.innerHTML = '<p class="wallet-empty-state">No managed NWC connections yet. Connect a wallet when you need Lightning payment permissions.</p>';
     activity.innerHTML = '<p class="wallet-empty-state">No Lightning ledger activity yet.</p>';
@@ -178,9 +151,12 @@ function renderSessions(payload) {
   }
   target.innerHTML = sessions.slice(0, 8).map(session => {
     const key = session.client_pubkey || session.client_pubkey_hash || '';
-    const balance = Number(session.balance_msat || 0) / 1000;
+    const msat = String(session.balance_msat);
+    const balance = /^\d+$/.test(msat)
+      ? (msat.padStart(4, '0').replace(/(\d{3})$/, '.$1').replace(/\.?0+$/, '') + ' sats')
+      : 'Unavailable';
     const status = sessionStatus(session);
-    return `<div class="wallet-connection-row"><div><strong>${escapeHtml(short(key) || 'NWC connection')}</strong><small>${balance.toLocaleString(undefined,{maximumFractionDigits:3})} sats · last used ${escapeHtml(formatTime(session.last_used_at))}</small></div><span class="wallet-connection-badge">${escapeHtml(status)}</span></div>`;
+    return `<div class="wallet-connection-row"><div><strong>${escapeHtml(short(key) || 'NWC connection')}</strong><small>${balance} · last used ${escapeHtml(formatTime(session.last_used_at))}</small></div><span class="wallet-connection-badge">${escapeHtml(status)}</span></div>`;
   }).join('');
 
   renderFlowStats(sessions);
@@ -203,30 +179,6 @@ function formatTime(unix) {
   try { return new Date(value * 1000).toLocaleString(); } catch (_) { return 'unknown time'; }
 }
 
-async function refreshWallet() {
-  if (!window.TokenManager?.isAuthenticated?.()) return;
-  const refresh = $('wallet-page-refresh');
-  refresh?.setAttribute('aria-busy', 'true');
-  refresh && (refresh.disabled = true);
-  try {
-    const snapshot = await jsonRequest('/accounts/wallet', {method: 'GET', headers: new Headers({'Accept':'application/json'})});
-    renderWalletSnapshot(snapshot);
-    await window.updateWalletSummary?.();
-    renderQr();
-    if (can('nwc')) {
-      try { renderSessions(await jsonRequest('/api/nwc/sessions', {method:'POST', body: JSON.stringify({limit: 200})})); }
-      catch (error) { renderSessions({sessions: []}); const summary=$('wallet-nwc-summary'); if(summary) summary.textContent='NWC activity unavailable'; }
-    } else {
-      renderSessions({sessions: []});
-      const summary = $('wallet-nwc-summary');
-      if (summary) summary.textContent = 'Managed account required for NWC';
-    }
-  } finally {
-    refresh?.removeAttribute('aria-busy');
-    if (refresh) refresh.disabled = false;
-  }
-}
-
 function decimalToAtomic(value, decimals) {
   const text = String(value || '').trim();
   if (!/^\d+(?:\.\d+)?$/.test(text)) throw new Error('Enter a valid positive DAMAGE amount.');
@@ -245,8 +197,8 @@ function reviewTransfer(event) {
     const recipient = $('damage-transfer-out-address')?.value.trim() || '';
     const amountDisplay = $('damage-transfer-out-amount')?.value.trim() || '';
     if (!/^ak_[1-9A-HJ-NP-Za-km-z]+$/.test(recipient)) throw new Error('Enter a valid Aeternity account address beginning with ak_.');
-    const decimals = Number(walletSnapshot?.balances?.damage?.decimals ?? 0);
-    const amountAtomic = decimalToAtomic(amountDisplay, decimals);
+    if (damageDecimals == null) throw new Error('Refresh balances before reviewing a transfer.');
+    const amountAtomic = decimalToAtomic(amountDisplay, damageDecimals);
     pendingTransfer = {recipient, amountDisplay, amountAtomic};
     $('wallet-review-recipient').textContent = recipient;
     $('wallet-review-amount').textContent = `${amountDisplay} DAMAGE`;
@@ -270,7 +222,7 @@ async function confirmTransfer() {
     if (status) { status.textContent = result.tx_hash ? `Transfer submitted: ${short(result.tx_hash, 12, 8)}` : 'Transfer submitted.'; status.className = 'modal__status is-success'; }
     $('transfer-out-form')?.reset();
     pendingTransfer = null;
-    await refreshWallet();
+    document.dispatchEvent(new Event('balance:refresh'));
     setTimeout(() => window.MicroModal?.close('wallet-transfer-review-modal'), 700);
   } catch (error) {
     if (status) { status.textContent = error.message; status.className = 'modal__status is-error'; }
@@ -287,19 +239,23 @@ function copyAddress() {
 }
 
 function bind() {
-  $('wallet-page-refresh')?.addEventListener('click', () => refreshWallet().catch(console.warn));
   $('transfer-out-form')?.addEventListener('submit', reviewTransfer);
   $('wallet-confirm-transfer')?.addEventListener('click', () => confirmTransfer().catch(console.warn));
   $('wallet-manage-nwc')?.addEventListener('click', () => $('open-nwc-modal-btn')?.click());
   document.querySelectorAll('[data-copy-wallet-address]').forEach(button => button.addEventListener('click', copyAddress));
-  document.addEventListener('damage:panelchange', event => {
-    if (event.detail?.id === 'wallet-tab') refreshWallet().catch(error => console.warn('wallet refresh failed', error));
-  });
-  document.addEventListener('auth:changed', () => {
+  document.addEventListener('damage:balances-cleared', () => {
+    damageDecimals = pendingTransfer = null;
+    renderSessions();
     renderQr();
-    if (window.dashboardNavigation?.activePanel === 'wallet-tab') refreshWallet().catch(() => {});
   });
-  if (window.location.hash === '#wallet-tab') refreshWallet().catch(() => {});
+  document.addEventListener('damage:balances-failed', () => renderSessions(null));
+  document.addEventListener('damage:balances-updated', ({detail}) => {
+    const {damage_decimals, sessions, sats_available} = detail.raw;
+    damageDecimals = damage_decimals === 8 ? damage_decimals : null;
+    if (can('nwc') && Array.isArray(sessions)) renderSessions(sessions);
+    else if (sats_available === false) renderSessions(null);
+  });
+  renderQr();
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bind, {once:true});

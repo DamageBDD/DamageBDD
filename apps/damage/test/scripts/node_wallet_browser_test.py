@@ -104,7 +104,15 @@ window.fetch = async (url, options = {}) => {
     if (window.__holdDamage) await new Promise(resolve => { window.__releaseDamage = resolve; });
     return walletRespond(window.__nodeDamage, window.__nodeDamage.ok ? 200 : 503);
   }
-  if (path.endsWith('/summary')) return walletRespond(window.__walletSummary);
+  if (path.endsWith('/summary')) {
+    if (window.__denySummary) return walletRespond({message: "Denied"}, 403);
+    if (window.__stallSummary) return new Promise((_, reject) => {
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), {once:true});
+    });
+    const snapshot = structuredClone(window.__walletSummary);
+    if (window.__holdSummary) await new Promise(resolve => { window.__releaseSummary = resolve; });
+    return walletRespond(snapshot);
+  }
   if (path.endsWith('/activity')) return walletRespond(window.__walletActivity);
   if (path.endsWith('/invoice')) return walletRespond({
     ok: true,
@@ -207,22 +215,65 @@ def run(out: Path, chromium: str) -> None:
         assert page.locator("#node-wallet-damage-unit").is_visible()
         passed("DAMAGE retry distinguishes a confirmed zero from an unavailable token read")
 
-        page.evaluate("window.__holdDamage = true; window.__releaseDamage = null")
-        page.locator("#node-wallet-damage-refresh").click()
-        page.wait_for_function("!!window.__releaseDamage")
+        page.evaluate("window.__holdDamage = window.__holdSummary = true; window.__releaseDamage = null")
+        page.locator("#node-wallet-refresh").click()
+        page.wait_for_function("!!window.__releaseDamage && !!window.__releaseSummary")
+        assert balance.inner_text() == "0"
+        assert page.locator("#node-wallet-damage-refresh").is_disabled()
+        assert page.locator("#node-wallet-damage-observed").is_visible()
+        passed("a refresh keeps the observed amount and timestamp visible while reading")
         page.evaluate("""() => {
             document.dispatchEvent(new CustomEvent('auth:changed', {detail: {authenticated: false}}));
-            window.__holdDamage = false;
+            window.__holdDamage = window.__holdSummary = false;
             window.__releaseDamage();
+            window.__releaseSummary();
         }""")
         page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === 'Unavailable'")
         assert page.locator("#node-wallet-damage-identity").is_hidden()
-        passed("a completed request from a previous session cannot restore the balance")
+        assert page.locator("#node-wallet-onchain-spendable").inner_text() == "Unknown"
+        assert page.locator("#node-wallet-capability-send-lightning").inner_text() == "Unavailable"
+        passed("completed reads from a previous session cannot restore either balance or capabilities")
         page.evaluate("document.dispatchEvent(new Event('auth:changed'))")
         page.wait_for_function("document.querySelector('#node-wallet-damage-value').textContent === '0'")
-        passed("node unlock reloads the visible balance")
+        assert page.locator("#node-wallet-onchain-spendable").inner_text() == "1,862,438 sats"
+        passed("node unlock reloads both visible balances")
 
+        page.evaluate("window.__holdSummary = true; window.__releaseSummary = null")
+        page.locator("#node-wallet-refresh").click()
+        page.wait_for_function("!!window.__releaseSummary")
+        page.evaluate("""() => {
+            window.__holdSummary = false;
+            const {onchain, lightning} = window.__walletSummary.balances;
+            onchain.reserved_sats = null;
+            lightning.spendable_msat = 475197005;
+            lightning.receivable_msat = "9007199254740993msat";
+            document.dispatchEvent(new CustomEvent('damage:walletrefresh'));
+        }""")
+        page.wait_for_function("document.querySelector('#node-wallet-lightning-spendable').textContent === '475,197.005 sats'")
+        page.evaluate("window.__releaseSummary()")
+        assert page.locator("#node-wallet-onchain-pending").inner_text() == "Unknown"
+        assert page.locator("#node-wallet-lightning-spendable").inner_text() == "475,197.005 sats"
+        assert page.locator("#node-wallet-lightning-receivable").inner_text() == "9,007,199,254,740.993 sats"
+        assert page.locator("#node-wallet-refresh").inner_text() == "Refresh wallet"
+        passed("a newer summary wins, preserving millisats and treating missing amounts as unknown")
+        page.evaluate("s => {window.__walletSummary = s; window.__denySummary = true}", SUMMARY)
+        page.locator("#node-wallet-refresh").click()
+        page.wait_for_function("document.querySelector('#node-wallet-notice').textContent.includes('administrator session')")
+        assert balance.inner_text() == "Unavailable"
+        assert page.locator("#node-wallet-lightning-spendable").inner_text() == "Unknown"
+        passed("access denial clears both balance sources")
 
+        page.clock.install()
+        page.evaluate("window.__denySummary = false; window.__stallSummary = true")
+        page.locator("#node-wallet-refresh").click()
+        page.clock.fast_forward(21000)
+        page.wait_for_function("document.querySelector('#node-wallet-notice').textContent.includes('timed out')")
+        assert page.locator("#node-wallet-refresh").is_enabled()
+        assert page.locator("#node-wallet-capability-send-lightning").inner_text() == "Unavailable"
+        page.evaluate("window.__stallSummary = false")
+        page.locator("#node-wallet-refresh").click()
+        page.wait_for_function("document.querySelector('#node-wallet-state-label').textContent === 'Ready'")
+        passed("a timed-out read releases the refresh button and a retry recovers")
 
         page.locator('[data-node-wallet-tab="receive"]').click()
         page.locator("#node-wallet-invoice-amount").fill("21000")
