@@ -1,13 +1,12 @@
 # Manjaro ARM aarch64 installer platform. Requires a working linux/arm64 Docker
-# runner and the pinned ARM builder Dockerfile CID below. This builder uses an
-# Arch Linux ARM userspace: validate runtime dependencies on Manjaro ARM before
-# publishing a production release; the platform key alone is not compatibility.
+# runner and a pinned Manjaro ARM builder with source-built Erlang and rebar3.
+# Verify runtime dependencies on the target device before publishing.
 # PACMAN_DISABLE_SANDBOX=1 is for the QEMU/Landlock-limited build host only.
 Feature: Publish DamageBDD for Manjaro ARM aarch64
   Scenario: Build and verify the manjaro-arm-aarch64 installation release
     Given the build release discovery is configured
-    When I build an image from Dockerfile at "QmPDhitshHU1fdbfDBFxkJYz9VDDxfCTMcUT6WTX71H4Ds" as tag "damagebdd/manjaro-arm-builder:aarch64-v2" with params "--platform linux/arm64 --build-arg 'PACMAN_DISABLE_SANDBOX=1' --build-arg 'REPO_URL=https://github.com/DamageBDD/DamageBDD.git' --build-arg 'REPO_REF=develop'"
-    Then I run docker image tagged "damagebdd/manjaro-arm-builder:aarch64-v2"
+    When I build an image from Dockerfile at "QmSPtNLe1cJQ9hYei1vxJuAV4wNRGTZoW3sJHgVLN3BEDg" as tag "damagebdd/manjaro-arm-builder:aarch64-v4" with params "--platform linux/arm64 --build-arg 'PACMAN_DISABLE_SANDBOX=1' --build-arg 'REPO_URL=https://github.com/DamageBDD/DamageBDD.git' --build-arg 'REPO_REF=develop'"
+    Then I run docker image tagged "damagebdd/manjaro-arm-builder:aarch64-v4"
     """
     set -eux
     cd /opt/workspace
