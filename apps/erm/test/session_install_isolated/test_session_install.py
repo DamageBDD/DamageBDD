@@ -46,7 +46,10 @@ assert args.pop(0) == "--user"
 command = args.pop(0)
 statefile = root / "manager.json"
 state = json.loads(statefile.read_text())
-if command == "show-environment":
+if command == "--no-pager":
+    assert args == ["status", "erm-user.service"]
+    sys.exit(0 if state["active"] else 3)
+elif command == "show-environment":
     for key, value in state["environment"].items():
         # Match systemctl's dollar-single-quote form for whitespace values.
         if " " in value: value = "$'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -123,6 +126,97 @@ class InstalledSessionTests(unittest.TestCase):
     def owner(self):
         start = Path(f"/proc/{os.getpid()}/stat").read_text().rsplit(")", 1)[1].split()[19]
         return dict(ERM_SESSION_OWNER_PID=str(os.getpid()), ERM_SESSION_OWNER_START=start)
+
+    def public_session(self, *args, env=None):
+        # Mirror setup's PATH alias while keeping the XDG hook at bin/erm-session.
+        commands = self.root / "usr/bin"
+        commands.mkdir(parents=True, exist_ok=True)
+        alias = commands / "erm-session"
+        if not alias.is_symlink():
+            alias.symlink_to(self.bin / "erm-session")
+        values = dict(self.env if env is None else env)
+        values["PATH"] = str(commands) + ":" + values["PATH"]
+        return subprocess.run(["erm-session", *args], env=values, capture_output=True, text=True, timeout=10)
+
+    def test_session_alias_is_independent_of_the_workbench_cli(self):
+        self.assertIn("erm-session", self.public_session("--help").stdout)
+        for args in [("ensure",), ("xsession",), ("tty", "--extra"), ("",)]:
+            self.assertEqual(self.public_session(*args).returncode, 64)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.public_session("status").returncode, 3)
+        self.manager({}, active=True)
+        self.assertEqual(self.public_session("status").returncode, 0)
+
+    def test_interactive_start_validates_the_callers_desktop(self):
+        result = self.public_session()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.state()["active"])
+        self.assertIn("running", result.stdout)
+        self.assertIn("ready", self.public_session("check").stdout)
+        before = self.state()
+        for changes in ({"DISPLAY": ""}, {"SSH_TTY": "/dev/pts/1"}, {"DISPLAY": ":78"}):
+            blocked = self.public_session("start", env={**self.env, **changes})
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertNotIn("running", blocked.stdout)
+            self.assertEqual(self.state(), before)
+        (self.runtime / "bus").unlink()
+        for action in ("check", "start"):
+            blocked = self.public_session(action)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("session bus", blocked.stderr)
+        self.assertEqual(self.state(), before)
+
+    def test_resume_managed_service_uses_only_the_current_owner(self):
+        env = dict(self.env, ERM_MANAGED_SESSION="1", ERM_HLWM_SESSION_TOKEN="current-token", **self.owner())
+        managed = {k: env[k] for k in ("DISPLAY", "XAUTHORITY", "ERM_MANAGED_SESSION",
+                                      "ERM_HLWM_SESSION_TOKEN", "ERM_SESSION_OWNER_PID", "ERM_SESSION_OWNER_START")}
+        self.manager(managed)
+        result = self.public_session("start", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.state(), dict(environment=managed, active=True))
+        self.assertEqual([e["args"][1] for e in self.events() if e["command"] == "systemctl"],
+                         ["show-environment", "start", "is-active"])
+        for key in ("DISPLAY", "XAUTHORITY", "ERM_HLWM_SESSION_TOKEN", "ERM_SESSION_OWNER_START"):
+            other = {**managed, key: "different"}
+            self.manager(other)
+            blocked = self.public_session("start", env=env)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertEqual(self.state(), dict(environment=other, active=False))
+
+    def console_fixture(self):
+        for name, body in (("tty", 'echo "${TEST_CONSOLE:-/dev/tty3}"'),
+                           ("erm-desktop", 'echo "$* $ERM_SESSION_ID $XDG_VTNR" > "$ERM_SESSION_TEST_ROOT/desktop"')):
+            path = self.bin / name
+            path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            path.chmod(0o755)
+        login = dict(User=str(os.getuid()), Remote="no", Active="yes", Type="tty", Class="user", VTNr="3")
+        (self.root / "login.json").write_text(json.dumps(login))
+        return dict(self.env, DISPLAY="", XDG_SESSION_TYPE="tty", ERM_SESSION_ID="stale"), login
+
+    @unittest.skipIf(os.getuid() == 0, "Desktop startup requires a non-root user")
+    def test_tty_launch_uses_the_verified_console_and_fixed_session(self):
+        env, _ = self.console_fixture()
+        result = self.public_session("tty", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "desktop").read_text(), "session herbstluftwm 3\n")
+        self.assertEqual(self.events()[0]["args"][:2], ["show-session", "self"])
+        self.assertEqual(self.events()[-1]["args"],
+                         ["--user", "is-active", "--quiet", "graphical-session.target", "erm-user.service"])
+
+    def test_tty_launch_rejects_other_logins_and_active_desktops(self):
+        env, login = self.console_fixture()
+        for values in ({"DISPLAY": ":1"}, {"WAYLAND_DISPLAY": "wayland-0"}, {"SSH_CONNECTION": "remote"},
+                       {"TEST_CONSOLE": "/dev/pts/3"}, {"TEST_CONSOLE": "/dev/tty64"}):
+            self.assertNotEqual(self.public_session("tty", env={**env, **values}).returncode, 0)
+        for values in ({"Remote": "yes"}, {"Active": "no"}, {"Type": "x11"}, {"Class": "greeter"},
+                       {"User": "other"}, {"VTNr": "4"}):
+            (self.root / "login.json").write_text(json.dumps({**login, **values}))
+            self.assertNotEqual(self.public_session("tty", env=env).returncode, 0)
+        (self.root / "login.json").write_text(json.dumps(login))
+        self.manager({}, active=True)
+        self.assertNotEqual(self.public_session("tty", env=env).returncode, 0)
+        self.assertFalse((self.root / "desktop").exists())
+        self.assertTrue(self.state()["active"])
 
     def test_login_imports_then_starts_without_owning_graphical_target(self):
         env = dict(self.env, ERM_MANAGED_SESSION="1", ERM_HLWM_SESSION_TOKEN="stale",

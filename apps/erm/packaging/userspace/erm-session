@@ -1,17 +1,88 @@
 #!/bin/sh
 # Import this authenticated desktop's environment, then start the installed unit.
 set -eu
-[ "$#" -le 1 ] || exit 64
-action=${1:-start}
-case "$action" in start|check) ;; *) echo 'usage: erm-session [start|check]' >&2; exit 64 ;; esac
-bindir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+usage() {
+    printf '%s\n' 'Usage: erm-session [start|check|status|tty]' \
+        'Run start in a graphical login or tty on a free local virtual console.' \
+        'Quitting the desktop started with tty ends that console login.'
+}
+[ "$#" -le 1 ] || { usage >&2; exit 64; }
+action=${1-start}
+case "$action" in
+    help|-h|--help) usage; exit 0 ;;
+    status) exec timeout -k 2s 15s systemctl --user --no-pager status erm-user.service ;;
+    start|check|tty) ;;
+    ensure) [ ! -L "$0" ] || { usage >&2; exit 64; } ;;
+    *) usage >&2; exit 64 ;;
+esac
+script=$(readlink -f -- "$0")
+bindir=$(dirname -- "$script")
+fail() { printf 'erm-session: %s\n' "$*" >&2; exit 69; }
+# The installed PATH link is interactive. The existing XDG entry invokes
+# the real file directly and must continue to skip unsuitable logins quietly.
+if [ "$action" = start ] && [ -L "$0" ]; then
+    "$script" ensure
+    timeout -k 2s 15s systemctl --user is-active --quiet erm-user.service ||
+        fail 'The user service is inactive. Run erm check for details.'
+    echo 'ERM user service is running.'
+    exit 0
+fi
 set -- --library
 . "$bindir/erm-session-ready"
-if [ "$action" = check ]; then erm_session_is_ready; exit; fi
+if [ "$action" = tty ]; then
+    # This role owns Xorg and ends its logind session on logout. Only an
+    # explicit request at the user's own active virtual console may launch it.
+    [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ] ||
+        fail 'Use a local text console outside a desktop. In a desktop, run erm start.'
+    uid=$(id -u)
+    [ "$uid" != 0 ] || fail 'Run this as your desktop user without sudo.'
+    console=$(tty) || fail 'A local virtual console is required.'
+    case "$console" in /dev/tty[1-9]|/dev/tty[1-5][0-9]|/dev/tty6[0-3]) ;;
+        *) fail 'Use a local virtual console outside tmux or a terminal emulator.' ;;
+    esac
+    vt=${console#/dev/tty}
+    info=$(timeout 3s loginctl show-session self --property=User --property=Remote \
+        --property=Active --property=Type --property=VTNr --property=Class) ||
+        fail 'Cannot verify the local login with logind.'
+    for field in "User=$uid" Remote=no Active=yes Type=tty "VTNr=$vt"; do
+        printf '%s\n' "$info" | grep -Fxq "$field" || fail 'An active local user login on this console is required.'
+    done
+    printf '%s\n' "$info" | grep -Eq '^Class=user(-early)?$' || fail 'A user login is required.'
+    ERM_CHECK_UID=$uid
+    erm_private_path "${XDG_RUNTIME_DIR:-}" directory && [ -S "$XDG_RUNTIME_DIR/bus" ] ||
+        fail 'The private user runtime directory and session bus are required.'
+    export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+    if timeout 5s systemctl --user is-active --quiet graphical-session.target erm-user.service; then
+        fail 'A desktop or ERM service is already active for this user.'
+    else
+        [ "$?" -eq 3 ] || fail 'Cannot verify that the graphical session is inactive.'
+    fi
+    unset ERM_DM_XORG_EXECUTABLE ERM_DM_TTY_SOCKET GREETD_SOCK XAUTHORITY
+    unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_INETRC ERL_ROOTDIR
+    for flag in $(env | sed -n 's/^\(ERL_OTP[0-9][0-9]*_FLAGS\)=.*/\1/p'); do unset "$flag"; done
+    export XDG_VTNR=$vt ERM_SESSION_ID=herbstluftwm
+    echo 'Starting ERM on this console. Quitting the desktop will end this login.'
+    exec "$bindir/erm-desktop" session
+fi
 
-# Skip quietly at boot, on a text login, or without usable display credentials.
-erm_login_ready || exit 0
-[ -S "$XDG_RUNTIME_DIR/bus" ] || exit 0
+# XDG autostart skips unavailable displays quietly. An explicit CLI request
+# must report a blocked login even if the same user has a service elsewhere.
+if [ "$action" = ensure ] || [ "$action" = check ]; then
+    [ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] || fail 'Use a local graphical login.'
+    if [ "${ERM_MANAGED_SESSION:-}" = 1 ]; then
+        erm_report_check erm_session_is_ready
+    else
+        erm_report_check erm_login_ready
+    fi
+    [ -S "$XDG_RUNTIME_DIR/bus" ] || fail 'The user session bus is unavailable.'
+    if [ "$action" = check ]; then
+        echo 'ERM graphical session is ready.'
+        exit 0
+    fi
+else
+    erm_login_ready || exit 0
+    [ -S "$XDG_RUNTIME_DIR/bus" ] || exit 0
+fi
 DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
 export DBUS_SESSION_BUS_ADDRESS
 
@@ -20,7 +91,10 @@ lock=$XDG_RUNTIME_DIR/erm-session-import.lock
 [ ! -L "$lock" ] || exit 1
 umask 077
 exec 9>"$lock"
-flock -w 5 9 || exit 0
+if ! flock -w 5 9; then
+    [ "$action" = start ] && exit 0
+    fail 'Another login import is in progress. Retry shortly.'
+fi
 
 erm_systemctl() { timeout 15s systemctl --user "$@"; }
 
@@ -40,13 +114,24 @@ done <<EOF
 $manager_env
 EOF
 
-# A live ERM login owns its WM, nonce and runtime. A conventional desktop hook
-# must not replace that session's manager environment or stop its service.
-if erm_owner_alive "$m_pid" "$m_start"; then exit 0; fi
 # systemctl uses $'...' for values containing spaces. Compare that literal
 # representation without eval. More complex escaped values safely take the
 # refresh path; no environment output is ever evaluated as shell code.
 erm_same_value() { [ "$1" = "$2" ] || [ "$1" = "\$'$2'" ]; }
+# A managed login has already published its credentials. Resume its stopped
+# service only for the same validated owner, without replacing its environment.
+if [ "$action" = ensure ] && [ "${ERM_MANAGED_SESSION:-}" = 1 ]; then
+    [ "$m_managed" = 1 ] && [ "$m_pid" = "$ERM_SESSION_OWNER_PID" ] &&
+        [ "$m_start" = "$ERM_SESSION_OWNER_START" ] && [ "$m_token" = "$ERM_HLWM_SESSION_TOKEN" ] &&
+        erm_same_value "$m_display" "$DISPLAY" && erm_same_value "$m_authority" "$XAUTHORITY" ||
+        fail 'The user service belongs to a different or stale ERM login.'
+    erm_systemctl start erm-user.service
+    exit 0
+fi
+if erm_owner_alive "$m_pid" "$m_start"; then
+    [ "$action" = start ] && exit 0
+    fail 'A managed ERM login already owns the user service.'
+fi
 if erm_same_value "$m_display" "$DISPLAY" && erm_same_value "$m_authority" "$XAUTHORITY" && \
    erm_same_value "$m_session" "$XDG_SESSION_ID" && [ "$m_managed" != 1 ] && erm_same_value "$m_token" "" && \
    erm_systemctl is-active --quiet erm-user.service; then exit 0; fi

@@ -5,7 +5,7 @@ usage() {
     cat <<'EOF'
 usage: erm-setup install [RELEASE_DIRECTORY] [--root DIRECTORY] [--login-manager ask|keep|enable]
        erm-setup post-install [--root DIRECTORY] [--login-manager ask|keep|enable]
-       erm-setup login-manager [--root DIRECTORY] status|enable|restore [--yes]
+       erm-setup login-manager [--root DIRECTORY] status|check|enable|restore [--yes]
        erm-setup refresh-users
 
 Installation enables erm-user.service for graphical logins and installs the
@@ -106,9 +106,11 @@ release_link() {
     exit 73
 }
 release_links() {
-    for name in erm erm-shell erm-desk; do
+    for name in erm erm-shell erm-desk erm-session; do
         release_link "$1" "$prefix/usr/bin/$name" "/opt/erm-user/bin/$name"
     done
+    # Keep recovery independent of the desktop VM and host escript.
+    release_link "$1" "$prefix/usr/bin/erm-dm" /opt/erm-user/bin/erm-login-manager
     # The desktop uses its bundled client even when another package already
     # supplies an elocate command. Preserve foreign files and dangling links.
     if [ "$1" = install ] && [ -x "$target/bin/elocate" ]; then
@@ -313,10 +315,11 @@ printf '%s\n' 'ERM is installed and enabled for graphical user logins.' \
     'Select ERM (herbstluftwm) at the existing login screen, or keep your current X11 desktop.' \
     'The running graphical session has not been restarted.'
 if "$live"; then
+    printf '%s\n' 'Run erm-session start in a graphical login or erm-session tty on a free local console.'
     printf '%s\n' 'Already in ERM herbstluftwm? Run herbstclient reload as your desktop user to load the new startup hooks.'
 fi
 case "$policy" in
-    keep) printf '%s\n' 'Current login manager retained. Later: sudo /opt/erm-user/bin/erm-setup login-manager enable' ;;
+    keep) printf '%s\n' 'Current login manager retained. To select ERM for the next boot, run sudo erm-dm enable.' ;;
     ask) "$target/bin/erm-login-manager" --root "$install_root" enable ;;
     enable) "$target/bin/erm-login-manager" --root "$install_root" enable --yes ;;
 esac

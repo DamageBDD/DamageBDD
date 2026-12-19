@@ -200,21 +200,34 @@ class SetupTests(unittest.TestCase):
 
     def test_installs_literal_cli_aliases_inside_offline_root(self):
         self.install()
-        for name in ("erm", "erm-shell", "erm-desk", "elocate"):
+        for name in ("erm", "erm-shell", "erm-desk", "erm-session", "elocate"):
             alias = self.root / "usr/bin" / name
             self.assertTrue(alias.is_symlink())
             self.assertEqual(os.readlink(alias), f"/opt/erm-user/bin/{name}")
+        self.assertEqual(os.readlink(self.root / "usr/bin/erm-dm"), "/opt/erm-user/bin/erm-login-manager")
         self.assertEqual(os.readlink(self.root / "opt/erm-user/bin/erm-shell"), "erm")
 
     def test_cli_aliases_are_idempotent_on_install_and_package_upgrade(self):
         self.install()
-        original = {name: (self.root / "usr/bin" / name).lstat().st_ino
-                    for name in ("erm", "erm-shell", "erm-desk", "elocate")}
+        names = ("erm", "erm-shell", "erm-desk", "elocate", "erm-dm", "erm-session")
+        original = {name: (self.root / "usr/bin" / name).lstat().st_ino for name in names}
         self.install()
         result = self.post_install()
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertEqual(original, {name: (self.root / "usr/bin" / name).lstat().st_ino
-                                   for name in ("erm", "erm-shell", "erm-desk", "elocate")})
+        self.assertEqual(original, {name: (self.root / "usr/bin" / name).lstat().st_ino for name in names})
+
+    def test_session_and_dm_commands_preserve_foreign_links_on_install_and_removal(self):
+        commands = self.root / "usr/bin"
+        commands.mkdir(parents=True)
+        for name in ("erm-dm", "erm-session"):
+            alias = commands / name
+            alias.symlink_to("/opt/operator/command")
+            result = self.call("install", str(self.release), "--root", str(self.root))
+            self.assertEqual(result.returncode, 73, result.stdout)
+            self.assertFalse((self.root / "opt").exists())
+            self.assertEqual(self.cleanup_cli().returncode, 0)
+            self.assertEqual(os.readlink(alias), "/opt/operator/command")
+            alias.unlink()
 
     def test_locate_preserves_an_existing_foreign_command(self):
         alias = self.root / "usr/bin/elocate"
@@ -279,6 +292,8 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.root / "usr/bin/erm").is_symlink())
         self.assertFalse(os.path.lexists(self.root / "usr/share/applications/erm-desk.desktop"))
         self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-desk"))
+        self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-dm"))
+        self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-session"))
         self.assertFalse(os.path.lexists(self.root / "usr/bin/elocate"))
         self.assertEqual(os.readlink(shell), "/opt/operator/shell")
         self.assertEqual(self.cleanup_cli().returncode, 0)

@@ -55,7 +55,8 @@ elif op == 'disable':
 elif op == 'enable':
     state['enabled'][unit] = 'enabled'
     remove(alias)
-    alias.symlink_to('/usr/lib/systemd/system/' + unit)
+    if unit != state.get('no_alias'):
+        alias.symlink_to('/usr/lib/systemd/system/' + unit)
     wanted = system / 'graphical.target.wants'
     wanted.mkdir(exist_ok=True)
     remove(wanted / unit)
@@ -93,6 +94,8 @@ class LoginManagerTest(unittest.TestCase):
         desktop = self.root / 'opt/erm-user/bin/erm-desktop'
         desktop.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ERM / 'packaging/desktop/erm-desktop', desktop)
+        # Match the staged release even for a private source checkout.
+        desktop.chmod(0o755)
         self.write(self.root / 'opt/erm-user/releases/start_erl.data', '1.2.3 0.1.0\n')
         self.write(self.root / 'opt/erm-user/lib/erm-0.1.0/ebin/erm.app', 'fixture application\n')
         for name in ('desktop_clean.boot', 'start_clean.boot', 'start.boot'):
@@ -149,6 +152,47 @@ class LoginManagerTest(unittest.TestCase):
         self.assertFalse(self.original.exists())
         self.assert_original()
         self.assertTrue(all(call[0] in ('get-default', 'is-enabled') for call in self.calls()))
+
+    def test_preflight_is_read_only_and_checks_the_same_files(self):
+        result = self.run_helper('check')
+        self.assertIn('preflight passed', result.stdout)
+        self.assertNotIn('Kept the current', result.stdout)
+        (self.root / 'etc/erm/greeter.config.erm-new').touch()
+        blocked = self.run_helper('check', ok=False)
+        self.assertIn('pending configuration conflict', blocked.stderr)
+        self.assertFalse(self.dropin.exists())
+        self.assertFalse(self.original.parent.exists())
+        self.assertTrue(all(call[0] in ('get-default', 'is-enabled') for call in self.calls()))
+        self.assert_original()
+
+    def test_cli_switch_and_recovery_with_missing_release_metadata(self):
+        bindir = self.root / 'opt/erm-user/bin'
+        self.write(bindir / HELPER.name, HELPER.read_text(), 0o755)
+        (self.bin / 'erm-dm').symlink_to(bindir / HELPER.name)
+
+        def cli(*args):
+            return subprocess.run(['erm-dm', '--root', str(self.root), *args],
+                                  env=self.env, input='', capture_output=True, text=True,
+                                  timeout=10)
+
+        for invalid in (('enable', '--now'), ('start',), ('enable', 'restore'), ('--yes',)):
+            self.assertEqual(cli(*invalid).returncode, 64)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(cli('enable', '--yes').returncode, 0)
+        (self.root / 'opt/erm-user/releases/start_erl.data').unlink()
+        self.assertIn('ERM login selected for next boot: yes', cli('status').stdout)
+        self.assertEqual(cli('restore', '--yes').returncode, 0)
+        self.assertIn('ERM login selected for next boot: no', cli('status').stdout)
+        self.assert_original()
+
+    def test_successful_enable_without_manager_alias_rolls_back(self):
+        self.state['no_alias'] = 'greetd.service'
+        self.save_state()
+        result = self.run_helper('enable', '--yes', ok=False)
+        self.assertIn('did not claim display-manager.service', result.stderr)
+        self.assertIn('Previous boot configuration restored', result.stderr)
+        self.assert_original()
+        self.assertFalse(self.dropin.exists())
 
     def test_enable_is_next_boot_only(self):
         result = self.run_helper('enable', '--yes')

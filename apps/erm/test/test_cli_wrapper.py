@@ -55,6 +55,7 @@ class CLIWrapperTests(unittest.TestCase):
         self.fakebin.mkdir()
         self.record = self.base / "calls.jsonl"
         for path in (self.ertsbin / "erlexec", self.bin / "erm-user", self.bin / "erm-session",
+                     self.bin / "erm-login-manager",
                      self.fakebin / "systemctl", self.fakebin / "timeout"):
             path.write_text(RECORDER)
             path.chmod(0o755)
@@ -253,12 +254,42 @@ class CLIWrapperTests(unittest.TestCase):
         self.assertEqual(["-k", "2s", "15s", "systemctl"], timeout["argv"][:4])
         self.assertEqual(["--user", "stop", "erm-user.service"], systemctl["argv"])
 
+    def test_native_dm_and_session_helpers_do_not_need_release_metadata(self):
+        self.metadata.unlink()
+        for args, name, expected in (
+                (("dm",), "erm-login-manager", []),
+                (("dm", "restore", "--yes"), "erm-login-manager", ["restore", "--yes"]),
+                (("dm", "check"), "erm-login-manager", ["check"]),
+                (("session", "check"), "erm-session", ["check"])):
+            self.record.unlink(missing_ok=True)
+            result = self.run_cli(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call, = self.calls()
+            self.assertEqual((call["name"], call["argv"]), (name, expected))
+        self.record.unlink()
+        result = self.run_cli("session", "tty")
+        self.assertEqual(result.returncode, 64)
+        self.assertIn("erm-session tty", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_native_session_start_preserves_workbench_dispatch(self):
+        for args in (("session",), ("session", "start")):
+            self.record.unlink(missing_ok=True)
+            self.assertEqual(self.run_cli(*args).returncode, 0)
+            session, _, service = self.calls()
+            self.assertEqual(session["argv"], ["ensure"])
+            self.assertEqual(service["argv"], ["--user", "is-active", "--quiet", "erm-user.service"])
+        self.record.unlink()
+        self.assertEqual(self.run_cli("work", "--help").returncode, 0)
+        call, = self.calls()
+        self.assertEqual(call["argv"][-4:], ["erm_work", "main", "-extra", "--help"])
+
     def test_start_imports_session_and_confirms_running(self):
         result = self.run_cli("start")
         self.assertEqual(0, result.returncode, result.stderr)
         session, timeout, systemctl = self.calls()
         self.assertEqual("erm-session", session["name"])
-        self.assertEqual(["start"], session["argv"])
+        self.assertEqual(["ensure"], session["argv"])
         self.assertEqual(["--user", "is-active", "--quiet", "erm-user.service"], systemctl["argv"])
         self.assertIn("running", result.stdout)
 

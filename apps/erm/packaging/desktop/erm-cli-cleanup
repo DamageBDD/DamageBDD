@@ -24,9 +24,10 @@ done
 if [ -e "$prefix/opt/erm-user/bin/erm" ] || [ -L "$prefix/opt/erm-user/bin/erm" ]; then
     exit 0
 fi
-for name in erm erm-shell erm-desk elocate; do
+for name in erm erm-shell erm-desk erm-dm erm-session elocate; do
     alias=$prefix/usr/bin/$name
-    if [ -L "$alias" ] && [ "$(readlink -- "$alias")" = "/opt/erm-user/bin/$name" ]; then
+    case "$name" in erm-dm) target=erm-login-manager ;; *) target=$name ;; esac
+    if [ -L "$alias" ] && [ "$(readlink -- "$alias")" = "/opt/erm-user/bin/$target" ]; then
         rm -- "$alias"
     fi
 done

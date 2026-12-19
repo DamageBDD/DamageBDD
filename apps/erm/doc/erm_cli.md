@@ -1,5 +1,29 @@
 # ERM command-line entrypoints
 
+## Display manager and sessions
+
+After installing the desktop package, run `sudo erm-dm check` to verify
+the greeter. Run `sudo erm-dm enable`, confirm, then run `sudo erm-dm status`.
+Look for `ERM login selected for next boot: yes` and reboot when ready.
+`sudo erm-dm restore` returns to the saved boot settings at the next reboot.
+
+Use these commands as the logged-in user.
+
+| Command | Effect |
+| --- | --- |
+| `erm-session check` | Validate the graphical login and session bus |
+| `erm-session start` | Start or resume ERM in this desktop |
+| `erm-session status` | Show the user service status |
+| `erm-session tty` | Start the full desktop on a free local console. Quitting ends that console login. |
+
+The packaged CLI also accepts `erm dm` and `erm session [start|check|status]`.
+Use the hyphenated commands if a per-user Workbench installation shadows
+`/usr/bin/erm`. Always use `erm-session tty` directly so Xorg keeps its
+controlling terminal. To start the full desktop through SDDM, choose
+**ERM (herbstluftwm)** at login.
+
+## Installation and apps
+
 Build/install the standalone package through
 `apps/erm/packaging/userspace/build.sh pkg --target arch` (or `deb`/`rpm` on
 the matching distribution). For a tar release use `build.sh tar`, extract it,

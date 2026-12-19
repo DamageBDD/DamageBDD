@@ -74,6 +74,9 @@ usage() ->
         "  locate status         Show the Locate watcher and rescan schedule\n"
         "  locate reload         Reload Locate settings in the running desktop\n"
         "  shell [--reconnect]   Attach to the service's Erlang console\n"
+        "  dm [status|check|enable|restore]   Manage the next login screen (erm-dm)\n"
+        "  session [start|check|status]       Manage your graphical session (erm-session)\n"
+        "  erm-session tty      Start the full desktop directly from a local console\n"
         "  start                 Start ERM in the current graphical session\n"
         "  status                Show the user service status\n"
         "  stop                  Stop the user service\n"
@@ -83,6 +86,19 @@ usage() ->
         "  help                  Show this help\n\n"
         "erm-shell [--reconnect] is an alias for erm shell.\n").
 
+%% Avoid boot metadata checks for display manager recovery. The helpers are
+%% resolved relative to this release, including when a local Work CLI calls us.
+dispatch(Self, ["dm" | Args]) ->
+    desktop_helper(Self, "erm-login-manager", Args);
+dispatch(Self, ["session"]) -> dispatch(Self, ["start"]);
+dispatch(Self, ["session", "start"]) -> dispatch(Self, ["start"]);
+dispatch(Self, ["session", "status"]) -> dispatch(Self, ["status"]);
+dispatch(Self, ["session", "check"]) -> desktop_helper(Self, "erm-session", ["check"]);
+dispatch(_, ["session", "tty"]) ->
+    %% A port can lose the controlling terminal required by erm-tty-owner.
+    fail(64, "Run erm-session tty directly from your local text console.");
+dispatch(_, ["session", Help]) when Help =:= "help"; Help =:= "-h"; Help =:= "--help" -> usage();
+dispatch(_, ["session" | _]) -> fail(64, "Usage: erm session [start|check|status]");
 dispatch(_, ["status"]) -> halt(service(["--no-pager", "status"]));
 dispatch(_, ["stop"]) -> halt(service(["stop"]));
 dispatch(Self, Args) ->
@@ -103,7 +119,7 @@ dispatch(Self, Args) ->
             Session = filename:join([Root, "bin", "erm-session"]),
             executable(Session) orelse fail(66, "The same-release erm-session helper is missing."),
             service_tools(),
-            case child(Session, ["start"]) of
+            case child(Session, ["ensure"]) of
                 0 -> ok;
                 Code -> fail(Code, "ERM session startup failed. Run erm check for details.")
             end,
@@ -124,6 +140,12 @@ dispatch(Self, Args) ->
                 "-mode", "interactive", "-pa"] ++ [filename:join(Lib, E) || E <- Ebin] ++
                 ["-noshell", "-noinput", "-start_epmd", "false", "-run", Module, "main", "-extra" | Plain]))
     end.
+
+desktop_helper(Self, Name, Args) ->
+    Bin = filename:dirname(resolve(filename:absname(Self), 32)),
+    Helper = filename:join(Bin, Name),
+    executable(Helper) orelse fail(66, "Missing ERM helper: " ++ Name),
+    halt(child(Helper, Args)).
 
 action(["shell", "--reconnect"]) -> helper;
 action([C]) when C =:= "shell"; C =:= "logs"; C =:= "check"; C =:= "credentials" -> helper;

@@ -6,6 +6,16 @@ reconciles the same outer/inner tmux configuration used by tmuxpy. The standalon
 package installs and enables the user service, supplies an ERM session entry to
 existing login managers, and offers a reversible switch to the ERM login screen.
 
+After [installing or upgrading ERM](#automatic-installation-and-graphical-startup),
+choose how to start it.
+
+| Goal | Action |
+| --- | --- |
+| Use ERM apps in your current desktop | Run `erm-session start` as your desktop user. |
+| Try the full desktop through SDDM | Choose **ERM (herbstluftwm)** at the login screen. |
+| Launch the full desktop from a local text console | Run [`erm-session tty`](#start-a-session) as your user. Exiting the desktop ends that console login. |
+| Make ERM the default login screen | [Check and enable ERM](#make-erm-the-default-login-screen), then reboot when ready. |
+
 ## Login sequence and ownership
 
 1. `greetd.service` runs the fixed `erm_greeter foreground` entry as the dedicated
@@ -284,18 +294,20 @@ staged release, so its helpers and setup commands are included.
 
 ## Automatic installation and graphical startup
 
-Install the generated package with the distribution's package manager. Its
-`40-erm-setup.sh` after-install hook automatically runs the common setup command.
-For a tar release, run its included installer instead:
+Install or upgrade the generated `erm-user` package with your distribution's
+package manager. Its setup hook installs `erm-dm` and `erm-session` in
+`/usr/bin`. For a tar release, run the installer from the extracted directory.
 
 ```sh
 sudo ./share/erm-user/install.sh
 ```
 
-The source-tree installer also accepts an explicit prepared release directory:
+For a source install, build and install from the full repository root.
+This example keeps your login manager until you explicitly enable ERM.
 
 ```sh
-sudo apps/erm/packaging/userspace/install.sh _build/prod+erm_user/rel/erm_user
+apps/erm/packaging/userspace/build.sh release &&
+sudo apps/erm/packaging/userspace/install.sh _build/prod+erm_user/rel/erm_user --login-manager keep
 ```
 
 Setup performs these actions automatically:
@@ -312,24 +324,31 @@ Setup performs these actions automatically:
    left running. No manual enable command is required.
 4. Adds **ERM (herbstluftwm)** to the existing login manager's X11 session menu.
 5. Installs the ERM greeter account, role configs and dedicated greetd config.
-6. Offers the concrete next-boot login-manager switch described below.
+6. Offers to make the ERM login screen the default at the next boot.
 
-GUI work is gated on a real graphical login. TTY/SSH logins and boot without a
-display do not start it. Lingering is not required or enabled. The machine's
-login screen is a system service; the authenticated ERM desktop workers are user
-services and start after login.
+### Start a session
 
-For an already-running X11 desktop, run this as that desktop user to import its
-credentials and start ERM now:
+In an existing graphical login, run these commands as your user without
+`sudo`. They check the display credentials, start the user service and show
+its status. Your window manager stays in place.
 
 ```sh
-/opt/erm-user/bin/erm-session start
+erm-session check &&
+erm-session start &&
+erm-session status
 ```
 
-Otherwise it starts through the installed hooks at the next supported graphical
-login. Minimal window managers that do not run XDG autostart or activate
-`graphical-session.target` should use the supplied **ERM (herbstluftwm)** session
-entry. Selecting that entry starts the complete managed desktop and tmux layout.
+`erm-session` and `erm session` both support `start`, `check` and `status`.
+Both default to `start`, also available as `erm start`. Graphical logins normally start the
+service automatically. SSH and text logins do not trigger autostart.
+Setup leaves lingering disabled unless you already enabled it.
+
+For the full desktop with Xorg, herbstluftwm and nested tmux, select
+**ERM (herbstluftwm)** at your existing login screen. Alternatively, sign in
+directly on a free local text console outside tmux and run `erm-session tty`
+without `sudo`. Your user must have no active desktop or ERM service, and the
+configured X display must be free. **Quitting the desktop ends that console
+login.** This one-off launch leaves the boot settings unchanged.
 
 The Xsession entry uses `erm-desktop xsession`: it validates the X server and
 Xauthority already supplied by the existing manager, then owns only its WM and
@@ -340,7 +359,7 @@ The regular XDG hook respects a live managed ERM session. Managed readiness uses
 the WM nonce plus the owning process PID/start identity; stale manager variables
 cannot make a dead login appear ready.
 
-## Prompt and hook for replacing the system login manager
+## Make ERM the default login screen
 
 The default installation policy is `ask`. With a terminal, setup reports the
 current canonical display manager and default target, then asks:
@@ -351,49 +370,44 @@ The running desktop and login manager will continue unchanged.
 Apply this next-boot change? [y/N]
 ```
 
-Without a terminal, it keeps the current manager and prints the explicit command.
-You can invoke the same hook at any later time:
+Without a terminal, setup keeps the current manager. To switch later, use
+`erm-dm` or the equivalent `erm dm`. The check runs the greeter preflight
+without changing boot settings. Confirm the switch when prompted.
 
 ```sh
-sudo /opt/erm-user/bin/erm-setup login-manager status
-sudo /opt/erm-user/bin/erm-setup login-manager enable
+sudo erm-dm check &&
+sudo erm-dm enable &&
+sudo erm-dm status
 ```
 
-After confirmation and preflight, it saves the original manager, enabled states,
+Look for `ERM login selected for next boot: yes`. Save your work and reboot
+when ready. The current login stays open. Run `erm-dm` without `sudo` for
+basic status. Root can also inspect the saved configuration.
+
+After confirmation and preflight, ERM saves the original manager, enabled states,
 default target, and exact display-manager alias/drop-in under
 `/var/lib/erm-desktop/login-manager/original`. It installs the dedicated greetd
 ExecStart override, disables the previous manager for future boots, enables
 greetd, and selects `graphical.target`. Both `/usr/bin/greetd` and the Debian
 `/usr/sbin/greetd` location are supported.
 
-This never stops or restarts the current manager, uses `--now`, or reboots the
-machine. Reboot when ready to test the ERM login screen. Failed activation rolls
-back to the preceding boot settings; repeated activation preserves the original
-rollback record.
+Failed activation attempts to restore the preceding boot settings. Repeated
+activation preserves the original rollback record. For unattended installation,
+pass `--login-manager keep` or `--login-manager enable` to the tar installer.
+The package hook accepts `ERM_LOGIN_MANAGER=ask|keep|enable`. For a later
+unattended switch use `sudo erm-dm enable --yes`.
 
-For an unattended installation with an explicit policy:
+### Restore the previous login screen
 
-```sh
-sudo ./share/erm-user/install.sh --login-manager keep
-sudo ./share/erm-user/install.sh --login-manager enable
-```
-
-The package after-install hook accepts `ERM_LOGIN_MANAGER=ask|keep|enable` in its
-environment. For a later noninteractive switch, use the fixed hook directly:
+Run this before removing an active ERM login package or to undo the switch.
 
 ```sh
-sudo /opt/erm-user/bin/erm-setup login-manager enable --yes
+sudo erm-dm restore
 ```
 
-Restore the original manager and boot settings with:
-
-```sh
-sudo /opt/erm-user/bin/erm-setup login-manager restore
-```
-
-Restore is also a next-boot change and supports `--yes`. Restore before removing
-the package if ERM is the selected system login manager. The current packaging
-plugin exposes after-install hooks, not an automatic before-removal restore.
+Restore takes effect at the next boot and accepts `--yes` to skip confirmation.
+If the PATH aliases are missing, use
+`sudo /opt/erm-user/bin/erm-setup login-manager restore`.
 
 ### Configuration and offline images
 
@@ -416,9 +430,9 @@ user configuration format.
 
 For image building, `erm-setup install ... --root /absolute/image` writes under
 that root and uses `systemctl --root` for global unit enablement. It never
-contacts running managers. Greeter sysusers/tmpfiles definitions are included
-for boot; live account creation is deferred. `erm-login-manager --root` supports
-status/enable/restore for the image, with file-only preflight. A local PAM/seat
+contacts running managers. The image includes sysusers and tmpfiles definitions
+to create the greeter account at boot. `erm-dm --root /absolute/image`
+supports status/check/enable/restore with file-only preflight. A local PAM/seat
 check is still needed before deploying an image.
 
 ### Release permissions and login preflight
@@ -487,19 +501,19 @@ permissions. The actual greeter check is still required. Do not substitute the
 ordinary `start.boot` for `desktop_clean.boot`; the latter deliberately excludes
 the user runtime and home startup hooks.
 
-The restore action remains usable even when the release is broken. If SDDM
-was the saved previous login manager, recover it from a TTY with:
+Restore works even if the Erlang runtime is broken. If SDDM was the previous
+manager, use `sudo erm-dm restore` from a TTY and reboot when ready.
+For immediate recovery **only if you can safely end the current graphical
+login**, run these commands from a TTY after restoring SDDM.
 
 ```sh
-sudo /opt/erm-user/bin/erm-setup login-manager restore --yes &&
 sudo systemctl stop greetd.service &&
 sudo systemctl start sddm.service
 ```
 
 Choose a previously working non-ERM session until the rebuilt package passes
 the greeter check. After installing and validating the corrected release,
-`sudo /opt/erm-user/bin/erm-setup login-manager enable --yes` selects ERM again
-for the next boot; it does not interrupt the current desktop.
+`sudo erm-dm enable` selects ERM again for the next boot.
 
 ## Check the first login
 
@@ -582,9 +596,9 @@ its own VM to stop. `erm_dm:logout/0` asks logind to end the authenticated sessi
 The fixed launcher does not expose remote evaluation or share a Damage cookie.
 
 If login fails, use another TTY to inspect the greetd journal and run
-`sudo /opt/erm-user/bin/erm-setup login-manager restore --yes`. This restores the
-recorded previous manager and default target for the next boot, including any
-original greetd override. The running session is not terminated by the hook.
+`sudo erm-dm restore`. This restores the previous manager, default boot
+target and any original greetd override for the next boot. The current
+session stays open.
 
 ## Authentication and display boundaries
 

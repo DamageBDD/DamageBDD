@@ -4,16 +4,25 @@ set -eu
 umask 077
 
 usage() {
-    printf '%s\n' 'usage: erm-login-manager [--root ABS_DIRECTORY] status|enable|restore [--yes]'
+    cat <<'EOF'
+usage: erm-dm [--root ABS_DIRECTORY] status|check|enable|restore [--yes]
+  status   Show the selected display manager and boot target.
+  check    Run the greeter preflight without changing boot settings.
+  enable   Select ERM via greetd for the next boot.
+  restore  Restore the previous login manager and boot target.
+Use sudo for check, enable and restore on a live system.
+Only enable and restore prompt for confirmation. --yes skips the prompt.
+EOF
 }
 fail() { printf 'erm-login-manager: %s\n' "$*" >&2; exit 1; }
 root=/ action= yes=no
+[ "$#" -gt 0 ] || set -- status
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --root) [ "$#" -ge 2 ] || { usage >&2; exit 64; }; root=$2; shift 2 ;;
         --yes) yes=yes; shift ;;
-        status|enable|restore) [ -z "$action" ] || { usage >&2; exit 64; }; action=$1; shift ;;
-        -h|--help) usage; exit 0 ;;
+        status|check|enable|restore) [ -z "$action" ] || { usage >&2; exit 64; }; action=$1; shift ;;
+        help|-h|--help) usage; exit 0 ;;
         *) usage >&2; exit 64 ;;
     esac
 done
@@ -23,7 +32,7 @@ case "$root" in /*) ;; *) fail '--root must be an absolute directory' ;; esac
 root=$(readlink -f -- "$root")
 if [ "$root" = / ]; then prefix=; offline=no; else prefix=$root; offline=yes; fi
 if [ "$action" != status ] && [ "$offline" = no ] && [ "$(id -u)" != 0 ]; then
-    fail 'run enable/restore as root; --root selects an offline image instead'
+    fail "run sudo erm-dm $action on a live system"
 fi
 command -v systemctl >/dev/null || fail 'systemctl is required'
 
@@ -174,6 +183,17 @@ default=$(default_target) || fail 'cannot read the current default target'
 printf 'Display manager: %s\nDefault boot target: %s\n' "$current" "$default"
 if [ "$action" = status ]; then
     printf 'greetd.service: %s\n' "$(enabled_state greetd.service)"
+    if [ "$offline" = no ] && [ "$(id -u)" != 0 ]; then
+        printf '%s\n' 'Run sudo erm-dm status to inspect the ERM override and saved boot settings.'
+        exit 0
+    fi
+    if [ "$current" = greetd.service ] && [ "$default" = graphical.target ] &&
+       [ -f "$dropin" ] && [ ! -L "$dropin" ] &&
+       grep -Eq '^ExecStart=/[^ ]*/greetd --config /etc/greetd/erm\.toml$' "$dropin"; then
+        printf '%s\n' 'ERM login selected for next boot: yes'
+    else
+        printf '%s\n' 'ERM login selected for next boot: no'
+    fi
     if [ -f "$original/version" ]; then
         printf 'Saved original manager: %s\n' "$(cat "$original/manager")"
         if [ -f "$state/restored" ]; then printf '%s\n' 'ERM manager selection has been restored.';
@@ -187,14 +207,14 @@ if [ "$action" = restore ]; then
         exit 0
     fi
     printf 'Restore saved manager %s and its original boot settings for the next boot.\n' "$(cat "$original/manager")"
-else
+elif [ "$action" = enable ]; then
     printf '%s\n' 'Select greetd with the ERM login screen and graphical.target for the next boot.' \
         'The running desktop and login manager will continue unchanged.'
 fi
-if [ "$yes" != yes ]; then
+if [ "$action" != check ] && [ "$yes" != yes ]; then
     if [ ! -t 0 ]; then
         printf '%s\n' 'Kept the current login manager (no interactive terminal).' \
-            "To proceed explicitly: sudo /opt/erm-user/bin/erm-login-manager $action --yes"
+            "To proceed explicitly: sudo erm-dm $action --yes"
         if [ "$offline" = yes ]; then printf 'For this offline image, include: --root %s\n' "$root"; fi
         exit 0
     fi
@@ -204,7 +224,7 @@ if [ "$yes" != yes ]; then
     case "$answer" in y|Y|yes|YES) ;; *) printf '%s\n' 'Kept the current login manager.'; exit 0 ;; esac
 fi
 
-if [ "$action" = enable ]; then
+if [ "$action" = enable ] || [ "$action" = check ]; then
     [ -x "$prefix/opt/erm-user/bin/erm-desktop" ] || fail 'install the ERM desktop release first'
     [ -f "$source" ] && [ ! -L "$source" ] || fail 'the packaged greetd drop-in is missing or is a symlink'
     [ -f "$prefix/etc/greetd/erm.toml" ] || fail 'the installed ERM greetd configuration is missing'
@@ -242,6 +262,10 @@ if [ "$action" = enable ]; then
     fi
     greetd_state=$(enabled_state greetd.service)
     case "$greetd_state" in masked|masked-runtime|not-found) fail 'greetd.service must be installed and unmasked before activation' ;; esac
+    if [ "$action" = check ]; then
+        printf '%s\n' 'ERM login preflight passed. Boot settings are unchanged.'
+        exit 0
+    fi
 fi
 safe_parent "$state"
 safe_parent "$(dirname -- "$alias_path")"
@@ -289,9 +313,12 @@ esac
 # saved above and is explicitly removed to make room for the greetd alias.
 if [ -f "$alias_path" ] && [ ! -L "$alias_path" ]; then rm -f -- "$alias_path"; fi
 sctl --no-reload enable --force greetd.service
+# A static or WantedBy-only unit can return success without claiming the alias.
+[ "$(manager)" = greetd.service ] || fail 'greetd.service did not claim display-manager.service'
 sctl --no-reload set-default graphical.target
+[ "$(default_target)" = graphical.target ] || fail 'graphical.target was not selected'
 reload
 rm -f -- "$state/restored"
 pending=no
 printf '%s\n' 'ERM login is selected for the next boot. No live login manager was stopped or restarted.' \
-    'Restore with: sudo /opt/erm-user/bin/erm-login-manager restore'
+    'To restore the previous login manager, run sudo erm-dm restore.'

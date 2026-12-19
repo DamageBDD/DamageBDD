@@ -47,19 +47,26 @@ next-boot login-manager switch. No user service enable command or linger setting
 is needed. Active graphical user managers receive a gated start request; an
 already-running ERM unit is left running. The desktop is not restarted.
 
-Use `--login-manager keep` or `--login-manager enable` for explicit install policy;
-without an interactive terminal the default is keep. Later commands:
+Use `--login-manager keep` or `--login-manager enable` with the tar installer.
+Without an interactive terminal, the default is to keep your current manager.
+Install or upgrade the package or tar release to get the new commands.
+To make ERM the default login screen later, run the following and confirm
+when prompted.
 
 ```sh
-/opt/erm-user/bin/erm-session start
-sudo /opt/erm-user/bin/erm-setup login-manager status
-sudo /opt/erm-user/bin/erm-setup login-manager enable
-sudo /opt/erm-user/bin/erm-setup login-manager restore
+sudo erm-dm check &&
+sudo erm-dm enable &&
+sudo erm-dm status
 ```
 
-The first command runs as the desktop user. The other commands inspect or change
-system boot selection; enable and restore prompt unless `--yes` is supplied.
-Restore the saved previous manager before removing an active ERM login package.
+Check for `ERM login selected for next boot: yes` and reboot when ready.
+The current desktop stays open. To undo the change, run `sudo erm-dm restore`
+before rebooting or removing the package. Enable and restore accept `--yes`.
+
+Run `erm-session start` in an existing graphical login as your desktop user.
+For the full desktop, choose **ERM (herbstluftwm)** at sign-in or run
+`erm-session tty` from a free local text console outside tmux, without
+`sudo`. Quitting the desktop ends that console login.
 
 The complete setup, build-profile rationale, rollback and offline-image workflow
 are documented in [erm_display_manager.md](../../doc/erm_display_manager.md).
@@ -71,8 +78,9 @@ serves the existing ERM DJ catalogue and original audio. Configure its dedicated
 password and listener in the user config; it is disabled by default and runs
 independently of an open player window.
 
-Both native packages and the tar installer install `erm`, `erm-shell` and `erm-desk` in
-`/usr/bin`. Run these as your desktop user:
+Installation adds `erm`, `erm-shell`, `erm-desk`, `erm-dm` and `erm-session`
+to `/usr/bin`. You can also use `erm dm` and `erm session`. Run the following
+as your desktop user.
 
 ```sh
 erm start
@@ -114,9 +122,9 @@ endpoint is a private socket under `$XDG_RUNTIME_DIR/erm-user`, or the same
 `ERM_USER_RUNTIME_DIR` override used by the service. It supports fixed app
 names only and does not enable network RPC or evaluate Erlang expressions.
 
-Setup refuses to replace an unrelated `/usr/bin/erm`, `/usr/bin/erm-shell` or `/usr/bin/erm-desk`.
-Native package removal cleans up only the exact aliases installed by ERM;
-upgrades preserve them. The release also works through `bin/erm` before system
+Setup refuses to replace unrelated commands at those paths. Native package
+removal cleans up only ERM's own aliases. Upgrades preserve them.
+The release also works through `bin/erm` before system
 installation. See [erm_cli.md](../../doc/erm_cli.md) for validation details;
 the installed copy is `/opt/erm-user/share/erm-user/cli.md`.
 
