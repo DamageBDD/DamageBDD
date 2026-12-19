@@ -196,9 +196,7 @@ index c2869fd..27e83ef 100644
 +    ui(w(personality, S), {label, <<(truncate(Name, 16))/binary, "  ▾"/utf8>>}),
      S#state{personalities = Items};
  result(#{kind := projects}, {ok, P}, S) ->
-@@ -548,5 +548,5 @@ search(Text, S) ->
-     end.
-
+@@ -550,3 +550,3 @@
 -action(new, S) -> new_chat(save_draft(S));
 +action(new, S) -> new_chat(save_draft(phone_main(S)));
  action(Action, S) when Action =:= new_window; Action =:= open_in_new_window ->
