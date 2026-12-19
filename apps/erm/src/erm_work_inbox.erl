@@ -2,7 +2,8 @@
 %% the inbox without changing any work item, even on an explicit association.
 -module(erm_work_inbox).
 -include_lib("kernel/include/file.hrl").
--export([import_patch/3, associate/3, dismiss/3, prepare/2]).
+-export([import_patch/3, associate/3, dismiss/3, prepare/2, downloads/3, summarizer/2, summarize/3]).
+-export([codex/5, from_codex/2]).
 -import(erm_work_os, [require/2, digest/1]).
 
 -define(MAX_PATCH, 16 bsl 20).
@@ -40,8 +41,15 @@ read_patch(Path) ->
 
 %% Never interpret a header-like line in a hunk as routing evidence.
 headers(Data) ->
-    Prefix = case re:run(Data, <<"^diff --git ">>, [multiline, {capture, first, index}]) of
-        {match, [{Pos, _}]} -> binary:part(Data, 0, Pos);
+    Prefix = case re:run(Data, <<"^(?:diff --git |--- )">>, [multiline, {capture, first, index}]) of
+        {match, [{Pos, _}]} ->
+            %% Git accepts concatenated replies. A second bare routing line
+            %% must never attach a different session's changes to the first.
+            Body = binary:part(Data, Pos, byte_size(Data)-Pos),
+            case re:run(Body, <<"^X-ERM-">>, [multiline,caseless,{capture,none}]) of
+                nomatch -> binary:part(Data, 0, Pos);
+                _ -> malformed()
+            end;
         nomatch -> Data
     end,
     case re:run(Prefix, <<"^[ \\t]*x-erm-[^\\r\\n]*">>,
@@ -73,7 +81,9 @@ associate(S = #{inbox := Rows, repo := Repo}, Selector, Target) ->
        <<"data">> := Data} = Patch] = Matches,
     require(Reason =:= null, "Previously dismissed patch"),
     require(Bound =:= null, "Duplicate patch already associated"),
-    {Action, Item} = route(S, headers(Data), Target),
+    Headers = headers(Data),
+    {Action, Item} = route(S, Headers, Target),
+    validate_name(maps:get(<<"name">>,Patch), maps:get(<<"token">>,Item)),
     #{<<"state">> := State, <<"token">> := Token} = Item,
     require(State =:= <<"exported">> andalso is_binary(Token),
             "Export again before replacing an earlier patch"),
@@ -108,29 +118,14 @@ dismiss(S = #{inbox := Rows}, Sha, Reason) ->
 clean(Repo, #{<<"path">> := Path, <<"branch">> := Branch, <<"base">> := Base}) ->
     erm_work_git:clean(Repo, Path, Branch, Base).
 
-prepare(S = #{repo := Repo, home := Home, exports := Exports, inbox := Rows},
-        Item = #{<<"id">> := Id, <<"title">> := Title, <<"base">> := Base,
-                 <<"scope">> := Scope, <<"token">> := Token, <<"patch">> := Sha}) ->
-    clean(Repo, Item),
-    Exported = [M || #{<<"token">> := T, <<"item">> := K, <<"manifest">> := M} <- Exports,
-                     T =:= Token, K =:= Id],
+prepare(S = #{inbox := Rows}, Item = #{<<"id">> := Id, <<"token">> := Token, <<"patch">> := Sha}) ->
     Patches = [D || #{<<"token">> := T, <<"digest">> := H, <<"data">> := D} <- Rows,
                     T =:= Token, H =:= Sha],
-    require(length(Exported) =:= 1 andalso length(Patches) =:= 1, "Missing patch or export"),
-    [Data] = Patches,
-    Manifest = json:decode(hd(Exported)),
-    require(digest(Data) =:= Sha andalso maps:get(<<"token">>, Manifest) =:= Token andalso
-            maps:get(<<"base">>, Manifest) =:= Base andalso maps:get(<<"scope">>, Manifest) =:= Scope
-            andalso is_map(maps:get(<<"files">>, Manifest)), "Export integrity error"),
-    Message = <<Title/binary, "\n\nERM-Work: ", Id/binary, "\nERM-Patch: ", Sha/binary>>,
-    try
-        {Commit, Paths} = erm_work_git:prepare(Repo, Home, Manifest, Data, Message),
-        erm_work_store:ref(S, Item, <<"candidate">>, Commit),
-        {Commit, Paths}
-    of
-        {Candidate, Changed} ->
+    require(length(Patches) =:= 1,"Missing patch"),
+    try candidate(S, Item, hd(Patches)) of
+        {Commit, Changed} ->
             {_, Result} = erm_work_store:change(S, Item, <<"prepared">>,
-                             #{<<"state">> => <<"review">>, <<"candidate">> => Candidate}),
+                             #{<<"state">> => <<"review">>, <<"candidate">> => Commit}),
             Result#{<<"changed">> => Changed}
     catch
         throw:{work_error, Why} = Error ->
@@ -139,3 +134,192 @@ prepare(S = #{repo := Repo, home := Home, exports := Exports, inbox := Rows},
             erm_work_store:change(S1, Item, <<"failed">>, #{<<"state">> => <<"repair">>}),
             throw(Error)
     end.
+
+candidate(S,Item,Data) ->
+    candidate(S,Item,Data,undefined).
+
+candidate(S = #{repo := Repo, home := Home, exports := Exports},
+        Item = #{<<"id">> := Id, <<"title">> := Title, <<"base">> := Base,
+                 <<"scope">> := Scope, <<"token">> := Token, <<"patch">> := Sha}, Data, Expected) ->
+    clean(Repo, Item),
+    Exported = [M || #{<<"token">> := T, <<"item">> := K, <<"manifest">> := M} <- Exports,
+                     T =:= Token, K =:= Id],
+    require(length(Exported) =:= 1, "Missing or ambiguous export"),
+    Manifest = json:decode(hd(Exported)),
+    require(digest(Data) =:= Sha andalso maps:get(<<"token">>, Manifest) =:= Token andalso
+            maps:get(<<"base">>, Manifest) =:= Base andalso maps:get(<<"scope">>, Manifest) =:= Scope
+            andalso maps:get(<<"item">>,Manifest,Id) =:= Id
+            andalso maps:get(<<"target">>,Manifest,<<"main">>) =:= <<"main">>
+            andalso is_map(maps:get(<<"files">>, Manifest)), "Export integrity error"),
+    Message = <<Title/binary, "\n\nERM-Work: ", Id/binary, "\nERM-Patch: ", Sha/binary>>,
+    {Commit, Paths} = erm_work_git:prepare(Repo, Home, Manifest, Data, Message),
+    require(Expected =:= undefined orelse Expected =:= erm_work_git:git(Repo,["rev-parse",<<Commit/binary,"^{tree}">>]),
+            "Patch did not reproduce the Codex workspace"),
+    erm_work_store:ref(S, Item, <<"candidate">>, Commit),
+    {Commit, Paths}.
+
+%% Ignore unrelated files, including exports belonging to another repository.
+%% Full live tokens are the only automatic selectors. Never infer from a title,
+%% path similarity, timestamp, current selection or the number of open tasks.
+summarizer(#{exports:=Exports,inbox:=Rows},Mode) ->
+    Known = maps:from_keys([T || #{<<"token">>:=T} <- Exports],true),
+    %% Held replies remain evidence against a competing reply in a later
+    %% poll. Only a new digest can actually create an inbox record.
+    Seen = maps:from_keys([H || #{<<"digest">>:=H,<<"token">>:=T,<<"dismissed">>:=D} <- Rows,
+                               Mode =:= new orelse T =/= null orelse D =/= null],true),
+    fun(Name,H,Data,Acc) ->
+        case maps:is_key(H,Seen) of
+            true -> Acc;
+            false -> record_match(H,identify(Name,Data,Known),Acc)
+        end
+    end.
+
+record_match(_,unrelated,Acc) -> Acc;
+record_match(H,{target,T,_}=Match,Acc) ->
+    unique({token,T},H,unique({digest,H},Match,Acc));
+record_match(H,Hold,Acc) -> unique({digest,H},Hold,Acc).
+
+unique(Key,Value,Acc) ->
+    case maps:find(Key,Acc) of
+        error -> Acc#{Key=>Value};
+        {ok,Value} -> Acc;
+        _ -> Acc#{Key=>conflict}
+    end.
+
+summarize(Batch,Fun,Acc) ->
+    lists:foldl(fun(#{name:=N,digest:=H,data:=Data},A) -> Fun(N,H,Data,A) end,Acc,Batch).
+
+downloads(S,Entries,Survey) ->
+    %% Recheck each stable entry with the current ledger, including any
+    %% assignments made by other batches or a competing Workbench window.
+    Fun = summarizer(S,new),
+    Relevant = [E || E=#{name:=N,digest:=H,data:=Data} <- Entries,
+                    map_size(Fun(N,H,Data,#{})) > 0],
+    Summary = summarize(Relevant,Fun,#{}),
+    {Rev,Next,_} = lists:foldl(fun(E=#{digest:=H}, {Reports,State,Done}=Acc) ->
+        case maps:is_key(H,Done) of
+            true -> Acc;
+            false ->
+                Match = decision(H,Summary,Survey),
+                {Report,New} = ingest(State,E,Match),
+                {[Report|Reports],New,Done#{H=>true}}
+        end
+    end,{[],S,#{}},Relevant),
+    {Next,lists:reverse(Rev)}.
+
+decision(H,Summary,Survey) ->
+    case {maps:get({digest,H},Summary),maps:get({digest,H},Survey,missing)} of
+        {{target,T,_}=Match,Match} ->
+            case {maps:get({token,T},Summary),maps:get({token,T},Survey)} of
+                {H,H} -> Match;
+                _ -> {hold,<<"Several distinct replies for one export. Review before associating.">>}
+            end;
+        {{hold,_}=Hold,_} -> Hold;
+        _ -> {hold,<<"Conflicting or changed session identity during download scan">>}
+    end.
+
+validate_name(Name, Token) ->
+    case erm_work_watch:filename_token(Name) of
+        none -> ok;
+        {ok,Token} -> ok;
+        _ -> require(false, "Patch filename and export disagree")
+    end.
+
+identify(Name, Data, Known) ->
+    NameToken = erm_work_watch:filename_token(Name),
+    Tagged = case NameToken of {ok,T0} -> maps:is_key(T0,Known); _ -> false end,
+    try headers(Data) of
+        {T,B} when is_map_key(T,Known) ->
+            case NameToken of
+                none -> {target,T,B};
+                {ok,T} -> {target,T,B};
+                _ -> {hold,<<"Conflicting filename and routing headers">>}
+            end;
+        none when Tagged -> {ok,T} = NameToken, {target,T,filename};
+        _ when Tagged -> {hold,<<"Unknown export headers on a named reply">>};
+        _ -> unrelated
+    catch throw:{work_error,Why} ->
+        %% Only inspect the preamble. Hunk text cannot select a repository.
+        Prefix = hd(binary:split(binary:part(Data,0,min(byte_size(Data),65536)),<<"diff --git ">>)),
+        case Tagged orelse lists:any(fun(T) -> binary:match(Prefix,T) =/= nomatch end,maps:keys(Known)) of
+            true -> {hold,Why};
+            false -> unrelated
+        end
+    end.
+
+ingest(S, #{name := Name,data := Data,digest := H}, Match) ->
+    require(digest(Data) =:= H andalso byte_size(Data) =< ?MAX_PATCH, "Invalid downloaded patch"),
+    Patch = #{<<"digest">>=>H,<<"data">>=>Data,<<"token">>=>null,<<"dismissed">>=>null,
+              <<"received">>=>erlang:system_time(second),<<"name">>=>Name},
+    case Match of
+        {hold,Why} -> hold(S,Patch,Why);
+        {target,Token,Base} ->
+            try auto_candidate(S,Token,Base,H,Data) of
+                {I,Candidate,Changed} ->
+                    Row = Patch#{<<"token">>:=Token},
+                    enqueue(S,I,Row,Candidate,Changed)
+            catch throw:{work_error,Why} -> hold(S,Patch,Why)
+            end
+    end.
+
+enqueue(S=#{inbox:=Rows},I,Row=#{<<"token">>:=Token,<<"digest">>:=H},Candidate,Changed) ->
+    Bound = S#{inbox:=Rows++[Row]},
+    Seq = length(maps:get(events,S)) + 1,
+    CodexToken = case maps:get(<<"source">>,Row,null) of <<"codex">> -> Token; _ -> null end,
+    {Next,_} = erm_work_store:change(Bound,I,<<"verification_queued">>,
+        #{<<"state">>=><<"verification_queued">>,<<"candidate">>=>Candidate,
+          <<"codex_token">>=>CodexToken,
+          <<"verification_order">>=>Seq,<<"patch">>=>H,<<"token">>=>Token,
+          <<"auto_job">>=>null,<<"auto_profile">>=>null,<<"auto_log">>=>null,
+          <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,
+          <<"auto_error">>=>null,<<"profile">>=>null}),
+    {#{<<"id">>=>maps:get(<<"id">>,I),<<"patch">>=>H,<<"changed">>=>Changed,
+       <<"status">>=><<"verification_queued">>},Next}.
+
+%% The source flag is set by the local staging code only. Neither a reply
+%% filename nor any header can authorize replacing an existing candidate.
+from_codex(#{inbox:=Rows},#{<<"token">>:=Token,<<"patch">>:=Digest}) ->
+    lists:any(fun
+        (#{<<"source">>:=<<"codex">>,<<"token">>:=T,<<"digest">>:=H}) ->
+            Token =:= T andalso Digest =:= H;
+        (_) -> false
+    end,Rows).
+
+codex(S=#{inbox:=Rows},I=#{<<"token">>:=Token,<<"base">>:=Base,<<"state">>:=State,
+                         <<"patch">>:=Prev,<<"id">>:=Id},Data,Tree,Revise) ->
+    require(byte_size(Data) =< ?MAX_PATCH andalso headers(Data) =:= {Token,Base},
+            "Invalid Codex patch envelope or patch over 16 MiB"),
+    H = digest(Data),
+    Allowed = State =:= <<"exported">> orelse
+        (Revise =:= true andalso from_codex(S,I) andalso
+         lists:member(State,[<<"review">>,<<"checked">>,<<"verified">>])),
+    case H =:= Prev of
+        true -> #{<<"status">>=><<"unchanged">>,<<"id">>=>Id,<<"patch">>=>H};
+        false ->
+            require(Allowed, "Review the current candidate first. Explicitly revise after verification."),
+            require(not lists:any(fun(P) -> maps:get(<<"digest">>,P) =:= H end,Rows),
+                    "This patch was already recorded. Review its history."),
+            Row = #{<<"digest">>=>H,<<"data">>=>Data,<<"token">>=>Token,<<"source">>=><<"codex">>,
+                    <<"name">>=><<"erm-",Token/binary,".patch">>,
+                    <<"received">>=>erlang:system_time(second),<<"dismissed">>=>null},
+            {Candidate,Changed} = candidate(S,I#{<<"patch">>=>H},Data,Tree),
+            Evidence = maps:with([<<"patch">>,<<"candidate">>,<<"state">>,<<"profile">>,
+                                 <<"preview">>,<<"auto_log">>,<<"preview_log">>],I),
+            S1 = erm_work_store:event(S,Id,<<"codex_submission">>,
+                #{<<"digest">>=>H,<<"previous">>=>Evidence}),
+            element(1,enqueue(S1,I,Row,Candidate,Changed))
+    end.
+
+auto_candidate(S=#{items:=Items},Token,Base,H,Data) ->
+    Matches = [I || I=#{<<"token">>:=T,<<"state">>:=<<"exported">>} <- Items, T=:=Token],
+    require(length(Matches)=:=1, "Superseded export or session already has a reply"),
+    [Item] = Matches,
+    require(Base =:= filename orelse Base =:= maps:get(<<"base">>,Item),"Wrong snapshot base"),
+    {Commit,Changed} = candidate(S,Item#{<<"patch">>=>H},Data),
+    {Item,Commit,Changed}.
+
+hold(S=#{inbox:=Rows},Patch=#{<<"digest">>:=H},Why) ->
+    Reason = erm_work_info:display(Why,600),
+    Report = #{<<"status">>=><<"held">>,<<"digest">>=>H,<<"reason">>=>Reason},
+    S1 = erm_work_store:event(S#{inbox:=Rows++[Patch#{<<"reason">>=>Reason}]},null,<<"held">>,Report),
+    {Report,erm_work_store:save(S1)}.

@@ -3,7 +3,7 @@
 -module(erm_work_os).
 -include_lib("kernel/include/file.hrl").
 -export([key/0, digest/1, require/2, uid/0, state/0, realpath/1, mkdir/1,
-         atomic_write/2, lock/2, run/3]).
+         atomic_write/2, lock/2, alive/1, run/3]).
 
 key() -> binary:encode_hex(crypto:strong_rand_bytes(16), lowercase).
 digest(Data) -> binary:encode_hex(crypto:hash(sha256, Data), lowercase).
@@ -83,7 +83,12 @@ lock(Path, Fun) ->
 acquire(Path, Owner, Fun, N) ->
     case file:make_symlink(Owner, Path) of
         ok ->
-            try Fun() after file:delete(Path) end;
+            %% An untrappable exit(kill) bypasses after, even though the
+            %% owning BEAM can keep running. A separate process watches
+            %% this one holder and may only remove its exact nonce.
+            Holder = self(),
+            Guard = spawn(fun() -> guard(Holder,Path,Owner) end),
+            try Fun() after file:delete(Path), Guard ! released end;
         {error, eexist} when N > 0 ->
             reclaim(Path),
             timer:sleep(25),
@@ -92,14 +97,42 @@ acquire(Path, Owner, Fun, N) ->
         {error, Why} -> require(false, ["Cannot lock ", Path, " (", file:format_error(Why), ")"])
     end.
 
+guard(Holder,Path,Owner) ->
+    Ref = erlang:monitor(process,Holder),
+    receive
+        released -> ok;
+        {'DOWN',Ref,process,Holder,_} ->
+            case file:read_link(Path) of
+                {ok,Token} ->
+                    case unicode:characters_to_binary(Token) =:= Owner of
+                        true -> file:delete(Path);
+                        false -> ok
+                    end;
+                _ -> ok
+            end
+    end.
+
+%% A detached VM can be a zombie until its parent reaps it. Such an
+%% owner cannot publish any more ledger changes. Fail closed on I/O errors.
+alive(Pid) ->
+    case re:run(Pid,<<"^[0-9]+$">>,[{capture,none}]) of
+        match ->
+            case file:read_file(<<"/proc/",Pid/binary,"/stat">>) of
+                {error,enoent} -> false;
+                {ok,Stat} -> re:run(Stat,<<"^.*[)] [ZX] ">>,[dotall,{capture,none}]) =:= nomatch;
+                _ -> true
+            end;
+        _ -> false
+    end.
+
 reclaim(Path) ->
     case file:read_link(Path) of
         {ok, Old} ->
             case re:run(Old, "^([0-9]+)-([0-9a-f]{32})$", [{capture,all_but_first,binary}]) of
                 {match,[Pid,Nonce]} ->
                     Fence = <<Path/binary,".",Nonce/binary>>,
-                    case file:read_file_info(<<"/proc/",Pid/binary>>) of
-                        {error, enoent} ->
+                    case alive(Pid) of
+                        false ->
                             case file:make_dir(Fence) of
                                 ok ->
                                     try
@@ -126,10 +159,16 @@ run(Exe, Args, Opts) ->
     Options = [binary,exit_status,hide,{env,Env},{args,[chars(A) || A <- Args]}]
         ++ case maps:find(cwd, Opts) of {ok,P} -> [{cd,chars(P)}]; error -> [] end
         ++ case maps:get(stderr,Opts,merge) of merge -> [stderr_to_stdout]; inherit -> [] end,
+    %% A streaming consumer receives each chunk and its byte offset. The
+    %% same timeout and output ceiling apply without retaining a second copy.
+    Acc = case maps:get(on_data,Opts,undefined) of
+        undefined -> [];
+        Write when is_function(Write,2) -> {stream,Write,0}
+    end,
     Port = try open_port({spawn_executable,chars(Exe)}, Options)
            catch error:Reason -> require(false, ["Cannot run ",Exe," (",atom_to_binary(Reason),")"]) end,
     Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout,Opts,120000),
-    try collect(Port, [], maps:get(max,Opts,64 bsl 20), Deadline)
+    try collect(Port, Acc, maps:get(max,Opts,64 bsl 20), Deadline)
     after
         try port_close(Port) catch error:badarg -> ok end
     end.
@@ -140,8 +179,16 @@ collect(Port, Acc, Left, Deadline) ->
     Remaining = max(0,Deadline-erlang:monotonic_time(millisecond)),
     receive
         {Port,{data,B}} when byte_size(B) =< Left ->
-            collect(Port,[B|Acc],Left-byte_size(B),Deadline);
+            collect(Port,append_output(B,Acc),Left-byte_size(B),Deadline);
         {Port,{data,_}} -> require(false,"Command output exceeds the Workbench limit");
-        {Port,{exit_status,Code}} -> {Code,iolist_to_binary(lists:reverse(Acc))}
+        {Port,{exit_status,Code}} -> {Code,output(Acc)}
     after Remaining -> require(false,"Workbench command timed out")
     end.
+
+append_output(B,{stream,Write,Offset}) ->
+    ok = Write(B,Offset),
+    {stream,Write,Offset+byte_size(B)};
+append_output(B,Acc) -> [B|Acc].
+
+output({stream,_,_}) -> <<>>;
+output(Acc) -> iolist_to_binary(lists:reverse(Acc)).

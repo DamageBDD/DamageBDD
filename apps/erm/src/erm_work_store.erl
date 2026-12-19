@@ -3,7 +3,7 @@
 -module(erm_work_store).
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
--export([with/3, save/1, event/4, change/4, reserve/5, resolve/2, ref/4,
+-export([with/3, path/1, save/1, event/4, change/4, reserve/5, resolve/2, ref/4,
          finish/2, findings/1, inbox/1, outbox/1]).
 
 with(Cwd, ViaRegistry, Fun) ->
@@ -146,7 +146,7 @@ finish(S=#{learning:=Jobs}, I=#{<<"id">>:=Id,<<"integration">>:=Head}) ->
     change(S#{learning:=New},I,<<"integrated">>,#{<<"state">>=><<"pending_learning">>}).
 
 inbox(#{inbox:=Rows}) ->
-    [maps:with([<<"name">>,<<"digest">>],R) ||
+    [maps:with([<<"name">>,<<"digest">>,<<"reason">>],R) ||
         R=#{<<"token">>:=null,<<"dismissed">>:=null} <- lists:reverse(Rows)].
 
 outbox(#{items:=Items,learning:=Jobs}) ->

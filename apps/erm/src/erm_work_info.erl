@@ -185,6 +185,7 @@ command(Store, Root, Action, Id) ->
     end,
     Extra = case Action of
         import -> <<" --help">>;
+        watch -> <<>>;
         A when A =:= doctor; A =:= inbox; A =:= security; A =:= learning -> <<>>;
         _ ->
             true = matches(Id, <<"^[0-9a-f]{32}\\z">>),
@@ -252,6 +253,16 @@ action(#{exports := Exports, inbox := Inbox}, #{<<"token">> := Token, <<"id">> :
         [Archive] -> reply(Inbox, Archive);
         _ -> {<<"Export again. The source archive is missing and earlier replies will expire.">>, export, <<>>}
     end;
+action(_, _, <<"verification_queued">>) ->
+    {<<"Matched snapshot. Waiting for isolated verification.">>, watch, <<>>};
+action(_, #{<<"auto_log">> := Log}, <<"auto_verifying">>) ->
+    {<<"Verification in progress. The worktree and main are unchanged.">>, history, Log};
+action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
+    Log = case maps:get(<<"preview_log">>,I,null) of
+        File when is_binary(File) -> File;
+        _ -> maps:get(<<"auto_log">>,I,<<>>)
+    end,
+    {<<"Automatic verification stopped. ", Why/binary>>, history, Log};
 action(_, _, <<"received">>) -> {<<"Prepare the patch in an isolated Git index, then review the diff.">>, prepare, <<>>};
 action(_, _, <<"repair">>) -> {<<"Check history for the patch error. Run repair for a corrected export.">>, history, <<>>};
 action(_, _, <<"checked">>) -> {<<"Only the structural check passed. Run the isolated EUnit tests.">>, verify, <<>>};
@@ -283,7 +294,7 @@ integration(#{main_path := P, main := Main} = Store) ->
 reply(Inbox, Archive) ->
     Pending = [B || #{<<"token">> := null, <<"dismissed">> := null, <<"data">> := B} <- Inbox],
     case Pending of
-        [] -> {<<"Review the archive, then import the returned patch with erm work import.">>, import, Archive};
+        [] -> {<<"Share this archive in one ChatGPT session. Save its named patch to Downloads.">>, watch, Archive};
         _ ->
             case lists:any(fun unlabelled/1, Pending) of
                 true -> {<<"Check the unlabelled reply in the inbox. Confirm its source before using associate.">>, inbox, Archive};
