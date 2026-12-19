@@ -2,6 +2,7 @@
 -module(erm_work_git).
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
+         checked/3, private_dir/2, safe_path/2,
          archive/3, validate_delta/4, prepare/5, merge_candidate/5]).
 
 -import(erm_work_os, [require/2, realpath/1]).
@@ -13,10 +14,11 @@ run(Repo, Args) ->
     run(Repo, Args, []).
 
 git_env(Extra) ->
-    %% The caller may be running inside a hook. Strip inherited repository
-    %% selectors and configuration overrides, including an alternate index.
-    Clear = [{K, false} || {"GIT_" ++ _ = K, _} <- os:env()],
-    Settings = [{"GIT_TERMINAL_PROMPT", "0"}, {"GIT_NO_REPLACE_OBJECTS", "1"},
+    %% A long-lived desktop may have model tokens, bridge credentials,
+    %% agents, cookies and release flags. Git needs none of those.
+    Keep = ["HOME","USER","LOGNAME","XDG_CONFIG_HOME","TZ"],
+    Clear = [{K, false} || {K,_} <- os:env(), not lists:member(K,Keep)],
+    Settings = [{"PATH","/usr/bin:/bin"},{"GIT_TERMINAL_PROMPT", "0"}, {"GIT_NO_REPLACE_OBJECTS", "1"},
                 {"GIT_NO_LAZY_FETCH", "1"}, {"LC_ALL", "C"}],
     maps:to_list(maps:from_list(Clear ++ Settings ++ Extra)).
 
@@ -201,8 +203,9 @@ archive(Repo, Dest, #{<<"base">> := Base, <<"scope">> := Scope} = Manifest) ->
 
 request(#{<<"base">> := Base, <<"token">> := Token, <<"intent">> := Intent}) ->
     iolist_to_binary([
-        "Return a single plain Git diff relative to this exact snapshot. Include the "
-        "following two header lines once before the first diff --git line, verbatim. "
+        "Return one downloadable attachment named erm-", Token, ".patch as a plain "
+        "Git diff relative to this exact snapshot. No Markdown or commentary in the file. "
+        "Include the following two header lines once before the first diff --git line, verbatim. "
         "Do not patch the manifest or request. Stay within the exported scope.\n\n",
         "X-ERM-Export: ", Token, "\nX-ERM-Base: ", Base, "\n\n", Intent, "\n"]).
 
@@ -275,10 +278,37 @@ prepare(Repo, Home, #{<<"base">> := Base, <<"scope">> := Scope, <<"files">> := F
     Paths = validate_delta(Repo, Base, Tree, Scope, Files),
     {git(Repo, ["commit-tree", Tree, "-p", Base, "-m", Message]), Paths}.
 
-merge_candidate(Repo, Base, Candidate, Scope, Message) ->
-    {Code, Result} = run(Repo, ["merge-tree", "--write-tree", Base, Candidate]),
-    require(Code =:= 0, ["Cannot merge cleanly. Main is untouched. "
-                        "Use repair --onto-main for a fresh snapshot.\n", diagnostic(Result)]),
-    [Tree | _] = binary:split(Result, <<"\n">>),
-    validate_delta(Repo, Base, Tree, Scope),
-    git(Repo, ["commit-tree", Tree, "-p", Base, "-p", Candidate, "-m", Message]).
+%% Both preview and explicit integration use this exact reconciliation path.
+%% read-tree resolves only whole-object choices. Never run Git's text merge
+%% drivers first, since they can silently combine incompatible function edits.
+merge_candidate(Repo, Main, Candidate, Scope, Message) ->
+    require(oid(Repo, Main) =:= Main andalso Main =/= <<>> andalso
+            oid(Repo, Candidate) =:= Candidate andalso Candidate =/= <<>>,
+            "Cannot merge without both pinned commit IDs"),
+    Bases = binary:split(git(Repo, ["merge-base", "--all", Main, Candidate]), <<"\n">>, [global]),
+    require(length(Bases) =:= 1, "Cannot merge multiple common ancestors automatically"),
+    [Ancestor] = Bases,
+    Paths = validate_delta(Repo, Ancestor, Candidate, Scope),
+    Tree = private_dir(common(Repo), fun(Dir) ->
+        Index = [{"GIT_INDEX_FILE", unicode:characters_to_list(filename:join(Dir, <<"index">>))}],
+        checked(Repo, ["read-tree", "-i", "-m", "--aggressive", Ancestor, Main, Candidate], Index),
+        Raw = checked(Repo, ["ls-files", "--unmerged", "--full-name", "-z"], Index),
+        Groups = lists:foldl(fun stage/2, #{}, binary:split(Raw, <<0>>, [global, trim])),
+        require(map_size(Groups) =< 64, "Cannot merge more than 64 overlapping files at once"),
+        lists:foreach(fun({Path, Entries}) ->
+            require(lists:member(Path, Paths), "Cannot merge a file/directory collision"),
+            {Mode, Hash} = erm_work_semantic:resolve(Repo, Dir, Path, Entries),
+            checked(Repo, ["update-index", "--add", "--cacheinfo", Mode, Hash, Path], Index)
+        end, lists:sort(maps:to_list(Groups))),
+        string:trim(checked(Repo, ["write-tree"], Index))
+    end),
+    Changed = validate_delta(Repo, Main, Tree, Scope),
+    require(Changed -- Paths =:= [], "Cannot merge changes outside the original proposal"),
+    git(Repo, ["commit-tree", Tree, "-p", Main, "-p", Candidate, "-m", Message]).
+
+stage(Row, Acc) ->
+    [Metadata, Name] = binary:split(Row, <<"\t">>),
+    [Mode, Hash, Stage] = binary:split(Metadata, <<" ">>, [global]),
+    Entries = maps:get(Name, Acc, #{}),
+    require(not maps:is_key(Stage, Entries), "Cannot merge duplicate Git stages"),
+    Acc#{Name => Entries#{Stage => {Mode, Hash}}}.
