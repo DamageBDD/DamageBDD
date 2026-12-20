@@ -131,6 +131,30 @@ setup_distribution(greeter) ->
     ok.
 
 check() ->
+    case os:getenv("ERM_DESKTOP_RELEASE") =/= false andalso
+         filelib:is_regular(filename:join(share_dir(), "pinephone")) of
+        true -> phone_check();
+        false -> desktop_check()
+    end.
+
+%% The phone session has its own WM startup and ERM runtime. Desktop-only
+%% services such as the tmux workspace manager do not run on this profile.
+phone_check() ->
+    {ok, _} = application:ensure_all_started(crypto),
+    [{list_to_atom(Name), executable(Name)} || Name <-
+        ["Xorg", "xauth", "xdpyinfo", "herbstluftwm", "herbstclient", "epmd",
+         "systemctl", "loginctl", "getent", "flock", "timeout"]] ++
+    [{M, module_available(M)} || M <-
+        [erm_desktop, erm_dm, erm_dm_auth, erm_dm_ui, erm_dm_sup,
+         erm_dm_sessions, erm_dm_users, erm_dm_session_host, erm_dm_greeter_host,
+         erm_dm_xorg, erm_dm_ops, erm_dm_config, erm_dm_switch, erm_display, erm_log,
+         gtkgs, gtknode4, gtknode4_port, gtknode4_sup, erm_virtual_keyboard,
+         erm_pinephone, erm_cli, erm_cli_server]] ++
+    [{auth_helper, regular(filename:join(priv_dir(), "erm_greetd_auth"))},
+     {tty_owner, regular(filename:join(priv_dir(), "erm_tty_owner"))},
+     {gtk_node, regular(filename:join([priv_dir(), "bin", "gtknode4"]))}].
+
+desktop_check() ->
     Binaries = [{list_to_atom(Name), executable(Name)} || Name <-
         ["Xorg", "xauth", "xdpyinfo", "herbstluftwm", "herbstclient", "tmux",
          "systemctl", "systemd-run", "loginctl", "flock", "timeout", "python3", "mpv"]],

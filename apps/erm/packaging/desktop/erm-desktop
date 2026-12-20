@@ -27,6 +27,12 @@ case "${1:-}" in
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+# A package marker, never a login-supplied shell fragment. greetd starts
+# the authenticated host with a fresh environment. Set both sides here.
+if [ -f "$root/share/erm-desktop/pinephone" ]; then
+    export ERM_LAYOUT_PROFILE=pinephone ERM_VIRTUAL_KEYBOARD=1
+    export GDK_BACKEND=x11 GDK_SCALE=2 GSK_RENDERER=cairo
+fi
 release_error() {
     printf 'ERM desktop release: %s: %s\n' "$1" "$2" >&2
     exit 66

@@ -403,7 +403,11 @@ build_env(Opts, CookieEnv) ->
     ExtraEnv = maps:get(env, Opts, []),
     NormalizedExtra = normalize_env(ExtraEnv),
     DisplayEnv = display_env(Opts, NormalizedExtra),
-    Env0 = merge_env(DisplayEnv, NormalizedExtra),
+    Env = merge_env(DisplayEnv, NormalizedExtra),
+    Env0 = case application:get_env(erm, virtual_keyboard, auto) of
+        auto -> Env;
+        _ -> erm_virtual_keyboard:port_env(Env)
+    end,
     Cookie = atom_to_list(erlang:get_cookie()),
     lists:keystore(CookieEnv, 1, Env0, {CookieEnv, Cookie}).
 

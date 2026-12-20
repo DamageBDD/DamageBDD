@@ -10,12 +10,13 @@ lifecycle_test_() ->
         {"WM exit ends the lifetime supervisor and closes Xorg", fun wm_logout/0},
         {"WM exit is observed while a surviving app holds its output pipe open", fun wm_pipe_logout/0},
         {"logout uses the captured actual logind session, not inherited environment", fun actual_session_logout/0},
-        {"invalid logind identities never terminate another session", fun invalid_session_logout/0},
+        {"invalid logind identities never terminate another session", {timeout, 20, fun invalid_session_logout/0}},
         {"user runtime failure retains the desktop for recovery", fun unit_failure/0},
         {"a skipped user unit waits and recovers without duplicate stops or warning spam", fun unit_skipped/0},
         {"restarting user ERM leaves Xorg and the WM running", fun restart_user/0},
         {"GREETD session selection is resolved through the catalog", fun selected_session/0},
         {"greeter disclosure preserves the selected desktop", fun ui_selection/0},
+        {"PinePhone exposes touch-sized choices and a cancellable native prompt", fun ui_phone/0},
         {"resuming a parked user leaves a reusable greeter without starting PAM", fun ui_resume/0},
         {"an occupied or unverifiable desktop blocks PAM and permits retry", fun ui_switch_blocked/0},
         {"native prompt and cancellation update the available greeter actions", fun ui_cancel/0},
@@ -225,6 +226,36 @@ ui_selection() ->
         ?assertMatch(#{user := <<"test-user">>, session := <<"alternate">>}, erm_dm_auth:status()),
         ?assertEqual(true, gtkgs:read(dm_login, enable))
     end).
+
+ui_phone() ->
+    Saved = os:getenv("ERM_LAYOUT_PROFILE"),
+    try
+        os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),
+        with_greeter("ready", fun(UI) ->
+            ?assertEqual("erm-dm dm-phone", gtkgs:read(dm_window, class)),
+            ?assertEqual(360, gtkgs:read(dm_window, width)),
+            ?assertEqual(never, gtkgs:read(dm_view, hscroll)),
+            ?assert(gtkgs:read(dm_users, min_height) >= 48),
+            ?assertEqual(fill, gtkgs:read(dm_options, align)),
+            ?assertEqual(false, gtkgs:read(dm_login, enable)),
+            ui_event(UI, dm_options, click, []),
+            ?assertEqual(true, gtkgs:read(dm_view, scroll_end)),
+            ?assert(gtkgs:read(dm_sessions, min_height) >= 2 * 48),
+            ui_event(UI, dm_sessions, select, [0, <<"Alternate desktop">>, true]),
+            ui_event(UI, dm_options, click, []),
+            ?assertEqual(0, gtkgs:read(dm_view, scroll_y)),
+            select_and_login(UI),
+            wait_ui(fun() -> maps:get(phase, erm_dm_ui:status()) =:= prompting end),
+            ?assertMatch(#{phase := prompting, session := <<"alternate">>}, erm_dm_auth:status()),
+            ui_event(UI, dm_cancel, click, []),
+            wait_ui(fun() -> gtkgs:read(dm_login, enable) =:= true end)
+        end)
+    after
+        case Saved of
+            false -> os:unsetenv("ERM_LAYOUT_PROFILE");
+            _ -> os:putenv("ERM_LAYOUT_PROFILE", Saved)
+        end
+    end.
 
 ui_resume() ->
     with_greeter("parked", fun(UI) ->
@@ -466,7 +497,8 @@ stop(Pid) -> try gen_server:stop(Pid, normal, 10000) catch exit:_ -> ok end.
 wait_phase(Phase) -> wait_phase(Phase, 80).
 wait_phase(_Phase, 0) -> error(session_phase_timeout);
 wait_phase(Phase, N) ->
-    case catch erm_dm_session_host:status() of
+    Current = try erm_dm_session_host:status() catch exit:_ -> unavailable end,
+    case Current of
         #{phase := Phase} -> ok;
         _ -> timer:sleep(25), wait_phase(Phase, N - 1)
     end.

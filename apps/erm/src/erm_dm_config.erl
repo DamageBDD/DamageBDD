@@ -1,7 +1,17 @@
 %%% Shared trusted display-manager configuration (maps and proplists).
 -module(erm_dm_config).
 
--export([get/2, options/1, session_id/0, user_unit/0, session_target/0]).
+-export([get/2, options/1, session_id/0, user_unit/0, session_target/0, pinephone/0, phone_env/0]).
+
+%% The system launcher selects the same profile for GTKGS and the PAM helper.
+pinephone() -> os:getenv("ERM_LAYOUT_PROFILE") =:= "pinephone".
+
+phone_env() ->
+    case pinephone() of
+        true -> ["ERM_LAYOUT_PROFILE", "ERM_VIRTUAL_KEYBOARD",
+                 "GDK_SCALE", "GDK_BACKEND", "GSK_RENDERER"];
+        false -> []
+    end.
 
 get(Key, Default) ->
     maps:get(Key, options(application:get_env(erm, display_manager, #{})), Default).

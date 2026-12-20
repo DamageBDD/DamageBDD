@@ -237,6 +237,41 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
     # when only its wrapper exists or its active desktop boot is inaccessible.
     "$prefix/opt/erm-user/bin/erm-desktop" check-release || \
         fail 'ERM release preflight failed; boot settings were not changed'
+    phone=$prefix/opt/erm-user/share/erm-desktop
+    if [ -f "$phone/pinephone" ]; then
+        # No remote display, PAM conversation or user code in this check.
+        for tool in /usr/lib/erm-greeter/bin/erm_greeter /usr/lib/erm-session/bin/erm_session \
+            /opt/erm-user/bin/erm-tty-owner /opt/erm-user/bin/phone-autostart /opt/erm-user/erm-phone; do
+            [ -x "$prefix$tool" ] || fail "missing phone launcher $tool"
+        done
+        for unit in erm-session.target erm-pinephone.service erm-pinephone-home.service; do
+            [ -s "$prefix/usr/lib/systemd/user/$unit" ] || fail "missing phone unit $unit"
+        done
+        for config in /etc/erm/greeter.config /etc/erm/session-host.config /etc/greetd/erm.toml; do
+            [ ! -e "$prefix$config.pacnew" ] || fail "review pending $config.pacnew"
+        done
+        cmp -s "$phone/greetd.toml" "$prefix/etc/greetd/erm.toml" ||
+            fail 'expected the packaged ERM greetd command and non-root account'
+        set -- "$prefix"/opt/erm-user/lib/erm-*/priv
+        [ "$#" = 1 ] || fail 'ambiguous ERM release'
+        for binary in "$1/erm_greetd_auth" "$1/erm_tty_owner" "$1/bin/gtknode4"; do
+            [ -x "$binary" ] || fail "missing native phone helper $binary"
+            if [ "$offline" = no ]; then
+                links=$(LC_ALL=C runuser -u erm-greeter -- ldd "$binary") ||
+                    fail "cannot inspect $binary as erm-greeter"
+                case "$links" in *'not found'*) fail "missing shared library for $binary" ;; esac
+            fi
+        done
+        [ -s "$1/../ebin/erm_virtual_keyboard.beam" ] || fail 'missing ERM keyboard'
+        (cd "$1" && sha256sum --check --quiet --strict "$phone/keyboard.sha256") ||
+            fail 'the prompt, GTKGS renderer and keyboard must match the installed release'
+        [ -s "$prefix/etc/pam.d/greetd" ] || [ -s "$prefix/usr/lib/pam.d/greetd" ] ||
+            fail 'missing greetd PAM service'
+        if [ "$offline" = no ]; then
+            (cd / && runuser -u erm-greeter -- /opt/erm-user/erm-phone doctor) ||
+                fail 'the packaged ERM phone session failed its runtime check'
+        fi
+    fi
     if [ "$offline" = yes ]; then
         greetd_path=
         for candidate in /usr/bin/greetd /usr/sbin/greetd; do

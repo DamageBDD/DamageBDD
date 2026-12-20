@@ -1,0 +1,21 @@
+# Installing this optional package explicitly selects ERM on first install.
+# Never stop a live session. An upgrade must respect a later erm-dm restore.
+post_install() {
+    systemd-sysusers /usr/lib/sysusers.d/erm-greeter.conf &&
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/erm-greeter.conf &&
+    systemctl daemon-reload &&
+    /usr/bin/erm-dm enable --yes || {
+        echo 'ERM boot selection failed. Review sudo erm-dm status and sudo erm-dm check before rebooting.' >&2
+        return 1
+    }
+}
+
+post_upgrade() {
+    echo 'ERM updated. Boot selection retained. Run sudo erm-dm check before rebooting.'
+}
+
+pre_remove() {
+    if /usr/bin/erm-dm status | grep -q '^ERM login selected for next boot: yes$'; then
+        /usr/bin/erm-dm restore --yes
+    fi
+}

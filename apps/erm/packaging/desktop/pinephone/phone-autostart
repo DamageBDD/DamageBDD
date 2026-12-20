@@ -1,0 +1,13 @@
+#!/bin/sh
+# Authenticated WM only. Publish readiness once the phone layout is active.
+set -eu
+: "${ERM_HLWM_SESSION_TOKEN:?missing ERM login session}"
+herbstclient set_layout max
+herbstclient set frame_gap 0
+herbstclient set window_gap 0
+herbstclient set frame_padding 0
+herbstclient set frame_border_width 0
+herbstclient attr theme.border_width 0
+herbstclient keybind Mod4-Shift-q quit
+herbstclient silent new_attr string my_erm_session_ready || :
+herbstclient set_attr my_erm_session_ready "$ERM_HLWM_SESSION_TOKEN"

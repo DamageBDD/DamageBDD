@@ -1,0 +1,45 @@
+#!/bin/sh
+# Exercise GTK directly, without creating a real greetd or PAM session.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+app=$(CDPATH= cd -- "$here/../.." && pwd)
+if ! pkg-config --exists gtk4 || ! command -v erlc >/dev/null; then
+    echo 'Install GTK4 and Erlang development files first.' >&2
+    exit 77
+fi
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
+root=$(erl +S 1:1 -noshell -eval 'io:format("~s",[code:root_dir()]),halt().')
+erlc -Werror -o "$tmp" "$app/src/erm_virtual_keyboard.erl"
+erl +S 1:1 -noshell -pa "$tmp" -eval '
+    M = erm_virtual_keyboard,
+    false = M:enabled(),
+    [{input_purpose,digits}] = M:options(numeric),
+    [{secret,true},{input_purpose,pin}] = M:options(pin),
+    {error,keyboard_unavailable} = M:set_mode(unavailable, symbols),
+    [] = M:port_env([]),
+    ok = application:set_env(erm,virtual_keyboard,true),
+    [{"ERM_VIRTUAL_KEYBOARD","1"}] = M:port_env([]),
+    Off = [{"ERM_VIRTUAL_KEYBOARD","0"}],
+    Off = M:port_env(Off),
+    ok = application:set_env(erm,virtual_keyboard,false),
+    Off = M:port_env([]),
+    halt().'
+# Include the production translation units, including the real event handlers.
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror -Wno-deprecated-declarations \
+    $(pkg-config --cflags gtk4) -I"$root/usr/include" "$here/keyboard.c" \
+    "$app/c_src/gtknode4/gtknode4_motion.c" $(pkg-config --libs gtk4) \
+    $(pkg-config --silence-errors --libs x11 || true) -L"$root/usr/lib" -lei -pthread -lm \
+    -o "$tmp/keyboard"
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror $(pkg-config --cflags gtk4) \
+    "$here/prompt.c" $(pkg-config --libs gtk4) -o "$tmp/prompt"
+export GTK_A11Y=none GSK_RENDERER=cairo GSETTINGS_BACKEND=memory G_DEBUG=fatal-criticals
+export ERM_VIRTUAL_KEYBOARD=1 GDK_SCALE=1
+if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    command -v xvfb-run >/dev/null || { echo 'A display or xvfb-run is required.' >&2; exit 77; }
+    xvfb-run -a -s '-screen 0 360x640x24' sh -ec '"$1" && "$2"' sh "$tmp/keyboard" "$tmp/prompt"
+else
+    "$tmp/keyboard"
+    "$tmp/prompt"
+fi
+echo 'GTKGS and private prompt tests passed.'
