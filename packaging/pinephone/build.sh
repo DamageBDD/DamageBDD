@@ -104,7 +104,9 @@ fi
 
 compile_releases() {
     git apply "$kit/phone.patch" "$kit/bridge/bridge.patch"
-    install -m 600 "$kit/ui/erm_pinephone.erl" "$kit/bridge/erm_phone_bridge.erl" apps/erm/src/
+    install -m 600 "$kit/ui/"{erm_pinephone,erm_phone_dashboard}.erl \
+        "$kit/bridge/"{erm_phone_bridge,erm_phone_session}.erl apps/erm/src/
+    install -m 600 "$kit/bridge/damage_phone_dashboard.erl" apps/damage/src/
     install -Dm 600 "$kit/ui/pinephone.layout.config" apps/erm/priv/layouts/pinephone.layout.config
     install -m 600 "$kit/ui/"*.mustache apps/damage/priv/templates/ui/dashboard/
     sed -i 's|Secrets started locked; unlock via /secrets/unlock|Secrets started locked. Use Unlock node in ERM.|' apps/damage/src/secrets.erl
@@ -240,7 +242,7 @@ install -m 600 "$kit/session"/{erm-phone.desktop,erm-phone.service,sys.config.te
 install -m 600 apps/erm/priv/icons/erm.png "$user/erm.png"
 install -m 600 "$kit/README.md" "$user/"
 PHONE_TEST_RELEASE="$node" python3 -IB "$kit/node/test_setup.py"
-timeout -k 10s 90s escript "$kit/bridge/smoke.escript" "$node" | tee "$tmp/bridge.log"
+timeout -k 10s 90s escript "$kit/bridge/smoke.escript" "$node" "$user" | tee "$tmp/bridge.log"
 grep -Fq 'Phone bridge, role, setup, unlock and HTTP denial tests passed.' "$tmp/bridge.log" ||
     fail 'Bridge checks did not exercise the owner.'
 rt=$(mktemp -d /tmp/pp.XXXXXXXX)

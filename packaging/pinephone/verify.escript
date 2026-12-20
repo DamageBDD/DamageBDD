@@ -16,11 +16,12 @@ main([Root, Kind, Kit]) ->
     {Required, Absent, ConfigPath, Modules, Ports} = case Kind of
         "damage_phone_node" ->
             {[damage, ecai], [erm], "config/sys.config",
-             [damage, damage_pkg_http, damage_erm_bridge, secrets, formatter, ecai],
+             [damage, damage_pkg_http, damage_erm_bridge, damage_phone_dashboard, secrets, formatter, ecai],
              [{damage,4888}, {ecai,9003}]};
         "erm_phone" ->
             {[erm], [damage,ecai], "session/sys.config.template",
-             [erm_cli_apps, erm_cli_server, erm_phone_bridge, erm_pinephone, erm_chat, erm_node_unlock, gtkgs], []}
+             [erm_cli_apps, erm_cli_server, erm_phone_bridge, erm_phone_session,
+              erm_phone_dashboard, erm_pinephone, erm_chat, erm_node_unlock, gtkgs], []}
     end,
     Required = [A || A <- Apps, lists:member(A, [damage,ecai,erm])],
     lists:foreach(fun(App) ->

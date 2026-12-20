@@ -33,8 +33,12 @@ assert '{erm, [\n        {enabled, false}' in profile
 assert '{erm, [\n        {enabled, true}' in session and '{http_enabled, false}' in session
 assert '{damage,' not in session and '{ecai,' not in session
 assert '{width, 360}' in layout and '{height, 640}' in layout
-assert layout.count('{min_height, 56}') == 4 and 'vscroll, automatic' in layout
-assert re.findall(r'{button, (\w+),', layout) == ['phone_chat', 'phone_unlock', 'phone_damage', 'phone_ecai']
+assert layout.count('{min_height, 56}') == 3 and 'vscroll, automatic' in layout
+assert re.findall(r'{button, (\w+),', layout) == ['phone_chat', 'phone_unlock', 'phone_damage']
+assert 'Open in browser' not in layout
+for path in ['session/erm-phone', 'ui/erm_pinephone.erl', 'ui/erm_phone_dashboard.erl']:
+    assert 'xdg-open' not in (kit / path).read_text()
+assert 'open("dashboard")' in (kit / 'ui/erm_pinephone.erl').read_text()
 assert 'erm_phone_bridge:role()' in (kit / 'ui/erm_pinephone.erl').read_text()
 
 feature = (kit.parents[1] / 'features/devops/docker_build_manjaro_arm_aarch64.feature').read_text()

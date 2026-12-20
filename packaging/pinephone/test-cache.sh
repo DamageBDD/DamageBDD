@@ -23,7 +23,8 @@ touch rebar.config rebar.lock apps/damage/src/secrets.erl
 touch apps/damage/src/damage.app.src apps/erm/src/erm.app.src apps/ecai/src/ecai.app.src \
     apps/damage/priv/templates/ui/dashboard/node_unlock_modal.mustache apps/erm/priv/icons/erm.png \
     apps/ecai/c_src/ecai_nif.c apps/erm/c_src/erm_dpms_nif.c apps/damage/c_src/secrets_pqc_oqs_nif.c \
-    "$p"/ui/{erm_pinephone.erl,pinephone.layout.config,test.mustache} "$p"/bridge/erm_phone_bridge.erl \
+    "$p"/ui/{erm_pinephone.erl,erm_phone_dashboard.erl,pinephone.layout.config,test.mustache} \
+    "$p"/bridge/{erm_phone_bridge,erm_phone_session,damage_phone_dashboard}.erl \
     "$p"/node/{damage-phone-setup,damage-pinephone-node.service,damage-pinephone.conf,PKGBUILD,test_setup.py} \
     "$p"/session/{install.sh,erm-phone.desktop,erm-phone.service,sys.config.template} "$p"/README.md
 echo fixture > "$p/README.md"

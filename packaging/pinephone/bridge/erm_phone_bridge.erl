@@ -1,9 +1,9 @@
 %% PinePhone client. Authorize the peer before sending a password.
 %% No cookies, credentials file, caller-supplied identity or TCP fallback.
 -module(erm_phone_bridge).
--export([role/0, request/1, main/0]).
+-export([role/0, request/1, main/0, connect/0, exchange/3]).
 -ifdef(TEST).
--export([peer_matches/2, exchange/3]).
+-export([peer_matches/2]).
 -endif.
 
 -define(SOCKET, "/run/damage-erm/bridge.sock").
@@ -38,16 +38,29 @@ submit(Op, Pw) when is_binary(Pw), byte_size(Pw) =< ?MAX_PASSWORD ->
 submit(_, _) -> {error, invalid_password}.
 
 call(Request, Timeout) ->
+    case connect() of
+        {ok, Socket} ->
+            try exchange(Socket, Request, Timeout)
+            after gen_tcp:close(Socket)
+            end;
+        Error -> Error
+    end.
+
+-ifdef(TEST).
+destination() -> application:get_env(erm, test_phone_peer, {?SOCKET, <<"damage">>}).
+-else.
+destination() -> {?SOCKET, <<"damage">>}.
+-endif.
+
+connect() ->
+    {Path, Name} = destination(),
     Options = [{inet_backend, inet}, binary, {active, false}, {packet, 4},
                {packet_size, ?MAX_FRAME}, {send_timeout, 1000}, {send_timeout_close, true}],
-    case gen_tcp:connect({local, ?SOCKET}, 0, Options, 1000) of
+    case gen_tcp:connect({local, Path}, 0, Options, 1000) of
         {ok, Socket} ->
-            try
-                case peer_matches(Socket, <<"damage">>) of
-                    true -> exchange(Socket, Request, Timeout);
-                    false -> {error, untrusted_socket}
-                end
-            after gen_tcp:close(Socket)
+            case peer_matches(Socket, Name) of
+                true -> {ok, Socket};
+                false -> gen_tcp:close(Socket), {error, untrusted_socket}
             end;
         _ -> {error, unavailable}
     end.
@@ -92,6 +105,7 @@ public_error(<<"invalid_password">>) -> invalid_password;
 public_error(<<"password_required">>) -> password_required;
 public_error(<<"forbidden">>) -> forbidden;
 public_error(<<"busy">>) -> busy;
+public_error(<<"rate_limited">>) -> rate_limited;
 public_error(_) -> unavailable.
 
 %% The wrapper confirms the password twice on a non-echoing terminal and

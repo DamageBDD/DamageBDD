@@ -114,8 +114,9 @@ case ${1:-open} in
                 [false,false,true] = [lists:keymember(A,1,Apps) || A <- [damage,ecai,erm]],
                 true = is_pid(whereis(erm_cli_server)),
                 {ok, <<"ok">>} = erm_cli:request(<<"ping">>),
-                {ok, _, [phone_chat,phone_damage,phone_ecai]} = erm_pinephone:layout(session),
-                {ok, _, [phone_chat,phone_unlock,phone_damage,phone_ecai]} = erm_pinephone:layout(owner),
+                {ok, _, [phone_chat,phone_damage]} = erm_pinephone:layout(session),
+                {ok, _, [phone_chat,phone_unlock,phone_damage]} = erm_pinephone:layout(owner),
+                true = lists:keymember("dashboard",1,erm_cli_apps:list()),
                 '"$finish" ;;
     init)
         set +x
@@ -151,8 +152,9 @@ case ${1:-open} in
             {ok,_} = application:ensure_all_started(crypto),
             non_existing = code:which(damage_sup),
             non_existing = code:which(ecai_sup),
-            {ok, _, [phone_chat,phone_damage,phone_ecai]} = erm_pinephone:layout(session),
-            {ok, _, [phone_chat,phone_unlock,phone_damage,phone_ecai]} = erm_pinephone:layout(owner),
+            {ok, _, [phone_chat,phone_damage]} = erm_pinephone:layout(session),
+            {ok, _, [phone_chat,phone_unlock,phone_damage]} = erm_pinephone:layout(owner),
+            true = lists:keymember("dashboard",1,erm_cli_apps:list()),
             true = lists:keymember("home",1,erm_cli_apps:list()),
             io:format("Bundled OTP ~s, PinePhone layout and ERM catalog OK.~n",[erlang:system_info(otp_release)]),halt(0).' ;;
     start) start_service; probe ;;
@@ -162,10 +164,8 @@ case ${1:-open} in
         [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]] || fail 69 'Open ERM from the graphical session.'
         start_service
         exec "${clean[@]}" -run erm_cli main -extra open "${2:-home}" ;;
-    dashboard|ecai)
-        start_service
-        if [[ $1 == dashboard ]]; then exec xdg-open http://127.0.0.1:4888/; fi
-        exec xdg-open http://127.0.0.1:9003/dashboard ;;
+    dashboard) exec "$0" open dashboard ;;
+    ecai) exec "$0" open chat ;;
     status) exec systemctl --user --no-pager status "$unit" ;;
     logs) exec journalctl --user -u "$unit" -n 100 --no-pager ;;
     stop) exec systemctl --user stop "$unit" ;;
