@@ -10,6 +10,7 @@ depends=('bash' 'coreutils' 'glibc' 'gcc-libs' 'openssl' 'ncurses' 'zlib' 'syste
 optdepends=('wireplumber: volume keys with wpctl'
             'libpulse: volume keys with pactl when wpctl is absent'
             'plymouth: boot splash on supported phones'
+            'uboot-tools: verify and repack the Manjaro PinePhone Pro boot script'
             'mkinitcpio: rebuild the boot image for the optional splash')
 conflicts=('erm-user')
 backup=('etc/erm/greeter.config' 'etc/erm/session-host.config' 'etc/greetd/erm.toml')

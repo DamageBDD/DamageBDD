@@ -1,5 +1,5 @@
 #!/bin/bash -p
-# Opt-in U-Boot extlinux + mkinitcpio setup. Never update firmware or boot.scr.
+# Opt-in extlinux or Manjaro PinePhone Pro script setup. Never flash firmware.
 set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin LC_ALL=C
@@ -11,7 +11,7 @@ case ${1:-} in
 esac
 [[ $# == 1 && $EUID == 0 ]] || die 'Run as root with one action.'
 root=
-boot=$root/boot/extlinux
+boot=$root/boot
 state=$root/var/lib/erm-phone-boot
 active=$state/active
 theme=usr/share/plymouth/themes/erm-pinephone
@@ -20,8 +20,6 @@ bmp=$root/usr/share/erm-pinephone/erm.bmp
 conf=$root/etc/mkinitcpio.conf
 ply=$root/etc/plymouth/plymouthd.conf
 drop=$root/etc/systemd/system/plymouth-quit.service.d
-# Write the boot menu last, after checking the new initramfs.
-files=("$conf" "$ply" "$drop/erm-phone.conf" "$boot/erm-pinephone.bmp" "$boot/extlinux.conf")
 [[ ! -L $state ]] || die 'Invalid state directory.'
 mkdir -p "$state"
 [[ $(stat -c %u:%a "$state") == "$EUID:700" ]] || die "Require a private directory at $state."
@@ -31,11 +29,29 @@ if [[ $action == restore && ! -e $active ]]; then
     echo 'No ERM boot splash to restore.'
     exit 0
 fi
-for dir in "$root/boot" "$boot" "$root/etc/plymouth" "$drop"; do
+for dir in "$boot" "$boot/extlinux" "$root/etc/plymouth" "$drop"; do
     [[ ! -L $dir ]] || die "Refusing symlinked path $dir."
 done
-[[ -s $boot/extlinux.conf && -s $conf ]] ||
-    die 'Require /boot/extlinux/extlinux.conf and /etc/mkinitcpio.conf. Other boot layouts are unchanged.'
+[[ -s $conf ]] || die "Missing or empty $conf."
+config_files=("$conf" "$ply" "$drop/erm-phone.conf")
+if [[ -s $boot/extlinux/extlinux.conf ]]; then
+    [[ ! -e $boot/boot.scr ]] || die 'Both extlinux.conf and boot.scr exist. Cannot determine the active loader.'
+    layout=extlinux
+    targets=("$boot/extlinux/erm-pinephone.bmp" "$boot/extlinux/extlinux.conf")
+elif [[ -e $boot/boot.txt || -e $boot/boot.scr ]]; then
+    layout=pro
+    [[ -s $boot/boot.txt && -s $boot/boot.scr && -s $boot/Image ]] ||
+        die 'Incomplete /boot/boot.txt, /boot/boot.scr or /boot/Image.'
+    mountpoint -q "$boot" || die 'Expected a separately mounted /boot for the PinePhone Pro.'
+    [[ $(tr -d '\000' < "$root/proc/device-tree/model") == 'Pine64 PinePhone Pro' ]] ||
+        die 'This boot.txt layout is supported only on the PinePhone Pro.'
+    command -v mkimage >/dev/null || die 'Missing U-Boot mkimage.'
+    targets=("$boot/boot.bmp" "$boot/boot.txt" "$boot/boot.scr")
+else
+    die 'No /boot/extlinux/extlinux.conf or PinePhone Pro boot.txt/boot.scr pair. Check the /boot mount.'
+fi
+# The last target selects the boot path. Publish it only after the initramfs.
+files=("${config_files[@]}" "${targets[@]}")
 for tool in mkinitcpio lsinitcpio systemctl; do
     command -v "$tool" >/dev/null || die "Missing $tool."
 done
@@ -58,12 +74,75 @@ replace() {
     if [[ ! -e $src ]]; then rm -f -- "$file" || return 1; return 0; fi
     cmp -s "$src" "$file" && return 0
     tmp=$(mktemp "$file.XXXXXXXX") || return 1
-    if ! cp -p "$src" "$tmp" || ! mv -fT "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
+    # FAT synthesizes ownership and permissions. Do not try to chown or
+    # chmod FAT files. Verify bytes and flush before the same-directory rename.
+    if [[ $file == "$boot/"* ]]; then
+        if ! cat "$src" > "$tmp" || ! cmp -s "$src" "$tmp" || ! sync -f "$tmp"; then
+            rm -f "$tmp"; return 1
+        fi
+    elif ! cp -p "$src" "$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    if ! mv -fT "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
+    if [[ $file == "$boot/"* ]]; then sync -f "$file" || return 1; fi
 }
 apply_config() {
     local src=$1 file
-    for file in "${files[@]:0:4}"; do replace "$src/${file##*/}" "$file" || return 1; done
+    for file in "${config_files[@]}"; do replace "$src/${file##*/}" "$file" || return 1; done
     systemctl daemon-reload
+}
+
+# Legacy mkimage scripts have a 64-byte header followed by the big-endian
+# size of the only component and a zero terminator. Check the CRCs, exact
+# payload and original architecture. Never execute or source the boot text.
+script_arch() {
+    local txt=$1/boot.txt scr=$1/boot.scr size arch table
+    [[ -s $txt && -s $scr ]] || return 1
+    size=$(stat -c %s "$txt") || return 1
+    (( size < 65536 && $(stat -c %s "$scr") == size + 72 )) || return 1
+    case $(od -An -tx1 -j28 -N4 "$scr" | tr -d '[:space:]') in
+        05020600) arch=arm ;;
+        05160600) arch=arm64 ;;
+        *) return 1 ;;
+    esac
+    printf -v table '%08x00000000' "$size"
+    [[ $(od -An -tx1 -j64 -N8 "$scr" | tr -d '[:space:]') == "$table" ]] || return 1
+    mkimage -l "$scr" >/dev/null || return 1
+    tail -c +73 "$scr" | cmp -s - "$txt" || return 1
+    printf '%s\n' "$arch"
+}
+
+prepare_pro() {
+    local arch txt=$source_dir/boot.txt
+    arch=$(script_arch "$source_dir") ||
+        die 'Invalid or mismatched boot.scr and boot.txt. Check both files before changing the splash.'
+    grep -Fq 'if load ${devtype} ${devnum}:${distro_bootpart} ${ramdisk_addr_r} /initramfs-linux.img; then' "$txt" &&
+        grep -Fq 'booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r};' "$txt" ||
+        die 'Unrecognized PinePhone Pro initramfs load sequence.'
+    # Keep the serial console for recovery. Only Plymouth should ignore it
+    # when choosing graphics versus text. Leave every U-Boot command intact.
+    awk '
+        /^[ \t]*setenv[ \t]+bootargs[ \t]/ {
+            if (++seen != 1 || /[;|&]/ || !index($0, "root=PARTUUID=${uuid_root}") ||
+                !index($0, "boot=PARTUUID=${uuid_boot}")) exit 1
+            for (i=3;i<=NF;i++) {
+                if ($i=="quiet") quiet=1
+                if ($i=="splash" || $i=="nosplash" || $i ~ /^(rd\.)?plymouth[.]/) exit 1
+                if ($i ~ /^bootsplash[.]bootfile=/) count++
+            }
+            if (count != 1 || !quiet ||
+                !sub(/ bootsplash[.]bootfile=bootsplash-themes\/manjaro\/bootsplash[ \t]*$/, " splash plymouth.ignore-serial-consoles")) exit 1
+        }
+        { print }
+        END { if (seen != 1) exit 1 }
+    ' "$txt" > "$tmp/next/boot.txt" ||
+        die 'Expected the stock Manjaro PinePhone Pro bootargs with the Manjaro bootsplash.'
+    printf '%s\n' initramfs-linux.img > "$tmp/path"
+    if [[ $action != restore && ! -d $active ]]; then
+        mkimage -A "$arch" -O linux -T script -C none -n 'U-Boot boot script' \
+            -d "$tmp/next/boot.txt" "$tmp/next/boot.scr" >/dev/null
+        [[ $(script_arch "$tmp/next") == "$arch" ]] || die 'New U-Boot script failed verification.'
+    fi
 }
 
 tmp=$(mktemp -d "$state/work.XXXXXXXX")
@@ -99,7 +178,10 @@ fi
 # Only a single unambiguous default entry is eligible. Never evaluate shell
 # substitutions in boot files. Keep the original kernel, paths and root args.
 mkdir "$tmp/next"
-awk -v meta="$tmp/path" '
+if [[ $layout == pro ]]; then
+    prepare_pro
+else
+    awk -v meta="$tmp/path" '
     { lines[NR] = $0; k=tolower($1); v=tolower($2) }
     k=="include" || k=="config" || /\\[[:space:]]*$/ { bad=1 }
     k=="label" { label=$2; if (++count==1) first=label; if (seen[label]++) bad=1 }
@@ -134,8 +216,9 @@ awk -v meta="$tmp/path" '
         }
     }
 ' "$source_dir/extlinux.conf" > "$tmp/next/extlinux.conf" ||
-    die 'Expected one default extlinux Linux entry with APPEND and a single boot initramfs. Boot files unchanged.'
-image=$root/boot/$(<"$tmp/path")
+        die 'Expected one default extlinux Linux entry with APPEND and a single boot initramfs. Boot files unchanged.'
+fi
+image=$boot/$(<"$tmp/path")
 [[ -s $image && -f $image && ! -L $image ]] || die "Missing or unsafe initramfs $image."
 # Use the distribution preset so its kernel version and options are retained.
 presets=()
@@ -146,6 +229,15 @@ for preset in "$root"/etc/mkinitcpio.d/*.preset; do
         END { exit !found }' "$preset"; then presets+=("$preset"); fi
 done
 [[ ${#presets[@]} == 1 ]] || die "Expected one mkinitcpio preset for $image."
+if [[ $layout == pro ]]; then
+    [[ ${presets[0]##*/} == linux-pinephonepro.preset ]] ||
+        die 'Expected the Manjaro linux-pinephonepro.preset for this image.'
+    # An output option in a custom preset could bypass the staging file.
+    if grep -E '^[[:space:]]*default_options[+]?=' "${presets[0]}" |
+        grep -Ev "^[[:space:]]*default_options=(\"\"|'')[[:space:]]*(#.*)?$" >/dev/null; then
+        die 'Custom PinePhone Pro default_options need manual review.'
+    fi
+fi
 contains_theme() {
     local asset
     lsinitcpio "$1" > "$tmp/list" || return 1
@@ -196,13 +288,21 @@ ExecStart=
 ExecStart=-/usr/bin/plymouth quit --retain-splash
 ExecStartPost=-/usr/bin/install -d -o erm-greeter -g erm-greeter -m 0700 /run/erm-phone-splash
 SERVICE
-    cp "$bmp" "$next/erm-pinephone.bmp"
+    if [[ $layout == extlinux ]]; then
+        cp "$bmp" "$next/erm-pinephone.bmp"
+    elif [[ -e $source_dir/boot.bmp ]]; then
+        cp "$source_dir/boot.bmp" "$next/boot.bmp"
+    else
+        # Optional U-Boot bootflow logo. Do not assume a video console or
+        # inject a BMP load which would change the script's filesize variable.
+        cp "$bmp" "$next/boot.bmp"
+    fi
     for file in "${files[@]}"; do
         dest="$next/${file##*/}"
         if [[ -f $file ]]; then chmod --reference="$file" "$dest"; else chmod 0644 "$dest"; fi
     done
 fi
-if [[ $action == check ]]; then echo "Ready to configure $boot/extlinux.conf and $image."; exit 0; fi
+if [[ $action == check ]]; then echo "Ready to configure ${targets[*]} and $image."; exit 0; fi
 
 mkdir -pm755 "$drop" "$root/etc/plymouth"
 # Restrict regeneration to the default initramfs. Do not rebuild the fallback
@@ -210,7 +310,10 @@ mkdir -pm755 "$drop" "$root/etc/plymouth"
 staged=$tmp/${image##*/}
 preset=$tmp/${presets[0]##*/}
 cp "${presets[0]}" "$preset"
-printf '\nPRESETS=(default)\ndefault_image=%q\n' "$staged" >> "$preset"
+printf '\nPRESETS=(default)\ndefault_image=%q\nunset default_uki default_efi_image\n' "$staged" >> "$preset"
+if mkinitcpio --help 2>&1 | grep -w -- '--nopost' >/dev/null; then
+    printf '%s\n' 'default_options="${default_options:-} --nopost"' >> "$preset"
+fi
 cp -p "$image" "$tmp/initrd"
 pending=yes
 apply_config "$next"
@@ -221,12 +324,14 @@ if [[ $action == enable ]]; then
 else
     lsinitcpio "$staged" >/dev/null || die 'Invalid initramfs.'
 fi
-chmod --reference="$image" "$staged"
 replace "$staged" "$image"
-replace "$next/extlinux.conf" "$boot/extlinux.conf"
+for file in "${targets[@]}"; do replace "$next/${file##*/}" "$file"; done
 if [[ $action == enable ]]; then
     mkdir "$tmp/enabled"
     cp -a "$tmp/before" "$tmp/enabled/original"
+    # Keep an emergency copy for offline recovery. Normal restore rebuilds
+    # with the current preset, which may belong to a newer kernel.
+    cp "$tmp/initrd" "$tmp/enabled/pre-enable-initramfs.img"
     snapshot "$tmp/enabled/after"
     mv -T "$tmp/enabled" "$active"
 else

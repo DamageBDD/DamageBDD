@@ -5,21 +5,29 @@ umask 077
 die() { printf 'PinePhone deploy: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: packaging/pinephone/deploy.sh [--dry-run] [--no-reboot] [--boot-splash] [--archive FILE] [[user@]host]
+Usage: packaging/pinephone/deploy.sh [--dry-run] [--no-reboot] [--boot-splash | --splash-only | --restore-splash] [--archive FILE] [[user@]host]
 Default: deploy the latest build to $PHONE (or pinephone), enable ERM DM, and reboot.
-  --dry-run    Verify the local archive without contacting the phone.
+  --dry-run    Check the local archive or standalone helper without contacting the phone.
   --no-reboot  Install and select ERM for the next boot, leaving the phone running.
-  --boot-splash  Configure the ERM boot screen on extlinux + mkinitcpio with Plymouth.
+  --boot-splash  Install both packages and enable the splash on extlinux or Manjaro PinePhone Pro.
+  --splash-only  Use this checkout's helper with the installed ERM theme. No package transfer.
+  --restore-splash  Restore the previous boot settings without reinstalling or rebooting.
   --archive    Select a particular damage-pinephone-aarch64.tar with phone-tar.sha256.
 HELP
 }
 
-archive='' host='' reboot=yes dry_run=no splash=no
+archive='' host='' reboot=yes dry_run=no splash=no operation=install
 while (($#)); do
     case $1 in
         --dry-run) dry_run=yes ;;
         --no-reboot) reboot=no ;;
-        --boot-splash) splash=yes ;;
+        --boot-splash|--splash-only|--restore-splash)
+            [[ $splash == no ]] || die 'Select one splash option.'
+            splash=yes
+            case $1 in
+                --splash-only) operation=enable ;;
+                --restore-splash) operation=restore; reboot=no ;;
+            esac ;;
         --archive) [[ -n ${2:-} ]] || die 'Missing archive path.'; archive=$2; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) die "Unknown option: $1" ;;
@@ -33,22 +41,34 @@ host=${host:-${PHONE:-pinephone}}
 
 root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 bundle=damage-pinephone-aarch64.tar
-if [[ -z $archive ]]; then
-    for candidate in "$root"/_build/{pinephone-local/{phone,release}.*,pinephone,pkg/arch/damage/nft}/"$bundle"; do
-        [[ -f $candidate && ( -z $archive || $candidate -nt $archive ) ]] || continue
-        archive=$candidate
-    done
+if [[ $operation != install ]]; then
+    [[ -z $archive ]] || die 'Standalone splash operations do not use --archive.'
+    helper=$root/apps/erm/packaging/desktop/pinephone/erm-phone-boot
+    [[ -s $helper && -f $helper && ! -L $helper ]] || die "Missing trusted boot helper: $helper"
+    bash -n "$helper"
+    digest=$(sha256sum < "$helper")
+    digest=${digest%% *}
+    printf 'Splash only: %s   Destination: %s   Reboot: %s\nHelper SHA-256: %s\n' "$operation" "$host" "$reboot" "$digest"
+    transfer=$helper
+else
+    if [[ -z $archive ]]; then
+        for candidate in "$root"/_build/{pinephone-local/{phone,release}.*,pinephone,pkg/arch/damage/nft}/"$bundle"; do
+            [[ -f $candidate && ( -z $archive || $candidate -nt $archive ) ]] || continue
+            archive=$candidate
+        done
+    fi
+    [[ -s $archive && ${archive##*/} == "$bundle" ]] ||
+        die "No $bundle found. Run bash packaging/pinephone/test-cached.sh phone --local-head first."
+    archive=$(realpath -e -- "$archive")
+    sidecar=${archive%/*}/phone-tar.sha256
+    [[ -s $sidecar ]] || die "Missing $sidecar. Refusing to fall back to an older build."
+    expected=$(<"$sidecar")
+    digest=${expected%% *}
+    [[ $digest =~ ^[0-9a-f]{64}$ && $expected == "$digest  $bundle" ]] || die "Invalid $sidecar"
+    printf 'Archive: %s\nDestination: %s   Reboot: %s\n' "$archive" "$host" "$reboot"
+    printf 'Configure boot splash: %s\n' "$splash"
+    transfer=$archive
 fi
-[[ -s $archive && ${archive##*/} == "$bundle" ]] ||
-    die "No $bundle found. Run bash packaging/pinephone/test-cached.sh phone --local-head first."
-archive=$(realpath -e -- "$archive")
-sidecar=${archive%/*}/phone-tar.sha256
-[[ -s $sidecar ]] || die "Missing $sidecar. Refusing to fall back to an older build."
-expected=$(<"$sidecar")
-digest=${expected%% *}
-[[ $digest =~ ^[0-9a-f]{64}$ && $expected == "$digest  $bundle" ]] || die "Invalid $sidecar"
-printf 'Archive: %s\nDestination: %s   Reboot: %s\n' "$archive" "$host" "$reboot"
-printf 'Configure boot splash: %s\n' "$splash"
 
 # Run the same checks in private staging directories on both machines. Stream
 # only fixed members to ordinary files, never unpack paths from the archive.
@@ -76,7 +96,7 @@ verify_bundle() {
 }
 
 work=$(mktemp -d /tmp/damage-deploy.XXXXXXXX)
-opts=(-o "ControlPath=$work/ssh" -o ControlMaster=auto -o ControlPersist=60s)
+opts=(-o ForwardX11=no -o "ControlPath=$work/ssh" -o ControlMaster=auto -o ControlPersist=60s)
 stage=''
 cleanup() {
     if [[ -n $stage ]]; then
@@ -90,7 +110,7 @@ cleanup() {
 }
 trap cleanup EXIT
 cd "$work"
-verify_bundle "$archive" "$digest"
+if [[ $operation == install ]]; then verify_bundle "$archive" "$digest"; fi
 if [[ $dry_run == yes ]]; then echo 'Dry run passed. No SSH connection made.'; exit 0; fi
 
 # Copy the helper separately so ssh -t keeps stdin available for sudo.
@@ -101,23 +121,51 @@ if [[ $dry_run == yes ]]; then echo 'Dry run passed. No SSH connection made.'; e
 umask 077
 [[ $(uname -m) == aarch64 ]] || die 'Expected an AArch64 phone.'
 if [[ $2 == yes ]]; then command -v systemd-run >/dev/null || die 'Missing systemd-run.'; fi
-verify_bundle damage-pinephone-aarch64.tar "$1"
-if [[ $3 == yes ]]; then
+if [[ $4 == install ]]; then verify_bundle damage-pinephone-aarch64.tar "$1"; fi
+if [[ $3 == yes && $4 != restore ]]; then
     command -v mkinitcpio >/dev/null || die 'Boot splash requires an existing mkinitcpio installation.'
-    command -v plymouth >/dev/null || sudo pacman -S --needed --noconfirm plymouth
+    sudo test -s /etc/mkinitcpio.conf || die 'Missing or empty /etc/mkinitcpio.conf.'
+    if ! sudo test -s /boot/extlinux/extlinux.conf; then
+        sudo test -s /boot/boot.txt || die 'Missing /boot/extlinux/extlinux.conf and /boot/boot.txt. Check the /boot mount.'
+        sudo test -s /boot/boot.scr || die 'Missing /boot/boot.scr for /boot/boot.txt.'
+        command -v mkimage >/dev/null || die 'Missing mkimage for the PinePhone Pro boot script.'
+    fi
 fi
-sudo pacman -U --noconfirm ./damage-pinephone-node.pkg.tar.zst ./erm-pinephone-dm.pkg.tar.zst
-sudo systemctl daemon-reload
-sudo systemctl enable damage.service
-sudo erm-dm check
-sudo erm-dm enable --yes
+if [[ $4 == install ]]; then
+    if [[ $3 == yes ]]; then
+        command -v plymouth >/dev/null || sudo pacman -S --needed --noconfirm plymouth
+    fi
+    sudo pacman -U --noconfirm ./damage-pinephone-node.pkg.tar.zst ./erm-pinephone-dm.pkg.tar.zst
+    sudo systemctl daemon-reload
+    sudo systemctl enable damage.service
+    sudo erm-dm check
+    sudo erm-dm enable --yes
+    boot_command=(sudo erm-phone-boot)
+else
+    # Older packages already contain the artwork and greeter. Run only the
+    # transferred helper from a root-owned copy, verified before execution.
+    actual=$(sha256sum < erm-phone-boot)
+    [[ ${actual%% *} == "$1" ]] || die 'Boot helper changed in transit.'
+    private=$(sudo mktemp /run/erm-phone-boot.XXXXXXXXXX)
+    [[ $private =~ ^/run/erm-phone-boot\.[a-zA-Z0-9]{10}$ ]] || die 'Unexpected root staging path.'
+    trap 'sudo rm -f -- "$private"' EXIT
+    sudo install -m700 ./erm-phone-boot "$private"
+    actual=$(sudo sha256sum "$private")
+    [[ ${actual%% *} == "$1" ]] || die 'Boot helper checksum mismatch.'
+    boot_command=(sudo /usr/bin/bash -p "$private")
+    if [[ $4 == restore ]]; then
+        "${boot_command[@]}" restore
+        exit 0
+    fi
+    sudo erm-dm check
+fi
 selection=$(sudo erm-dm status)
 printf '%s\n' "$selection"
 grep -Fxq 'ERM login selected for next boot: yes' <<< "$selection" ||
     die 'ERM boot selection was not confirmed. Leaving the phone running.'
 if [[ $3 == yes ]]; then
-    sudo erm-phone-boot check
-    sudo erm-phone-boot enable
+    "${boot_command[@]}" check
+    "${boot_command[@]}" enable
 fi
 if [[ $2 == yes ]]; then
     # Allow SSH to report the result before the network goes down.
@@ -131,5 +179,5 @@ REMOTE
 dir=$(ssh "${opts[@]}" -n "$host" 'cd ~ && mktemp -d .damage-pinephone.XXXXXXXXXX')
 [[ $dir =~ ^\.damage-pinephone\.[a-zA-Z0-9]{10}$ ]] || die 'Unexpected remote staging directory.'
 stage=$dir
-scp "${opts[@]}" "$archive" install.sh "$host:$stage/"
-ssh "${opts[@]}" -t "$host" "cd ~/$stage && bash install.sh $digest $reboot $splash"
+scp "${opts[@]}" "$transfer" install.sh "$host:$stage/"
+ssh "${opts[@]}" -t "$host" "cd ~/$stage && bash install.sh $digest $reboot $splash $operation"

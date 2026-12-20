@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Exercise the actual extlinux transaction in a disposable tree. No live commands.
+# Exercise the boot transactions in disposable trees. No live commands.
 set -euo pipefail
 umask 077
-script=$(cd "$(dirname "$0")/../../packaging/desktop/pinephone" && pwd)/erm-phone-boot
+here=$(cd "$(dirname "$0")" && pwd -P)
+script=$here/../../packaging/desktop/pinephone/erm-phone-boot
 lab=$(mktemp -d /tmp/erm-splash-test.XXXXXXXX)
 trap 'rm -rf "$lab"' EXIT
 export FIXTURE=$lab/root BIN=$lab/bin
@@ -12,7 +13,7 @@ sed -e 's|^root=$|root=$FIXTURE|' -e 's|^export PATH=.*|export PATH=$BIN LC_ALL=
     -e 's/\$EUID == 0/1 == 1/' "$script" > "$lab/boot"
 grep -Fxq 'root=$FIXTURE' "$lab/boot"
 grep -Fxq 'export PATH=$BIN LC_ALL=C' "$lab/boot"
-for tool in awk cat cmp cp chmod diff flock grep mkdir mktemp mv rm stat; do
+for tool in awk cat cmp cp chmod diff flock grep mkdir mktemp mv rm stat sync; do
     ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
 cat > "$BIN/mkinitcpio" <<'MOCK'
@@ -112,3 +113,4 @@ reject enable
 rm "$menu"
 reject enable
 echo 'ok - systemd hooks, single label, dynamic hook rejection and unsupported loaders'
+bash "$here/pinephone-pro.sh"

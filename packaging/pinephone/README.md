@@ -58,7 +58,15 @@ Volume up and down adjust the signed-in user's default audio output in 5% steps 
 
 ### ERM boot screen
 
-For a supported extlinux phone, save your work, keep a recovery login or bootable microSD available and run the following on the build host.
+Save your work and keep a bootable recovery microSD available. If ERM DM, its artwork and Plymouth are already installed, run this from a trusted checkout on the build host. This also works with build 71's older extlinux-only helper.
+
+```sh
+packaging/pinephone/deploy.sh --splash-only steven@pinephone
+```
+
+This sends the current checkout's helper and verifies its SHA-256 before running a private, temporary copy with sudo. It checks that ERM is selected, configures the splash and schedules a reboot. It leaves the package manager, wallet and installed helper alone. Add `--no-reboot` to inspect the results first. Use `--dry-run` to check the local helper without connecting. These commands need no archive or Docker build.
+
+To install both packages and set up the splash in one deployment, use a new build containing the updated helper.
 
 ```sh
 packaging/pinephone/deploy.sh --boot-splash steven@pinephone
@@ -66,11 +74,20 @@ packaging/pinephone/deploy.sh --boot-splash steven@pinephone
 
 This optional switch installs Plymouth if missing, checks the layout and enables the splash before scheduling the reboot. Add `--no-reboot` to inspect the result first. An error stops the scheduled reboot. Normal deployments leave boot files alone, including an already enabled splash.
 
-For manual setup on the phone with Plymouth installed, run `sudo erm-phone-boot check` then `sudo erm-phone-boot enable`. The helper expects `/boot/extlinux/extlinux.conf`, one identifiable default Linux entry, a matching mkinitcpio default image preset and a literal HOOKS array. It stages and inspects a fresh default initramfs, preserves fallback entries and saves the original configuration under `/var/lib/erm-phone-boot/active/original`. It does not flash the bootloader or edit `boot.scr`.
+For manual setup with the updated package installed, run `sudo erm-phone-boot check` then `sudo erm-phone-boot enable`. Both layouts require a matching mkinitcpio default image preset and a literal HOOKS array. The helper checks a freshly staged default initramfs for the ERM theme before publishing it.
+
+* **Manjaro PinePhone Pro** uses the existing mounted `/boot` with `Image`, `boot.txt`, `boot.scr` and `initramfs-linux.img`. The helper verifies the script checksum and exact match with its source, then uses `mkimage` to repack a staged script with the original ARM or ARM64 header. It replaces the stock Manjaro `bootsplash.bootfile` token with `splash plymouth.ignore-serial-consoles`. Serial diagnostics remain enabled. GPIO commands, partition IDs, kernel loading and fallback boot commands stay intact. The helper supplies `boot.bmp` if missing and writes the verified `boot.scr` last. It never flashes firmware or creates an extlinux directory.
+* **Extlinux** uses one identifiable default Linux entry in `/boot/extlinux/extlinux.conf`. The helper installs the menu background and preserves the fallback entries. It refuses an ambiguous boot partition with both loaders.
 
 The 720×1440 U-Boot background, Plymouth and greeter share the same ERM artwork. The first greeter requests framebuffer preservation and fades in the chooser over 240 ms. Actual continuity depends on bootloader video and BMP support, kernel mode setting and the Xorg driver. A loader that skips drawing the menu may first show ERM in Plymouth. The login screen still works without a splash.
 
-Run `sudo erm-phone-boot restore` to revert the splash separately from `sudo erm-dm restore --yes`. Restore before removing Plymouth or ERM. If a tracked file has changed, the helper stops so you can reconcile it with the saved copy. Keep your working boot media until you have checked a full cold boot.
+To undo the splash from the build host, run the following before removing Plymouth or ERM. This restores the previous boot settings and leaves the phone running.
+
+```sh
+packaging/pinephone/deploy.sh --restore-splash steven@pinephone
+```
+
+With the updated package, `sudo erm-phone-boot restore` also works directly on the phone. Build 71 needs the host command for PinePhone Pro. Restoration uses the current kernel preset and the saved boot files under `/var/lib/erm-phone-boot/active/original`. The separate `pre-enable-initramfs.img` is for offline recovery with the matching original kernel only. Conflicting local edits stop automatic restore. Changing the login manager separately uses `sudo erm-dm restore --yes`.
 
 ## Install on the phone manually
 
@@ -291,6 +308,7 @@ bash packaging/pinephone/test-cached-runner.sh
 bash packaging/pinephone/test-deploy.sh
 bash apps/erm/test/phone_power/run.sh
 bash apps/erm/test/phone_power_ui/run.sh
+# Install mkimage on the build host to include the real PinePhone Pro script tests.
 bash apps/erm/test/phone_boot_splash/run.sh
 bash apps/erm/test/phone_dm_boot/run.sh
 # Requires xvfb-run, libXtst, X11 and XCB DPMS and screen saver headers.

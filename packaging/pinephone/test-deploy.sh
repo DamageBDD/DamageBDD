@@ -9,6 +9,12 @@ unset PHONE EXPECTED SELECTED FAULT ARCH
 mkdir -p "$HOME" "$w/bin" "$w/repo/packaging/pinephone"
 cd "$w/repo"
 cp "$kit"/{deploy,manifest}.sh packaging/pinephone/
+mkdir -p apps/erm/packaging/desktop/pinephone
+cat > apps/erm/packaging/desktop/pinephone/erm-phone-boot <<'BOOT'
+#!/bin/bash
+echo "helper $1" >> "$TRACE"
+[[ ${FAULT:-} != "boot-$1" ]]
+BOOT
 archive=damage-pinephone-aarch64.tar
 fixture() (
     mkdir -p "$1"
@@ -50,9 +56,31 @@ case $cmd in
         done
         if [[ ${FAULT:-} == transfer ]]; then
             echo bad >> "$HOME/$dest/damage-pinephone-aarch64.tar"
+        elif [[ ${FAULT:-} == helper-transfer ]]; then
+            echo bad >> "$HOME/$dest/erm-phone-boot"
         fi ;;
     uname) echo "${ARCH:-aarch64}" ;;
-    sudo) exec "${0%/*}/${1##*/}" "${@:2}" ;;
+    sudo)
+        # All simulated root operations stay inside the disposable home.
+        virtual=/run/erm-phone-boot.abcdefghij
+        case $1 in
+            test)
+                [[ $2 == -s && ${FAULT:-} != "$3" ]] || exit 1
+                if [[ ${PRO:-} == 1 && $3 == /boot/extlinux/extlinux.conf ]]; then exit 1; fi ;;
+            mktemp)
+                [[ $* == 'mktemp /run/erm-phone-boot.XXXXXXXXXX' ]]
+                echo "$virtual" ;;
+            install)
+                [[ $4 == "$virtual" ]]
+                cp "$3" "$HOME/mock-helper"
+                if [[ ${FAULT:-} == helper-copy ]]; then echo bad >> "$HOME/mock-helper"; fi ;;
+            sha256sum) [[ $2 == "$virtual" ]]; sha256sum "$HOME/mock-helper" ;;
+            /usr/bin/bash)
+                [[ $2 == -p && $3 == "$virtual" ]]
+                exec bash -p "$HOME/mock-helper" "$4" ;;
+            rm) [[ $* == "rm -f -- $virtual" ]]; rm -f "$HOME/mock-helper" ;;
+            *) exec "${0%/*}/${1##*/}" "${@:2}" ;;
+        esac ;;
     pacman)
         if [[ $* == '-S --needed --noconfirm plymouth' ]]; then exit 0; fi
         [[ $* == *damage-pinephone-node.pkg.tar.zst* && $* == *erm-pinephone-dm.pkg.tar.zst* ]]
@@ -67,7 +95,7 @@ case $cmd in
 esac
 MOCK
 chmod 700 "$w/bin/mock"
-for tool in ssh scp uname sudo pacman erm-dm erm-phone-boot systemctl systemd-run mkinitcpio; do ln -s mock "$w/bin/$tool"; done
+for tool in ssh scp uname sudo pacman erm-dm erm-phone-boot systemctl systemd-run mkinitcpio mkimage; do ln -s mock "$w/bin/$tool"; done
 for tool in bash cat cp dirname grep mktemp realpath rm sed sha256sum tar zstd; do
     ln -s "$(command -v "$tool")" "$w/bin/$tool"
 done
@@ -77,7 +105,7 @@ attempt() {
     : > "$TRACE"
     PATH="$w/bin" bash packaging/pinephone/deploy.sh "$@" > "$w/log" 2>&1 || rc=failed
     if [[ $rc != "$expected" ]]; then cat "$w/log" "$TRACE" >&2; exit 1; fi
-    if compgen -G "$HOME/.damage-pinephone.*" >/dev/null; then
+    if [[ -e $HOME/mock-helper ]] || compgen -G "$HOME/.damage-pinephone.*" >/dev/null; then
         echo 'Remote staging directory left behind' >&2; exit 1
     fi
     if [[ $rc == failed ]] && grep -Eq '^(systemd-run|systemctl) .*reboot' "$TRACE"; then
@@ -92,6 +120,7 @@ attempt failed '-oProxyCommand=bad'
 attempt ok steven@pinephone
 grep -q '^scp .*steven@pinephone:' "$TRACE"
 grep -q '^ssh .* -t steven@pinephone ' "$TRACE"
+grep -q '^ssh .*ForwardX11=no' "$TRACE"
 grep -q '^systemctl enable damage.service' "$TRACE"
 grep -q '^erm-dm enable --yes' "$TRACE"
 grep -q '^systemd-run .*reboot' "$TRACE"
@@ -104,6 +133,12 @@ grep -q '^systemd-run .*reboot' "$TRACE"
 FAULT=boot-check attempt failed --boot-splash
 if grep -q '^erm-phone-boot enable' "$TRACE"; then exit 1; fi
 FAULT=boot-enable attempt failed --boot-splash
+PRO=1 attempt ok --boot-splash --no-reboot
+grep -q '^sudo test -s /boot/boot.scr' "$TRACE"
+for path in /etc/mkinitcpio.conf /boot/boot.txt /boot/boot.scr; do
+    PRO=1 FAULT=$path attempt failed --boot-splash
+    if grep -q '^pacman ' "$TRACE"; then exit 1; fi
+done
 echo 'ok - splash is optional and any setup failure blocks reboot'
 EXPECTED=aaaaaaaaaaaa attempt ok --no-reboot --archive "$old/$archive"
 grep -q '^pacman ' "$TRACE"
@@ -136,3 +171,24 @@ rm _build/pinephone/phone-tar.sha256
 attempt failed
 [[ ! -s $TRACE ]]
 echo 'ok - native build selection, default SSH destination and required checksum file'
+attempt ok --splash-only --dry-run
+[[ ! -s $TRACE ]]
+attempt failed --splash-only --archive "$old/$archive"
+attempt failed --splash-only --boot-splash
+PRO=1 attempt ok --splash-only steven@pinephone
+grep -q '^helper check' "$TRACE"
+grep -q '^helper enable' "$TRACE"
+grep -q '^systemd-run .*reboot' "$TRACE"
+if grep -Eq '^pacman |^erm-dm enable|^scp .*damage-pinephone-aarch64.tar' "$TRACE"; then exit 1; fi
+PRO=1 attempt ok --splash-only --no-reboot
+if grep -q '^systemd-run ' "$TRACE"; then exit 1; fi
+for fault in helper-transfer helper-copy check boot-check boot-enable; do
+    PRO=1 FAULT=$fault attempt failed --splash-only
+    if grep -q '^pacman ' "$TRACE"; then exit 1; fi
+done
+SELECTED=no attempt failed --splash-only
+if grep -q '^helper ' "$TRACE"; then exit 1; fi
+SELECTED=no attempt ok --restore-splash
+grep -q '^helper restore' "$TRACE"
+if grep -Eq '^pacman |^erm-dm |^systemd-run ' "$TRACE"; then exit 1; fi
+echo 'ok - verified standalone splash enable, rollback and no reboot after errors'

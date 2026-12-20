@@ -45,8 +45,10 @@ to open the menu. Screen off does not lock or suspend the device.
 Use **Power & screen** on the desktop to change both actions, hold time
 or the 15-second screen timeout. Logout and shutdown require confirmation.
 
-The optional ERM splash uses extlinux, mkinitcpio and Plymouth. With
-Plymouth installed, run `sudo erm-phone-boot check` and then
+The optional ERM splash supports extlinux and the stock Manjaro PinePhone
+Pro `boot.txt` and `boot.scr` pair. The latter requires `mkimage` and
+a separately mounted boot partition. With mkinitcpio and Plymouth
+installed, run `sudo erm-phone-boot check` and then
 `sudo erm-phone-boot enable`. The first login fades from the boot artwork.
 Run `sudo erm-phone-boot restore` before uninstalling. See the
 [phone deployment guide](../../../../../packaging/pinephone/README.md)
