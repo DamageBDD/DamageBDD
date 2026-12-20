@@ -8,11 +8,16 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
 source_dir=$(git rev-parse --show-toplevel)
 cd "$source_dir"
 case ${1:-build} in
-    check-source|build|check) action=${1:-build} ;;
-    *) fail 'Usage: bash packaging/pinephone/build.sh [check-source|check|build]' ;;
+    check-source|build|check|smoke) action=${1:-build} ;;
+    *) fail 'Usage: bash packaging/pinephone/build.sh [check-source|check|build|smoke]' ;;
 esac
 source_check() {
     local file
+    for file in setup/damage_phone_setup.erl ui/erm_phone_dashboard.erl bridge/damage_phone_dashboard.erl; do
+        [[ -s "$kit/$file" ]] || fail "Missing PinePhone source: $file"
+    done
+    grep -Fq -- '-s damage_phone_setup main -extra' "$kit/node/damage-phone-setup" ||
+        fail 'The phone launcher must start the bundled OTP enrollment module.'
     for file in apps/damage/src/secrets.erl apps/damage/priv/templates/ui/dashboard/node_unlock_modal.mustache \
         rebar.config rebar.lock apps/damage/src/damage.app.src apps/ecai/src/ecai.app.src apps/erm/src/erm.app.src \
         apps/erm/packaging/userspace/rebar3.sh apps/erm/c_src/gtknode4/Makefile \
@@ -41,7 +46,7 @@ export CC=cc CXX=c++
 unset LDFLAGS CPPFLAGS
 if [[ -n ${ERM_BUILD_OTP_ROOT:-} ]]; then PATH=$ERM_BUILD_OTP_ROOT/bin:$PATH; fi
 missing=()
-for tool in git make cc c++ pkg-config erl erlc escript tar zstd sha256sum flock makepkg python3 \
+for tool in git make cc c++ pkg-config erl erlc escript tar zstd sha256sum flock makepkg setpriv \
     readelf ldd timeout "${ERM_BUILD_REBAR3:-rebar3}"; do
     command -v "$tool" >/dev/null || missing+=("$tool")
 done
@@ -63,53 +68,96 @@ if [[ $action == check ]]; then
     exit 0
 fi
 out=$(realpath -m "${PHONE_OUT:-$PWD/_build/pinephone}")
-mkdir -p -- "$out"
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/damage-pinephone
 mkdir -p -- "$cache"
 tmp=$(mktemp -d "$cache/build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
 commit=$(git rev-parse --verify HEAD)
+[[ -z $(git status --porcelain --untracked-files=all -- packaging/pinephone) ]] ||
+    fail 'Commit the PinePhone kit before building. Only committed sources can be packaged.'
 [[ -z ${PHONE_COMMIT:-} || $PHONE_COMMIT == "$commit" ]] || fail 'The release checkout changed during the build.'
 git clone -q --no-hardlinks -- "$source_dir" "$tmp/tree"
 cd "$tmp/tree"
 git checkout -q --detach "$commit"
+kit="$PWD/packaging/pinephone"
+echo "Building bundled Erlang enrollment and native GTKGS dashboard from $commit"
 if [[ -f .gitmodules ]]; then git submodule update --init --recursive; fi
 source_check
 version=${PHONE_RELEASE:-0.1.0}
+if [[ -n ${PHONE_CACHE_DIR:-} || $version == auto ]]; then
+    source "$kit/cache.sh"
+fi
+if [[ $version == auto ]]; then
+    version=$(phone_git_version)
+    # A launcher-only commit can advance the Git version between smoke runs.
+    # Only smoke may use the older version, and the full input key still applies.
+    if [[ $action == smoke && -n ${PHONE_CACHE_DIR:-} && -s $PHONE_CACHE_DIR/releases.meta ]]; then
+        read -r _ _ _ _ cached_version < "$PHONE_CACHE_DIR/releases.meta" || cached_version=''
+        version=${cached_version:-$version}
+    fi
+fi
 [[ $version =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,159}$ && $version != latest ]] || fail 'Invalid version.'
 export PHONE_VERSION="$version-g${commit:0:12}"
-for name in damage-pinephone-node.pkg.tar.zst erm-phone-aarch64.run pinephone.json SHA256SUMS.pinephone PINEPHONE.md; do
-    [[ ! -e "$out/$name" && ! -L "$out/$name" ]] || fail "Move the previous $out/$name before building."
-done
-git apply "$kit/phone.patch" "$kit/bridge/bridge.patch"
-install -m 600 "$kit/ui/erm_pinephone.erl" "$kit/bridge/erm_phone_bridge.erl" apps/erm/src/
-install -Dm 600 "$kit/ui/pinephone.layout.config" apps/erm/priv/layouts/pinephone.layout.config
-install -m 600 "$kit/ui/"*.mustache apps/damage/priv/templates/ui/dashboard/
-sed -i 's|Secrets started locked; unlock via /secrets/unlock|Secrets started locked. Use Unlock node in ERM.|' apps/damage/src/secrets.erl
-# Only the clone is cleaned. A tracked host object is just as stale as an
-# untracked one. Do not include optional desktop, accelerator or Node addons.
-rm -rf -- _build apps/damage/priv/inventory/node_modules
-find apps/{erm,ecai,damage}/c_src -type f \( -name '*.o' -o -name '*.d' \) -delete
-rm -f -- apps/erm/priv/{erm_greetd_auth,erm_tty_owner,erm_native_voice,erm_tts_port,erm_phrase_lab,erm_kdeconnect_share,erm_dpms_nif.so} \
-   apps/erm/priv/bin/{gtknode4,erm_voice_notes_audio} apps/ecai/priv/{ecai.so,ecai_gpu.so} \
-   apps/damage/priv/secrets_pqc_oqs_nif.so
-make -B -C apps/erm/c_src/gtknode4 ERL_ROOT="$otp" SHUMATE_LIBS= SHUMATE_CFLAGS= all
-make -B -C apps/erm/c_src/voice_notes all
-cc -O2 -march=armv8-a -fPIC -shared -I"$otp/usr/include" apps/ecai/c_src/ecai_nif.c \
-    -o apps/ecai/priv/ecai.so -lgmp -lcrypto
-cc -O2 -march=armv8-a -fPIC -shared -I"$otp/usr/include" apps/erm/c_src/erm_dpms_nif.c \
-    -o apps/erm/priv/erm_dpms_nif.so -lxcb -lxcb-dpms -lxcb-screensaver
-export REBAR_CONFIG="$kit/build.config.script"
+if [[ $action == build ]]; then
+    mkdir -p -- "$out"
+    for name in damage-pinephone-node.pkg.tar.zst erm-phone-aarch64.run pinephone.json SHA256SUMS.pinephone PINEPHONE.md; do
+        [[ ! -e "$out/$name" && ! -L "$out/$name" ]] || fail "Move the previous $out/$name before building."
+    done
+fi
 
-cc -O2 -march=armv8-a -fPIC -shared -I"$otp/usr/include" $(pkg-config --cflags liboqs) \
-    apps/damage/c_src/secrets_pqc_oqs_nif.c -o apps/damage/priv/secrets_pqc_oqs_nif.so $(pkg-config --libs liboqs)
-for target in damage_phone_node erm_phone; do
-    bash apps/erm/packaging/userspace/rebar3.sh as prod release -n "$target"
-    git diff --exit-code HEAD -- rebar.lock
-done
+compiled_commit=$commit
+if [[ -n ${PHONE_CACHE_DIR:-} ]]; then
+    phone_cache_keys
+fi
+
+compile_releases() {
+    git apply "$kit/phone.patch" "$kit/bridge/bridge.patch"
+    install -m 600 "$kit/ui/"{erm_pinephone,erm_phone_dashboard}.erl \
+        "$kit/bridge/"{erm_phone_bridge,erm_phone_session}.erl apps/erm/src/
+    install -m 600 "$kit/bridge/damage_phone_dashboard.erl" "$kit/setup/damage_phone_setup.erl" apps/damage/src/
+    install -Dm 600 "$kit/ui/pinephone.layout.config" apps/erm/priv/layouts/pinephone.layout.config
+    install -m 600 "$kit/ui/"*.mustache apps/damage/priv/templates/ui/dashboard/
+    sed -i 's|Secrets started locked; unlock via /secrets/unlock|Secrets started locked. Use Unlock node in ERM.|' apps/damage/src/secrets.erl
+    # Only the clone is cleaned. A tracked host object is just as stale as an
+    # untracked one. Do not include optional desktop, accelerator or Node addons.
+    rm -rf -- _build apps/damage/priv/inventory/node_modules
+    find apps/{erm,ecai,damage}/c_src -type f \( -name '*.o' -o -name '*.d' \) -delete
+    rm -f -- apps/erm/priv/{erm_greetd_auth,erm_tty_owner,erm_native_voice,erm_tts_port,erm_phrase_lab,erm_kdeconnect_share,erm_dpms_nif.so} \
+       apps/erm/priv/bin/{gtknode4,erm_voice_notes_audio} apps/ecai/priv/{ecai.so,ecai_gpu.so} \
+       apps/damage/priv/secrets_pqc_oqs_nif.so
+    make -B -C apps/erm/c_src/gtknode4 ERL_ROOT="$otp" SHUMATE_LIBS= SHUMATE_CFLAGS= all
+    make -B -C apps/erm/c_src/voice_notes all
+    cc -O2 -march=armv8-a -fPIC -shared -I"$otp/usr/include" apps/ecai/c_src/ecai_nif.c \
+        -o apps/ecai/priv/ecai.so -lgmp -lcrypto
+    cc -O2 -march=armv8-a -fPIC -shared -I"$otp/usr/include" apps/erm/c_src/erm_dpms_nif.c \
+        -o apps/erm/priv/erm_dpms_nif.so -lxcb -lxcb-dpms -lxcb-screensaver
+    export REBAR_CONFIG="$kit/build.config.script"
+
+    cc -O2 -march=armv8-a -fPIC -shared -I"$otp/usr/include" $(pkg-config --cflags liboqs) \
+        apps/damage/c_src/secrets_pqc_oqs_nif.c -o apps/damage/priv/secrets_pqc_oqs_nif.so $(pkg-config --libs liboqs)
+    # Rebar links default dependencies into prod with absolute paths.
+    # Always let it recreate those links in this checkout.
+    local save_deps=false
+    if [[ -n ${PHONE_CACHE_DIR:-} ]]; then
+        if phone_cache_hit deps "$deps_key"; then
+            phone_cache_unpack deps "$PWD"
+        else
+            echo 'PinePhone dependency cache miss. Building locked dependencies.'
+            save_deps=true
+        fi
+    fi
+    for target in damage_phone_node erm_phone; do
+        bash apps/erm/packaging/userspace/rebar3.sh as prod release -n "$target"
+        git diff --exit-code HEAD -- rebar.lock
+        if [[ $save_deps == true && -d _build/default ]]; then
+            phone_cache_save deps "$deps_key" "$PWD" _build/default
+            save_deps=false
+        fi
+    done
+}
 stage_release() {
-    local release="$PWD/_build/prod/rel/$1" stage=$2 rel link target bad
+    local release="$PWD/_build/prod/rel/$1" stage=$2 rel link target
     local -a parts erts
     mkdir -p -- "$stage"
     # Relx sometimes leaves auxiliary links under bin. Ship only the runtime,
@@ -136,13 +184,23 @@ stage_release() {
     if [[ ! -f $rel/start_clean.boot ]]; then cp "$otp/bin/start_clean.boot" "$rel/start_clean.boot"; fi
     printf 'DamageBDD %s\nTarget PinePhone A64 / AArch64 Linux\nOTP %s\n' "$commit" \
         "$(erl -boot no_dot_erlang -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().')" > "$stage/BUILD"
-    [[ ! -f rebar.lock ]] || sha256sum rebar.lock >> "$stage/BUILD"
+    sha256sum rebar.lock >> "$stage/BUILD"
+    escript "$kit/strip_scripts.escript" clean "$stage"
+}
+
+verify_stage() {
+    local stage=$2 erts vsn extra bad
+    read -r erts vsn extra < "$stage/releases/start_erl.data" || :
+    [[ $erts =~ ^[0-9.]+$ && $vsn == "$version-g${compiled_commit:0:12}" && -z $extra &&
+       $(head -n 1 "$stage/BUILD") == "DamageBDD $compiled_commit" ]] || fail "Unexpected build metadata for $1."
+    grep -Fxq "$(sha256sum rebar.lock)" "$stage/BUILD" || fail "Lockfile mismatch for $1."
     # No external links, developer databases, credentials or wrong-ABI helpers.
     bad=$(find "$stage" \( -type l -o ! \( -type d -o -type f \) -o -name '.erlang.cookie' \
        -o -name '*.dets' -o -name '*.key' -o -name 'erl_crash.dump' -o -name 'damage.config' \
        -o -name '.env' -o -name '*.p12' -o -name '*.pfx' -o -name 'id_rsa' \) -print -quit)
     [[ -z $bad ]] || fail "Unexpected payload entry $bad"
 
+    escript "$kit/strip_scripts.escript" check "$stage"
     escript "$kit/verify.escript" "$stage" "$1" "$kit"
 }
 
@@ -151,11 +209,32 @@ pkg="$tmp/arch"
 payload="$pkg/payload"
 node="$payload/opt/damage-pinephone"
 user="$tmp/erm-phone"
-stage_release damage_phone_node "$node"
-stage_release erm_phone "$user"
+save_releases=false
+if [[ -n ${PHONE_CACHE_DIR:-} ]] && phone_cache_hit releases "$release_key"; then
+    phone_cache_unpack releases "$tmp"
+else
+    [[ $action != smoke ]] || fail 'No compatible cached releases. Run test-cached.sh phone with the same source mode and version.'
+    if [[ -n ${PHONE_CACHE_DIR:-} ]]; then
+        echo 'PinePhone release cache miss. Compiling both releases.'
+        save_releases=true
+    fi
+    compile_releases
+    stage_release damage_phone_node "$node"
+    stage_release erm_phone "$user"
+fi
+verify_stage damage_phone_node "$node"
+verify_stage erm_phone "$user"
+if [[ $save_releases == true ]]; then
+    # Checkpoint before installing launchers or running any smoke tests.
+    phone_cache_save releases "$release_key" "$tmp" arch/payload/opt/damage-pinephone erm-phone
+fi
+echo "Testing compiled revision $compiled_commit with launchers from $commit."
 install -m 755 "$kit/node/run-node" "$node/"
 install -Dm 755 "$kit/node/damage-phone-setup" "$payload/usr/bin/damage-phone-setup"
-install -Dm 644 "$kit/node/damage-pinephone-node.service" "$payload/usr/lib/systemd/system/damage-pinephone-node.service"
+units="$payload/usr/lib/systemd/system"
+install -Dm 644 "$kit/node/damage-pinephone-node.service" "$units/damage.service"
+# Keep old enablement links and service commands pointing at the one node.
+ln -s damage.service "$units/damage-pinephone-node.service"
 install -Dm 644 "$kit/node/damage-pinephone.conf" "$payload/usr/lib/sysusers.d/damage-pinephone.conf"
 install -Dm 644 "$kit/config/sys.config" "$payload/etc/damage-pinephone/sys.config"
 for app in damage cowboy_swagger; do
@@ -173,38 +252,15 @@ install -m 700 "$kit/session"/{erm-phone,install.sh} "$user/"
 install -m 600 "$kit/session"/{erm-phone.desktop,erm-phone.service,sys.config.template} "$user/"
 install -m 600 apps/erm/priv/icons/erm.png "$user/erm.png"
 install -m 600 "$kit/README.md" "$user/"
-python3 -IB "$kit/node/test_setup.py"
-timeout -k 10s 90s escript "$kit/bridge/smoke.escript" "$node" | tee "$tmp/bridge.log"
+bash "$kit/node/test_setup.sh" "$node" "$payload/usr/bin/damage-phone-setup"
+timeout -k 10s 90s escript "$kit/bridge/smoke.escript" "$node" "$user" | tee "$tmp/bridge.log"
 grep -Fq 'Phone bridge, role, setup, unlock and HTTP denial tests passed.' "$tmp/bridge.log" ||
     fail 'Bridge checks did not exercise the owner.'
 rt=$(mktemp -d /tmp/pp.XXXXXXXX)
 trap 'rm -rf -- "$rt" "$tmp"' EXIT
 # Short paths and no access to the builder's account settings, node or display.
 mkdir "$rt"/{state,home,ipc,socket}
-python3 -I - "$kit/config/sys.config" "$node" "$rt" <<'PY'
-from pathlib import Path
-import json, os, pwd, sys
-config, root, scratch = sys.argv[1:]
-text = Path(config).read_text()
-for original, replacement in [
-    ('/opt/damage-pinephone', json.dumps(root, ensure_ascii=False)[1:-1]),
-    ('/var/lib/damage-pinephone', scratch+'/state'),
-    ('/run/damage-erm/bridge.sock', scratch+'/socket/test.sock'),
-    ('{port, 4888}', '{port, 0}'), ('{port, 9003}', '{port, 0}'),
-    ('{run_user, "damage"}', '{run_user, '+json.dumps(pwd.getpwuid(os.getuid()).pw_name)+'}')
-]:
-    if original not in text:
-        raise SystemExit('Phone smoke profile changed: '+original)
-    text = text.replace(original, replacement)
-Path(scratch, 'sys.config').write_text(text)
-# Use the same public Base58Check test vector as the enrollment tests,
-# only in the disposable smoke directory. No private identity is created.
-uid = os.getuid()
-account = 'ak_16qJFWMMHFy3xDdLmvUeyc2S6FrWRhJP51HsvDYdz9d1FsYG'
-Path(scratch, 'owner.config').write_text(
-    '[{damage,[{phone_owner,{%d,%s}},{node_admins,[<<"%s">>]}]}].\n'
-    % (uid, json.dumps(pwd.getpwuid(uid).pw_name), account))
-PY
+escript "$kit/verify_sources.escript" smoke "$kit/config/sys.config" "$node" "$rt"
 (
     cd "$rt/home"
     env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$rt/state" \
@@ -215,6 +271,10 @@ PY
     "${shell_env[@]}" timeout -k 10s 120s "$user/erm-phone" smoke | tee "$rt/erm.log"
     grep -Fxq 'ERM boot smoke passed.' "$rt/erm.log"
 )
+if [[ $action == smoke ]]; then
+    echo 'Cached PinePhone smoke tests passed. No package created.'
+    exit 0
+fi
 # The payload directory belongs to this temporary makepkg working tree.
 sed "s/@PKGVER@/${PHONE_VERSION//-/.}/" "$kit/node/PKGBUILD" > "$pkg/PKGBUILD"
 dist="$tmp/dist"
@@ -229,16 +289,31 @@ mkdir "$dist"
     grep -Fxq 'pkgname = damage-pinephone-node' "$tmp/info"
     grep -Fxq 'arch = aarch64' "$tmp/info"
     tar -tf "${files[0]}" > "$tmp/entries"
-    for path in usr/bin/damage-phone-setup usr/lib/systemd/system/damage-pinephone-node.service \
+    for path in usr/bin/damage-phone-setup usr/lib/systemd/system/damage.service \
+        usr/lib/systemd/system/damage-pinephone-node.service \
         etc/damage-pinephone/sys.config opt/damage-pinephone/run-node; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in package"
     done
+    tar -xOf "${files[0]}" usr/bin/damage-phone-setup | cmp - "$kit/node/damage-phone-setup" ||
+        fail 'Stale damage-phone-setup in the final package.'
+    for mod in damage_phone_setup damage_phone_dashboard; do
+        entry=$(grep -Ex "opt/damage-pinephone/lib/damage-[^/]+/ebin/$mod[.]beam" "$tmp/entries") ||
+            fail "Missing $mod in the final package."
+        tar -xOf "${files[0]}" "$entry" | cmp - "$payload/$entry" || fail "Mismatched $mod in the final package."
+    done
+    mkdir "$tmp/units"
+    tar -C "$tmp/units" -xf "${files[0]}" usr/lib/systemd/system/{damage,damage-pinephone-node}.service
+    installed="$tmp/units/usr/lib/systemd/system"
+    cmp "$kit/node/damage-pinephone-node.service" "$installed/damage.service"
+    [[ $(readlink "$installed/damage-pinephone-node.service") == damage.service ]] ||
+        fail 'The old node unit must be an alias of damage.service.'
     if grep -Eq '(^|/)(owner.config|\.erlang.cookie|damage.key)$' "$tmp/entries"; then fail 'Unexpected credentials'; fi
     install -m 644 "${files[0]}" "$dist/damage-pinephone-node.pkg.tar.zst"
 )
 bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
 install -m 644 "$kit/README.md" "$dist/PINEPHONE.md"
 bash "$kit/manifest.sh" "$dist" "$commit" "$version"
+escript "$kit/verify_sources.escript" manifest "$dist" "$commit"
 # Keep the one-file transfer archive outside the NFT directory. The installer
 # and native package already contain compressed payloads.
 chmod 0644 "$dist"/*

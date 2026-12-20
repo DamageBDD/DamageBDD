@@ -2,8 +2,7 @@
 %%% @doc
 %%% A GS-style object abstraction backed by the gtknode4 protocol.
 %%%
-%%% The public shape follows the useful parts of the retired GS API and the
-%%% supplied wxgs module:
+%%% The public API follows the object model of Erlang GS.
 %%%   * hierarchical logical objects
 %%%   * owner-local names
 %%%   * create/config/read/destroy and create_tree

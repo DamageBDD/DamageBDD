@@ -51,13 +51,3 @@ tell(Level, Format, Args) ->
     Out = io_lib:format(Format, Args),
     Message = unicode:characters_to_list([Out, "\n"]),
     io:put_chars(Message).
-
-
-%-spec show(Parent, Format, Args) -> ok
-%    when Parent :: wx:frame(),
-%         Format :: string(),
-%         Args   :: [term()].
-%
-% TODO: Convenience log + info/error modal for WX
-%
-%show(Parent, Format, Args) ->

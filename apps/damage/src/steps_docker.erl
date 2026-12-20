@@ -17,6 +17,7 @@
 -include_lib("eunit/include/eunit.hrl").
 -export([ipfs_add_path_and_get_hash/2, pick_ipfs_root_hash/2]).
 -export([with_run_script/3, run_args/5, docker_error_hint/1]).
+-export([record_build/3, pinephone_image/1]).
 -endif.
 
 %% erlfmt:ignore-begin
@@ -52,6 +53,10 @@
     ["I run docker image tagged", Tag]).
 -define(RUN_DOCKER_IMAGE_TAGGED_AS_USER,
     ["I run docker image tagged", Tag, "as user", RunUser]).
+-define(RUN_DOCKER_PINEPHONE,
+    ["I run docker image tagged", Tag, "with PinePhone build cache"]).
+-define(PINEPHONE_TAG, <<"damagebdd/manjaro-arm-builder:aarch64-v5">>).
+-define(PINEPHONE_CID, <<"QmWSJ2Msh2GyNz8Yrh22fKTJHv4cHurzGL5zNRT7WJQowa">>).
 -define(DOCKER_LOOP_TIMEOUT, infinity).
 %% erlfmt:ignore-end
 
@@ -152,7 +157,7 @@ step(Config, Context, <<"Then">>, _N, ?THEN_NO_UNUSED_OLDER_THAN, _Raw) ->
 %% ---------------------------------------------------------------------------
 step(Config, Context, <<"When">>, _N, ?WHEN_BUILD_IMAGE_FROM_INLINE_DOCKERFILE, Raw) ->
     steps_utils:ensure_admin(Context),
-    build_image_from_inline_dockerfile(Config, Image, Raw, Context);
+    build_image_from_inline_dockerfile(Config, Image, Raw, maps:remove(docker_pinephone_cid, Context));
 step(Config, Context, <<"When">>, _N, ?WHEN_BUILD_IMAGE_FROM_DOCKERFILE, _Raw) ->
     build_image_from_dockerfile(Config, Src, Tag, <<>>, undefined, Context);
 step(Config, Context, <<"When">>, _N, ?WHEN_BUILD_IMAGE_FROM_DOCKERFILE_PARAMS, _Raw) ->
@@ -170,12 +175,44 @@ step(Config, Context, Kw, _N, ?THEN_STORE_FILE_FROM_CONTAINER, _Raw) when
 step(Config, Context, <<"Then">>, _N, ?RUN_DOCKER_IMAGE_TAGGED, ScriptBin) ->
     run_docker_tagged(Config, Tag, <<"damage">>, ScriptBin, Context);
 step(Config, Context, <<"Then">>, _N, ?RUN_DOCKER_IMAGE_TAGGED_AS_USER, ScriptBin) ->
-    run_docker_tagged(Config, Tag, RunUser, ScriptBin, Context).
+    run_docker_tagged(Config, Tag, RunUser, ScriptBin, Context);
+step(Config, Context, <<"Then">>, _N, ?RUN_DOCKER_PINEPHONE, ScriptBin) ->
+    steps_utils:ensure_admin(Context),
+    run_pinephone(Config, to_binary(Tag), ScriptBin, Context).
+
+%% Scope the persistent volume to the pinned builder. No feature-supplied
+%% mount, path, user or environment options are accepted.
+run_pinephone(_, _, _, #{fail := _} = Failed) ->
+    Failed;
+run_pinephone(Config, ?PINEPHONE_TAG, Script, #{
+    docker_image_tag := ?PINEPHONE_TAG, docker_pinephone_cid := ?PINEPHONE_CID
+} = Context) ->
+    Inspect = ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}} {{.Id}}", ?PINEPHONE_TAG],
+    case pinephone_image(run_docker(Config, Inspect, Context)) of
+        {ok, ImageId} ->
+            run_docker_script(Config, {pinephone, ImageId}, <<"damage">>, Script, Context);
+        #{fail := _} = Failed ->
+            Failed
+    end;
+run_pinephone(_, _, _, Context) ->
+    Context#{fail => <<"Build the pinned Manjaro ARM v5 image before using the PinePhone cache.">>}.
+
+pinephone_image(#{fail := _} = Failed) ->
+    Failed;
+pinephone_image(Context) ->
+    Pattern = <<"\\Alinux/arm64 (sha256:[0-9a-f]{64})\\r?\\n?\\z">>,
+    case re:run(cmd_stdout(Context), Pattern, [{capture, [1], binary}]) of
+        {match, [Id]} -> {ok, Id};
+        nomatch -> Context#{fail => <<"Expected one linux/arm64 builder with a SHA-256 image ID.">>}
+    end.
 
 run_docker_tagged(Config, Tag0, RunUser0, ScriptBin0, Ctx0) ->
     steps_utils:ensure_admin(Ctx0),
     Tag = require_docker_ref(Tag0),
     RunUser = require_container_user(RunUser0),
+    run_docker_script(Config, Tag, RunUser, ScriptBin0, Ctx0).
+
+run_docker_script(Config, Tag, RunUser, ScriptBin0, Ctx0) ->
     ScriptBin = to_binary(ScriptBin0),
 
     WorkDir = filename:absname(docker_workdir(Config)),
@@ -201,6 +238,14 @@ run_docker_tagged(Config, Tag0, RunUser0, ScriptBin0, Ctx0) ->
         docker_container => ContainerName
     }).
 
+run_args(OutDir, ScriptPath, ContainerName, <<"damage">>, {pinephone, <<"sha256:", Hex/binary>> = Id}) ->
+    %% Use the inspected ID for both the volume and the run, even if the
+    %% mutable tag changes between the two commands. Retain the container for cp.
+    ["run" | Rest] = run_args(OutDir, ScriptPath, ContainerName, <<"damage">>, Id),
+    Mount = "type=volume,src=damage-pinephone-develop-" ++ binary_to_list(Hex) ++
+        ",dst=/home/damage/.cache",
+    ["run", "--pull=never", "--platform", "linux/arm64", "--mount", Mount,
+        "-e", "PHONE_CACHE_IMAGE=" ++ binary_to_list(Id) | Rest];
 run_args(OutDir, ScriptPath, ContainerName, RunUser, Tag) ->
     OutMount = OutDir ++ ":/out/",
     ScriptMount = ScriptPath ++ ":/tmp/damagebdd-script.sh:ro",
@@ -326,7 +371,7 @@ build_image_from_dockerfile(Config, Src, Tag, Params, ContextRel0, Ctx0) ->
     end.
 
 build_image_from_dockerfile_bin(
-    Config, _Src, Tag0, Params0, ContextRel0, WorkDir0, DockerfileBin, Ctx0
+    Config, Src, Tag0, Params0, ContextRel0, WorkDir0, DockerfileBin, Ctx0
 ) ->
     Tag = require_docker_ref(Tag0),
     WorkDir = filename:absname(WorkDir0),
@@ -366,7 +411,7 @@ build_image_from_dockerfile_bin(
                                     ParamArgs ++
                                     [ContextDir],
                             Ctx1 = run_docker(Config, Args, Ctx0),
-                            maps:put(docker_image_tag, Tag, Ctx1);
+                            record_build(to_binary(Src), Tag, Ctx1);
                         {error, Reason} ->
                             maps:put(
                                 fail,
@@ -380,6 +425,11 @@ build_image_from_dockerfile_bin(
                     end
             end
     end.
+
+record_build(?PINEPHONE_CID, ?PINEPHONE_TAG, Ctx) when not is_map_key(fail, Ctx) ->
+    Ctx#{docker_image_tag => ?PINEPHONE_TAG, docker_pinephone_cid => ?PINEPHONE_CID};
+record_build(_, Tag, Ctx) ->
+    maps:remove(docker_pinephone_cid, Ctx#{docker_image_tag => Tag}).
 
 require_docker_ref(Ref0) ->
     Ref = to_binary(Ref0),

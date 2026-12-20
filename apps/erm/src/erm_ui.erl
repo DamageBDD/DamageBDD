@@ -1,6 +1,6 @@
+%% Small themed GTKGS controls. The owner receives button clicks with the
+%% supplied ID in the data field of the normal GTKGS event.
 -module(erm_ui).
-
--include_lib("wx/include/wx.hrl").
 
 -export([
     theme/0,
@@ -29,117 +29,94 @@ set_theme(Name) ->
     erm_theme:set_current(Name).
 
 apply_root(Window) ->
-    T = theme(),
-    wxWindow:setBackgroundColour(Window, erm_theme:color(bg, T)),
-    ok.
+    ok = ensure_style(),
+    gtkgs:config(Window, {class, "erm-ui-root"}).
 
 panel(Parent, Kind) ->
-    Style =
-        case Kind of
-            root -> ?wxBORDER_NONE;
-            top -> ?wxBORDER_NONE;
-            bottom -> ?wxBORDER_SIMPLE;
-            _ -> ?wxBORDER_SIMPLE
-        end,
-    P = wxPanel:new(Parent, [{style, Style}]),
-    paint_panel(P, Kind),
-    P.
+    Class = case Kind of
+        root -> "erm-ui-root";
+        card -> "erm-ui-card";
+        card_alt -> "erm-ui-card-alt";
+        _ -> "erm-ui-panel"
+    end,
+    create(frame, Parent, [{orient, vertical}, {hexpand, true}, {class, Class}]).
 
-card(Parent) ->
-    P = wxPanel:new(Parent, [{style, ?wxBORDER_SIMPLE}]),
-    paint_panel(P, card),
-    P.
+card(Parent) -> panel(Parent, card).
+card_alt(Parent) -> panel(Parent, card_alt).
 
-card_alt(Parent) ->
-    P = wxPanel:new(Parent, [{style, ?wxBORDER_SIMPLE}]),
-    paint_panel(P, card_alt),
-    P.
+title(Parent, Text) -> label(Parent, Text, "erm-ui-title").
+section(Parent, Text) -> label(Parent, Text, "erm-ui-section").
+body_text(Parent, Text) -> label(Parent, Text, "erm-ui-body").
+small_text(Parent, Text) -> label(Parent, Text, "erm-ui-small").
+status_text(Parent, Text) -> label(Parent, Text, "erm-ui-status").
 
-paint_panel(P, Kind) ->
-    T = theme(),
-    ColourKey =
-        case Kind of
-            root -> bg;
-            top -> surface;
-            bottom -> surface;
-            card -> card;
-            card_alt -> card_alt;
-            _ -> surface
-        end,
-    wxWindow:setBackgroundColour(P, erm_theme:color(ColourKey, T)),
-    ok.
-
-title(Parent, Text) ->
-    static(Parent, Text, title, text).
-
-section(Parent, Text) ->
-    static(Parent, Text, section, accent).
-
-body_text(Parent, Text) ->
-    W = static(Parent, Text, body, text),
-    wxStaticText:wrap(W, 420),
-    W.
-
-small_text(Parent, Text) ->
-    W = static(Parent, Text, small, muted),
-    wxStaticText:wrap(W, 420),
-    W.
-
-status_text(Parent, Text) ->
-    W = static(Parent, Text, small, accent),
-    wxStaticText:wrap(W, 420),
-    W.
-
-static(Parent, Text0, FontKey, ColourKey) ->
-    T = theme(),
-    Text = to_list(Text0),
-    W = wxStaticText:new(Parent, ?wxID_ANY, Text),
-    wxWindow:setForegroundColour(W, erm_theme:color(ColourKey, T)),
-    wxWindow:setFont(W, erm_theme:font(FontKey, T)),
-    W.
+label(Parent, Text, Class) ->
+    create(label, Parent, [{label, Text}, {class, Class}, {align, fill},
+                           {wrap, true}, {max_width_chars, 56}]).
 
 button(Parent, Id, Label) ->
-    B = wxButton:new(Parent, Id, [{label, to_list(Label)}]),
-    paint_button(B, false),
-    B.
+    button(Parent, Id, Label, []).
 
 touch_button(Parent, Id, Label) ->
-    B = button(Parent, Id, Label),
-    wxWindow:setMinSize(B, {-1, 42}),
-    B.
+    button(Parent, Id, Label, [{min_height, 44}]).
 
-paint_button(B, Active) ->
-    T = theme(),
-    Bg =
-        case Active of
-            true -> button_active;
-            false -> button
-        end,
-    wxWindow:setBackgroundColour(B, erm_theme:color(Bg, T)),
-    wxWindow:setForegroundColour(B, erm_theme:color(text, T)),
-    wxWindow:setFont(B, erm_theme:font(button, T)),
-    ok.
+button(Parent, Id, Label, Options) ->
+    create(button, Parent, [{class, "erm-ui-button"}, {data, Id}, {label, Label} | Options]).
 
-add(Sizer, Window, Border) ->
-    wxSizer:add(Sizer, Window, [
-        {flag, ?wxLEFT bor ?wxRIGHT bor ?wxTOP},
-        {border, Border}
-    ]).
+paint_button(Button, true) ->
+    gtkgs:config(Button, {class, "erm-ui-active"});
+paint_button(Button, false) ->
+    gtkgs:config(Button, {remove_class, "erm-ui-active"}).
 
-add_expand(Sizer, Window, Border) ->
-    wxSizer:add(Sizer, Window, [
-        {flag, ?wxEXPAND bor ?wxLEFT bor ?wxRIGHT bor ?wxTOP},
-        {border, Border}
-    ]).
+%% GTKGS attaches each widget at creation. Apply layout to that child only.
+add(Parent, Widget, Border) ->
+    layout(Parent, Widget, Border, false).
 
-spacer(Sizer, Px) ->
-    wxSizer:addSpacer(Sizer, Px).
+add_expand(Parent, Widget, Border) ->
+    layout(Parent, Widget, Border, true).
 
-to_list(V) when is_binary(V) ->
-    unicode:characters_to_list(V);
-to_list(V) when is_list(V) ->
-    V;
-to_list(V) when is_atom(V) ->
-    atom_to_list(V);
-to_list(V) ->
-    io_lib:format("~p", [V]).
+layout(Parent, Widget, Border, Expand) when is_integer(Border), Border >= 0 ->
+    case {gtkgs:read(Parent, id), gtkgs:read(Widget, parent)} of
+        {{gtkgs_ref, _, _} = Ref, Ref} ->
+            gtkgs:config(Widget, [{margin, Border}, {expand, Expand}]);
+        {{error, _} = Error, _} -> Error;
+        {_, {error, _} = Error} -> Error;
+        _ -> {error, wrong_parent}
+    end.
+
+spacer(Parent, Px) when is_integer(Px), Px >= 0 ->
+    Dimension = case gtkgs:read(Parent, options) of
+        #{orientation := horizontal} -> min_width;
+        _ -> min_height
+    end,
+    gtkgs:create(frame, Parent, [{Dimension, Px}]).
+
+create(Type, Parent, Options) ->
+    ok = ensure_style(),
+    gtkgs:create(Type, Parent, Options).
+
+%% Shared by all owners of these controls. GTKGS updates the named provider
+%% in place when the user changes appearance.
+ensure_style() ->
+    case lists:any(fun(#{name := Name}) -> Name =:= <<"erm_ui">> end, gtkgs:stylesheets()) of
+        true -> ok;
+        false -> gtkgs:set_themed_stylesheet(erm_ui, css())
+    end.
+
+css() ->
+    <<".erm-ui-root {background:{{bg}};color:{{text}};}
+.erm-ui-panel {background:{{surface}};}
+.erm-ui-card,.erm-ui-card-alt {background:{{card}};border:1px solid {{border}};border-radius:10px;padding:12px;}
+.erm-ui-card-alt {background:{{card_alt}};}
+.erm-ui-title,.erm-ui-section,.erm-ui-body,.erm-ui-small,.erm-ui-status,button.erm-ui-button {
+    font-family:{{font}};font-size:{{13px}};color:{{text}};
+}
+.erm-ui-title {font-size:{{19px}};font-weight:700;}
+.erm-ui-section {font-size:{{16px}};font-weight:700;color:{{accent_text}};}
+.erm-ui-small {font-size:{{12px}};color:{{muted}};}
+.erm-ui-status {font-size:{{12px}};color:{{accent_text}};}
+button.erm-ui-button {background:{{button}};font-weight:700;border:1px solid {{border}};border-radius:8px;padding:5px 10px;}
+button.erm-ui-button:hover,button.erm-ui-button.erm-ui-active {background:{{button_active}};border-color:{{accent_text}};}
+button.erm-ui-button:focus-visible {outline:2px solid {{focus}};outline-offset:2px;}
+button.erm-ui-button:disabled {color:{{muted}};}
+">>.

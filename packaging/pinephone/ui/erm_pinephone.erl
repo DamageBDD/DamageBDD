@@ -5,7 +5,7 @@
 -export([show/0, start_link/0, layout/0, layout/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--define(ACTIONS, [phone_chat, phone_unlock, phone_damage, phone_ecai]).
+-define(ACTIONS, [phone_chat, phone_unlock, phone_damage]).
 
 show() ->
     case whereis(?MODULE) of
@@ -84,19 +84,9 @@ controls(#{actions := Actions}, Enabled, Message) ->
 
 launch(phone_chat) -> erm_cli_apps:open("chat");
 launch(phone_unlock) -> erm_cli_apps:open("node-unlock");
-launch(phone_damage) -> browser("http://127.0.0.1:4888/");
-launch(phone_ecai) -> browser("http://127.0.0.1:9003/dashboard").
-
-browser(URL) ->
-    case erm_dm_ops:run("xdg-open", [URL], 10000, #{timeout_cleanup => close}) of
-        {ok, _} -> ok;
-        {error, timeout} -> check_browser;
-        _ -> browser_unavailable
-    end.
+launch(phone_damage) -> erm_cli_apps:open("dashboard").
 
 message(ok) -> "";
-message(check_browser) -> "Check your browser for the dashboard.";
-message(browser_unavailable) -> "Check that xdg-open and a browser are installed.";
 message(_) -> "Could not open the app. Try again.".
 
 %% Only an installed layout may be selected. The role adjusts presentation

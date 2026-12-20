@@ -196,9 +196,7 @@ index c2869fd..27e83ef 100644
 +    ui(w(personality, S), {label, <<(truncate(Name, 16))/binary, "  ▾"/utf8>>}),
      S#state{personalities = Items};
  result(#{kind := projects}, {ok, P}, S) ->
-@@ -548,5 +548,5 @@ search(Text, S) ->
-     end.
-
+@@ -550,3 +550,3 @@
 -action(new, S) -> new_chat(save_draft(S));
 +action(new, S) -> new_chat(save_draft(phone_main(S)));
  action(Action, S) when Action =:= new_window; Action =:= open_in_new_window ->
@@ -347,19 +345,21 @@ index c2869fd..27e83ef 100644
      ui(w(pin, S), {label, case maps:get(<<"pinned">>, Meta, false) of
                                      true -> <<"Unpin">>; _ -> <<"Pin">> end}),
 diff --git a/apps/erm/src/erm_cli_apps.erl b/apps/erm/src/erm_cli_apps.erl
-index 8b61107..f507364 100644
+index a72be07..458e88b 100644
 --- a/apps/erm/src/erm_cli_apps.erl
 +++ b/apps/erm/src/erm_cli_apps.erl
-@@ -20,4 +20,5 @@ open(Name) -> open_with(Name, fun erlang:apply/3).
+@@ -20,4 +20,6 @@ open(Name) -> open_with(Name, fun erlang:apply/3).
  catalog() ->
      [
 +        {"home", "PinePhone home", home},
++        {"dashboard", "Native DamageBDD dashboard", phone_dashboard},
          {"lens", "Short video and photo feed", lens},
          {"chat", "ECAI conversations", chat},
-@@ -122,4 +123,5 @@ launch(App, Call, Retries) ->
+@@ -123,4 +125,6 @@ launch(App, Call, Retries) ->
      end.
 
 +dispatch(home, Call) -> Call(erm_pinephone, show, []);
++dispatch(phone_dashboard, Call) -> Call(erm_phone_dashboard, show, []);
  dispatch(lens, Call) -> Call(erm_lens, show, []);
  dispatch(chat, Call) -> Call(erm_chat, show, []);
 diff --git a/apps/erm/src/erm_locate_schedule.erl b/apps/erm/src/erm_locate_schedule.erl
@@ -374,7 +374,7 @@ index 7e8ec81..baacb66 100644
 
  path() ->
 diff --git a/apps/erm/src/erm_node_unlock.erl b/apps/erm/src/erm_node_unlock.erl
-index 7ed2b17..ff7a8ae 100644
+index 7ed2b17..c5041ff 100644
 --- a/apps/erm/src/erm_node_unlock.erl
 +++ b/apps/erm/src/erm_node_unlock.erl
 @@ -72,11 +72,11 @@ init([]) ->
@@ -392,14 +392,25 @@ index 7ed2b17..ff7a8ae 100644
 +            {frame, [{orient, vertical}, {spacing, 8}], [
                  {button, node_unlock_submit, [{label, "Unlock"}, {enable, false}]},
                  {button, node_unlock_check, [{label, "Check status"}, {enable, false}]},
-@@ -148,5 +148,5 @@ finish(checking, {ok, unlocked}, S) ->
-     render(unlocked, "The local node is already unlocked.", S);
+@@ -146,9 +146,14 @@ finish(checking, {ok, locked}, S) ->
+     render(locked, "The local node is locked. Enter its password.", S);
+ finish(checking, {ok, unlocked}, S) ->
+-    render(unlocked, "The local node is already unlocked.", S);
++    render(locked, "The node is unlocked. Enter the wallet password to sign in again.", S);
  finish(checking, {ok, uninitialized}, S) ->
 -    render(unknown, "Initialize the node wallet in DamageBDD, then check status.", S);
 +    render(unknown, "Run ~/.local/bin/erm-phone init as the phone owner, then check status.", S);
  finish(unlocking, ok, S) ->
-     render(unlocked, "DamageBDD node unlocked.", S);
-@@ -156,9 +156,9 @@ finish(unlocking, {error, password_required}, S) ->
+-    render(unlocked, "DamageBDD node unlocked.", S);
++    ok = gtkgs:config(S#state.window, {show, false}),
++    S#state{phase = unlocked};
++finish(unlocking, {ok, separate_admin}, S) ->
++    render(unlocked, "Node unlocked. Sign in separately on the DamageBDD dashboard.", S);
++finish(unlocking, {ok, dashboard_unavailable}, S) ->
++    render(locked, "Node unlocked. Enter the password again to reopen the dashboard.", S);
+ finish(unlocking, {error, invalid_password}, S) ->
+     render(locked, "Incorrect node password. Try again.", S);
+@@ -156,9 +161,9 @@ finish(unlocking, {error, password_required}, S) ->
      render(locked, "Enter the node password.", S);
  finish(unlocking, {error, not_initialized}, S) ->
 -    render(unknown, "The node wallet needs to be initialized in DamageBDD.", S);

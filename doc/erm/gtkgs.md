@@ -1,8 +1,8 @@
 # GTK4 GS-style Erlang baseline
 
-This bundle is a concrete baseline for a fresh GTK4-native C-node UI layer.
-It retains the useful application-facing shape of the supplied `wxgs` module
-without exposing raw GTK function names as the long-term API.
+ERM uses GTKGS for its desktop and phone windows. The GTK4 C-node owns native widgets. Erlang clients use the GS-style API in `gtkgs`.
+
+Use `erm_gtk_session:ensure_ready/0` before opening a window in ERM. A headless service can run without a renderer. Run `bash apps/erm/test/gtk_only/run.sh` from the repository root to check the migration.
 
 ## Modules
 

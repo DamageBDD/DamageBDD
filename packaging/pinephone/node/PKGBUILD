@@ -6,7 +6,7 @@ arch=('aarch64')
 url='https://damagebdd.com'
 license=('Apache-2.0')
 depends=('bash' 'coreutils' 'glibc' 'openssl' 'ncurses' 'zlib' 'gmp' 'libsodium'
-         'systemd' 'python' 'ca-certificates' 'gcc-libs')
+         'systemd' 'util-linux' 'ca-certificates' 'gcc-libs')
 optdepends=('liboqs: optional post-quantum backend' 'ollama: optional local chat inference')
 conflicts=('damage')
 backup=('etc/damage-pinephone/sys.config')

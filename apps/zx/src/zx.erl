@@ -1260,10 +1260,7 @@ fetch2(ID) ->
 %% the exec_wait/1 loop to wait for any queries from the application.
 
 execute(gui, PackageID, Meta, Dir, RunArgs) ->
-    case wx_available() of
-        true  -> execute(PackageID, Meta, Dir, RunArgs);
-        false -> {error, "WX (GUI system) is not found. Aborting."}
-    end;
+    execute(PackageID, Meta, Dir, RunArgs);
 execute(cli, PackageID, Meta, Dir, RunArgs) ->
     Name = element(2, PackageID),
     ok = zx_daemon:pass_meta(Meta, Dir, RunArgs),
@@ -1292,16 +1289,6 @@ execute(PackageID, Meta, Dir, RunArgs) ->
     AppTag = list_to_atom(Name),
     ok = ensure_all_started(AppTag, permanent),
     log(info, "Launcher complete.").
-
-wx_available() ->
-    try
-        _ = wx:null(),
-        true
-    catch
-        error:undef ->
-        false
-    end.
-
 
 -spec ensure_all_started(AppMod, Type) -> ok
     when AppMod :: module(),

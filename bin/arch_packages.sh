@@ -1,5 +1,5 @@
 sudo pacman -S --needed \
-     erlang \
+     erlang-headless \
      pinentry \
      gnupg \
      kubo \

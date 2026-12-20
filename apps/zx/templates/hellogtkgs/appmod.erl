@@ -1,5 +1,7 @@
 %%% @doc
 %%% 〘*PROJECT NAME*〙
+%%% Run inside ERM or start a named Erlang node with ERM on its code path
+%%% and the GTK4 C-node built in ERM's priv/bin directory.
 %%% @end
 
 -module(〘*APP MOD*〙).
@@ -12,7 +14,7 @@
 -export([start/2, stop/1]).
 
 
--spec start(normal, Args :: term()) -> {ok, pid()}.
+-spec start(normal, Args :: term()) -> supervisor:startlink_ret().
 %% @private
 %% Called by OTP to kick things off. This is for the use of the "application" part of
 %% OTP, not to be called by user code.

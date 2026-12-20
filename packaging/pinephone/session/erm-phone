@@ -3,9 +3,50 @@ set -euo pipefail
 umask 077
 fail() { echo "$2" >&2; exit "$1"; }
 [[ $EUID != 0 ]] || fail 64 'Run under your phone login.'
+
+# Open Home after the desktop has a display. Keep this preference independent
+# of the release and the user service, which can start without showing a window.
+home_entry() {
+    cat <<EOF
+# Managed by erm-phone
+[Desktop Entry]
+Type=Application
+Name=ERM Home
+Exec="$HOME/.local/bin/erm-phone" open home
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+}
+if [[ ${1:-} == autostart ]]; then
+    [[ $# == 2 && $2 =~ ^(enable|disable|status)$ ]] ||
+        fail 64 'Usage: erm-phone autostart {enable|disable|status}'
+    [[ $HOME =~ ^/[[:alnum:]_./+\ -]+$ ]] || fail 65 'Unsupported desktop home path.'
+    dir=${XDG_CONFIG_HOME:-$HOME/.config}/autostart
+    entry=$dir/erm-phone.desktop
+    [[ $dir == /* && ! -L $dir ]] || fail 65 "Invalid autostart directory $dir"
+    if [[ -e $entry || -L $entry ]]; then
+        # Preserve symlinks and any local changes, including Hidden=true.
+        [[ ! -L $entry && -f $entry && -O $entry ]] && cmp -s "$entry" <(home_entry) ||
+            fail 65 "Unmanaged or edited autostart entry. Left unchanged at $entry"
+        if [[ $2 == disable ]]; then rm -- "$entry"; fi
+    elif [[ $2 == enable ]]; then
+        [[ -x $HOME/.local/bin/erm-phone && $HOME/.local/bin/erm-phone -ef $0 ]] ||
+            fail 65 'Install the ERM phone release under this login first.'
+        mkdir -p -- "$dir"
+        tmp=$(mktemp "$dir/.erm-phone.XXXXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        home_entry > "$tmp"
+        # Atomic create without clobbering another writer's entry.
+        ln -T -- "$tmp" "$entry"
+    fi
+    if [[ -f $entry ]]; then echo enabled; else echo disabled; fi
+    exit 0
+fi
+
 root=$(dirname -- "$(readlink -f -- "$0")")
 base="$HOME/.local/opt/erm-phone"
-unit=erm-phone.service
+unit=erm.service
 state=${XDG_STATE_HOME:-$HOME/.local/state}/erm-phone
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/erm-phone
 runtime=${XDG_RUNTIME_DIR:-$state/run}/erm-phone
@@ -105,6 +146,8 @@ case ${1:-open} in
             foreground)
                 finish='ok = file:write_file(filename:join(os:getenv("ERM_USER_RUNTIME_DIR"),"ready"),[os:getpid(),10]).' ;;
         esac
+        # erlexec starts before ERM can initialize the desktop environment.
+        export SHELL=/bin/bash
         exec "$BINDIR/erlexec" +S 2:2 +A 2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none \
             -boot "$rel/start" "${boot[@]}" -noinput -mode interactive -config "$cfg" \
             -name "$name@127.0.0.1" -eval '
@@ -112,8 +155,9 @@ case ${1:-open} in
                 [false,false,true] = [lists:keymember(A,1,Apps) || A <- [damage,ecai,erm]],
                 true = is_pid(whereis(erm_cli_server)),
                 {ok, <<"ok">>} = erm_cli:request(<<"ping">>),
-                {ok, _, [phone_chat,phone_damage,phone_ecai]} = erm_pinephone:layout(session),
-                {ok, _, [phone_chat,phone_unlock,phone_damage,phone_ecai]} = erm_pinephone:layout(owner),
+                {ok, _, [phone_chat,phone_damage]} = erm_pinephone:layout(session),
+                {ok, _, [phone_chat,phone_unlock,phone_damage]} = erm_pinephone:layout(owner),
+                true = lists:keymember("dashboard",1,erm_cli_apps:list()),
                 '"$finish" ;;
     init)
         set +x
@@ -130,7 +174,7 @@ case ${1:-open} in
             end, Check(40).' || {
                 rc=$?
                 if [[ $rc == 77 ]]; then fail 77 'Only the provisioned phone owner can initialize the node.'; fi
-                fail 69 'Check the local damage-pinephone-node service and its bridge.'
+                fail 69 'Check systemctl status damage.service and the local bridge. A new phone needs owner setup first.'
             }
         IFS= read -rs -p 'New node password: ' first
         printf '\n'
@@ -149,8 +193,9 @@ case ${1:-open} in
             {ok,_} = application:ensure_all_started(crypto),
             non_existing = code:which(damage_sup),
             non_existing = code:which(ecai_sup),
-            {ok, _, [phone_chat,phone_damage,phone_ecai]} = erm_pinephone:layout(session),
-            {ok, _, [phone_chat,phone_unlock,phone_damage,phone_ecai]} = erm_pinephone:layout(owner),
+            {ok, _, [phone_chat,phone_damage]} = erm_pinephone:layout(session),
+            {ok, _, [phone_chat,phone_unlock,phone_damage]} = erm_pinephone:layout(owner),
+            true = lists:keymember("dashboard",1,erm_cli_apps:list()),
             true = lists:keymember("home",1,erm_cli_apps:list()),
             io:format("Bundled OTP ~s, PinePhone layout and ERM catalog OK.~n",[erlang:system_info(otp_release)]),halt(0).' ;;
     start) start_service; probe ;;
@@ -160,13 +205,11 @@ case ${1:-open} in
         [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]] || fail 69 'Open ERM from the graphical session.'
         start_service
         exec "${clean[@]}" -run erm_cli main -extra open "${2:-home}" ;;
-    dashboard|ecai)
-        start_service
-        if [[ $1 == dashboard ]]; then exec xdg-open http://127.0.0.1:4888/; fi
-        exec xdg-open http://127.0.0.1:9003/dashboard ;;
+    dashboard) exec "$0" open dashboard ;;
+    ecai) exec "$0" open chat ;;
     status) exec systemctl --user --no-pager status "$unit" ;;
     logs) exec journalctl --user -u "$unit" -n 100 --no-pager ;;
     stop) exec systemctl --user stop "$unit" ;;
     version) cat "$root/BUILD" ;;
-    *) fail 64 'Usage: erm-phone {init|start|stop|status|check|doctor|open [APP]|apps|dashboard|ecai|foreground|logs|version}' ;;
+    *) fail 64 'Usage: erm-phone {init|start|stop|status|check|doctor|open [APP]|apps|dashboard|ecai|autostart {enable|disable|status}|foreground|logs|version}' ;;
 esac

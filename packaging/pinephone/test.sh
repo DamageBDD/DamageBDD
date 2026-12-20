@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Test the shell packaging path without an ARM VM. No OTP or GUI result is
-# inferred from the isolated file fixtures below.
+# Exercise the package scripts and OTP checks without an ARM VM or display.
 set -euo pipefail
 umask 077
 src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 kit="$src/session"
 [[ $EUID != 0 ]] || { echo 'Run these checks as a regular user.' >&2; exit 64; }
-w=$(mktemp -d /tmp/phone-test.XXXXXXXX)
+# Use the private directory pattern accepted by run-node smoke.
+w=$(mktemp -d /tmp/pp.XXXXXXXX)
 trap 'rm -rf -- "$w"' EXIT
 pass() { echo "ok - $*"; }
 reject() {
@@ -14,6 +14,8 @@ reject() {
 }
 for script in "$src"/*.sh "$kit"/*.sh "$kit/erm-phone" "$src/node/run-node" "$src/node/PKGBUILD"; do bash -n "$script"; done
 pass 'shell syntax'
+bash "$src/test-strip.sh"
+bash "$src/test-autostart.sh"
 if [[ -n ${1:-} ]]; then
     (cd "$1" && git apply --check "$src/phone.patch" "$src/bridge/bridge.patch")
     pass 'phone overlay applies to source'
@@ -34,15 +36,21 @@ chmod u+x "$f"/{install.sh,erm-phone}
 printf '17 0.1.0' > "$f/releases/start_erl.data"
 touch "$f/releases/0.1.0"/{start,start_clean}.boot "$f/erm.png"
 echo fixture1 > "$f/BUILD"
-python3 -IB "$src/node/test_setup.py"
+bash "$src/node/test_setup.sh"
 pass 'owner setup and boot checks'
-python3 -IB "$src/verify_sources.py"
+escript "$src/verify_sources.escript"
 pass 'default profile, UI and feature integration'
+mkdir "$w/smoke"
+escript "$src/verify_sources.escript" smoke "$src/config/sys.config" "$w/quoted \"node\"" "$w/smoke"
+reject escript "$src/verify_sources.escript" smoke "$src/config/sys.config" "$f" "$w/smoke"
+pass 'isolated smoke configuration refuses to overwrite state'
 cat > "$f/erts-17/bin/erlexec" <<'SH'
 #!/usr/bin/env bash
 set -eu
 printf '%s\n' "$@" > "$TEST_LOG"
 printf '%s\n' "$HOME" >> "$TEST_LOG"
+# Bash can set its own SHELL without exporting it to the native exec-port.
+printf 'SHELL=%s\n' "$(printenv SHELL || :)" >> "$TEST_LOG"
 [[ -z ${ERL_FLAGS:-} && -z ${DAMAGE_SECRET_KEY:-} ]]
 exit "${TEST_DOCTOR_RESULT:-0}"
 SH
@@ -50,6 +58,24 @@ chmod 700 "$f/erts-17/bin/erlexec"
 mkdir -p "$f/lib/erm-1/priv/bin"
 for file in "$f"/erts-17/bin/{beam.smp,epmd} "$f"/lib/erm-1/priv/{bin/gtknode4,erm_dpms_nif.so}; do echo fixture > "$file"; done
 export TEST_LOG="$w/invocation" TEST_UNITS="$w/units"
+mkdir "$w/node"
+cp -R "$src/node/run-node" "$f/erts-17" "$f/releases" "$w/node/"
+clean_env=(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TEST_LOG="$TEST_LOG")
+for shell in '' 'SHELL=' 'SHELL=/usr/bin/nologin'; do
+    "${clean_env[@]}" ${shell:+"$shell"} HOME="$w/state" "$w/node/run-node" smoke "$w"
+    grep -Fxq 'SHELL=/bin/bash' "$TEST_LOG"
+    grep -Fq '[true,true,false]' "$TEST_LOG"
+done
+pass 'node exports a command shell with a clean environment or a non-login account'
+mkdir -p "$f/lib/erm-1/ebin"
+for mod in erm_phone_session erm_phone_bridge; do
+    echo fixture > "$f/lib/erm-1/ebin/$mod.beam"
+done
+reject bash "$kit/package.sh" "$f" "$w/missing-dashboard.run"
+grep -q 'erm_phone_dashboard' "$w/reject"
+[[ ! -e $w/missing-dashboard.run ]]
+echo fixture > "$f/lib/erm-1/ebin/erm_phone_dashboard.beam"
+pass 'installer refuses a release without the native dashboard'
 bash "$kit/package.sh" "$f" "$w/test.run"
 if [[ $(uname -m) != aarch64 ]]; then
     reject bash "$w/test.run"
@@ -61,10 +87,22 @@ printf '#!/bin/sh\necho "fixture link check"\n' > "$w/bin/ldd"
 cat > "$w/bin/systemctl" <<'SH'
 #!/bin/sh
 echo "$*" >> "$TEST_UNITS"
-case "$*" in *is-active*) exit "${TEST_ACTIVE:-3}";; *daemon-reload*|*enable\ erm-phone.service) exit 0;; *) exit 99;; esac
+case "$*" in
+    '--user is-active --quiet erm.service erm-phone.service') exit "${TEST_ACTIVE:-3}" ;;
+    '--user --no-reload enable erm.service')
+        dir="$XDG_CONFIG_HOME/systemd/user"
+        mkdir -p "$dir/graphical-session.target.wants"
+        ln -sfn "$dir/erm.service" "$dir/graphical-session.target.wants/erm.service" ;;
+    '--user daemon-reload'|'--user --no-pager status erm.service'|'--user stop erm.service') exit 0 ;;
+    *) exit 99 ;;
+esac
 SH
 chmod 700 "$w/bin/"*
 export PATH="$w/bin:$PATH"
+units=$XDG_CONFIG_HOME/systemd/user
+wants=$units/graphical-session.target.wants
+mkdir -p "$units" "$w/vendor"
+export SYSTEMD_UNIT_PATH="$units:$w/vendor"
 cp test.run bad.run
 printf 'corruption' >> bad.run
 reject bash bad.run
@@ -78,6 +116,23 @@ reject bash test.run
 grep -q 'owned by another package' "$cli"
 rm -- "$cli"
 pass 'unrelated binary preserved'
+for name in erm.service erm-phone.service; do
+    echo 'another runtime' > "$units/$name"
+    reject bash test.run
+    grep -qx 'another runtime' "$units/$name"
+    rm "$units/$name"
+    ln -s /dev/null "$units/$name"
+    reject bash test.run
+    [[ $(readlink "$units/$name") == /dev/null ]]
+    rm "$units/$name"
+done
+if command -v systemd-analyze >/dev/null; then
+    echo 'desktop runtime' > "$w/vendor/erm.service"
+    reject bash test.run
+    grep -Fq 'Will not shadow' "$w/reject"
+    rm "$w/vendor/erm.service"
+fi
+pass 'unrelated ERM services and masks preserved'
 base=$HOME/.local/opt/erm-phone
 export TEST_DOCTOR_RESULT=3
 reject bash test.run
@@ -86,6 +141,12 @@ unset TEST_DOCTOR_RESULT
 pass 'failed doctor cannot activate release'
 bash test.run
 [[ -x $cli && $("$cli" version) == fixture1 ]]
+[[ -f $units/erm.service && ! -L $units/erm.service ]]
+[[ $(readlink "$units/erm-phone.service") == erm.service && $units/erm-phone.service -ef $units/erm.service ]]
+[[ $wants/erm.service -ef $units/erm.service ]]
+grep -Fxq 'ExecStart=%h/.local/bin/erm-phone foreground' "$units/erm.service"
+"$cli" status
+"$cli" stop
 grep -Fq "$cli" "$XDG_DATA_HOME/applications/erm-phone.desktop"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$XDG_DATA_HOME/applications/erm-phone.desktop"; fi
 pass 'installation under home with spaces and desktop entry'
@@ -93,7 +154,8 @@ first=$(readlink "$base/current")
 bash test.run
 [[ $(readlink "$base/current") == "$first" && ! -e $base/previous ]]
 pass 'idempotent install'
-ERL_FLAGS=bad DAMAGE_SECRET_KEY=fixture "$cli" foreground
+SHELL= ERL_FLAGS=bad DAMAGE_SECRET_KEY=fixture "$cli" foreground
+grep -Fxq 'SHELL=/bin/bash' "$TEST_LOG"
 cfg=$XDG_RUNTIME_DIR/erm-phone/sys.config
 [[ $(stat -c %a "$cfg") == 600 && $(stat -c %a "$(dirname "$cfg")") == 700 ]]
 if grep -Eq '@[A-Z_]+@' "$cfg"; then exit 1; fi
@@ -102,7 +164,7 @@ grep -Fq "$XDG_STATE_HOME/erm-phone/runtime/models" "$cfg"
 grep -Fq "erm_phone_${UID}@127.0.0.1" "$TEST_LOG"
 grep -Fq "$XDG_RUNTIME_DIR/erm-phone/otp" "$TEST_LOG"
 grep -Fq '{http_enabled, false}' "$cfg"
-grep -Fq -- '--user --no-reload enable erm-phone.service' "$TEST_UNITS"
+grep -Fxq -- '--user --no-reload enable erm.service' "$TEST_UNITS"
 if grep -Ev '^--user ' "$TEST_UNITS" || grep -Eq 'damage|ecai' "$TEST_UNITS"; then exit 1; fi
 if grep -Eq '(node_admins|phone_owner|erm_bridge|\{damage,|\{ecai,)' "$cfg"; then exit 1; fi
 pass 'foreground uses private paths and loopback identity'
@@ -110,7 +172,8 @@ cookie=$XDG_RUNTIME_DIR/erm-phone/otp/.erlang.cookie
 [[ $(stat -c %a "$cookie") == 400 && $(stat -c %s "$cookie") == 64 && ! -e $HOME/.erlang.cookie ]]
 if grep -Fq -f "$cookie" "$TEST_LOG"; then exit 1; fi
 pass 'dedicated OTP cookie stays out of launch arguments'
-PHONE_BUILD_TEST=1 "$cli" smoke
+"${clean_env[@]}" HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PHONE_BUILD_TEST=1 "$cli" smoke
+grep -Fxq 'SHELL=/bin/bash' "$TEST_LOG"
 grep -Fq '[false,false,true]' "$TEST_LOG"
 reject "$cli" init </dev/null
 reject env -u DISPLAY -u WAYLAND_DISPLAY "$cli" open home
@@ -120,12 +183,19 @@ mkdir -p "$XDG_CONFIG_HOME/erm-phone"
 echo keep > "$XDG_CONFIG_HOME/erm-phone/damage.config"
 echo fixture2 > "$f/BUILD"
 bash "$kit/package.sh" "$f" "$w/two.run"
+# Recreate the original installer layout and exercise a real upgrade.
+rm "$units/erm-phone.service" "$wants/erm.service"
+mv "$units/erm.service" "$units/erm-phone.service"
+ln -s "$units/erm-phone.service" "$wants/erm-phone.service"
 export TEST_ACTIVE=0
 reject bash two.run
-[[ $(readlink "$base/current") == "$first" ]]
+[[ $(readlink "$base/current") == "$first" && ! -L $units/erm-phone.service && ! -e $units/erm.service ]]
 unset TEST_ACTIVE
 pass 'running service protected'
 bash two.run
+[[ -L $units/erm-phone.service && $units/erm-phone.service -ef $units/erm.service ]]
+[[ $wants/erm.service -ef $units/erm.service && ! -L $wants/erm-phone.service ]]
+pass 'old phone unit migrated to one login service with a compatibility alias'
 [[ $(readlink "$base/previous") == "$first" && $("$cli" version) == fixture2 ]]
 grep -qx keep "$XDG_CONFIG_HOME/erm-phone/damage.config"
 pass 'upgrade retains previous release and user configuration'
@@ -137,16 +207,12 @@ mkdir dist
 cp test.run dist/erm-phone-aarch64.run
 echo node > dist/damage-pinephone-node.pkg.tar.zst
 echo readme > dist/PINEPHONE.md
-bash "$src/manifest.sh" dist "$(printf 'a%.0s' {1..40})" 2.0.1
-python3 -I - <<'PY'
-import json, hashlib, pathlib
-d = pathlib.Path("dist")
-m = json.loads((d/'pinephone.json').read_text())
-assert m["git_sha"] == "a"*40
-for kind in ("node", "session"):
-    assert hashlib.sha256((d/m[kind]["asset_path"]).read_bytes()).hexdigest() == m[kind]["sha256"]
-PY
+revision=$(printf 'a%.0s' {1..40})
+bash "$src/manifest.sh" dist "$revision" 2.0.1
+escript "$src/verify_sources.escript" manifest dist "$revision"
+reject escript "$src/verify_sources.escript" manifest dist "$(printf 'b%.0s' {1..40})"
 echo changed >> dist/erm-phone-aarch64.run
+reject escript "$src/verify_sources.escript" manifest dist "$revision"
 (cd dist && reject sha256sum --check SHA256SUMS.pinephone)
 pass 'manifest digests and modified artifact rejection'
 echo 'Shell fixture tests passed.'

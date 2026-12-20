@@ -68,7 +68,7 @@
 %%
 %% The PNG dimensions are read directly from the IHDR chunk. The default view
 %% preserves the native aspect ratio and scales down, never up, to fit inside
-%% max_image_width/max_image_height. No ImageMagick, wxImage or shell helper is
+%% max_image_width/max_image_height. No ImageMagick or shell helper is
 %% required.
 display_default() ->
     start().

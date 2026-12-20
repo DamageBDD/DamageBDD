@@ -9,7 +9,51 @@
 
  child_spec() ->
      #{id => ?MODULE, start => {?MODULE, start_link, []}, restart => permanent,
-@@ -67,16 +67,15 @@
+@@ -36,7 +36,7 @@ init(Config0) ->
+                     Count = maps:get(max_clients, Config),
+                     Workers = [spawn_link(fun() -> accept_loop(Listener, Config) end)
+                                || _ <- lists:seq(1, Count)],
+-                    {ok, #{listener => Listener, workers => Workers,
++                    {ok, #{listener => Listener, workers => Workers, sessions => #{},
+                            config => Config, socket_identity => Identity}};
+                 {error, Reason} -> {stop, Reason}
+             end;
+@@ -45,6 +45,18 @@ init(Config0) ->
+
+ handle_call(status, _From, State) ->
+     {reply, #{enabled => true, acceptors => length(maps:get(workers, State))}, State};
++%% An authenticated worker keeps its original socket. Replace the acceptor
++%% before serving it so a dashboard cannot monopolize the unlock service.
++handle_call({dashboard, Uid}, {Pid, _}, #{workers := Workers, sessions := Active,
++             listener := Listener, config := C} = State) ->
++    case lists:member(Pid, Workers) andalso map_size(Active) < 8 andalso
++         length([ok || User <- maps:values(Active), User =:= Uid]) < 2 of
++        true ->
++            Next = spawn_link(fun() -> accept_loop(Listener, C) end),
++            {reply, ok, State#{workers := [Next | lists:delete(Pid, Workers)],
++                               sessions := Active#{Pid => Uid}}};
++        false -> {reply, busy, State}
++    end;
+ handle_call(_, _From, State) -> {reply, {error, unsupported_call}, State}.
+ handle_cast(_, State) -> {noreply, State}.
+ handle_info({'EXIT', Pid, _Reason}, #{workers := Workers} = State) ->
+@@ -53,13 +65,13 @@ handle_info({'EXIT', Pid, _Reason}, #{workers := Workers} = State) ->
+             Listener = maps:get(listener, State), Config = maps:get(config, State),
+             Replacement = spawn_link(fun() -> accept_loop(Listener, Config) end),
+             {noreply, State#{workers := [Replacement | lists:delete(Pid, Workers)]}};
+-        false -> {noreply, State}
++        false -> {noreply, State#{sessions := maps:remove(Pid, maps:get(sessions, State))}}
+     end;
+ handle_info(_, State) -> {noreply, State}.
+
+ terminate(_, State) ->
+     gen_tcp:close(maps:get(listener, State)),
+-    [exit(Pid, shutdown) || Pid <- maps:get(workers, State)],
++    [exit(Pid, shutdown) || Pid <- maps:get(workers, State) ++ maps:keys(maps:get(sessions, State))],
+     remove_owned_socket(maps:get(socket, maps:get(config, State)),
+                         maps:get(socket_identity, State)),
+     ok.
+@@ -67,16 +79,15 @@ code_change(_, State, _) -> {ok, State}.
 
  configure(C) ->
      Socket = maps:get(socket, C, "/run/damage-erm/bridge.sock"),
@@ -28,7 +72,7 @@
                             max_clients => Count, request_timeout_ms => Timeout, uid => Uid}};
                  _ -> {error, uid_unavailable}
              end;
-@@ -126,7 +125,7 @@
+@@ -126,7 +137,7 @@ listen(C) ->
      end.
 
  ensure_socket_directory(Dir, Uid) ->
@@ -37,16 +81,43 @@
          ok -> ensure_owned_socket_directory(Dir, Uid);
          Error -> Error
      end.
-@@ -191,7 +190,7 @@
+@@ -181,9 +192,9 @@ accept_loop(Listener, C) ->
+     case gen_tcp:accept(Listener) of
+         {ok, Socket} ->
+             %% Errors stay in this bounded acceptor; request data is never logged.
+-            try serve(Socket, C) catch _:_ -> ok
++            Result = try serve(Socket, C) catch _:_ -> ok
+             after gen_tcp:close(Socket) end,
+-            accept_loop(Listener, C);
++            case Result of finished -> ok; _ -> accept_loop(Listener, C) end;
+         {error, closed} -> ok;
+         {error, _} -> timer:sleep(50), accept_loop(Listener, C)
+     end.
+@@ -191,72 +202,129 @@ serve(Socket, C) ->
      process_flag(sensitive, true),
      case gen_tcp:recv(Socket, 0, maps:get(request_timeout_ms, C)) of
          {ok, Frame} when byte_size(Frame) =< ?MAX_FRAME ->
 -            Reply = try handle_frame(Frame, C) catch _:_ -> failure(<<"invalid_request">>) end,
-+            Reply = try handle_frame(Frame, peer_role(Socket)) catch _:_ -> failure(<<"invalid_request">>) end,
-             Encoded = jsx:encode(Reply),
-             case byte_size(Encoded) =< ?MAX_FRAME of
-                 true -> gen_tcp:send(Socket, Encoded);
-@@ -199,64 +198,84 @@
+-            Encoded = jsx:encode(Reply),
+-            case byte_size(Encoded) =< ?MAX_FRAME of
+-                true -> gen_tcp:send(Socket, Encoded);
+-                false -> gen_tcp:send(Socket, jsx:encode(failure(<<"response_too_large">>)))
++            Peer = peer(Socket),
++            Reply = try handle_frame(Frame, Peer) catch _:_ -> failure(<<"invalid_request">>) end,
++            case Reply of
++                {dashboard, Principal} ->
++                    {Uid, _} = Peer,
++                    case gen_server:call(?MODULE, {dashboard, Uid}, infinity) of
++                        ok ->
++                            %% Drop authentication frames before the long-lived receive.
++                            erlang:garbage_collect(),
++                            try damage_phone_dashboard:serve(Socket, Principal,
++                                  fun() -> peer(Socket) =:= Peer end)
++                            catch _:_ -> ok end,
++                            finished;
++                        busy -> send_reply(Socket, failure(<<"busy">>))
++                    end;
++                _ -> send_reply(Socket, Reply)
              end;
          _ -> ok
      end.
@@ -62,9 +133,34 @@
 -                        false -> failure(<<"forbidden">>)
 -                    end;
 -                {error, Code} -> failure(Code)
--            end;
++
++send_reply(Socket, Reply) ->
++    Encoded = jsx:encode(Reply),
++    case byte_size(Encoded) =< ?MAX_FRAME of
++        true -> gen_tcp:send(Socket, Encoded);
++        false -> gen_tcp:send(Socket, jsx:encode(failure(<<"response_too_large">>)))
++    end.
++
++%% This overlay is built into the split phone release only. Never accept
++%% a token, role, username or uid in the request. The server is authoritative.
++%% Linux SO_PEERCRED, struct ucred {pid_t pid, uid_t uid, gid_t gid}.
++peer(Socket) ->
++    case inet:getopts(Socket, [{raw, 1, 17, 12}]) of
++        {ok, [{raw, 1, 17, <<Pid:32/native-signed, Uid:32/native, _:32>>}]}
++                when Pid > 0, Uid > 0 -> {Uid, peer_role(Uid)};
++        _ -> unknown
++    end.
++
++peer_role(Uid) ->
++    case application:get_env(damage, phone_owner) of
++        {ok, {Uid, Name}} when is_list(Name), Name =/= [] ->
++            case owner_exists(Uid, list_to_binary(Name)) of
++                true -> owner;
++                false -> session
+             end;
 -        false -> failure(<<"invalid_request">>)
--    end.
++        _ -> session
+     end.
 -%% Only the unlock operation accepts a password. The frame limit bounds
 -%% all decoded fields and callers cannot add arguments to other operations.
 -valid_request(#{<<"v">> := 1, <<"token">> := Token, <<"op">> := <<"node_unlock">>,
@@ -74,23 +170,9 @@
 -    map_size(Request) =:= 3 andalso hex64(Token) andalso
 -    is_binary(Op) andalso byte_size(Op) > 0 andalso byte_size(Op) =< 64;
 -valid_request(_) -> false.
--
+
 -authorized_reply(<<"node_unlock">>, #{<<"password">> := Password}, _) ->
 -    case damage_node_unlock:unlock(Password) of
-+%% This overlay is built into the split phone release only. Never accept
-+%% a token, role, username or uid in the request. The server is authoritative.
-+%% Linux SO_PEERCRED, struct ucred {pid_t pid, uid_t uid, gid_t gid}.
-+peer_role(Socket) ->
-+    case {inet:getopts(Socket, [{raw, 1, 17, 12}]), application:get_env(damage, phone_owner)} of
-+        {{ok, [{raw, 1, 17, <<Pid:32/native-signed, Uid:32/native, _:32>>}]},
-+         {ok, {Uid, Name}}} when Pid > 0, Uid > 0, is_list(Name), Name =/= [] ->
-+            case owner_exists(Uid, list_to_binary(Name)) of
-+                true -> owner;
-+                false -> session
-+            end;
-+        _ -> session
-+    end.
-+
 +%% Recheck the provisioned name to fail closed on deletion or UID reuse.
 +owner_exists(Uid, User) ->
 +    case file:read_file("/etc/passwd") of
@@ -104,11 +186,18 @@
 +        _ -> false
 +    end.
 +
-+handle_frame(Frame, Role) ->
++handle_frame(_, unknown) -> failure(<<"forbidden">>);
++handle_frame(Frame, {Uid, Role}) ->
 +    case jsx:decode(Frame, [return_maps]) of
 +        #{<<"v">> := 1, <<"op">> := <<"role">>} = R when map_size(R) =:= 2 ->
 +            Value = case Role of owner -> <<"owner">>; _ -> <<"session">> end,
 +            success(#{<<"role">> => Value});
++        #{<<"v">> := 1, <<"op">> := <<"dashboard_login">>,
++          <<"email">> := Email, <<"password">> := Password} = R
++                when map_size(R) =:= 4, is_binary(Email), byte_size(Email) > 0,
++                     byte_size(Email) =< 254, is_binary(Password),
++                     byte_size(Password) > 0, byte_size(Password) =< 1024 ->
++            damage_phone_dashboard:login(Uid, Email, Password);
 +        _ when Role =/= owner -> failure(<<"forbidden">>);
 +        #{<<"v">> := 1, <<"op">> := <<"node_unlock">>} = R when map_size(R) =:= 2 ->
 +            case damage_node_unlock:status() of
@@ -121,12 +210,20 @@
 +        _ -> failure(<<"invalid_request">>)
 +    end.
 +
++wallet(<<"dashboard_unlock">>, Pw) ->
++    case damage_node_unlock:unlock(Pw) of
++        ok -> damage_phone_dashboard:owner();
++        {error, Reason} -> failure(atom_to_binary(Reason, utf8))
++    end;
 +wallet(<<"node_unlock">>, Pw) ->
 +    case damage_node_unlock:unlock(Pw) of
          ok -> success(#{<<"state">> => <<"unlocked">>});
          {error, Reason} -> failure(atom_to_binary(Reason, utf8))
      end;
 -authorized_reply(<<"node_unlock">>, _, _) ->
+-    case damage_node_unlock:status() of
+-        {ok, State} -> success(#{<<"state">> => atom_to_binary(State, utf8)});
+-        {error, unavailable} -> failure(<<"unavailable">>)
 +wallet(<<"node_init">>, <<>>) -> failure(<<"password_required">>);
 +wallet(<<"node_init">>, Pw) ->
 +    %% The lock covers both the status check and the first password set.
@@ -135,17 +232,11 @@
 +        aborted -> failure(<<"busy">>);
 +        Result -> Result
 +    catch _:_ -> failure(<<"unavailable">>)
-+    end;
-+wallet(_, _) -> failure(<<"invalid_request">>).
-+
-+initialize(Pw) ->
-     case damage_node_unlock:status() of
--        {ok, State} -> success(#{<<"state">> => atom_to_binary(State, utf8)});
--        {error, unavailable} -> failure(<<"unavailable">>)
--    end;
+     end;
 -authorized_reply(Op, _, Principal) ->
 -    success(dispatch(Op, Principal)).
--
++wallet(_, _) -> failure(<<"invalid_request">>).
+
 -authenticate(Token, C) ->
 -    case read_grants(maps:get(grants_file, C), maps:get(uid, C)) of
 -        {ok, Grants} ->
@@ -162,10 +253,8 @@
 -            case file:read_file(P) of
 -                {ok, Data} when byte_size(Data) =< ?MAX_FRAME -> parse_grants(Data);
 -                _ -> {error, invalid_grants}
--            end;
--        _ -> {error, unsafe_grants}
--    end.
--protected_grants_directory(Dir, Uid) ->
++initialize(Pw) ->
++    case damage_node_unlock:status() of
 +        {ok, uninitialized} ->
 +            case damage_accounts:validate_password(Pw) of
 +                true ->
@@ -176,16 +265,18 @@
 +                    ok = damage_node_unlock:resume_after_unlock(),
 +                    success(#{<<"state">> => <<"unlocked">>});
 +                _ -> failure(<<"invalid_password">>)
-+            end;
+             end;
+-        _ -> {error, unsafe_grants}
 +        {ok, _} -> failure(<<"already_initialized">>);
 +        _ -> failure(<<"unavailable">>)
-+    end.
+     end.
+-protected_grants_directory(Dir, Uid) ->
 +
 +protected_directory(Dir, Uid) ->
      case file:read_link_info(Dir) of
          {ok, #file_info{type = directory, uid = Owner, mode = Mode}}
            when (Owner =:= 0 orelse Owner =:= Uid), Mode band 8#022 =:= 0 ->
-@@ -265,49 +284,9 @@
+@@ -265,49 +333,9 @@ protected_grants_directory(Dir, Uid) ->
          %% entries from replacement. Every following component is still checked.
          {ok, #file_info{type = directory, uid = 0, mode = Mode}}
            when Mode band 8#1000 =/= 0 -> protected_parent(Dir, Uid);
@@ -254,17 +345,23 @@
 
 --- a/apps/erm/src/erm_node_unlock_client.erl
 +++ b/apps/erm/src/erm_node_unlock_client.erl
-@@ -1,5 +1,4 @@
+@@ -1,43 +1,27 @@
 -%% Only a desktop worker in the Damage VM can use the embedded service.
 -%% The packaged user session always goes through its scoped local bridge.
 +%% PinePhone uses the service account's verified Unix socket exclusively.
  -module(erm_node_unlock_client).
  -export([status/0, unlock/1]).
 
-@@ -12,32 +11,7 @@
- unlock(_) -> {error, invalid_password}.
+ -spec status() -> {ok, locked | unlocked | uninitialized} | {error, atom()}.
+ status() -> request(node_unlock_status).
 
- request(Operation) ->
+--spec unlock(binary()) -> ok | {error, atom()}.
++-spec unlock(binary()) -> ok | {ok, atom()} | {error, atom()}.
+ unlock(<<>>) -> {error, password_required};
+-unlock(Password) when is_binary(Password) -> request({node_unlock, Password});
+-unlock(_) -> {error, invalid_password}.
+-
+-request(Operation) ->
 -    WasSensitive = process_flag(sensitive, true),
 -    try
 -        case {whereis(erm_user_sup), whereis(damage_sup)} of
@@ -281,21 +378,32 @@
 -    case damage_node_unlock:status() of
 -        {ok, State} when State =:= locked; State =:= unlocked; State =:= uninitialized ->
 -            {ok, State};
--        Other -> failure(Other)
--    end;
++unlock(Password) when is_binary(Password) ->
++    case erm_phone_session:unlock(Password) of
++        {ok, Pid, #{<<"role">> := <<"admin">>} = View} ->
++            try erm_phone_dashboard:auto_open(Pid, View) of
++                ok -> ok;
++                _ -> erm_phone_session:close(Pid), {ok, dashboard_unavailable}
++            catch _:_ -> erm_phone_session:close(Pid), {ok, dashboard_unavailable}
++            end;
++        {ok, unlocked} -> {ok, separate_admin};
+         Other -> failure(Other)
+     end;
 -embedded({node_unlock, Password}) ->
 -    case damage_node_unlock:unlock(Password) of
 -        ok -> ok;
 -        Other -> failure(Other)
 -    end.
--
++unlock(_) -> {error, invalid_password}.
+
 -bridge(Operation) ->
 -    case erm_user_bridge:request(Operation) of
++request(Operation) ->
 +    case erm_phone_bridge:request(Operation) of
          {ok, #{<<"state">> := <<"locked">>}} when Operation =:= node_unlock_status ->
              {ok, locked};
          {ok, #{<<"state">> := <<"uninitialized">>}} when Operation =:= node_unlock_status ->
-@@ -53,11 +27,6 @@
+@@ -53,11 +37,6 @@ failure({error, uninitialized}) -> {error, not_initialized};
  failure({error, R}) when R =:= password_required; R =:= invalid_password; R =:= forbidden;
                           R =:= unauthorized; R =:= busy; R =:= timeout; R =:= invalid_response ->
      {error, R};

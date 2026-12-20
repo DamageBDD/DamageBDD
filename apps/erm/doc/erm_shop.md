@@ -31,7 +31,7 @@ The default is **Preview**. Try search, category filters, price sorting, saved
 items, details and quantity changes with the six illustrated products. Ctrl+L
 focuses search. Escape clears filters or goes back without cancelling a pending
 payment. Preview stops before invoice creation and has its own local cart.
-The older wx sample remains available separately.
+The compatibility command `erm_shop_demo:start().` opens this GTKGS shop in preview mode, even with live merchant settings. Use `erm_shop_demo:stop(Pid).` to close that preview.
 
 ## WooCommerce groceries
 

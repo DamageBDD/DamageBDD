@@ -1,187 +1,134 @@
+%% Optional local sample feed. Loading Nosternity or generating sample rows
+%% must work on a server where the ERM desktop is not installed.
 -module(nosternity_gui).
+-behaviour(gen_server).
 
--include_lib("wx/include/wx.hrl").
--include_lib("kernel/include/logger.hrl").
-
--behaviour(wx_object).
-
--export(
-    [
-        start/1,
-        init/1,
-        terminate/2,
-        code_change/3,
-        handle_info/2,
-        handle_call/3,
-        handle_cast/2,
-        handle_event/2
-    ]
-).
--export([show/0]).
--export([close/0]).
--export([fetch_notes/1, create_list/1, render_list_item/2]).
-
--record(state, {parent, config, panel, font, note_list, react_button, share_button}).
-
-%% Records for Nostr notes
+-export([start/1, show/0, close/0, fetch_notes/1, create_list/1, render_list_item/2]).
+-export([init/1, handle_info/2, handle_call/3, handle_cast/2, terminate/2, code_change/3]).
 
 -record(note, {id, content, author, timestamp}).
+-record(state, {gs, window, monitor, page, offset = 0}).
+-define(PAGE_SIZE, 20).
 
-start(Config) -> wx_object:start_link(?MODULE, Config, []).
-
-%% API to start the application
-
-init(Config) ->
-    Env = persistent_term:get(erm_wx_env),
-    wx:set_env(Env),
-    wx:batch(fun() -> do_init(Config) end).
-
-do_init(Config) ->
-    WxFrame = wxFrame:new(wx:null(), ?wxID_ANY, "erm_nostr", [{size, {600, 300}}]),
-    Panel = wxScrolledWindow:new(WxFrame, [{style, ?wxVSCROLL}, {size, {600, 300}}]),
-    wxScrolledWindow:setScrollbars(Panel, 5, 5, 600, 300),
-    wxScrolledWindow:setScrollRate(Panel, 5, 5),
-    create_list({Panel, []}),
-    wxFrame:connect(WxFrame, close_window, []),
-    wxPanel:connect(Panel, scrollwin_bottom, [{callback, fun scroll_event/2}]),
-    wxPanel:connect(Panel, scrollwin_top, [{callback, fun scroll_event/2}]),
-    wxPanel:connect(Panel, scrollwin_lineup, [{callback, fun scroll_event/2}]),
-    wxPanel:connect(Panel, scrollwin_linedown, []),
-    wxPanel:connect(Panel, scrollwin_pageup, []),
-    wxPanel:connect(Panel, scrollwin_pagedown, []),
-    wxPanel:connect(Panel, key_up, []),
-    wxFrame:connect(WxFrame, key_up, []),
-    wxFrame:show(WxFrame),
-    State = #state{parent = WxFrame, config = Config, panel = Panel},
-    gproc:reg_other({n, l, {?MODULE, nostr_feed}}, self()),
-    {WxFrame, State}.
-
-create_list({Parent, _Notes}) ->
-    Sizer = wxBoxSizer:new(?wxVERTICAL),
-    wxPanel:setSizer(Parent, Sizer),
-    %% Initial load of notes
-    Notes = fetch_notes(0),
-    lists:map(
-        fun(Note) ->
-            Widget = render_list_item(Parent, Note),
-            wxSizer:add(Sizer, Widget, [{proportion, 1}, {flag, ?wxEXPAND bor ?wxALL}, {border, 5}])
-        end,
-        Notes
-    ),
-    {Sizer, 0}.
-
-scroll_event(Event, {Sizer, Offset}) ->
-    ScrollPos = wxScrolledWindow:getScrollPos(wxWindow:getParent(Event), ?wxVERTICAL),
-    MaxScroll = wxScrolledWindow:getScrollRange(wxWindow:getParent(Event), ?wxVERTICAL),
-    ?LOG_DEBUG("Scroll event ~p ~p ~p", [Event, Sizer, Offset]),
-    %% Load more items if near bottom
-    if
-        ScrollPos > MaxScroll - 50 ->
-            NewNotes = fetch_notes(Offset + 10),
-            lists:map(
-                fun(Note) ->
-                    Widget = render_list_item(wxWindow:getParent(Event), Note),
-                    wxSizer:add(Sizer, Widget, 0, ?wxEXPAND + ?wxALL, 5)
-                end,
-                NewNotes
-            ),
-            wxPanel:layout(wxWindow:getParent(Event)),
-            {Sizer, Offset + 10};
-        true ->
-            {Sizer, Offset}
-    end.
-
-render_list_item(Parent, #note{id = Id, content = Content, author = Author, timestamp = Timestamp}) ->
-    ItemPanel = wxPanel:new(Parent),
-    ItemSizer = wxBoxSizer:new(?wxHORIZONTAL),
-    NoteId = wxStaticText:new(ItemPanel, ?wxID_ANY, integer_to_list(Id), [{style, ?wxALIGN_LEFT}]),
-    AuthorText = wxStaticText:new(ItemPanel, ?wxID_ANY, Author, [{style, ?wxALIGN_LEFT}]),
-    ContentText = wxStaticText:new(ItemPanel, ?wxID_ANY, Content, [{style, ?wxALIGN_LEFT}]),
-    TimestampText = wxStaticText:new(ItemPanel, ?wxID_ANY, Timestamp, [{style, ?wxALIGN_RIGHT}]),
-    ReactionButton = wxButton:new(ItemPanel, ?wxID_ANY, [{label, "React"}]),
-    ShareButton = wxButton:new(ItemPanel, ?wxID_ANY, [{label, "Share"}]),
-    SzFlags = [{proportion, 0}, {flag, ?wxALIGN_CENTER_VERTICAL}, {border, 15}],
-    wxSizer:add(ItemSizer, NoteId, SzFlags),
-    wxSizer:add(ItemSizer, AuthorText, SzFlags),
-    wxSizer:add(ItemSizer, ContentText, SzFlags),
-    wxSizer:add(ItemSizer, TimestampText, SzFlags),
-    wxSizer:add(ItemSizer, ReactionButton, SzFlags),
-    wxSizer:add(ItemSizer, ShareButton, SzFlags),
-    wxPanel:setSizer(ItemPanel, ItemSizer),
-    ItemPanel.
-
-close() ->
-    case gproc:lookup_local_name({?MODULE, nostr_feed}) of
-        undefined -> ok;
-        Pid -> wx_object:call(Pid, shutdown)
+start(Config) ->
+    case code:ensure_loaded(erm_gtk_session) of
+        {module, Session} ->
+            case Session:ensure_ready() of
+                ok -> gen_server:start_link({local, ?MODULE}, ?MODULE, Config, []);
+                {error, _} = Error -> Error
+            end;
+        {error, _} -> {error, gtk_unavailable}
     end.
 
 show() ->
-    case gproc:lookup_local_name({?MODULE, nostr_feed}) of
+    case whereis(?MODULE) of
         undefined -> start([]);
-        Pid -> wx_object:call(Pid, show)
+        Pid -> gen_server:call(Pid, show)
     end.
 
-fetch_notes(Offset) ->
-    %% Mock data for simplicity; replace with actual fetching logic
-    lists:map(
-        fun(N) ->
-            #note{
-                id = Offset + N,
-                content = "Note " ++ integer_to_list(Offset + N),
-                author = "Author" ++ integer_to_list(N),
-                timestamp = "2024-12-28 10:" ++ integer_to_list(N * 10)
-            }
-        end,
-        lists:seq(1, 20)
-    ).
+close() ->
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid -> gen_server:stop(Pid)
+    end.
 
-handle_event(
-    #wx{id = Id, event = #wxCommand{type = command_button_clicked}},
-    State = #state{parent = Parent}
-) ->
-    B0 = wxWindow:findWindowById(Id, [{parent, Parent}]),
-    Butt = wx:typeCast(B0, wxButton),
-    handle_button_click(wxButton:getLabel(Butt), State);
-handle_event(_Ev = #wx{event = #wxKey{keyCode = 27}}, State = #state{parent = Frame}) ->
-    ?LOG_DEBUG("Got Escape Key ~n", []),
-    wxWindow:close(Frame),
-    {stop, normal, State};
-handle_event(_Ev = #wx{event = #wxClose{}}, State = #state{parent = Frame}) ->
-    ?LOG_DEBUG("Got wxClose Key ~n", []),
-    wxWindow:close(Frame),
-    ?LOG_DEBUG("handled wxClose Key ~n", []),
-    {stop, normal, State};
-handle_event(Ev = #wx{}, State) ->
-    ?LOG_DEBUG("Got unhandled Event ~p~n", [Ev]),
-    {noreply, State}.
+init(_Config) ->
+    {module, GS} = code:ensure_loaded(gtkgs),
+    Server = GS:server(),
+    Width = case os:getenv("ERM_LAYOUT_PROFILE") of "pinephone" -> 360; _ -> 600 end,
+    Tree = [{window, nosternity_window, [{title, "Nosternity"}, {width, Width}, {height, 600},
+             {min_width, -1}, {min_height, -1},
+             {chat_shortcuts, true}, {wm_class, "nosternity"}], [
+        {frame, feed_root, [{orient, vertical}, {expand, true}, {spacing, 8}, {margin, 10}], [
+            {label, feed_status, [{label, "Sample feed. Reactions stay local."}, {wrap, true}]},
+            {scrolled, feed_scroll, [{expand, true}, {vscroll, automatic}, {hscroll, never}]},
+            {frame, feed_controls, [{orient, horizontal}, {spacing, 6}], [
+                {button, previous_page, [{label, "Previous"}, {enable, false}, {hexpand, true}]},
+                {button, next_page, [{label, "Next"}, {hexpand, true}]},
+                {button, compose, [{label, "Compose"}, {hexpand, true}]}
+            ]}
+        ]}
+    ]}],
+    {ok, [Window]} = GS:create_tree(Server, Tree),
+    {Page, 0} = create_list({feed_scroll, []}),
+    ok = GS:config(Window, {show, true}),
+    {ok, #state{gs = GS, window = Window, page = Page, monitor = monitor(process, Server)}}.
 
-handle_info(Msg, State) ->
-    ?LOG_DEBUG("Got Info ~p~n", [Msg]),
-    {noreply, State}.
+%% Keep the original sample data API independent of GTK and relay state.
+fetch_notes(Offset) when is_integer(Offset), Offset >= 0 ->
+    [#note{id = Offset + N, content = "Note " ++ integer_to_list(Offset + N),
+           author = "Author" ++ integer_to_list(N),
+           timestamp = lists:flatten(io_lib:format("2024-12-28 10:~2..0B", [N]))}
+     || N <- lists:seq(1, ?PAGE_SIZE)].
 
-handle_button_click(1, State) ->
-    %% Handle React button click
-    io:format("React button clicked.~n"),
-    State;
-handle_button_click(2, State) ->
-    %% Handle Share button click
-    io:format("Share button clicked.~n"),
-    State;
-handle_button_click(_, State) ->
-    %% Default handler for unrecognized buttons
-    State.
+create_list({Parent, []}) -> create_list({Parent, fetch_notes(0)});
+create_list({Parent, [#note{id = Id} | _] = Notes}) ->
+    {module, GS} = code:ensure_loaded(gtkgs),
+    {ok, [Page]} = GS:create_tree(Parent, [
+        {frame, [{orient, vertical}, {spacing, 12}, {hexpand, true}],
+            [item(Note) || Note <- Notes]}
+    ]),
+    {Page, Id - 1}.
 
-handle_call(Msg, _From, State) ->
-    ?LOG_DEBUG("Got Call ~p~n", [Msg]),
-    {reply, ok, State}.
+render_list_item(Parent, Note) ->
+    {module, GS} = code:ensure_loaded(gtkgs),
+    {ok, [Ref]} = GS:create_tree(Parent, [item(Note)]),
+    Ref.
 
-handle_cast(Msg, State) ->
-    ?LOG_DEBUG("Got cast ~p~n", [Msg]),
-    {noreply, State}.
+item(#note{id = Id, content = Content, author = Author, timestamp = Timestamp}) ->
+    Heading = unicode:characters_to_binary(io_lib:format("#~B  ~ts  ~ts", [Id, Author, Timestamp])),
+    {frame, [{orient, vertical}, {spacing, 4}], [
+        {label, [{label, Heading}, {wrap, true}]},
+        {label, [{label, Content}, {wrap, true}]},
+        {frame, [{orient, horizontal}, {spacing, 6}], [
+            {button, [{label, "React locally"}, {data, react}]},
+            {button, [{label, "Copy text"}, {data, {copy, Content}}]}
+        ]}
+    ]}.
 
-code_change(_, _, State) -> {stop, ignore, State}.
+handle_call(show, _, #state{gs = GS, window = Window} = S) ->
+    {reply, GS:config(Window, [{show, true}, {focus, true}]), S};
+handle_call(shutdown, _, S) -> {stop, normal, ok, S};
+handle_call(_, _, S) -> {reply, {error, unsupported_request}, S}.
 
-terminate(_Reason, _State = #state{parent = Frame}) ->
-    wxFrame:destroy(Frame),
-    wx:destroy().
+handle_cast(_, S) -> {noreply, S}.
+
+handle_info({gtkgs, next_page, click, _, _}, S) ->
+    page(S#state.offset + ?PAGE_SIZE, S);
+handle_info({gtkgs, previous_page, click, _, _}, S) ->
+    page(max(0, S#state.offset - ?PAGE_SIZE), S);
+handle_info({gtkgs, Button, click, react, _}, #state{gs = GS} = S) ->
+    _ = GS:config(Button, [{label, "Liked locally"}, {enable, false}]),
+    {noreply, S};
+handle_info({gtkgs, _, click, {copy, Text}, _}, #state{gs = GS, window = Window} = S) ->
+    _ = GS:config(Window, {clipboard_text, unicode:characters_to_binary(Text)}),
+    {noreply, S};
+handle_info({gtkgs, compose, click, _, _}, #state{gs = GS} = S) ->
+    %% Open the local preview composer without signing or publishing anything.
+    Result = case code:ensure_loaded(erm_nostr_client) of
+        {module, Composer} -> Composer:show();
+        {error, _} = Error -> Error
+    end,
+    case Result of
+        {error, _} -> GS:config(feed_status, {label, "ERM composer unavailable."});
+        _ -> ok
+    end,
+    {noreply, S};
+handle_info({gtkgs, nosternity_window, keypress, _, [escape | _]}, S) ->
+    {stop, normal, S};
+handle_info({gtkgs, nosternity_window, Event, _, _}, S) when Event =:= destroy; Event =:= hidden ->
+    {stop, normal, S};
+handle_info({'DOWN', Ref, process, _, _}, #state{monitor = Ref} = S) ->
+    {stop, normal, S};
+handle_info(_, S) -> {noreply, S}.
+
+page(Offset, #state{gs = GS, page = Old} = S) ->
+    ok = GS:destroy(Old),
+    {New, Offset} = create_list({feed_scroll, fetch_notes(Offset)}),
+    ok = GS:config(previous_page, {enable, Offset > 0}),
+    _ = GS:config(feed_scroll, {scroll_y, 0}),
+    {noreply, S#state{page = New, offset = Offset}}.
+
+terminate(_, #state{gs = GS, window = Window}) ->
+    try GS:destroy(Window) catch _:_ -> ok end.
+code_change(_, S, _) -> {ok, S}.

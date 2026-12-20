@@ -37,7 +37,7 @@ erm_chat:show().
 ```
 
 You can also select **ECAI Chat** in the existing ERM launcher or the tray's
-**Apps** menu. These optional entries do not make the chat client depend on wx.
+**Apps** menu.
 In an existing desktop user service, rebuild/redeploy the user release through
 your normal packaging flow, then open its shell and call `erm_chat:show/0`.
 

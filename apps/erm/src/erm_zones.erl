@@ -1,270 +1,170 @@
-%%%-------------------------------------------------------------------
-%%% @doc
-%%%  Filterable world clock list showing Zone | Time | Abbrev | UTC Offset
-%%%  Mirrors erm_dose patterns: wx_object, gproc registration, sizers, events.
-%%%  Requires GNU date in PATH for TZ conversions.
-%%%
-%%%  show()  -> opens or focuses the window
-%%%  close() -> hides the window
-%%%
-%%%-------------------------------------------------------------------
+%% Filterable world clock, sharing ERM's zoneinfo reader with the panel.
 -module(erm_zones).
 -author("Steven Joseph <steven@stevenjoseph.in>").
+-behaviour(gen_server).
 
--behaviour(wx_object).
+-export([start/1, show/0, close/0]).
+-export([init/1, terminate/2, code_change/3, handle_info/2, handle_call/3, handle_cast/2]).
 
--include_lib("wx/include/wx.hrl").
--include_lib("kernel/include/logger.hrl").
+-record(state, {window, gtk_monitor, db, zones, timer_ref}).
 
--export([
-    start/1,
-    init/1,
-    terminate/2,
-    code_change/3,
-    handle_info/2,
-    handle_call/3,
-    handle_cast/2,
-    handle_event/2
-]).
--export([show/0, close/0]).
-
--define(TIMER_INTERVAL_MS, 1000).
--define(WINDOW_TITLE, "erm_zones").
--define(GPROC_NAME, {?MODULE, erm_zones}).
-
--record(state, {
-    parent,
-    panel,
-    %% wxListCtrl
-    list,
-    %% wxTextCtrl
-    filter_txt,
-    %% all zones
-    zones_all = [],
-    %% filtered zones
-    zones_view = [],
-    timer_ref
-}).
-
-%% Curated default list (same spirit as your Python)
 zones_default() ->
     [
-        "Australia/Sydney",
-        "America/Los_Angeles",
-        "UTC",
-        "US/Eastern",
-        "Europe/Amsterdam",
-        "Asia/Calcutta",
-        "Asia/Riyadh",
-        "Asia/Kuala_Lumpur",
-        "Asia/Singapore",
-        "Europe/Rome",
-        "Asia/Ho_Chi_Minh",
-        "Africa/Lagos"
+        <<"Australia/Sydney">>,
+        <<"America/Los_Angeles">>,
+        <<"UTC">>,
+        <<"America/New_York">>,
+        <<"Europe/Amsterdam">>,
+        <<"Asia/Kolkata">>,
+        <<"Asia/Riyadh">>,
+        <<"Asia/Kuala_Lumpur">>,
+        <<"Asia/Singapore">>,
+        <<"Europe/Rome">>,
+        <<"Asia/Ho_Chi_Minh">>,
+        <<"Africa/Lagos">>
     ].
 
-%% You can extend this to many more (e.g., read from /usr/share/zoneinfo)
-zones_all() ->
-    zones_default().
+%% Minimal tzdata packages may omit backward links. Keep the original
+%% display names, but read the canonical zone files.
+display_name(<<"America/New_York">>) -> <<"US/Eastern">>;
+display_name(<<"Asia/Kolkata">>) -> <<"Asia/Calcutta">>;
+display_name(Id) -> Id.
 
 start(Config) ->
-    wx_object:start_link(?MODULE, Config, []).
+    case erm_gtk_session:ensure_ready() of
+        ok -> gen_server:start_link({local, ?MODULE}, ?MODULE, Config, []);
+        Error -> Error
+    end.
 
 show() ->
-    case gproc:lookup_local_name({n, l, ?GPROC_NAME}) of
-        undefined -> start([]);
-        Pid -> wx_object:call(Pid, show)
+    case whereis(?MODULE) of
+        undefined ->
+            case start([]) of
+                {error, {already_started, Pid}} -> gen_server:call(Pid, show);
+                Result -> Result
+            end;
+        Pid -> gen_server:call(Pid, show)
     end.
 
 close() ->
-    case gproc:lookup_local_name({n, l, ?GPROC_NAME}) of
+    case whereis(?MODULE) of
         undefined -> ok;
-        Pid -> wx_object:call(Pid, close)
+        Pid -> gen_server:call(Pid, close)
     end.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% wx_object callbacks
 
 init(_Config) ->
-    Env = persistent_term:get(erm_wx_env),
-    wx:set_env(Env),
-    Frame = wxFrame:new(
-        wx:null(),
-        ?wxID_ANY,
-        ?WINDOW_TITLE,
-        [
-            {style,
-                (?wxDEFAULT_FRAME_STYLE bor ?wxWANTS_CHARS) band
-                    (bnot ?wxSYSTEM_MENU)}
-        ]
-    ),
-    Panel = wxPanel:new(Frame, []),
-
-    %% Controls
-    FilterLbl = wxStaticText:new(Panel, ?wxID_ANY, "Filter zones:"),
-    FilterTxt = wxTextCtrl:new(Panel, ?wxID_ANY, [{value, ""}]),
-
-    List = wxListCtrl:new(Panel, ?wxID_ANY, [{style, ?wxLC_REPORT bor ?wxLC_SINGLE_SEL}]),
-    ok = wxListCtrl:insertColumn(List, 0, "Zone", []),
-    ok = wxListCtrl:insertColumn(List, 1, "Time", []),
-    ok = wxListCtrl:insertColumn(List, 2, "Abbrev", []),
-    ok = wxListCtrl:insertColumn(List, 3, "UTC Offset", []),
-
-    %% Layout
-    TopSizer = wxBoxSizer:new(?wxVERTICAL),
-    FilterRow = wxBoxSizer:new(?wxHORIZONTAL),
-    wxSizer:add(FilterRow, FilterLbl, [{flag, ?wxALIGN_CENTER_VERTICAL bor ?wxALL}, {border, 5}]),
-    wxSizer:add(FilterRow, FilterTxt, [{proportion, 1}, {flag, ?wxEXPAND bor ?wxALL}, {border, 5}]),
-    wxSizer:add(TopSizer, FilterRow, [{flag, ?wxEXPAND}]),
-    wxSizer:add(TopSizer, List, [{proportion, 1}, {flag, ?wxEXPAND bor ?wxALL}, {border, 5}]),
-    wxPanel:setSizer(Panel, TopSizer),
-
-    %% Events
-    wxTextCtrl:connect(FilterTxt, command_text_updated, []),
-    wxFrame:connect(Frame, close_window),
-
-    %% Prepare state
-    Zones = zones_all(),
-    State0 = #state{
-        parent = Frame,
-        panel = Panel,
-        list = List,
-        filter_txt = FilterTxt,
-        zones_all = Zones,
-        zones_view = Zones
-    },
-
-    %% Populate list and start timer
-    populate_list(State0),
-    fit_columns(List),
-    wxFrame:show(Frame),
-
-    gproc:reg_other({n, l, ?GPROC_NAME}, self()),
-    erlang:send_after(?TIMER_INTERVAL_MS, self(), tick),
-    {Frame, State0}.
-
-terminate(_Reason, #state{parent = Frame}) ->
-    erm_otp_compat:catch_value(fun() -> wxFrame:destroy(Frame) end),
-    erm_otp_compat:destroy_wx().
-
-code_change(_OldVsn, _NewVsn, State) ->
-    {ok, State}.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% Events
-
-handle_event(#wx{event = #wxCommand{type = command_text_updated}}, State0 = #state{}) ->
-    Filter = string:lowercase(wxTextCtrl:getValue(State0#state.filter_txt)),
-    All = State0#state.zones_all,
-    View = [Z || Z <- All, string:find(string:lowercase(Z), Filter) =/= nomatch],
-    State1 = State0#state{zones_view = View},
-    populate_list(State1),
-    {noreply, State1};
-handle_event(#wx{event = #wxClose{}}, State = #state{parent = Frame}) ->
-    wxWindow:hide(Frame),
-    {noreply, State};
-handle_event(Ev, State) ->
-    ?LOG_DEBUG("Unhandled event: ~p", [Ev]),
-    {noreply, State}.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% Gen_server-ish
-
-handle_info(tick, State0 = #state{}) ->
-    update_times(State0),
-    erlang:send_after(?TIMER_INTERVAL_MS, self(), tick),
-    {noreply, State0};
-handle_info(Msg, State) ->
-    ?LOG_DEBUG("Info ~p", [Msg]),
-    {noreply, State}.
-
-handle_call(show, _From, State = #state{parent = Frame}) ->
-    wxFrame:show(Frame),
-    {reply, ok, State};
-handle_call(close, _From, State = #state{parent = Frame}) ->
-    wxFrame:hide(Frame),
-    {reply, ok, State};
-handle_call(Msg, _From, State) ->
-    ?LOG_DEBUG("Call ~p", [Msg]),
-    {reply, ok, State}.
-
-handle_cast(Msg, State) ->
-    ?LOG_DEBUG("Cast ~p", [Msg]),
-    {noreply, State}.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% UI helpers
-
-populate_list(#state{list = List, zones_view = Zones}) ->
-    wxListCtrl:deleteAllItems(List),
-    lists:foreach(
-        fun(Zone) ->
-            _Idx = wxListCtrl:insertItem(List, 999999, Zone),
-            ok
-        end,
-        Zones
-    ).
-
-fit_columns(List) ->
-    %% autosize to header/content
-    wxListCtrl:setColumnWidth(List, 0, -2),
-    wxListCtrl:setColumnWidth(List, 1, -2),
-    wxListCtrl:setColumnWidth(List, 2, -2),
-    wxListCtrl:setColumnWidth(List, 3, -2),
-    ok.
-
-update_times(_State = #state{list = List, zones_view = Zones}) ->
-    Epoch = erlang:system_time(second),
-    lists:foldl(
-        fun(Zone, Row) ->
-            {TimeStr, Abbr, Off} = zone_line(Zone, Epoch),
-            ok = wxListCtrl:setItem(List, Row, 1, TimeStr),
-            ok = wxListCtrl:setItem(List, Row, 2, Abbr),
-            ok = wxListCtrl:setItem(List, Row, 3, Off),
-            Row + 1
-        end,
-        0,
-        Zones
-    ),
-    ok.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% Time conversion via GNU date
-%%
-%% We ask GNU date to render a fixed epoch under TZ=<Zone>:
-%%   TZ=Europe/Rome date -d @1695000000 '+%Y-%m-%d %H:%M:%S %Z %z'
-%% Returns like: "2025-09-18 10:20:00 CEST +0200"
-%% We split into time, abbrev, and numeric offset -> "UTC+02:00"
-
-zone_line(Zone, Epoch) ->
-    Cmd = io_lib:format(
-        "TZ=~ts date -d @~ts '+%Y-%m-%d %H:%M:%S %Z %z'",
-        [Zone, integer_to_list(Epoch)]
-    ),
-    Out0 = os:cmd(lists:flatten(Cmd)),
-    Out = string:trim(Out0),
-    %% Expect 4 tokens: Date, Time, Abbrev, +HHMM
-    case string:tokens(Out, " ") of
-        [Date, Time, Abbrev, OffsetHM] ->
-            {DateTime, OffStr} = {Date ++ " " ++ Time, human_offset(OffsetHM)},
-            {DateTime, Abbrev, OffStr};
-        _ ->
-            %% Fallback: just echo what we got, best effort
-            {Out, "", ""}
+    Server = gtkgs:server(),
+    case gtkgs:create_tree(Server, tree()) of
+        {ok, [Window]} ->
+            S = #state{window = Window, gtk_monitor = monitor(process, Server),
+                       db = erm_panel_clock:load(), zones = zones_default()},
+            {ok, present(S)};
+        {error, Reason} -> {stop, Reason}
     end.
 
-human_offset(Offset) when is_binary(Offset) ->
-    human_offset(binary_to_list(Offset));
-human_offset(Offset) when is_list(Offset) ->
-    case Offset of
-        "+0000" ->
-            "UTC+00:00";
-        "-0000" ->
-            "UTC+00:00";
-        [Sign, H1, H2, M1, M2] when (Sign == $+ orelse Sign == $-) ->
-            lists:flatten(io_lib:format("UTC~c~c~c:~c~c", [Sign, H1, H2, M1, M2]));
-        _ ->
-            Offset
-    end;
-human_offset(Other) ->
-    Other.
+tree() ->
+    [{window, zones_window, [{title, "World clock"}, {wm_class, "erm_zones"}, {width, 340},
+                             {height, 460}, {show, false}, {chat_shortcuts, true}], [
+        {frame, [{orient, vertical}, {spacing, 12}, {margin, 12}], [
+            {entry, zones_filter, [{placeholder, "Filter zones"}, {accessible_label, "Filter zones"},
+                                  {min_height, 44}, {change_events, true}]},
+            {scrolled, [{orient, vertical}, {expand, true}, {hscroll, never}, {vscroll, automatic}], [
+                {label, zones_clock, [{align, start}, {wrap, true}, {selectable, true},
+                                     {class, "monospace"}]}
+            ]}
+        ]}
+    ]}].
+
+handle_call(show, _From, S) ->
+    {reply, ok, present(S)};
+handle_call(close, _From, S) ->
+    {reply, ok, hide(S)};
+handle_call(_, _From, S) ->
+    {reply, {error, unsupported}, S}.
+
+handle_cast(_, S) -> {noreply, S}.
+
+handle_info({timeout, Ref, tick}, S = #state{timer_ref = Ref}) when is_reference(Ref) ->
+    {noreply, refresh(S#state{timer_ref = undefined})};
+handle_info({gtkgs, zones_filter, change, _, [#{text := Text}]}, S) ->
+    Updated = S#state{zones = filter(Text)},
+    render(Updated),
+    {noreply, Updated};
+handle_info({gtkgs, zones_window, keypress, _, [escape | _]}, S) ->
+    {noreply, hide(S)};
+handle_info({gtkgs, zones_window, hidden, _, _}, S) ->
+    {noreply, pause(S)};
+handle_info({gtkgs, zones_window, destroy, _, _}, S) ->
+    {stop, normal, S};
+handle_info({'DOWN', Ref, process, _, _}, S = #state{gtk_monitor = Ref}) ->
+    {stop, normal, S};
+handle_info(_, S) ->
+    {noreply, S}.
+
+present(S) ->
+    Updated = refresh(pause(S)),
+    ok = gtkgs:config(S#state.window, {show, true}),
+    Updated.
+
+hide(S) ->
+    ok = gtkgs:config(S#state.window, {show, false}),
+    pause(S).
+
+%% A hidden clock must not keep waking the phone once a second.
+pause(S = #state{timer_ref = undefined}) -> S;
+pause(S = #state{timer_ref = Ref}) ->
+    erlang:cancel_timer(Ref),
+    S#state{timer_ref = undefined}.
+
+refresh(S) ->
+    render(S),
+    S#state{timer_ref = erlang:start_timer(1000, self(), tick)}.
+
+filter(Text) ->
+    Needle = binary:replace(string:lowercase(string:trim(Text)), <<" ">>, <<"_">>, [global]),
+    [Id || Id <- zones_default(),
+           Needle =:= <<>> orelse binary:match(string:lowercase(Id), Needle) =/= nomatch orelse
+           binary:match(string:lowercase(display_name(Id)), Needle) =/= nomatch].
+
+render(#state{db = Db, zones = Zones}) ->
+    Epoch = erlang:system_time(second),
+    Rows = erm_panel_clock:pins(Db, Epoch, Zones),
+    Text = case Rows of
+        [] -> <<"No matching zones">>;
+        _ -> iolist_to_binary(lists:join("\n\n", [zone_line(Row, Epoch) || Row <- Rows]))
+    end,
+    ok = gtkgs:config(zones_clock, {label, Text}).
+
+zone_line(#{zone := Zone, offset := <<"UTC", Shift/binary>>, abbr := Abbr}, Epoch) ->
+    %% Use the offset valid at this instant, including daylight saving changes.
+    Timestamp = calendar:system_time_to_rfc3339(Epoch,
+        [{offset, binary_to_list(Shift)}, {time_designator, $\s}]),
+    [display_name(Zone), "  ", Abbr, "\n", lists:sublist(Timestamp, 19), "  UTC", Shift].
+
+code_change(_, _, S) -> {ok, S}.
+
+terminate(_, S) ->
+    pause(S),
+    try gtkgs:destroy(S#state.window) catch _:_ -> ok end,
+    ok.
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+filter_test() ->
+    ?assertEqual(zones_default(), filter(<<"">>)),
+    ?assertEqual([<<"America/Los_Angeles">>], filter(<<"LOS ANGELES">>)),
+    ?assertEqual([<<"America/New_York">>], filter(<<"US/Eastern">>)),
+    ?assertEqual([], filter(<<"nowhere">>)).
+
+zone_line_test() ->
+    Row = #{zone => <<"America/New_York">>, offset => <<"UTC-05:00">>, abbr => <<"EST">>},
+    ?assertEqual(<<"US/Eastern  EST\n1969-12-31 19:00:00  UTC-05:00">>,
+                 iolist_to_binary(zone_line(Row, 0))).
+
+pause_test() ->
+    Ref = erlang:start_timer(60000, self(), tick),
+    S = pause(#state{timer_ref = Ref}),
+    ?assertEqual(false, erlang:read_timer(Ref)),
+    ?assertEqual({noreply, S}, handle_info({timeout, Ref, tick}, S)).
+-endif.

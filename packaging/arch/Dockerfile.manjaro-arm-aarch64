@@ -81,14 +81,13 @@ for ring in "${keyrings[@]}"; do
     pacman-key --populate "$(basename "$ring" .gpg)"
 done
 packages=(
-    base-devel ca-certificates git curl wget which util-linux
-    tar gzip unzip xz zstd patch pkgconf cmake ninja binutils file
-    gcc make fakeroot pacman-contrib ccache jq python
-    erlang-core erlang-inets erlang-mnesia erlang-public_key erlang-ssl
-    erlang-sasl erlang-runtime_tools erlang-os_mon erlang-ssh
-    erlang-tools erlang-syntax_tools erlang-parsetools erlang-erl_interface
-    rebar3 openssl gmp libsodium libcap libx11 libxcb xcb-proto
-    gtk4 libshumate kubo pass
+    base-devel ca-certificates git curl wget which
+    util-linux tar gzip unzip xz zstd
+    patch pkgconf cmake ninja binutils file
+    gcc make fakeroot pacman-contrib ccache jq
+    openssl gmp libsodium libcap libx11
+    libxcb xcb-proto gtk4 libshumate kubo pass
+    ncurses perl autoconf m4 zlib
 )
 for attempt in 1 2 3; do
     if pacman -Syu "${pacman_download_options[@]}" --noconfirm --needed "${packages[@]}"; then
@@ -106,8 +105,70 @@ max_glibc="$(printf '%s\n%s\n' "$actual_glibc" "$TARGET_GLIBC" | sort -V | tail 
 [[ "$max_glibc" == "$TARGET_GLIBC" ]] || {
     echo "ERROR: builder glibc $actual_glibc exceeds Manjaro target $TARGET_GLIBC" >&2; exit 1;
 }
-otp="$(erl -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().' 2>/dev/null)"
-erts="$(erl -noshell -eval 'io:format("~s",[erlang:system_info(version)]),halt().' 2>/dev/null)"
+# Install the native toolchain in the image. The Manjaro ARM database in
+# this build has neither the expected Erlang split packages nor rebar3.
+case "${TARGET_OTP_MAJOR}/${TARGET_ERTS_MAJOR}" in
+    28/16)
+        otp_source=28.5.0.10
+        otp_sha=b90f92a1be8a55b0c8ce02080ca76350214513817ee9f83e20a5a4c7f03bfe39 ;;
+    29/17)
+        otp_source=29.2
+        otp_sha=b5d2a40c3503c0f2e930e69eb349b50cdf6a52dbcbc56c7efc8c0942dd27d0b1 ;;
+    *)
+        echo "Unsupported OTP/ERTS target $TARGET_OTP_MAJOR/$TARGET_ERTS_MAJOR. PinePhone requires OTP 28 or 29." >&2
+        exit 1 ;;
+esac
+rebar_source=3.28.1
+rebar_sha=6f2200d770da84ddd9fee1509d5a0530179e69d286e2ac2b5fa21fbf88ec6ba7
+source_tmp=$(mktemp -d /tmp/damage-otp.XXXXXXXX)
+trap 'rm -rf -- "$source_tmp"' EXIT
+(
+    cd "$source_tmp"
+    export LANG=C LC_ALL=C
+    umask 022
+    fetch_source() {
+        local name=$1 url=$2 expected=$3
+        curl --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 30 \
+             --fail --show-error --silent --location -o "$name.tar.gz" "$url"
+        printf '%s  %s.tar.gz\n' "$expected" "$name" | sha256sum --check -
+        mkdir "$name"
+        tar --no-same-owner -xzf "$name.tar.gz" --strip-components=1 -C "$name"
+    }
+    fetch_source otp "https://github.com/erlang/otp/releases/download/OTP-$otp_source/otp_src_$otp_source.tar.gz" "$otp_sha"
+    fetch_source rebar "https://github.com/erlang/rebar3/archive/refs/tags/$rebar_source.tar.gz" "$rebar_sha"
+    # Preserve the standard /usr/bin and /usr/lib/erlang paths in later layers.
+    export ERL_FLAGS='+S 2:2 +A 2 +SDcpu 1:1 +SDio 1'
+    (
+        cd otp
+        ./configure --prefix=/usr --libdir=/usr/lib --without-wx --without-javac --without-odbc --with-ssl=/usr
+        make -j"$BUILD_JOBS"
+        make install
+    )
+    hash -r
+    root=$(erl -boot no_dot_erlang -noinput -noshell -eval '
+        true = lists:prefix("aarch64", erlang:system_info(system_architecture)),
+        {ok, _} = application:ensure_all_started(ssl),
+        {module, compile} = code:ensure_loaded(compile),
+        {module, erl_syntax} = code:ensure_loaded(erl_syntax),
+        io:format("~s", [code:root_dir()]), halt().')
+    for dep in usr/include/erl_nif.h usr/include/ei.h usr/lib/libei.a bin/erlc bin/escript; do
+        test -s "$root/$dep" || { echo "Incomplete OTP installation, missing $root/$dep" >&2; exit 1; }
+    done
+    (
+        cd rebar
+        ./bootstrap
+        install -m 0755 ./rebar3 /usr/bin/rebar3
+    )
+    /usr/bin/rebar3 version
+    install -d /usr/local/share/damage-builder
+    printf 'otp_src_%s.tar.gz %s\nrebar3-%s.tar.gz %s\n' "$otp_source" "$otp_sha" "$rebar_source" "$rebar_sha" \
+        > /usr/local/share/damage-builder/toolchain-sources.txt
+)
+rm -rf -- "$source_tmp"
+trap - EXIT
+hash -r
+otp="$(erl +S 2:2 +A 2 -noshell -eval 'io:format("~s",[erlang:system_info(otp_release)]),halt().' 2>/dev/null)"
+erts="$(erl +S 2:2 +A 2 -noshell -eval 'io:format("~s",[erlang:system_info(version)]),halt().' 2>/dev/null)"
 [[ "$otp" == "$TARGET_OTP_MAJOR" && "$erts" == "$TARGET_ERTS_MAJOR".* ]] || {
     echo "ERROR: builder OTP/ERTS $otp/$erts; required $TARGET_OTP_MAJOR/$TARGET_ERTS_MAJOR.x" >&2
     exit 1
@@ -157,32 +218,93 @@ PC
 pkg-config --exists liboqs
 LIBOQS
 
-ARG BUILDER_UID=1000
+# Builder identity is independent of the installing login and phone service.
+# Keep this layer below the two expensive native builds.
+ARG BUILDER_UID=auto
 RUN <<'SETUP'
-[[ "$BUILDER_UID" =~ ^[1-9][0-9]*$ ]] || exit 1
-if ! id damage >/dev/null 2>&1; then
-    useradd --create-home --user-group --uid "$BUILDER_UID" damage
+export LANG=C LC_ALL=C
+fail() { echo "ERROR: $*" >&2; exit 1; }
+uid_args=()
+if [[ "$BUILDER_UID" != auto ]]; then
+    [[ "$BUILDER_UID" =~ ^[1-9][0-9]{0,4}$ ]] && (( BUILDER_UID <= 60000 )) ||
+        fail 'BUILDER_UID must be auto or a positive UID up to 60000'
+    uid_args=(--uid "$BUILDER_UID")
 fi
+if ! id -u damage >/dev/null 2>&1; then
+    if [[ "$BUILDER_UID" != auto ]] && getent passwd "$BUILDER_UID" >/dev/null; then
+        fail "UID $BUILDER_UID is already in use. Omit BUILDER_UID to allocate a free UID."
+    fi
+    if getent group damage >/dev/null; then
+        fail 'The base image contains an unrelated damage group'
+    fi
+    useradd --create-home --home-dir /home/damage --user-group "${uid_args[@]}" damage
+fi
+uid=$(id -u damage)
+gid=$(id -g damage)
+[[ "$uid" != 0 && "$gid" != 0 && "$(id -gn damage)" == damage &&
+   "$(getent passwd damage | cut -d: -f6)" == /home/damage &&
+   "$(getent passwd "$uid" | cut -d: -f1)" == damage ]] ||
+    fail 'Expected a non-root damage account with its own group and /home/damage'
+[[ "$BUILDER_UID" == auto || "$BUILDER_UID" == "$uid" ]] ||
+    fail "Existing damage UID $uid does not match BUILDER_UID=$BUILDER_UID"
+echo "[damagebdd] build user damage uid=$uid gid=$gid"
 install -d -o damage -g damage -m 0755 /opt/workspace \
     /home/damage/.cache /home/damage/.cache/ccache \
     /home/damage/.local /home/damage/.local/erm-voice
 install -d -o damage -g damage -m 0700 /home/damage/.cache/erm-native-voice
-pkg-config --exists gtk4 shumate-1.0 liboqs
-command -v rebar3
-command -v makepkg
-command -v readelf
+
+# Older Manjaro ARM images can ship uncompiled locale definitions.
+if [[ "$(LC_ALL=C.UTF-8 locale charmap 2>/dev/null)" != UTF-8 ]] &&
+   [[ -r /usr/share/i18n/locales/C ]] && command -v localedef >/dev/null; then
+    localedef --no-archive -i C -f UTF-8 C.utf8 ||
+        echo 'WARNING: could not generate the optional C.UTF-8 locale' >&2
+fi
+
+# Shared by the release feature and the local-only runner.
+install -d /usr/local/bin
+cat >/usr/local/bin/damage-builder-check <<'CHECK'
+#!/bin/bash
+set -euo pipefail
+fail() { echo "[damagebdd] $*" >&2; exit 1; }
+[[ $(id -un) == damage && $EUID != 0 && $(id -g) != 0 ]] || fail 'Run as the non-root damage user'
+[[ $(uname -m) == aarch64 ]] || fail 'Expected an AArch64 userland'
+for path in "$HOME" "$HOME/.cache" "${XDG_CACHE_HOME:-$HOME/.cache}" "${CCACHE_DIR:-$HOME/.cache/ccache}" /opt/workspace; do
+    [[ -d "$path" && -w "$path" && -x "$path" ]] || fail "Unwritable build directory $path"
+done
+for cmd in cc c++ git make flock makepkg fakeroot pkg-config erl erlc escript rebar3 readelf tar zstd; do
+    command -v "$cmd" >/dev/null || fail "Missing tool $cmd"
+done
+[[ $(cc -dumpmachine) == aarch64* ]] || fail 'Expected an AArch64 compiler'
+pkg-config --print-errors --exists gtk4 shumate-1.0 x11 xcb xcb-dpms xcb-screensaver openssl gmp libsodium liboqs
+for file in usr/include/erl_nif.h usr/include/ei.h usr/lib/libei.a; do
+    test -s "/usr/lib/erlang/$file" || fail "Missing Erlang development file $file"
+done
+rebar3 version
+echo "[damagebdd] ARM64 builder ready as $(id -un) (uid=$(id -u), gid=$(id -g))"
+CHECK
+chmod 0755 /usr/local/bin/damage-builder-check
 SETUP
 
 USER damage
 ENV HOME=/home/damage \
     XDG_CACHE_HOME=/home/damage/.cache \
-    CCACHE_DIR=/home/damage/.cache/ccache
+    CCACHE_DIR=/home/damage/.cache/ccache \
+    PATH="/usr/local/bin:${PATH}"
 WORKDIR /opt/workspace
+RUN cd "$HOME" && damage-builder-check
+CMD ["/bin/bash"]
+
+# Optional local target. The helper supplies only a fresh single-commit Git
+# database in the build context, with no host config, credentials or hooks.
+FROM builder AS local-head
+COPY --chown=damage:damage checkout/ /opt/workspace/.git/
+RUN git checkout --quiet --force --detach HEAD && git rev-parse HEAD
+
+# The CID-backed DamageBDD scenario uses this final target and an empty context.
+FROM builder AS release
 ARG REPO_URL=https://github.com/DamageBDD/DamageBDD.git
 ARG REPO_REF=develop
 RUN <<'SOURCE'
 git clone --branch "$REPO_REF" -- "$REPO_URL" /opt/workspace
-[[ "$(uname -m)" == aarch64 ]] || exit 1
-test -w "$HOME/.cache"
+git rev-parse HEAD
 SOURCE
-CMD ["/bin/bash"]

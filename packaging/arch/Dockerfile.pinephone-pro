@@ -62,7 +62,7 @@ sed -i -E 's/^[#[:space:]]*ParallelDownloads[[:space:]]*=.*/ParallelDownloads = 
 packages=(
     archlinuxarm-keyring base-devel ca-certificates git curl wget which util-linux
     tar gzip unzip xz zstd patch pkgconf cmake ninja binutils file
-    erlang rebar3 jq pacman-contrib ccache python
+    erlang-headless rebar3 jq pacman-contrib ccache python
     openssl gmp libsodium libcap libx11 libxcb xcb-proto
     gtk4 libshumate kubo pass
 )
