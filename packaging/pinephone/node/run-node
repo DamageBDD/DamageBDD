@@ -30,6 +30,8 @@ export DAMAGE_SYS_CONFIG="$config/sys.config" DAMAGE_CONFIG_FILE="$state/damage.
 export BINDIR="$root/erts-$erts/bin" ROOTDIR="$root" EMU=beam PROGNAME=erl ERL_CRASH_DUMP=/dev/null
 mkdir -p "$state"/runtime/{runs,data,ipfs,ecai/state} "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME"
 cd "$state"
+# erlexec needs a command shell even with env -i or a nologin service account.
+export SHELL=/bin/bash
 exec "$BINDIR/erlexec" +S 2:2 +A 2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none \
     -boot "$root/releases/$vsn/start" -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \
     -mode interactive -noshell -noinput -start_epmd false \

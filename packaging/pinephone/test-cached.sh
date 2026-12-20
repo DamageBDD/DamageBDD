@@ -80,6 +80,7 @@ test -s rebar.lock
 (cd "$HOME" && damage-builder-check)
 bash packaging/pinephone/build.sh check-source
 # Exercise the actual checkout before compiling dependencies or a full release.
+bash packaging/pinephone/test.sh .
 bash apps/erm/test/gtk_only/run.sh
 sh bin/check-beam-sources.sh
 bash packaging/pinephone/build.sh check

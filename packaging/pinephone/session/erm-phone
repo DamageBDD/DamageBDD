@@ -105,6 +105,8 @@ case ${1:-open} in
             foreground)
                 finish='ok = file:write_file(filename:join(os:getenv("ERM_USER_RUNTIME_DIR"),"ready"),[os:getpid(),10]).' ;;
         esac
+        # erlexec starts before ERM can initialize the desktop environment.
+        export SHELL=/bin/bash
         exec "$BINDIR/erlexec" +S 2:2 +A 2 +SDcpu 1:1 +SDio 1 +sbwt none +sbwtdcpu none +sbwtdio none \
             -boot "$rel/start" "${boot[@]}" -noinput -mode interactive -config "$cfg" \
             -name "$name@127.0.0.1" -eval '

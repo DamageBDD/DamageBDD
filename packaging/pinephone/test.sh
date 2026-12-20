@@ -6,7 +6,8 @@ umask 077
 src=$(cd -- "$(dirname -- "$0")" && pwd -P)
 kit="$src/session"
 [[ $EUID != 0 ]] || { echo 'Run these checks as a regular user.' >&2; exit 64; }
-w=$(mktemp -d /tmp/phone-test.XXXXXXXX)
+# Use the private directory pattern accepted by run-node smoke.
+w=$(mktemp -d /tmp/pp.XXXXXXXX)
 trap 'rm -rf -- "$w"' EXIT
 pass() { echo "ok - $*"; }
 reject() {
@@ -43,6 +44,8 @@ cat > "$f/erts-17/bin/erlexec" <<'SH'
 set -eu
 printf '%s\n' "$@" > "$TEST_LOG"
 printf '%s\n' "$HOME" >> "$TEST_LOG"
+# Bash can set its own SHELL without exporting it to the native exec-port.
+printf 'SHELL=%s\n' "$(printenv SHELL || :)" >> "$TEST_LOG"
 [[ -z ${ERL_FLAGS:-} && -z ${DAMAGE_SECRET_KEY:-} ]]
 exit "${TEST_DOCTOR_RESULT:-0}"
 SH
@@ -50,6 +53,15 @@ chmod 700 "$f/erts-17/bin/erlexec"
 mkdir -p "$f/lib/erm-1/priv/bin"
 for file in "$f"/erts-17/bin/{beam.smp,epmd} "$f"/lib/erm-1/priv/{bin/gtknode4,erm_dpms_nif.so}; do echo fixture > "$file"; done
 export TEST_LOG="$w/invocation" TEST_UNITS="$w/units"
+mkdir "$w/node"
+cp -R "$src/node/run-node" "$f/erts-17" "$f/releases" "$w/node/"
+clean_env=(env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TEST_LOG="$TEST_LOG")
+for shell in '' 'SHELL=' 'SHELL=/usr/bin/nologin'; do
+    "${clean_env[@]}" ${shell:+"$shell"} HOME="$w/state" "$w/node/run-node" smoke "$w"
+    grep -Fxq 'SHELL=/bin/bash' "$TEST_LOG"
+    grep -Fq '[true,true,false]' "$TEST_LOG"
+done
+pass 'node exports a command shell with a clean environment or a non-login account'
 bash "$kit/package.sh" "$f" "$w/test.run"
 if [[ $(uname -m) != aarch64 ]]; then
     reject bash "$w/test.run"
@@ -93,7 +105,8 @@ first=$(readlink "$base/current")
 bash test.run
 [[ $(readlink "$base/current") == "$first" && ! -e $base/previous ]]
 pass 'idempotent install'
-ERL_FLAGS=bad DAMAGE_SECRET_KEY=fixture "$cli" foreground
+SHELL= ERL_FLAGS=bad DAMAGE_SECRET_KEY=fixture "$cli" foreground
+grep -Fxq 'SHELL=/bin/bash' "$TEST_LOG"
 cfg=$XDG_RUNTIME_DIR/erm-phone/sys.config
 [[ $(stat -c %a "$cfg") == 600 && $(stat -c %a "$(dirname "$cfg")") == 700 ]]
 if grep -Eq '@[A-Z_]+@' "$cfg"; then exit 1; fi
@@ -110,7 +123,8 @@ cookie=$XDG_RUNTIME_DIR/erm-phone/otp/.erlang.cookie
 [[ $(stat -c %a "$cookie") == 400 && $(stat -c %s "$cookie") == 64 && ! -e $HOME/.erlang.cookie ]]
 if grep -Fq -f "$cookie" "$TEST_LOG"; then exit 1; fi
 pass 'dedicated OTP cookie stays out of launch arguments'
-PHONE_BUILD_TEST=1 "$cli" smoke
+"${clean_env[@]}" HOME="$HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" PHONE_BUILD_TEST=1 "$cli" smoke
+grep -Fxq 'SHELL=/bin/bash' "$TEST_LOG"
 grep -Fq '[false,false,true]' "$TEST_LOG"
 reject "$cli" init </dev/null
 reject env -u DISPLAY -u WAYLAND_DISPLAY "$cli" open home
