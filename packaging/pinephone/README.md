@@ -30,6 +30,10 @@ cd pinephone
 sha256sum -c SHA256SUMS.pinephone
 ```
 
+### Check the build before installing
+
+Check the `git_sha` field in `pinephone.json` against `git rev-parse HEAD` on the build host. Deploy the archive printed by the last successful `phone` run. The separate `smoke` command never writes a package. The package launcher calls `damage_phone_setup` through its own bundled ERTS. The user installer includes the GTKGS dashboard. No system Erlang, Python, browser or additional setup file is needed on the phone.
+
 ### First owner
 
 Run setup from the regular local login that should own the phone. The first user to complete `sudo damage-phone-setup` gets local control of the node wallet. Setup prompts twice for a new wallet password. It runs the bundled Damage wallet code as `damage`, checks that the encrypted keystore can be reopened and adds the generated public `ak_` address to `node_admins`. No external address, network connection or separate wallet initialization is required.
@@ -41,8 +45,9 @@ The following commands are for a clean device. Install missing GTK4, X11/XCB, Op
 ```sh
 sudo pacman -U ./damage-pinephone-node.pkg.tar.zst
 sudo systemd-sysusers /usr/lib/sysusers.d/damage-pinephone.conf
-sudo damage-phone-setup &&
-    sudo -u damage damage-phone-setup --check &&
+/usr/bin/damage-phone-setup --version &&
+    sudo /usr/bin/damage-phone-setup &&
+    sudo -u damage /usr/bin/damage-phone-setup --check &&
     sudo systemctl enable --now damage.service
 sudo journalctl -b -u damage.service -n 50 --no-pager
 ```
@@ -57,7 +62,7 @@ systemctl --user status erm.service
 
 Choose **Unlock node** and enter the wallet password. The temporary setup process exits before the long-running service starts, so the wallet starts locked. Skip `erm-phone init` in this flow. Before funding the wallet, back up `/etc/damage-pinephone/` and `/var/lib/damage-pinephone/`, including the encrypted `keys/damage.key`. Keep the password separately. The bridge never returns a recovery phrase.
 
-If interrupted, retry `sudo damage-phone-setup` from the same login. A protected pending record reserves that setup for the original name and UID. If it already wrote a wallet, the original password is required to finish. An existing wallet without a pending record requires restoration of the original owner file. Never delete the keystore to retry. Provisioning cannot overwrite an existing owner.
+Rerunning the no-argument command as the same owner validates the existing binding. It cannot change the administrator or replace a key. If interrupted, retry `sudo damage-phone-setup` from the same login. A protected pending record reserves that setup for the original name and UID. If it already wrote a wallet, the original password is required to finish. An existing wallet without a pending record requires restoration of the original owner file. Never delete the keystore to retry. Provisioning cannot overwrite an existing owner.
 
 For a separate admin address on a **fresh** phone, replace the no-argument setup command above with `sudo damage-phone-setup "$ADMIN_AK" USERNAME`. Verify the address and user before continuing. This option keeps the existing administrator address independent of the node wallet. In this flow only, run `~/.local/bin/erm-phone init` once after installing ERM if there is no wallet yet. Stop the service before renaming or deleting an owner and avoid reusing their UID and name.
 
@@ -100,11 +105,32 @@ systemctl --user status erm.service
 ~/.local/bin/erm-phone logs
 ```
 
+### Boot login and ERM Home
+
+The phone keeps the operating system's existing display manager. The user service runs after graphical login. Running ERM as the system greeter or enabling automatic OS login would change the account boundary. The desktop `erm-dm` command needs a separate desktop installation with greetd, Xorg, herbstluftwm and working pre-login input. Its helpers are excluded from this release.
+
+```sh
+systemctl get-default
+systemctl status display-manager.service --no-pager
+systemctl list-unit-files 'sddm*' 'greetd*' 'phosh*' 'gdm*' 'lightdm*'
+```
+
+If a working display manager is already selected, use `sudo systemctl set-default graphical.target` for graphical boot. If no manager is selected, identify which login service matches the installed desktop before enabling it. For example, an installed and configured SDDM can be selected with `sudo systemctl enable sddm.service` if no other manager owns the display. Keep a working recovery login before changing the boot screen. If the phone skips sign-in, check that manager's automatic login settings. A direct Phosh session may have its own lock screen.
+
+To show ERM Home after login, run the following as the phone user. This writes an XDG autostart entry on desktops that support it. The entry survives upgrades. The key stays locked until the owner enters its password.
+
+```sh
+~/.local/bin/erm-phone autostart enable
+~/.local/bin/erm-phone autostart status
+```
+
+Use `~/.local/bin/erm-phone autostart disable` to remove only this managed entry. On a compositor without XDG autostart, use its session startup setting to run `~/.local/bin/erm-phone open home`.
+
 ### Upgrade from the longer phone unit names
 
 Keep the existing owner file, wallet and configuration. Back them up before the upgrade. Stop ERM under each installed login with `~/.local/bin/erm-phone stop`. Check for a custom `damage.service` and any drop-ins with `systemctl cat damage.service` before switching. If another deployment already owns this name, resolve the conflict before installing.
 
-For a previously enabled phone node, migrate the boot link once.
+For a previously enabled phone node with the old **primary** name, migrate the boot link once. If the long name is already an alias of `damage.service`, skip the disable step. If the existing package never completed first setup, use the first-owner steps after upgrading.
 
 ```sh
 sudo systemctl disable --now damage-pinephone-node.service &&
@@ -124,7 +150,7 @@ Run `bash ./erm-phone-aarch64.run` as each graphical user, then `~/.local/bin/er
 
 ## Build from a complete DamageBDD checkout
 
-Use a native AArch64 build host or the existing linux/arm64 Docker builder. Build as a regular user with a local passwd entry. The host needs a full OTP 28+ toolchain with compiler, NIF headers and erl_interface, rebar3, git, makepkg, base-devel, Python 3, zstd, GTK4, X11/XCB including DPMS and screensaver, GMP, OpenSSL, libsodium and liboqs. The original publishing feature also checks Shumate. Set `ERM_BUILD_OTP_ROOT` and `ERM_BUILD_REBAR3` if the tools are installed in custom locations.
+Use a native AArch64 build host or the existing linux/arm64 Docker builder. Build as a regular user with a local passwd entry. The host needs a full OTP 28+ toolchain with compiler, NIF headers and erl_interface, rebar3, git, makepkg, base-devel, util-linux, zstd, GTK4, X11/XCB including DPMS and screensaver, GMP, OpenSSL, libsodium and liboqs. The original publishing feature also checks Shumate. Set `ERM_BUILD_OTP_ROOT` and `ERM_BUILD_REBAR3` if the tools are installed in custom locations.
 
 From the repository root, run the source and installer tests first. The final command is the local build only. It does not upload or mint anything.
 
@@ -139,16 +165,16 @@ Use the actual release version in place of the example. The builder clones commi
 
 The supplied `features/devops/docker_build_manjaro_arm_aarch64.feature` still checks out `develop`. Make the changes available on that ref before running it. That scenario publishes and mints using the existing release flow. The standard manifest still references the regular system package. The same IPFS directory also contains the phone node, user installer, guide, checksums and `pinephone.json`. To avoid uploading duplicate payloads the single transfer tar stays in the builder. Use the local command above for a transfer tar without publication.
 
-### Check a committed change with the cached v4 image
+### Check a committed change with the cached ARM image
 
-Run from the repository root on the Linux Docker host. The builder uses the image ID already stored locally and host networking. A cross-architecture host needs ARM64 emulation. Dependency downloads can still need network access. No header injection or new image is needed.
+Run from the repository root on the Linux Docker host. The builder uses the image ID already stored locally and host networking. A cross-architecture host needs ARM64 emulation. Dependency downloads can still need network access. The default image is `damagebdd/manjaro-arm-builder:aarch64-v5`. Private `--local-head` checks, phone builds and smoke tests can reuse an already cached v4 toolchain if v5 is absent. The old image still has its own Python tool probe. The phone runtime and new build scripts do not execute Python. Publication uses only the pinned v5 image.
 
 ```sh
 bash packaging/pinephone/test-cached.sh check --local-head
 bash packaging/pinephone/test-cached.sh phone --local-head
 ```
 
-Both commands use committed HEAD only. The check runs isolated GTKGS tests before the ARM toolchain checks. The phone build repeats the checks and returns a verified transfer archive and log under `_build/pinephone-local/`. Omit `--local-head` to fetch `develop`. The optional `release` mode runs the pinned v4 feature's build block against remote `develop`. None of these modes publishes or mints.
+Both commands use committed HEAD only. The check runs isolated GTKGS tests before the ARM toolchain checks. The phone build repeats the checks and returns a verified transfer archive and log under `_build/pinephone-local/`. Omit `--local-head` to fetch `develop`. The optional `release` mode runs the pinned v5 feature's build block against remote `develop`. None of these modes publishes or mints.
 
 ### Retry a failed smoke test
 
@@ -178,7 +204,15 @@ PHONE_CACHE=0 bash packaging/pinephone/test-cached.sh phone --local-head
 
 ### Reuse a local rehearsal in the DamageBDD feature
 
-Install the updated `steps_docker` module on the DamageBDD runner and put these changes on `origin/develop`. Run the following on the same Docker daemon as the feature. Use the v4 image already cached there.
+The v5 Dockerfile drops the explicit Python package and tool check. Add this exact file to IPFS from the publishing environment and verify the content ID before running the feature. Only the Dockerfile needs publishing here. The phone build never adds its own files to IPFS.
+
+```sh
+cid=$(ipfs add -Q --cid-version=0 --raw-leaves=false packaging/arch/Dockerfile.manjaro-arm-aarch64) &&
+    test "$cid" = QmWSJ2Msh2GyNz8Yrh22fKTJHv4cHurzGL5zNRT7WJQowa &&
+    printf 'Pinned ARM builder %s\n' "$cid"
+```
+
+Install the updated `steps_docker` module on the DamageBDD runner and put these changes on `origin/develop`. Run the following on the same Docker daemon as the feature. Use the v5 image on that daemon.
 
 ```sh
 bash packaging/pinephone/test-cached.sh release --local-head
@@ -188,7 +222,7 @@ This runs just the reviewed build block of `features/devops/docker_build_manjaro
 
 For a faster phone-only check on `develop`, run `bash packaging/pinephone/test-cached.sh phone` without a version override. It uses the Git version of the pinned builder. The first full rehearsal or feature run will still need to build the separate system package. Use `bash packaging/pinephone/test-cached.sh smoke` to retry the shared phone pair.
 
-The feature's admin-only `with PinePhone build cache` step requires the pinned Dockerfile CID and v4 image tag. It checks the ARM64 image and runs by immutable ID. The rehearsal and feature both mount `damage-pinephone-develop-<image ID hex>`. A different daemon or image gets a cold cache. A runner already using the volume holds a nonblocking lock. Use a trusted Docker host since the cache contains executable code.
+The feature's admin-only `with PinePhone build cache` step requires the pinned Dockerfile CID and v5 image tag. It checks the ARM64 image and runs by immutable ID. The rehearsal and feature both mount `damage-pinephone-develop-<image ID hex>`. A different daemon or image gets a cold cache. A runner already using the volume holds a nonblocking lock. Use a trusted Docker host since the cache contains executable code.
 
 Look for `PinePhone cache hit: system` and `PinePhone cache hit: releases` on the next matching build. A hit skips the system compile, package generation and both phone release builds. The feature checks the embedded commit and lockfile, systemd unit, install hook and ARM64 VM, then verifies and boots both phone releases before repackaging the phone files. The publishing steps still run in the actual feature.
 

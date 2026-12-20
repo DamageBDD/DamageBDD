@@ -55,8 +55,8 @@
     ["I run docker image tagged", Tag, "as user", RunUser]).
 -define(RUN_DOCKER_PINEPHONE,
     ["I run docker image tagged", Tag, "with PinePhone build cache"]).
--define(PINEPHONE_TAG, <<"damagebdd/manjaro-arm-builder:aarch64-v4">>).
--define(PINEPHONE_CID, <<"QmSPtNLe1cJQ9hYei1vxJuAV4wNRGTZoW3sJHgVLN3BEDg">>).
+-define(PINEPHONE_TAG, <<"damagebdd/manjaro-arm-builder:aarch64-v5">>).
+-define(PINEPHONE_CID, <<"QmWSJ2Msh2GyNz8Yrh22fKTJHv4cHurzGL5zNRT7WJQowa">>).
 -define(DOCKER_LOOP_TIMEOUT, infinity).
 %% erlfmt:ignore-end
 
@@ -195,7 +195,7 @@ run_pinephone(Config, ?PINEPHONE_TAG, Script, #{
             Failed
     end;
 run_pinephone(_, _, _, Context) ->
-    Context#{fail => <<"Build the pinned Manjaro ARM v4 image before using the PinePhone cache.">>}.
+    Context#{fail => <<"Build the pinned Manjaro ARM v5 image before using the PinePhone cache.">>}.
 
 pinephone_image(#{fail := _} = Failed) ->
     Failed;

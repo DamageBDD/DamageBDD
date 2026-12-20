@@ -3,6 +3,47 @@ set -euo pipefail
 umask 077
 fail() { echo "$2" >&2; exit "$1"; }
 [[ $EUID != 0 ]] || fail 64 'Run under your phone login.'
+
+# Open Home after the desktop has a display. Keep this preference independent
+# of the release and the user service, which can start without showing a window.
+home_entry() {
+    cat <<EOF
+# Managed by erm-phone
+[Desktop Entry]
+Type=Application
+Name=ERM Home
+Exec="$HOME/.local/bin/erm-phone" open home
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+}
+if [[ ${1:-} == autostart ]]; then
+    [[ $# == 2 && $2 =~ ^(enable|disable|status)$ ]] ||
+        fail 64 'Usage: erm-phone autostart {enable|disable|status}'
+    [[ $HOME =~ ^/[[:alnum:]_./+\ -]+$ ]] || fail 65 'Unsupported desktop home path.'
+    dir=${XDG_CONFIG_HOME:-$HOME/.config}/autostart
+    entry=$dir/erm-phone.desktop
+    [[ $dir == /* && ! -L $dir ]] || fail 65 "Invalid autostart directory $dir"
+    if [[ -e $entry || -L $entry ]]; then
+        # Preserve symlinks and any local changes, including Hidden=true.
+        [[ ! -L $entry && -f $entry && -O $entry ]] && cmp -s "$entry" <(home_entry) ||
+            fail 65 "Unmanaged or edited autostart entry. Left unchanged at $entry"
+        if [[ $2 == disable ]]; then rm -- "$entry"; fi
+    elif [[ $2 == enable ]]; then
+        [[ -x $HOME/.local/bin/erm-phone && $HOME/.local/bin/erm-phone -ef $0 ]] ||
+            fail 65 'Install the ERM phone release under this login first.'
+        mkdir -p -- "$dir"
+        tmp=$(mktemp "$dir/.erm-phone.XXXXXXXX")
+        trap 'rm -f -- "$tmp"' EXIT
+        home_entry > "$tmp"
+        # Atomic create without clobbering another writer's entry.
+        ln -T -- "$tmp" "$entry"
+    fi
+    if [[ -f $entry ]]; then echo enabled; else echo disabled; fi
+    exit 0
+fi
+
 root=$(dirname -- "$(readlink -f -- "$0")")
 base="$HOME/.local/opt/erm-phone"
 unit=erm.service
@@ -170,5 +211,5 @@ case ${1:-open} in
     logs) exec journalctl --user -u "$unit" -n 100 --no-pager ;;
     stop) exec systemctl --user stop "$unit" ;;
     version) cat "$root/BUILD" ;;
-    *) fail 64 'Usage: erm-phone {init|start|stop|status|check|doctor|open [APP]|apps|dashboard|ecai|foreground|logs|version}' ;;
+    *) fail 64 'Usage: erm-phone {init|start|stop|status|check|doctor|open [APP]|apps|dashboard|ecai|autostart {enable|disable|status}|foreground|logs|version}' ;;
 esac

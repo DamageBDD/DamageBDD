@@ -4,7 +4,7 @@ set -euo pipefail
 kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
 w=$(mktemp -d /tmp/phone-runner.XXXXXXXX)
 trap 'rm -rf -- "$w"' EXIT
-unset "${!GIT_@}" IMAGE PHONE_RELEASE PHONE_CACHE IMAGE_ID START_EXIT STATUS_EXIT
+unset "${!GIT_@}" IMAGE PHONE_RELEASE PHONE_CACHE IMAGE_ID START_EXIT STATUS_EXIT MISSING_IMAGE
 export LC_ALL=C HOME="$w" TMPDIR="$w" PATH="$w/bin:/usr/bin:/bin" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 mkdir -p "$w/bin" "$w/repo/features/devops" "$w/repo/packaging/pinephone"
 cd "$w/repo"
@@ -22,7 +22,10 @@ cat > "$w/bin/docker" <<'MOCK'
 set -euo pipefail
 echo "$1" >> "$HOME/actions"
 case "$1" in
-    image) printf 'linux/arm64 sha256:%s\n' "${IMAGE_ID:-$(printf 'a%.0s' {1..64})}" ;;
+    image)
+        echo "${!#}" >> "$HOME/images"
+        [[ ${MISSING_IMAGE:-} != "${!#}" ]] || exit 1
+        printf 'linux/arm64 sha256:%s\n' "${IMAGE_ID:-$(printf 'a%.0s' {1..64})}" ;;
     create)
         printf '%s\n' "$@" > "$HOME/args"
         for opt in --pull=never --network=host --cap-drop=ALL linux/arm64 damage; do
@@ -48,7 +51,11 @@ case "$1" in
                 git -C "$tree" checkout -q --detach "$(git rev-parse HEAD)"
                 grep -qx committed "$tree/rebar.lock"
                 [[ -z $(git -C "$tree" remote) ]] ;;
-            *:/tmp/release.sh) sh -n "$2"; echo 'rehearsal' >> "$HOME/actions" ;;
+            *:/tmp/release.sh)
+                sh -n "$2"
+                grep -Fq 'test -s packaging/pinephone/setup/damage_phone_setup.erl' "$2"
+                grep -Fq 'test -s packaging/pinephone/ui/erm_phone_dashboard.erl' "$2"
+                echo 'rehearsal' >> "$HOME/actions" ;;
             */) echo "${2##*/}" >> "$HOME/exports"; cp "$HOME/${2##*/}" "$3" ;;
             *) exit 88 ;;
         esac ;;
@@ -65,7 +72,7 @@ tar -C "$w" -cf "$w/damage-pinephone-aarch64.tar" bin/docker
 attempt() {
     local expected=$1 rc=ok
     shift
-    : > "$w/actions"; : > "$w/volume"; : > "$w/exports"
+    : > "$w/actions"; : > "$w/volume"; : > "$w/exports"; : > "$w/images"
     bash "$runner" "$@" > "$w/log" 2>&1 || rc=failed
     if [[ $rc != "$expected" || $(tail -1 "$w/actions") != rm ]]; then
         cat "$w/log" "$w/actions" >&2
@@ -74,7 +81,43 @@ attempt() {
     fi
     volume=$(cat "$w/volume")
 }
+reject_early() {
+    : > "$w/actions"; : > "$w/images"
+    if bash "$runner" "$@" > "$w/log" 2>&1; then exit 1; fi
+    if grep -Fxq create "$w/actions"; then exit 1; fi
+}
+pending=packaging/pinephone/new-file.erl
+echo 'pending' > "$pending"
+reject_early phone --local-head
+grep -Fq 'Commit your packaging/pinephone changes first' "$w/log"
+git add "$pending"
+reject_early release --local-head
+[[ ! -s $w/actions ]]
+git restore --staged "$pending"
+rm "$pending"
+echo '# modified' >> "$runner"
+reject_early smoke --local-head
+[[ ! -s $w/actions ]]
+git restore "$runner"
+echo 'ok - no local builds with staged, modified or untracked phone packaging changes'
+v5=damagebdd/manjaro-arm-builder:aarch64-v5
+v4=damagebdd/manjaro-arm-builder:aarch64-v4
+for mode in phone smoke check; do
+    MISSING_IMAGE=$v5 attempt ok "$mode" --local-head
+    [[ $(cat "$w/images") == "$v5"$'\n'"$v4" ]]
+    grep -Fq 'Using cached v4' "$w/log"
+done
+MISSING_IMAGE=$v5 IMAGE=$v5 reject_early phone --local-head
+[[ $(cat "$w/images") == "$v5" ]]
+MISSING_IMAGE=$v5 reject_early phone
+[[ $(cat "$w/images") == "$v5" ]]
+MISSING_IMAGE=$v5 reject_early release --local-head
+[[ $(cat "$w/images") == "$v5" ]]
+echo 'ok - the v4 fallback is private to local checks and never overrides an explicit image'
 attempt ok check --local-head
+[[ $(cat "$w/images") == "$v5" ]]
+grep -Fq 'test -s packaging/pinephone/setup/damage_phone_setup.erl' "$w/payload"
+grep -Fq 'test -s packaging/pinephone/ui/erm_phone_dashboard.erl' "$w/payload"
 [[ -z $volume && ! -s $w/exports ]]
 attempt ok phone --local-head
 local_volume=$volume

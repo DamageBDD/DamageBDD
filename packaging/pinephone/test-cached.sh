@@ -2,7 +2,7 @@
 # Local test of the Manjaro AArch64 builder. Never builds, pulls or retags an image.
 # Usage: bash packaging/pinephone/test-cached.sh [check|phone|smoke|release] [--local-head]
 # smoke requires a compatible pair. It never rebuilds or packages releases.
-# release runs the pinned v4 shell block against origin/develop. With
+# release runs the pinned v5 shell block against origin/develop. With
 # --local-head it also requires develop to match the local commit.
 set -euo pipefail
 die() { printf 'pinephone: %s\n' "$*" >&2; exit 1; }
@@ -14,11 +14,29 @@ case ${PHONE_CACHE:-1} in 0|1) ;; *) die 'PHONE_CACHE must be 0 or 1.' ;; esac
 [[ $# -le 2 && ( -z "$local_head" || "$local_head" == --local-head ) ]] || die 'Optional second argument is --local-head'
 private=false
 if [[ -n $local_head && $mode != release ]]; then private=true; fi
-image=${IMAGE:-damagebdd/manjaro-arm-builder:aarch64-v4}
+image=${IMAGE:-damagebdd/manjaro-arm-builder:aarch64-v5}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-info=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$image") ||
-    die "No cached $image on this Docker daemon. Use the host and Docker context that ran the build."
+if [[ -n $local_head ]]; then
+    changes=$(git status --porcelain=v1 --untracked-files=all -- packaging/pinephone)
+    if [[ -n $changes ]]; then
+        printf '%s\n' "$changes" >&2
+        die 'Commit your packaging/pinephone changes first. --local-head builds committed HEAD only.'
+    fi
+fi
+inspect_builder() {
+    docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$1"
+}
+if ! info=$(inspect_builder "$image"); then
+    # A private checkout supplies the new code even on a v4 toolchain.
+    # Never select an older image for a publish rehearsal or an explicit IMAGE.
+    if [[ $private != true || -n ${IMAGE:-} ]]; then
+        die "No cached $image on this Docker daemon. Check the Docker context and image tag."
+    fi
+    image=damagebdd/manjaro-arm-builder:aarch64-v4
+    info=$(inspect_builder "$image") || die 'No cached ARM v5 or v4 image for local testing.'
+    echo 'No cached v5 image. Using cached v4 for this private --local-head run only.' >&2
+fi
 read -r platform image_id <<< "$info"
 [[ $platform == linux/arm64 && $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die "Expected a linux/arm64 image. Found $info"
 printf 'Cached %s (%s)\n' "$image" "$info"
@@ -32,7 +50,7 @@ if [[ $mode != check && ${PHONE_CACHE:-1} == 1 ]]; then
         volume="damage-pinephone-local-$namespace"
     fi
     printf 'Cache volume: %s\n' "$volume"
-    # Let Docker populate the volume from the v4 image's damage-owned cache.
+    # Let Docker populate the volume from the selected image's damage-owned cache.
     mount_args=(--mount "type=volume,src=$volume,dst=/home/damage/.cache"
                 -e "PHONE_CACHE_IMAGE=$image_id")
 fi
@@ -68,9 +86,9 @@ fi
 if [[ "$mode" == release ]]; then
     if [[ -n $expected ]]; then printf 'Requiring origin/develop at %s.\n' "$expected"; fi
     feature=features/devops/docker_build_manjaro_arm_aarch64.feature
-    # Pin the exact reviewed v4 feature. No later IPFS or mint steps are executed.
-    printf '%s  %s\n' 3d2dac586fe7610aa05b584c18cb318f3b7796ed41235e0f60d6c559287a0d1c "$feature" |
-        sha256sum -c - || die 'Expected the cache-enabled v4 feature in this checkout.'
+    # Pin the exact reviewed v5 feature. No later IPFS or mint steps are executed.
+    printf '%s  %s\n' 38e481bdb3e973a249c4526974e29b5dea274545ce00103d3f3a6aec2adfbea6 "$feature" |
+        sha256sum -c - || die 'Expected the cache-enabled v5 feature in this checkout.'
     awk '/^[[:space:]]*"""[[:space:]]*$/ {if (++n==2) exit; next}
          n==1 {sub(/^    /,""); print}
          END {if(n!=2) exit 1}' "$feature" > "$tmp/release.sh"
@@ -116,6 +134,11 @@ else
 fi
 git diff --exit-code HEAD -- .
 git log -1 --oneline
+test -s packaging/pinephone/setup/damage_phone_setup.erl &&
+test -s packaging/pinephone/ui/erm_phone_dashboard.erl || {
+    echo 'This revision lacks PinePhone OTP setup or the GTKGS dashboard. Check HEAD and origin/develop.' >&2
+    exit 1
+}
 test -s rebar.lock
 # Run rebar version outside the umbrella to avoid loading plugins before the probe.
 (cd "$HOME" && damage-builder-check)

@@ -85,7 +85,7 @@ packages=(
     util-linux tar gzip unzip xz zstd
     patch pkgconf cmake ninja binutils file
     gcc make fakeroot pacman-contrib ccache jq
-    python openssl gmp libsodium libcap libx11
+    openssl gmp libsodium libcap libx11
     libxcb xcb-proto gtk4 libshumate kubo pass
     ncurses perl autoconf m4 zlib
 )
@@ -271,7 +271,7 @@ fail() { echo "[damagebdd] $*" >&2; exit 1; }
 for path in "$HOME" "$HOME/.cache" "${XDG_CACHE_HOME:-$HOME/.cache}" "${CCACHE_DIR:-$HOME/.cache/ccache}" /opt/workspace; do
     [[ -d "$path" && -w "$path" && -x "$path" ]] || fail "Unwritable build directory $path"
 done
-for cmd in cc c++ git make flock makepkg fakeroot pkg-config erl erlc escript rebar3 readelf tar zstd python3; do
+for cmd in cc c++ git make flock makepkg fakeroot pkg-config erl erlc escript rebar3 readelf tar zstd; do
     command -v "$cmd" >/dev/null || fail "Missing tool $cmd"
 done
 [[ $(cc -dumpmachine) == aarch64* ]] || fail 'Expected an AArch64 compiler'

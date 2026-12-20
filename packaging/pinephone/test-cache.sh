@@ -15,7 +15,7 @@ echo clean > "$w/bin/start_clean.boot"
 cd "$w/repo"
 git init -q
 p=packaging/pinephone
-mkdir -p "$p"/{bridge,node,ui,session,config} apps/{damage,ecai,erm}/c_src \
+mkdir -p "$p"/{bridge,node,ui,session,config,setup} apps/{damage,ecai,erm}/c_src \
     apps/erm/{src,priv/icons,packaging/userspace} apps/damage/{src,priv/templates/ui/dashboard} apps/ecai/src
 cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
 cp "$kit"/config/sys.config "$p/config/"
@@ -25,9 +25,13 @@ touch apps/damage/src/damage.app.src apps/erm/src/erm.app.src apps/ecai/src/ecai
     apps/ecai/c_src/ecai_nif.c apps/erm/c_src/erm_dpms_nif.c apps/damage/c_src/secrets_pqc_oqs_nif.c \
     "$p"/ui/{erm_pinephone.erl,erm_phone_dashboard.erl,pinephone.layout.config,test.mustache} \
     "$p"/bridge/{erm_phone_bridge,erm_phone_session,damage_phone_dashboard}.erl \
-    "$p"/node/{damage-phone-setup,damage-pinephone-node.service,damage-pinephone.conf,PKGBUILD,test_setup.py} \
+    "$p"/node/{damage-pinephone-node.service,damage-pinephone.conf,PKGBUILD,test_setup.sh} \
     "$p"/session/{install.sh,erm-phone.desktop,erm-phone.service,sys.config.template} "$p"/README.md
 echo fixture > "$p/README.md"
+echo fixture > "$p/setup/damage_phone_setup.erl"
+echo fixture > "$p/ui/erm_phone_dashboard.erl"
+echo fixture > "$p/bridge/damage_phone_dashboard.erl"
+cp "$kit/node/damage-phone-setup" "$p/node/"
 mkdir -p apps/erm/c_src/gtknode4
 touch apps/erm/c_src/gtknode4/Makefile
 for patch in phone bridge/bridge; do
@@ -41,6 +45,7 @@ printf '#!/bin/sh\necho "$HOME"\n' > "$w/bin/erl"
 cat > "$w/bin/escript" <<'SH'
 #!/bin/sh
 case "$1" in
+    */verify_sources.escript|*/strip_scripts.escript) exit 0 ;;
     */verify.escript) echo "verify $3" ;;
     */smoke.escript) echo 'Phone bridge, role, setup, unlock and HTTP denial tests passed.' ;;
     *) exit 47 ;;
@@ -57,6 +62,9 @@ fi
 cmp _build/default/lib/probe rebar.lock
 r=_build/prod/rel/$5
 mkdir -p "$r"/{erts-16/bin,lib/damage-1/priv,lib/cowboy_swagger-1/priv,releases/"$PHONE_VERSION"}
+mkdir -p "$r/lib/damage-1/ebin"
+cp apps/damage/src/damage_phone_setup.erl "$r/lib/damage-1/ebin/damage_phone_setup.beam"
+cp apps/damage/src/damage_phone_dashboard.erl "$r/lib/damage-1/ebin/damage_phone_dashboard.beam"
 echo start > "$r/releases/$PHONE_VERSION/start.boot"
 SH
 cat > "$p/node/run-node" <<'SH'
@@ -73,6 +81,7 @@ cat > "$w/bin/makepkg" <<'SH'
 set -eu
 echo 'packaging'
 cd payload
+if [[ ${STALE_PHONE_SETUP:-} == 1 ]]; then echo 'legacy' > usr/bin/damage-phone-setup; fi
 printf 'pkgname = damage-pinephone-node\narch = aarch64\n' > .PKGINFO
 tar -cf "$PKGDEST/damage-pinephone-node-1-aarch64.pkg.tar.zst" .PKGINFO usr opt etc
 SH
@@ -91,6 +100,10 @@ has() { grep -Fq "$1" "$w/log" || { cat "$w/log" >&2; exit 1; }; }
 lacks() { if grep -Fq "$1" "$w/log"; then cat "$w/log" >&2; exit 1; fi; }
 commit_fixture base
 before=$(git rev-parse HEAD)
+echo dirty >> "$p/node/damage-phone-setup"
+attempt 1 build
+has 'Commit the PinePhone kit'
+git restore "$p/node/damage-phone-setup"
 attempt 1 smoke
 has 'No compatible'; lacks 'compile '
 attempt 23 build
@@ -113,6 +126,10 @@ has 'cache hit: deps'; lacks 'fetch dependencies'; has 'compile erm_phone'; has 
 grep -Fq "$(git rev-parse HEAD)" _build/pinephone/pinephone.json
 echo 'ok - launcher-only retry and accurate commit in a newly assembled package'
 mv _build "$w/first"
+STALE_PHONE_SETUP=1 attempt 1 build
+has 'cache hit: releases'; has 'Stale damage-phone-setup'
+test ! -e _build/pinephone/damage-pinephone-aarch64.tar
+echo 'ok - rejected uncommitted kit and a stale launcher in the final package'
 attempt 0 build
 has 'cache hit: releases'; lacks 'compile '; has 'packaging'
 mv _build "$w/second"

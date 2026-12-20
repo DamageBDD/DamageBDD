@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Test the shell packaging path without an ARM VM. No OTP or GUI result is
-# inferred from the isolated file fixtures below.
+# Exercise the package scripts and OTP checks without an ARM VM or display.
 set -euo pipefail
 umask 077
 src=$(cd -- "$(dirname -- "$0")" && pwd -P)
@@ -15,6 +14,8 @@ reject() {
 }
 for script in "$src"/*.sh "$kit"/*.sh "$kit/erm-phone" "$src/node/run-node" "$src/node/PKGBUILD"; do bash -n "$script"; done
 pass 'shell syntax'
+bash "$src/test-strip.sh"
+bash "$src/test-autostart.sh"
 if [[ -n ${1:-} ]]; then
     (cd "$1" && git apply --check "$src/phone.patch" "$src/bridge/bridge.patch")
     pass 'phone overlay applies to source'
@@ -35,10 +36,14 @@ chmod u+x "$f"/{install.sh,erm-phone}
 printf '17 0.1.0' > "$f/releases/start_erl.data"
 touch "$f/releases/0.1.0"/{start,start_clean}.boot "$f/erm.png"
 echo fixture1 > "$f/BUILD"
-python3 -IB "$src/node/test_setup.py"
+bash "$src/node/test_setup.sh"
 pass 'owner setup and boot checks'
-python3 -IB "$src/verify_sources.py"
+escript "$src/verify_sources.escript"
 pass 'default profile, UI and feature integration'
+mkdir "$w/smoke"
+escript "$src/verify_sources.escript" smoke "$src/config/sys.config" "$w/quoted \"node\"" "$w/smoke"
+reject escript "$src/verify_sources.escript" smoke "$src/config/sys.config" "$f" "$w/smoke"
+pass 'isolated smoke configuration refuses to overwrite state'
 cat > "$f/erts-17/bin/erlexec" <<'SH'
 #!/usr/bin/env bash
 set -eu
@@ -62,6 +67,15 @@ for shell in '' 'SHELL=' 'SHELL=/usr/bin/nologin'; do
     grep -Fq '[true,true,false]' "$TEST_LOG"
 done
 pass 'node exports a command shell with a clean environment or a non-login account'
+mkdir -p "$f/lib/erm-1/ebin"
+for mod in erm_phone_session erm_phone_bridge; do
+    echo fixture > "$f/lib/erm-1/ebin/$mod.beam"
+done
+reject bash "$kit/package.sh" "$f" "$w/missing-dashboard.run"
+grep -q 'erm_phone_dashboard' "$w/reject"
+[[ ! -e $w/missing-dashboard.run ]]
+echo fixture > "$f/lib/erm-1/ebin/erm_phone_dashboard.beam"
+pass 'installer refuses a release without the native dashboard'
 bash "$kit/package.sh" "$f" "$w/test.run"
 if [[ $(uname -m) != aarch64 ]]; then
     reject bash "$w/test.run"
@@ -193,16 +207,12 @@ mkdir dist
 cp test.run dist/erm-phone-aarch64.run
 echo node > dist/damage-pinephone-node.pkg.tar.zst
 echo readme > dist/PINEPHONE.md
-bash "$src/manifest.sh" dist "$(printf 'a%.0s' {1..40})" 2.0.1
-python3 -I - <<'PY'
-import json, hashlib, pathlib
-d = pathlib.Path("dist")
-m = json.loads((d/'pinephone.json').read_text())
-assert m["git_sha"] == "a"*40
-for kind in ("node", "session"):
-    assert hashlib.sha256((d/m[kind]["asset_path"]).read_bytes()).hexdigest() == m[kind]["sha256"]
-PY
+revision=$(printf 'a%.0s' {1..40})
+bash "$src/manifest.sh" dist "$revision" 2.0.1
+escript "$src/verify_sources.escript" manifest dist "$revision"
+reject escript "$src/verify_sources.escript" manifest dist "$(printf 'b%.0s' {1..40})"
 echo changed >> dist/erm-phone-aarch64.run
+reject escript "$src/verify_sources.escript" manifest dist "$revision"
 (cd dist && reject sha256sum --check SHA256SUMS.pinephone)
 pass 'manifest digests and modified artifact rejection'
 echo 'Shell fixture tests passed.'

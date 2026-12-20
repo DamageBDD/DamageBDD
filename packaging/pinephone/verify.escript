@@ -16,7 +16,8 @@ main([Root, Kind, Kit]) ->
     {Required, Absent, ConfigPath, Modules, Ports} = case Kind of
         "damage_phone_node" ->
             {[damage, ecai], [erm], "config/sys.config",
-             [damage, damage_pkg_http, damage_erm_bridge, damage_phone_dashboard, secrets, formatter, ecai],
+             [damage, damage_pkg_http, damage_erm_bridge, damage_phone_setup,
+              damage_phone_dashboard, secrets, formatter, ecai],
              [{damage,4888}, {ecai,9003}]};
         "erm_phone" ->
             {[erm], [damage,ecai], "session/sys.config.template",

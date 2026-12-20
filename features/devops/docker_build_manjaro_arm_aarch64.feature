@@ -5,8 +5,8 @@
 Feature: Publish DamageBDD for Manjaro ARM aarch64
   Scenario: Build and verify the manjaro-arm-aarch64 installation release
     Given the build release discovery is configured
-    When I build an image from Dockerfile at "QmSPtNLe1cJQ9hYei1vxJuAV4wNRGTZoW3sJHgVLN3BEDg" as tag "damagebdd/manjaro-arm-builder:aarch64-v4" with params "--platform linux/arm64 --build-arg 'PACMAN_DISABLE_SANDBOX=1' --build-arg 'REPO_URL=https://github.com/DamageBDD/DamageBDD.git' --build-arg 'REPO_REF=develop'"
-    Then I run docker image tagged "damagebdd/manjaro-arm-builder:aarch64-v4" with PinePhone build cache
+    When I build an image from Dockerfile at "QmWSJ2Msh2GyNz8Yrh22fKTJHv4cHurzGL5zNRT7WJQowa" as tag "damagebdd/manjaro-arm-builder:aarch64-v5" with params "--platform linux/arm64 --build-arg 'PACMAN_DISABLE_SANDBOX=1' --build-arg 'REPO_URL=https://github.com/DamageBDD/DamageBDD.git' --build-arg 'REPO_REF=develop'"
+    Then I run docker image tagged "damagebdd/manjaro-arm-builder:aarch64-v5" with PinePhone build cache
     """
     set -eux
     cd /opt/workspace
@@ -61,6 +61,11 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         exit 1
     }
     git diff --exit-code HEAD -- .
+    test -s packaging/pinephone/setup/damage_phone_setup.erl &&
+    test -s packaging/pinephone/ui/erm_phone_dashboard.erl || {
+        echo "Fetched develop lacks PinePhone OTP setup or the GTKGS dashboard. Push the phone changes before publishing." >&2
+        exit 1
+    }
     sh bin/check-beam-sources.sh
     # Fail before spending time compiling an OTP release if native libs are missing.
     (cd "$HOME" && damage-builder-check)

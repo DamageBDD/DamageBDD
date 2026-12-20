@@ -3,8 +3,8 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
 
--define(BUILDER, <<"damagebdd/manjaro-arm-builder:aarch64-v4">>).
--define(CID, <<"QmSPtNLe1cJQ9hYei1vxJuAV4wNRGTZoW3sJHgVLN3BEDg">>).
+-define(BUILDER, <<"damagebdd/manjaro-arm-builder:aarch64-v5">>).
+-define(CID, <<"QmWSJ2Msh2GyNz8Yrh22fKTJHv4cHurzGL5zNRT7WJQowa">>).
 
 with_work_dir(Test) ->
     Root = os:getenv("TMPDIR", "/tmp"),
