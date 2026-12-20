@@ -32,32 +32,34 @@ sha256sum -c SHA256SUMS.pinephone
 
 ### First owner
 
-The first regular local account running the privileged setup is the default owner. Use that account's public `ak_` address for a Damage account that supports administrator authentication. Check the address before continuing. The installer checks its checksum. Control of the key is established through normal application authentication. Wallet-only browser sessions keep their existing restrictions. A Linux login alone gives no web admin session.
+Run setup from the regular local login that should own the phone. The first user to complete `sudo damage-phone-setup` gets local control of the node wallet. Setup prompts twice for a new wallet password. It runs the bundled Damage wallet code as `damage`, checks that the encrypted keystore can be reopened and adds the generated public `ak_` address to `node_admins`. No external address, network connection or separate wallet initialization is required.
+
+The owner can unlock the wallet through ERM. Browser sign-in is separate. Setup creates no website account or session and a wallet-only login keeps its existing restrictions. If you need a separate administrator account that already supports web admin authentication, use the explicit address option below.
 
 The following commands are for a clean device. Install missing GTK4, X11/XCB, OpenSSL, ncurses, zstd, util-linux and xdg-utils runtime dependencies through your distribution. The node package declares its core dependencies. For optional post-quantum operations the compatible liboqs shared library must also be installed.
 
 ```sh
 sudo pacman -U ./damage-pinephone-node.pkg.tar.zst
 sudo systemd-sysusers /usr/lib/sysusers.d/damage-pinephone.conf
-ADMIN_AK='ak_REPLACE_WITH_YOUR_PUBLIC_ADDRESS'
-sudo damage-phone-setup "$ADMIN_AK" &&
+sudo damage-phone-setup &&
     sudo -u damage damage-phone-setup --check &&
     sudo systemctl enable --now damage.service
 sudo journalctl -b -u damage.service -n 50 --no-pager
 ```
 
-Wait for the journal to show `Damage and ECAI are ready.` before initializing a **new** wallet. In a terminal in the owner's graphical session, run the installer and client as the owner.
+Wait for the journal to show `Damage and ECAI are ready.` In a terminal in the owner's graphical session, run the installer and client as the owner.
 
 ```sh
 bash ./erm-phone-aarch64.run
-~/.local/bin/erm-phone init
 ~/.local/bin/erm-phone open home
 systemctl --user status erm.service
 ```
 
-The initializer prompts twice with terminal echo off. It never accepts a password argument. It refuses to replace an existing identity. Use **Unlock node** in ERM after a restart. Back up the protected state and keep the password separately before relying on the wallet. The bridge never returns a recovery phrase.
+Choose **Unlock node** and enter the wallet password. The temporary setup process exits before the long-running service starts, so the wallet starts locked. Skip `erm-phone init` in this flow. Before funding the wallet, back up `/etc/damage-pinephone/` and `/var/lib/damage-pinephone/`, including the encrypted `keys/damage.key`. Keep the password separately. The bridge never returns a recovery phrase.
 
-A system administrator can explicitly provision a different local login on first setup with `sudo damage-phone-setup "$ADMIN_AK" USERNAME`. The default uses the calling sudo user's UID. Provisioning cannot be repeated to reclaim the phone. Renaming or deleting the owner requires deliberate administrator intervention. Stop the service before changing accounts and avoid reusing the owner's UID and name.
+If interrupted, retry `sudo damage-phone-setup` from the same login. A protected pending record reserves that setup for the original name and UID. If it already wrote a wallet, the original password is required to finish. An existing wallet without a pending record requires restoration of the original owner file. Never delete the keystore to retry. Provisioning cannot overwrite an existing owner.
+
+For a separate admin address on a **fresh** phone, replace the no-argument setup command above with `sudo damage-phone-setup "$ADMIN_AK" USERNAME`. Verify the address and user before continuing. This option keeps the existing administrator address independent of the node wallet. In this flow only, run `~/.local/bin/erm-phone init` once after installing ERM if there is no wallet yet. Stop the service before renaming or deleting an owner and avoid reusing their UID and name.
 
 If `/etc/damage-pinephone/owner.config` is absent, systemd skips startup. Start the unit after setup. A malformed binding still fails the pre-start check. If the phone already had an owner, restore the original protected file from backup and verify it with `sudo -u damage damage-phone-setup --check`. Never create an empty owner file or initialize another wallet to recover an existing installation.
 
@@ -196,6 +198,6 @@ bash packaging/pinephone/test-cached-runner.sh
 ### Device acceptance
 
 1. Confirm only the system service owns the two loopback listeners. Run `ss -ltnp` with suitable permissions. Check the device journal for startup errors.
-2. As the owner, initialize once and confirm that repeating initialization refuses to replace the wallet. After restarting the node, use the masked GTKGS unlock dialog. Verify the owner account through an authenticated Damage admin operation.
+2. As the owner, check that repeated setup refuses to replace the wallet. Use the masked GTKGS unlock dialog and verify the node address matches the admin address printed during automatic setup. Restart and unlock again. With an explicit web administrator, verify an authenticated admin operation.
 3. Under another login, open ERM and confirm that Unlock node is absent. Check that `~/.local/bin/erm-phone init` fails before prompting and that both HTTP wallet routes return 403. Stopping that session must leave the node and first session running.
 4. Check home, chat history, sign-in, soft keyboard, scrolling and rotation on the actual screen. Verify that loopback login and a permitted BDD run work with your account. Test inference only after configuring its provider and payment requirements.

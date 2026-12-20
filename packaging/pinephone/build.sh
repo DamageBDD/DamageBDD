@@ -239,7 +239,7 @@ install -m 700 "$kit/session"/{erm-phone,install.sh} "$user/"
 install -m 600 "$kit/session"/{erm-phone.desktop,erm-phone.service,sys.config.template} "$user/"
 install -m 600 apps/erm/priv/icons/erm.png "$user/erm.png"
 install -m 600 "$kit/README.md" "$user/"
-python3 -IB "$kit/node/test_setup.py"
+PHONE_TEST_RELEASE="$node" python3 -IB "$kit/node/test_setup.py"
 timeout -k 10s 90s escript "$kit/bridge/smoke.escript" "$node" | tee "$tmp/bridge.log"
 grep -Fq 'Phone bridge, role, setup, unlock and HTTP denial tests passed.' "$tmp/bridge.log" ||
     fail 'Bridge checks did not exercise the owner.'

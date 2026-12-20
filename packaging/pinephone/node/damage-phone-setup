@@ -1,19 +1,27 @@
 #!/usr/bin/python3 -I
-"""Bind the PinePhone's first local owner to a single Damage administrator."""
+"""Create a phone wallet for the first sudo caller, or bind a supplied admin address."""
 
 import argparse
+import fcntl
+import getpass
 import grp
 import hashlib
 import os
 from pathlib import Path
 import pwd
 import re
+import resource
 import stat
+import subprocess
 import sys
 import tempfile
+import warnings
 
 
 CONFIG = Path("/etc/damage-pinephone")
+STATE = Path("/var/lib/damage-pinephone")
+RELEASE = Path("/opt/damage-pinephone")
+PENDING = ".owner.pending"
 PASSWD = Path("/etc/passwd")
 LOGIN_DEFS = Path("/etc/login.defs")
 OWNER = "owner.config"
@@ -109,7 +117,7 @@ def directory(gid, create):
         raise
 
 
-def publish(fd, gid, data):
+def publish(fd, gid, data, target=OWNER):
     # Publish only fully written data. link(2) fails if a competing setup won,
     # even if the existing target is an invalid file or a dangling symlink.
     with tempfile.NamedTemporaryFile(dir=CONFIG, prefix=".owner-", delete=False) as tmp:
@@ -120,29 +128,35 @@ def publish(fd, gid, data):
             os.fchmod(tmp.fileno(), 0o640)
             os.fsync(tmp.fileno())
             try:
-                os.link(tmp.name, OWNER, dst_dir_fd=fd, follow_symlinks=False)
+                os.link(tmp.name, target, dst_dir_fd=fd, follow_symlinks=False)
             except FileExistsError:
-                raise ValueError("owner.config already exists. Refusing to rebind") from None
+                raise ValueError(f"{target} already exists. Refusing to rebind") from None
         finally:
             os.unlink(tmp.name)
     os.fsync(fd)
 
 
-def check(fd, gid):
+def protected_read(fd, gid, target):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        owner_fd = os.open(OWNER, flags, dir_fd=fd)
+        owner_fd = os.open(target, flags, dir_fd=fd)
     except FileNotFoundError:
-        raise FileNotFoundError(
-            f"Missing {CONFIG / OWNER}. For a new device run sudo damage-phone-setup ak_ADDRESS USERNAME. "
-            "For an existing device restore the original owner file."
-        ) from None
+        return None
     with os.fdopen(owner_fd, "rb") as owner:
         info = os.fstat(owner.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
                 or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o640):
-            raise ValueError("owner.config must be a regular root:damage file with mode 0640")
-        data = owner.read(513)
+            raise ValueError(f"{target} must be a regular root:damage file with mode 0640")
+        return owner.read(513)
+
+
+def check(fd, gid):
+    data = protected_read(fd, gid, OWNER)
+    if data is None:
+        raise FileNotFoundError(
+            f"Missing {CONFIG / OWNER}. For a new device run sudo damage-phone-setup. "
+            "For an existing device restore the original owner file."
+        )
     match = re.fullmatch(
         rb'\[\{damage,\[\{phone_owner,\{([0-9]{1,10}),"([^"]+)"\}\},'
         rb'\{node_admins,\[<<"([^"]+)">>\]\}\]\}\]\.\n', data)
@@ -155,34 +169,210 @@ def check(fd, gid):
         raise ValueError("noncanonical owner.config")
 
 
+def prepare_state(service_uid, gid):
+    # StateDirectory may not have been created yet on a condition-skipped start.
+    # Never chown an existing directory or follow a link as root.
+    try:
+        STATE.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        os.chown(STATE, service_uid, gid, follow_symlinks=False)
+
+
+def wallet_exists(service_uid):
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+
+    def verify_dir(fd, path):
+        info = os.fstat(fd)
+        if info.st_uid != service_uid or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError(f"Expected a private damage-owned directory at {path}")
+
+    try:
+        state = os.open(STATE, flags)
+    except FileNotFoundError:
+        return False
+    try:
+        verify_dir(state, STATE)
+        try:
+            keys = os.open("keys", flags, dir_fd=state)
+        except FileNotFoundError:
+            return False
+        try:
+            verify_dir(keys, STATE / "keys")
+            try:
+                info = os.stat("damage.key", dir_fd=keys, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != service_uid
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size == 0):
+                raise ValueError("Unsafe or incomplete phone keystore. Check your backup.")
+            # The wallet writer has synced the file. Persist its directory
+            # entries as well before publishing a binding on another filesystem.
+            os.fsync(keys)
+            os.fsync(state)
+            return True
+        finally:
+            os.close(keys)
+    finally:
+        os.close(state)
+
+
+def password_prompt(existing):
+    if not sys.stdin.isatty():
+        raise ValueError("Run first setup in an interactive terminal")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            password = getpass.getpass("Wallet password: " if existing else "New wallet password: ")
+            if not existing and password != getpass.getpass("Confirm wallet password: "):
+                raise ValueError("Passwords do not match")
+        except (EOFError, getpass.GetPassWarning):
+            raise ValueError("A terminal with hidden password input is required") from None
+    encoded = password.encode("utf-8")
+    if not 1 <= len(encoded) <= 4096 or any(c in encoded for c in (0, 10, 13)):
+        raise ValueError("Use a nonempty, single-line wallet password of at most 4096 bytes")
+    return encoded
+
+
+# Use the installed release's wallet implementation and password policy. This
+# VM has no distribution, listeners, dashboard, or access to the root binding.
+# A second, read-only unlock checks the encrypted file before publication.
+WALLET_EVAL = r'''
+    process_flag(sensitive, true),
+    logger:set_primary_config(level, none),
+    try
+        [Action] = init:get_plain_arguments(),
+        ok = application:load(damage),
+        Expected = filename:join([os:getenv("HOME"), "keys", "damage.key"]),
+        Expected = secrets:keystore_path(),
+        {ok, _} = application:ensure_all_started(crypto),
+        {ok, _} = application:ensure_all_started(gproc),
+        {ok, _} = secrets:start_link(),
+        ok = io:setopts(standard_io, [binary, {encoding, utf8}]),
+        Pw = string:trim(io:get_line(standard_io, ""), trailing, "\n"),
+        case {Action, secrets:node_unlock_status()} of
+            {"create", {ok, uninitialized}} ->
+                case damage_accounts:validate_password(Pw) of
+                    true -> ok = secrets:set_node_password(Pw);
+                    false -> halt(65)
+                end;
+            {"resume", {ok, locked}} -> ok;
+            _ -> halt(66)
+        end,
+        ok = secrets:unlock_existing_node(Pw),
+        {ok, <<"ak_", _/binary>> = Public} = secrets:node_wallet_address(),
+        io:format("~s~n", [Public]),
+        halt(0)
+    catch _:_ -> halt(70)
+    end.'''
+
+
+def wallet_address(password, existing, credentials):
+    meta = (RELEASE / "releases/start_erl.data").read_text(encoding="ascii")
+    match = re.fullmatch(r"([0-9.]+)\s+([a-zA-Z0-9][a-zA-Z0-9._+-]*)\s*", meta)
+    if not match:
+        raise ValueError("Invalid phone release metadata")
+    erts, vsn = match.groups()
+    bindir = RELEASE / ("erts-" + erts) / "bin"
+    boot = RELEASE / "releases" / vsn / "start_clean"
+    lib = RELEASE / "lib"
+    cmd = [bindir / "erlexec", "+S", "1:1", "+A", "1", "+SDio", "1",
+           "-noshell", "-start_epmd", "false", "-boot", boot,
+           "-boot_var", "ERTS_LIB_DIR", lib, "-boot_var", "SYSTEM_LIB_DIR", lib,
+           "-pa", *sorted(lib.glob("*/ebin")), "-config", CONFIG / "sys.config",
+           "-eval", WALLET_EVAL, "-extra", "resume" if existing else "create"]
+    env = dict(PATH="/usr/bin:/bin", HOME=str(STATE), LANG="C.UTF-8", SHELL="/bin/bash",
+               ERL_CRASH_DUMP="/dev/null", BINDIR=str(bindir), ROOTDIR=str(RELEASE),
+               EMU="beam", PROGNAME="erl")
+    try:
+        result = subprocess.run(cmd, input=password + b"\n", cwd=RELEASE, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                start_new_session=True, umask=0o077, timeout=150, **credentials)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Wallet setup timed out. Retry as the same owner.") from None
+    if result.returncode == 65:
+        raise ValueError("Use at least 8 characters with uppercase, lowercase, a digit and a symbol")
+    if result.returncode == 66:
+        raise ValueError("Wallet state changed. Check the existing keystore before continuing.")
+    if result.returncode or not re.fullmatch(rb"ak_[a-zA-Z0-9]{36,50}\n", result.stdout):
+        raise ValueError("Could not verify the wallet. Check the password, phone release and sys.config.")
+    address = result.stdout.strip().decode("ascii")
+    validate_address(address)
+    return address
+
+
+def provision(fd, gid, name, uid, address):
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        os.stat(OWNER, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        raise ValueError("owner.config already exists. Refusing to rebind")
+    pending = protected_read(fd, gid, PENDING)
+    service_uid = pwd.getpwnam("damage").pw_uid
+    if service_uid in (0, uid) or gid == 0:
+        raise ValueError("A dedicated damage account and group are required")
+    existing = wallet_exists(service_uid)
+    if existing and pending is None:
+        raise ValueError("Wallet already exists. Restore the original owner.config from backup.")
+    if address is not None:
+        if pending is not None:
+            raise ValueError("Complete pending wallet setup as the original owner")
+        publish(fd, gid, config_text(name, uid, address))
+        return
+    marker = f"{uid} {name}\n".encode("ascii")
+    if pending is not None and pending != marker:
+        raise ValueError("Setup is reserved for another local owner")
+    password = password_prompt(existing)
+    prepare_state(service_uid, gid)
+    if pending is None:
+        publish(fd, gid, marker, PENDING)
+    address = wallet_address(password, existing, dict(user=service_uid, group=gid, extra_groups=()))
+    if not wallet_exists(service_uid):
+        raise ValueError("Missing encrypted phone keystore")
+    local_owner(name, uid)
+    publish(fd, gid, config_text(name, uid, address))
+    os.unlink(PENDING, dir_fd=fd)
+    os.fsync(fd)
+    print(f"Node wallet and administrator address: {address}")
+    print("Use Unlock node in ERM after startup. The wallet has already been initialized.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="verify the existing binding")
     parser.add_argument("address", nargs="?", metavar="ak_ADDRESS")
     parser.add_argument("username", nargs="?", metavar="USERNAME")
     args = parser.parse_args(argv)
-    if args.check == (args.address is not None):
-        parser.error("supply ak_ADDRESS [USERNAME] or --check")
+    if args.check and args.address is not None:
+        parser.error("--check does not accept an address or username")
     if os.geteuid() != ROOT_UID and not (args.check and os.geteuid() == pwd.getpwnam("damage").pw_uid):
         raise PermissionError("setup requires root. Only root and damage may run --check")
     gid = grp.getgrnam("damage").gr_gid
     if not args.check:
-        validate_address(args.address)
+        if args.address is not None:
+            validate_address(args.address)
         name, uid = local_owner(args.username)
     fd = directory(gid, create=not args.check)
     try:
         if args.check:
             check(fd, gid)
         else:
-            publish(fd, gid, config_text(name, uid, args.address))
+            provision(fd, gid, name, uid, args.address)
             print(f"Bound Damage administrator to {name} (UID {uid}).")
-            print("Start Damage and ECAI with sudo systemctl enable --now damage.service")
+            unit = "damage" if Path("/usr/lib/systemd/system/damage.service").is_file() else "damage-pinephone-node"
+            print(f"Start Damage and ECAI with sudo systemctl enable --now {unit}.service")
     finally:
         os.close(fd)
 
 
 if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit("Setup interrupted. Retry as the same owner.")
     except (KeyError, OSError, ValueError) as err:
         sys.exit(f"damage-phone-setup: {err}")

@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import os
 from pathlib import Path
+import secrets
 import stat
 import tempfile
 from types import SimpleNamespace
@@ -45,11 +46,157 @@ class OwnerSetup(unittest.TestCase):
         by_uid = {account.pw_uid: account for account in self.users.values()}
         pwd = SimpleNamespace(getpwuid=by_uid.__getitem__, getpwnam=self.users.__getitem__)
         group = SimpleNamespace(getgrnam=lambda _: SimpleNamespace(gr_gid=os.getgid()))
+        self.state = root / "state"
+        self.release = root / "release"
+        self.pending = self.directory / module.PENDING
+        (self.release / "releases").mkdir(parents=True)
+        (self.release / "releases/start_erl.data").write_text("16.1 1.0\n")
         stack.enter_context(patch.multiple(module, CONFIG=self.directory, PASSWD=self.passwd,
+                                           STATE=self.state, RELEASE=self.release,
                                            LOGIN_DEFS=self.defs, ROOT_UID=os.getuid(),
                                            pwd=pwd, grp=group))
         stack.enter_context(patch.dict(os.environ, SUDO_UID="1101"))
         stack.enter_context(patch("builtins.print"))
+
+    def test_first_setup_pins_only_generated_public_address(self):
+        result = SimpleNamespace(returncode=0, stdout=ACCOUNT.encode() + b"\n")
+        password = b"Fixture9!secret"
+        with (patch.object(module, "password_prompt", return_value=password),
+              patch.object(module, "prepare_state"),
+              patch.object(module, "wallet_exists", side_effect=[False, True]),
+              patch.object(module.subprocess, "run", return_value=result) as run):
+            module.main([])
+        args, opts = run.call_args
+        self.assertEqual(opts["user"], 980)
+        self.assertEqual(opts["group"], os.getgid())
+        self.assertEqual(opts["extra_groups"], ())
+        self.assertEqual(opts["umask"], 0o077)
+        self.assertEqual(opts["input"], password + b"\n")
+        self.assertNotIn(password.decode(), str((args, opts["env"])))
+        self.assertNotIn("DAMAGE_SECRET_KEY", opts["env"])
+        self.assertEqual(self.owner.read_bytes(), module.config_text("alice", 1101, ACCOUNT))
+        self.assertFalse(self.pending.exists())
+        module.main(["--check"])
+        with self.assertRaisesRegex(ValueError, "Refusing to rebind"):
+            module.main([])
+
+    def test_no_auto_claim_by_root_or_another_login(self):
+        os.environ.pop("SUDO_UID")
+        with self.assertRaises(ValueError):
+            module.main([])
+        with patch.object(module.os, "geteuid", return_value=1102), self.assertRaises(PermissionError):
+            module.main([])
+        self.assertFalse(self.owner.exists())
+
+    def test_existing_wallet_needs_backup_not_reenrollment(self):
+        with (patch.object(module, "wallet_exists", return_value=True),
+              patch.object(module, "password_prompt") as prompt):
+            for args in ([], [ACCOUNT], [ACCOUNT, "bob"]):
+                with self.assertRaisesRegex(ValueError, "Restore the original"):
+                    module.main(args)
+        prompt.assert_not_called()
+        self.assertFalse(self.owner.exists())
+        self.assertFalse(self.pending.exists())
+
+    def test_resume_only_for_original_login_with_matching_password(self):
+        with (patch.object(module, "password_prompt", return_value=b"Fixture9!"),
+              patch.object(module, "prepare_state"),
+              patch.object(module, "wallet_exists", return_value=False),
+              patch.object(module, "wallet_address", side_effect=ValueError("interrupted")),
+              self.assertRaisesRegex(ValueError, "interrupted")):
+            module.main([])
+        self.assertTrue(self.pending.is_file())
+        self.assertFalse(self.owner.exists())
+        with patch.dict(os.environ, SUDO_UID="1102"), self.assertRaisesRegex(ValueError, "reserved"):
+            module.main([])
+        with self.assertRaisesRegex(ValueError, "pending"):
+            module.main([ACCOUNT, "bob"])
+        with (patch.object(module, "password_prompt", return_value=b"Fixture9!") as prompt,
+              patch.object(module, "prepare_state"),
+              patch.object(module, "wallet_exists", return_value=True),
+              patch.object(module, "wallet_address", return_value=ACCOUNT) as wallet):
+            module.main([])
+        prompt.assert_called_once_with(True)
+        self.assertTrue(wallet.call_args.args[1])
+        module.main(["--check"])
+        self.assertFalse(self.pending.exists())
+
+    def test_invalid_wallet_reply_never_grants_admin(self):
+        for reply in (b"", b"ak_unusable\n", SHORT.encode() + b"\n", ACCOUNT.encode() + b"\nextra\n"):
+            result = SimpleNamespace(returncode=0, stdout=reply)
+            with (patch.object(module, "wallet_exists", return_value=False),
+                  patch.object(module, "prepare_state"),
+                  patch.object(module, "password_prompt", return_value=b"Fixture9!"),
+                  patch.object(module.subprocess, "run", return_value=result),
+                  self.assertRaises(ValueError)):
+                module.main([])
+            self.assertFalse(self.owner.exists())
+
+    def test_password_input_requires_hidden_terminal_and_confirmation(self):
+        with patch.object(module.sys.stdin, "isatty", return_value=False), self.assertRaises(ValueError):
+            module.password_prompt(False)
+        with (patch.object(module.sys.stdin, "isatty", return_value=True),
+              patch.object(module.getpass, "getpass", side_effect=["one", "two"]),
+              self.assertRaisesRegex(ValueError, "do not match")):
+            module.password_prompt(False)
+        with (patch.object(module.sys.stdin, "isatty", return_value=True),
+              patch.object(module.getpass, "getpass", side_effect=module.getpass.GetPassWarning),
+              self.assertRaisesRegex(ValueError, "hidden password")):
+            module.password_prompt(True)
+
+    def test_private_state_and_keystore_links(self):
+        def exists():
+            return module.wallet_exists(os.getuid())
+        module.prepare_state(os.getuid(), os.getgid())
+        self.assertFalse(exists())
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
+        keys = self.state / "keys"
+        keys.symlink_to(self.state)
+        with self.assertRaises(OSError):
+            exists()
+        keys.unlink()
+        keys.mkdir(mode=0o700)
+        key = keys / "damage.key"
+        key.symlink_to(self.passwd)
+        with self.assertRaises(ValueError):
+            exists()
+        key.unlink()
+        key.write_bytes(b"fixture")
+        key.chmod(0o644)
+        with self.assertRaises(ValueError):
+            exists()
+        key.chmod(0o600)
+        self.assertTrue(exists())
+
+    @unittest.skipUnless(os.environ.get("PHONE_TEST_RELEASE"), "requires the staged OTP node")
+    def test_real_wallet_in_disposable_release_state(self):
+        # Execute the packaged VM as the unprivileged builder. Only the uid/gid
+        # change is omitted. The release must boot again with the same identity.
+        self.assertNotEqual(os.geteuid(), 0)
+        self.directory.mkdir(mode=0o750)
+        profile = (SCRIPT.parents[1] / "config/sys.config").read_text()
+        (self.directory / "sys.config").write_text(
+            profile.replace("/var/lib/damage-pinephone", str(self.state)))
+        password = b"Fixture!9" + secrets.token_hex(16).encode()
+        with patch.object(module, "RELEASE", Path(os.environ["PHONE_TEST_RELEASE"]).resolve()):
+            module.prepare_state(os.getuid(), os.getgid())
+            self.assertFalse(module.wallet_exists(os.getuid()))
+            with self.assertRaisesRegex(ValueError, "8 characters"):
+                module.wallet_address(b"weak", False, {})
+            address = module.wallet_address(password, False, {})
+            self.assertTrue(module.wallet_exists(os.getuid()))
+            key = self.state / "keys/damage.key"
+            before = key.read_bytes()
+            self.assertNotIn(password, before)
+            with self.assertRaises(ValueError):
+                module.wallet_address(password, False, {})
+            with self.assertRaises(ValueError):
+                module.wallet_address(b"wrong", True, {})
+            self.assertEqual(module.wallet_address(password, True, {}), address)
+            self.assertEqual(key.read_bytes(), before)
+            self.users["damage"].pw_uid = os.getuid()
+            with self.assertRaisesRegex(ValueError, "Restore the original"):
+                module.main([address])
 
     def test_default_and_service_check(self):
         module.main([ACCOUNT])
