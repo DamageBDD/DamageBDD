@@ -358,6 +358,9 @@ bundle="$bundle_dir/damage-pinephone-aarch64.tar"
 tar -C "$dist" --sort=name --owner=0 --group=0 --numeric-owner -cf "$tmp/phone.tar" \
     "${artifacts[@]}"
 install -m 644 "$tmp/phone.tar" "$bundle"
-sha256sum "$bundle"
+digest=$(sha256sum "$bundle")
+printf '%s  damage-pinephone-aarch64.tar\n' "${digest%% *}" > "$tmp/phone-tar.sha256"
+install -m 644 "$tmp/phone-tar.sha256" "$bundle_dir/phone-tar.sha256"
+printf '%s\n' "$digest"
 for f in "$dist"/*; do install -m 644 "$f" "$out/"; done
 printf 'PinePhone artifacts for %s in %s\n' "$commit" "$out"

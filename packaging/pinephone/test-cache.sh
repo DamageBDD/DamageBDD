@@ -124,6 +124,7 @@ has() { grep -Fq "$1" "$w/log" || { cat "$w/log" >&2; exit 1; }; }
 lacks() { if grep -Fq "$1" "$w/log"; then cat "$w/log" >&2; exit 1; fi; }
 check_bundle() (
     cd "$1"
+    sha256sum --quiet --check phone-tar.sha256
     mkdir "$w/extracted"
     tar -xf damage-pinephone-aarch64.tar -C "$w/extracted"
     cmp erm-pinephone-dm.pkg.tar.zst "$w/extracted/erm-pinephone-dm.pkg.tar.zst"

@@ -19,7 +19,29 @@ The system runs Damage and ECAI together as the dedicated `damage` account. ERM 
 
 Both previous names are aliases. Use the short names for enablement. The desktop package's `erm-user.service` is separate from the phone session.
 
-## Install on the phone
+## Deploy over SSH
+
+From the build host, deploy a trusted build to a PinePhone running Arch Linux ARM or Manjaro ARM. Save open work first. The default command reboots the phone. Keep an SSH or serial recovery login available and resolve any standalone Phosh, Plasma or auto-login service owning tty1 before switching.
+
+```sh
+packaging/pinephone/deploy.sh steven@pinephone
+```
+
+Use an SSH host alias for a custom port or identity. Without an argument, the destination is `$PHONE` or the SSH host `pinephone`. SSH and sudo can prompt in the terminal. No password is stored by the script.
+
+The script chooses the most recently modified `damage-pinephone-aarch64.tar` from the cached `phone.*` and `release.*` runs under `_build/pinephone-local/`, the native `_build/pinephone/` directory or `_build/pkg/arch/damage/nft/`. It requires the adjacent `phone-tar.sha256` and stops on a failed check. Use `--archive` to pin a specific build. The script never rebuilds, publishes or mints.
+
+```sh
+packaging/pinephone/deploy.sh --dry-run
+packaging/pinephone/deploy.sh --no-reboot steven@pinephone
+packaging/pinephone/deploy.sh --archive /path/to/damage-pinephone-aarch64.tar steven@pinephone
+```
+
+`--dry-run` only verifies local files. A deployment copies the archive to a private temporary directory on the phone. It checks the archive and both package hashes, names, versions and AArch64 metadata on each host. Pacman installs both packages together with `--noconfirm`. The script enables `damage.service`, runs `erm-dm check` and `erm-dm enable --yes`, then requires positive confirmation from `sudo erm-dm status` before scheduling a reboot five seconds later. With `--no-reboot`, it makes the same installation and boot changes without scheduling a reboot.
+
+On a fresh phone, follow **First owner** below to provision the wallet. Until then the node service waits for `owner.config`. Deployments never initialize or replace the wallet. If a check fails after installation, inspect `sudo erm-dm status` before rebooting. Installed packages may already have changed. Use `sudo erm-dm restore --yes` to restore the previous boot selection.
+
+## Install on the phone manually
 
 Use a trusted build or independently verified release CID. Verify the tar digest from the build log before extracting. The checksum file inside the archive detects damage in transit. It cannot authenticate the source on its own.
 
@@ -228,13 +250,14 @@ Look for `PinePhone cache hit: system` and `PinePhone cache hit: releases` on th
 
 The volume retains Rebar downloads, separate compiled dependency trees for the two build profiles, one verified system package and one phone pair. A new commit or changed Git version invalidates finished artifacts. Cache corruption triggers a rebuild. To reclaim space, run `docker volume rm` with the exact printed name after all containers using it have been removed.
 
-### Test the cache changes
+### Test the cache and deployment scripts
 
 Run the cache tests on a Linux development host as a regular user. They simulate the ARM toolchain and Docker CLI and require neither an ARM device nor a Docker daemon.
 
 ```sh
 bash packaging/pinephone/test-cache.sh
 bash packaging/pinephone/test-cached-runner.sh
+bash packaging/pinephone/test-deploy.sh
 ```
 
 ### Device acceptance
