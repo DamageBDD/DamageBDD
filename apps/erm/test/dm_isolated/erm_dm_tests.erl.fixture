@@ -17,6 +17,7 @@ lifecycle_test_() ->
         {"GREETD session selection is resolved through the catalog", fun selected_session/0},
         {"greeter disclosure preserves the selected desktop", fun ui_selection/0},
         {"PinePhone exposes touch-sized choices and a cancellable native prompt", fun ui_phone/0},
+        {"PinePhone covers the chooser only after a successful StartSession", fun ui_phone_handoff/0},
         {"resuming a parked user leaves a reusable greeter without starting PAM", fun ui_resume/0},
         {"an occupied or unverifiable desktop blocks PAM and permits retry", fun ui_switch_blocked/0},
         {"native prompt and cancellation update the available greeter actions", fun ui_cancel/0},
@@ -234,6 +235,8 @@ ui_phone() ->
         os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),
         with_greeter("ready", fun(UI) ->
             ?assertEqual("erm-dm dm-phone", gtkgs:read(dm_window, class)),
+            ?assertEqual("erm-phone-greeter", gtkgs:read(dm_window, window_role)),
+            ?assertNot(ets:member(gtkgs, dm_arrival)),
             ?assertEqual(360, gtkgs:read(dm_window, width)),
             ?assertEqual(never, gtkgs:read(dm_view, hscroll)),
             ?assert(gtkgs:read(dm_users, min_height) >= 48),
@@ -252,6 +255,41 @@ ui_phone() ->
             wait_ui(fun() -> gtkgs:read(dm_login, enable) =:= true end)
         end)
     after
+        case Saved of
+            false -> os:unsetenv("ERM_LAYOUT_PROFILE");
+            _ -> os:putenv("ERM_LAYOUT_PROFILE", Saved)
+        end
+    end.
+
+ui_phone_handoff() ->
+    Saved = os:getenv("ERM_LAYOUT_PROFILE"),
+    Logo = path("phone-test-logo.png"),
+    try
+        os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),
+        ok = file:write_file(Logo, <<"fixture">>),
+        with_greeter("auth-denied", fun(UI) ->
+            ?assertEqual('dm-boot', gtkgs:read(dm_boot, class)),
+            ?assertEqual(true, gtkgs:read(dm_arrival, expand)),
+            Initial = gtkgs:read(dm_arrival, last_motion),
+            ?assertMatch({play, {_, _, _}}, Initial),
+            select_and_login(UI),
+            wait_ui(fun() -> gtkgs:read(dm_login, enable) =:= true end),
+            ?assertEqual(Initial, gtkgs:read(dm_arrival, last_motion)),
+            Helper = path("accept-session"),
+            ok = file:write_file(Helper, <<"#!/bin/sh\necho state:authenticating\necho state:accepted\n">>),
+            ok = file:change_mode(Helper, 8#700),
+            Config = application:get_env(erm, display_manager, #{}),
+            ok = application:set_env(erm, display_manager, Config#{auth_helper => Helper}),
+            ui_event(UI, dm_login, click, []),
+            wait_ui(fun() -> maps:get(phase, erm_dm_ui:status()) =:= accepted end),
+            ?assertEqual({set, #{opacity => 0.0}}, gtkgs:read(dm_arrival, last_motion)),
+            ?assertEqual(true, gtkgs:read(dm_window, map)),
+            UI ! {erm_dm_auth, {idle, interrupted}},
+            ?assertMatch(#{phase := idle}, erm_dm_ui:status()),
+            ?assertMatch({play, {_, _, _}}, gtkgs:read(dm_arrival, last_motion))
+        end)
+    after
+        file:delete(Logo),
         case Saved of
             false -> os:unsetenv("ERM_LAYOUT_PROFILE");
             _ -> os:putenv("ERM_LAYOUT_PROFILE", Saved)

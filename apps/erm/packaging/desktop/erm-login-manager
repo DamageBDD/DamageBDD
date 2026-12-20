@@ -241,6 +241,7 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
     if [ -f "$phone/pinephone" ]; then
         # No remote display, PAM conversation or user code in this check.
         for tool in /usr/bin/systemd-inhibit /usr/lib/erm-greeter/bin/erm_greeter /usr/lib/erm-session/bin/erm_session \
+            /opt/erm-user/bin/erm-phone-console /opt/erm-user/bin/erm-phone-cover \
             /opt/erm-user/bin/erm-tty-owner /opt/erm-user/bin/phone-autostart /opt/erm-user/erm-phone; do
             [ -x "$prefix$tool" ] || fail "missing phone launcher $tool"
         done
@@ -256,7 +257,8 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
             fail 'expected the packaged ERM greetd command and non-root account'
         set -- "$prefix"/opt/erm-user/lib/erm-*/priv
         [ "$#" = 1 ] || fail 'ambiguous ERM release'
-        for binary in "$1/erm_greetd_auth" "$1/erm_tty_owner" "$1/erm_phone_keys" "$1/bin/gtknode4"; do
+        for binary in "$1/erm_greetd_auth" "$1/erm_tty_owner" "$1/erm_phone_keys" "$1/bin/gtknode4" \
+            "$prefix/opt/erm-user/bin/erm-phone-console" "$prefix/opt/erm-user/bin/erm-phone-cover"; do
             [ -x "$binary" ] || fail "missing native phone helper $binary"
             if [ "$offline" = no ]; then
                 links=$(LC_ALL=C runuser -u erm-greeter -- ldd "$binary") ||

@@ -92,7 +92,7 @@ build(S) ->
                 {ok, [W]} ->
                     reveal_chooser(Arrival),
                     ok = gtkgs:config(dm_window, [{map, true}]),
-                    S1#{window => W};
+                    S1#{window => W, arrival => Arrival};
                 Error ->
                     ?LOG_WARNING("ERM greeter could not create the account chooser: ~p", [Error]),
                     S
@@ -146,11 +146,12 @@ reveal_chooser(false) -> ok.
 
 tree(S = #{users := Users, sessions := Sessions}, Arrival) ->
     P = properties(S),
-    {Width, Height, Margin, Spacing, RowHeight, OptionsAlign, Class} =
+    {Width, Height, Margin, Spacing, RowHeight, OptionsAlign, Class, Role} =
         case erm_dm_config:pinephone() of
-            true -> {360, 720, 10, 12, 54, fill, "erm-dm dm-phone"};
+            true -> {360, 720, 10, 12, 54, fill, "erm-dm dm-phone",
+                     [{window_role, "erm-phone-greeter"}]};
             false -> {422, 325 + 43 * min(3, max(1, length(Users))),
-                      18, 16, 43, start, 'erm-dm'}
+                      18, 16, 43, start, 'erm-dm', []}
         end,
     AccountList = listbox(dm_users, [account_label(U) || U <- Users],
         index_of(maps:get(user, S), username, Users), 3, RowHeight, P),
@@ -158,7 +159,7 @@ tree(S = #{users := Users, sessions := Sessions}, Arrival) ->
         index_of(maps:get(session, S), id, Sessions), 2, RowHeight, P),
     [{window, dm_window, [{title, "ERM Sign In"}, {class, Class}, {map, false},
                           {width, Width}, {height, Height},
-                          {min_width, 265}, {min_height, 200}], [
+                          {min_width, 265}, {min_height, 200} | Role], [
         chooser(Arrival, {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never}], [
             {frame, dm_root, [{orient, vertical}, {spacing, Spacing}, {margin, Margin},
                               {class, 'dm-card'}, {vexpand, true}, {valign, center}], [
@@ -295,6 +296,15 @@ properties(S = #{phase := Phase, advanced := Open, tone := Tone, message := Mess
       dm_status => [{text, Message}, {classes, StatusClass}]}.
 
 update(S, New) ->
+    %% Only a successful StartSession hides the chooser. Keep its allocation
+    %% intact so the logo remains centered as the greeter shuts down.
+    case {maps:get(arrival, S, false), maps:get(phase, S), maps:get(phase, New)} of
+        {true, accepted, accepted} -> ok;
+        {true, _, accepted} ->
+            _ = safe(fun() -> gtkgs_motion:set(dm_arrival, #{opacity => 0.0}) end);
+        {true, accepted, _} -> reveal_chooser(true);
+        _ -> ok
+    end,
     OldProps = properties(S),
     maps:foreach(fun(Id, Props) ->
         case maps:get(Id, OldProps) of

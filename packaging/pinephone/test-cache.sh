@@ -21,7 +21,7 @@ cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
 mkdir -p apps/erm/packaging/desktop/pinephone
 cp "$kit/../../apps/erm/packaging/desktop/erm-desktop" apps/erm/packaging/desktop/
 cp "$kit/../../apps/erm/packaging/desktop/pinephone/greetd-erm.conf" apps/erm/packaging/desktop/pinephone/
-cp -R "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service,system,erm-phone-boot} \
+cp -R "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service,system,splash,erm-phone-boot} \
     apps/erm/packaging/desktop/pinephone/
 cp "$kit"/config/sys.config "$p/config/"
 touch rebar.config rebar.lock apps/damage/src/secrets.erl
@@ -105,6 +105,8 @@ printf 'pkgname = erm-pinephone-dm\narch = aarch64\npkgver = %s-1\n' "$version" 
 cp "$kit/phone.install" .INSTALL
 mkdir -p usr/{bin,lib/systemd/user,lib/erm-greeter/bin,lib/erm-session/bin} etc/greetd opt/erm-user/{bin,lib/erm-1/ebin}
 touch usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone opt/erm-user/bin/phone-autostart
+touch opt/erm-user/bin/erm-phone-{console,cover}
+if [[ ${BAD_DM:-} == cover ]]; then rm opt/erm-user/bin/erm-phone-cover; fi
 mkdir -p opt/erm-user/share/erm-desktop
 cp "$kit/../erm-desktop" opt/erm-user/bin/
 cp "$kit/greetd-erm.conf" opt/erm-user/share/erm-desktop/
@@ -179,7 +181,7 @@ STALE_PHONE_SETUP=1 attempt 1 build
 has 'cache hit: releases'; has 'Stale damage-phone-setup'
 test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 echo 'ok - rejected uncommitted kit and a stale launcher in the final package'
-for fault in missing stale panel session keys splash launcher greetd; do
+for fault in missing stale panel session keys splash launcher greetd cover; do
     BAD_DM=$fault attempt 1 build
     has 'cache hit: releases'; has 'packaging ERM DM'; lacks 'compile '
     case $fault in
@@ -191,6 +193,7 @@ for fault in missing stale panel session keys splash launcher greetd; do
         splash) has 'Missing usr/share/erm-pinephone/erm.bmp' ;;
         launcher) has 'Stale ERM desktop launcher' ;;
         greetd) has 'Stale ERM phone greetd override' ;;
+        cover) has 'Missing opt/erm-user/bin/erm-phone-cover' ;;
     esac
     test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 done

@@ -4,10 +4,10 @@
 -include_lib("kernel/include/file.hrl").
 -export([start_user_display/0, start_greeter_display/0, cleanup/1]).
 
-start_user_display() -> start(display_number(), "erm-x11-").
-start_greeter_display() -> start(display_number(), "erm-greeter-x11-").
+start_user_display() -> start(display_number(), desktop).
+start_greeter_display() -> start(display_number(), greeter).
 
-start(N, Prefix) when is_integer(N), N >= 0, N =< 65535 ->
+start(N, Role) when is_integer(N), N >= 0, N =< 65535 ->
     case {launcher(), os:find_executable("xauth"),
           os:find_executable("xdpyinfo")} of
         {{error, _} = Error, _, _} -> Error;
@@ -15,7 +15,7 @@ start(N, Prefix) when is_integer(N), N >= 0, N =< 65535 ->
         {_, _, false} -> {error, xdpyinfo_not_found};
         {{ok, Launcher}, Xauth, Probe} ->
             case file:read_link_info(socket_path(N)) of
-                {error, enoent} -> prepare(N, Prefix, Launcher, Xauth, Probe);
+                {error, enoent} -> prepare(N, Role, Launcher, Xauth, Probe);
                 {ok, _} -> {error, {display_in_use, N}};
                 {error, Reason} -> {error, {display_socket, Reason}}
             end
@@ -48,7 +48,8 @@ default_tty_helper() ->
         Dir -> filename:join(Dir, "erm_tty_owner")
     end.
 
-prepare(N, Prefix, Xorg, Xauth, Probe) ->
+prepare(N, Role, Xorg, Xauth, Probe) ->
+    Prefix = case Role of greeter -> "erm-greeter-x11-"; desktop -> "erm-x11-" end,
     case private_authority(Prefix) of
         {ok, XA} ->
             Display = ":" ++ integer_to_list(N),
@@ -56,17 +57,20 @@ prepare(N, Prefix, Xorg, Xauth, Probe) ->
             %% Keep the cookie out of process listings and diagnostic argv.
             Input = iolist_to_binary(["add ", Display, " . ", Cookie, "\nexit\n"]),
             case erm_dm_ops:run(Xauth, ["-q", "-f", XA], 3000, #{input => Input}) of
-                {ok, _} -> launch(N, Display, XA, Xorg, Probe);
+                {ok, _} -> launch(N, Display, XA, Xorg, Probe, Role);
                 _ -> cleanup(XA), {error, xauthority_setup_failed}
             end;
         Error -> Error
     end.
 
-launch(N, Display, XA, {Mode, Executable}, Probe) ->
+launch(N, Display, XA, {Mode, Executable}, Probe, Role) ->
     try
         Args = launcher_args(Mode, Display, XA),
         Port = open_port({spawn_executable, Executable},
                         [binary, exit_status, stderr_to_stdout, {args, Args}]),
+        %% Connect alongside the display probe, before WM or GTK startup.
+        %% Each cover knows only this X server's newly generated authority.
+        Cover = start_cover(Mode, Role, Display, XA),
         Deadline = erlang:monotonic_time(millisecond) +
                    erm_dm_config:get(xorg_timeout_ms, 15000),
         case wait_display(N, Port, Display, XA, Probe, Deadline) of
@@ -74,11 +78,29 @@ launch(N, Display, XA, {Mode, Executable}, Probe) ->
                 {ok, #{port => Port, display => list_to_binary(Display),
                        xauthority => list_to_binary(XA)}};
             Error ->
+                close_cover(Cover),
                 erm_dm_ops:stop_port(Port), cleanup(XA), Error
         end
     catch
         error:Reason -> cleanup(XA), {error, {xorg_launch_failed, Reason}}
     end.
+
+start_cover(broker, Role, Display, XA) ->
+    case {erm_dm_config:pinephone(), os:getenv("XDG_VTNR")} of
+        {true, "1"} ->
+            %% The helper watches stdin for owner exit and has its own
+            %% deadline. An optional visual effect must never block login.
+            try open_port({spawn_executable, "/opt/erm-user/bin/erm-phone-cover"},
+                          [binary, exit_status, {args, [atom_to_list(Role)]},
+                           {env, [{"DISPLAY", Display}, {"XAUTHORITY", XA}]}])
+            catch error:_ -> undefined end;
+        _ -> undefined
+    end;
+start_cover(_, _, _, _) -> undefined.
+
+close_cover(undefined) -> ok;
+close_cover(Port) ->
+    try port_close(Port) catch error:badarg -> ok end.
 
 launcher_args(broker, Display, XA) ->
     %% The pre-BEAM tty owner forks Xorg inside the original greetd terminal

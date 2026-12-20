@@ -17,8 +17,16 @@ for command in Xorg xauth xdpyinfo herbstluftwm herbstclient systemctl loginctl 
 done
 export ERM_DM_TEST_ROOT="$tmp"
 export PATH="$tmp/bin:$PATH"
-erlc -Werror -o "$tmp/ebin" \
-    "$root/apps/erm/src"/erm_dm*.erl "$root/apps/erm/src/gtkgs_motion.erl" \
+# Exercise both artwork paths without touching the system Plymouth theme.
+sed 's|/usr/share/plymouth/themes/erm-pinephone/logo.png|./phone-test-logo.png|' \
+    "$root/apps/erm/src/erm_dm_ui.erl" > "$tmp/erm_dm_ui.erl"
+set --
+for mod in "$root/apps/erm/src"/erm_dm*.erl; do
+    case "$mod" in */erm_dm_ui.erl) mod=$tmp/erm_dm_ui.erl ;; esac
+    set -- "$@" "$mod"
+done
+erlc -Werror -o "$tmp/ebin" "$@" "$root/apps/erm/src/gtkgs_motion.erl" \
     "$tmp/erm_dm_tests.erl" "$tmp/erm_dm_users.erl" "$tmp/erm_dm_switch.erl" "$tmp/gtkgs.erl"
+cd "$tmp"
 erl +S 2:2 -noshell -pa "$tmp/ebin" -eval '
 case eunit:test(erm_dm_tests, [verbose]) of ok -> halt(0); _ -> halt(1) end.'

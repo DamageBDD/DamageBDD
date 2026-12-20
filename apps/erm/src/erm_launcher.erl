@@ -58,7 +58,8 @@ apps() ->
 
 init({desktop, #{window := Options, css := Css, shortcuts := Shortcuts}}) ->
     ok = gtkgs:set_themed_stylesheet(erm_launcher_style, Css),
-    Window = lists:keystore(title, 1, Options, {title, "ERM Desktop"}),
+    Titled = lists:keystore(title, 1, Options, {title, "ERM Desktop"}),
+    Window = lists:keystore(window_role, 1, Titled, {window_role, "erm-phone-desktop"}),
     build(desktop, Window, Shortcuts ++ installed());
 init(_Config) ->
     build(launcher, [{title, "ERM Applications"}, {wm_class, "erm_launcher"},

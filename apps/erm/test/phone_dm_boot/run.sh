@@ -25,7 +25,8 @@ install -Dm644 -t "$root/usr/lib/systemd/user" "$desktop/erm-session.target" "$d
 mkdir -p "$release"/{releases/1,erts-1/bin}
 echo '1 1' > "$release/releases/start_erl.data"
 touch "$release/releases/1/desktop_clean.boot"
-for name in "$release"/erts-1/bin/{beam.smp,erlexec,run_erl,to_erl} "$release"/bin/{erm-tty-owner,phone-autostart} \
+for name in "$release"/erts-1/bin/{beam.smp,erlexec,run_erl,to_erl} \
+    "$release"/bin/{erm-tty-owner,phone-autostart,erm-phone-console,erm-phone-cover} \
     "$release/erm-phone" "$root/usr/bin/"{greetd,systemd-inhibit} "$priv"/{erm_greetd_auth,erm_tty_owner,erm_phone_keys,bin/gtknode4} \
     "$root/usr/lib/erm-greeter/bin/erm_greeter" "$root/usr/lib/erm-session/bin/erm_session"; do
     install -Dm755 /bin/false "$name"
@@ -63,6 +64,11 @@ mv "$root/disabled" "$units/erm-phone-key-inhibit.service"
 chmod -x "$priv/erm_phone_keys"
 if dm enable --yes >/dev/null 2>&1; then echo 'Missing key helper accepted' >&2; exit 1; fi
 chmod +x "$priv/erm_phone_keys"
+for helper in "$release"/bin/erm-phone-{console,cover}; do
+    chmod -x "$helper"
+    if dm check >/dev/null 2>&1; then echo "Missing handoff helper accepted" >&2; exit 1; fi
+    chmod +x "$helper"
+done
 dm check
 chmod 600 "$share/greetd-erm.conf"
 if dm enable --yes >/dev/null 2>&1; then echo 'Private greetd override accepted' >&2; exit 1; fi
@@ -77,8 +83,8 @@ override=$root/etc/systemd/system/greetd.service.d/erm.conf
 grep -Fxq 'Conflicts=getty@tty1.service' "$override"
 grep -Fxq 'StandardOutput=journal' "$override"
 grep -Fxq 'StandardError=journal' "$override"
-grep -Eq '^ExecStartPre=.*--cursor off --clear all > /dev/tty1' "$override"
-grep -Eq '^ExecStopPost=.*--cursor on > /dev/tty1' "$override"
+grep -Fxq 'ExecStartPre=-/opt/erm-user/bin/erm-phone-console prepare' "$override"
+grep -Fxq 'ExecStopPost=-/opt/erm-user/bin/erm-phone-console restore' "$override"
 grep -Fq -- '--what=handle-power-key' "$units/erm-phone-key-inhibit.service"
 dm restore --yes
 [[ $(readlink "$alias_path") == /usr/lib/systemd/system/sddm.service ]]
@@ -145,7 +151,11 @@ run_pty() {
 }
 ln -s /proc/self/fd/0 "$root/tty1"
 touch "$root/journal-ready"
-printf '\033[?25l\033[H\033[2J' > "$root/quiet"
+cat > "$release/bin/erm-phone-console" <<'CHECK'
+#!/bin/sh
+test "$1" = draw && test -t 0 && printf 'artwork'
+CHECK
+printf 'artwork' > "$root/quiet"
 rmdir "$root/splash/consumed"
 for role in greeter session greeter; do
     rm -f "$root/$role.journal"
@@ -159,6 +169,14 @@ run_pty session
 cmp "$root/quiet" "$root/visible"
 printf 'session stdout\nsession stderr\n' | cmp - "$root/runtime"/erm-dm/session.*/host.log
 [[ $(stat -c %a "$root/runtime"/erm-dm/session.*/host.log) == 600 ]]
+# Even a failed console renderer cannot prevent the next session.
+touch "$root/journal-ready"
+rm -f "$root/session.journal"
+cp /bin/false "$release/bin/erm-phone-console"
+run_pty session
+[[ ! -s $root/visible ]]
+printf 'session stdout\nsession stderr\n' | cmp - "$root/session.journal"
+cp /bin/echo "$release/bin/erm-phone-console"
 # A PTY other than the selected VT must keep normal diagnostics and cursor.
 rm "$root/tty1"
 touch "$root/tty1" "$root/journal-ready"

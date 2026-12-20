@@ -22,6 +22,7 @@ source_check() {
         rebar.config rebar.lock apps/damage/src/damage.app.src apps/ecai/src/ecai.app.src apps/erm/src/erm.app.src \
         apps/erm/packaging/userspace/rebar3.sh apps/erm/c_src/gtknode4/Makefile \
         apps/erm/packaging/desktop/build.sh apps/erm/packaging/desktop/pinephone/{build.sh,PKGBUILD,phone.install,erm-pinephone-panel.service} \
+        apps/erm/packaging/desktop/pinephone/splash/{build.sh,artwork.c,console.c,cover.c} \
         apps/ecai/c_src/ecai_nif.c apps/erm/c_src/erm_dpms_nif.c apps/damage/c_src/secrets_pqc_oqs_nif.c; do
         [[ -f $file ]] || fail "Incomplete DamageBDD checkout, missing $file"
     done
@@ -54,6 +55,7 @@ done
 (( ${#missing[@]} == 0 )) || fail "Missing build tools: ${missing[*]}. See packaging/pinephone/README.md."
 [[ $(cc -dumpmachine) == aarch64* ]] || fail 'The C compiler must target aarch64.'
 pkg-config --print-errors --exists gtk4 x11 xcb xcb-dpms xcb-screensaver openssl gmp libsodium liboqs
+pkg-config --print-errors --exists cairo-xlib xcomposite x11-xcb
 otp=$(erl -boot no_dot_erlang -noshell -noinput -eval '
     true = list_to_integer(erlang:system_info(otp_release)) >= 28,
     true = lists:prefix("aarch64", erlang:system_info(system_architecture)),
@@ -335,6 +337,7 @@ bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
         usr/share/plymouth/themes/erm-pinephone/{erm-pinephone.plymouth,erm-pinephone.script,logo.png} \
         usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session \
         opt/erm-user/bin/{erm-desktop,phone-autostart} opt/erm-user/share/erm-desktop/greetd-erm.conf \
+        opt/erm-user/bin/erm-phone-{console,cover} \
         usr/lib/systemd/user/erm-session.target \
         usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in ERM DM package."

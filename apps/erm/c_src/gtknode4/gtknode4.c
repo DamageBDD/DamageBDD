@@ -1510,6 +1510,71 @@ static gboolean gn4_set_stylesheet(Gn4State *st, const char *name,
 
 
 
+#ifdef GDK_WINDOWING_X11
+static Display *gn4_x11_display(GtkWidget *widget) {
+  GdkDisplay *display = gtk_widget_get_display(widget);
+  if (!display || !GDK_IS_X11_DISPLAY(display) || gdk_display_is_closed(display))
+    return NULL;
+  return gdk_x11_display_get_xdisplay(display);
+}
+
+/* Mapping precedes the first draw. Keep the cover until GTK has painted a
+ * laid-out window. The clock connection follows the GtkWidget's lifetime,
+ * without holding a pointer into the native node's widget registry. */
+static void gn4_phone_painted(GdkFrameClock *clock, GtkWidget *widget) {
+  const char *phase = g_object_get_data(G_OBJECT(widget), "erm-phone-phase");
+  if (!phase || !gtk_widget_get_mapped(widget) ||
+      gtk_widget_get_frame_clock(widget) != clock) {
+    g_signal_handlers_disconnect_by_func(clock, gn4_phone_painted, widget);
+    return;
+  }
+  GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(widget));
+  GtkWidget *child = gtk_window_get_child(GTK_WINDOW(widget));
+  if (!surface || !gdk_surface_get_mapped(surface) || !child ||
+      !gtk_widget_get_mapped(child) || gtk_widget_get_width(child) <= 1 ||
+      gtk_widget_get_height(child) <= 1)
+    return;
+
+  Display *dpy = gn4_x11_display(widget);
+  if (!dpy)
+    return;
+  Atom property = XInternAtom(dpy, "_ERM_PHONE_FIRST_PAINT", False);
+  XChangeProperty(dpy, DefaultRootWindow(dpy), property, XA_STRING, 8,
+                  PropModeReplace, (const unsigned char *)phase, (int)strlen(phase));
+  XFlush(dpy);
+  g_object_set_data(G_OBJECT(widget), "erm-phone-painted", GINT_TO_POINTER(1));
+  g_object_set_data(G_OBJECT(widget), "erm-phone-phase", NULL);
+  g_signal_handlers_disconnect_by_func(clock, gn4_phone_painted, widget);
+}
+
+static void gn4_phone_map(GtkWidget *widget, gpointer unused) {
+  (void)unused;
+  GdkFrameClock *clock = gtk_widget_get_frame_clock(widget);
+  if (clock && g_object_get_data(G_OBJECT(widget), "erm-phone-phase")) {
+    g_signal_handlers_disconnect_by_func(clock, gn4_phone_painted, widget);
+    g_signal_connect_object(clock, "after-paint", G_CALLBACK(gn4_phone_painted),
+                            widget, G_CONNECT_AFTER);
+    gtk_widget_queue_draw(widget);
+  }
+}
+
+static void gn4_phone_role(GtkWidget *widget, const char *role) {
+  if (g_object_get_data(G_OBJECT(widget), "erm-phone-painted"))
+    return;
+  const char *phase = !strcmp(role, "erm-phone-greeter") ? "greeter" :
+                      !strcmp(role, "erm-phone-desktop") ? "desktop" : NULL;
+  if (!phase && !g_object_get_data(G_OBJECT(widget), "erm-phone-phase"))
+    return;
+  g_object_set_data(G_OBJECT(widget), "erm-phone-phase", (gpointer)phase);
+  g_signal_handlers_disconnect_by_func(widget, gn4_phone_map, NULL);
+  if (phase) {
+    g_signal_connect(widget, "map", G_CALLBACK(gn4_phone_map), NULL);
+    if (gtk_widget_get_mapped(widget))
+      gn4_phone_map(widget, NULL);
+  }
+}
+#endif
+
 /* Window-manager identity belongs to each top-level window, not to the shared
  * gtknode4 process.  This allows erm_mpv, erm_lens, erm_wallet, etc. to share
  * one C-node while herbstluftwm can still match class/instance/role per app.
@@ -1538,14 +1603,15 @@ static void gn4_apply_window_identity(Gn4Widget *entry, Gn4Options *opts) {
     gtk_widget_realize(widget);
 
   {
-    GdkDisplay *display = gtk_widget_get_display(widget);
+    Display *xdisplay = gn4_x11_display(widget);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(widget));
 
-    if (display && surface && GDK_IS_X11_DISPLAY(display)) {
-      Display *xdisplay = gdk_x11_display_get_xdisplay(display);
+    if (xdisplay && surface) {
       Window xwindow = gdk_x11_surface_get_xid(surface);
 
-      if (xdisplay && xwindow && wm_class && wm_class[0] != '\0') {
+      if (window_role)
+        gn4_phone_role(widget, window_role);
+      if (xwindow && wm_class && wm_class[0] != '\0') {
         XClassHint hint;
         hint.res_name = (char *)((wm_instance && wm_instance[0] != '\0')
                                      ? wm_instance
@@ -1554,7 +1620,7 @@ static void gn4_apply_window_identity(Gn4Widget *entry, Gn4Options *opts) {
         XSetClassHint(xdisplay, xwindow, &hint);
       }
 
-      if (xdisplay && xwindow && window_role && window_role[0] != '\0') {
+      if (xwindow && window_role && window_role[0] != '\0') {
         Atom role_atom = XInternAtom(xdisplay, "WM_WINDOW_ROLE", False);
         XChangeProperty(xdisplay, xwindow, role_atom, XA_STRING, 8,
                         PropModeReplace, (const unsigned char *)window_role,

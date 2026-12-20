@@ -50,6 +50,10 @@ Pro `boot.txt` and `boot.scr` pair. The latter requires `mkimage` and
 a separately mounted boot partition. With mkinitcpio and Plymouth
 installed, run `sudo erm-phone-boot check` and then
 `sudo erm-phone-boot enable`. The first login fades from the boot artwork.
+The DM package also draws the logo on tty1 while Xorg starts and on X11
+until GTKGS paints the sign-in window. After successful authentication the
+logo returns until the desktop launcher paints. The X11 cover releases
+automatically after 45 seconds if the window fails to appear.
 Run `sudo erm-phone-boot restore` before uninstalling. See the
 [phone deployment guide](../../../../../packaging/pinephone/README.md)
 for supported layouts, hardware limitations and recovery.
@@ -59,7 +63,9 @@ for supported layouts, hardware limitations and recovery.
 1. At boot, pick your account. With no attached keyboard, enter a mixed-case
    password including a digit and punctuation. Check that the entry stays
    masked, suggestions stay hidden, and Cancel returns to the chooser.
-   Verify a rejected password leaves no old text for the next attempt.
+   Verify a rejected password leaves no old text for the next attempt
+   and keeps the sign-in screen available. After a successful login, check
+   that the logo gives way to the desktop without showing a terminal.
 2. Sign in and check that only one ERM runtime starts. The system-installed
    `erm-pinephone.service` runs as a **user** unit and conflicts with older
    per-user runtime units for this login. It leaves private releases intact.

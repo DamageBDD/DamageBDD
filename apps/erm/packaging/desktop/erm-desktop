@@ -33,6 +33,14 @@ unset ERM_PHONE_HANDOFF ERM_PHONE_X11_ID
 if [ -f "$root/share/erm-desktop/pinephone" ]; then
     export ERM_LAYOUT_PROFILE=pinephone ERM_VIRTUAL_KEYBOARD=1
     export GDK_BACKEND=x11 GDK_SCALE=2 GSK_RENDERER=cairo
+    # greetd has cleared the VT. Bridge the interval before BEAM and Xorg
+    # with fresh artwork, never pixels from another account or prompt.
+    case "$role" in
+        greeter|session)
+            if [ -t 0 ] && [ /proc/self/fd/0 -ef /dev/tty1 ]; then
+                "$root/bin/erm-phone-console" draw 2>/dev/null || :
+            fi ;;
+    esac
 fi
 release_error() {
     printf 'ERM desktop release: %s: %s\n' "$1" "$2" >&2
@@ -214,8 +222,6 @@ else
     if [ -f "$root/share/erm-desktop/pinephone" ] && [ -t 0 ] && [ /proc/self/fd/0 -ef /dev/tty1 ]; then
         # greetd reconnects all three streams to the VT for each PAM session.
         # Keep its controlling stdin for Xorg and send only outputs to the journal.
-        # Never carry a previous X server's pixels into the authenticated session.
-        printf '\033[?25l\033[H\033[2J' >&0 || :
         if [ -x /usr/bin/systemd-cat ] && [ -S /run/systemd/journal/stdout ] &&
             [ -w /run/systemd/journal/stdout ]; then
             set -- /usr/bin/systemd-cat --identifier="erm-phone-$role" --level-prefix=no -- "$@"

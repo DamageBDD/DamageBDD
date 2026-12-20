@@ -2,7 +2,8 @@
 -export([server/0, create_tree/2, config/2, read/2, motion/3, set_stylesheet/2]).
 
 server() -> fake.
-set_stylesheet(erm_dm, Css) when is_binary(Css) -> ok.
+set_stylesheet(erm_dm, Css) when is_binary(Css) -> ok;
+set_stylesheet(erm_dm_boot, Css) when is_binary(Css) -> ok.
 
 %% The UI owns the table. Test callers can inspect the projected widget state,
 %% and stopping the UI removes its registry, as in the real GtkGS server.
