@@ -11,9 +11,13 @@ URL:            https://damagebdd.com
 #   git archive --format=tar.gz --prefix=%{name}-%{version}/ -o %{name}-%{version}.tar.gz v%{version}
 Source0:        %{name}-%{version}.tar.gz
 
-# Build deps: rebar3 pulls erlang; gcc/make for NIFs if any
+# Use OTP components for the release and the GTK4 C-node.
 BuildRequires:  rebar3
-BuildRequires:  erlang
+BuildRequires:  erlang-compiler erlang-erts erlang-erl_interface erlang-eunit
+BuildRequires:  erlang-crypto erlang-ssl erlang-public_key erlang-ssh erlang-inets
+BuildRequires:  erlang-mnesia erlang-os_mon erlang-sasl erlang-runtime_tools
+BuildRequires:  erlang-parsetools erlang-syntax_tools erlang-tools erlang-xmerl
+BuildRequires:  pkgconfig(gtk4) pkgconfig(x11)
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  systemd

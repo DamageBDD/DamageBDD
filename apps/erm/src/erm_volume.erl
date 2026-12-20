@@ -1,573 +1,272 @@
-%%--------------------------------------------------------------------
-%% erm_volume: Big finger-friendly volume control for PulseAudio/PipeWire
-%%--------------------------------------------------------------------
+%% Touch-friendly audio outputs for the shared GTKGS desktop.
 -module(erm_volume).
 -author("Steven Joseph <steven@damagebdd.com>").
-
--compile({no_auto_import, [min/2, max/2]}).
-
--include_lib("wx/include/wx.hrl").
--include_lib("kernel/include/logger.hrl").
-
--behaviour(wx_object).
+-behaviour(gen_server).
 
 -export([start/1, show/0, close/0]).
--export([
-    init/1,
-    terminate/2,
-    code_change/3,
-    handle_info/2,
-    handle_call/3,
-    handle_cast/2,
-    handle_event/2
-]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--record(sink, {
-    % backend id (string)
-    id,
-    % pretty name
-    name,
-    % wxSlider control
-    slider,
-    % wxTextCtrl showing %
-    value_txt,
-    % wxButton toggle mute
-    mute_btn,
-    % cached mute state
-    muted = false
-}).
-
--record(state, {
-    parent,
-    panel,
-    config = [],
-    font_label,
-    font_button,
-    % wpctl | pactl
-    backend,
-    % [#sink{}]
-    sinks = []
-}).
-
--define(FONT_BIG, 24).
--define(SLIDER_HEIGHT, 90).
--define(TIMER_REFRESH_MS, 1500).
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+-record(state, {window, monitor, body, content, devices, rows = #{}, timer}).
+-record(row, {slider, label, mute, down, up, pct, muted, pending}).
 
 start(Config) ->
-    wx_object:start_link(?MODULE, Config, []).
+    gen_server:start_link({local, ?MODULE}, ?MODULE, Config, []).
 
 show() ->
-    case whereis(erm_volume) of
-        undefined -> start([]);
-        Pid -> wx_object:call(Pid, show)
+    case whereis(?MODULE) of
+        undefined ->
+            case gen_server:start({local, ?MODULE}, ?MODULE, [], []) of
+                {error, {already_started, Pid}} -> gen_server:call(Pid, show);
+                Result -> Result
+            end;
+        Pid -> gen_server:call(Pid, show)
     end.
 
 close() ->
-    case whereis(erm_volume) of
+    case whereis(?MODULE) of
         undefined -> ok;
-        Pid -> wx_object:call(Pid, close)
+        Pid -> gen_server:call(Pid, close)
     end.
 
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+init(_) ->
+    case erm_gtk_session:ensure_ready() of
+        ok ->
+            Server = gtkgs:server(),
+            {W, H} = case os:getenv("ERM_LAYOUT_PROFILE") of
+                "pinephone" -> {360, 640};
+                _ -> {440, 420}
+            end,
+            Window = create(window, Server, [{title, "Volume"}, {wm_class, "erm_volume"},
+                                             {width, W}, {height, H}, {show, false}]),
+            Body = create(scrolled, Window, [{expand, true}, {hscroll, never},
+                                              {vscroll, automatic}, {orient, vertical}]),
+            S = #state{window = Window, body = Body, monitor = monitor(process, Server)},
+            {ok, present(S)};
+        {error, Reason} -> {stop, Reason}
+    end.
 
-init(Config) ->
-    Env = persistent_term:get(erm_wx_env),
-    wx:set_env(Env),
-    register(erm_volume, self()),
+create(Type, Parent, Options) ->
+    {gtkgs_ref, _, _} = gtkgs:create(Type, Parent, Options).
 
-    Frame = wxFrame:new(
-        wx:null(),
-        ?wxID_ANY,
-        "erm_volume",
-        [{style, (?wxDEFAULT_FRAME_STYLE bor ?wxWANTS_CHARS) band (bnot ?wxSYSTEM_MENU)}]
-    ),
-    Panel = wxPanel:new(Frame, []),
-    wxWindow:connect(Panel, paint, []),
-    wxWindow:connect(Panel, activate, []),
+handle_call(show, _, S) -> {reply, ok, present(S)};
+handle_call(close, _, S) ->
+    Reply = gtkgs:config(S#state.window, {show, false}),
+    {reply, Reply, pause(S)};
+handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 
-    %% Fonts (reuse erm_fonts if present; fallback otherwise)
-    FontLabel = safe_font(Frame, 11, 600),
-    FontButton = safe_font(Frame, 10, 400),
+handle_cast(_, S) -> {noreply, S}.
 
-    %% Title
-    Title = wxStaticText:new(Panel, ?wxID_ANY, "Audio Output (Sink) Volumes", [
-        {style, ?wxALIGN_CENTER}
-    ]),
-    wxStaticText:setFont(Title, erm_font_bold(Frame, ?FONT_BIG)),
+handle_info({'DOWN', Ref, process, _, _}, #state{monitor = Ref} = S) ->
+    {stop, normal, S#state{window = undefined}};
+handle_info({gtkgs, W, destroy, _, _}, #state{window = W} = S) ->
+    {stop, normal, S#state{window = undefined}};
+handle_info({gtkgs, W, hidden, _, _}, #state{window = W} = S) ->
+    {noreply, pause(S)};
+handle_info({timeout, Ref, poll}, #state{timer = Ref} = S) ->
+    Next = render(outputs(), S),
+    {noreply, Next#state{timer = erlang:start_timer(1500, self(), poll)}};
+handle_info({timeout, Timer, {apply_volume, Key}}, #state{rows = Rows} = S) ->
+    case maps:find(Key, Rows) of
+        {ok, #row{pending = Timer, pct = Pct} = Row} ->
+            _ = set_volume(Key, Pct),
+            {noreply, S#state{rows = Rows#{Key => Row#row{pending = undefined}}}};
+        _ -> {noreply, S}
+    end;
+handle_info({gtkgs, Control, Event, Key, Args}, #state{rows = Rows, timer = Ref} = S)
+  when is_reference(Ref) ->
+    case maps:find(Key, Rows) of
+        {ok, Row} ->
+            Updated = adjust(Control, Event, Args, Key, Row),
+            {noreply, S#state{rows = Rows#{Key => Updated}}};
+        error -> {noreply, S}
+    end;
+handle_info(_, S) -> {noreply, S}.
 
-    Root = wxBoxSizer:new(?wxVERTICAL),
-    wxSizer:add(Root, Title, [{proportion, 0}, {flag, ?wxEXPAND bor ?wxALL}, {border, 8}]),
+terminate(_, #state{window = undefined}) -> ok;
+terminate(_, #state{window = Window}) ->
+    try gtkgs:destroy(Window) catch _:_ -> ok end,
+    ok.
 
-    Scrolled = wxScrolledWindow:new(Panel, ?wxID_ANY, [{style, ?wxVSCROLL bor ?wxTAB_TRAVERSAL}]),
-    wxScrolledWindow:setScrollRate(Scrolled, 5, 10),
-    ListSizer = wxBoxSizer:new(?wxVERTICAL),
+present(#state{window = Window, timer = Timer} = S) ->
+    ok = gtkgs:config(Window, {show, true}),
+    case Timer of
+        undefined -> S#state{timer = erlang:start_timer(0, self(), poll)};
+        _ -> S
+    end.
 
-    wxSizer:add(Root, Scrolled, [{proportion, 1}, {flag, ?wxEXPAND bor ?wxALL}, {border, 8}]),
-    wxWindow:setSizer(Scrolled, ListSizer),
-    wxWindow:setSizerAndFit(Panel, Root),
+pause(S = #state{timer = undefined}) -> S;
+pause(S = #state{timer = Timer}) ->
+    erlang:cancel_timer(Timer),
+    S#state{timer = undefined}.
 
-    set_window_size_and_position(Frame),
-
-    Backend = detect_backend(),
-    Sinks0 = fetch_sinks(Backend),
-    Sinks = build_sink_rows(Scrolled, ListSizer, Sinks0, FontLabel, FontButton),
-
-    wxFrame:show(Frame),
-
-    %% periodic refresh via send_after
-    _ = erlang:send_after(?TIMER_REFRESH_MS, self(), refresh),
-
-    {Frame, #state{
-        parent = Frame,
-        panel = Panel,
-        config = Config,
-        font_label = FontLabel,
-        font_button = FontButton,
-        backend = Backend,
-        sinks = Sinks
-    }}.
-
-terminate(_Reason, #state{parent = Frame}) ->
-    erm_otp_compat:catch_value(fun() -> wxFrame:destroy(Frame) end),
-    erm_otp_compat:destroy_wx().
-
-code_change(_, _, State) -> {stop, ignore, State}.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% Helpers
-
-safe_font(Frame, Size, Weight) ->
-    case erlang:function_exported(erm_fonts, get_font, 3) of
+%% Preserve the focused scale and controls until the set of outputs changes.
+render(Outputs, S = #state{devices = Devices, rows = Rows, body = Body, content = Old}) ->
+    Keys = [{Key, Name} || {Key, Name, _, _} <- Outputs],
+    case Keys =:= Devices of
         true ->
-            erm_fonts:get_font(Frame, Size, Weight);
+            Current = maps:from_list([{Key, sync(maps:get(Key, Rows), Pct, Muted)}
+                                      || {Key, _, Pct, Muted} <- Outputs]),
+            S#state{rows = Current};
         false ->
-            wxFont:new(
-                Size,
-                ?wxFONTFAMILY_DEFAULT,
-                ?wxFONTSTYLE_NORMAL,
-                if
-                    Weight >= 600 -> ?wxFONTWEIGHT_BOLD;
-                    true -> ?wxFONTWEIGHT_NORMAL
-                end
-            )
+            case Old of undefined -> ok; _ -> gtkgs:destroy(Old) end,
+            Box = create(frame, Body, [{orient, vertical}, {spacing, 12}, {margin, 10},
+                                       {hexpand, true}]),
+            case Outputs of
+                [] -> create(label, Box, [{text, "No audio outputs available"}, {wrap, true}]);
+                _ -> ok
+            end,
+            Current = maps:from_list([{Key, controls(Box, Output)}
+                                      || {Key, _, _, _} = Output <- Outputs]),
+            S#state{content = Box, devices = Keys, rows = Current}
     end.
 
-erm_font_bold(Frame, Size) ->
-    case erlang:function_exported(erm_fonts, get_font, 3) of
-        true -> erm_fonts:get_font(Frame, Size, 700);
-        false -> wxFont:new(Size, ?wxFONTFAMILY_DEFAULT, ?wxFONTSTYLE_NORMAL, ?wxFONTWEIGHT_BOLD)
+controls(Box, {Key, Name, Pct, Muted}) ->
+    create(label, Box, [{text, Name}, {wrap, true}, {max_width_chars, 32}]),
+    Slider = create(scale, Box, [{orient, horizontal}, {min, 0}, {max, 150}, {step, 1},
+                                 {value, Pct}, {draw_value, false}, {min_height, 48},
+                                 {hexpand, true}, {accessible_label, Name}, {data, Key}]),
+    Bar = create(frame, Box, [{orient, horizontal}, {spacing, 6}]),
+    Button = fun(Text) -> create(button, Bar, [{label, Text}, {data, Key}, {min_height, 48},
+                                                {hexpand, true}]) end,
+    #row{slider = Slider, pct = Pct, muted = Muted, down = Button("-2"),
+         label = create(label, Bar, [{text, percent(Pct)}, {width_chars, 5}]),
+         up = Button("+2"), mute = Button(mute_label(Muted))}.
+
+percent(Pct) -> integer_to_list(Pct) ++ "%".
+mute_label(true) -> "Unmute";
+mute_label(false) -> "Mute".
+
+sync(#row{pending = Ref} = Row, _, _) when is_reference(Ref) -> Row;
+sync(Row, Pct, Muted) ->
+    case Row#row.pct =/= Pct of
+        true ->
+            gtkgs:config(Row#row.slider, {value, Pct}),
+            gtkgs:config(Row#row.label, {text, percent(Pct)});
+        false -> ok
+    end,
+    case Row#row.muted =/= Muted of
+        true -> gtkgs:config(Row#row.mute, {label, mute_label(Muted)});
+        false -> ok
+    end,
+    Row#row{pct = Pct, muted = Muted}.
+
+adjust(C, change, [#{value := Pct}], Key, #row{slider = C} = Row) when is_number(Pct) ->
+    queue_volume(Key, round(Pct), Row);
+adjust(C, click, _, Key, #row{down = C, pct = Pct} = Row) -> queue_volume(Key, Pct - 2, Row);
+adjust(C, click, _, Key, #row{up = C, pct = Pct} = Row) -> queue_volume(Key, Pct + 2, Row);
+adjust(C, click, _, Key, #row{mute = C, muted = Muted} = Row) ->
+    case toggle_mute(Key) of
+        ok ->
+            gtkgs:config(C, {label, mute_label(not Muted)}),
+            Row#row{muted = not Muted};
+        _ -> Row
+    end;
+adjust(_, _, _, _, Row) -> Row.
+
+%% Coalesce drag events. Send only the latest percentage each 80 ms.
+queue_volume(Key, Value, #row{pending = Pending} = Row) ->
+    Pct = clamp(Value),
+    Updated = sync(Row#row{pending = undefined}, Pct, Row#row.muted),
+    Timer = case Pending of
+        undefined -> erlang:start_timer(80, self(), {apply_volume, Key});
+        _ -> Pending
+    end,
+    Updated#row{pending = Timer}.
+
+clamp(Pct) -> max(0, min(150, Pct)).
+
+outputs() ->
+    case query("wpctl", ["status"], fun parse_wpctl/1) of
+        [] -> query("pactl", ["list", "sinks"], fun parse_pactl/1);
+        Outputs -> Outputs
     end.
 
-set_window_size_and_position(Frame) ->
-    Display = wxDisplay:new(),
-    {_, _, W, H} = wxDisplay:getGeometry(Display),
-    WinW = erlang:round(W * 0.6),
-    WinH = erlang:round(H * 0.6),
-    wxFrame:setSize(Frame, {0, H - WinH, WinW, WinH}),
-    wxFrame:center(Frame),
-    ok.
-
-detect_backend() ->
-    case os:find_executable("wpctl") of
-        false ->
-            case os:find_executable("pactl") of
-                false -> pactl;
-                _ -> pactl
-            end;
-        _ ->
-            wpctl
-    end.
-
-%% Fetch sinks list with id, name, pct [0..100], muted boolean
-fetch_sinks(wpctl) ->
-    Out = os:cmd("wpctl status 2>/dev/null"),
-    parse_wpctl_status(Out);
-fetch_sinks(pactl) ->
-    case os:cmd("pactl -f json list sinks 2>/dev/null") of
-        "null\n" -> parse_pactl_text(os:cmd("pactl list sinks 2>/dev/null"));
-        Json -> parse_pactl_json(Json)
-    end.
-
-parse_wpctl_status(Text) ->
-    Lines = string:split(Text, "\n", all),
-    parse_wpctl_lines(Lines, false, []).
-
-parse_wpctl_lines([H | T], InOut, Acc) ->
-    case {InOut, H} of
-        {false, Line} ->
-            case string:find(Line, "Output Devices:") of
-                nomatch -> parse_wpctl_lines(T, false, Acc);
-                _ -> parse_wpctl_lines(T, true, Acc)
-            end;
-        {true, Line} ->
-            Trim = string:trim(Line),
-            case Trim =:= "" of
-                true ->
-                    parse_wpctl_lines(T, false, Acc);
-                false ->
-                    %% Example: "  48. Built-in Audio Analog Stereo [vol: 0.35 (35%) MUTE]"
-                    case
-                        re:run(
-                            Line,
-                            "^[\\s]*([0-9]+)\\.[\\s]+(.+?)\\s*\\[vol:\\s*([0-9.]+).*?(\\d+)%\\)?(.*)\\]$",
-                            [{capture, all, list}]
-                        )
-                    of
-                        {match, [_, Id, Name, _F, Pct, Tail]} ->
-                            Muted =
-                                (string:find(Tail, "MUTED") =/= nomatch) orelse
-                                    (string:find(Tail, "MUTE") =/= nomatch),
-                            parse_wpctl_lines(T, true, [
-                                {Id, Name, list_to_integer(Pct), Muted} | Acc
-                            ]);
-                        nomatch ->
-                            parse_wpctl_lines(T, true, Acc)
-                    end
+query(Program, Args, Parse) ->
+    case os:find_executable(Program) of
+        false -> [];
+        Path ->
+            case erm_menu_exec:run("env", ["LC_ALL=C", Path | Args], 1200, 524288) of
+                {ok, Text} -> Parse(Text);
+                _ -> []
             end
-    end;
-parse_wpctl_lines([], _InOut, Acc) ->
-    lists:reverse(Acc).
-
-parse_pactl_json(Json) ->
-    case code:ensure_loaded(jsx) of
-        {module, jsx} ->
-            try
-                L = jsx:decode(Json, [return_maps]),
-                lists:map(
-                    fun(M) ->
-                        Id = maps:get(index, M),
-                        Name =
-                            case maps:get(description, M, undefined) of
-                                undefined -> maps:get(name, M);
-                                D -> D
-                            end,
-                        %% grab first channel's value_percent if present
-                        Vol = maps:get(volume, M, #{}),
-                        Pct = volume_map_to_pct(Vol),
-                        Muted = maps:get(mute, M, false),
-                        {integer_to_list(Id), Name, Pct, Muted}
-                    end,
-                    L
-                )
-            catch
-                _:_ ->
-                    parse_pactl_text(os:cmd("pactl list sinks 2>/dev/null"))
-            end;
-        _ ->
-            parse_pactl_text(os:cmd("pactl list sinks 2>/dev/null"))
     end.
 
-volume_map_to_pct(Map) ->
-    %% Map can be like #{ <<"front-left">> => #{<<"value_percent">> := <<"35%">>}, ...}
-    Vals = [pct_to_int(P) || #{<<"value_percent">> := P} <- maps:values(Map)],
-    case Vals of
-        [] -> 0;
-        _ -> lists:max(Vals)
+%% Only collect sinks from the audio tree. Camera nodes and input devices
+%% can have the same shape as audio outputs in wpctl status.
+parse_wpctl(Text) ->
+    Audio = hd(binary:split(Text, <<"\nVideo">>)),
+    case re:split(Audio, <<"(?:Sinks|Output Devices):\\s*\\n">>, [{parts, 2}]) of
+        [_, Rest] ->
+            [Block | _] = re:split(Rest, <<"(?m)^[^a-zA-Z0-9\\n]*[a-zA-Z ]+:\\s*$">>, [{parts, 2}]),
+            lists:filtermap(fun wpctl_line/1, binary:split(Block, <<"\n">>, [global]));
+        _ -> []
     end.
 
-pct_to_int(S) when is_list(S) ->
-    case re:run(S, "([0-9]+)%", [{capture, [1], list}]) of
-        {match, [Num]} -> list_to_integer(Num);
-        _ -> 0
-    end;
-pct_to_int(Bin) when is_binary(Bin) ->
-    pct_to_int(binary_to_list(Bin));
-pct_to_int(_) ->
-    0.
+wpctl_line(Line) ->
+    Pattern = <<"^[^0-9]*([0-9]{1,10})\\.\\s+(.+?)\\s+\\[vol:\\s*([0-9]{1,4})(?:\\.([0-9]+))?([^\\]]*)\\]">>,
+    case re:run(Line, Pattern, [{capture, [1,2,3,4,5], binary}]) of
+        {match, [Id, Name, Whole, Fraction, Flags]} ->
+            <<Digits:2/binary, _/binary>> = <<Fraction/binary, "00">>,
+            Pct = binary_to_integer(Whole) * 100 + binary_to_integer(Digits),
+            output(wpctl, Id, Name, Pct, binary:match(Flags, <<"MUTE">>) =/= nomatch);
+        _ -> false
+    end.
 
-parse_pactl_text(Text) ->
-    Lines = string:split(Text, "\n", all),
-    parse_pactl_blocks(Lines, undefined, #{id => "", name => "", pct => 0, muted => false}, []).
+%% Parse the stable C-locale listing so older PulseAudio versions work too.
+parse_pactl(Text) ->
+    [_ | Blocks] = binary:split(Text, <<"Sink #">>, [global]),
+    lists:filtermap(fun pactl_block/1, Blocks).
 
-parse_pactl_blocks([H | T], CurId, Cur, Acc) ->
-    case re:run(H, "^Sink #([0-9]+)", [{capture, [1], list}]) of
-        {match, [Id]} ->
-            Acc1 =
-                case CurId of
-                    undefined ->
-                        Acc;
-                    _ ->
-                        [
-                            {
-                                maps:get(id, Cur),
-                                maps:get(name, Cur),
-                                maps:get(pct, Cur),
-                                maps:get(muted, Cur)
-                            }
-                            | Acc
-                        ]
-                end,
-            parse_pactl_blocks(T, Id, #{id => Id, name => "", pct => 0, muted => false}, Acc1);
-        nomatch ->
-            Cur1 =
-                case string:find(H, "Description:") of
-                    nomatch ->
-                        case string:find(H, "Name:") of
-                            nomatch ->
-                                case string:find(H, "Volume:") of
-                                    nomatch ->
-                                        case string:find(H, "Mute:") of
-                                            nomatch -> Cur;
-                                            _ -> Cur#{muted => (string:find(H, "yes") =/= nomatch)}
-                                        end;
-                                    _ ->
-                                        Cur#{pct => pct_to_int(H)}
-                                end;
-                            _ ->
-                                Cur#{
-                                    name => string:trim(
-                                        string:substr(H, string:length("Name:") + 1)
-                                    )
-                                }
-                        end;
-                    _ ->
-                        Cur#{
-                            name => string:trim(string:substr(H, string:length("Description:") + 1))
-                        }
-                end,
-            parse_pactl_blocks(T, CurId, Cur1, Acc)
-    end;
-parse_pactl_blocks([], CurId, Cur, Acc) ->
-    Acc1 =
-        case CurId of
-            undefined ->
-                Acc;
-            _ ->
-                [
-                    {
-                        maps:get(id, Cur),
-                        maps:get(name, Cur),
-                        maps:get(pct, Cur),
-                        maps:get(muted, Cur)
-                    }
-                    | Acc
-                ]
-        end,
-    lists:reverse(Acc1).
-
-build_sink_rows(Parent, ListSizer, SinkTuples, FontLabel, FontButton) ->
-    lists:map(
-        fun({Id, Name, Pct, Muted}) ->
-            Row = wxBoxSizer:new(?wxVERTICAL),
-
-            NameTxt = wxStaticText:new(Parent, ?wxID_ANY, iolist_to_binary([Name, " (", Id, ")"])),
-            wxStaticText:setFont(NameTxt, FontLabel),
-            wxSizer:add(Row, NameTxt, [{flag, ?wxEXPAND bor ?wxALL}, {border, 6}]),
-
-            Line = wxBoxSizer:new(?wxHORIZONTAL),
-
-            Dec = wxButton:new(Parent, ?wxID_ANY, [{label, "-"}]),
-            wxButton:setFont(Dec, FontButton),
-            wxSizer:add(Line, Dec, [
-                {proportion, 0}, {flag, ?wxALL bor ?wxALIGN_CENTER_VERTICAL}, {border, 4}
-            ]),
-
-            Slider = wxSlider:new(Parent, ?wxID_ANY, Pct, 0, 150, [
-                {style, ?wxSL_HORIZONTAL bor ?wxSL_AUTOTICKS}
-            ]),
-            wxSlider:setPageSize(Slider, 5),
-            wxSlider:setLineSize(Slider, 2),
-            wxWindow:setMinSize(Slider, {-1, ?SLIDER_HEIGHT}),
-            wxSizer:add(Line, Slider, [{proportion, 1}, {flag, ?wxEXPAND bor ?wxALL}, {border, 4}]),
-
-            Inc = wxButton:new(Parent, ?wxID_ANY, [{label, "+"}]),
-            wxButton:setFont(Inc, FontButton),
-            wxSizer:add(Line, Inc, [
-                {proportion, 0}, {flag, ?wxALL bor ?wxALIGN_CENTER_VERTICAL}, {border, 4}
-            ]),
-
-            ValTxt = wxTextCtrl:new(Parent, ?wxID_ANY, [
-                {value, integer_to_list(Pct) ++ "%"}, {style, ?wxTE_CENTER}
-            ]),
-            wxTextCtrl:setEditable(ValTxt, false),
-            wxSizer:add(Line, ValTxt, [
-                {proportion, 0}, {flag, ?wxALL bor ?wxALIGN_CENTER_VERTICAL}, {border, 4}
-            ]),
-
-            MuteLbl =
-                if
-                    Muted -> "Unmute";
-                    true -> "Mute"
-                end,
-            MuteBtn = wxButton:new(Parent, ?wxID_ANY, [{label, MuteLbl}]),
-            wxButton:setFont(MuteBtn, FontButton),
-            wxSizer:add(Line, MuteBtn, [
-                {proportion, 0}, {flag, ?wxALL bor ?wxALIGN_CENTER_VERTICAL}, {border, 4}
-            ]),
-
-            wxSizer:add(Row, Line, [{flag, ?wxEXPAND}]),
-            wxSizer:add(ListSizer, Row, [{flag, ?wxEXPAND bor ?wxALL}, {border, 6}]),
-
-            %% Connect events (attach userData on the top-level #wx wrapper)
-            wxSlider:connect(Slider, command_slider_updated, [{userData, {sink, Id}}]),
-            wxButton:connect(Inc, command_button_clicked, [{userData, {inc, Id}}]),
-            wxButton:connect(Dec, command_button_clicked, [{userData, {dec, Id}}]),
-            wxButton:connect(MuteBtn, command_button_clicked, [{userData, {mute, Id}}]),
-
-            #sink{
-                id = Id,
-                name = Name,
-                slider = Slider,
-                value_txt = ValTxt,
-                mute_btn = MuteBtn,
-                muted = Muted
-            }
-        end,
-        SinkTuples
-    ).
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% Events
-
-handle_event(
-    #wx{
-        userData = {sink, Id},
-        event = #wxCommand{type = command_slider_updated, commandInt = Value}
-    },
-    State = #state{backend = B, sinks = Sinks}
-) ->
-    set_volume(B, Id, Value),
-    update_value_text(Id, Value, Sinks),
-    {noreply, State};
-handle_event(
-    #wx{
-        userData = {inc, Id},
-        event = #wxCommand{type = command_button_clicked}
-    },
-    State = #state{sinks = Sinks, backend = B}
-) ->
-    adjust_slider(Id, +2, Sinks, B),
-    {noreply, State};
-handle_event(
-    #wx{
-        userData = {dec, Id},
-        event = #wxCommand{type = command_button_clicked}
-    },
-    State = #state{sinks = Sinks, backend = B}
-) ->
-    adjust_slider(Id, -2, Sinks, B),
-    {noreply, State};
-handle_event(
-    #wx{
-        userData = {mute, Id},
-        event = #wxCommand{type = command_button_clicked}
-    },
-    State = #state{backend = B, sinks = Sinks}
-) ->
-    {ok, Muted1} = toggle_mute(B, Id),
-    update_mute_button(Id, Muted1, Sinks),
-    {noreply, State};
-handle_event(Ev = #wx{}, State) ->
-    ?LOG_DEBUG("Unhandled event: ~p", [Ev]),
-    {noreply, State}.
-
-handle_info(refresh, State = #state{backend = B, sinks = Sinks}) ->
-    Fresh = fetch_sinks(B),
-    refresh_ui_from_backend(Fresh, Sinks),
-    _ = erlang:send_after(?TIMER_REFRESH_MS, self(), refresh),
-    {noreply, State};
-handle_info(Msg, State) ->
-    ?LOG_DEBUG("Info: ~p", [Msg]),
-    {noreply, State}.
-
-handle_call(show, _From, State = #state{parent = Frame}) ->
-    wxFrame:show(Frame),
-    {reply, ok, State};
-handle_call(close, _From, State = #state{parent = Frame}) ->
-    wxFrame:hide(Frame),
-    {reply, ok, State};
-handle_call(_Req, _From, State) ->
-    {reply, ok, State}.
-
-handle_cast(_Msg, State) -> {noreply, State}.
-
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% Backend ops
-
-set_volume(wpctl, Id, Pct) ->
-    Cmd = io_lib:format(
-        "wpctl set-volume ~s ~.2f --limit 1.50 >/dev/null 2>&1",
-        [Id, erlang:min(1.5, erlang:max(0.0, Pct / 100.0))]
-    ),
-    os:cmd(lists:flatten(Cmd)),
-    ok;
-set_volume(pactl, Id, Pct) ->
-    Cmd = io_lib:format("pactl set-sink-volume ~s ~B%% >/dev/null 2>&1", [Id, Pct]),
-    os:cmd(lists:flatten(Cmd)),
-    ok.
-
-toggle_mute(wpctl, Id) ->
-    os:cmd(io_lib:format("wpctl set-mute ~s toggle >/dev/null 2>&1", [Id])),
-    Fresh = fetch_sinks(wpctl),
-    {ok, find_muted(Id, Fresh)};
-toggle_mute(pactl, Id) ->
-    os:cmd(io_lib:format("pactl set-sink-mute ~s toggle >/dev/null 2>&1", [Id])),
-    Fresh = fetch_sinks(pactl),
-    {ok, find_muted(Id, Fresh)}.
-
-find_muted(Id, Tuples) ->
-    case lists:keyfind(Id, 1, Tuples) of
-        {_, _, _, Muted} -> Muted;
+pactl_block(Block) ->
+    Id = field(Block, <<"^([0-9]{1,10})\\s">>),
+    Name = case field(Block, <<"^\\s*Description:\\s*([^\\n]+)">>) of
+        undefined -> field(Block, <<"^\\s*Name:\\s*([^\\n]+)">>);
+        Description -> Description
+    end,
+    Volume = field(Block, <<"^\\s*Volume:[^\\n]*?([0-9]{1,5})%">>),
+    Muted = field(Block, <<"^\\s*Mute:\\s*(yes|no)">>) =:= <<"yes">>,
+    case is_binary(Id) andalso is_binary(Name) andalso is_binary(Volume) of
+        true -> output(pactl, Id, Name, binary_to_integer(Volume), Muted);
         false -> false
     end.
 
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%% UI sync helpers
-
-adjust_slider(Id, Delta, Sinks, Backend) ->
-    case lists:keyfind(Id, #sink.id, Sinks) of
-        #sink{slider = Sl} ->
-            Cur = wxSlider:getValue(Sl),
-            New = erlang:min(150, erlang:max(0, Cur + Delta)),
-            wxSlider:setValue(Sl, New),
-            update_value_text(Id, New, Sinks),
-            set_volume(Backend, Id, New),
-            ok;
-        false ->
-            ok
+field(Block, Pattern) ->
+    case re:run(Block, Pattern, [multiline, {capture, [1], binary}]) of
+        {match, [Value]} -> Value;
+        _ -> undefined
     end.
 
-update_value_text(Id, Pct, Sinks) ->
-    case lists:keyfind(Id, #sink.id, Sinks) of
-        #sink{value_txt = Txt} ->
-            wxTextCtrl:setValue(Txt, io_lib:format("~B%", [Pct]));
-        false ->
-            ok
+output(Backend, Id, Name, Pct, Muted) ->
+    case unicode:characters_to_binary(Name) of
+        N when is_binary(N) -> {true, {{Backend, binary_to_integer(Id)}, N, clamp(Pct), Muted}};
+        _ -> false
     end.
 
-update_mute_button(Id, Muted, Sinks) ->
-    case lists:keyfind(Id, #sink.id, Sinks) of
-        #sink{mute_btn = Btn} ->
-            wxButton:setLabel(
-                Btn,
-                if
-                    Muted -> "Unmute";
-                    true -> "Mute"
-                end
-            );
-        false ->
-            ok
-    end.
+set_volume({wpctl, Id}, Pct) ->
+    erm_menu_exec:status("wpctl", ["set-volume", "--limit", "1.5", integer_to_list(Id), percent(Pct)], 1000);
+set_volume({pactl, Id}, Pct) ->
+    erm_menu_exec:status("pactl", ["set-sink-volume", integer_to_list(Id), percent(Pct)], 1000).
 
-refresh_ui_from_backend(Tuples, Sinks) ->
-    lists:foreach(
-        fun(#sink{id = Id, slider = Sl, value_txt = Txt, mute_btn = Btn}) ->
-            case lists:keyfind(Id, 1, Tuples) of
-                {_, _, Pct, Muted} ->
-                    wxSlider:setValue(Sl, Pct),
-                    wxTextCtrl:setValue(Txt, io_lib:format("~B%", [Pct])),
-                    wxButton:setLabel(
-                        Btn,
-                        if
-                            Muted -> "Unmute";
-                            true -> "Mute"
-                        end
-                    );
-                false ->
-                    ok
-            end
-        end,
-        Sinks
-    ).
+toggle_mute({wpctl, Id}) ->
+    erm_menu_exec:status("wpctl", ["set-mute", integer_to_list(Id), "toggle"], 1000);
+toggle_mute({pactl, Id}) ->
+    erm_menu_exec:status("pactl", ["set-sink-mute", integer_to_list(Id), "toggle"], 1000).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+wpctl_test() ->
+    Text = <<"Audio\n ├─ Sinks:\n │  * 50. Speaker [vol: 0.73 MUTED]\n"
+             " │   62. USB [vol: 1.00]\n ├─ Sources:\n │ 57. Mic [vol: 0.30]\n"
+             "Video\n ├─ Sinks:\n │ 9. Camera [vol: 1.00]\n"/utf8>>,
+    ?assertEqual([{{wpctl, 50}, <<"Speaker">>, 73, true}, {{wpctl, 62}, <<"USB">>, 100, false}],
+                 parse_wpctl(Text)),
+    ?assertEqual([{{wpctl, 3}, <<"Phone">>, 50, false}],
+                 parse_wpctl(<<"Output Devices:\n  3. Phone [vol: 0.5 (50%)]\n">>)).
+
+pactl_test() ->
+    Text = <<"Sink #34\n\tName: internal\n\tDescription: Headphones\n\tMute: yes\n"
+             "\tVolume: front-left: 32768 / 50% / -18.0 dB\n\tBase Volume: 65536 / 100%\n"
+             "Sink #bad\n\tVolume: 100%\n">>,
+    ?assertEqual([{{pactl, 34}, <<"Headphones">>, 50, true}], parse_pactl(Text)).
+-endif.

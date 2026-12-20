@@ -1,9 +1,8 @@
 %%-------------------------------------------------------------------
 %% @doc ERM top-level supervisor.
 %%
-%% The GTK4 session is supervised independently from the legacy Erlang/wx
-%% workers. This is important because gtknode4 is a separate local C-node and
-%% must remain usable when wx is absent or deliberately disabled.
+%% Desktop workers depend on the session's capabilities. The GTK4 renderer
+%% runs under its own supervisor and may be started on demand.
 %% @end
 %%%-------------------------------------------------------------------
 
@@ -38,7 +37,7 @@
 -export([init/1]).
 
 -ifdef(TEST).
--export([gtknode4_run_decision/1]).
+-export([gtknode4_run_decision/1, desktop_specs/0]).
 -endif.
 
 -define(SERVER, ?MODULE).
@@ -50,7 +49,7 @@ start_link() ->
 %% The separate erm_user boot application loads ERM's code without starting
 %% erm.app (whose legacy dependency list starts the system Damage service).
 %% Keep desktop workers under the same supervisor/API while excluding the
-%% login manager, wx pools and embedded HTTP service from the user entry.
+%% login manager, worker pools and embedded HTTP service from the user entry.
 start_link(userspace) ->
     supervisor:start_link({local, ?SERVER}, ?MODULE, [userspace]).
 
@@ -86,7 +85,7 @@ init([]) ->
             Children =
                 case display_manager_mode() of
                     greeter ->
-                        %% Pre-login TCB: no media, voice, wx, Lens, HTTP helpers or
+                        %% Pre-login TCB: no media, voice, Lens, HTTP helpers or
                         %% user-facing optional workers are supervised here.
                         DmSpecs;
                     session_host ->
@@ -95,9 +94,9 @@ init([]) ->
                         DmSpecs;
                     disabled ->
                         MediaSpecs = media_specs(),
-                        LegacySpecs = legacy_specs(),
+                        DesktopSpecs = desktop_specs(),
                         OptionalSpecs = [optional_services_child_spec()],
-                        [erm_voice_events:child_spec()] ++ dj_specs() ++ MediaSpecs ++ erm_tts:child_specs() ++ whisper_child_specs() ++ LegacySpecs ++
+                        [erm_voice_events:child_spec()] ++ dj_specs() ++ MediaSpecs ++ erm_tts:child_specs() ++ whisper_child_specs() ++ DesktopSpecs ++
                             [erm_tmux:child_spec()] ++ OptionalSpecs ++ work_specs(desktop)
                 end,
 
@@ -654,66 +653,28 @@ media_enabled() ->
     end.
 
 %%%===================================================================
-%%% Existing wx-dependent ERM workers
+%%% Desktop session workers
 %%%===================================================================
 
-legacy_specs() ->
-    case init_wx() of
-        ok ->
-            Pools = application:get_env(erm, pools, []),
-            ?LOG_DEBUG("Starting ERM pools: ~p", [Pools]),
-            legacy_worker_specs() ++ pool_specs(Pools);
-        {error, Reason} ->
-            %% Preserve the old behaviour for wx-dependent workers, but do not
-            %% suppress the independent GTK4 subsystem.
-            ?LOG_WARNING(
-                "wx initialization failed; legacy wx workers are disabled: ~p",
-                [Reason]
-            ),
-            []
+desktop_specs() ->
+    case graphical_session_available() of
+        false -> [];
+        true ->
+            %% Both the window manager monitor and DPMS use X11 directly.
+            X11 = case env_present("DISPLAY") of
+                true -> [desktop_worker(hlwm_events, [#{}]), desktop_worker(erm_dpms, [])];
+                false -> []
+            end,
+            Autoplay = case media_enabled() of
+                true -> [desktop_worker(erm_media_autoplay, [])];
+                false -> []
+            end,
+            X11 ++ Autoplay ++ pool_specs(application:get_env(erm, pools, []))
     end.
 
-init_wx() ->
-    try wx:new() of
-        {wx_ref, _, wx, _} ->
-            persistent_term:put(erm_wx_env, wx:get_env()),
-            ok;
-        Other ->
-            {error, {unexpected_wx_result, Other}}
-    catch
-        error:undef ->
-            {error, wx_not_available};
-        Class:Reason:Stacktrace ->
-            {error, {Class, Reason, Stacktrace}}
-    end.
-
-legacy_worker_specs() ->
-    [
-        #{
-            id => hlwm_events,
-            start => {hlwm_events, start_link, [#{}]},
-            restart => permanent,
-            shutdown => 5000,
-            type => worker,
-            modules => [hlwm_events]
-        },
-        #{
-            id => erm_media_autoplay,
-            start => {erm_media_autoplay, start_link, []},
-            restart => permanent,
-            shutdown => 5000,
-            type => worker,
-            modules => [erm_media_autoplay]
-        },
-        #{
-            id => erm_dpms,
-            start => {erm_dpms, start_link, []},
-            restart => permanent,
-            shutdown => 5000,
-            type => worker,
-            modules => [erm_dpms]
-        }
-    ].
+desktop_worker(Module, Args) ->
+    #{id => Module, start => {Module, start_link, Args},
+      restart => permanent, shutdown => 5000, type => worker, modules => [Module]}.
 
 whisper_child_specs() ->
     case whisper_trigger_srv:configuration() of
@@ -895,7 +856,7 @@ start_voice_spec(#{id := Id} = Spec) ->
         {error, Why} -> throw({voice_child_start, Id, Why})
     end.
 
-%% Voice and Whisper have no wx dependency. Start the router first so the
+%% Start the voice router first so the
 %% first stream record can never race its registered process.
 native_model_pull_specs() ->
     Tts = options_map(application:get_env(erm, tts, [])),

@@ -56,7 +56,7 @@ ERM session host already publishes context and starts the target, though its
 WM readiness sequencing remains a separate improvement. A herbstluftwm reload
 must not launch another ERM VM.
 
-The new user runtime starts the existing HLWM monitor independently of wx.
+The user runtime can start the HLWM monitor independently of the renderer.
 Media, speech, GTK, Lens and Share are disabled by default and can be configured
 per user. The user entry always disables the embedded HTTP listener and the
 login/display-manager host. Local components that call Damage/ECAI directly

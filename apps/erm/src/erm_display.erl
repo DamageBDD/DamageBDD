@@ -11,7 +11,7 @@
 %%% pair is probed. Failure must never select a different login's X server.
 %%%
 %%% The selected session is written into the BEAM environment only as an
-%%% adapter for libraries such as wx.  Native children should use child_env/0
+%%% adapter for in-VM callers. Native children should use child_env/0
 %%% so their launch environment comes from this module directly.
 %%%
 %%% Configuration intentionally uses plain tuples/proplists:
@@ -110,7 +110,7 @@ enabled() ->
             true
     end.
 
-%% @doc Detect and install the graphical session for in-VM users such as wx.
+%% @doc Detect and install the graphical session for in-VM callers.
 %% This is safe to call before the erm_display gen_server has started.
 ensure() ->
     case enabled() of

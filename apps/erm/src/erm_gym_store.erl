@@ -128,7 +128,7 @@ publish(Path, Bytes, Commit) ->
 
 nonce() -> binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8), lowercase)).
 
-%% Export is opt-in. Keep the original wx grid's files untouched.
+%% Export is opt-in. Keep the original grid's files untouched.
 export(#{finished := Finished, started := Started, exercises := [_|_] = Exercises} = S)
   when is_integer(Finished), is_integer(Started) ->
     try

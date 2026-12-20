@@ -88,6 +88,8 @@ Do not use `/health`; it is not the current canonical DamageBDD probe.
 
 ## 3. Source-build prerequisites
 
+ERM uses GTKGS. A headless Erlang/OTP toolchain with the compiler, EUnit, development headers and erl_interface is sufficient. When building OTP from source, pass `--without-wx` to configure. Run `bash apps/erm/test/gtk_only/run.sh` from the checkout to test the UI modules without a display.
+
 ### Ubuntu or Debian
 
 Install the native libraries used by the current Linux release workflow:
@@ -112,7 +114,7 @@ rebar3 --version
 ```bash
 sudo pacman -S --needed \
   git curl jq base-devel python \
-  erlang rebar3 gmp openssl libsodium gtk4
+  erlang-headless rebar3 gmp openssl libsodium gtk4
 ```
 
 Verify the installed versions before building.
@@ -124,7 +126,10 @@ Package names vary by distribution release. The equivalent development set is ge
 ```bash
 sudo dnf install -y \
   git curl jq gcc gcc-c++ make pkgconf-pkg-config python3 \
-  erlang rebar3 gmp-devel openssl-devel libsodium-devel gtk4-devel
+  erlang-compiler erlang-erts erlang-erl_interface erlang-eunit \
+  erlang-ssl erlang-ssh erlang-inets erlang-os_mon erlang-mnesia \
+  erlang-sasl erlang-tools erlang-xmerl rebar3 \
+  gmp-devel openssl-devel libsodium-devel gtk4-devel
 ```
 
 Use a BEAM toolchain manager when the distribution Erlang or rebar3 packages are older than the current baseline.
@@ -135,10 +140,10 @@ The current CI builds Apple Silicon and Intel releases. Install the core native 
 
 ```bash
 brew update
-brew install erlang rebar3 libsodium gmp openssl@3 pkg-config jq
+brew install libsodium gmp openssl@3 pkg-config jq gtk4
 ```
 
-Confirm the toolchain:
+Install OTP 28+ and rebar3 3.26.0 or newer with your toolchain manager. Confirm the toolchain:
 
 ```bash
 erl -noshell \

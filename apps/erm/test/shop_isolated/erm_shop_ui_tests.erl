@@ -6,7 +6,7 @@
 -ifdef(ERM_SHOP_TEST_NODE).
 shop_test_() ->
     {foreach, fun setup/0, fun cleanup/1,
-      [fun preview_and_search/0, fun woolworths_flow/0, fun woocommerce_flow/0,
+      [fun demo_isolation/0, fun preview_and_search/0, fun woolworths_flow/0, fun woocommerce_flow/0,
        fun offline_demo/0, fun store_selection/0, fun unavailable_then_recover/0,
        fun settle_after_restart/0, fun close_during_create/0,
        fun expiry_then_retry/0, fun amount_mismatch/0, fun stale_writer/0]}.
@@ -55,6 +55,21 @@ add_mug() ->
     ok = erm_shop:show(), view(shop),
     click({change,<<"mug">>,1}), status(quantity,1),
     click(shop_primary), view(cart).
+
+demo_isolation() ->
+    %% A demo never inherits a live merchant or closes an existing cashier.
+    {ok, Demo} = erm_shop_demo:start(),
+    status(mode, preview),
+    add_mug(),
+    click(shop_primary), view(preview),
+    ?assertEqual(0, damage_cln:value(creates)),
+    ok = erm_shop_demo:stop(Demo),
+    ok = erm_shop:show(),
+    status(mode, live),
+    Live = whereis(erm_shop),
+    ?assertEqual({error, {already_started, Live}}, erm_shop_demo:start_link()),
+    ?assertEqual({error, not_preview}, erm_shop_demo:stop(Live)),
+    ?assertEqual(Live, whereis(erm_shop)).
 
 preview_and_search() ->
     ok = application:unset_env(erm,shop),

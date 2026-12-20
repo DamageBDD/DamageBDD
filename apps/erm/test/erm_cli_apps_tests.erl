@@ -1,7 +1,7 @@
 -module(erm_cli_apps_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-catalog_is_fixed_and_has_no_wx_or_payment_stub_test() ->
+catalog_has_only_supported_apps_test() ->
     Apps = erm_cli_apps:list(),
     ?assertEqual(["lens", "chat", "workbench", "locate", "dj", "games", "gym", "shop", "appearance", "packages",
                   "player", "maps", "anatomy", "voice", "node-unlock"],

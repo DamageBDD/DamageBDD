@@ -1672,7 +1672,7 @@ munge_sources(#project{type      = Type,
         case Type of
             app -> "example_server";
             web -> "cowboy_example";
-            gui -> "hellowx"
+            gui -> "hellogtkgs"
         end,
     TemplateDir = filename:join([os:getenv("ZX_DIR"), "templates", Template]),
     ok = file:set_cwd("src"),

@@ -46,7 +46,7 @@ RUN set -eux; \
         git fakeroot which curl wget util-linux \
         tar gzip unzip xz zstd patch pkgconf \
         cmake ninja make gcc \
-        erlang rebar3 jq pacman-contrib \
+        erlang-headless rebar3 jq pacman-contrib \
         libsodium kubo pass cuda vim \
         gtk4 libshumate libxcb libx11 openssl \
         ccache; \

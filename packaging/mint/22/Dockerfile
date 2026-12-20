@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libsodium23 libsodium-dev \
       libgtk-4-dev libx11-dev \
       ruby ruby-dev rubygems \
-      rpm dpkg-dev gnupg libwxgtk3.2-dev rsync nvidia-cuda-toolkit \
+      rpm dpkg-dev gnupg rsync nvidia-cuda-toolkit \
     && pkg-config --print-errors --exists gtk4 x11 \
     && gem install --no-document fpm
 
@@ -29,7 +29,7 @@ RUN curl -fsSL https://raw.githubusercontent.com/kerl/kerl/master/kerl -o /usr/l
 ENV KERL_BUILD_BACKEND=git \
     KERL_DOWNLOAD_DIR=/root/.kerl/archives \
     KERL_BUILD_DIR=/root/.kerl/builds \
-    KERL_CONFIGURE_OPTIONS="--disable-debug --without-javac"
+    KERL_CONFIGURE_OPTIONS="--disable-debug --without-wx --without-javac"
 
 RUN kerl update releases \
  && kerl build ${OTP_VERSION} ${OTP_VERSION} \

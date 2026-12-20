@@ -42,10 +42,18 @@ close() ->
 status() ->
     case whereis(?MODULE) of undefined -> #{open => false}; P -> gen_server:call(P, status) end.
 
+init(preview) ->
+    case init_shop(#{mode => preview}) of
+        {ok, State} -> {ok, State#{preview_session => true}};
+        Error -> Error
+    end;
 init([]) ->
+    init_shop(application:get_env(erm, shop, #{})).
+
+init_shop(Options) ->
     process_flag(sensitive, true),
     process_flag(trap_exit, true),
-    case erm_shop_model:config(application:get_env(erm, shop, #{})) of
+    case erm_shop_model:config(Options) of
         {ok, #{mode := Mode} = C} ->
             case open_store(Mode,C) of
                 {ok, Store, M} -> start_window(Store, M, C);
@@ -86,6 +94,10 @@ start_window(Store, #{active := Active} = M, C) ->
         {error, _} = Error -> {stop, Error}
     end.
 
+handle_call(stop_preview, _, #{preview_session := true} = S) ->
+    {stop, normal, ok, S};
+handle_call(stop_preview, _, S) ->
+    {reply, {error, not_preview}, S};
 handle_call(show, _, S) ->
     {reply, gtkgs:config(erm_shop_window, {show, true}), S};
 handle_call(status, _, #{model := M, config := C, view := V, job := Job} = S) ->

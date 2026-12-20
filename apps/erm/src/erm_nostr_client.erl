@@ -1,262 +1,156 @@
+%% NostrMini is a local composer demo. Example accounts have no signing
+%% identities. Neither a GTK event nor post_note/1,2 opens a relay.
 -module(erm_nostr_client).
--behaviour(wx_object).
+-behaviour(gen_server).
 
--include_lib("wx/include/wx.hrl").
--include_lib("kernel/include/logger.hrl").
--export([start/1, handle_event/2]).
--export([init/1, handle_info/2, handle_call/3, handle_cast/2, terminate/2, code_change/3]).
--export([
-    post_note/1,
-    post_note/2
-]).
+-export([start/1, show/0, close/0, post_note/1, post_note/2, update_font/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
--record(state, {
-    frame,
-    config,
-    listbox,
-    relay = "wss://relay.damus.io",
-    panel,
-    editor,
-    btn_post,
-    btn_cancel,
-    btn_media,
-    btn_emoji,
-    btn_gif,
-    %% new
-    account_selector
-}).
--export([show/0]).
--export([close/0]).
--export([update_font/2]).
+-record(state, {window, monitor, notes = []}).
 
-start(Config) -> wx_object:start_link(?MODULE, Config, []).
-init(Config) ->
-    wx:batch(fun() -> do_init(Config) end).
-
-do_init(Config) ->
-    Env = persistent_term:get(erm_wx_env),
-    wx:set_env(Env),
-    %% --- Frame & Panel ---
-    Frame = wxFrame:new(wx:null(), -1, "NostrMini", [{size, {820, 640}}]),
-    Panel = wxPanel:new(Frame, []),
-
-    %% --- Root layout ---
-    Root = wxBoxSizer:new(?wxVERTICAL),
-    %% --- ACCOUNT SELECTOR ---
-    Accounts = ["Account 1", "Account 2", "Account 3"],
-    AccountSelector = wxChoice:new(Panel, ?wxID_ANY, [{choices, Accounts}]),
-    %% default selection
-    wxChoice:setSelection(AccountSelector, 0),
-    wxSizer:add(
-        Root,
-        AccountSelector,
-        [{flag, ?wxLEFT bor ?wxRIGHT bor ?wxTOP bor ?wxEXPAND}, {border, 8}]
-    ),
-
-    %% --- HEADER: avatar + title ---
-    Header = wxBoxSizer:new(?wxHORIZONTAL),
-    %% Replace "profile.png" with your path or load from binary
-    FallbackBmp =
-        wxArtProvider:getBitmap("wxART_INFORMATION", [
-            {client, "wxART_OTHER"},
-            {size, {40, 40}}
-        ]),
-    Avatar = wxStaticBitmap:new(Panel, ?wxID_ANY, FallbackBmp, []),
-
-    Title = wxStaticText:new(Panel, ?wxID_ANY, "What's on your mind?", []),
-    TitleFont = wxFont:new(11, ?wxFONTFAMILY_DEFAULT, ?wxFONTSTYLE_NORMAL, ?wxFONTWEIGHT_BOLD),
-    wxWindow:setFont(Title, TitleFont),
-    wxSizer:add(Header, Avatar, [{flag, ?wxALL bor ?wxALIGN_CENTER_VERTICAL}, {border, 8}]),
-    wxSizer:add(Header, Title, [{flag, ?wxLEFT bor ?wxALIGN_CENTER_VERTICAL}, {border, 4}]),
-    wxSizer:add(Root, Header, [{flag, ?wxLEFT bor ?wxRIGHT bor ?wxTOP bor ?wxEXPAND}, {border, 8}]),
-
-    %% --- BODY: list (timeline) on top, editor below (like composer) ---
-    Body = wxBoxSizer:new(?wxVERTICAL),
-
-    %% Your existing listbox (can be a feed or drafts)
-    ListBox = wxListBox:new(Panel, -1, [{size, {800, 220}}]),
-    wxSizer:add(Body, ListBox, [
-        {proportion, 0}, {flag, ?wxLEFT bor ?wxRIGHT bor ?wxEXPAND}, {border, 8}
-    ]),
-
-    %% Editor wrapper to give nice padding and dark theme-ish border
-    EditorWrap = wxPanel:new(Panel, []),
-    EditorSizer = wxBoxSizer:new(?wxVERTICAL),
-
-    %% --- MULTILINE EDITOR ---
-    Editor =
-        wxTextCtrl:new(
-            EditorWrap,
-            ?wxID_ANY,
-            [
-                {value, ""},
-                {size, {800, 260}},
-                %% RICH2 is MSW-only; harmless to drop
-                {style, ?wxTE_MULTILINE bor ?wxTE_PROCESS_ENTER bor ?wxTE_WORDWRAP}
-            ]
-        ),
-
-    %% make sure it's editable and focused
-    wxTextCtrl:setEditable(Editor, true),
-    wxWindow:setFocus(Editor),
-    wxTextCtrl:setInsertionPointEnd(Editor),
-
-    wxWindow:setToolTip(Editor, "Type something…  (Ctrl+Enter to Post, Shift+Enter for newline)"),
-
-    %% --- TOOL ROW: media, emoji, GIF, grid ---
-    ToolsRow = wxBoxSizer:new(?wxHORIZONTAL),
-
-    %% Small helper to make a compact tool button
-    MakeBtn = fun(Label) ->
-        wxButton:new(
-            EditorWrap,
-            ?wxID_ANY,
-            [
-                {label, Label},
-                {style, ?wxBU_EXACTFIT}
-            ]
-        )
-    end,
-    BtnMedia = MakeBtn("📎 Media"),
-    BtnEmoji = MakeBtn("😊 Emoji"),
-    BtnGIF = MakeBtn("GIFs"),
-    BtnGrid = MakeBtn("⋯"),
-
-    %% Actions row on the right: Cancel / Post
-    BtnCancel = wxButton:new(EditorWrap, ?wxID_ANY, [{label, "Cancel"}]),
-    BtnPost = wxButton:new(EditorWrap, ?wxID_ANY, [{label, "Post"}]),
-    wxWindow:setToolTip(BtnPost, "Post (Ctrl+Enter)"),
-
-    %% Assemble ToolsRow
-    lists:foreach(
-        fun(B) -> wxSizer:add(ToolsRow, B, [{flag, ?wxALL}, {border, 4}]) end,
-        [BtnMedia, BtnEmoji, BtnGIF, BtnGrid]
-    ),
-    wxSizer:addStretchSpacer(ToolsRow, []),
-    wxSizer:add(ToolsRow, BtnCancel, [{flag, ?wxALL}, {border, 4}]),
-    wxSizer:add(ToolsRow, BtnPost, [{flag, ?wxALL}, {border, 4}]),
-
-    %% Pack editor card
-    wxSizer:add(EditorSizer, Editor, [{proportion, 1}, {flag, ?wxEXPAND bor ?wxALL}, {border, 6}]),
-    wxSizer:add(EditorSizer, ToolsRow, [
-        {flag, ?wxEXPAND bor ?wxLEFT bor ?wxRIGHT bor ?wxBOTTOM}, {border, 2}
-    ]),
-    wxPanel:setSizer(EditorWrap, EditorSizer),
-
-    wxSizer:add(Body, EditorWrap, [
-        {proportion, 1}, {flag, ?wxLEFT bor ?wxRIGHT bor ?wxBOTTOM bor ?wxEXPAND}, {border, 8}
-    ]),
-    wxSizer:add(Root, Body, [{proportion, 1}, {flag, ?wxEXPAND}]),
-
-    %% Apply to panel
-    wxPanel:setSizer(Panel, Root),
-
-    %% --- Show & events ---
-    wxFrame:show(Frame),
-    wxFrame:connect(Frame, close_window),
-
-    %% Keep Enter for posting but allow Shift+Enter for newline
-    %wxTextCtrl:connect(Editor, key_down),
-    wxTextCtrl:connect(Editor, command_text_enter),
-    wxWindow:connect(BtnPost, command_button_clicked),
-    wxWindow:connect(BtnCancel, command_button_clicked),
-    wxWindow:connect(BtnMedia, command_button_clicked),
-    wxWindow:connect(BtnEmoji, command_button_clicked),
-    wxWindow:connect(BtnGIF, command_button_clicked),
-    wxWindow:connect(BtnGrid, command_button_clicked),
-    wxWindow:connect(AccountSelector, command_choice_selected),
-
-    %% Kick off any initial fetch you had
-    self() ! fetch,
-
-    %% State
-    State = #state{
-        frame = Frame,
-        config = Config,
-        panel = Panel,
-        listbox = ListBox,
-        editor = Editor,
-        btn_post = BtnPost,
-        btn_cancel = BtnCancel,
-        btn_media = BtnMedia,
-        btn_emoji = BtnEmoji,
-        btn_gif = BtnGIF,
-        account_selector = AccountSelector
-    },
-
-    %% Global key routing (optional)
-    wxPanel:connect(ListBox, key_up, []),
-    wxPanel:connect(Panel, key_up, []),
-    wxFrame:connect(Frame, key_up, []),
-
-    {Frame, State}.
-
-close() ->
-    case gproc:lookup_local_name({?MODULE, erm_nostr_client}) of
-        undefined -> ok;
-        Pid -> wx_object:call(Pid, close)
+start(Config) ->
+    case erm_gtk_session:ensure_ready() of
+        ok -> gen_server:start_link({local, ?MODULE}, ?MODULE, Config, []);
+        {error, _} = Error -> Error
     end.
 
 show() ->
-    case gproc:lookup_local_name({?MODULE, erm_nostr_client}) of
+    case whereis(?MODULE) of
         undefined -> start([]);
-        Pid -> wx_object:call(Pid, show)
+        Pid -> gen_server:call(Pid, show)
     end.
-update_font(Frame, TextCtrl) ->
-    ?LOG_DEBUG("Frame ~p ~p", [Frame, TextCtrl]),
-    Font = erm_fonts:get_font(Frame, 20, 10),
-    %% Set the font on the TextCtrl
-    wxTextCtrl:setFont(TextCtrl, Font),
-    %% Clean up the font object
-    wxFont:destroy(Font).
-handle_event(#wx{event = #wxCommand{type = command_text_enter}}, State) ->
-    Text = wxTextCtrl:getValue(State#state.editor),
-    Account = wxChoice:getStringSelection(State#state.account_selector),
-    post_note(Account, Text),
-    wxTextCtrl:clear(State#state.editor),
-    {noreply, State};
-handle_event(
-    #wx{
-        event = #wxCommand{
-            type = command_choice_selected,
-            cmdString = Sel
-        }
-    },
-    State
-) ->
-    ?LOG_INFO("Account switched to: ~s", [Sel]),
-    {noreply, State};
-handle_event(#wx{event = #wxClose{}}, State) ->
-    wxFrame:destroy(State#state.frame),
-    {stop, normal, State};
-handle_event(_Ev = #wx{event = #wxKey{keyCode = 27}}, State = #state{frame = Frame}) ->
-    ?LOG_DEBUG("Got Escape Key ~n", []),
-    wxWindow:hide(Frame),
-    {noreply, State};
-handle_event(_, State) ->
-    {noreply, State}.
 
-handle_call(_, _From, State) ->
-    {reply, ok, State}.
-handle_cast(_, State) ->
-    {noreply, State}.
-handle_info(fetch, State = #state{listbox = ListBox}) ->
-    % Just mock some notes here
-    Notes = [
-        <<"nostr is fun!">>,
-        <<"hello world">>,
-        <<"decentralized social ftw">>
-    ],
-    wxListBox:clear(ListBox),
-    lists:foreach(fun(Note) -> wxListBox:append(ListBox, Note) end, Notes),
-    {noreply, State};
-handle_info(_, State) ->
-    {noreply, State}.
+close() ->
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid -> gen_server:stop(Pid)
+    end.
 
-terminate(_, _State) -> ok.
-code_change(_, State, _) -> {ok, State}.
+%% Keep the public entry points for adding local previews. No relay receipt
+%% can be inferred from 'ok'. All widget reads stay with the GTKGS owner.
+post_note(Text) -> post_note(selected, Text).
+post_note(Account, Text) ->
+    case whereis(?MODULE) of
+        undefined -> {error, not_started};
+        Pid -> gen_server:call(Pid, {preview, Account, Text})
+    end.
 
-post_note(_Text) ->
-    ok.
-post_note(_Account, _Text) ->
-    ok.
+%% Let the desktop font settings and GTK scaling drive the editor.
+update_font(_Frame, Editor) -> gtkgs:config(Editor, {class, "monospace"}).
+
+init(_Config) ->
+    Server = gtkgs:server(),
+    case gtkgs:create_tree(Server, tree()) of
+        {ok, [Window]} ->
+            ok = update_font(Window, nostr_editor),
+            ok = show_window(Window),
+            {ok, #state{window = Window, monitor = monitor(process, Server)}};
+        {error, Reason} -> {stop, Reason}
+    end.
+
+show_window(Window) ->
+    ok = gtkgs:config(Window, [{show, true}, {focus, true}]),
+    gtkgs:config(nostr_editor, {focus, true}).
+
+handle_call(show, _, #state{window = Window} = S) ->
+    {reply, show_window(Window), S};
+handle_call({preview, Account, Text}, _, S) ->
+    {Reply, Next} = preview(Account, Text, S),
+    {reply, Reply, Next};
+handle_call(_, _, S) -> {reply, {error, unsupported_request}, S}.
+
+handle_cast(_, S) -> {noreply, S}.
+
+handle_info({gtkgs, nostr_preview, click, _, _}, S) ->
+    compose(gtkgs:read(nostr_editor, text), S);
+handle_info({gtkgs, nostr_editor, keypress, _, ['Return', Text]}, S) ->
+    compose(Text, S);
+handle_info({gtkgs, nostr_clear, click, _, _}, S) ->
+    clear_editor(),
+    {noreply, S};
+handle_info({gtkgs, nostr_window, keypress, _, [escape | _]}, S) ->
+    _ = gtkgs:config(S#state.window, {show, false}),
+    {noreply, S};
+handle_info({gtkgs, nostr_window, Event, _, _}, S) when Event =:= destroy; Event =:= hidden ->
+    {stop, normal, S};
+handle_info({'DOWN', Ref, process, _, _}, #state{monitor = Ref} = S) ->
+    {stop, normal, S};
+handle_info(_, S) -> {noreply, S}.
+
+terminate(_, #state{window = Window}) ->
+    try gtkgs:destroy(Window) catch _:_ -> ok end.
+code_change(_, S, _) -> {ok, S}.
+
+compose(Text, S) ->
+    case preview(selected, Text, S) of
+        {ok, Next} ->
+            %% A queued key event must not erase text typed since Return.
+            case gtkgs:read(nostr_editor, text) of
+                Text -> clear_editor();
+                _ -> ok
+            end,
+            {noreply, Next};
+        {{error, _}, S} ->
+            _ = gtkgs:config(nostr_status, {label, "Could not preview. Check the account and note."}),
+            {noreply, S}
+    end.
+
+clear_editor() ->
+    gtkgs:config(nostr_editor, [{text, <<>>}, {focus, true}]).
+
+preview(selected, Text, S) ->
+    Accounts = accounts(),
+    case gtkgs:read(nostr_accounts, selected_index) of
+        N when is_integer(N), N >= 0, N < length(Accounts) ->
+            preview(lists:nth(N + 1, Accounts), Text, S);
+        _ -> {{error, select_account}, S}
+    end;
+preview(Account, Text, S) ->
+    case {plain_text(Account), plain_text(Text)} of
+        {Name, Body} when is_binary(Name), is_binary(Body) ->
+            Row = <<Name/binary, ": ", Body/binary>>,
+            Notes = lists:sublist([Row | S#state.notes], 50),
+            case gtkgs:config(nostr_notes, {items, Notes}) of
+                ok ->
+                    _ = gtkgs:config(nostr_status, {label, "Local preview only. No relay connected."}),
+                    {ok, S#state{notes = Notes}};
+                Error -> {Error, S}
+            end;
+        _ -> {{error, invalid_text}, S}
+    end.
+
+plain_text(Value) ->
+    try unicode:characters_to_binary(Value) of
+        B when is_binary(B), byte_size(B) =< 16384 ->
+            case binary:match(B, <<0>>) =:= nomatch andalso string:trim(B) =/= <<>> of
+                true -> B;
+                false -> invalid
+            end;
+        _ -> invalid
+    catch error:_ -> invalid end.
+
+accounts() -> [<<"Account 1">>, <<"Account 2">>, <<"Account 3">>].
+
+tree() ->
+    {Width, Height} = case os:getenv("ERM_LAYOUT_PROFILE") of
+        "pinephone" -> {360, 640};
+        _ -> {820, 640}
+    end,
+    [{window, nostr_window, [{title, "NostrMini"}, {width, Width}, {height, Height},
+             {min_width, -1}, {min_height, -1},
+             {wm_class, "erm_nostr_client"}, {chat_shortcuts, true}], [
+        {frame, nostr_root, [{orient, vertical}, {spacing, 8}, {margin, 10}, {expand, true}], [
+            {label, nostr_heading, [{label, "What's on your mind?"}, {class, "title-3"}]},
+            {listbox, nostr_accounts, [{items, accounts()}, {selected_index, 0}, {height, 88}]},
+            {listbox, nostr_notes, [{items, []}, {expand, true}]},
+            {scrolled, nostr_input, [{expand, true}, {hscroll, never}, {vscroll, automatic}], [
+                {editor, nostr_editor, [{text, <<>>}, {editable, true}, {wrap, true}, {expand, true},
+                    {submit_on_enter, true}, {tooltip, "Enter to preview, Shift+Enter for a new line"}]}
+            ]},
+            {frame, nostr_buttons, [{orient, horizontal}, {spacing, 8}], [
+                {button, nostr_clear, [{label, "Clear"}, {hexpand, true}]},
+                {button, nostr_preview, [{label, "Preview note"}, {hexpand, true}]}
+            ]},
+            {label, nostr_status, [{label, "Local preview only. No relay connected."}, {wrap, true}]}
+        ]}
+    ]}].

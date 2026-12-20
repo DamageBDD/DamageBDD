@@ -89,6 +89,17 @@ Use the actual release version in place of the example. The builder clones commi
 
 The supplied `features/devops/docker_build_manjaro_arm_aarch64.feature` still checks out `develop`. Make the changes available on that ref before running it. That scenario publishes and mints using the existing release flow. The standard manifest still references the regular system package. The same IPFS directory also contains the phone node, user installer, guide, checksums and `pinephone.json`. To avoid uploading duplicate payloads the single transfer tar stays in the builder. Use the local command above for a transfer tar without publication.
 
+### Check a committed change with the cached v4 image
+
+Run from the repository root on the Linux Docker host. The builder uses the image ID already stored locally and host networking. A cross-architecture host needs ARM64 emulation. Dependency downloads can still need network access. No header injection or new image is needed.
+
+```sh
+bash packaging/pinephone/test-cached.sh check --local-head
+bash packaging/pinephone/test-cached.sh phone --local-head
+```
+
+Both commands use committed HEAD only. The check runs isolated GTKGS tests before the ARM toolchain checks. The phone build repeats the checks and returns a verified transfer archive and log under `_build/pinephone-local/`. Omit `--local-head` to fetch `develop`. The optional `release` mode runs the pinned v4 feature's build block against remote `develop`. None of these modes publishes or mints.
+
 ### Device acceptance
 
 1. Confirm only the system service owns the two loopback listeners. Run `ss -ltnp` with suitable permissions. Check the device journal for startup errors.

@@ -64,6 +64,6 @@ erm_gym:status().
 erm_gym:close().
 ```
 
-The original manual wx grid remains available as `erm_workout:show_legacy().` and `erm_workout:close_legacy().` in a wx-enabled ERM session.
+The older `erm_workout:show_legacy().` and `erm_workout:close_legacy().` commands open and close the same GTKGS Gym window. Existing workout logs are preserved.
 
 Run `sh apps/erm/test/gym_isolated/run.sh` from the checkout to exercise conversion, plan editing and approval, solo and supervised logging, corrections, persistence and export in a temporary home.

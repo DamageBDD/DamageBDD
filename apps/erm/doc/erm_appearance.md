@@ -23,7 +23,7 @@ erm_theme:save((erm_theme:settings())#{accent := blue, scale := 110}).
 erm_theme:save(erm_theme:defaults()).
 ```
 
-The legacy erm_ui theme selector uses the same save path. wx controls read the selection when created or repainted.
+The erm_ui theme selector uses the same save path. GTKGS controls use the selected theme.
 
 ## Adding an ERM window
 

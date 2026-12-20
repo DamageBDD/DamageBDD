@@ -2407,6 +2407,13 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
     else if (strcmp(key, "viewport_height") == 0)
       value = gtk_adjustment_get_page_size(adjustment);
     gn4_send_reply_ok_double(st, ref, value);
+  } else if (strcmp(key, "selected_text") == 0 && GTK_IS_TEXT_VIEW(target)) {
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(target));
+    GtkTextIter start, end;
+    char *selected = gtk_text_buffer_get_selection_bounds(buffer, &start, &end)
+        ? gtk_text_buffer_get_text(buffer, &start, &end, TRUE) : NULL;
+    gn4_send_reply_ok_binary(st, ref, selected ? selected : "");
+    g_free(selected);
   } else if (strcmp(key, "text") == 0) {
     if (GTK_IS_EDITABLE(target))
       gn4_send_reply_ok_binary(st, ref,

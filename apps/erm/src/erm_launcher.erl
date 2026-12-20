@@ -1,321 +1,120 @@
+%% A touch-friendly application launcher. Only entries in the fixed catalog
+%% below can be started, and the search field never supplies a module name.
 -module(erm_launcher).
+-behaviour(gen_server).
 
--include_lib("wx/include/wx.hrl").
--include_lib("kernel/include/logger.hrl").
+-export([start/1, show/0, close/0]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--behaviour(wx_object).
+-record(state, {monitor, buttons, matches}).
 
--export(
-    [
-        start/1,
-        init/1,
-        terminate/2,
-        code_change/3,
-        handle_info/2,
-        handle_call/3,
-        handle_cast/2,
-        handle_event/2
-    ]
-).
--export([show/0]).
--export([close/0]).
-
--record(state, {
-    frame,
-    panel,
-    sizer,
-    config = #{},
-    % 'top' or 'bottom'
-    search_bar_pos = top,
-    % 'top' or 'bottom'
-    favorites_row_pos = top,
-    apps = [],
-    filtered_apps = [],
-    favorites = []
-}).
-
-%%% API Functions %%%
-
-start(Config) -> wx_object:start_link(?MODULE, Config, []).
-
-%%% wx_object Callbacks %%%
-get_favourites() ->
-    get_apps().
-get_apps() ->
-    [
-        #{
-            module => erm_games,
-            icon => create_bitmap("Games"),
-            label => "Games"
-        },
-        #{
-            module => erm_gym,
-            icon => create_bitmap("Gym"),
-            label => "ERM Gym"
-        },
-        #{
-            module => erm_shop,
-            icon => create_bitmap("Shop"),
-            label => "ERM Shop"
-        },
-        #{
-            module => erm_appearance,
-            icon => create_bitmap("Appearance"),
-            label => "Theme & Appearance"
-        },
-        #{
-            module => erm_chat,
-            icon => create_bitmap("ECAI Chat"),
-            label => "ECAI Chat"
-        },
-        #{
-            module => erm_workbench,
-            icon => create_bitmap("Workbench"),
-            label => "ERM Workbench"
-        },
-        #{
-            module => erm_locate,
-            icon => create_bitmap("ECAI Locate"),
-            label => "ECAI Locate"
-        },
-        #{
-            module => erm_ecai_operator,
-            icon => create_bitmap("ECAI Operator"),
-            label => "ECAI Operator"
-        },
-        #{
-            module => erm_node_unlock,
-            icon => create_bitmap("Unlock node"),
-            label => "Unlock DamageBDD node"
-        },
-        #{
-            module => erm_dose,
-            icon => create_bitmap("Dose"),
-            label => "dose"
-        }
-    ].
-
-init(Config) ->
-    Env = persistent_term:get(erm_wx_env),
-    wx:set_env(Env),
-    wx:batch(fun() -> do_init(Config) end).
-
-do_init(Config) ->
-    Resolution =
-        case os:getenv("RESOLUTION") of
-            false ->
-                {1280, 720};
-            %{1024, 576},
-            StrRes ->
-                [WStr, HStr] = string:lexemes(StrRes, "x"),
-                {list_to_integer(WStr), list_to_integer(HStr)}
-        end,
-    Frame =
-        wxFrame:new(
-            wx:null(),
-            ?wxID_ANY,
-            "erm_launcher",
-            [
-                {size, Resolution},
-                {style, (?wxDEFAULT_FRAME_STYLE bor ?wxWANTS_CHARS) band (bnot ?wxSYSTEM_MENU)}
-            ]
-        ),
-    Panel = wxPanel:new(Frame),
-    Sizer = wxBoxSizer:new(?wxVERTICAL),
-    % Read metadata from YAML
-    Favorites = get_favourites(),
-    % Search bar
-    SearchCtrl = wxTextCtrl:new(Panel, -1, [{style, ?wxTE_PROCESS_ENTER}]),
-    wxSizer:add(Sizer, SearchCtrl, [{flag, ?wxEXPAND}]),
-    Apps = get_apps(),
-    % FlexGrid for apps
-    GridSizer = wxFlexGridSizer:new(4, 5, 10, 10),
-    add_apps_to_grid(Apps, Panel, GridSizer),
-    wxSizer:add(Sizer, GridSizer, [{flag, ?wxEXPAND}]),
-    % Favorites row
-    FavoritesSizer = wxBoxSizer:new(?wxHORIZONTAL),
-    add_favorites_to_row(Favorites, Panel, FavoritesSizer),
-    wxSizer:add(Sizer, FavoritesSizer, [{flag, ?wxEXPAND}]),
-    wxPanel:setSizer(Panel, Sizer),
-    wxFrame:connect(Frame, close_window),
-    wxFrame:show(Frame),
-    gproc:reg_other({n, l, {?MODULE, erm_launcher}}, self()),
-    {
-        Frame,
-        #state{
-            frame = Frame,
-            panel = Panel,
-            sizer = Sizer,
-            config = Config,
-            apps = Apps,
-            filtered_apps = Apps,
-            favorites = Favorites
-        }
-    }.
-
-close() ->
-    case gproc:lookup_local_name({?MODULE, erm_launcher}) of
-        undefined -> ok;
-        Pid -> wx_object:call(Pid, close)
+start(Config) ->
+    case erm_gtk_session:ensure_ready() of
+        ok -> gen_server:start_link({local, ?MODULE}, ?MODULE, Config, []);
+        {error, _} = Error -> Error
     end.
 
 show() ->
-    case gproc:lookup_local_name({?MODULE, erm_launcher}) of
+    case whereis(?MODULE) of
         undefined -> start([]);
-        Pid -> wx_object:call(Pid, show)
-    end.
-show(AppModule) ->
-    case erm_otp_compat:catch_value(fun() -> AppModule:show() end) of
-        ok -> ok;
-        {ok, Pid} when is_pid(Pid) -> ok;
-        Res -> ?LOG_ERROR("Error: Unable to show app ~p ~p~n", [AppModule, Res])
+        Pid -> gen_server:call(Pid, show)
     end.
 
-handle_event(#wx{event = #wxClose{}}, State = #state{frame = Frame}) ->
-    io:format("~p Not Closing Launcher window ~n", [self()]),
-    ok = wxFrame:setStatusText(Frame, "Not Closing Launcher...", []),
-    {noreply, State};
-handle_event(
-    #wx{event = #wxCommand{type = command_button_clicked}, obj = Button, userData = Module}, State
-) ->
-    ?LOG_DEBUG("call show ~p ~p", [Module, Button]),
-    show(Module),
-    ?LOG_DEBUG("call show done ~p", [Module]),
-    {noreply, State};
-handle_event(
-    #wx{event = #wxCommand{type = command_text_updated}, obj = SearchCtrl},
-    #state{apps = Apps} = State
-) ->
-    Query = wxTextCtrl:getValue(SearchCtrl),
-    FilteredApps = filter_apps(Query, Apps),
-    update_grid(FilteredApps, State),
-    {noreply, State}.
+close() ->
+    case whereis(?MODULE) of
+        undefined -> ok;
+        Pid -> gen_server:stop(Pid)
+    end.
 
-%% Callbacks handled as normal gen_server callbacks
+apps() ->
+    [
+        {"Games", erm_games},
+        {"ERM Gym", erm_gym},
+        {"ERM Shop", erm_shop},
+        {"Theme & Appearance", erm_appearance},
+        {"ECAI Chat", erm_chat},
+        {"ERM Workbench", erm_workbench},
+        {"ECAI Locate", erm_locate},
+        {"ECAI Operator", erm_ecai_operator},
+        {"Unlock DamageBDD node", erm_node_unlock},
+        {"Dose", erm_dose}
+    ].
 
-handle_info(Msg, State) ->
-    ?LOG_DEBUG("Got Info ~p~n", [Msg]),
-    {noreply, State}.
+init(_Config) ->
+    Server = gtkgs:server(),
+    case gtkgs:create_tree(Server, tree()) of
+        {ok, [_]} ->
+            Buttons = [button(Name, Module) || {Name, Module} <- apps()],
+            ok = present(),
+            {ok, #state{monitor = monitor(process, Server), buttons = Buttons, matches = Buttons}};
+        {error, Reason} -> {stop, Reason}
+    end.
 
-handle_call(show, From, State = #state{frame = Frame}) ->
-    ?LOG_DEBUG("closing ~p ~p", [From, State]),
-    wxFrame:show(Frame),
-    {reply, ok, State};
-handle_call(close, From, State = #state{frame = Frame}) ->
-    ?LOG_DEBUG("closing ~p ~p", [From, State]),
-    wxFrame:hide(Frame),
-    {reply, ok, State};
-handle_call(Msg, _From, State) ->
-    ?LOG_DEBUG("Got Call ~p~n", [Msg]),
-    {reply, ok, State}.
+tree() ->
+    [{window, launcher_window, [{title, "ERM Applications"}, {wm_class, "erm_launcher"},
+        {width, 360}, {height, 560}, {show, false}, {chat_shortcuts, true}], [
+        {frame, [{orient, vertical}, {spacing, 8}, {margin, 12}], [
+            {entry, launcher_search, [{placeholder, "Find an application"},
+                {accessible_label, "Find an application"}, {change_events, true}, {hexpand, true}]},
+            {scrolled, [{orient, vertical}, {expand, true}, {hscroll, never}, {vscroll, automatic}], [
+                {frame, launcher_list, [{orient, vertical}, {spacing, 6}, {hexpand, true}]}
+            ]},
+            {label, launcher_status, [{wrap, true}]}
+        ]}
+    ]}].
 
-handle_cast(Msg, State) ->
-    ?LOG_DEBUG("Got cast ~p~n", [Msg]),
-    {noreply, State}.
+button(Name, Module) ->
+    {gtkgs_ref, _, _} = Ref = gtkgs:create(button, launcher_list,
+        [{label, Name}, {show, true}, {min_height, 48}, {hexpand, true}]),
+    {Ref, string:casefold(unicode:characters_to_binary(Name)), Module}.
 
-code_change(_, _, State) -> {stop, ignore, State}.
+present() ->
+    ok = gtkgs:config(launcher_window, {show, true}),
+    gtkgs:config(launcher_search, {setfocus, true}).
 
-terminate(_Reason, _State = #state{frame = Frame}) ->
-    wxFrame:destroy(Frame),
-    erm_otp_compat:destroy_wx().
+handle_call(show, _, S) -> {reply, present(), S};
+handle_call(_, _, S) -> {reply, {error, unsupported_call}, S}.
 
-%%% Helper Functions %%%
+handle_cast(_, S) -> {noreply, S}.
 
-create_bitmap(Label) ->
-    Bmp = wxBitmap:new(140, 30),
-    DC = wxMemoryDC:new(),
-    wxMemoryDC:selectObject(DC, Bmp),
-    wxDC:setBackground(DC, ?wxWHITE_BRUSH),
-    wxDC:clear(DC),
-    wxDC:setTextForeground(DC, ?wxBLUE),
-    wxDC:drawLabel(DC, Label, {5, 5, 130, 20}, [{alignment, ?wxALIGN_CENTER}]),
-    wxMemoryDC:destroy(DC),
-    Bmp.
+handle_info({gtkgs, launcher_search, change, _, [#{text := Text}]}, S) ->
+    {noreply, filter(Text, S)};
+handle_info({gtkgs, launcher_search, keypress, _, ['Return', Text]}, S) ->
+    Next = filter(Text, S),
+    case Next#state.matches of
+        [First | _] -> launch(First);
+        [] -> ok
+    end,
+    {noreply, Next};
+handle_info({gtkgs, Ref, click, _, _}, S) ->
+    case lists:keyfind(Ref, 1, S#state.matches) of
+        false -> ok;
+        Button -> launch(Button)
+    end,
+    {noreply, S};
+handle_info({gtkgs, launcher_window, keypress, _, [escape | _]}, S) -> {stop, normal, S};
+handle_info({gtkgs, launcher_window, Event, _, _}, S) when Event =:= destroy; Event =:= hidden ->
+    {stop, normal, S};
+handle_info({'DOWN', Mon, process, _, _}, #state{monitor = Mon} = S) -> {stop, normal, S};
+handle_info(_, S) -> {noreply, S}.
 
-add_apps_to_grid(Apps, Panel, GridSizer) ->
-    lists:foreach(
-        fun(#{module := Module, label := Label, icon := Icon} = _App) ->
-            Button = wxBitmapButton:new(Panel, -1, Icon),
-            wxSizer:add(GridSizer, Button, []),
-            wxButton:connect(Button, command_button_clicked, [{userData, Module}]),
-            wxButton:setToolTip(Button, Label)
-        end,
-        Apps
-    ).
+filter(Text, #state{buttons = Buttons, matches = Old} = S) ->
+    Query = string:casefold(string:trim(Text)),
+    Matches = [B || {_, Name, _} = B <- Buttons, string:find(Name, Query) =/= nomatch],
+    [gtkgs:config(Ref, {show, false}) || {Ref, _, _} <- Old -- Matches],
+    [gtkgs:config(Ref, {show, true}) || {Ref, _, _} <- Matches -- Old],
+    status(case Matches of [] -> "No matching applications"; _ -> "" end),
+    S#state{matches = Matches}.
 
-add_favorites_to_row(Favorites, Panel, Sizer) ->
-    add_apps_to_grid(Favorites, Panel, Sizer).
+launch({_, _, Module}) ->
+    try Module:show() of
+        {error, _} -> status("Could not open this application.");
+        _ -> status("")
+    catch
+        _:_ -> status("Could not open this application.")
+    end.
 
-filter_apps(Query, Apps) ->
-    lists:filter(
-        fun(App) ->
-            Name = maps:get(name, App, ""),
-            string:find(string:lowercase(Name), string:lowercase(Query)) =/= not_found
-        end,
-        Apps
-    ).
+status(Text) -> gtkgs:config(launcher_status, {label, Text}).
 
-update_grid(FilteredApps, State) ->
-    GridSizer = wxFlexGridSizer:new(4, 5, 10, 10),
-    add_apps_to_grid(FilteredApps, State#state.panel, GridSizer),
-    wxSizer:replace(State#state.sizer, GridSizer),
-    wxPanel:layout(State#state.panel),
-    proportional_resize_with_alignments(State#state.panel).
-
-create_box(Parent) ->
-    Win = wxWindow:new(Parent, ?wxID_ANY, [
-        {style, ?wxBORDER_SIMPLE},
-        {size, {50, 25}}
-    ]),
-    wxWindow:setBackgroundColour(Win, ?wxWHITE),
-    Win.
-proportional_resize_with_alignments(Parent) ->
-    % rows, cols, vgap, hgap
-    GridSizer = wxGridSizer:new(3, 3, 2, 2),
-
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_TOP bor ?wxALIGN_LEFT}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_TOP bor ?wxALIGN_CENTER_HORIZONTAL}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_TOP bor ?wxALIGN_RIGHT}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_CENTER_VERTICAL bor ?wxALIGN_LEFT}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_CENTER}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_CENTER_VERTICAL bor ?wxALIGN_RIGHT}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_BOTTOM bor ?wxALIGN_LEFT}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_BOTTOM bor ?wxALIGN_CENTER_HORIZONTAL}]
-    ),
-    wxSizer:add(
-        GridSizer,
-        create_box(Parent),
-        [{proportion, 0}, {flag, ?wxSHAPED bor ?wxALIGN_BOTTOM bor ?wxALIGN_RIGHT}]
-    ),
-    GridSizer.
+terminate(_, _) ->
+    try gtkgs:destroy(launcher_window) catch _:_ -> ok end.

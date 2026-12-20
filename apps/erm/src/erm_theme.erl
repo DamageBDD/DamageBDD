@@ -1,7 +1,6 @@
 -module(erm_theme).
 -compile({no_auto_import, [get/1]}).
 
--include_lib("wx/include/wx.hrl").
 -include_lib("kernel/include/file.hrl").
 
 -export([
@@ -190,11 +189,11 @@ mix({A,B,C},{X,Y,Z},Pct) ->
 
 hex({R,G,B}) -> <<"#",(binary:encode_hex(<<R,G,B>>,lowercase))/binary>>.
 
-%% The legacy wx helpers use the very same RGB tuples. Resolve native wx
-%% weights only in font/2, so palette lookup needs no initialized wx driver.
+%% Font descriptions are plain data. GTKGS applies the same typeface and
+%% scale to live stylesheets through render/2.
 get(Name) ->
     Body = case Name of
-        amber_terminal -> #{family => ?wxFONTFAMILY_TELETYPE};
+        amber_terminal -> #{family => mono};
         _ -> #{}
     end,
     #{colors => palette(Name),
@@ -209,15 +208,9 @@ color(Key,ThemeName) -> maps:get(Key,palette(ThemeName)).
 font(Key,ThemeName) ->
     Spec = maps:get(Key,maps:get(fonts,get(ThemeName))),
     #{scale := Scale,font := Font} = settings(),
-    Family = case mono(Font,ThemeName) of
-        true -> ?wxFONTFAMILY_TELETYPE;
-        false -> ?wxFONTFAMILY_DEFAULT
-    end,
-    Weight = case maps:get(weight,Spec,normal) of
-        bold -> ?wxFONTWEIGHT_BOLD;
-        normal -> ?wxFONTWEIGHT_NORMAL
-    end,
-    wxFont:new((maps:get(size,Spec)*Scale+50) div 100,Family,?wxFONTSTYLE_NORMAL,Weight).
+    #{family => case mono(Font,ThemeName) of true -> mono; false -> sans end,
+      size => (maps:get(size,Spec)*Scale+50) div 100,
+      weight => maps:get(weight,Spec,normal)}.
 
 spacing(Key,ThemeName) -> maps:get(Key,maps:get(spacing,get(ThemeName))).
 
