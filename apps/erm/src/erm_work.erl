@@ -6,7 +6,7 @@
 
 main() -> main(init:get_plain_arguments()).
 main(["--version"]) ->
-    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4~n",
+    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1~n",
               [erlang:system_info(otp_release)]);
 main(Args) ->
     case run(Args) of
@@ -99,6 +99,9 @@ help() ->
       "  abort ITEM      Stop queued or running automatic verification for this item\n"
       "  repair [ITEM] [--onto-main]\n"
       "  deps [--fetch]    Stage trusted main dependencies. Only --fetch can download.\n"
+      "  deps --warm [--profile eunit|compile] [--fetch]\n"
+      "    Compile prepared dependencies offline for one profile (default eunit).\n"
+      "    Add --fetch to refresh trusted main sources before compiling.\n"
       "  verify [ITEM] [--profile check|compile|eunit] [--module MOD[,MOD...]]\n"
       "    --module runs scoped EUnit only. It leaves acceptance and integration unchanged.\n"
       "  accept [ITEM] | queue [ITEM]\n"
@@ -140,7 +143,7 @@ spec(Cmd) ->
         <<"abandon">> -> {optional,[],["--reason"]};
         <<"rename">> -> {optional,[],["--title"]};
         <<"repair">> -> {optional,["--onto-main"],[]};
-        <<"deps">> -> {none,["--fetch"],[]};
+        <<"deps">> -> {none,["--fetch","--warm","--profile"],[]};
         <<"learned">> -> {optional,["--receipt"],[]};
         <<"deployed">> -> {optional,[],["--receipt"]};
         <<"review">> -> {optional,["--preview"],[]};
@@ -170,6 +173,8 @@ parse_command(Cmd,Rest) ->
             lists:foreach(fun(K) -> require(maps:is_key(list_to_binary(K),Opts),["Missing ",K]) end,Required),
             require(not (maps:is_key(<<"--scope">>,Opts) andalso maps:is_key(<<"--app">>,Opts)),
                     "Choose either --app or --scope"),
+            require(Cmd =/= <<"deps">> orelse not maps:is_key(<<"--profile">>,Opts)
+                    orelse maps:is_key(<<"--warm">>,Opts), "deps --profile requires --warm"),
             Profile = maps:get(<<"--profile">>,Opts,<<"eunit">>),
             require(Profile =:= <<"compile">> orelse Profile =:= <<"eunit">> orelse
                     ((lists:member(Cmd,[<<"verify">>,<<"watch">>,<<"worker">>])) andalso Profile =:= <<"check">>),"Invalid verification profile"),
@@ -185,7 +190,7 @@ options([<<"-",_/binary>>=Word|Rest],Allowed,Arg,Opts) ->
     require(lists:member(Name,Allowed) andalso not maps:is_key(Name,Opts),
             ["Unexpected or repeated option ",Name]),
     case lists:member(Name,[<<"--once">>,<<"--preview">>,<<"--fetch">>,<<"--json">>,<<"--export">>,<<"--onto-main">>,
-                            <<"--revise">>,<<"--diagnostics">>,<<"--history">>]) of
+                            <<"--revise">>,<<"--diagnostics">>,<<"--history">>,<<"--warm">>]) of
         true ->
             require(Inline =:= [],["Unexpected value for ",Name]),
             options(Rest,Allowed,Arg,Opts#{Name=>true});
@@ -239,7 +244,18 @@ dispatch(Cmd,Arg,Opts) ->
     case Cmd of
         <<"deps">> ->
             Repo = erm_work_git:git(Root,["rev-parse","--show-toplevel"]),
-            erm_work_deps:prepare(Repo,maps:get(<<"--fetch">>,Opts,false));
+            Fetch = maps:get(<<"--fetch">>,Opts,false),
+            case maps:is_key(<<"--warm">>,Opts) of
+                false -> erm_work_deps:prepare(Repo,Fetch);
+                true ->
+                    require(os:getenv("ERM_WORK_DEPS","") =:= "",
+                            "Unset ERM_WORK_DEPS before warming dependencies."),
+                    case Fetch of
+                        true -> erm_work_deps:prepare(Repo,true);
+                        false -> ok
+                    end,
+                    erm_work_build_cache:warm(Repo,maps:get(<<"--profile">>,Opts,<<"eunit">>))
+            end;
         <<"verify">> when is_map_key(<<"--module">>,Opts) ->
             erm_work_flow:verify_modules(WithStore,Arg,maps:get(<<"--module">>,Opts));
         C when C =:= <<"verify">>; C =:= <<"merge">> ->
@@ -370,6 +386,17 @@ render(#{<<"id">>:=Id,<<"state">>:=State,<<"scoped_verification">>:=Run}) ->
      case maps:find(<<"reason">>,Run) of {ok,Reason} -> ["\n",Reason]; error -> [] end,
      "\nDiagnostic only. Full verification and integration are unchanged."];
 render(#{<<"answer">>:=_,<<"text">>:=Text,<<"id">>:=Id}) -> [Id,"  ",Text];
+render(#{<<"profile">>:=Profile,<<"key">>:=Key,<<"main">>:=Main,
+         <<"beams">>:=Beams,<<"bytes">>:=Bytes,<<"elapsed_ms">>:=Elapsed,
+         <<"gzip_beams">>:=Gzip,<<"skipped_beams">>:=Skipped,<<"first_skipped">>:=First}) ->
+    ["ECAI dependency cache ready for ",Profile," in ",integer_to_binary(Elapsed)," ms.",
+     "\nMain  ",Main,"\nKey  ",Key,"\nArtifacts  ",integer_to_binary(Beams),
+     " BEAMs, ",integer_to_binary(Bytes)," bytes, ",integer_to_binary(Gzip)," gzip",
+     case Skipped of
+         0 -> [];
+         _ -> ["\nSkipped  ",integer_to_binary(Skipped)," BEAM(s). First skipped ",First,
+               ". Rebar will compile missing modules from source."]
+     end];
 render(#{<<"sources">>:=Path,<<"apps">>:=Apps,<<"digest">>:=Hash}) ->
     ["Offline resolution passed for ",integer_to_binary(map_size(Apps)),
      " dependencies.\nSources  ",Path,"\nSHA-256  ",Hash];

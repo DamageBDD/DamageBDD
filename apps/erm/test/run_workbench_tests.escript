@@ -16,7 +16,7 @@ main([]) ->
         Tests = Files("test/erm_work*_tests.erl") ++ Files("test/erm_codex*_tests.erl"),
         Ecai = [filename:join([filename:dirname(App),"ecai","src",M ++ ".erl"]) ||
                  M <- ["ecai_code_graph","ecai_semantic_merge","ecai_merge_forms",
-                       "ecai_merge_structured","ecai_merge_clauses"]],
+                       "ecai_merge_structured","ecai_merge_clauses","ecai_index_job_codec"]],
         Compile = fun(File) ->
             {ok, Module} = compile:noenv_file(File,[report,warnings_as_errors,{d,'TEST'},{outdir,Tmp}]),
             Module

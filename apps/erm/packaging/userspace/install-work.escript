@@ -82,6 +82,7 @@ install(LinkWanted) ->
         ok = file:change_mode(Stage,8#700),
         check(Stage,["work","--version"],<<"ERM Workbench (Erlang/OTP">>),
         check(Stage,["work","--help"],<<"deps [--fetch]">>),
+        check(Stage,["work","--help"],<<"deps --warm">>),
         check(Stage,["work","--help"],<<"watch">>),
         check(Stage,["work","--help"],<<"worker start">>),
         check(Stage,["work","--help"],<<"codex ITEM">>),
@@ -149,12 +150,12 @@ build(Tmp,Name,Source) ->
     end.
 
 names() ->
-    ["erm_work_local","erm_work","erm_work_deps","erm_work_flow","erm_work_git",
+    ["erm_work_local","erm_work","erm_work_deps","erm_work_build_cache","erm_work_flow","erm_work_git",
      "erm_work_inbox","erm_work_info","erm_work_legacy","erm_work_os","erm_work_store",
      "erm_work_trust","erm_work_verify","erm_work_semantic","erm_work_watch","erm_work_auto",
      "erm_work_worker","erm_work_service","erm_work_poller","erm_work_control","erm_work_sup",
      "erm_work_codex","erm_codex_port","erm_codex_session","erm_codex_store","erm_codex_sup",
-     "ecai_semantic_merge","ecai_merge_forms","ecai_merge_structured","ecai_merge_clauses"].
+     "ecai_index_job_codec","ecai_semantic_merge","ecai_merge_forms","ecai_merge_structured","ecai_merge_clauses"].
 
 %% A distribution copy carries the same readable sources as comment blocks.
 %% Only the unbundled script reads the source tree, relative to its own path.

@@ -214,8 +214,9 @@ verify_workbench(Ebin, Preloaded) ->
             lists:foreach(fun(M) ->
                 required(filename:join(Ebin, atom_to_list(M) ++ ".beam")),
                 lists:member(M, Preloaded) orelse error({work_module_missing_from_boot,M})
-            end, [erm_work_sup,erm_work_control,erm_work_service,erm_work_poller,erm_work_worker]),
-            %% The CLI and desktop both extract the same trusted merge modules.
+            end, [erm_work_sup,erm_work_control,erm_work_service,erm_work_poller,erm_work_worker,
+                  erm_work_build_cache]),
+            %% The CLI and desktop need the same ECAI codec and merge modules.
             %% Require a single implementation of each module on the boot path.
             Lib = filename:dirname(filename:dirname(Ebin)),
             lists:foreach(fun(M) ->
@@ -227,7 +228,8 @@ verify_workbench(Ebin, Preloaded) ->
                         end;
                     _ -> error({missing_or_ambiguous_merge_module, M})
                 end
-            end, [ecai_semantic_merge, ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured]);
+            end, [ecai_semantic_merge, ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured,
+                  ecai_index_job_codec]);
         false -> ok
     end.
 

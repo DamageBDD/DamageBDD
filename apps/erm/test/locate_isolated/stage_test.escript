@@ -42,8 +42,10 @@ test_stage(Source, Erm, Release) ->
     %% embedded mode must have the worker supervisor in its boot graph.
     {1, Incomplete} = Stage(),
     true = binary:match(Incomplete, <<"work_module_missing_from_boot">>) =/= nomatch,
-    Work = [erm_work_sup,erm_work_control,erm_work_service,erm_work_poller,erm_work_worker],
-    Merge = [ecai_semantic_merge,ecai_merge_forms,ecai_merge_clauses,ecai_merge_structured],
+    Work = [erm_work_sup,erm_work_control,erm_work_service,erm_work_poller,erm_work_worker,
+            erm_work_build_cache],
+    Merge = [ecai_semantic_merge,ecai_merge_forms,ecai_merge_clauses,ecai_merge_structured,
+             ecai_index_job_codec],
     lists:foreach(fun(M) ->
         put_file(Release,"lib/erm_pkg_graph-0.1.0/ebin/" ++ atom_to_list(M) ++ ".beam",<<>>)
     end,Merge),

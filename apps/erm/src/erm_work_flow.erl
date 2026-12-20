@@ -214,7 +214,10 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
                           #{<<"state">>=><<"verifying">>,<<"profile">>=>null,<<"auto_error">>=>null}),
     try
         erm_work_os:checkpoint(),
-        PassedCheck = erm_work_verify:run(Repo,Commit,Profile,Log),
+        PassedCheck = case maps:get(<<"integration">>,I,null) of
+            Commit -> erm_work_verify:run_clean(Repo,Commit,Profile,Log);
+            _ -> erm_work_verify:run(Repo,Commit,Profile,Log)
+        end,
         erm_work_os:checkpoint(),
         require(PassedCheck,"Verification failed")
     catch

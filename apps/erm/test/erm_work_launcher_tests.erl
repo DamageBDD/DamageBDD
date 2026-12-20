@@ -20,7 +20,8 @@ desktop_merge_modules() ->
         {ok, M, Original} = compile:noenv_file(filename:join(Source, Name), Options),
         {ok, M, Desktop} = compile:noenv_file(filename:join(Graph, Name), Options),
         ?assertEqual(beam_lib:md5(Original), beam_lib:md5(Desktop))
-    end, [ecai_semantic_merge, ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured]).
+    end, [ecai_semantic_merge, ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured,
+          ecai_index_job_codec]).
 
 local_install() ->
     Home = <<"/tmp/erm local ", (erm_work_os:key())/binary>>,
@@ -43,8 +44,10 @@ local_install() ->
         ?assertMatch(<<"ERM Workbench (Erlang/OTP ",_/binary>>,Version),
         ?assertNotEqual(nomatch, binary:match(Version, <<"semantic merge v1">>)),
         ?assertNotEqual(nomatch, binary:match(Version, <<"Codex bridge v1">>)),
+        ?assertNotEqual(nomatch, binary:match(Version, <<"ECAI build cache v1">>)),
         {0,Help} = erm_work_os:run(Exe,["work","--help"],Options),
         ?assertNotEqual(nomatch,binary:match(Help,<<"deps [--fetch]">>)),
+        ?assertNotEqual(nomatch,binary:match(Help,<<"deps --warm">>)),
         ?assertNotEqual(nomatch,binary:match(Help,<<"watch">>)),
         ?assertNotEqual(nomatch,binary:match(Help,<<"session">>)),
         ?assertNotEqual(nomatch,binary:match(Help,<<"codex ITEM">>)),

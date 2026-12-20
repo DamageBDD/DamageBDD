@@ -50,7 +50,7 @@ setup(Tmp, App) ->
               filelib:wildcard("src/erm_work_*.erl", App) ++
               ["../ecai/src/" ++ M ++ ".erl" ||
                   M <- ["ecai_semantic_merge", "ecai_merge_forms",
-                        "ecai_merge_structured", "ecai_merge_clauses"]],
+                        "ecai_merge_structured", "ecai_merge_clauses", "ecai_index_job_codec"]],
     lists:foreach(fun(Source) ->
         {ok, _} = compile:noenv_file(filename:join(App, Source),
             [report, warnings_as_errors, {outdir, Ebin}, {d, 'ERM_WORKBENCH_UI_ISOLATED'}])

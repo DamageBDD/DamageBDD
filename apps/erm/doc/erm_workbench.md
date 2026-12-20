@@ -558,9 +558,94 @@ a private build filesystem and `ERM_NATIVE_VOICE=0`. The optional native
 voice SDK targets need separate testing. Project-specific build hooks and
 native libraries still apply. A failed sandbox or build blocks integration.
 
+### Reuse compiled dependencies in Workbench
+
+Use `erm work --version` to check for `ECAI build cache v1`. Install the
+updated desktop release and restart its user service while idle for the
+automatic worker. The standalone CLI updates manual commands only.
+
+From a trusted checkout with prepared dependencies, run the first command
+for the normal EUnit worker. Run the second if you also use compile checks.
+
+```text
+erm work deps --warm
+erm work deps --warm --profile compile
+```
+
+If the source snapshot is missing, use `erm work deps --fetch --warm` once
+for EUnit. Every successful `deps` source refresh selects a new generation.
+Warm any other profiles against that generation without another fetch.
+Only the explicit fetch step has network access. Warming uses the committed
+local main config and lock, the selected source snapshot and an offline
+Bubblewrap build at `/build`. It runs `as test compile --deps_only` for EUnit
+or `compile --deps_only` for compile. Failed compilation leaves the selected
+generation's previous pack untouched.
+
+The ECAI canonical encoder and SHA-256 identify the profile, build settings,
+system tools, compiler, OTP headers, dependency bytes, Rebar inputs, project
+headers and application descriptors. A project source edit can reuse
+dependencies. Project BEAMs, Rebar graphs, native objects, links and test
+results are excluded. The writer skips checkouts with native directories,
+Makefiles, config scripts, selected build hooks or changed source trees.
+Rebar still runs the requested build and tests. It may recompile inputs.
+Final integration always uses the source snapshot alone.
+
+The local user owns the trust boundary. Private packs live beside `sources`
+in the selected generation under `$XDG_STATE_HOME/erm/rebar-inputs`
+(default `~/.local/state/erm/rebar-inputs`). The checksum detects damage.
+Keep that directory private and never import packs from other users.
+The verifier unpacks a validated pack into a private directory and mounts
+it read-only. It hashes the sources again as it copies them inside the job,
+then sets stable timestamps only on matching checkout inputs and BEAMs in
+the disposable build. A source mismatch during staging stops the build.
+
+Cache v1.1 accepts ordinary and gzip-compressed BEAMs. It checks each
+compressed stream and its expanded size, then stores the original bytes.
+Warm-up reports the compressed count. If a file is unsupported, the summary
+shows the skipped count and first affected path. Rebar compiles missing
+modules from the source snapshot. If no BEAMs qualify, the previous pack
+stays in place. Reinstall the CLI after applying the fix. Already prepared
+sources can be reused without another fetch.
+
+Look for `ECAI dependency cache` in the verification log. A hit reports the
+BEAM count, payload bytes and host restore time. A missing, incompatible
+or invalid pack falls back to normal source compilation. A changed lock
+or missing source snapshot still requires trusted dependency preparation.
+An explicit `ERM_WORK_DEPS` override bypasses reuse. Set
+`ERM_WORK_BUILD_CACHE=0` to disable reads in the CLI or the worker's service
+environment. Restart the service after changing its environment.
+
+### Tests and timing
+
 To run the focused tests from a trusted checkout, use the OTP commands below.
 
 ```text
 escript apps/erm/test/run_workbench_tests.escript
 escript apps/erm/test/workbench_ui/run.escript
+escript apps/erm/test/locate_isolated/stage_test.escript
 ```
+
+Run the offline benchmark on a trusted host with Git, OTP and Rebar3 on
+PATH. The optional last argument supplies the root of a local JSX 3.1.0
+source tree. Omit it to use the two generated Erlang dependencies alone.
+
+```text
+escript apps/erm/bench/work_build_cache.escript 5
+escript apps/erm/bench/work_build_cache.escript --mixed
+escript apps/erm/bench/work_build_cache.escript 5 /path/to/jsx-3.1.0
+```
+
+The `--mixed` run checks 75 compressed and 75 ordinary BEAMs per profile.
+The benchmark uses disposable trusted fixtures and a fixed build path,
+without Bubblewrap. It measures preparation separately, alternates the order
+of clean and restored runs and emits JSON in microseconds. It checks every
+dependency and project BEAM digest, counts rewrites and requires an edited
+candidate's failing EUnit assertion to be detected. The production worker
+retains its mandatory sandbox. Compare on your actual queue before using
+fixture timings to estimate savings.
+
+On a Linux verification host, run
+`escript apps/erm/bench/work_build_cache.escript --sandbox` for a separate
+offline integration check. It requires the actual system tools and network
+namespace isolation. It warms EUnit, verifies a clean run and a cache hit,
+then requires the intentionally broken candidate to fail on a hit.

@@ -1,7 +1,9 @@
 %% Verify the exact Git object under review. No candidate code runs on the host.
 -module(erm_work_verify).
--export([run/4, run_modules/4, module_names/1, main/1, ensure_ebins/1]).
+-export([run/4, run_clean/4, run_modules/4, module_names/1, main/1, ensure_ebins/1,
+         dependency_digest/1]).
 -ifdef(TEST).
+-export([stage_cached/4, sandbox/4]).
 -export([rebar_args/2, eunit_passed/1]).
 -export([diagnostic/3]).
 -export([ca_mount/1]).
@@ -15,14 +17,16 @@
 -define(WORKER, "erm_work_verify.beam").
 -define(CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt").
 
-%% Keep ordinary verification and integration on run/4. Only a manual
-%% diagnostic can supply a selector. The isolated worker checks it again.
+%% Final integration always builds from the source-only snapshot.
 run(Repo, Commit, Profile, LogPath) ->
-    run(Repo, Commit, Profile, LogPath, []).
+    run(Repo, Commit, Profile, LogPath, [], reuse).
+
+run_clean(Repo, Commit, Profile, LogPath) ->
+    run(Repo, Commit, Profile, LogPath, [], clean).
 
 run_modules(Repo, Commit, Csv, LogPath) ->
     _ = module_names(Csv),
-    run(Repo, Commit, <<"eunit">>, LogPath, [Csv]).
+    run(Repo, Commit, <<"eunit">>, LogPath, [Csv], reuse).
 
 %% This module also runs as a standalone BEAM inside Bubblewrap. Do not
 %% depend on the rest of the release or create atoms from user input here.
@@ -41,7 +45,7 @@ module_names(_) -> invalid_modules().
 invalid_modules() ->
     throw({work_error, <<"Expected 1-64 distinct Erlang module names, comma-separated without spaces">>}).
 
-run(Repo, Commit, Profile, LogPath, Filter) ->
+run(Repo, Commit, Profile, LogPath, Filter, Policy) ->
     require(is_binary(Commit) andalso
             re:run(Commit, <<"^(?:[0-9a-f]{40}|[0-9a-f]{64})\\z">>, [{capture, none}]) =:= match
             andalso lists:member(Profile, [<<"check">>, <<"compile">>, <<"eunit">>]),
@@ -56,7 +60,7 @@ run(Repo, Commit, Profile, LogPath, Filter) ->
                 end,
                 ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, Scope, "\n"]),
                 erm_work_os:checkpoint(),
-                Result = verify(Repo, Commit, Profile, Log, Filter),
+                Result = verify(Repo, Commit, Profile, Log, Filter, Policy),
                 erm_work_os:checkpoint(),
                 Result
             catch
@@ -78,7 +82,7 @@ unavailable(Log, Reason) ->
     ok = file:write(Log, ["\nVerification unavailable: ", Reason, "\n"]),
     throw({work_error, iolist_to_binary(Reason)}).
 
-verify(Repo, Commit, Profile, Log, Filter) ->
+verify(Repo, Commit, Profile, Log, Filter, Policy) ->
     Info = erm_work_git:git(Repo, ["rev-list", "--parents", "-1", Commit]),
     [First | Parents] = binary:split(Info, <<" ">>, [global]),
     require(First =:= Commit, "Expected an exact commit object"),
@@ -91,7 +95,7 @@ verify(Repo, Commit, Profile, Log, Filter) ->
         0 when Profile =:= <<"check">> ->
             ok = file:write(Log, "Structural check only. No compilation or tests.\n"),
             true;
-        0 -> build(Repo, Commit, Profile, Log, Filter);
+        0 -> build(Repo, Commit, Profile, Log, Filter, Policy);
         _ -> false
     end.
 
@@ -109,13 +113,12 @@ diagnostic(Log, Out, Offset) ->
         false -> ok
     end.
 
-build(Repo, Commit, Profile, Log, Filter) ->
+build(Repo, Commit, Profile, Log, Filter, Policy) ->
     Deps = erm_work_deps:lookup(Repo, Commit),
     erm_work_os:checkpoint(),
     case Deps of
         undefined -> ok;
         _ ->
-            ok = erm_work_deps:validate(Deps),
             ok = file:write(Log, ["Offline dependencies ", Deps, "\n"])
     end,
     lists:foreach(fun(Path) ->
@@ -134,7 +137,8 @@ build(Repo, Commit, Profile, Log, Filter) ->
         require(beam_lib:md5(Bytes) =:= {ok, {?MODULE, Expected}},
                 "Workbench verifier changed during startup. Restart with the current release."),
         ok = file:write_file(Beam, Bytes, [exclusive]),
-        Args = sandbox(Input, Beam, Deps),
+        Cache = cache(Repo, Commit, Profile, Deps, Temp, Policy, Log),
+        Args = sandbox(Input, Beam, Deps, Cache),
         case lists:member("SSL_CERT_FILE", Args) of
             true -> ok;
             false -> ok = file:write(Log, "No system CA bundle found for offline HTTP tests.\n")
@@ -147,6 +151,18 @@ build(Repo, Commit, Profile, Log, Filter) ->
     after
         file:del_dir_r(Temp)
     end.
+
+cache(Repo,Commit,Profile,Deps,Temp,Policy,Log) ->
+    Dest = filename:join(Temp,<<"cache">>),
+    Start = erlang:monotonic_time(millisecond),
+    Result = case Policy of
+        clean -> {miss,final_integration};
+        reuse -> erm_work_build_cache:prepare(Repo,Commit,Deps,Profile,Dest)
+    end,
+    Elapsed = erlang:monotonic_time(millisecond)-Start,
+    ok = file:write(Log,io_lib:format("ECAI dependency cache ~s ~p (~B ms)~n",
+                                     [Profile,Result,Elapsed])),
+    case Result of {hit,_,_} -> Dest; {miss,_} -> undefined end.
 
 %% git archive honours export-ignore and substitution. Materialise unfiltered
 %% blobs with a single cat-file port. Never follow a candidate link while writing.
@@ -204,6 +220,10 @@ local_link(Name, Link) ->
     Link =/= <<>> andalso filename:pathtype(Link) =:= relative andalso
         binary:match(Link, <<0>>) =:= nomatch andalso not lists:member(<<"..">>, Rest)
         andalso length(Up) < length(binary:split(Name, <<"/">>, [global])).
+
+sandbox(Input, Beam, Deps, undefined) -> sandbox(Input,Beam,Deps);
+sandbox(Input, Beam, Deps, Cache) ->
+    ["--ro-bind",Cache,"/dependency-cache" | sandbox(Input,Beam,Deps)].
 
 sandbox(Input, Beam, Deps) ->
     Binds = lists:append([["--ro-bind-try", "/usr/" ++ D, "/usr/" ++ D]
@@ -303,9 +323,11 @@ main(["build", Profile, Commit | Filter]) ->
     timer:apply_after(895000, erlang, halt, [124]),
     code:del_path("."),
     copy(<<"/input">>, <<"/build">>, true),
-    case filelib:is_dir("/dependencies") of
-        true -> stage_checkouts(<<"/dependencies">>, <<"/build/_checkouts">>);
-        false -> ok
+    case {filelib:is_dir("/dependencies"),filelib:is_dir("/dependency-cache")} of
+        {true,true} -> stage_cached(<<"/dependencies">>, <<"/build">>,
+                                    list_to_binary(Profile), <<"/dependency-cache">>);
+        {true,false} -> stage_checkouts(<<"/dependencies">>, <<"/build/_checkouts">>);
+        {false,false} -> ok
     end,
     %% Compile hooks query HEAD. Never bind the real object store or git config.
     ok = filelib:ensure_dir("/build/.git/objects/_"),
@@ -354,6 +376,73 @@ checked_group(Group, Root, Pid) ->
 stage_checkouts(Source, Dest) ->
     ok = copy(Source, Dest, false),
     ensure_ebins(Dest).
+
+%% Standalone worker. Recompute the existing Workbench tree identity over
+%% the exact bytes being staged, before making checkout ebin directories.
+%% No candidate code has run and no cache mount is writable.
+stage_cached(Source, Root, Profile, Cache) ->
+    Out = filename:join(Root, <<"_build">>),
+    {error,enoent} = file:read_link_info(Out),
+    Copies = filename:join(Root, <<"_checkouts">>),
+    {ok,Expected} = file:read_file(filename:join(Cache, <<"sources.sha256">>)),
+    Expected = hash_tree(Source,Copies),
+    ok = ensure_ebins(Copies),
+    Prefix = case Profile of
+        <<"compile">> -> <<"default/checkouts">>;
+        <<"eunit">> -> <<"test/checkouts">>
+    end,
+    Seed = filename:join(Cache,<<"checkouts">>),
+    Target = filename:join(Out,Prefix),
+    ok = copy(Seed,Target,false),
+    {ok,Apps} = file:list_dir(Seed),
+    lists:foreach(fun(App) ->
+        %% Only restamp compiler inputs for admitted checkouts. Untouched
+        %% native dependencies, generated files and project code stay fresh.
+        lists:foreach(fun(Sub) ->
+            P = filename:join([Copies,App,Sub]),
+            case filelib:is_dir(P) of true -> stamp(P,946684800); false -> ok end
+        end,["src","include"]),
+        stamp(filename:join(Target,App),946684802)
+    end,Apps).
+
+stamp(Dir,Seconds) ->
+    {ok,Names} = file:list_dir_all(Dir),
+    lists:foreach(fun(Name) ->
+        P = filename:join(Dir,Name),
+        case file:read_link_info(P) of
+            {ok,#file_info{type=directory}} -> stamp(P,Seconds);
+            {ok,#file_info{type=regular}} ->
+                ok = file:write_file_info(P,#file_info{mtime=Seconds},[{time,posix}])
+        end
+    end,Names).
+
+dependency_digest(Source) -> hash_tree(Source,undefined).
+
+hash_tree(Source,Dest) ->
+    case Dest of undefined -> ok; _ -> ok = file:make_dir(Dest) end,
+    {ok,Entries} = file:list_dir_all(Source),
+    Names = lists:sort([unicode:characters_to_binary(E) || E <- Entries]),
+    sha([begin
+        is_binary(N) andalso string:lowercase(N) =/= <<".git">> orelse
+            throw({work_error, <<"Invalid dependency path or Git metadata">>}),
+        P = filename:join(Source,N),
+        Q = case Dest of undefined -> undefined; _ -> filename:join(Dest,N) end,
+        Item = case file:read_link_info(P) of
+            {ok,#file_info{type=directory}} -> [0,hash_tree(P,Q)];
+            {ok,#file_info{type=regular,mode=M,size=S}} when S =< 128 bsl 20 ->
+                {ok,Data} = file:read_file(P),
+                Mode = case M band 8#111 of 0 -> 8#600; _ -> 8#700 end,
+                case Q of
+                    undefined -> ok;
+                    _ -> ok = file:write_file(Q,Data,[exclusive]), ok = file:change_mode(Q,Mode)
+                end,
+                [1,integer_to_binary(Mode),sha(Data)];
+            _ -> throw({work_error, <<"Invalid, linked or oversized dependency file">>})
+        end,
+        [N,0,Item]
+    end || N <- Names]).
+
+sha(Data) -> binary:encode_hex(crypto:hash(sha256,Data),lowercase).
 
 %% The cache strips ebin and compiled artifacts. Some pre-compile hooks
 %% (including aebytecode) run erlc -o ebin/ before Rebar creates it.

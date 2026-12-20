@@ -245,14 +245,16 @@ with_verifier(Fun) ->
     {erm_work_verify, Original, Path} = code:get_object_code(erm_work_verify),
     File = filename:join(os:getenv("HOME"), "erm_work_verify.erl"),
     ok = file:write_file(File, <<
-        "-module(erm_work_verify).\n-export([run/4]).\n"
-        "run(Repo, Commit, <<\"eunit\">>, Log) ->\n"
+        "-module(erm_work_verify).\n-export([run/4,run_clean/4]).\n"
+        "run_clean(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,clean).\n"
+        "run(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,reuse).\n"
+        "verify(Repo, Commit, <<\"eunit\">>, Log, Policy) ->\n"
         "    Repo = unicode:characters_to_binary(os:getenv(\"WB_TEST_DIR\")),\n"
         "    Commit = erm_work_git:oid(Repo, Commit),\n"
         "    ok = file:write_file(Log, Commit, [exclusive]),\n"
         "    case whereis(wb_slow_verifier) of\n"
         "        undefined -> true;\n"
-        "        Pid -> Pid ! {verifying, Commit}, pause(500)\n"
+        "        Pid -> Pid ! {verifying, Commit, Policy}, pause(500)\n"
         "    end.\n"
         "pause(0) -> error(abort_timeout);\n"
         "pause(N) -> erm_work_os:checkpoint(), timer:sleep(20), pause(N - 1).\n">>, [exclusive]),
@@ -299,7 +301,8 @@ merge(Pid, Repo, Id, Base, Widgets) ->
         true = register(wb_slow_verifier, self()),
         try
             Click(Button),
-            Commit = receive {verifying, Sha} -> Sha after 5000 -> error(verifier_not_started) end,
+            Policy = case Button of wb_verify -> reuse; wb_confirm -> clean end,
+            Commit = receive {verifying, Sha, Policy} -> Sha after 5000 -> error(verifier_not_started) end,
             ?assertEqual(true, Read(wb_abort, enable)),
             Click(wb_abort),
             Await(Expected),

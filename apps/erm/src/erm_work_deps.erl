@@ -2,10 +2,10 @@
 %% enables networking, in a seed with two committed files and no checkout.
 -module(erm_work_deps).
 -include_lib("kernel/include/file.hrl").
--export([prepare/2, lookup/2, validate/1, copy_sources/2]).
+-export([prepare/2, lookup/2, validate/1, copy_sources/2, inputs/2, fingerprint/1,
+         compile_sandbox/2, resolution_ok/2]).
 -ifdef(TEST).
--export([collect/4, sandbox/2, fingerprint/1, publish/4, selected/1, inputs/2, cache/2,
-         resolution_ok/2]).
+-export([collect/4, sandbox/2, publish/4, selected/1, cache/2]).
 -endif.
 
 -import(erm_work_os, [require/2, realpath/1]).
@@ -121,6 +121,7 @@ selected(Base) ->
     Dir = join(Base, Label),
     Sources = join(Dir, <<"sources">>),
     require(kind(Dir) =:= directory andalso kind(Sources) =:= directory andalso
+            realpath(Sources) =:= Sources andalso
             fingerprint(Sources) =:= Expected,
             [<<"Prepared dependencies changed.">>, ?HINT]),
     Sources.
@@ -159,6 +160,14 @@ resolution_ok(0, Output) ->
 resolution_ok(_, _) -> false.
 
 sandbox(Dir, Online) ->
+    sandbox(Dir, Online, "/seed", ["as", "test", "get-deps"]).
+
+%% Match the verification path embedded in dependency BEAM compile options.
+%% The only writable host bind is a disposable copy of trusted inputs.
+compile_sandbox(Dir, Args) ->
+    sandbox(Dir, false, "/build", Args).
+
+sandbox(Dir, Online, Mount, Args) ->
     Sys = lists:append([["--ro-bind-try", P, P] || P <- ["/usr/bin", "/usr/lib", "/usr/lib64",
                                                           "/usr/libexec", "/usr/include", "/usr/share"]]),
     Links = lists:append([["--symlink", "usr/" ++ N, "/" ++ N] || N <- ["bin", "lib", "lib64"]]),
@@ -168,13 +177,13 @@ sandbox(Dir, Online) ->
     end,
     ["--unshare-all", "--unshare-user", "--disable-userns", "--new-session", "--die-with-parent",
      "--cap-drop", "ALL", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-     "--dir", "/home/builder", "--bind", Dir, "/seed", "--chdir", "/seed"] ++
+     "--dir", "/home/builder", "--bind", Dir, Mount, "--chdir", Mount] ++
     Sys ++ Links ++ Network ++
     ["--setenv", "HOME", "/home/builder", "--setenv", "USER", "builder", "--setenv", "LANG", "C.UTF-8",
      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "GIT_TERMINAL_PROMPT", "0",
      "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "ERL_FLAGS", "+S 4:4",
      "--setenv", "ERM_NATIVE_VOICE", "0", "--setenv", "REBAR_COLOR", "none",
-     "--", "/usr/bin/rebar3", "as", "test", "get-deps"].
+     "--", "/usr/bin/rebar3" | Args].
 
 trust_files() ->
     Paths = [<<"/etc/hosts">>, <<"/etc/resolv.conf">>, <<"/etc/nsswitch.conf">>,
@@ -372,16 +381,4 @@ validate(Path) ->
     ok.
 
 fingerprint(Root) ->
-    erm_work_os:digest(tree(Root)).
-
-tree(Dir) ->
-    [begin
-        Path = join(Dir, N),
-        require(string:lowercase(N) =/= <<".git">>, <<"Offline dependencies must exclude Git metadata">>),
-        Hash = case kind(Path) of
-            directory -> [0, erm_work_os:digest(tree(Path))];
-            regular -> [1, integer_to_binary(mode(Path)), erm_work_os:digest(read(Path))];
-            _ -> throw({work_error, <<"Offline dependencies must exclude links and devices">>})
-        end,
-        [N, 0, Hash]
-    end || N <- names(Dir)].
+    erm_work_verify:dependency_digest(Root).
