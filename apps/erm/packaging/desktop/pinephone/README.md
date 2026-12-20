@@ -25,6 +25,7 @@ the phone.
 ```sh
 sudo pacman -U ./erm-pinephone-dm.pkg.tar.zst
 sudo erm-dm check
+sudo erm-dm enable --yes
 sudo erm-dm status
 ```
 
@@ -34,6 +35,22 @@ and sets `graphical.target`. It leaves the live display running. If preflight
 fails, fix the reported dependency or configuration, then run
 `sudo erm-dm enable`. Upgrades respect any subsequent manager change.
 Only reboot after status confirms ERM is selected and preflight passes.
+
+## Controls and boot artwork
+
+The enable command refreshes greetd's power-key inhibitor on upgrades.
+The greeter and session each grab the X11 power and volume key symbols
+on their own display. Tap power for screen off or wake. Hold for 800 ms
+to open the menu. Screen off does not lock or suspend the device.
+Use **Power & screen** on the desktop to change both actions, hold time
+or the 15-second screen timeout. Logout and shutdown require confirmation.
+
+The optional ERM splash uses extlinux, mkinitcpio and Plymouth. With
+Plymouth installed, run `sudo erm-phone-boot check` and then
+`sudo erm-phone-boot enable`. The first login fades from the boot artwork.
+Run `sudo erm-phone-boot restore` before uninstalling. See the
+[phone deployment guide](../../../../../packaging/pinephone/README.md)
+for supported layouts, hardware limitations and recovery.
 
 ## Check on the device
 

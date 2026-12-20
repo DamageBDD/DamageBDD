@@ -240,13 +240,15 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
     phone=$prefix/opt/erm-user/share/erm-desktop
     if [ -f "$phone/pinephone" ]; then
         # No remote display, PAM conversation or user code in this check.
-        for tool in /usr/lib/erm-greeter/bin/erm_greeter /usr/lib/erm-session/bin/erm_session \
+        for tool in /usr/bin/systemd-inhibit /usr/lib/erm-greeter/bin/erm_greeter /usr/lib/erm-session/bin/erm_session \
             /opt/erm-user/bin/erm-tty-owner /opt/erm-user/bin/phone-autostart /opt/erm-user/erm-phone; do
             [ -x "$prefix$tool" ] || fail "missing phone launcher $tool"
         done
         for unit in erm-session.target erm-pinephone.service erm-pinephone-home.service erm-pinephone-panel.service; do
             [ -s "$prefix/usr/lib/systemd/user/$unit" ] || fail "missing phone unit $unit"
         done
+        [ -s "$prefix/usr/lib/systemd/system/erm-phone-key-inhibit.service" ] ||
+            fail 'missing phone power-key inhibitor'
         for config in /etc/erm/greeter.config /etc/erm/session-host.config /etc/greetd/erm.toml; do
             [ ! -e "$prefix$config.pacnew" ] || fail "review pending $config.pacnew"
         done
@@ -254,7 +256,7 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
             fail 'expected the packaged ERM greetd command and non-root account'
         set -- "$prefix"/opt/erm-user/lib/erm-*/priv
         [ "$#" = 1 ] || fail 'ambiguous ERM release'
-        for binary in "$1/erm_greetd_auth" "$1/erm_tty_owner" "$1/bin/gtknode4"; do
+        for binary in "$1/erm_greetd_auth" "$1/erm_tty_owner" "$1/erm_phone_keys" "$1/bin/gtknode4"; do
             [ -x "$binary" ] || fail "missing native phone helper $binary"
             if [ "$offline" = no ]; then
                 links=$(LC_ALL=C runuser -u erm-greeter -- ldd "$binary") ||
@@ -263,11 +265,11 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
             fi
         done
         [ -s "$1/../ebin/erm_virtual_keyboard.beam" ] || fail 'missing ERM keyboard'
-        for module in erm_pinephone erm_launcher erm_panel erm_panel_metrics; do
+        for module in erm_pinephone erm_launcher erm_panel erm_panel_metrics erm_dpms erm_phone_power erm_phone_power_ui; do
             [ -s "$1/../ebin/$module.beam" ] || fail "missing phone desktop module $module"
         done
         (cd "$1" && sha256sum --check --quiet --strict "$phone/keyboard.sha256") ||
-            fail 'the prompt, GTKGS renderer and keyboard must match the installed release'
+            fail 'the prompt, GTKGS renderer, keyboard and phone controls must match the installed release'
         [ -s "$prefix/etc/pam.d/greetd" ] || [ -s "$prefix/usr/lib/pam.d/greetd" ] ||
             fail 'missing greetd PAM service'
         if [ "$offline" = no ]; then

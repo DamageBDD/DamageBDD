@@ -20,7 +20,10 @@ desktop() ->
         {"1", [_ | _]} ->
             case layout() of
                 {ok, [{window, phone_home, Options, _}], Actions} ->
-                    Shortcuts = [{label(A), fun() -> launch(A) end} || A <- Actions],
+                    ok = erm_phone_power:ensure_started(session),
+                    Shortcuts = [{label(A), fun() -> launch(A) end} || A <- Actions] ++
+                        [{"Power & screen", fun() -> erm_phone_power_ui:show(settings, session) end},
+                         {"Power menu", fun() -> erm_phone_power_ui:show(menu, session) end}],
                     erm_launcher:desktop(#{window => Options, css => css(), shortcuts => Shortcuts});
                 Error -> Error
             end;

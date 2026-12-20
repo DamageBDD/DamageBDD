@@ -96,6 +96,10 @@ handle_info(show_ui, S) ->
         end,
     case Result of
         ok ->
+            case erm_dm_config:pinephone() of
+                true -> erm_phone_power:ensure_started(greeter);
+                false -> ok
+            end,
             {noreply, S#state{phase = running}};
         _ ->
             case erlang:monotonic_time(millisecond) >= S#state.ui_deadline of

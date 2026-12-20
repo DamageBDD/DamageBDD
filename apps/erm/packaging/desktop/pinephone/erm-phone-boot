@@ -1,0 +1,236 @@
+#!/bin/bash -p
+# Opt-in U-Boot extlinux + mkinitcpio setup. Never update firmware or boot.scr.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin LC_ALL=C
+unset AWKPATH AWKLIBPATH
+die() { echo "erm-phone-boot: $*" >&2; exit 1; }
+case ${1:-} in
+    check|enable|restore) action=$1 ;;
+    *) die 'Usage: sudo erm-phone-boot check|enable|restore' ;;
+esac
+[[ $# == 1 && $EUID == 0 ]] || die 'Run as root with one action.'
+root=
+boot=$root/boot/extlinux
+state=$root/var/lib/erm-phone-boot
+active=$state/active
+theme=usr/share/plymouth/themes/erm-pinephone
+assets=("$theme/erm-pinephone.plymouth" "$theme/erm-pinephone.script" "$theme/logo.png")
+bmp=$root/usr/share/erm-pinephone/erm.bmp
+conf=$root/etc/mkinitcpio.conf
+ply=$root/etc/plymouth/plymouthd.conf
+drop=$root/etc/systemd/system/plymouth-quit.service.d
+# Write the boot menu last, after checking the new initramfs.
+files=("$conf" "$ply" "$drop/erm-phone.conf" "$boot/erm-pinephone.bmp" "$boot/extlinux.conf")
+[[ ! -L $state ]] || die 'Invalid state directory.'
+mkdir -p "$state"
+[[ $(stat -c %u:%a "$state") == "$EUID:700" ]] || die "Require a private directory at $state."
+exec 9>"$state/lock"
+flock -n 9 || die 'Boot setup is already running.'
+if [[ $action == restore && ! -e $active ]]; then
+    echo 'No ERM boot splash to restore.'
+    exit 0
+fi
+for dir in "$root/boot" "$boot" "$root/etc/plymouth" "$drop"; do
+    [[ ! -L $dir ]] || die "Refusing symlinked path $dir."
+done
+[[ -s $boot/extlinux.conf && -s $conf ]] ||
+    die 'Require /boot/extlinux/extlinux.conf and /etc/mkinitcpio.conf. Other boot layouts are unchanged.'
+for tool in mkinitcpio lsinitcpio systemctl; do
+    command -v "$tool" >/dev/null || die "Missing $tool."
+done
+if [[ $action != restore ]]; then
+    [[ -s $bmp && -x $root/usr/bin/plymouth && -s $root/usr/lib/initcpio/install/plymouth ]] ||
+        die 'Install Plymouth, its mkinitcpio hook and the ERM PinePhone theme first.'
+    for asset in "${assets[@]}"; do [[ -s $root/$asset ]] || die "Missing /$asset."; done
+fi
+
+snapshot() {
+    local dest=$1 file
+    mkdir "$dest"
+    for file in "${files[@]}"; do
+        [[ ! -L $file ]] || die "Refusing symlink $file."
+        [[ ! -e $file ]] || { [[ -f $file ]] && cp -p "$file" "$dest/" || die "Cannot back up $file."; }
+    done
+}
+replace() {
+    local src=$1 file=$2 tmp
+    if [[ ! -e $src ]]; then rm -f -- "$file" || return 1; return 0; fi
+    cmp -s "$src" "$file" && return 0
+    tmp=$(mktemp "$file.XXXXXXXX") || return 1
+    if ! cp -p "$src" "$tmp" || ! mv -fT "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
+}
+apply_config() {
+    local src=$1 file
+    for file in "${files[@]:0:4}"; do replace "$src/${file##*/}" "$file" || return 1; done
+    systemctl daemon-reload
+}
+
+tmp=$(mktemp -d "$state/work.XXXXXXXX")
+pending=no
+finish() {
+    local status=$?
+    if [[ $pending == yes ]]; then
+        echo 'Restoring the pre-change boot files.' >&2
+        local file failed=no
+        for file in "${files[@]}"; do
+            replace "$tmp/before/${file##*/}" "$file" || failed=yes
+        done
+        replace "$tmp/initrd" "$image" || failed=yes
+        systemctl daemon-reload || failed=yes
+        if [[ $failed == yes ]]; then
+            echo "Recovery needed. Keep $tmp and inspect before rebooting." >&2
+            exit 1
+        fi
+    fi
+    rm -rf "$tmp"
+    exit "$status"
+}
+trap finish EXIT
+trap 'exit 1' INT HUP TERM
+snapshot "$tmp/before"
+if [[ -d $active ]]; then
+    diff -qr "$active/after" "$tmp/before" || die 'Boot settings changed since enable. Review the saved originals before continuing.'
+    source_dir=$active/original
+else
+    source_dir=$tmp/before
+fi
+
+# Only a single unambiguous default entry is eligible. Never evaluate shell
+# substitutions in boot files. Keep the original kernel, paths and root args.
+mkdir "$tmp/next"
+awk -v meta="$tmp/path" '
+    { lines[NR] = $0; k=tolower($1); v=tolower($2) }
+    k=="include" || k=="config" || /\\[[:space:]]*$/ { bad=1 }
+    k=="label" { label=$2; if (++count==1) first=label; if (seen[label]++) bad=1 }
+    k=="default" { def=$2; defs++ }
+    k=="menu" && v=="default" { def=label; defs++ }
+    k=="menu" && v=="background" { if (bg++) bad=1; lines[NR]="MENU BACKGROUND erm-pinephone.bmp" }
+    k=="linux" || k=="kernel" { kernel[label]++ }
+    k=="initrd" { initrd[label]=$2; images[label]++ }
+    k=="append" {
+        row[label]=NR; apps[label]++
+        for (i=2;i<=NF && $i !~ /^#/;i++) {
+            if ($i ~ /^initrd=/) { initrd[label]=substr($i,8); images[label]++ }
+            if ($i=="quiet") quiet[label]=1
+            if ($i=="splash") splash[label]=1
+            if ($i=="nosplash" || $i ~ /^(rd\.)?plymouth.enable=0$/) blocked[label]=1
+        }
+    }
+    END {
+        if (!defs && count==1) def=first
+        if (bad || defs>1 || def=="" || kernel[def]!=1 || apps[def]!=1 || images[def]!=1 || blocked[def] ||
+            initrd[def] !~ /^(\.\.\/|\/|\/boot\/)[[:alnum:]_.+-]+[.]img$/) exit 1
+        path=initrd[def]; sub(/^.*\//,"",path); print path > meta
+        if (!bg) print "MENU BACKGROUND erm-pinephone.bmp"
+        for (i=1;i<=NR;i++) {
+            if (i==row[def]) {
+                args=(quiet[def] ? "" : " quiet") (splash[def] ? "" : " splash")
+                if (match(lines[i],/[[:space:]]+#/))
+                    lines[i]=substr(lines[i],1,RSTART-1) args substr(lines[i],RSTART)
+                else lines[i]=lines[i] args
+            }
+            print lines[i]
+        }
+    }
+' "$source_dir/extlinux.conf" > "$tmp/next/extlinux.conf" ||
+    die 'Expected one default extlinux Linux entry with APPEND and a single boot initramfs. Boot files unchanged.'
+image=$root/boot/$(<"$tmp/path")
+[[ -s $image && -f $image && ! -L $image ]] || die "Missing or unsafe initramfs $image."
+# Use the distribution preset so its kernel version and options are retained.
+presets=()
+for preset in "$root"/etc/mkinitcpio.d/*.preset; do
+    [[ -f $preset ]] || continue
+    if awk -F= -v img="/boot/${image##*/}" '
+        /^[ \t]*default_image=/ { sub(/[ \t]+#.*/,"",$2); gsub(/["\047 \t]/,"",$2); if ($2==img) found=1 }
+        END { exit !found }' "$preset"; then presets+=("$preset"); fi
+done
+[[ ${#presets[@]} == 1 ]] || die "Expected one mkinitcpio preset for $image."
+contains_theme() {
+    local asset
+    lsinitcpio "$1" > "$tmp/list" || return 1
+    for asset in "${assets[@]}"; do
+        grep -Fxq -e "$asset" -e "./$asset" -e "/$asset" "$tmp/list" || return 1
+    done
+}
+if [[ $action == restore ]]; then
+    next=$source_dir
+elif [[ -d $active ]]; then
+    contains_theme "$image" || die 'The active initramfs lacks the ERM theme. Check your mkinitcpio configuration.'
+    echo 'ERM boot splash already configured.'
+    exit 0
+else
+    next=$tmp/next
+    # Support literal HOOKS arrays only. Place Plymouth after device setup,
+    # before any encrypted volume prompt, leaving other hooks in order.
+    awk '
+        /^[ \t]*HOOKS[+]?=/ {
+            if (++n>1 || $0 !~ /^[ \t]*HOOKS=\([[:alnum:]_ \t.-]+\)[ \t]*(#.*)?$/) exit 1
+            if ($0 !~ /[( \t]plymouth[) \t]/) {
+                if (!match($0,/[( \t](udev|systemd)[) \t]/)) exit 1
+                end=RSTART+RLENGTH-2
+                $0=substr($0,1,end) " plymouth" substr($0,end+1)
+            }
+        }
+        {print}
+        END {if (n!=1) exit 1}
+    ' "$conf" > "$next/mkinitcpio.conf" || die 'Expected a single literal mkinitcpio HOOKS array with udev or systemd.'
+    old_theme=/dev/null
+    [[ ! -f $ply ]] || old_theme=$ply
+    awk '
+        /^[ \t]*\[/ {
+            daemon=($0 ~ /^[ \t]*\[Daemon\][ \t]*$/)
+            if (daemon) {
+                if (found++) exit 1
+                print; print "Theme=erm-pinephone\nShowDelay=0"; next
+            }
+        }
+        daemon && /^[ \t]*(Theme|ShowDelay)[ \t]*=/ {next}
+        {print}
+        END {if (!found) print "[Daemon]\nTheme=erm-pinephone\nShowDelay=0"}
+    ' "$old_theme" > "$next/plymouthd.conf" ||
+        die 'Ambiguous Plymouth configuration.'
+    cat > "$next/erm-phone.conf" <<'SERVICE'
+[Service]
+ExecStart=
+ExecStart=-/usr/bin/plymouth quit --retain-splash
+ExecStartPost=-/usr/bin/install -d -o erm-greeter -g erm-greeter -m 0700 /run/erm-phone-splash
+SERVICE
+    cp "$bmp" "$next/erm-pinephone.bmp"
+    for file in "${files[@]}"; do
+        dest="$next/${file##*/}"
+        if [[ -f $file ]]; then chmod --reference="$file" "$dest"; else chmod 0644 "$dest"; fi
+    done
+fi
+if [[ $action == check ]]; then echo "Ready to configure $boot/extlinux.conf and $image."; exit 0; fi
+
+mkdir -pm755 "$drop" "$root/etc/plymouth"
+# Restrict regeneration to the default initramfs. Do not rebuild the fallback
+# kernel or replace a working image until the staged one has passed inspection.
+staged=$tmp/${image##*/}
+preset=$tmp/${presets[0]##*/}
+cp "${presets[0]}" "$preset"
+printf '\nPRESETS=(default)\ndefault_image=%q\n' "$staged" >> "$preset"
+cp -p "$image" "$tmp/initrd"
+pending=yes
+apply_config "$next"
+mkinitcpio -p "$preset"
+[[ -s $staged && -f $staged && ! -L $staged ]] || die 'No initramfs produced.'
+if [[ $action == enable ]]; then
+    contains_theme "$staged" || die "Plymouth theme missing from $image."
+else
+    lsinitcpio "$staged" >/dev/null || die 'Invalid initramfs.'
+fi
+chmod --reference="$image" "$staged"
+replace "$staged" "$image"
+replace "$next/extlinux.conf" "$boot/extlinux.conf"
+if [[ $action == enable ]]; then
+    mkdir "$tmp/enabled"
+    cp -a "$tmp/before" "$tmp/enabled/original"
+    snapshot "$tmp/enabled/after"
+    mv -T "$tmp/enabled" "$active"
+else
+    mv -T "$active" "$tmp/restored"
+fi
+pending=no
+echo "ERM boot splash $action complete. The next boot uses this configuration."

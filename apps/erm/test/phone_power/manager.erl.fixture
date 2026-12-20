@@ -1,0 +1,113 @@
+%% Loaded only by run.sh, with the real manager and isolated OTP dependencies.
+-module(manager).
+-include_lib("kernel/include/file.hrl").
+-export([run/0]).
+-define(POWER, erm_phone_power).
+
+run() ->
+    process_flag(trap_exit, false),
+    true = register(owner, self()),
+    Config = #{short_press => screen_off, long_press => menu, timeout => 15, hold_ms => 800},
+    Path = filename:join([os:getenv("XDG_CONFIG_HOME"), "erm", "phone-power.json"]),
+    {Keys, Blank, Awake} = start(session, Config),
+    send(Keys, "down\nup\n"),
+    expect({action, blank}),
+    %% A waking press must never put the screen back to sleep.
+    send(Keys, "down\nup\n"),
+    expect({action, wake}),
+    %% Simulate the X wake notification arriving before the key.
+    ok = Blank(), ok = Awake(),
+    send(Keys, "down\ndown\nup\n"),
+    expect({action, wake}),
+
+    send(Keys, "down\ndown\n"),
+    quiet(300),
+    expect({action, {menu, session}}),
+    send(Keys, "down\nup\nup\nvolume-up\n"),
+    expect({action, {"pactl", ["set-sink-volume", "@DEFAULT_SINK@", "+5%"]}}),
+    send(Keys, "volume-down\n"),
+    expect({action, {"pactl", ["set-sink-volume", "@DEFAULT_SINK@", "-5%"]}}),
+    ok = ?POWER:action(logout),
+    expect({action, {"herbstclient", ["quit"]}}),
+
+    lists:foreach(fun(Bad) ->
+        {error, invalid_settings} = ?POWER:save(Bad)
+    end, [Config#{timeout := -1}, Config#{hold_ms := 0}, Config#{short_press := poweroff},
+          Config#{long_press := logout}, Config#{extra => true}, #{}]),
+    Config = ?POWER:settings(),
+    false = filelib:is_file(Path),
+    ok = ?POWER:save(Config#{timeout := 0}),
+    expect({timeout, 0}),
+    Custom = #{short_press => menu, long_press => ignore, timeout => 30, hold_ms => 500},
+    ok = ?POWER:save(Custom),
+    expect({timeout, 30}),
+    {ok, Info} = file:read_file_info(Path),
+    8#600 = Info#file_info.mode band 8#777,
+    stop(Keys),
+
+    {Again, _, _} = start(session, Custom),
+    send(Again, "down\nup\ndown\n"),
+    expect({action, {menu, session}}),
+    quiet(700),
+    send(Again, "up\n"),
+    quiet(100),
+    stop(Again),
+
+    {Login, _, _} = start(greeter, Config),
+    {error, forbidden} = ?POWER:save(Config),
+    {error, forbidden} = ?POWER:action(logout),
+    send(Login, "volume-up\nvolume-down\ndown\n"),
+    expect({action, {menu, greeter}}),
+    ok = application:set_env(erm, phase, authenticating),
+    {error, busy} = ?POWER:action(poweroff),
+    {error, busy} = ?POWER:action(reboot),
+    send(Login, "up\ndown\n"),
+    quiet(1000),
+    send(Login, "up\n"),
+    ok = application:set_env(erm, phase, idle),
+    ok = ?POWER:action(poweroff),
+    expect({action, {"systemctl", ["--no-ask-password", "--no-block", "poweroff"]}}),
+    ok = ?POWER:action(reboot),
+    expect({action, {"systemctl", ["--no-ask-password", "--no-block", "reboot"]}}),
+    quiet(100),
+    stop(Login),
+
+    ok = file:write_file(Path, json:encode(Custom#{timeout := -1})),
+    {Fallback, _, _} = start(session, Config),
+    %% Force a failed rename and check that the running timeout is restored.
+    ok = file:delete(Path),
+    ok = file:make_dir(Path),
+    {error, _} = ?POWER:save(Custom),
+    expect({timeout, 30}),
+    expect({timeout, 15}),
+    Config = ?POWER:settings(),
+    stop(Fallback),
+    io:format("Phone button timing, wake, settings, timeout rollback and greeter checks passed.~n").
+
+start(Role, Config = #{timeout := Timeout}) ->
+    {ok, Pid} = ?POWER:start_link(Role),
+    Config = ?POWER:settings(),
+    {links, Links} = process_info(Pid, links),
+    [Port] = [P || P <- Links, is_port(P)],
+    receive
+        {display, #{screensaver_timeout := Timeout, on_start := Blank, on_stop := Awake}} ->
+            {Port, Blank, Awake}
+    after 2000 -> error({missing_timeout, Timeout})
+    end.
+
+stop(Port) ->
+    ok = gen_server:stop(?POWER),
+    undefined = erlang:port_info(Port).
+
+send(Port, Lines) ->
+    true = port_command(Port, Lines).
+
+expect(Expected) ->
+    receive
+        Expected -> ok;
+        Other -> error({expected, Expected, got, Other})
+    after 2500 -> error({missing, Expected})
+    end.
+
+quiet(Ms) ->
+    receive Other -> error({unexpected, Other}) after Ms -> ok end.

@@ -1,0 +1,16 @@
+[Unit]
+Description=Give ERM control of the PinePhone power key while greetd owns the display
+After=systemd-logind.service
+PartOf=greetd.service
+StopWhenUnneeded=yes
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/systemd-inhibit --what=handle-power-key --mode=block --who=ERM "--why=ERM handles the PinePhone power key" /usr/bin/sleep infinity
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes

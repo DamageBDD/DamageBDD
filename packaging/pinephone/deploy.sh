@@ -5,19 +5,21 @@ umask 077
 die() { printf 'PinePhone deploy: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: packaging/pinephone/deploy.sh [--dry-run] [--no-reboot] [--archive FILE] [[user@]host]
+Usage: packaging/pinephone/deploy.sh [--dry-run] [--no-reboot] [--boot-splash] [--archive FILE] [[user@]host]
 Default: deploy the latest build to $PHONE (or pinephone), enable ERM DM, and reboot.
   --dry-run    Verify the local archive without contacting the phone.
   --no-reboot  Install and select ERM for the next boot, leaving the phone running.
+  --boot-splash  Configure the ERM boot screen on extlinux + mkinitcpio with Plymouth.
   --archive    Select a particular damage-pinephone-aarch64.tar with phone-tar.sha256.
 HELP
 }
 
-archive='' host='' reboot=yes dry_run=no
+archive='' host='' reboot=yes dry_run=no splash=no
 while (($#)); do
     case $1 in
         --dry-run) dry_run=yes ;;
         --no-reboot) reboot=no ;;
+        --boot-splash) splash=yes ;;
         --archive) [[ -n ${2:-} ]] || die 'Missing archive path.'; archive=$2; shift ;;
         -h|--help) usage; exit 0 ;;
         -*) die "Unknown option: $1" ;;
@@ -46,6 +48,7 @@ expected=$(<"$sidecar")
 digest=${expected%% *}
 [[ $digest =~ ^[0-9a-f]{64}$ && $expected == "$digest  $bundle" ]] || die "Invalid $sidecar"
 printf 'Archive: %s\nDestination: %s   Reboot: %s\n' "$archive" "$host" "$reboot"
+printf 'Configure boot splash: %s\n' "$splash"
 
 # Run the same checks in private staging directories on both machines. Stream
 # only fixed members to ordinary files, never unpack paths from the archive.
@@ -99,6 +102,10 @@ umask 077
 [[ $(uname -m) == aarch64 ]] || die 'Expected an AArch64 phone.'
 if [[ $2 == yes ]]; then command -v systemd-run >/dev/null || die 'Missing systemd-run.'; fi
 verify_bundle damage-pinephone-aarch64.tar "$1"
+if [[ $3 == yes ]]; then
+    command -v mkinitcpio >/dev/null || die 'Boot splash requires an existing mkinitcpio installation.'
+    command -v plymouth >/dev/null || sudo pacman -S --needed --noconfirm plymouth
+fi
 sudo pacman -U --noconfirm ./damage-pinephone-node.pkg.tar.zst ./erm-pinephone-dm.pkg.tar.zst
 sudo systemctl daemon-reload
 sudo systemctl enable damage.service
@@ -108,6 +115,10 @@ selection=$(sudo erm-dm status)
 printf '%s\n' "$selection"
 grep -Fxq 'ERM login selected for next boot: yes' <<< "$selection" ||
     die 'ERM boot selection was not confirmed. Leaving the phone running.'
+if [[ $3 == yes ]]; then
+    sudo erm-phone-boot check
+    sudo erm-phone-boot enable
+fi
 if [[ $2 == yes ]]; then
     # Allow SSH to report the result before the network goes down.
     sudo systemd-run --quiet --on-active=5s /usr/bin/systemctl reboot
@@ -121,4 +132,4 @@ dir=$(ssh "${opts[@]}" -n "$host" 'cd ~ && mktemp -d .damage-pinephone.XXXXXXXXX
 [[ $dir =~ ^\.damage-pinephone\.[a-zA-Z0-9]{10}$ ]] || die 'Unexpected remote staging directory.'
 stage=$dir
 scp "${opts[@]}" "$archive" install.sh "$host:$stage/"
-ssh "${opts[@]}" -t "$host" "cd ~/$stage && bash install.sh $digest $reboot"
+ssh "${opts[@]}" -t "$host" "cd ~/$stage && bash install.sh $digest $reboot $splash"

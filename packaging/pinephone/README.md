@@ -5,7 +5,7 @@ Target the PinePhone A64 with a 64-bit Arch Linux ARM or Manjaro ARM userland an
 | File | Install once for | Contents |
 | --- | --- | --- |
 | `damage-pinephone-node.pkg.tar.zst` | The device | Damage and ECAI in one headless VM, the service account definition, a phone profile and the owner setup tool |
-| `erm-pinephone-dm.pkg.tar.zst` | The device | Touchscreen login via greetd, native GTKGS desktop, battery panel and ERM for all graphical logins |
+| `erm-pinephone-dm.pkg.tar.zst` | The device | Touchscreen login via greetd, GTKGS desktop, battery panel, power controls and optional boot splash |
 | `erm-phone-aarch64.run` | Optional, per login | ERM Home for an existing Wayland or X11 desktop without switching display managers |
 | `pinephone.json`, `SHA256SUMS.pinephone` | Verification | Revision, release and component digests |
 
@@ -40,6 +40,37 @@ packaging/pinephone/deploy.sh --archive /path/to/damage-pinephone-aarch64.tar st
 `--dry-run` only verifies local files. A deployment copies the archive to a private temporary directory on the phone. It checks the archive and both package hashes, names, versions and AArch64 metadata on each host. Pacman installs both packages together with `--noconfirm`. The script enables `damage.service`, runs `erm-dm check` and `erm-dm enable --yes`, then requires positive confirmation from `sudo erm-dm status` before scheduling a reboot five seconds later. With `--no-reboot`, it makes the same installation and boot changes without scheduling a reboot.
 
 On a fresh phone, follow **First owner** below to provision the wallet. Until then the node service waits for `owner.config`. Deployments never initialize or replace the wallet. If a check fails after installation, inspect `sudo erm-dm status` before rebooting. Installed packages may already have changed. Use `sudo erm-dm restore --yes` to restore the previous boot selection.
+
+### Power button and screen timeout
+
+On the ERM desktop open **Power & screen** or hold the power button and tap **Power settings**. Changes take effect when you tap **Save settings**. Each login has its own `$XDG_CONFIG_HOME/erm/phone-power.json`, normally `~/.config/erm/phone-power.json`. The greeter uses the defaults independently. These controls run only in the managed ERM phone environment.
+
+| Control | Default | Choices |
+| --- | --- | --- |
+| Short press while awake | Turn screen off | Screen off, power menu, do nothing |
+| Long press while awake | Power menu | Screen off, power menu, do nothing |
+| Hold duration | 0.8 seconds | 0.5, 0.8, 1.2 or 1.5 seconds |
+| Idle screen timeout | 15 seconds | Never, 15 or 30 seconds, 1, 2, 5 or 10 minutes |
+
+Press the power key to wake a blanked display. That entire press is consumed. Screen off leaves your session unlocked and running. A driver without hardware DPMS can still blank through the X screen saver. Use **Power menu** on the desktop if the physical buttons are unavailable. Logout and shutdown require a second tap to confirm. The greeter has no logout or per-user settings and avoids opening the menu during authentication.
+
+Volume up and down adjust the signed-in user's default audio output in 5% steps through `wpctl` or, when absent, `pactl`. Install the matching audio client and run its audio service. Only ERM's greetd override requests the power-key inhibitor. No global logind configuration changes are required. After a manual upgrade, run `sudo erm-dm check && sudo erm-dm enable --yes` to refresh that override before rebooting. The SSH deploy script does this automatically.
+
+### ERM boot screen
+
+For a supported extlinux phone, save your work, keep a recovery login or bootable microSD available and run the following on the build host.
+
+```sh
+packaging/pinephone/deploy.sh --boot-splash steven@pinephone
+```
+
+This optional switch installs Plymouth if missing, checks the layout and enables the splash before scheduling the reboot. Add `--no-reboot` to inspect the result first. An error stops the scheduled reboot. Normal deployments leave boot files alone, including an already enabled splash.
+
+For manual setup on the phone with Plymouth installed, run `sudo erm-phone-boot check` then `sudo erm-phone-boot enable`. The helper expects `/boot/extlinux/extlinux.conf`, one identifiable default Linux entry, a matching mkinitcpio default image preset and a literal HOOKS array. It stages and inspects a fresh default initramfs, preserves fallback entries and saves the original configuration under `/var/lib/erm-phone-boot/active/original`. It does not flash the bootloader or edit `boot.scr`.
+
+The 720×1440 U-Boot background, Plymouth and greeter share the same ERM artwork. The first greeter requests framebuffer preservation and fades in the chooser over 240 ms. Actual continuity depends on bootloader video and BMP support, kernel mode setting and the Xorg driver. A loader that skips drawing the menu may first show ERM in Plymouth. The login screen still works without a splash.
+
+Run `sudo erm-phone-boot restore` to revert the splash separately from `sudo erm-dm restore --yes`. Restore before removing Plymouth or ERM. If a tracked file has changed, the helper stops so you can reconcile it with the saved copy. Keep your working boot media until you have checked a full cold boot.
 
 ## Install on the phone manually
 
@@ -258,9 +289,17 @@ Run the cache tests on a Linux development host as a regular user. They simulate
 bash packaging/pinephone/test-cache.sh
 bash packaging/pinephone/test-cached-runner.sh
 bash packaging/pinephone/test-deploy.sh
+bash apps/erm/test/phone_power/run.sh
+bash apps/erm/test/phone_power_ui/run.sh
+bash apps/erm/test/phone_boot_splash/run.sh
+bash apps/erm/test/phone_dm_boot/run.sh
+# Requires xvfb-run, libXtst, X11 and XCB DPMS and screen saver headers.
+bash apps/erm/test/phone_keys/run.sh --with-dpms
 ```
 
 ### Device acceptance
+
+Cold boot from the phone, verify the splash and sign in. Check `systemctl is-active erm-phone-key-inhibit.service` and `systemd-inhibit --list` for the ERM power-key handler. Wait 15 seconds with the screen untouched, then wake it with one press. Tap to blank, wake, hold for the menu, release and cancel. Check volume in both directions. Save a different timeout, sign out and check both the independent login default and persistence at the next sign-in. A physical panel and bootloader are required to check backlight and display handoff.
 
 For ERM DM, check touchscreen authentication, the searchable desktop and
 the panel after login. Plug and unplug the charger and check the displayed

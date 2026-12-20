@@ -5,6 +5,8 @@
 
 -include_lib("kernel/include/logger.hrl").
 
+-define(PHONE_LOGO, "/usr/share/plymouth/themes/erm-pinephone/logo.png").
+
 -export([start_link/0, show/0, status/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
@@ -65,7 +67,13 @@ handle_info({gtkgs, dm_cancel, click, _, _}, S = #{phase := Phase})
     {noreply, update(S, S1)};
 handle_info({gtkgs, Id, click, _, _}, S = #{phase := idle, advanced := true})
   when Id =:= dm_reboot; Id =:= dm_power ->
-    {noreply, update(S, power(Id, S))};
+    case erm_dm_config:pinephone() of
+        true ->
+            Action = case Id of dm_reboot -> reboot; dm_power -> poweroff end,
+            _ = erm_phone_power_ui:show({confirm, Action}, greeter),
+            {noreply, S};
+        false -> {noreply, update(S, power(Id, S))}
+    end;
 handle_info({gtkgs, dm_window, hidden, _, _}, S) ->
     _ = safe(fun() -> gtkgs:config(dm_window, [{map, true}]) end),
     {noreply, S};
@@ -79,8 +87,10 @@ build(S) ->
         {{ok, Users}, {ok, Sessions}} ->
             S1 = restore_auth(erm_dm_auth:status(), S#{users => Users, sessions => Sessions}),
             _ = safe(fun() -> gtkgs:set_stylesheet(erm_dm, stylesheet()) end),
-            case safe(fun() -> gtkgs:create_tree(gtkgs:server(), tree(S1)) end) of
+            Arrival = phone_arrival(S1),
+            case safe(fun() -> gtkgs:create_tree(gtkgs:server(), tree(S1, Arrival)) end) of
                 {ok, [W]} ->
+                    reveal_chooser(Arrival),
                     ok = gtkgs:config(dm_window, [{map, true}]),
                     S1#{window => W};
                 Error ->
@@ -102,11 +112,43 @@ restore_auth(#{user := User, session := Session, phase := Phase, last_error := E
         _ -> authentication(Phase, Selected)
     end.
 
-tree(S = #{users := Users, sessions := Sessions}) ->
+%% The phone launcher sets GDK_SCALE=2. Use Plymouth's 256x300 asset at
+%% physical size. Only the account chooser fades over this opaque backdrop.
+phone_arrival(#{phase := idle}) ->
+    erm_dm_config:pinephone() andalso filelib:is_regular(?PHONE_LOGO) andalso
+        safe(fun() ->
+            gtkgs:set_stylesheet(erm_dm_boot,
+                <<".erm-dm.dm-phone .dm-boot { background-color: #f1f5f1;"
+                  " background-image: url(\"file://" ?PHONE_LOGO "\");"
+                  " background-size: 128px 150px; background-position: center;"
+                  " background-repeat: no-repeat; }"
+                  ".erm-dm.dm-phone .dm-cover { background-color: #f1f5f1; }">>)
+        end) =:= ok;
+phone_arrival(_) -> false.
+
+chooser(true, {scrolled, dm_view, Props, Children}) ->
+    {frame, dm_boot, [{class, 'dm-boot'}, {expand, true}], [
+        {motion, dm_arrival, [{expand, true}], [
+            {scrolled, dm_view, [{class, 'dm-cover'} | Props], Children}
+        ]}
+    ]};
+chooser(false, View) -> View.
+
+reveal_chooser(true) ->
+    %% Queue before mapping. One native sequence leaves the chooser fully
+    %% visible on unsupported backends and when reduced motion is enabled.
+    _ = safe(fun() ->
+        gtkgs_motion:sequence(dm_arrival, [#{duration => 0, to => #{opacity => 0.0}},
+                                           #{duration => 240, to => #{opacity => 1.0}}])
+    end),
+    ok;
+reveal_chooser(false) -> ok.
+
+tree(S = #{users := Users, sessions := Sessions}, Arrival) ->
     P = properties(S),
     {Width, Height, Margin, Spacing, RowHeight, OptionsAlign, Class} =
         case erm_dm_config:pinephone() of
-            true -> {360, 640, 10, 12, 54, fill, "erm-dm dm-phone"};
+            true -> {360, 720, 10, 12, 54, fill, "erm-dm dm-phone"};
             false -> {422, 325 + 43 * min(3, max(1, length(Users))),
                       18, 16, 43, start, 'erm-dm'}
         end,
@@ -117,7 +159,7 @@ tree(S = #{users := Users, sessions := Sessions}) ->
     [{window, dm_window, [{title, "ERM Sign In"}, {class, Class}, {map, false},
                           {width, Width}, {height, Height},
                           {min_width, 265}, {min_height, 200}], [
-        {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never}], [
+        chooser(Arrival, {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never}], [
             {frame, dm_root, [{orient, vertical}, {spacing, Spacing}, {margin, Margin},
                               {class, 'dm-card'}, {vexpand, true}, {valign, center}], [
                 {frame, dm_header, [{orient, vertical}, {spacing, 3}], [
@@ -151,7 +193,7 @@ tree(S = #{users := Users, sessions := Sessions}) ->
                     ]}
                 ]}
             ]}
-        ]}
+        ]})
     ]}].
 
 listbox(Name, Items, Selected, MaxRows, RowHeight, Props) ->

@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=ERM PinePhone
+Description=ERM phone boot and login
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/erm-pinephone
+ScriptFile=/usr/share/plymouth/themes/erm-pinephone/erm-pinephone.script

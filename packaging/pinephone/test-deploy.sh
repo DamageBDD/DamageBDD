@@ -54,9 +54,11 @@ case $cmd in
     uname) echo "${ARCH:-aarch64}" ;;
     sudo) exec "${0%/*}/${1##*/}" "${@:2}" ;;
     pacman)
+        if [[ $* == '-S --needed --noconfirm plymouth' ]]; then exit 0; fi
         [[ $* == *damage-pinephone-node.pkg.tar.zst* && $* == *erm-pinephone-dm.pkg.tar.zst* ]]
         tar -xOf erm-pinephone-dm.pkg.tar.zst .PKGINFO | grep -Fxq "pkgver = 1.0.0.g${EXPECTED:-bbbbbbbbbbbb}-1"
         [[ ${FAULT:-} != pacman ]] ;;
+    erm-phone-boot) [[ ${FAULT:-} != "boot-$1" ]] ;;
     erm-dm)
         [[ ${FAULT:-} != "$1" ]] || exit 1
         if [[ $1 == status ]]; then echo "ERM login selected for next boot: ${SELECTED:-yes}"; fi ;;
@@ -65,7 +67,7 @@ case $cmd in
 esac
 MOCK
 chmod 700 "$w/bin/mock"
-for tool in ssh scp uname sudo pacman erm-dm systemctl systemd-run; do ln -s mock "$w/bin/$tool"; done
+for tool in ssh scp uname sudo pacman erm-dm erm-phone-boot systemctl systemd-run mkinitcpio; do ln -s mock "$w/bin/$tool"; done
 for tool in bash cat cp dirname grep mktemp realpath rm sed sha256sum tar zstd; do
     ln -s "$(command -v "$tool")" "$w/bin/$tool"
 done
@@ -93,6 +95,16 @@ grep -q '^ssh .* -t steven@pinephone ' "$TRACE"
 grep -q '^systemctl enable damage.service' "$TRACE"
 grep -q '^erm-dm enable --yes' "$TRACE"
 grep -q '^systemd-run .*reboot' "$TRACE"
+if grep -q '^erm-phone-boot ' "$TRACE"; then exit 1; fi
+attempt ok --boot-splash steven@pinephone
+grep -q '^pacman -S --needed --noconfirm plymouth' "$TRACE"
+grep -q '^erm-phone-boot check' "$TRACE"
+grep -q '^erm-phone-boot enable' "$TRACE"
+grep -q '^systemd-run .*reboot' "$TRACE"
+FAULT=boot-check attempt failed --boot-splash
+if grep -q '^erm-phone-boot enable' "$TRACE"; then exit 1; fi
+FAULT=boot-enable attempt failed --boot-splash
+echo 'ok - splash is optional and any setup failure blocks reboot'
 EXPECTED=aaaaaaaaaaaa attempt ok --no-reboot --archive "$old/$archive"
 grep -q '^pacman ' "$TRACE"
 if grep -q '^systemd-run ' "$TRACE"; then exit 1; fi

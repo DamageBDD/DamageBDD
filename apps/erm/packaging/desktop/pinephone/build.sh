@@ -52,13 +52,17 @@ erlc -o "$ebin" "$erm/src/gtknode4_backend.erl"
 erlc -pa "$ebin" -I "$erm/src" -o "$ebin" \
     "$erm/src/"{erm_desktop,erm_display,erm_dm*,erm_log,erm_askpass,erm_virtual_keyboard,gtkgs,gtkgs_motion,gtknode4,gtknode4_port,gtknode4_sup}.erl \
     "$erm/src/"{erm_panel*,erm_launcher,erm_gtk_session,erm_theme,erm_appmenu,erm_menu*,erm_window_layout}.erl \
+    "$erm/src/"{erm_dpms,erm_phone_power,erm_phone_power_ui}.erl \
     "$erm/../../packaging/pinephone/ui/erm_pinephone.erl"
 install -Dm644 "$erm/priv/menu.css" "$priv/menu.css"
 install -Dm644 "$erm/../../packaging/pinephone/ui/pinephone.layout.config" "$priv/layouts/pinephone.layout.config"
 cp -R "$erm/c_src" "$work/c_src"
+cc -std=c11 -O2 -Wall -Wextra "$work/c_src/erm_phone_keys.c" -o "$priv/erm_phone_keys" \
+    $(pkg-config --cflags --libs x11)
 make -B -C "$work/c_src" -f Makefile.dm TARGET="$priv/erm_greetd_auth" TTY_TARGET="$priv/erm_tty_owner"
 make -B -C "$work/c_src/gtknode4" SHUMATE_LIBS= SHUMATE_CFLAGS= PRIV_BIN="$priv/bin" all
-(cd "$priv" && sha256sum erm_greetd_auth bin/gtknode4 ../ebin/erm_virtual_keyboard.beam) \
+(cd "$priv" && sha256sum erm_greetd_auth bin/gtknode4 ../ebin/erm_virtual_keyboard.beam \
+    erm_phone_keys ../ebin/erm_phone_power{,_ui}.beam) \
     > "$share/keyboard.sha256"
 install -m755 "$priv/erm_tty_owner" bin/erm-tty-owner
 install -m755 "$kit/../erm-desktop" "$kit/../erm-login-manager" "$kit/phone-autostart" bin/
@@ -68,6 +72,7 @@ erl -boot no_dot_erlang -noshell -eval '
     lists:foreach(fun(M) ->
         {ok,{M,_}} = beam_lib:chunks(filename:join(Ebin,atom_to_list(M) ++ ".beam"),[exports])
     end,[erm_pinephone,erm_cli,erm_cli_server,erm_cli_apps,erm_virtual_keyboard,erm_dm_ui,
+         erm_dpms,erm_phone_power,erm_phone_power_ui,
          erm_launcher,erm_gtk_session,erm_theme,erm_appmenu,erm_menu,erm_menu_exec,
          erm_menu_model,erm_menu_session,erm_menu_view,erm_menu_x11,erm_panel,erm_panel_sup,
          erm_panel_view,erm_panel_metrics,erm_panel_x11,erm_panel_x11_wire]),
@@ -79,7 +84,10 @@ erl -boot no_dot_erlang -noshell -eval '
 touch "$share/pinephone"
 install -m644 "$kit/../../greetd/config.toml" "$share/greetd.toml"
 # One VT only. The optional desktop switch service is deliberately absent.
-sed '/^Wants=erm-greetd-switch.service$/d' "$kit/../greetd-erm.conf" > "$share/greetd-erm.conf"
+install -m644 "$kit/greetd-erm.conf" "$share/greetd-erm.conf"
+install -Dm644 -t "$pkg/usr/lib/systemd/system" "$kit/system/erm-phone-key-inhibit.service"
+install -Dm755 "$kit/erm-phone-boot" "$pkg/usr/bin/erm-phone-boot"
+bash "$kit/splash/build.sh" "$pkg"
 install -Dm755 bin/erm-login-manager "$pkg/usr/bin/erm-dm"
 for role in greeter session; do
     install -Dm755 "$kit/../erm_$role" "$pkg/usr/lib/erm-$role/bin/erm_$role"

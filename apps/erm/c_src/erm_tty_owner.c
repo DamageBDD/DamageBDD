@@ -180,8 +180,14 @@ static pid_t start_xorg(const char *exe, const struct request *r, int *output) {
         (void)unsetenv("ERM_DM_DESKTOP_HOME");
         snprintf(display, sizeof(display), ":%u", r->display);
         snprintf(vt, sizeof(vt), "vt%u", r->vt);
-        execl(exe, exe, display, "-auth", r->authority, "-nolisten", "tcp", "-keeptty", "-novtswitch", vt,
-              (char *)NULL);
+        const char *handoff = getenv("ERM_PHONE_HANDOFF");
+        if (handoff && !strcmp(handoff, "1") && r->vt == 1) {
+            execl(exe, exe, display, "-auth", r->authority, "-nolisten", "tcp", "-keeptty",
+                  "-novtswitch", "-background", "none", vt, (char *)NULL);
+        } else {
+            execl(exe, exe, display, "-auth", r->authority, "-nolisten", "tcp", "-keeptty",
+                  "-novtswitch", vt, (char *)NULL);
+        }
         _exit(127);
     }
     close(pipes[1]);

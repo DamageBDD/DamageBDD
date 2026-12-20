@@ -11,10 +11,13 @@ post_install() {
 }
 
 post_upgrade() {
-    echo 'ERM updated. Boot selection retained. Run sudo erm-dm check before rebooting.'
+    echo 'ERM updated. Boot selection retained. To use the ERM phone keys, run sudo erm-dm check and sudo erm-dm enable before rebooting.'
 }
 
 pre_remove() {
+    if [ -d /var/lib/erm-phone-boot/active ]; then
+        /usr/bin/erm-phone-boot restore || return 1
+    fi
     if /usr/bin/erm-dm status | grep -q '^ERM login selected for next boot: yes$'; then
         /usr/bin/erm-dm restore --yes
     fi

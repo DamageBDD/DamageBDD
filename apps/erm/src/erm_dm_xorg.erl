@@ -87,10 +87,21 @@ launcher_args(broker, Display, XA) ->
 launcher_args(direct, Display, XA) ->
     [Display, "-auth", XA, "-nolisten", "tcp", "-keeptty", "-novtswitch", "vt" ++ vt_number()].
 
+authority_suffix("erm-greeter-x11-") ->
+    case {erm_dm_config:pinephone(), os:getenv("ERM_PHONE_X11_ID")} of
+        {true, Id} when length(Id) =:= 8 ->
+            case re:run(Id, "^[a-zA-Z0-9]{8}$", [{capture, none}]) of
+                match -> Id;
+                nomatch -> hex(crypto:strong_rand_bytes(12))
+            end;
+        _ -> hex(crypto:strong_rand_bytes(12))
+    end;
+authority_suffix(_) -> hex(crypto:strong_rand_bytes(12)).
+
 private_authority(Prefix) ->
     case runtime_dir() of
         {ok, Runtime} ->
-            Dir = filename:join(Runtime, Prefix ++ hex(crypto:strong_rand_bytes(12))),
+            Dir = filename:join(Runtime, Prefix ++ authority_suffix(Prefix)),
             case file:make_dir(Dir) of
                 ok ->
                     case file:change_mode(Dir, 8#700) of

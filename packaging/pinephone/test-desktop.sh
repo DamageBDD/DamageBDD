@@ -39,6 +39,16 @@ cat > "$tmp/erm_cli_apps.erl" <<'ERL'
 -export([open/1]).
 open(Name) -> phone_test_owner ! {opened, Name}, ok.
 ERL
+cat > "$tmp/erm_phone_power.erl" <<'ERL'
+-module(erm_phone_power).
+-export([ensure_started/1]).
+ensure_started(session) -> phone_test_owner ! controls, ok.
+ERL
+cat > "$tmp/erm_phone_power_ui.erl" <<'ERL'
+-module(erm_phone_power_ui).
+-export([show/2]).
+show(Page, session) -> phone_test_owner ! {power, Page}, ok.
+ERL
 cat > "$tmp/phone_test_sup.erl" <<'ERL'
 -module(phone_test_sup).
 -export([init/1]).
@@ -74,6 +84,12 @@ erl +S 2:2 -boot no_dot_erlang -noshell -pa "$ebin" -eval '
         Buttons = gtkgs:read(Get(launcher_list),children),
         Apps = [gtkgs:read(B,label) || B <- Buttons],
         true = lists:member(<<"ECAI Chat">>,Apps),
+        receive controls -> ok after 1000 -> error(no_phone_controls) end,
+        lists:foreach(fun({Label, Page}) ->
+            [Button] = [B || B <- Buttons,gtkgs:read(B,label) =:= Label],
+            ok = gtkgs:inject(Button,clicked,#{}),
+            receive {power,Page} -> ok after 1000 -> error({page_not_launched, Page}) end
+        end, [{<<"Power & screen">>,settings}, {<<"Power menu">>,menu}]),
         [Dashboard] = [B || B <- Buttons,gtkgs:read(B,label) =:= <<"DamageBDD dashboard">>],
         ok = gtkgs:inject(Dashboard,clicked,#{}),
         receive {opened,"dashboard"} -> ok after 1000 -> error(dashboard_not_launched) end,

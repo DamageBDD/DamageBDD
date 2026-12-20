@@ -24,6 +24,7 @@ lifecycle_test_() ->
         {"a helper exit without a protocol status permits another sign-in", fun ui_retry_interrupted/0},
         {"cancellation waits for native acknowledgement before allowing retry", fun auth_cancel/0},
         {"a second VT starts a distinct greeter while the first Xorg remains alive", fun companion_display/0},
+        {"phone Xorg uses the authority path reserved for native display control", fun phone_display/0},
         {"Xauthority rejects a shared or symlinked runtime directory", fun invalid_runtime/0},
         {"operation timeouts use a total deadline", fun total_timeout/0},
         {"a stalled signal helper cannot recursively spawn more helpers", fun signal_timeout/0},
@@ -352,6 +353,22 @@ with_greeter(Mode, Fun) ->
             Fun(UI)
         after
             stop(UI), stop(Auth), stop(Catalog)
+        end
+    end).
+
+phone_display() ->
+    with_case("ready", fun() ->
+        os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),
+        os:putenv("ERM_PHONE_X11_ID", "7Ce9mEH5"),
+        try
+            {ok, G} = erm_dm_xorg:start_greeter_display(),
+            try
+                XA = filename:join([os:getenv("XDG_RUNTIME_DIR"), "erm-greeter-x11-7Ce9mEH5", "Xauthority"]),
+                ?assertEqual(list_to_binary(XA), maps:get(xauthority, G))
+            after stop_display(G) end
+        after
+            os:unsetenv("ERM_PHONE_X11_ID"),
+            os:unsetenv("ERM_LAYOUT_PROFILE")
         end
     end).
 

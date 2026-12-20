@@ -1,0 +1,85 @@
+# Match the bootloader canvas and center the same PNG as the greeter.
+Window.SetBackgroundTopColor(241/255, 245/255, 241/255);
+Window.SetBackgroundBottomColor(241/255, 245/255, 241/255);
+logo = Image("logo.png");
+brand = Sprite();
+prompt = Sprite();
+entry = Sprite();
+notice = Sprite();
+
+fun line(sprite, text, y)
+{
+    if (!text) {
+        sprite.SetOpacity(0);
+        return;
+    }
+    label = Image.Text(text, 24/255, 51/255, 46/255, 1, "Sans 17", "center");
+    width = Math.Min(label.GetWidth(), global.w - 32);
+    if (width < label.GetWidth())
+        label = label.Scale(width, Math.Max(1, label.GetHeight()*width/label.GetWidth()));
+    sprite.SetImage(label);
+    sprite.SetPosition((global.w - width)/2, y - label.GetHeight()/2, 2);
+    sprite.SetOpacity(1);
+}
+
+fun question(text, answer)
+{
+    global.brand.SetOpacity(0);
+    global.prompt_text = text;
+    global.entry_text = answer + "_";
+    line(global.prompt, global.prompt_text, global.h/2 - 32);
+    line(global.entry, global.entry_text, global.h/2 + 32);
+}
+
+fun password(text, count)
+{
+    if (!text) text = "Password";
+    mask = "";
+    for (i = 0; i < Math.Min(count, 24); i++)
+        mask += "*";
+    question(text, mask);
+}
+
+fun normal()
+{
+    global.prompt_text = "";
+    global.entry_text = "";
+    global.prompt.SetOpacity(0);
+    global.entry.SetOpacity(0);
+    global.brand.SetOpacity(1);
+}
+
+fun message(text)
+{
+    global.last_message = text;
+    line(global.notice, text, global.h * 0.88);
+}
+
+fun hide_message(text)
+{
+    if (text == global.last_message) message("");
+}
+
+# The DRM takeover can change Plymouth's scale factor after startup.
+fun layout()
+{
+    global.w = Window.GetWidth();
+    global.h = Window.GetHeight();
+    if (global.w <= 32 || global.h <= 0) return;
+    image = global.logo;
+    if (global.w == 360 && global.h == 720)
+        image = global.logo.Scale(128, 150);
+    global.brand.SetImage(image);
+    global.brand.SetPosition((global.w-image.GetWidth())/2, (global.h-image.GetHeight())/2, 0);
+    line(global.prompt, global.prompt_text, global.h/2 - 32);
+    line(global.entry, global.entry_text, global.h/2 + 32);
+    line(global.notice, global.last_message, global.h * 0.88);
+}
+
+layout();
+if (Plymouth.SetDisplayHotplugFunction) Plymouth.SetDisplayHotplugFunction(layout);
+Plymouth.SetDisplayPasswordFunction(password);
+Plymouth.SetDisplayQuestionFunction(question);
+Plymouth.SetDisplayNormalFunction(normal);
+Plymouth.SetDisplayMessageFunction(message);
+Plymouth.SetHideMessageFunction(hide_message);

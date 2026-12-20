@@ -331,16 +331,24 @@ bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
     bash "$desktop/build.sh" pinephone "$dist/erm-phone-aarch64.run"
     verify_package erm-pinephone-dm
     for path in .INSTALL usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone \
+        usr/bin/erm-phone-boot usr/share/erm-pinephone/erm.bmp usr/lib/systemd/system/erm-phone-key-inhibit.service \
+        usr/share/plymouth/themes/erm-pinephone/{erm-pinephone.plymouth,erm-pinephone.script,logo.png} \
         usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session \
         opt/erm-user/bin/{erm-desktop,phone-autostart} usr/lib/systemd/user/erm-session.target \
         usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in ERM DM package."
     done
-    for mod in erm_virtual_keyboard erm_pinephone erm_launcher erm_panel erm_panel_metrics; do
+    grep -Eq '^opt/erm-user/lib/erm-[^/]+/priv/erm_phone_keys$' "$tmp/entries" ||
+        fail "Missing native power key helper in ERM DM package."
+    for mod in erm_virtual_keyboard erm_pinephone erm_launcher erm_panel erm_panel_metrics erm_dpms erm_phone_power erm_phone_power_ui; do
         grep -Eq "^opt/erm-user/lib/erm-[^/]+/ebin/$mod[.]beam$" "$tmp/entries" ||
             fail "Missing $mod in ERM DM package."
     done
-    tar -xf "$package" .INSTALL usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service
+    tar -xf "$package" .INSTALL usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service \
+        usr/bin/erm-phone-boot usr/lib/systemd/system/erm-phone-key-inhibit.service
+    cmp usr/bin/erm-phone-boot "$desktop/pinephone/erm-phone-boot" || fail 'Stale boot splash helper.'
+    cmp usr/lib/systemd/system/erm-phone-key-inhibit.service "$desktop/pinephone/system/erm-phone-key-inhibit.service" ||
+        fail 'Stale power key unit.'
     cmp .INSTALL "$desktop/pinephone/phone.install" || fail 'Stale ERM DM install hook.'
     for unit in erm-pinephone{,-home,-panel}.service; do
         cmp "usr/lib/systemd/user/$unit" "$desktop/pinephone/$unit" || fail "Stale $unit in ERM DM package."

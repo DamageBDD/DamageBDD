@@ -19,7 +19,7 @@ mkdir -p "$p"/{bridge,node,ui,session,config,setup} apps/{damage,ecai,erm}/c_src
     apps/erm/{src,priv/icons,packaging/userspace} apps/damage/{src,priv/templates/ui/dashboard} apps/ecai/src
 cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
 mkdir -p apps/erm/packaging/desktop/pinephone
-cp "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service} \
+cp -R "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service,system,erm-phone-boot} \
     apps/erm/packaging/desktop/pinephone/
 cp "$kit"/config/sys.config "$p/config/"
 touch rebar.config rebar.lock apps/damage/src/secrets.erl
@@ -104,7 +104,14 @@ cp "$kit/phone.install" .INSTALL
 mkdir -p usr/{bin,lib/systemd/user,lib/erm-greeter/bin,lib/erm-session/bin} etc/greetd opt/erm-user/{bin,lib/erm-1/ebin}
 touch usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone opt/erm-user/bin/{erm-desktop,phone-autostart}
 touch usr/lib/systemd/user/erm-session.target usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session
-touch opt/erm-user/lib/erm-1/ebin/{erm_virtual_keyboard,erm_pinephone,erm_launcher,erm_panel,erm_panel_metrics}.beam
+touch opt/erm-user/lib/erm-1/ebin/{erm_virtual_keyboard,erm_pinephone,erm_launcher,erm_panel,erm_panel_metrics,erm_dpms,erm_phone_power,erm_phone_power_ui}.beam
+mkdir -p opt/erm-user/lib/erm-1/priv usr/lib/systemd/system usr/share/{erm-pinephone,plymouth/themes/erm-pinephone}
+touch opt/erm-user/lib/erm-1/priv/erm_phone_keys usr/share/erm-pinephone/erm.bmp
+touch usr/share/plymouth/themes/erm-pinephone/{erm-pinephone.plymouth,erm-pinephone.script,logo.png}
+cp "$kit/system/erm-phone-key-inhibit.service" usr/lib/systemd/system/
+cp "$kit/erm-phone-boot" usr/bin/
+if [[ ${BAD_DM:-} == keys ]]; then rm opt/erm-user/lib/erm-1/priv/erm_phone_keys; fi
+if [[ ${BAD_DM:-} == splash ]]; then rm usr/share/erm-pinephone/erm.bmp; fi
 cp "$kit/"*.service usr/lib/systemd/user/
 if [[ ${BAD_DM:-} == panel ]]; then rm usr/lib/systemd/user/erm-pinephone-panel.service; fi
 if [[ ${BAD_DM:-} == session ]]; then echo old > usr/lib/systemd/user/erm-pinephone.service; fi
@@ -165,7 +172,7 @@ STALE_PHONE_SETUP=1 attempt 1 build
 has 'cache hit: releases'; has 'Stale damage-phone-setup'
 test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 echo 'ok - rejected uncommitted kit and a stale launcher in the final package'
-for fault in missing stale panel session; do
+for fault in missing stale panel session keys splash; do
     BAD_DM=$fault attempt 1 build
     has 'cache hit: releases'; has 'packaging ERM DM'; lacks 'compile '
     case $fault in
@@ -173,6 +180,8 @@ for fault in missing stale panel session; do
         stale) has 'Wrong package, architecture or release for erm-pinephone-dm' ;;
         panel) has 'Missing usr/lib/systemd/user/erm-pinephone-panel.service' ;;
         session) has 'Stale erm-pinephone.service' ;;
+        keys) has 'Missing native power key helper' ;;
+        splash) has 'Missing usr/share/erm-pinephone/erm.bmp' ;;
     esac
     test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 done

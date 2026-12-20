@@ -27,6 +27,7 @@ case "${1:-}" in
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+unset ERM_PHONE_HANDOFF ERM_PHONE_X11_ID
 # A package marker, never a login-supplied shell fragment. greetd starts
 # the authenticated host with a fresh environment. Set both sides here.
 if [ -f "$root/share/erm-desktop/pinephone" ]; then
@@ -188,6 +189,18 @@ else
     case "$ERM_DM_DESKTOP_HOME" in /*) ;; *) echo 'HOME must be absolute' >&2; exit 73 ;; esac
     HOME=$(mktemp -d "$runtime/$role.XXXXXXXX")
     export HOME ERM_DM_DESKTOP_HOME
+    if [ "$role" = greeter ] && [ -f "$root/share/erm-desktop/pinephone" ]; then
+        # libxcb in the DPMS NIF sees the launch environment, not later
+        # os:putenv calls. Reserve the same private path the Xorg host creates.
+        ERM_PHONE_X11_ID=${HOME##*.}
+        export ERM_PHONE_X11_ID DISPLAY=:0
+        export XAUTHORITY="$XDG_RUNTIME_DIR/erm-greeter-x11-$ERM_PHONE_X11_ID/Xauthority"
+        # Only Plymouth creates this parent, once per boot. Always clear the
+        # framebuffer on the authenticated X server and subsequent logins.
+        if mkdir /run/erm-phone-splash/consumed 2>/dev/null; then
+            export ERM_PHONE_HANDOFF=1
+        fi
+    fi
     cd "$HOME"
 fi
 # Do not boot the Damage or erm_user applications in either display-owner VM.
