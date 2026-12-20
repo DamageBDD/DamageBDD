@@ -7,6 +7,27 @@ unlock its wallet. A successful system login starts ERM Desktop and the
 battery panel under the authenticated UID. Damage access still requires
 the normal ERM unlock or sign-in.
 
+## Cellular calls
+
+Open **Phone** from the PinePhone desktop or launcher. The package includes
+ModemManager as a dependency. The session needs the system ModemManager
+service, an enabled voice-capable modem, an unlocked registered SIM and
+permission to manage voice calls. ERM uses the signed-in user's permissions.
+It leaves SIM unlocking, network configuration and call audio routing to
+the system. Verify the handset microphone and earpiece on your image.
+
+Use the keypad for up to 15 digits with an optional leading plus. Tap **Call**
+to place a real cellular call. The number is passed as an argument to mmcli
+and may briefly be visible in process listings. No call history is saved by
+the dialer. It monitors one call at a time while open. Closing the window
+stops monitoring and leaves calls connected. Reopen Phone to end a call.
+There is no background ringing or emergency calling guarantee.
+
+For a device check, use a consenting test recipient. Verify outgoing ringing,
+two-way audio, hangup and return to the keypad. With Phone open, try an
+incoming call, decline it, then answer a second call and have the caller
+hang up. Check that removing the modem disables calling.
+
 ## Build and install
 
 The Docker feature and `bash packaging/pinephone/test-cached.sh phone --local-head`

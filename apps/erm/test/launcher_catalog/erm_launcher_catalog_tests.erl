@@ -33,11 +33,13 @@ registry() ->
         ?assertNotEqual(nomatch, binary:match(Keys, list_to_binary(Name)))
     end, erm_cli_apps:list()),
     ?assert(lists:member(<<"Dose">>, labels(Rows))),
+    ?assertNot(lists:member(<<"Phone">>, labels(Rows))),
     ?assert(lists:member(<<"ECAI Operator">>, labels(Rows))),
     ?assertEqual({error, erm_not_started}, erm_launcher_catalog:activate({native, "chat"})).
 
 phone() ->
     true = os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),
+    ?assert(lists:member(<<"Phone">>, labels(erm_launcher_catalog:items(desktop, [])))),
     write("erm-node-unlock", "Unlock alias", "security-high"),
     write("erm-phone", "Home alias", "go-home"),
     write("erm-chat", "Chat alias", "chat"),

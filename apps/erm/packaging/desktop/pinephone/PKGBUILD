@@ -4,7 +4,7 @@ pkgrel=1
 pkgdesc='ERM touchscreen login and session for PinePhone via greetd (selects ERM on first install)'
 arch=('aarch64')
 license=('Apache-2.0')
-depends=('bash' 'coreutils' 'glibc' 'gcc-libs' 'openssl' 'ncurses' 'zlib' 'systemd'
+depends=('bash' 'coreutils' 'glibc' 'gcc-libs' 'openssl' 'ncurses' 'zlib' 'systemd' 'modemmanager'
          'util-linux' 'gtk4' 'glib2' 'libxcb' 'libx11' 'libxau' 'libxext' 'pam' 'cairo' 'greetd' 'herbstluftwm' 'xorg-server'
          'xf86-input-libinput' 'xorg-xauth' 'xorg-xdpyinfo' 'dbus' 'ttf-dejavu' 'diffutils')
 optdepends=('wireplumber: volume keys with wpctl'
