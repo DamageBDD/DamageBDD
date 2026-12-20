@@ -211,6 +211,19 @@ else
     # This owner must run before BEAM: an ordinary Erlang port can detach from
     # the controlling VT. It forks Xorg in greetd's original terminal session.
     set -- "$root/bin/erm-tty-owner" --host "$xorg" -- "$BINDIR/erlexec"
+    if [ -f "$root/share/erm-desktop/pinephone" ] && [ -t 0 ] && [ /proc/self/fd/0 -ef /dev/tty1 ]; then
+        # greetd reconnects all three streams to the VT for each PAM session.
+        # Keep its controlling stdin for Xorg and send only outputs to the journal.
+        # Never carry a previous X server's pixels into the authenticated session.
+        printf '\033[?25l\033[H\033[2J' >&0 || :
+        if [ -x /usr/bin/systemd-cat ] && [ -S /run/systemd/journal/stdout ] &&
+            [ -w /run/systemd/journal/stdout ]; then
+            set -- /usr/bin/systemd-cat --identifier="erm-phone-$role" --level-prefix=no -- "$@"
+        else
+            # HOME is still the new private per-launch directory in /run/user.
+            exec >>"$HOME/host.log" 2>&1
+        fi
+    fi
 fi
 exec "$@" -boot "$rel/desktop_clean" \
     -boot_var ERTS_LIB_DIR "$root/lib" -boot_var SYSTEM_LIB_DIR "$root/lib" \

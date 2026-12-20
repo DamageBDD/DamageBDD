@@ -83,6 +83,10 @@ Some Manjaro Pro installations still request `panel_simple` in `/etc/mkinitcpio.
 
 The 720×1440 U-Boot background, Plymouth and greeter share the same ERM artwork. The first greeter requests framebuffer preservation and fades in the chooser over 240 ms. Actual continuity depends on bootloader video and BMP support, kernel mode setting and the Xorg driver. A loader that skips drawing the menu may first show ERM in Plymouth. The login screen still works without a splash.
 
+The phone's greetd service reserves tty1 and hides its text cursor until the service stops. Both ERM hosts keep tty1 as Xorg's controlling terminal and send startup output to the journal. Inspect it with `sudo journalctl -b -t erm-phone-greeter -t erm-phone-session`. Without the journal socket the host writes a private `$XDG_RUNTIME_DIR/erm-dm/<role>.<id>/host.log` for that launch. The desktop starts a fresh X server after authentication, so a short blank frame can still occur. Serial and other login consoles retain their normal output.
+
+For a phone with the splash already enabled, deploy the updated DM package with `packaging/pinephone/deploy.sh steven@pinephone` after rebuilding the bundle. This refreshes the greetd override for the next boot and leaves the boot partition alone. The splash-only command updates neither the desktop launcher nor the greetd override.
+
 To undo the splash from the build host, run the following before removing Plymouth or ERM. This restores the previous boot settings and leaves the phone running.
 
 ```sh

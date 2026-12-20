@@ -73,6 +73,12 @@ dm enable --yes
 dm status | grep -F 'ERM login selected for next boot: yes'
 grep -qx 'ExecStart=/usr/bin/greetd --config /etc/greetd/erm.toml' "$root/etc/systemd/system/greetd.service.d/erm.conf"
 grep -qx 'Wants=erm-phone-key-inhibit.service' "$root/etc/systemd/system/greetd.service.d/erm.conf"
+override=$root/etc/systemd/system/greetd.service.d/erm.conf
+grep -Fxq 'Conflicts=getty@tty1.service' "$override"
+grep -Fxq 'StandardOutput=journal' "$override"
+grep -Fxq 'StandardError=journal' "$override"
+grep -Eq '^ExecStartPre=.*--cursor off --clear all > /dev/tty1' "$override"
+grep -Eq '^ExecStopPost=.*--cursor on > /dev/tty1' "$override"
 grep -Fq -- '--what=handle-power-key' "$units/erm-phone-key-inhibit.service"
 dm restore --yes
 [[ $(readlink "$alias_path") == /usr/lib/systemd/system/sddm.service ]]
@@ -89,7 +95,12 @@ CHECK
 "$release/bin/erm-desktop" check
 # Exercise the first-boot handoff against a private /run and a fake broker.
 mkdir -m 700 "$root/runtime" "$root/splash"
-sed -i 's|/run/erm-phone-splash/consumed|"$TEST_ROOT/splash/consumed"|' "$release/bin/erm-desktop"
+sed -i -e 's|/run/erm-phone-splash/consumed|"$TEST_ROOT/splash/consumed"|' \
+       -e 's|/dev/tty1|"$TEST_ROOT/tty1"|g' \
+       -e 's|/usr/bin/systemd-cat|"$TEST_ROOT/systemd-cat"|g' \
+       -e 's|-S /run/systemd/journal/stdout|-f /run/systemd/journal/stdout|' \
+       -e 's|/run/systemd/journal/stdout|"$TEST_ROOT/journal-ready"|g' \
+       "$release/bin/erm-desktop"
 cat > "$release/bin/erm-tty-owner" <<'CHECK'
 #!/bin/sh
 set -eu
@@ -107,3 +118,50 @@ HANDOFF=1 "$release/bin/erm-desktop" greeter
 HANDOFF=no "$release/bin/erm-desktop" session
 HANDOFF=no "$release/bin/erm-desktop" greeter
 echo 'PinePhone keyboard preflight, next-boot selection and restore passed.'
+
+# Emulate greetd with a real controlling PTY. Only the private copy treats
+# that PTY as tty1. No terminal or journal on the host is modified.
+cat > "$root/systemd-cat" <<'CHECK'
+#!/bin/sh
+set -eu
+test "$1" = "--identifier=erm-phone-$ROLE"
+test "$2" = --level-prefix=no
+test "$3" = --
+shift 3
+exec "$@" >>"$TEST_ROOT/$ROLE.journal" 2>&1
+CHECK
+chmod 755 "$root/systemd-cat"
+cat >> "$release/bin/erm-tty-owner" <<'CHECK'
+test -t 0
+test -t 0 </dev/tty
+test "$1" = --host
+echo "$ROLE stdout"
+echo "$ROLE stderr" >&2
+CHECK
+export LAUNCHER=$release/bin/erm-desktop HANDOFF=no
+run_pty() {
+    export ROLE=$1
+    SHELL=/bin/sh script -qec 'exec "$LAUNCHER" "$ROLE"' /dev/null </dev/null > "$root/visible"
+}
+ln -s /proc/self/fd/0 "$root/tty1"
+touch "$root/journal-ready"
+printf '\033[?25l\033[H\033[2J' > "$root/quiet"
+rmdir "$root/splash/consumed"
+for role in greeter session greeter; do
+    rm -f "$root/$role.journal"
+    if [[ ! -d $root/splash/consumed ]]; then HANDOFF=1; else HANDOFF=no; fi
+    run_pty "$role"
+    cmp "$root/quiet" "$root/visible"
+    printf '%s stdout\n%s stderr\n' "$role" "$role" | cmp - "$root/$role.journal"
+done
+rm "$root/journal-ready"
+run_pty session
+cmp "$root/quiet" "$root/visible"
+printf 'session stdout\nsession stderr\n' | cmp - "$root/runtime"/erm-dm/session.*/host.log
+[[ $(stat -c %a "$root/runtime"/erm-dm/session.*/host.log) == 600 ]]
+# A PTY other than the selected VT must keep normal diagnostics and cursor.
+rm "$root/tty1"
+touch "$root/tty1" "$root/journal-ready"
+run_pty session
+printf 'session stdout\r\nsession stderr\r\n' | cmp - "$root/visible"
+echo 'ok - quiet greeter, login and logout, controlling terminal, journal fallback and unrelated PTY'

@@ -334,7 +334,8 @@ bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
         usr/bin/erm-phone-boot usr/share/erm-pinephone/erm.bmp usr/lib/systemd/system/erm-phone-key-inhibit.service \
         usr/share/plymouth/themes/erm-pinephone/{erm-pinephone.plymouth,erm-pinephone.script,logo.png} \
         usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session \
-        opt/erm-user/bin/{erm-desktop,phone-autostart} usr/lib/systemd/user/erm-session.target \
+        opt/erm-user/bin/{erm-desktop,phone-autostart} opt/erm-user/share/erm-desktop/greetd-erm.conf \
+        usr/lib/systemd/user/erm-session.target \
         usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in ERM DM package."
     done
@@ -345,7 +346,11 @@ bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
             fail "Missing $mod in ERM DM package."
     done
     tar -xf "$package" .INSTALL usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service \
+        opt/erm-user/bin/erm-desktop opt/erm-user/share/erm-desktop/greetd-erm.conf \
         usr/bin/erm-phone-boot usr/lib/systemd/system/erm-phone-key-inhibit.service
+    cmp opt/erm-user/bin/erm-desktop "$desktop/erm-desktop" || fail 'Stale ERM desktop launcher.'
+    cmp opt/erm-user/share/erm-desktop/greetd-erm.conf "$desktop/pinephone/greetd-erm.conf" ||
+        fail 'Stale ERM phone greetd override.'
     cmp usr/bin/erm-phone-boot "$desktop/pinephone/erm-phone-boot" || fail 'Stale boot splash helper.'
     cmp usr/lib/systemd/system/erm-phone-key-inhibit.service "$desktop/pinephone/system/erm-phone-key-inhibit.service" ||
         fail 'Stale power key unit.'

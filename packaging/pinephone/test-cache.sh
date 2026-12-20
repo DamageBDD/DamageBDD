@@ -19,6 +19,8 @@ mkdir -p "$p"/{bridge,node,ui,session,config,setup} apps/{damage,ecai,erm}/c_src
     apps/erm/{src,priv/icons,packaging/userspace} apps/damage/{src,priv/templates/ui/dashboard} apps/ecai/src
 cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
 mkdir -p apps/erm/packaging/desktop/pinephone
+cp "$kit/../../apps/erm/packaging/desktop/erm-desktop" apps/erm/packaging/desktop/
+cp "$kit/../../apps/erm/packaging/desktop/pinephone/greetd-erm.conf" apps/erm/packaging/desktop/pinephone/
 cp -R "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service,system,erm-phone-boot} \
     apps/erm/packaging/desktop/pinephone/
 cp "$kit"/config/sys.config "$p/config/"
@@ -102,7 +104,12 @@ esac
 printf 'pkgname = erm-pinephone-dm\narch = aarch64\npkgver = %s-1\n' "$version" > .PKGINFO
 cp "$kit/phone.install" .INSTALL
 mkdir -p usr/{bin,lib/systemd/user,lib/erm-greeter/bin,lib/erm-session/bin} etc/greetd opt/erm-user/{bin,lib/erm-1/ebin}
-touch usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone opt/erm-user/bin/{erm-desktop,phone-autostart}
+touch usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone opt/erm-user/bin/phone-autostart
+mkdir -p opt/erm-user/share/erm-desktop
+cp "$kit/../erm-desktop" opt/erm-user/bin/
+cp "$kit/greetd-erm.conf" opt/erm-user/share/erm-desktop/
+if [[ ${BAD_DM:-} == launcher ]]; then echo stale > opt/erm-user/bin/erm-desktop; fi
+if [[ ${BAD_DM:-} == greetd ]]; then echo stale > opt/erm-user/share/erm-desktop/greetd-erm.conf; fi
 touch usr/lib/systemd/user/erm-session.target usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session
 touch opt/erm-user/lib/erm-1/ebin/{erm_virtual_keyboard,erm_pinephone,erm_launcher,erm_panel,erm_panel_metrics,erm_dpms,erm_phone_power,erm_phone_power_ui}.beam
 mkdir -p opt/erm-user/lib/erm-1/priv usr/lib/systemd/system usr/share/{erm-pinephone,plymouth/themes/erm-pinephone}
@@ -172,7 +179,7 @@ STALE_PHONE_SETUP=1 attempt 1 build
 has 'cache hit: releases'; has 'Stale damage-phone-setup'
 test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 echo 'ok - rejected uncommitted kit and a stale launcher in the final package'
-for fault in missing stale panel session keys splash; do
+for fault in missing stale panel session keys splash launcher greetd; do
     BAD_DM=$fault attempt 1 build
     has 'cache hit: releases'; has 'packaging ERM DM'; lacks 'compile '
     case $fault in
@@ -182,6 +189,8 @@ for fault in missing stale panel session keys splash; do
         session) has 'Stale erm-pinephone.service' ;;
         keys) has 'Missing native power key helper' ;;
         splash) has 'Missing usr/share/erm-pinephone/erm.bmp' ;;
+        launcher) has 'Stale ERM desktop launcher' ;;
+        greetd) has 'Stale ERM phone greetd override' ;;
     esac
     test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 done
