@@ -2,7 +2,7 @@
 
 Install this optional Arch Linux ARM or Manjaro ARM package to select the
 ERM touchscreen login on tty1 for the next boot. The package uses greetd
-with PAM, rootless Xorg and herbstluftwm. The DM does not run Damage or
+with PAM, herbstluftwm and separate rootless X servers by default. The DM does not run Damage or
 unlock its wallet. A successful system login starts ERM Desktop and the
 battery panel under the authenticated UID. Damage access still requires
 the normal ERM unlock or sign-in.
@@ -36,6 +36,24 @@ fails, fix the reported dependency or configuration, then run
 `sudo erm-dm enable`. Upgrades respect any subsequent manager change.
 Only reboot after status confirms ERM is selected and preflight passes.
 
+## Optional shared Xorg on tty1
+
+On a PinePhone with stock greetd PAM policy, enable one Xorg server per
+sign-in and desktop pair for the next boot. Have an SSH login available.
+
+```sh
+sudo erm-dm check --shared-xorg &&
+sudo erm-dm enable --shared-xorg --yes &&
+sudo erm-dm status
+```
+
+This moves Xorg into a system service running as root. The controller
+drops to `erm-seat` before handling peers. The ERM greeter and desktop
+still run under their own UIDs. Greetd and PAM handle authentication.
+Use `sudo erm-dm enable --separate-xorg --yes` before reboot to switch back.
+See the [deployment guide](../../../../../packaging/pinephone/README.md)
+for prerequisites, session checks and the X11 trust boundary.
+
 ## Controls and boot artwork
 
 The enable command refreshes greetd's power-key inhibitor on upgrades.
@@ -50,7 +68,8 @@ Pro `boot.txt` and `boot.scr` pair. The latter requires `mkimage` and
 a separately mounted boot partition. With mkinitcpio and Plymouth
 installed, run `sudo erm-phone-boot check` and then
 `sudo erm-phone-boot enable`. The first login fades from the boot artwork.
-The DM package also draws the logo on tty1 while Xorg starts and on X11
+With separate servers ERM also draws the logo in text cells on tty1.
+In both modes it draws the full artwork on X11
 until GTKGS paints the sign-in window. After successful authentication the
 logo returns until the desktop launcher paints. The X11 cover releases
 automatically after 45 seconds if the window fails to appear.

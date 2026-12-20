@@ -1,7 +1,7 @@
 # Installing this optional package explicitly selects ERM on first install.
 # Never stop a live session. An upgrade must respect a later erm-dm restore.
 post_install() {
-    systemd-sysusers /usr/lib/sysusers.d/erm-greeter.conf &&
+    systemd-sysusers /usr/lib/sysusers.d/erm-greeter.conf /usr/lib/sysusers.d/erm-seat.conf &&
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/erm-greeter.conf &&
     systemctl daemon-reload &&
     /usr/bin/erm-dm enable --yes || {

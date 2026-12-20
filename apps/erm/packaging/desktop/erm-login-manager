@@ -5,22 +5,29 @@ umask 077
 
 usage() {
     cat <<'EOF'
-usage: erm-dm [--root ABS_DIRECTORY] status|check|enable|restore [--yes]
+usage: erm-dm [--root ABS_DIRECTORY] status|check|enable|restore [--yes] [--shared-xorg|--separate-xorg]
   status   Show the selected display manager and boot target.
   check    Run the greeter preflight without changing boot settings.
   enable   Select ERM via greetd for the next boot.
   restore  Restore the previous login manager and boot target.
+On PinePhone, check/enable keep the selected mode unless given an Xorg option.
+  --shared-xorg    Run Xorg as root in a system service until logout.
+  --separate-xorg  Use separate unprivileged X servers (default on first install).
 Use sudo for check, enable and restore on a live system.
 Only enable and restore prompt for confirmation. --yes skips the prompt.
 EOF
 }
 fail() { printf 'erm-login-manager: %s\n' "$*" >&2; exit 1; }
-root=/ action= yes=no
+root=/ action= yes=no mode=auto
 [ "$#" -gt 0 ] || set -- status
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --root) [ "$#" -ge 2 ] || { usage >&2; exit 64; }; root=$2; shift 2 ;;
         --yes) yes=yes; shift ;;
+        --shared-xorg|--separate-xorg)
+            [ "$mode" = auto ] || fail 'select only one Xorg mode'
+            case "$1" in --shared-xorg) mode=shared ;; *) mode=separate ;; esac
+            shift ;;
         status|check|enable|restore) [ -z "$action" ] || { usage >&2; exit 64; }; action=$1; shift ;;
         help|-h|--help) usage; exit 0 ;;
         *) usage >&2; exit 64 ;;
@@ -49,6 +56,24 @@ original=$state/original
 alias_path=$prefix/etc/systemd/system/display-manager.service
 dropin=$prefix/etc/systemd/system/greetd.service.d/erm.conf
 source=$prefix/opt/erm-user/share/erm-desktop/greetd-erm.conf
+phone=$prefix/opt/erm-user/share/erm-desktop
+config_path=/etc/greetd/erm.toml
+seat_path=/opt/erm-user/share/erm-desktop/seat/greetd.toml
+selected=separate
+if [ -f "$dropin" ] && [ ! -L "$dropin" ] &&
+   grep -Eq '^ExecStart=/[^ ]*/greetd --config /opt/erm-user/share/erm-desktop/seat/greetd\.toml$' "$dropin"; then
+    selected=shared
+fi
+if [ "$mode" != auto ]; then
+    case "$action" in check|enable) ;; *) fail 'Xorg mode applies only to check or enable' ;; esac
+    [ -f "$phone/pinephone" ] || fail 'Xorg mode requires the PinePhone package'
+else
+    mode=$selected
+fi
+if [ "$mode" = shared ]; then
+    source=$phone/seat/greetd-erm.conf
+    config_path=$seat_path
+fi
 transaction= pending=no original_new=no
 
 # Resolve the actual unit name, including unit-file symlinks, without following
@@ -189,8 +214,9 @@ if [ "$action" = status ]; then
     fi
     if [ "$current" = greetd.service ] && [ "$default" = graphical.target ] &&
        [ -f "$dropin" ] && [ ! -L "$dropin" ] &&
-       grep -Eq '^ExecStart=/[^ ]*/greetd --config /etc/greetd/erm\.toml$' "$dropin"; then
+       grep -Eq '^ExecStart=/[^ ]*/greetd --config (/etc/greetd/erm\.toml|/opt/erm-user/share/erm-desktop/seat/greetd\.toml)$' "$dropin"; then
         printf '%s\n' 'ERM login selected for next boot: yes'
+        if [ -f "$phone/pinephone" ]; then printf 'ERM Xorg mode for next boot: %s\n' "$selected"; fi
     else
         printf '%s\n' 'ERM login selected for next boot: no'
     fi
@@ -225,6 +251,36 @@ if [ "$action" != check ] && [ "$yes" != yes ]; then
 fi
 
 if [ "$action" = enable ] || [ "$action" = check ]; then
+    if [ "$mode" = shared ]; then
+        printf '%s\n' 'Shared Xorg runs as root in a system service. The seat broker drops privileges before accepting connections.'
+        [ -f "$phone/pinephone" ] && [ -x "$prefix/usr/lib/Xorg" ] ||
+            fail 'shared mode needs PinePhone and the native /usr/lib/Xorg server'
+        (cd "$root" && sha256sum --check --quiet --strict "$phone/seat/seat.sha256") ||
+            fail 'shared Xorg components failed verification'
+        for name in erm-phone-greeter erm-phone-user greetd-greeter; do
+            local_pam=$prefix/etc/pam.d/$name
+            [ ! -e "$local_pam" ] && [ ! -L "$local_pam" ] ||
+                fail "shared mode cannot override a custom PAM policy: $local_pam"
+        done
+        [ ! -e "$prefix/usr/lib/pam.d/greetd-greeter" ] ||
+            fail 'shared mode requires the stock single greetd PAM policy'
+        for helper in erm-phone-seat erm-phone-display; do
+            [ -x "$prefix/opt/erm-user/bin/$helper" ] || fail "missing executable $helper"
+        done
+        case "$(enabled_state erm-phone-seat.service)" in
+            static|disabled) ;;
+            *) fail 'the seat unit must be present, unmasked and started only by ERM' ;;
+        esac
+        if [ "$offline" = no ]; then
+            seat_uid=$(id -u erm-seat) || fail 'missing erm-seat system user'
+            [ "$seat_uid" != 0 ] && [ "$seat_uid" != "$(id -u erm-greeter)" ] ||
+                fail 'invalid seat service identity'
+            package=$(pacman -Q greetd) || fail 'cannot verify greetd version'
+            [ "$(vercmp "${package#* }" 0.10.3)" -ge 0 ] || fail 'shared mode requires greetd 0.10.3 or newer'
+            runuser -u erm-seat -- /opt/erm-user/bin/erm-phone-seat --check ||
+                fail 'kernel or seat helper does not support shared Xorg'
+        fi
+    fi
     [ -x "$prefix/opt/erm-user/bin/erm-desktop" ] || fail 'install the ERM desktop release first'
     [ -f "$source" ] && [ ! -L "$source" ] || fail 'the packaged greetd drop-in is missing or is a symlink'
     [ -f "$prefix/etc/greetd/erm.toml" ] || fail 'the installed ERM greetd configuration is missing'
@@ -338,9 +394,9 @@ if [ "$action" = restore ]; then
     exit 0
 fi
 # A dedicated override is installed only after explicit consent and preflight.
-awk -v executable="$greetd_path" '
-    $0 == "ExecStart=/usr/bin/greetd --config /etc/greetd/erm.toml" {
-        print "ExecStart=" executable " --config /etc/greetd/erm.toml"; found++; next
+awk -v executable="$greetd_path" -v config="$config_path" '
+    $0 == "ExecStart=/usr/bin/greetd --config " config {
+        print "ExecStart=" executable " --config " config; found++; next
     }
     {print}
     END {if (found != 1) exit 1}

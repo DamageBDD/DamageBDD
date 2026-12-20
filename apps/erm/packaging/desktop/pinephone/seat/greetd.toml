@@ -1,0 +1,14 @@
+[general]
+source_profile = false
+service = "erm-phone-user"
+
+[terminal]
+# The seat service owns tty1 throughout both sessions. With greetd 0.10.3
+# this selects TerminalMode::Stdin and avoids KD_TEXT and terminal clearing.
+vt = "none"
+switch = false
+
+[default_session]
+command = "/usr/lib/erm-greeter/bin/erm_greeter foreground"
+user = "erm-greeter"
+service = "erm-phone-greeter"

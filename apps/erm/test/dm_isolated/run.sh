@@ -4,6 +4,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../../../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+sh "$here/phone-launcher.sh" "$root/apps/erm/packaging/desktop/erm-desktop" "$tmp/launcher"
 mkdir "$tmp/ebin" "$tmp/bin"
 cp "$here/erm_dm_tests.erl.fixture" "$tmp/erm_dm_tests.erl"
 cp "$here/erm_dm_users.erl.fixture" "$tmp/erm_dm_users.erl"
@@ -26,6 +27,7 @@ for mod in "$root/apps/erm/src"/erm_dm*.erl; do
     set -- "$@" "$mod"
 done
 erlc -Werror -o "$tmp/ebin" "$@" "$root/apps/erm/src/gtkgs_motion.erl" \
+    "$root/apps/erm/src/erm_display.erl" "$root/apps/erm/src/erm_desktop.erl" \
     "$tmp/erm_dm_tests.erl" "$tmp/erm_dm_users.erl" "$tmp/erm_dm_switch.erl" "$tmp/gtkgs.erl"
 cd "$tmp"
 erl +S 2:2 -noshell -pa "$tmp/ebin" -eval '

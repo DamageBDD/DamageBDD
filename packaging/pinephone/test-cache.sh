@@ -21,7 +21,7 @@ cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
 mkdir -p apps/erm/packaging/desktop/pinephone
 cp "$kit/../../apps/erm/packaging/desktop/erm-desktop" apps/erm/packaging/desktop/
 cp "$kit/../../apps/erm/packaging/desktop/pinephone/greetd-erm.conf" apps/erm/packaging/desktop/pinephone/
-cp -R "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service,system,splash,erm-phone-boot} \
+cp -R "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service,system,splash,seat,erm-phone-boot} \
     apps/erm/packaging/desktop/pinephone/
 cp "$kit"/config/sys.config "$p/config/"
 touch rebar.config rebar.lock apps/damage/src/secrets.erl
@@ -43,7 +43,15 @@ for patch in phone bridge/bridge; do
     f=${patch##*/}
     printf '%s\n' '--- /dev/null' "+++ b/$f" '@@ -0,0 +1 @@' "+$f" > "$p/$patch.patch"
 done
-for cmd in pkg-config make rebar3 erlc; do printf '#!/bin/sh\nexit 0\n' > "$w/bin/$cmd"; done
+for cmd in make rebar3 erlc; do printf '#!/bin/sh\nexit 0\n' > "$w/bin/$cmd"; done
+# The cached ARM builder provides Composite through libxcb.
+cat > "$w/bin/pkg-config" <<'SH'
+#!/bin/sh
+case " $* " in
+    *" xcomposite "*) echo 'xcomposite.pc unavailable' >&2; exit 1 ;;
+    *" xcb-composite "*) test -z "$MISSING_XCB_COMPOSITE" || exit 1 ;;
+esac
+SH
 printf '#!/bin/sh\necho Linux aarch64\n' > "$w/bin/uname"
 printf '#!/bin/sh\necho aarch64-linux-gnu\n' > "$w/bin/cc"
 printf '#!/bin/sh\necho "$HOME"\n' > "$w/bin/erl"
@@ -106,6 +114,19 @@ cp "$kit/phone.install" .INSTALL
 mkdir -p usr/{bin,lib/systemd/user,lib/erm-greeter/bin,lib/erm-session/bin} etc/greetd opt/erm-user/{bin,lib/erm-1/ebin}
 touch usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone opt/erm-user/bin/phone-autostart
 touch opt/erm-user/bin/erm-phone-{console,cover}
+touch opt/erm-user/bin/erm-phone-{seat,display}
+mkdir -p opt/erm-user/share/erm-desktop/seat usr/lib/{pam.d,sysusers.d,systemd/system}
+cp "$kit"/seat/{greetd.toml,greetd-erm.conf,pam_env.conf} opt/erm-user/share/erm-desktop/seat/
+cp "$kit"/system/erm-phone-seat.service usr/lib/systemd/system/
+cp "$kit"/seat/erm-seat.sysusers usr/lib/sysusers.d/erm-seat.conf
+for role in greeter user; do cp "$kit/seat/erm-phone-$role.pam" "usr/lib/pam.d/erm-phone-$role"; done
+if [[ ${BAD_DM:-} == seat ]]; then echo stale >> opt/erm-user/share/erm-desktop/seat/greetd.toml; fi
+sha256sum opt/erm-user/bin/erm-phone-{seat,display} \
+    opt/erm-user/share/erm-desktop/seat/{greetd.toml,greetd-erm.conf,pam_env.conf} \
+    usr/lib/{pam.d/erm-phone-{greeter,user},sysusers.d/erm-seat.conf,systemd/system/erm-phone-seat.service} \
+    > opt/erm-user/share/erm-desktop/seat/seat.sha256
+if [[ ${BAD_DM:-} == seatkey ]]; then echo broken >> opt/erm-user/bin/erm-phone-seat; fi
+touch opt/erm-user/lib/erm-1/ebin/{erm_desktop,erm_dm_xorg,erm_dm_greeter_host,erm_dm_session_host}.beam
 if [[ ${BAD_DM:-} == cover ]]; then rm opt/erm-user/bin/erm-phone-cover; fi
 mkdir -p opt/erm-user/share/erm-desktop
 cp "$kit/../erm-desktop" opt/erm-user/bin/
@@ -150,6 +171,9 @@ check_bundle() (
 )
 commit_fixture base
 before=$(git rev-parse HEAD)
+MISSING_XCB_COMPOSITE=1 attempt 1 check
+attempt 0 check
+echo 'ok - the builder checks for XCB Composite without requiring xcomposite.pc'
 echo dirty >> "$p/node/damage-phone-setup"
 attempt 1 build
 has 'Commit the PinePhone kit'
@@ -181,7 +205,7 @@ STALE_PHONE_SETUP=1 attempt 1 build
 has 'cache hit: releases'; has 'Stale damage-phone-setup'
 test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 echo 'ok - rejected uncommitted kit and a stale launcher in the final package'
-for fault in missing stale panel session keys splash launcher greetd cover; do
+for fault in missing stale panel session keys splash launcher greetd cover seat seatkey; do
     BAD_DM=$fault attempt 1 build
     has 'cache hit: releases'; has 'packaging ERM DM'; lacks 'compile '
     case $fault in
@@ -194,6 +218,8 @@ for fault in missing stale panel session keys splash launcher greetd cover; do
         launcher) has 'Stale ERM desktop launcher' ;;
         greetd) has 'Stale ERM phone greetd override' ;;
         cover) has 'Missing opt/erm-user/bin/erm-phone-cover' ;;
+        seat) has 'Stale ERM seat configuration' ;;
+        seatkey) has 'Inconsistent ERM seat package' ;;
     esac
     test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 done

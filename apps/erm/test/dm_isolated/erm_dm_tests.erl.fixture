@@ -26,6 +26,8 @@ lifecycle_test_() ->
         {"cancellation waits for native acknowledgement before allowing retry", fun auth_cancel/0},
         {"a second VT starts a distinct greeter while the first Xorg remains alive", fun companion_display/0},
         {"phone Xorg uses the authority path reserved for native display control", fun phone_display/0},
+        {"phone greeter and session leave the seat and cookie to their owner", fun phone_lease/0},
+        {"a bad phone lease cannot trigger display discovery or a new Xorg", fun invalid_phone_lease/0},
         {"Xauthority rejects a shared or symlinked runtime directory", fun invalid_runtime/0},
         {"operation timeouts use a total deadline", fun total_timeout/0},
         {"a stalled signal helper cannot recursively spawn more helpers", fun signal_timeout/0},
@@ -408,6 +410,72 @@ phone_display() ->
             os:unsetenv("ERM_PHONE_X11_ID"),
             os:unsetenv("ERM_LAYOUT_PROFILE")
         end
+    end).
+
+with_phone_lease(Fun) ->
+    with_case("ready", fun() ->
+        XA = filename:join(os:getenv("XDG_RUNTIME_DIR"), "Xauthority"),
+        ok = file:write_file(XA, <<"test authority">>),
+        ok = file:change_mode(XA, 8#600),
+        os:unsetenv("XDG_VTNR"),
+        os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),
+        os:putenv("DISPLAY", ":0"),
+        os:putenv("XAUTHORITY", XA),
+        Dm = application:get_env(erm, display_manager, #{}),
+        Config = Dm#{display_source => {phone_lease, XA}},
+        application:set_env(erm, display_manager, Config),
+        try Fun(XA, Config)
+        after
+            application:unset_env(erm, display),
+            os:unsetenv("ERM_LAYOUT_PROFILE"),
+            os:unsetenv("DISPLAY"),
+            os:unsetenv("XAUTHORITY"),
+            file:delete(XA)
+        end
+    end).
+
+phone_lease() ->
+    with_phone_lease(fun(XA, Config) ->
+        application:set_env(erm, display_manager, Config#{mode => greeter}),
+        %% Stop at display readiness, before any real GTK processes launch.
+        {ok, S0} = erm_dm_greeter_host:init([]),
+        receive start_xorg -> ok after 1000 -> error(greeter_timeout) end,
+        {noreply, S1} = erm_dm_greeter_host:handle_info(start_xorg, S0),
+        receive start_wm -> ok after 1000 -> error(wm_timeout) end,
+        ok = erm_dm_greeter_host:terminate(normal, S1),
+        ?assert(filelib:is_file(XA)),
+        application:set_env(erm, display_manager, Config),
+        {ok, Sup} = erm_dm_sup:start_link(session_host),
+        wait_phase(running),
+        ?assertMatch(#{display := <<":0">>, xorg_owned := false, wm_alive := true},
+                     erm_dm_session_host:status()),
+        ok = erm_dm_session_host:stop(),
+        wait_down(Sup),
+        ?assertEqual({ok, <<"test authority">>}, file:read_file(XA)),
+        Log = events(),
+        ?assert(position(Log, <<"xprobe">>) < position(Log, <<"wm-start">>)),
+        ?assertNotEqual(nomatch, binary:match(Log, <<"import-environment">>)),
+        ?assertEqual(nomatch, binary:match(Log, [<<"xorg-start">>, <<"xorg-stop">>, <<"xauth">>]))
+    end).
+
+invalid_phone_lease() ->
+    with_phone_lease(fun(XA, _) ->
+        os:putenv("DISPLAY", ":1"),
+        ?assertEqual({error, invalid_phone_display}, erm_dm_xorg:start_user_display()),
+        os:putenv("DISPLAY", ":0"),
+        os:putenv("XAUTHORITY", path("mode")),
+        ?assertEqual({error, invalid_phone_display}, erm_dm_xorg:start_greeter_display()),
+        os:putenv("XAUTHORITY", XA),
+        ok = file:change_mode(XA, 8#644),
+        ?assertEqual({error, phone_display_unavailable}, erm_dm_xorg:start_user_display()),
+        ok = file:change_mode(XA, 8#600),
+        application:set_env(erm, display, [{x11, [{probe_commands, []}]}]),
+        ?assertEqual({error, phone_display_unavailable}, erm_dm_xorg:start_greeter_display()),
+        application:unset_env(erm, display),
+        ok = file:rename(XA, XA ++ ".saved"),
+        ok = file:make_symlink(XA ++ ".saved", XA),
+        ?assertEqual({error, phone_display_unavailable}, erm_dm_xorg:start_user_display()),
+        ?assertEqual(<<>>, events())
     end).
 
 companion_display() ->

@@ -1,0 +1,8 @@
+#%PAM-1.0
+# Retain the distribution's authentication, account and session policies.
+auth     include   greetd
+account  include   greetd
+password include   greetd
+# Pass the fixed seat to pam_systemd in the distribution session stack.
+session  [success=ignore default=die] pam_env.so conffile=/opt/erm-user/share/erm-desktop/seat/pam_env.conf readenv=0 user_readenv=0
+session  include   greetd

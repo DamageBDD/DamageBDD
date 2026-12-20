@@ -86,6 +86,48 @@ grep -Fxq 'StandardError=journal' "$override"
 grep -Fxq 'ExecStartPre=-/opt/erm-user/bin/erm-phone-console prepare' "$override"
 grep -Fxq 'ExecStopPost=-/opt/erm-user/bin/erm-phone-console restore' "$override"
 grep -Fq -- '--what=handle-power-key' "$units/erm-phone-key-inhibit.service"
+dm status | grep -Fx 'ERM Xorg mode for next boot: separate'
+cp "$override" "$root/before-shared"
+refuse_shared() {
+    if dm enable --shared-xorg --yes >"$root/rejected" 2>&1; then
+        echo 'Invalid shared seat accepted' >&2
+        exit 1
+    fi
+    cmp "$override" "$root/before-shared"
+}
+refuse_shared
+seat=$desktop/pinephone/seat
+install -Dm755 /bin/false "$root/usr/lib/Xorg"
+for name in seat display; do install -Dm755 /bin/false "$release/bin/erm-phone-$name"; done
+install -Dm644 -t "$share/seat" "$seat"/{greetd.toml,greetd-erm.conf,pam_env.conf}
+install -Dm644 -t "$units" "$desktop/pinephone/system/erm-phone-seat.service"
+install -Dm644 "$seat/erm-seat.sysusers" "$root/usr/lib/sysusers.d/erm-seat.conf"
+for role in greeter user; do
+    install -Dm644 "$seat/erm-phone-$role.pam" "$root/usr/lib/pam.d/erm-phone-$role"
+done
+(cd "$root" && sha256sum opt/erm-user/bin/erm-phone-{seat,display} \
+    opt/erm-user/share/erm-desktop/seat/{greetd.toml,greetd-erm.conf,pam_env.conf} \
+    usr/lib/{pam.d/erm-phone-{greeter,user},sysusers.d/erm-seat.conf,systemd/system/erm-phone-seat.service}) \
+    > "$share/seat/seat.sha256"
+touch "$root/etc/pam.d/erm-phone-user"
+refuse_shared
+rm "$root/etc/pam.d/erm-phone-user"
+mv "$release/bin/erm-phone-display" "$root/disabled"
+refuse_shared
+mv "$root/disabled" "$release/bin/erm-phone-display"
+dm check --shared-xorg
+cmp "$override" "$root/before-shared"
+dm enable --shared-xorg --yes
+dm enable --yes
+dm status | grep -Fx 'ERM Xorg mode for next boot: shared'
+grep -Fxq 'StandardInput=null' "$override"
+grep -Fxq 'ExecStart=/usr/bin/greetd --config /opt/erm-user/share/erm-desktop/seat/greetd.toml' "$override"
+grep -Fxq 'vt = "none"' "$share/seat/greetd.toml"
+grep -Fxq 'TTYPath=/dev/tty1' "$units/erm-phone-seat.service"
+dm enable --separate-xorg --yes
+cmp "$override" "$root/before-shared"
+dm enable --shared-xorg --yes
+echo 'ok - shared Xorg integrity, selection, persistence and separate-server recovery'
 dm restore --yes
 [[ $(readlink "$alias_path") == /usr/lib/systemd/system/sddm.service ]]
 [[ $(systemctl --root "$root" get-default) == multi-user.target ]]

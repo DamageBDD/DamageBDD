@@ -1,10 +1,10 @@
-/* One short-lived client per *new* X server. No screenshots, grabs, or
- * cross-login state. The role hint is cosmetic, never used to grant access. */
+/* One short-lived client per login phase. The first-paint property is
+ * cosmetic and is never used to grant access. */
 #define _POSIX_C_SOURCE 200809L
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xlib-xcb.h>
-#include <X11/extensions/Xcomposite.h>
+#include <xcb/composite.h>
 #include <xcb/screensaver.h>
 #include <cairo-xlib.h>
 #include <errno.h>
@@ -43,33 +43,36 @@ static int painted(Display *d, Window root, Atom key, const char *role)
     return ok;
 }
 
-/* Prepare a complete frame before mapping. The server can repaint the
- * background pixmap itself on exposure, even during WM initialization. */
-static int paint(Display *d, Window cover, cairo_surface_t *logo, int w, int h)
+#include "paint.h"
+
+/* Use the same connection as Xlib and leave event handling with Xlib.
+ * The overlay requests were introduced in Composite 0.3. */
+static Window acquire_overlay(xcb_connection_t *conn, Window root)
 {
-    int s = DefaultScreen(d);
-    if (w <= 0 || h <= 0) return 0;
-    Pixmap pix = XCreatePixmap(d, cover, w, h, DefaultDepth(d, s));
-    cairo_surface_t *out = cairo_xlib_surface_create(d, pix, DefaultVisual(d, s), w, h);
-    cairo_t *cr = cairo_create(out);
-    cairo_set_source_rgb(cr, 241/255., 245/255., 241/255.);
-    cairo_paint(cr);
-    if (w == 360 && h == 720) cairo_scale(cr, 0.5, 0.5);
-    double x = w, y = h;
-    cairo_device_to_user(cr, &x, &y);
-    cairo_set_source_surface(cr, logo, ((int)x - 256)/2, ((int)y - 300)/2);
-    cairo_paint(cr);
-    cairo_surface_flush(out);
-    int ok = !cairo_status(cr) && !cairo_surface_status(out);
-    cairo_destroy(cr);
-    cairo_surface_destroy(out);
-    if (ok) {
-        XSetWindowBackgroundPixmap(d, cover, pix);
-        XClearWindow(d, cover);
+    if (!conn) return None;
+    const xcb_query_extension_reply_t *ext = xcb_get_extension_data(conn, &xcb_composite_id);
+    if (!ext || !ext->present) return None;
+    xcb_composite_query_version_reply_t *version = xcb_composite_query_version_reply(
+        conn, xcb_composite_query_version(conn, XCB_COMPOSITE_MAJOR_VERSION,
+                                         XCB_COMPOSITE_MINOR_VERSION), NULL);
+    if (!version) return None;
+    int supported = version->major_version > 0 || version->minor_version >= 3;
+    free(version);
+    if (!supported) return None;
+
+    /* Keep application windows backed so their first frame can be drawn
+     * while the splash is above them. */
+    xcb_generic_error_t *err = xcb_request_check(conn,
+        xcb_composite_redirect_subwindows_checked(conn, root, XCB_COMPOSITE_REDIRECT_AUTOMATIC));
+    if (err) {
+        free(err);
+        return None;
     }
-    XFreePixmap(d, pix);
-    XFlush(d);
-    return ok;
+    xcb_composite_get_overlay_window_reply_t *reply = xcb_composite_get_overlay_window_reply(
+        conn, xcb_composite_get_overlay_window(conn, root), NULL);
+    Window overlay = reply ? reply->overlay_win : None;
+    free(reply);
+    return overlay;
 }
 
 int main(int argc, char **argv)
@@ -89,9 +92,6 @@ int main(int argc, char **argv)
     }
     Window root = DefaultRootWindow(d);
     Atom ready = XInternAtom(d, "_ERM_PHONE_FIRST_PAINT", False);
-    int event, error, major, minor;
-    if (!XCompositeQueryExtension(d, &event, &error) ||
-        !XCompositeQueryVersion(d, &major, &minor) || (major == 0 && minor < 3)) return 0;
     /* A running compositor owns this server's overlay. Never draw over it. */
     char selection[48];
     snprintf(selection, sizeof selection, "_NET_WM_CM_S%d", DefaultScreen(d));
@@ -101,10 +101,12 @@ int main(int argc, char **argv)
 
     XWindowAttributes attr;
     if (!XGetWindowAttributes(d, root, &attr)) return 1;
-    /* Keep the application windows backed while the splash is above them.
-     * Ordinary override-redirect covers can suppress the very frame we await. */
-    XCompositeRedirectSubwindows(d, root, CompositeRedirectAutomatic);
-    Window overlay = XCompositeGetOverlayWindow(d, root);
+    xcb_connection_t *conn = XGetXCBConnection(d);
+    Window overlay = acquire_overlay(conn, root);
+    if (overlay == None) {
+        XCloseDisplay(d); /* Also drops redirection if overlay acquisition failed. */
+        return 0;
+    }
     /* Keep the pointer off the artwork without changing the root cursor. */
     XColor black = {0};
     Pixmap empty = XCreateBitmapFromData(d, overlay, "\0", 1, 1);
@@ -117,9 +119,8 @@ int main(int argc, char **argv)
     /* Inhibit idle blanking only for this connection. The server drops the
      * inhibitor on disconnect, including a crash. Don't alter the user's
      * timeout or synthesize input which could undo an explicit power tap. */
-    xcb_connection_t *conn = XGetXCBConnection(d);
-    int opcode;
-    if (conn && XQueryExtension(d, "MIT-SCREEN-SAVER", &opcode, &event, &error))
+    int opcode, event, error;
+    if (XQueryExtension(d, "MIT-SCREEN-SAVER", &opcode, &event, &error))
         free(xcb_request_check(conn, xcb_screensaver_suspend_checked(conn, 1)));
     long long deadline = now_ms() + ERM_COVER_MS;
     alarm(ERM_COVER_MS/1000 + 2);
@@ -141,8 +142,10 @@ int main(int argc, char **argv)
             !paint(d, overlay, logo, ev.xconfigure.width, ev.xconfigure.height)) break;
     }
     XUndefineCursor(d, overlay);
-    XCompositeReleaseOverlayWindow(d, root);
-    XCompositeUnredirectSubwindows(d, root, CompositeRedirectAutomatic);
+    XFlush(d);
+    xcb_composite_release_overlay_window(conn, root);
+    xcb_composite_unredirect_subwindows(conn, root, XCB_COMPOSITE_REDIRECT_AUTOMATIC);
+    xcb_flush(conn);
     XCloseDisplay(d);
     cairo_surface_destroy(logo);
     return 0;

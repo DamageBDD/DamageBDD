@@ -88,6 +88,7 @@ install -m644 "$kit/greetd-erm.conf" "$share/greetd-erm.conf"
 install -Dm644 -t "$pkg/usr/lib/systemd/system" "$kit/system/erm-phone-key-inhibit.service"
 install -Dm755 "$kit/erm-phone-boot" "$pkg/usr/bin/erm-phone-boot"
 bash "$kit/splash/build.sh" "$pkg"
+bash "$kit/seat/build.sh" "$pkg"
 install -Dm755 bin/erm-login-manager "$pkg/usr/bin/erm-dm"
 for role in greeter session; do
     install -Dm755 "$kit/../erm_$role" "$pkg/usr/lib/erm-$role/bin/erm_$role"

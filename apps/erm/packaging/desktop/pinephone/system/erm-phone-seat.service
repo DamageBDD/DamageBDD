@@ -1,0 +1,29 @@
+[Unit]
+Description=ERM PinePhone Xorg for one greeter and desktop
+After=systemd-logind.service plymouth-quit.service getty@tty1.service
+Conflicts=getty@tty1.service
+PartOf=greetd.service
+StopWhenUnneeded=yes
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=exec
+RuntimeDirectory=erm-phone-seat
+RuntimeDirectoryMode=0755
+UMask=0077
+StandardInput=tty
+TTYPath=/dev/tty1
+TTYReset=no
+TTYVHangup=no
+TTYVTDisallocate=no
+StandardOutput=journal
+StandardError=journal
+ExecStart=/opt/erm-user/bin/erm-phone-seat
+LimitCORE=0
+NoNewPrivileges=yes
+KillMode=control-group
+TimeoutStopSec=4s
+# Never run another greeter on an X server a desktop has used.
+Restart=always
+RestartSec=500ms

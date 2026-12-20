@@ -1,6 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% Owns the temporary greeter Xorg. The authenticated desktop gets a fresh
-%%% Xorg from erm_dm_session_host after greetd replaces the greeter session.
+%%% Owns the temporary greeter Xorg unless the phone seat leases a display.
 %%%-------------------------------------------------------------------
 -module(erm_dm_greeter_host).
 -behaviour(gen_server).
@@ -35,10 +34,16 @@ handle_cast(_, S) -> {noreply, S}.
 handle_info(start_xorg, S) ->
     case erm_dm_xorg:start_greeter_display() of
         {ok, #{port := P, display := D, xauthority := XA}} ->
-            link(P),
-            os:putenv("DISPLAY", binary_to_list(D)),
-            os:putenv("XAUTHORITY", binary_to_list(XA)),
-            _ = erm_display:refresh(),
+            %% Leased displays are already validated and installed. Only a
+            %% freshly started server has a child port and new environment.
+            case P of
+                undefined -> ok;
+                _ ->
+                    link(P),
+                    os:putenv("DISPLAY", binary_to_list(D)),
+                    os:putenv("XAUTHORITY", binary_to_list(XA)),
+                    _ = erm_display:refresh()
+            end,
             self() ! start_wm,
             {noreply, S#state{xorg = P, display = D, xauthority = XA, phase = display_ready}};
         Error ->
@@ -119,8 +124,12 @@ handle_info(_, S) ->
     {noreply, S}.
 terminate(_, S) ->
     erm_dm_ops:stop_port(S#state.wm),
-    erm_dm_ops:stop_port(S#state.xorg),
-    erm_dm_xorg:cleanup(S#state.xauthority),
+    case S#state.xorg of
+        undefined -> ok;
+        Port ->
+            erm_dm_ops:stop_port(Port),
+            erm_dm_xorg:cleanup(S#state.xauthority)
+    end,
     ok.
 code_change(_, S, _) -> {ok, S}.
 

@@ -4,8 +4,39 @@
 -include_lib("kernel/include/file.hrl").
 -export([start_user_display/0, start_greeter_display/0, cleanup/1]).
 
-start_user_display() -> start(display_number(), desktop).
-start_greeter_display() -> start(display_number(), greeter).
+start_user_display() -> start_display(desktop).
+start_greeter_display() -> start_display(greeter).
+
+start_display(Role) ->
+    case erm_dm_config:get(display_source, owned) of
+        {phone_lease, Authority} -> phone_display(Authority);
+        _ -> start(display_number(), Role)
+    end.
+
+phone_display(Authority) ->
+    %% Managed detection validates private ownership, rejects symlinks and
+    %% probes only the inherited pair. Never search for a different login or
+    %% launch a replacement Xorg if the seat or its cookie is unavailable.
+    case {erm_dm_config:pinephone(), erm_dm_config:get(mode, disabled),
+          os:getenv("DISPLAY"), os:getenv("XAUTHORITY")} of
+        {true, Mode, ":0", Authority} when Mode =:= greeter; Mode =:= session_host ->
+            %% The greeter also needs the validated pair in the GTK cache.
+            Result = case Mode of
+                greeter -> erm_display:refresh();
+                session_host -> erm_display:detect()
+            end,
+            checked_lease(Result, Authority);
+        _ -> {error, invalid_phone_display}
+    end.
+
+checked_lease({ok, Env}, Authority) ->
+    case {proplists:get_value(display, Env), proplists:get_value(xauthority, Env)} of
+        {":0", Authority} ->
+            {ok, #{port => undefined, owned => false, display => <<":0">>,
+                   xauthority => list_to_binary(Authority)}};
+        _ -> {error, invalid_phone_display}
+    end;
+checked_lease({error, _}, _) -> {error, phone_display_unavailable}.
 
 start(N, Role) when is_integer(N), N >= 0, N =< 65535 ->
     case {launcher(), os:find_executable("xauth"),

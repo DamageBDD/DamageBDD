@@ -121,6 +121,7 @@ code_change(_, S, _) -> {ok, S}.
 
 start_display() ->
     case erm_dm_config:get(display_source, owned) of
+        {phone_lease, _} -> erm_dm_xorg:start_user_display();
         inherited ->
             %% The existing display manager owns this X server and authority.
             %% session_host mode makes erm_display validate only the inherited

@@ -22,7 +22,8 @@ source_check() {
         rebar.config rebar.lock apps/damage/src/damage.app.src apps/ecai/src/ecai.app.src apps/erm/src/erm.app.src \
         apps/erm/packaging/userspace/rebar3.sh apps/erm/c_src/gtknode4/Makefile \
         apps/erm/packaging/desktop/build.sh apps/erm/packaging/desktop/pinephone/{build.sh,PKGBUILD,phone.install,erm-pinephone-panel.service} \
-        apps/erm/packaging/desktop/pinephone/splash/{build.sh,artwork.c,console.c,cover.c} \
+        apps/erm/packaging/desktop/pinephone/splash/{build.sh,artwork.c,console.c,cover.c,paint.h} \
+        apps/erm/packaging/desktop/pinephone/seat/{build.sh,start.c,broker.c,peer.c,display.c,greetd.toml} \
         apps/ecai/c_src/ecai_nif.c apps/erm/c_src/erm_dpms_nif.c apps/damage/c_src/secrets_pqc_oqs_nif.c; do
         [[ -f $file ]] || fail "Incomplete DamageBDD checkout, missing $file"
     done
@@ -55,7 +56,7 @@ done
 (( ${#missing[@]} == 0 )) || fail "Missing build tools: ${missing[*]}. See packaging/pinephone/README.md."
 [[ $(cc -dumpmachine) == aarch64* ]] || fail 'The C compiler must target aarch64.'
 pkg-config --print-errors --exists gtk4 x11 xcb xcb-dpms xcb-screensaver openssl gmp libsodium liboqs
-pkg-config --print-errors --exists cairo-xlib xcomposite x11-xcb
+pkg-config --print-errors --exists cairo-xlib xcb-composite x11-xcb xau xext libsystemd
 otp=$(erl -boot no_dot_erlang -noshell -noinput -eval '
     true = list_to_integer(erlang:system_info(otp_release)) >= 28,
     true = lists:prefix("aarch64", erlang:system_info(system_architecture)),
@@ -337,21 +338,38 @@ bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
         usr/share/plymouth/themes/erm-pinephone/{erm-pinephone.plymouth,erm-pinephone.script,logo.png} \
         usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session \
         opt/erm-user/bin/{erm-desktop,phone-autostart} opt/erm-user/share/erm-desktop/greetd-erm.conf \
-        opt/erm-user/bin/erm-phone-{console,cover} \
+        opt/erm-user/bin/erm-phone-{console,cover,seat,display} \
+        opt/erm-user/share/erm-desktop/seat/{greetd.toml,greetd-erm.conf,pam_env.conf,seat.sha256} \
+        usr/lib/{systemd/system/erm-phone-seat.service,pam.d/erm-phone-{greeter,user},sysusers.d/erm-seat.conf} \
         usr/lib/systemd/user/erm-session.target \
         usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in ERM DM package."
     done
     grep -Eq '^opt/erm-user/lib/erm-[^/]+/priv/erm_phone_keys$' "$tmp/entries" ||
         fail "Missing native power key helper in ERM DM package."
-    for mod in erm_virtual_keyboard erm_pinephone erm_launcher erm_panel erm_panel_metrics erm_dpms erm_phone_power erm_phone_power_ui; do
+    for mod in erm_desktop erm_dm_xorg erm_dm_greeter_host erm_dm_session_host erm_virtual_keyboard erm_pinephone erm_launcher erm_panel erm_panel_metrics erm_dpms erm_phone_power erm_phone_power_ui; do
         grep -Eq "^opt/erm-user/lib/erm-[^/]+/ebin/$mod[.]beam$" "$tmp/entries" ||
             fail "Missing $mod in ERM DM package."
     done
     tar -xf "$package" .INSTALL usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service \
+        opt/erm-user/bin/erm-phone-{seat,display} \
+        opt/erm-user/share/erm-desktop/seat/{greetd.toml,greetd-erm.conf,pam_env.conf,seat.sha256} \
+        usr/lib/{systemd/system/erm-phone-seat.service,pam.d/erm-phone-{greeter,user},sysusers.d/erm-seat.conf} \
         opt/erm-user/bin/erm-desktop opt/erm-user/share/erm-desktop/greetd-erm.conf \
         usr/bin/erm-phone-boot usr/lib/systemd/system/erm-phone-key-inhibit.service
     cmp opt/erm-user/bin/erm-desktop "$desktop/erm-desktop" || fail 'Stale ERM desktop launcher.'
+    sha256sum -c --quiet --strict opt/erm-user/share/erm-desktop/seat/seat.sha256 ||
+        fail 'Inconsistent ERM seat package.'
+    for config in greetd.toml greetd-erm.conf pam_env.conf; do
+        cmp "opt/erm-user/share/erm-desktop/seat/$config" "$desktop/pinephone/seat/$config" ||
+            fail 'Stale ERM seat configuration.'
+    done
+    for role in greeter user; do
+        cmp "usr/lib/pam.d/erm-phone-$role" "$desktop/pinephone/seat/erm-phone-$role.pam" ||
+            fail 'Stale ERM seat PAM policy.'
+    done
+    cmp usr/lib/systemd/system/erm-phone-seat.service "$desktop/pinephone/system/erm-phone-seat.service" ||
+        fail 'Stale ERM seat service.'
     cmp opt/erm-user/share/erm-desktop/greetd-erm.conf "$desktop/pinephone/greetd-erm.conf" ||
         fail 'Stale ERM phone greetd override.'
     cmp usr/bin/erm-phone-boot "$desktop/pinephone/erm-phone-boot" || fail 'Stale boot splash helper.'

@@ -5,10 +5,13 @@ umask 077
 die() { printf 'PinePhone deploy: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'HELP'
-Usage: packaging/pinephone/deploy.sh [--dry-run] [--no-reboot] [--boot-splash | --splash-only | --restore-splash] [--archive FILE] [[user@]host]
+Usage: packaging/pinephone/deploy.sh [--dry-run] [--no-reboot] [--shared-xorg | --separate-xorg] [--boot-splash | --splash-only | --restore-splash] [--archive FILE] [[user@]host]
 Default: deploy the latest build to $PHONE (or pinephone), enable ERM DM, and reboot.
+Package installs preserve the selected Xorg mode unless you choose one below.
   --dry-run    Check the local archive or standalone helper without contacting the phone.
   --no-reboot  Install and select ERM for the next boot, leaving the phone running.
+  --shared-xorg    Keep one X server from ERM sign-in to the desktop.
+  --separate-xorg  Start a fresh X server after sign-in.
   --boot-splash  Install both packages and enable the splash on extlinux or Manjaro PinePhone Pro.
   --splash-only  Use this checkout's helper with the installed ERM theme. No package transfer.
   --restore-splash  Restore the previous boot settings without reinstalling or rebooting.
@@ -16,11 +19,14 @@ Default: deploy the latest build to $PHONE (or pinephone), enable ERM DM, and re
 HELP
 }
 
-archive='' host='' reboot=yes dry_run=no splash=no operation=install
+archive='' host='' reboot=yes dry_run=no splash=no operation=install xorg=auto
 while (($#)); do
     case $1 in
         --dry-run) dry_run=yes ;;
         --no-reboot) reboot=no ;;
+        --shared-xorg|--separate-xorg)
+            [[ $xorg == auto ]] || die 'Select one Xorg mode.'
+            case $1 in --shared-xorg) xorg=shared ;; --separate-xorg) xorg=separate ;; esac ;;
         --boot-splash|--splash-only|--restore-splash)
             [[ $splash == no ]] || die 'Select one splash option.'
             splash=yes
@@ -43,6 +49,7 @@ root=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 bundle=damage-pinephone-aarch64.tar
 if [[ $operation != install ]]; then
     [[ -z $archive ]] || die 'Standalone splash operations do not use --archive.'
+    [[ $xorg == auto ]] || die 'Xorg mode selection requires a package install.'
     helper=$root/apps/erm/packaging/desktop/pinephone/erm-phone-boot
     [[ -s $helper && -f $helper && ! -L $helper ]] || die "Missing trusted boot helper: $helper"
     bash -n "$helper"
@@ -67,13 +74,14 @@ else
     [[ $digest =~ ^[0-9a-f]{64}$ && $expected == "$digest  $bundle" ]] || die "Invalid $sidecar"
     printf 'Archive: %s\nDestination: %s   Reboot: %s\n' "$archive" "$host" "$reboot"
     printf 'Configure boot splash: %s\n' "$splash"
+    printf 'Xorg mode: %s\n' "$xorg"
     transfer=$archive
 fi
 
 # Run the same checks in private staging directories on both machines. Stream
 # only fixed members to ordinary files, never unpack paths from the archive.
 verify_bundle() {
-    local file=$1 want=$2 actual name pkg version='' current
+    local file=$1 want=$2 mode=$3 actual name pkg version='' current
     actual=$(sha256sum < "$file")
     [[ ${actual%% *} == "$want" ]] || die 'Archive SHA-256 mismatch.'
     tar -tf "$file" > members
@@ -87,6 +95,11 @@ verify_bundle() {
         tar -xOf "$pkg" .PKGINFO > info
         grep -Fxq "pkgname = $name" info && grep -Fxq 'arch = aarch64' info ||
             die "Unexpected package name or architecture in $pkg."
+        if [[ $mode == shared && $name == erm-pinephone-dm ]]; then
+            tar -tf "$pkg" > dm-members
+            [[ $(grep -Fxc 'opt/erm-user/bin/erm-phone-display' dm-members) == 1 ]] ||
+                die 'Shared Xorg support is missing or ambiguous. Rebuild the phone bundle first.'
+        fi
         current=$(sed -n 's/^pkgver = //p' info)
         [[ -n $current && ( -z $version || $current == "$version" ) ]] ||
             die 'Missing or mismatched package versions.'
@@ -110,7 +123,7 @@ cleanup() {
 }
 trap cleanup EXIT
 cd "$work"
-if [[ $operation == install ]]; then verify_bundle "$archive" "$digest"; fi
+if [[ $operation == install ]]; then verify_bundle "$archive" "$digest" "$xorg"; fi
 if [[ $dry_run == yes ]]; then echo 'Dry run passed. No SSH connection made.'; exit 0; fi
 
 # Copy the helper separately so ssh -t keeps stdin available for sudo.
@@ -121,7 +134,13 @@ if [[ $dry_run == yes ]]; then echo 'Dry run passed. No SSH connection made.'; e
 umask 077
 [[ $(uname -m) == aarch64 ]] || die 'Expected an AArch64 phone.'
 if [[ $2 == yes ]]; then command -v systemd-run >/dev/null || die 'Missing systemd-run.'; fi
-if [[ $4 == install ]]; then verify_bundle damage-pinephone-aarch64.tar "$1"; fi
+mode=()
+case $5 in
+    auto) ;;
+    shared|separate) mode=("--$5-xorg") ;;
+    *) die 'Invalid Xorg mode.' ;;
+esac
+if [[ $4 == install ]]; then verify_bundle damage-pinephone-aarch64.tar "$1" "$5"; fi
 if [[ $3 == yes && $4 != restore ]]; then
     command -v mkinitcpio >/dev/null || die 'Boot splash requires an existing mkinitcpio installation.'
     sudo test -s /etc/mkinitcpio.conf || die 'Missing or empty /etc/mkinitcpio.conf.'
@@ -138,8 +157,8 @@ if [[ $4 == install ]]; then
     sudo pacman -U --noconfirm ./damage-pinephone-node.pkg.tar.zst ./erm-pinephone-dm.pkg.tar.zst
     sudo systemctl daemon-reload
     sudo systemctl enable damage.service
-    sudo erm-dm check
-    sudo erm-dm enable --yes
+    sudo erm-dm check "${mode[@]}"
+    sudo erm-dm enable --yes "${mode[@]}"
     boot_command=(sudo erm-phone-boot)
 else
     # Older packages already contain the artwork and greeter. Run only the
@@ -163,6 +182,10 @@ selection=$(sudo erm-dm status)
 printf '%s\n' "$selection"
 grep -Fxq 'ERM login selected for next boot: yes' <<< "$selection" ||
     die 'ERM boot selection was not confirmed. Leaving the phone running.'
+if [[ $5 != auto ]]; then
+    [[ $(grep '^ERM Xorg mode for next boot: ' <<< "$selection") == "ERM Xorg mode for next boot: $5" ]] ||
+        die 'Requested Xorg mode was not confirmed. Leaving the phone running.'
+fi
 if [[ $3 == yes ]]; then
     "${boot_command[@]}" check
     "${boot_command[@]}" enable
@@ -180,4 +203,4 @@ dir=$(ssh "${opts[@]}" -n "$host" 'cd ~ && mktemp -d .damage-pinephone.XXXXXXXXX
 [[ $dir =~ ^\.damage-pinephone\.[a-zA-Z0-9]{10}$ ]] || die 'Unexpected remote staging directory.'
 stage=$dir
 scp "${opts[@]}" "$transfer" install.sh "$host:$stage/"
-ssh "${opts[@]}" -t "$host" "cd ~/$stage && bash install.sh $digest $reboot $splash $operation"
+ssh "${opts[@]}" -t "$host" "cd ~/$stage && bash install.sh $digest $reboot $splash $operation $xorg"

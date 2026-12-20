@@ -16,16 +16,12 @@ main(["check"]) ->
 main([Role]) when Role =:= "greeter"; Role =:= "session"; Role =:= "xsession" ->
     try
         Mode = case Role of "greeter" -> greeter; _ -> session_host end,
+        PrivateHome = os:getenv("HOME"),
         restore_desktop_home(),
         load_erm(),
         {ok, _} = application:ensure_all_started(crypto),
         configure(Mode),
-        case Role of
-            "xsession" ->
-                Dm = application:get_env(erm, display_manager, #{}),
-                application:set_env(erm, display_manager, Dm#{display_source => inherited});
-            _ -> ok
-        end,
+        configure_display(Role, PrivateHome),
         setup_distribution(Mode),
         ok = application:load({application, erm_desktop, [
             {description, "ERM login/session lifecycle"},
@@ -52,6 +48,23 @@ main(_) ->
 
 start(_Type, Mode) -> erm_dm_sup:start_link(Mode).
 stop(_) -> ok.
+
+configure_display("xsession", _) -> set_display_source(inherited);
+configure_display(_, PrivateHome) ->
+    case os:getenv("ERM_PHONE_SHARED_X") of
+        "1" ->
+            %% The helper wrote this login's cookie before starting ERTS.
+            %% Never pass the launcher opt-in on to the WM or desktop apps.
+            true = os:unsetenv("ERM_PHONE_SHARED_X"),
+            true = erm_dm_config:pinephone(),
+            true = filelib:is_regular(filename:join(share_dir(), "pinephone")),
+            set_display_source({phone_lease, filename:join(PrivateHome, "Xauthority")});
+        _ -> ok
+    end.
+
+set_display_source(Source) ->
+    Dm = application:get_env(erm, display_manager, #{}),
+    application:set_env(erm, display_manager, Dm#{display_source => Source}).
 
 load_erm() ->
     case application:load(erm) of

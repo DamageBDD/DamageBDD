@@ -28,20 +28,27 @@ esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
 unset ERM_PHONE_HANDOFF ERM_PHONE_X11_ID
+shared_x=0
 # A package marker, never a login-supplied shell fragment. greetd starts
 # the authenticated host with a fresh environment. Set both sides here.
 if [ -f "$root/share/erm-desktop/pinephone" ]; then
     export ERM_LAYOUT_PROFILE=pinephone ERM_VIRTUAL_KEYBOARD=1
     export GDK_BACKEND=x11 GDK_SCALE=2 GSK_RENDERER=cairo
-    # greetd has cleared the VT. Bridge the interval before BEAM and Xorg
-    # with fresh artwork, never pixels from another account or prompt.
+    # On the original VT-based login, redraw the splash before BEAM and
+    # Xorg start. A shared display keeps its own cover throughout login.
     case "$role" in
         greeter|session)
-            if [ -t 0 ] && [ /proc/self/fd/0 -ef /dev/tty1 ]; then
+            if [ "${ERM_PHONE_SHARED_X:-}" = 1 ]; then
+                # The seat service owns the VT. Only the lease helper may
+                # supply this login's display and private authority.
+                shared_x=1
+                unset DISPLAY XAUTHORITY ERM_DM_TTY_SOCKET ERM_DM_XORG_EXECUTABLE
+            elif [ -t 0 ] && [ /proc/self/fd/0 -ef /dev/tty1 ]; then
                 "$root/bin/erm-phone-console" draw 2>/dev/null || :
             fi ;;
     esac
 fi
+[ "$shared_x" = 1 ] || unset ERM_PHONE_SHARED_X
 release_error() {
     printf 'ERM desktop release: %s: %s\n' "$1" "$2" >&2
     exit 66
@@ -178,6 +185,8 @@ else
         erm_login_ready || { echo 'an authenticated local graphical session is required' >&2; exit 69; }
         ERM_SESSION_ID=herbstluftwm
         export ERM_SESSION_ID
+    elif [ "$shared_x" = 1 ]; then
+        [ -x "$root/bin/erm-phone-display" ] || release_error 'phone display helper missing' "$root/bin/erm-phone-display"
     else
         [ -x "$root/bin/erm-tty-owner" ] || { echo 'native ERM terminal owner is missing' >&2; exit 66; }
         xorg=${ERM_DM_XORG_EXECUTABLE:-$(command -v Xorg || true)}
@@ -197,7 +206,7 @@ else
     case "$ERM_DM_DESKTOP_HOME" in /*) ;; *) echo 'HOME must be absolute' >&2; exit 73 ;; esac
     HOME=$(mktemp -d "$runtime/$role.XXXXXXXX")
     export HOME ERM_DM_DESKTOP_HOME
-    if [ "$role" = greeter ] && [ -f "$root/share/erm-desktop/pinephone" ]; then
+    if [ "$shared_x" = 0 ] && [ "$role" = greeter ] && [ -f "$root/share/erm-desktop/pinephone" ]; then
         # libxcb in the DPMS NIF sees the launch environment, not later
         # os:putenv calls. Reserve the same private path the Xorg host creates.
         ERM_PHONE_X11_ID=${HOME##*.}
@@ -215,6 +224,10 @@ fi
 # No inherited vm.args, sys.config, remote evaluator or distribution name.
 if [ "$role" = check ] || [ "$role" = xsession ]; then
     set -- "$BINDIR/erlexec"
+elif [ "$shared_x" = 1 ]; then
+    # PAM provided this mode for a terminal-free greetd session. Keep the
+    # journal streams across the lease and ERTS execs.
+    set -- "$root/bin/erm-phone-display" "$role" -- "$BINDIR/erlexec"
 else
     # This owner must run before BEAM: an ordinary Erlang port can detach from
     # the controlling VT. It forks Xorg in greetd's original terminal session.

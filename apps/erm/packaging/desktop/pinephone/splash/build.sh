@@ -15,5 +15,5 @@ install -Dm644 -t "$1/usr/share/plymouth/themes/erm-pinephone" \
 cc -std=c11 -O2 -Wall -Wextra -Werror "$here/console.c" -o "$work/erm-phone-console" \
     $(pkg-config --cflags --libs cairo)
 cc -std=c11 -O2 -Wall -Wextra -Werror "$here/cover.c" -o "$work/erm-phone-cover" \
-    $(pkg-config --cflags --libs cairo-xlib x11 xcomposite x11-xcb xcb-screensaver)
+    $(pkg-config --cflags --libs cairo-xlib x11 xcb-composite x11-xcb xcb-screensaver)
 install -Dm755 -t "$1/opt/erm-user/bin" "$work/erm-phone-console" "$work/erm-phone-cover"

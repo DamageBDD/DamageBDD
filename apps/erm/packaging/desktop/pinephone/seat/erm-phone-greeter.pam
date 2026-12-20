@@ -1,0 +1,9 @@
+#%PAM-1.0
+# Stock Arch uses greetd for both roles. Keep the session class from greetd.
+auth     include   greetd
+account  [success=ignore default=die] pam_succeed_if.so quiet user = erm-greeter
+account  include   greetd
+password include   greetd
+# Pass the fixed seat to pam_systemd in the distribution session stack.
+session  [success=ignore default=die] pam_env.so conffile=/opt/erm-user/share/erm-desktop/seat/pam_env.conf readenv=0 user_readenv=0
+session  include   greetd

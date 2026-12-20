@@ -5,7 +5,7 @@ kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
 w=$(mktemp -d /tmp/phone-deploy-test.XXXXXXXX)
 trap 'rm -rf -- "$w"' EXIT
 export HOME="$w/home" TMPDIR="$w" TRACE="$w/actions" LC_ALL=C
-unset PHONE EXPECTED SELECTED FAULT ARCH
+unset PHONE EXPECTED SELECTED FAULT ARCH XORG_STATUS
 mkdir -p "$HOME" "$w/bin" "$w/repo/packaging/pinephone"
 cd "$w/repo"
 cp "$kit"/{deploy,manifest}.sh packaging/pinephone/
@@ -22,7 +22,13 @@ fixture() (
     sha=$(printf "$2%.0s" {1..40})
     for pkg in damage-pinephone-node erm-pinephone-dm; do
         printf 'pkgname = %s\npkgver = 1.0.0.g%s-1\narch = aarch64\n' "$pkg" "${sha:0:12}" > .PKGINFO
-        tar --zstd -cf "$pkg.pkg.tar.zst" .PKGINFO
+        members=(.PKGINFO)
+        if [[ $pkg == erm-pinephone-dm && $2 != a ]]; then
+            mkdir -p opt/erm-user/bin
+            touch opt/erm-user/bin/erm-phone-display
+            members+=(opt/erm-user/bin/erm-phone-display)
+        fi
+        tar --zstd -cf "$pkg.pkg.tar.zst" "${members[@]}"
     done
     echo session > erm-phone-aarch64.run
     echo guide > PINEPHONE.md
@@ -89,7 +95,10 @@ case $cmd in
     erm-phone-boot) [[ ${FAULT:-} != "boot-$1" ]] ;;
     erm-dm)
         [[ ${FAULT:-} != "$1" ]] || exit 1
-        if [[ $1 == status ]]; then echo "ERM login selected for next boot: ${SELECTED:-yes}"; fi ;;
+        if [[ $1 == status ]]; then
+            echo "ERM login selected for next boot: ${SELECTED:-yes}"
+            if [[ -n ${XORG_STATUS:-} ]]; then echo "ERM Xorg mode for next boot: $XORG_STATUS"; fi
+        fi ;;
     systemctl|systemd-run) : ;;
     *) exit 99 ;;
 esac
@@ -122,9 +131,37 @@ grep -q '^scp .*steven@pinephone:' "$TRACE"
 grep -q '^ssh .* -t steven@pinephone ' "$TRACE"
 grep -q '^ssh .*ForwardX11=no' "$TRACE"
 grep -q '^systemctl enable damage.service' "$TRACE"
-grep -q '^erm-dm enable --yes' "$TRACE"
+grep -Fxq 'erm-dm check' "$TRACE"
+grep -Fxq 'erm-dm enable --yes' "$TRACE"
 grep -q '^systemd-run .*reboot' "$TRACE"
 if grep -q '^erm-phone-boot ' "$TRACE"; then exit 1; fi
+attempt failed --shared-xorg --separate-xorg
+[[ ! -s $TRACE ]]
+attempt failed --shared-xorg --splash-only
+[[ ! -s $TRACE ]]
+attempt failed --restore-splash --separate-xorg
+[[ ! -s $TRACE ]]
+attempt failed --shared-xorg --archive "$old/$archive"
+[[ ! -s $TRACE ]]
+grep -q 'Shared Xorg support is missing' "$w/log"
+attempt ok --shared-xorg --dry-run
+[[ ! -s $TRACE ]]
+XORG_STATUS=shared attempt ok --shared-xorg --boot-splash steven@pinephone
+grep -Fxq 'sudo erm-dm check --shared-xorg' "$TRACE"
+grep -Fxq 'sudo erm-dm enable --yes --shared-xorg' "$TRACE"
+grep -Fxq 'erm-phone-boot enable' "$TRACE"
+grep -q '^systemd-run .*reboot' "$TRACE"
+XORG_STATUS=separate attempt ok --separate-xorg --no-reboot
+grep -Fxq 'sudo erm-dm check --separate-xorg' "$TRACE"
+grep -Fxq 'sudo erm-dm enable --yes --separate-xorg' "$TRACE"
+if grep -q '^systemd-run ' "$TRACE"; then exit 1; fi
+for fault in check enable status; do FAULT=$fault XORG_STATUS=shared attempt failed --shared-xorg; done
+attempt failed --shared-xorg --boot-splash
+if grep -q '^erm-phone-boot ' "$TRACE"; then exit 1; fi
+XORG_STATUS=separate attempt failed --shared-xorg
+XORG_STATUS=shared attempt failed --separate-xorg
+XORG_STATUS=$'shared\nERM Xorg mode for next boot: separate' attempt failed --shared-xorg
+echo 'ok - Xorg mode selection, explicit rollback, legacy bundle rejection and no reboot on mismatch'
 attempt ok --boot-splash steven@pinephone
 grep -q '^pacman -S --needed --noconfirm plymouth' "$TRACE"
 grep -q '^erm-phone-boot check' "$TRACE"

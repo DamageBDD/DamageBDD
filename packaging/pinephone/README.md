@@ -41,6 +41,36 @@ packaging/pinephone/deploy.sh --archive /path/to/damage-pinephone-aarch64.tar st
 
 On a fresh phone, follow **First owner** below to provision the wallet. Until then the node service waits for `owner.config`. Deployments never initialize or replace the wallet. If a check fails after installation, inspect `sudo erm-dm status` before rebooting. Installed packages may already have changed. Use `sudo erm-dm restore --yes` to restore the previous boot selection.
 
+### Keep one Xorg server through login
+
+On a PinePhone Pro with a working SSH recovery login, use this to install the full build, select the shared server and reboot. It preserves the current boot splash configuration.
+
+```sh
+packaging/pinephone/deploy.sh --shared-xorg steven@pinephone
+```
+
+First installs default to separate rootless X servers. Later deployments preserve the selected mode when no mode flag is supplied. Use `--no-reboot` to inspect the result first. The splash-only command cannot install the new display service.
+
+**Trade-off.** In shared mode, `erm-phone-seat.service` runs the native Xorg server as root on tty1. This increases the privilege of the display server. The controller drops to the dedicated `erm-seat` account before accepting requests. Greetd uses its terminal-free mode and retains responsibility for PAM and the login lifetime. The two private PAM services include the existing greetd policy and pass the X11 seat and VT to logind. The package leaves the distribution's PAM files alone.
+
+The controller checks the connecting process and its active local logind session. The greeter and the authenticated user receive different private Xauthority files. After the greeter exits, the controller revokes its X SECURITY authorization, disconnects clients using it and waits for the server before granting desktop access. The ERM logo stays on the X root window between the two window managers. GTKGS first paint removes the cover. Both window managers require trusted X11 access, so only use a trusted system greeter. A shared server does not isolate arbitrary hostile X clients. Logout ends the entire X server before the next greeter.
+
+The shared path needs greetd 0.10.3 or newer with `vt = "none"`, the stock single greetd PAM policy, logind on seat0, `/usr/lib/Xorg` with SECURITY, and a kernel with SO_PEERPIDFD. Preflight checks the installed files, policy layout, version and kernel support. The display extension and active logind seat can only be checked during a real login. Failure to verify a session denies access. No user receives the server's startup cookie.
+
+After login, check the journal from the build host.
+
+```sh
+ssh -xt steven@pinephone 'sudo journalctl -b -u erm-phone-seat -u greetd --no-pager'
+```
+
+Look for the same Xorg PID in the greeter, revocation and desktop entries. Try a rejected password, then a successful login. Check touch input, the desktop, idle blanking and wake. Log out and confirm a new PID for the next greeter. A display driver can still change the panel mode independently.
+
+To recover the previous two-server ERM mode over SSH, save your work and run
+
+```sh
+ssh -xt steven@pinephone 'sudo erm-dm enable --separate-xorg --yes && sudo systemctl reboot'
+```
+
 ### Power button and screen timeout
 
 On the ERM desktop open **Power & screen** or hold the power button and tap **Power settings**. Changes take effect when you tap **Save settings**. Each login has its own `$XDG_CONFIG_HOME/erm/phone-power.json`, normally `~/.config/erm/phone-power.json`. The greeter uses the defaults independently. These controls run only in the managed ERM phone environment.
@@ -81,13 +111,13 @@ For manual setup with the updated package installed, run `sudo erm-phone-boot ch
 
 Some Manjaro Pro installations still request `panel_simple` in `/etc/mkinitcpio.conf`. If that module is missing, the helper checks the preset kernel's `modules.builtin` for the HX8394 panel driver. Only then does it remove the obsolete entry from the literal `MODULES` list. For example, `MODULES=(rockchipdrm panel_simple pwm_bl)` becomes `MODULES=(rockchipdrm pwm_bl)`. The correction stays active for future kernel builds. Other missing modules still stop setup and prevent reboot.
 
-The 720×1440 U-Boot background, Plymouth, greeter and desktop startup all use the same ERM artwork. The first greeter requests framebuffer preservation. On tty1, greetd clears the console before starting each session. ERM sets a matching background and renders a lower-resolution version of the logo in text cells while Xorg starts. The bootloader, kernel or display driver can still briefly blank the physical panel when switching modes.
+The 720×1440 U-Boot background, Plymouth, greeter and desktop startup all use the same ERM artwork. The first greeter requests framebuffer preservation. In separate-server mode, greetd clears tty1 before starting each session. ERM sets a matching background and renders a lower-resolution version of the logo in text cells while Xorg starts. The bootloader, kernel or display driver can still briefly blank the physical panel when switching modes.
 
 Each new X server displays the full-resolution logo over the starting windows. GTKGS signals the first painted frame of the ERM sign-in window, where the chooser fades in over 240 ms. A successful sign-in reveals the logo again. The fresh user session keeps it until the ERM Desktop launcher paints. The panel and node can finish independently. Cancelling or failing authentication keeps the sign-in controls visible. No screenshots, X cookies or saved frames pass between logins.
 
-On the phone the X11 cover pauses automatic idle blanking while visible. It closes on first paint, on owner exit or after 45 seconds. If XComposite is unavailable or another compositor already owns the display, startup continues without the cover. Signing in still works without Plymouth. The optional boot splash controls only the earlier boot stages.
+On the phone the X11 cover pauses automatic idle blanking while visible. It closes on first paint, on owner exit or after 45 seconds. If the X server lacks the Composite extension or another compositor already owns the display, startup continues without the cover. Signing in still works without Plymouth. The optional boot splash controls only the earlier boot stages.
 
-The phone's greetd service reserves tty1 and hides its text cursor until the service stops. Both ERM hosts keep tty1 as Xorg's controlling terminal and send startup output to the journal. Inspect it with `sudo journalctl -b -t erm-phone-greeter -t erm-phone-session`. Without the journal socket the host writes a private `$XDG_RUNTIME_DIR/erm-dm/<role>.<id>/host.log` for that launch. Serial and other login consoles retain their normal output.
+In separate-server mode the phone's greetd service reserves tty1 and hides its text cursor until the service stops. Both ERM hosts keep tty1 as Xorg's controlling terminal and send startup output to the journal. Inspect it with `sudo journalctl -b -t erm-phone-greeter -t erm-phone-session`. Without the journal socket the host writes a private `$XDG_RUNTIME_DIR/erm-dm/<role>.<id>/host.log` for that launch. Serial and other login consoles retain their normal output.
 
 For a phone with the splash already enabled, deploy the updated DM package with `packaging/pinephone/deploy.sh steven@pinephone` after rebuilding the bundle. This refreshes the greetd override for the next boot and leaves the boot partition alone. The splash-only command updates neither the desktop launcher nor the greetd override.
 
@@ -232,7 +262,7 @@ With ERM DM, upgrade the DM package with the node and check the boot selection a
 
 ## Build from a complete DamageBDD checkout
 
-Use a native AArch64 build host or the existing linux/arm64 Docker builder. Build as a regular user with a local passwd entry. The host needs a full OTP 28+ toolchain with compiler, NIF headers and erl_interface, rebar3, git, makepkg, base-devel, util-linux, zstd, GTK4, Cairo with Xlib, libXcomposite, X11/XCB including DPMS and screensaver, GMP, OpenSSL, libsodium and liboqs. The original publishing feature also checks Shumate. Set `ERM_BUILD_OTP_ROOT` and `ERM_BUILD_REBAR3` if the tools are installed in custom locations.
+Use a native AArch64 build host or the existing linux/arm64 Docker builder. Build as a regular user with a local passwd entry. The host needs a full OTP 28+ toolchain with compiler, NIF headers and erl_interface, rebar3, git, makepkg, base-devel, util-linux, zstd, GTK4, Cairo with Xlib, libXau, libXext, libsystemd, X11/XCB including Composite, DPMS and screensaver, GMP, OpenSSL, libsodium and liboqs. The original publishing feature also checks Shumate. Set `ERM_BUILD_OTP_ROOT` and `ERM_BUILD_REBAR3` if the tools are installed in custom locations.
 
 From the repository root, run the source and installer tests first. The final command is the local build only. It does not upload or mint anything.
 
@@ -323,8 +353,11 @@ bash apps/erm/test/phone_power_ui/run.sh
 # Install mkimage on the build host to include the real PinePhone Pro script tests.
 bash apps/erm/test/phone_boot_splash/run.sh
 bash apps/erm/test/phone_dm_boot/run.sh
-# Requires xvfb-run, xauth, OTP headers, GTK4, Cairo, XComposite, X11/XCB and XCB screensaver.
+# Requires xvfb-run, xauth, OTP headers, GTK4, Cairo, X11/XCB, XCB Composite and XCB screensaver.
 bash apps/erm/test/phone_splash/run.sh
+# Shared mode also uses libsystemd, libXau and libXext. The negative
+# reconnection check intentionally produces an X11 invalid-key message.
+bash apps/erm/test/phone_seat/run.sh
 # Requires xvfb-run, libXtst, X11 and XCB DPMS and screen saver headers.
 bash apps/erm/test/phone_keys/run.sh --with-dpms
 ```
