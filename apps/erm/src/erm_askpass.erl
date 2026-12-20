@@ -50,15 +50,15 @@ dialog(Server, Mode, Prompt) ->
 
 tree(Mode, Prompt, Ref) ->
     Title = case Mode of password -> "Authentication"; text -> "Input required" end,
-    [{window, askpass_window, [{title, Title}, {width, 340}, {height, 190},
+    [{window, askpass_window, [{title, Title}, {width, 340}, {height, 210},
         {show, false}, {modal, true}, {chat_shortcuts, true}, {data, Ref}], [
         {frame, [{orient, vertical}, {spacing, 10}, {margin, 14}], [
             {label, [{text, Prompt}, {wrap, true}]},
             {entry, askpass_entry, [{secret, Mode =:= password}, {enable, false},
-                {hexpand, true}, {data, Ref}]},
+                {height, 48}, {hexpand, true}, {data, Ref}]},
             {frame, [{orient, horizontal}, {spacing, 8}], [
-                {button, askpass_cancel, [{label, "Cancel"}, {hexpand, true}, {data, Ref}]},
-                {button, askpass_submit, [{label, "OK"}, {hexpand, true}, {data, Ref}]}
+                {button, askpass_cancel, [{label, "Cancel"}, {height, 48}, {hexpand, true}, {data, Ref}]},
+                {button, askpass_submit, [{label, "OK"}, {height, 48}, {hexpand, true}, {data, Ref}]}
             ]}
         ]}
     ]}].
@@ -101,7 +101,7 @@ terminal(Mode, Prompt) ->
     case Mode of
         password ->
             ok = io:put_chars(Prompt),
-            result(password, io:get_password());
+            result(password, io:get_password(group_leader()));
         text ->
             Line = io:get_line(Prompt),
             result(text, string:trim(Line, trailing, "\r\n"))

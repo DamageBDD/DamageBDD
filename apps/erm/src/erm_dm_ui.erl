@@ -104,15 +104,21 @@ restore_auth(#{user := User, session := Session, phase := Phase, last_error := E
 
 tree(S = #{users := Users, sessions := Sessions}) ->
     P = properties(S),
+    {Width, Height, Margin, Spacing, RowHeight, OptionsAlign, Class} =
+        case erm_dm_config:pinephone() of
+            true -> {360, 640, 10, 12, 54, fill, "erm-dm dm-phone"};
+            false -> {422, 325 + 43 * min(3, max(1, length(Users))),
+                      18, 16, 43, start, 'erm-dm'}
+        end,
     AccountList = listbox(dm_users, [account_label(U) || U <- Users],
-        index_of(maps:get(user, S), username, Users), 3, P),
+        index_of(maps:get(user, S), username, Users), 3, RowHeight, P),
     SessionsList = listbox(dm_sessions, [maps:get(label, X) || X <- Sessions],
-        index_of(maps:get(session, S), id, Sessions), 2, P),
-    [{window, dm_window, [{title, "ERM Sign In"}, {class, 'erm-dm'}, {map, false},
-                          {width, 422}, {height, 325 + 43 * min(3, max(1, length(Users)))},
+        index_of(maps:get(session, S), id, Sessions), 2, RowHeight, P),
+    [{window, dm_window, [{title, "ERM Sign In"}, {class, Class}, {map, false},
+                          {width, Width}, {height, Height},
                           {min_width, 265}, {min_height, 200}], [
         {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never}], [
-            {frame, dm_root, [{orient, vertical}, {spacing, 16}, {margin, 18},
+            {frame, dm_root, [{orient, vertical}, {spacing, Spacing}, {margin, Margin},
                               {class, 'dm-card'}, {vexpand, true}, {valign, center}], [
                 {frame, dm_header, [{orient, vertical}, {spacing, 3}], [
                     {label, dm_brand, [{text, "ERM"}, {class, 'dm-brand'}, {align, start}]},
@@ -130,7 +136,7 @@ tree(S = #{users := Users, sessions := Sessions}) ->
                     {button, dm_cancel, [{label, "Cancel sign-in"}, {class, 'dm-quiet'} | maps:get(dm_cancel, P)]}
                 ]},
                 {frame, dm_settings, [{orient, vertical}, {spacing, 6}], [
-                    {button, dm_options, [{class, 'dm-disclosure'}, {align, start} | maps:get(dm_options, P)]},
+                    {button, dm_options, [{class, 'dm-disclosure'}, {align, OptionsAlign} | maps:get(dm_options, P)]},
                     {motion, dm_advanced, maps:get(dm_advanced, P), [
                         {frame, dm_advanced_content, [{orient, vertical}, {spacing, 6}], [
                             {label, dm_session_title, [{text, "Desktop session"},
@@ -148,9 +154,9 @@ tree(S = #{users := Users, sessions := Sessions}) ->
         ]}
     ]}].
 
-listbox(Name, Items, Selected, MaxRows, Props) ->
+listbox(Name, Items, Selected, MaxRows, RowHeight, Props) ->
     {listbox, Name, [{items, Items}, {selection, single}, {selected_index, Selected},
-                     {hscroll, never}, {min_height, min(MaxRows, max(1, length(Items))) * 43},
+                     {hscroll, never}, {min_height, min(MaxRows, max(1, length(Items))) * RowHeight},
                      {class, 'dm-choices'} | maps:get(Name, Props)]}.
 
 account_label(#{username := User, display_name := Name}) when Name =/= User, Name =/= <<>> ->
@@ -300,6 +306,9 @@ stylesheet() ->
       ".erm-dm .dm-disclosure { color: #45675a; font-size: 13px; padding: 0 5px;"
       " background-color: transparent; border: 1px solid transparent; }"
       ".erm-dm .dm-quiet:hover, .erm-dm .dm-disclosure:hover { background-color: #e7efe9; }"
-      ".erm-dm button:focus-visible, .erm-dm row:focus-visible { outline: 2px solid #146552; outline-offset: 1px; }">>.
+      ".erm-dm button:focus-visible, .erm-dm row:focus-visible { outline: 2px solid #146552; outline-offset: 1px; }"
+      ".erm-dm.dm-phone .dm-card { padding: 14px; }"
+      ".erm-dm.dm-phone .dm-choices row, .erm-dm.dm-phone button { min-height: 48px; font-size: 16px; }"
+      ".erm-dm.dm-phone .dm-disclosure { min-height: 48px; font-size: 15px; }">>.
 
 safe(F) -> try F() catch C:R -> {error, {C, R}} end.

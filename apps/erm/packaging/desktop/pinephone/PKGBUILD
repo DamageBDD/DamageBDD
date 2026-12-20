@@ -1,0 +1,17 @@
+pkgname=erm-pinephone-dm
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='ERM touchscreen login and session for PinePhone via greetd (selects ERM on first install)'
+arch=('aarch64')
+license=('Apache-2.0')
+depends=('bash' 'coreutils' 'glibc' 'gcc-libs' 'openssl' 'ncurses' 'zlib' 'systemd'
+         'util-linux' 'gtk4' 'libxcb' 'libx11' 'greetd' 'herbstluftwm' 'xorg-server'
+         'xf86-input-libinput' 'xorg-xauth' 'xorg-xdpyinfo' 'dbus' 'ttf-dejavu')
+conflicts=('erm-user')
+backup=('etc/erm/greeter.config' 'etc/erm/session-host.config' 'etc/greetd/erm.toml')
+install=phone.install
+options=('!strip' '!debug')
+package() {
+    cp -a -- "$startdir/payload/." "$pkgdir/"
+    chown -R 0:0 "$pkgdir"
+}

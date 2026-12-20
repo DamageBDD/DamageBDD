@@ -131,7 +131,8 @@ start_helper(User, SessionId) ->
         false ->
             {error, {auth_helper_missing, Helper}};
         true ->
-            Env = sanitized_env(["GREETD_SOCK", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"]),
+            Env = sanitized_env(["GREETD_SOCK", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"
+                                 | erm_dm_config:phone_env()]),
             try
             Port = open_port({spawn_executable, Helper}, [
                 binary,

@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
+#include "gtknode4/erm_virtual_keyboard.h"
 #include <glib-unix.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -211,7 +212,8 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   prompt_window = gtk_window_new();
   gtk_window_set_title(GTK_WINDOW(prompt_window), title);
   gtk_window_set_modal(GTK_WINDOW(prompt_window), TRUE);
-  gtk_window_set_default_size(GTK_WINDOW(prompt_window), 360, -1);
+  gboolean touch = erm_vk_enabled();
+  gtk_window_set_default_size(GTK_WINDOW(prompt_window), 360, touch ? 640 : -1);
   gtk_window_set_decorated(GTK_WINDOW(prompt_window), FALSE);
   gtk_widget_add_css_class(prompt_window, "erm-auth");
 
@@ -223,6 +225,7 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   gtk_widget_set_margin_end(box, 12);
 
   GtkWidget *heading = gtk_label_new(title);
+  gtk_label_set_wrap(GTK_LABEL(heading), TRUE);
   gtk_widget_add_css_class(heading, "auth-title");
   gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
   gtk_box_append(GTK_BOX(box), heading);
@@ -246,6 +249,10 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   GtkWidget *cancel = gtk_button_new_with_label("Cancel");
   GtkWidget *ok = gtk_button_new_with_label("Continue");
+  if (touch) {
+    gtk_widget_set_size_request(cancel, -1, 48);
+    gtk_widget_set_size_request(ok, -1, 48);
+  }
   gtk_widget_set_halign(row, GTK_ALIGN_END);
   gtk_widget_set_margin_top(row, 8);
   gtk_widget_add_css_class(cancel, "auth-back");
@@ -260,7 +267,16 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   g_signal_connect(keys, "key-pressed", G_CALLBACK(prompt_key), NULL);
   gtk_widget_add_controller(prompt_window, keys);
   gtk_window_set_default_widget(GTK_WINDOW(prompt_window), ok);
-  gtk_window_set_child(GTK_WINDOW(prompt_window), box);
+  /* Even a visible PAM challenge (for example a second factor) is private. */
+  GtkWindow *win = GTK_WINDOW(prompt_window);
+  gtk_window_set_child(win, needs_input ? erm_vk_wrap(win, box, TRUE, NULL) : box);
+  if (needs_input) {
+    GtkEditable *text = gtk_editable_get_delegate(GTK_EDITABLE(prompt_entry));
+    if (GTK_IS_TEXT(text))
+      gtk_text_set_input_hints(GTK_TEXT(text), GTK_INPUT_HINT_PRIVATE |
+                               GTK_INPUT_HINT_NO_SPELLCHECK | GTK_INPUT_HINT_NO_EMOJI);
+    erm_vk_watch(prompt_entry);
+  }
   gtk_window_set_focus(GTK_WINDOW(prompt_window), needs_input ? prompt_entry : ok);
   gtk_window_present(GTK_WINDOW(prompt_window));
   emit("state:prompt");

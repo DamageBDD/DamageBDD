@@ -7,7 +7,8 @@ askpass_test_() ->
         fun text_submit/0,
         fun mask_lost/0,
         fun cancellation/0,
-        fun escape/0
+        fun escape/0,
+        fun concurrent_prompts/0
     ]}.
 
 setup() ->
@@ -51,7 +52,7 @@ reply(Owner) ->
 masked_return() ->
     {Owner, Entry} = prompt(fun erm_askpass:ask_password/1),
     ?assertEqual(true, gtkgs:read(Entry, secret)),
-    Sample = <<"  spaced password  ">>,
+    Sample = <<"  café #42!  "/utf8>>,
     ok = gtkgs:config(Entry, {text, Sample}),
     ok = gtkgs:inject(Entry, activate, #{key => return}),
     ?assertEqual(Sample, reply(Owner)),
@@ -81,3 +82,13 @@ mask_lost() ->
     ok = gtkgs:config(Entry, [{secret, false}, {text, <<"unmasked">>}]),
     ok = gtkgs:inject(object(Owner, askpass_submit), clicked, #{}),
     ?assertEqual({error, {no_user_input_available, password}}, reply(Owner)).
+
+concurrent_prompts() ->
+    {First, Secret} = prompt(fun erm_askpass:ask_password/1),
+    {Second, Text} = prompt(fun erm_askpass:ask_text/1),
+    ok = gtkgs:config(Secret, {text, <<"secret">>}),
+    ok = gtkgs:config(Text, {text, <<"ordinary">>}),
+    ok = gtkgs:inject(object(First, askpass_window), hidden, #{}),
+    ?assertEqual({error, {user_cancelled, password}}, reply(First)),
+    ok = gtkgs:inject(Text, activate, #{key => return}),
+    ?assertEqual("ordinary", reply(Second)).

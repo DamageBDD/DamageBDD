@@ -1,0 +1,10 @@
+[Unit]
+Description=Show ERM Home after successful login
+PartOf=erm-pinephone.service
+After=erm-pinephone.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/erm-user/erm-phone open home
+TimeoutStartSec=150
+NoNewPrivileges=yes

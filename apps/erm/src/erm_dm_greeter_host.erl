@@ -62,14 +62,10 @@ handle_info(start_wm, S) ->
 handle_info(await_wm, S) ->
     case erm_dm_ops:run("herbstclient", ["version"], 1000) of
         {ok, _} ->
-            %% This WM owns only the greeter display. Keep both the chooser and
-            %% the native PAM prompt centered on a single, quiet background.
+            %% This WM owns only the greeter display, never the user's desktop.
             _ = erm_dm_ops:run("herbstclient", [
                 "chain", ",", "keyunbind", "--all",
-                ",", "mouseunbind", "--all",
-                ",", "rule", "focus=on", "floating=on", "floatplacement=center",
-                ",", "attr", "theme.floating.title_when", "never",
-                ",", "attr", "theme.floating.border_width", "0",
+                ",", "mouseunbind", "--all"] ++ greeter_layout() ++ [
                 ",", "set", "frame_gap", "0",
                 ",", "set", "frame_border_width", "0",
                 ",", "set", "frame_bg_active_color", "#f1f5f1",
@@ -123,3 +119,20 @@ terminate(_, S) ->
     erm_dm_xorg:cleanup(S#state.xauthority),
     ok.
 code_change(_, S, _) -> {ok, S}.
+
+greeter_layout() ->
+    case erm_dm_config:pinephone() of
+        true ->
+            %% A single max frame lets the active PAM prompt and its in-process
+            %% keyboard use the whole output. Closing it uncovers the chooser.
+            [",", "set_layout", "max",
+             ",", "rule", "focus=on", "floating=off",
+             ",", "attr", "theme.tiling.title_when", "never",
+             ",", "attr", "theme.tiling.border_width", "0",
+             ",", "set", "window_gap", "0",
+             ",", "set", "frame_padding", "0"];
+        false ->
+            [",", "rule", "focus=on", "floating=on", "floatplacement=center",
+             ",", "attr", "theme.floating.title_when", "never",
+             ",", "attr", "theme.floating.border_width", "0"]
+    end.

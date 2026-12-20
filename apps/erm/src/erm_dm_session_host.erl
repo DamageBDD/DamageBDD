@@ -397,10 +397,13 @@ update_activation_environment(Keys) ->
 
 environment_keys() -> ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS" | managed_keys()].
 managed_keys() ->
+    %% Publish the phone's physical scale and keyboard policy to the user
+    %% manager and clear them again on logout. Leave desktop logins alone.
+    PhoneKeys = erm_dm_config:phone_env(),
     ["DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
      "XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "XDG_SESSION_ID", "XDG_SEAT",
      "XDG_VTNR", "ERM_SESSION_ID", "ERM_MANAGED_SESSION", "ERM_HLWM_SESSION_TOKEN",
-     "ERM_SESSION_OWNER_PID", "ERM_SESSION_OWNER_START"].
+     "ERM_SESSION_OWNER_PID", "ERM_SESSION_OWNER_START" | PhoneKeys].
 
 snapshot(S) ->
     #{phase => S#state.phase, display => S#state.display,

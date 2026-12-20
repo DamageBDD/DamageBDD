@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Add a system greeter to the trusted, signed-off phone release without ever
+# using a login's mutable ~/.local tree as privileged or pre-login code.
+set -euo pipefail
+umask 022
+die() { echo "ERM PinePhone DM: $*" >&2; exit 1; }
+[[ $# == 1 && -f $1 ]] || die 'Usage: build.sh pinephone PATH/erm-phone-aarch64.run'
+[[ $EUID != 0 && $(uname -sm) == 'Linux aarch64' ]] || die 'Build unprivileged on Linux aarch64.'
+kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
+erm=$(cd "$kit/../../.." && pwd -P)
+output=$PWD
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+pkg=$work/payload
+release=$pkg/opt/erm-user
+share=$release/share/erm-desktop
+
+# Read the data tail of the self-extractor without invoking the installer.
+line=$(LC_ALL=C awk '/^__PHONE_ARCHIVE__$/ { print NR + 1; exit }' "$1")
+[[ $line =~ ^[0-9]+$ ]] || die 'Not an ERM phone installer.'
+tail -n +"$line" -- "$1" > "$work/session.tar.zst"
+digest=$(sha256sum "$work/session.tar.zst" | cut -d' ' -f1)
+head -n "$((line - 1))" -- "$1" | grep -Fq "'$digest'" || die 'Installer checksum failure.'
+tar --zstd --no-same-owner -C "$work" -xf "$work/session.tar.zst" erm-phone
+cd "$work/erm-phone"
+[[ -z $(find . ! -type d ! -type f -print -quit) ]] || die 'Invalid release file type.'
+sha256sum -c --quiet MANIFEST.sha256
+find . -type f ! -path ./MANIFEST.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum |
+    cmp - MANIFEST.sha256 || die 'Unexpected release files.'
+read -r erts vsn extra < releases/start_erl.data || :
+[[ $erts =~ ^[0-9]+([.][0-9]+)*$ && $vsn =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && -z $extra ]] ||
+    die 'Invalid release version.'
+[[ $(od -An -j18 -N2 -tu2 "erts-$erts/bin/beam.smp" | tr -d ' ') == 183 ]] ||
+    die 'Expected an AArch64 release.'
+[[ $(erl -boot no_dot_erlang -noshell -eval 'io:format("~s",[hd(string:split(erlang:system_info(version),"."))]),halt().') == "${erts%%.*}" ]] ||
+    die 'Build using the same major Erlang version as the phone release.'
+mkdir -p "$release/bin" "$share"
+mv "erts-$erts" lib releases BUILD sys.config.template "$release/"
+# Use a separate unit so a private older installer cannot shadow the new
+# renderer or start a second ERM. Leave personal releases untouched.
+sed 's/^unit=erm\(-phone\)\?\.service$/unit=erm-pinephone.service/' erm-phone > "$release/erm-phone"
+grep -qx 'unit=erm-pinephone.service' "$release/erm-phone" || die 'Unsupported ERM launcher.'
+chmod 0755 "$release/erm-phone"
+cd "$release"
+set -- lib/erm-*/ebin
+[[ $# == 1 && -s $1/erm.app && -s $1/erm_pinephone.beam ]] || die 'Missing phone ERM application.'
+ebin=$release/$1
+priv=${ebin%/ebin}/priv
+# Rebuild even when the installer predates the keyboard or dropped DM helpers.
+erlc -I "$erm/src" -o "$ebin" "$erm/src/"{erm_desktop,erm_display,erm_dm*,erm_log,erm_askpass,erm_virtual_keyboard,gtkgs,gtkgs_motion,gtknode4*}.erl
+cp -R "$erm/c_src" "$work/c_src"
+make -B -C "$work/c_src" -f Makefile.dm TARGET="$priv/erm_greetd_auth" TTY_TARGET="$priv/erm_tty_owner"
+make -B -C "$work/c_src/gtknode4" SHUMATE_LIBS= SHUMATE_CFLAGS= PRIV_BIN="$priv/bin" all
+(cd "$priv" && sha256sum erm_greetd_auth bin/gtknode4 ../ebin/erm_virtual_keyboard.beam) \
+    > "$share/keyboard.sha256"
+install -m755 "$priv/erm_tty_owner" bin/erm-tty-owner
+install -m755 "$kit/../erm-desktop" "$kit/../erm-login-manager" "$kit/phone-autostart" bin/
+# Accept only a clean boot script without user startup hooks.
+erl -boot no_dot_erlang -noshell -eval '
+    [Dir,Ebin] = init:get_plain_arguments(),
+    lists:foreach(fun(M) ->
+        {ok,{M,_}} = beam_lib:chunks(filename:join(Ebin,atom_to_list(M) ++ ".beam"),[exports])
+    end,[erm_pinephone,erm_cli,erm_cli_server,erm_cli_apps,erm_virtual_keyboard,erm_dm_ui]),
+    {ok,B} = file:read_file(filename:join(Dir,"start_clean.boot")),
+    {script,_,Ops} = binary_to_term(B),
+    false = lists:member({apply,{c,erlangrc,[]}},Ops),
+    [kernel,stdlib] = [A || {apply,{application,F,[A|_]}} <- Ops, F=:=start_boot orelse F=:=start],
+    ok = file:write_file(filename:join(Dir,"desktop_clean.boot"),B), halt().' -extra "releases/$vsn" "$ebin"
+touch "$share/pinephone"
+install -m644 "$kit/../../greetd/config.toml" "$share/greetd.toml"
+# One VT only. The optional desktop switch service is deliberately absent.
+sed '/^Wants=erm-greetd-switch.service$/d' "$kit/../greetd-erm.conf" > "$share/greetd-erm.conf"
+install -Dm755 bin/erm-login-manager "$pkg/usr/bin/erm-dm"
+for role in greeter session; do
+    install -Dm755 "$kit/../erm_$role" "$pkg/usr/lib/erm-$role/bin/erm_$role"
+done
+for dir in sysusers tmpfiles; do
+    head -1 "$kit/../erm-greeter.$dir" > "$work/$dir"
+    install -Dm644 "$work/$dir" "$pkg/usr/lib/$dir.d/erm-greeter.conf"
+done
+install -Dm644 "$share/greetd.toml" "$pkg/etc/greetd/erm.toml"
+install -Dm644 "$kit/../../sysconfig/greeter.config" "$pkg/etc/erm/greeter.config"
+# Opt both clean greeter and authenticated ERM into the same renderer policy.
+for config in "$pkg/etc/erm/greeter.config" sys.config.template; do
+    if ! grep -Fq '{virtual_keyboard,' "$config"; then
+        sed -i '/^[[:space:]]*{erm, \[$/a\        {virtual_keyboard, true},' "$config"
+    fi
+    grep -Fq '{virtual_keyboard, true}' "$config" || die 'Unsupported ERM keyboard profile.'
+done
+install -Dm644 "$kit/session-host.config" "$pkg/etc/erm/session-host.config"
+install -Dm644 -t "$pkg/usr/lib/systemd/user" "$kit/../erm-session.target" "$kit/"*.service
+find . -type d -exec chmod 0755 {} +
+find . -type f -perm /111 -exec chmod 0755 {} +
+find . -type f ! -perm /111 -exec chmod 0644 {} +
+bin/erm-desktop check-release
+cd "$work"
+cp "$kit/phone.install" .
+sed "s/@VERSION@/${vsn//-/./}/" "$kit/PKGBUILD" > PKGBUILD
+PKGDEST="$output" PKGEXT=.pkg.tar.zst makepkg --nodeps --clean

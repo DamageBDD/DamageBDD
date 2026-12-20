@@ -3,6 +3,7 @@
 #include "gtknode4_motion.h"
 #include "gtknode4_orbit.h"
 #include "gtknode4_clamp.h"
+#include "erm_virtual_keyboard.h"
 
 #include <errno.h>
 #include <math.h>
@@ -98,6 +99,7 @@ typedef struct {
   char *accessible_description;
   char *icon_name;
   char *placeholder;
+  char *input_purpose;
   char *orientation;
   char *css_class;
   char *classes;
@@ -237,6 +239,8 @@ static void gn4_disconnect_widget_signals(Gn4Widget *entry) {
     return;
 
   gn4_chat_disconnect(entry);
+  if (entry->widget && GTK_IS_TEXT_VIEW(entry->widget))
+    g_object_set_data(G_OBJECT(entry->widget), "erm-submit", NULL);
 
   if (entry->viewport_timer) {
     g_source_remove(entry->viewport_timer);
@@ -309,6 +313,7 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->accessible_description);
   g_free(opts->icon_name);
   g_free(opts->placeholder);
+  g_free(opts->input_purpose);
   g_free(opts->orientation);
   g_free(opts->css_class);
   g_free(opts->classes);
@@ -453,6 +458,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("accessible_description", accessible_description)
     GN4_STRING_OPTION("icon_name", icon_name)
     GN4_STRING_OPTION("placeholder", placeholder)
+    GN4_STRING_OPTION("input_purpose", input_purpose)
     GN4_STRING_OPTION("orientation", orientation)
     GN4_STRING_OPTION("class", css_class)
     GN4_STRING_OPTION("classes", classes)
@@ -1133,6 +1139,14 @@ static void gn4_on_button_clicked(GtkButton *button, gpointer user_data) {
 #include "erm_voice_notes_keys.h"
 #include "gtknode4_chat.h"
 
+/* Reuse hardware Return's composition, sensitivity and held-key guards. */
+static void gn4_keyboard_submit(gpointer data) {
+  Gn4Widget *entry = data;
+  if (entry->chat_pressed_key) return;
+  gn4_chat_key_pressed(NULL, GDK_KEY_Return, 0, 0, entry);
+  gn4_chat_key_released(NULL, GDK_KEY_Return, 0, 0, entry);
+}
+
 static void gn4_on_entry_activate(GtkEntry *widget, gpointer user_data) {
   Gn4Widget *entry = user_data;
   const char *text;
@@ -1577,6 +1591,24 @@ static void gn4_apply_css_classes(GtkWidget *widget, const char *classes) {
   g_strfreev(split);
 }
 
+static gboolean gn4_input_purpose(const char *name, GtkInputPurpose *purpose) {
+  static const struct { const char *name; GtkInputPurpose purpose; } names[] = {
+    {"free_form", GTK_INPUT_PURPOSE_FREE_FORM}, {"alphanumeric", GTK_INPUT_PURPOSE_FREE_FORM},
+    {"symbols", GTK_INPUT_PURPOSE_FREE_FORM}, {"alpha", GTK_INPUT_PURPOSE_ALPHA},
+    {"digits", GTK_INPUT_PURPOSE_DIGITS}, {"number", GTK_INPUT_PURPOSE_NUMBER},
+    {"numeric", GTK_INPUT_PURPOSE_NUMBER}, {"phone", GTK_INPUT_PURPOSE_PHONE},
+    {"url", GTK_INPUT_PURPOSE_URL}, {"email", GTK_INPUT_PURPOSE_EMAIL},
+    {"name", GTK_INPUT_PURPOSE_NAME}, {"password", GTK_INPUT_PURPOSE_PASSWORD},
+    {"pin", GTK_INPUT_PURPOSE_PIN}
+  };
+  for (guint i = 0; i < G_N_ELEMENTS(names); ++i)
+    if (!strcmp(name, names[i].name)) {
+      *purpose = names[i].purpose;
+      return TRUE;
+    }
+  return FALSE;
+}
+
 static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   GtkWidget *widget = entry->widget;
   GtkWidget *target = entry->signal_widget ? entry->signal_widget : widget;
@@ -1586,6 +1618,12 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   PangoAttrList *markup_attributes = NULL;
   char *markup_text = NULL;
   GError *markup_error = NULL;
+  GtkInputPurpose purpose = GTK_INPUT_PURPOSE_FREE_FORM;
+  if (opts->input_purpose &&
+      ((!GTK_IS_ENTRY(target) && !GTK_IS_TEXT_VIEW(target)) ||
+       !gn4_input_purpose(opts->input_purpose, &purpose))) return FALSE;
+  gboolean masked = purpose == GTK_INPUT_PURPOSE_PASSWORD || purpose == GTK_INPUT_PURPOSE_PIN;
+  if (masked && (!GTK_IS_ENTRY(target) || (opts->has_secret && !opts->secret))) return FALSE;
 
   /* Defense in depth: native callers cannot turn video file options into URI
    * loads. Only the bounded media worker's validated local cache reaches GTK. */
@@ -1728,6 +1766,30 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   if (opts->has_icon_size)
     gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(target))),
                              (int)opts->icon_size);
+  /* Mask before any text/change notification. A keyboard mode change must
+   * never unmask an already protected entry. */
+  if (opts->has_secret || opts->input_purpose) {
+    g_object_set_data(G_OBJECT(target), "erm-symbols",
+        !g_strcmp0(opts->input_purpose, "symbols") ? GINT_TO_POINTER(1) : NULL);
+    if (GTK_IS_ENTRY(target)) {
+      gboolean secret = masked || (opts->has_secret ? opts->secret :
+                                   !gtk_entry_get_visibility(GTK_ENTRY(target)));
+      if (secret) {
+        GtkInputHints hints = gtk_entry_get_input_hints(GTK_ENTRY(target));
+        gtk_entry_set_input_hints(GTK_ENTRY(target), hints | GTK_INPUT_HINT_PRIVATE |
+                                  GTK_INPUT_HINT_NO_SPELLCHECK | GTK_INPUT_HINT_NO_EMOJI);
+      }
+      gtk_entry_set_visibility(GTK_ENTRY(target), !secret);
+      if (secret) purpose = (purpose == GTK_INPUT_PURPOSE_DIGITS ||
+                             purpose == GTK_INPUT_PURPOSE_NUMBER ||
+                             purpose == GTK_INPUT_PURPOSE_PIN)
+          ? GTK_INPUT_PURPOSE_PIN : GTK_INPUT_PURPOSE_PASSWORD;
+      gtk_entry_set_input_purpose(GTK_ENTRY(target), purpose);
+    } else {
+      gtk_text_view_set_input_purpose(GTK_TEXT_VIEW(target), purpose);
+    }
+    erm_vk_reset(target);
+  }
   if (opts->text) {
     if (GTK_IS_LABEL(target)) {
       gtk_label_set_text(GTK_LABEL(target), opts->text);
@@ -1749,14 +1811,11 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   }
   if (opts->has_selectable)
     gtk_label_set_selectable(GTK_LABEL(target), opts->selectable);
-  if (opts->has_secret) {
-    gtk_entry_set_visibility(GTK_ENTRY(target), !opts->secret);
-    gtk_entry_set_input_purpose(GTK_ENTRY(target), opts->secret
-        ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM);
-  }
   if (opts->has_submit_on_enter) {
     entry->submit_on_enter = opts->submit_on_enter;
+    g_object_set_data(G_OBJECT(target), "erm-submit", opts->submit_on_enter ? entry : NULL);
     gn4_chat_install_keys(entry);
+    erm_vk_reset(target);
   }
   if (opts->has_lens_shortcuts) {
     entry->lens_shortcuts = opts->lens_shortcuts;
@@ -2019,7 +2078,8 @@ static gboolean gn4_attach_widget(Gn4State *st, Gn4Widget *entry) {
   if (GTK_IS_WINDOW(parent->widget)) {
     if (gtk_window_get_child(GTK_WINDOW(parent->widget)) != NULL)
       return FALSE;
-    gtk_window_set_child(GTK_WINDOW(parent->widget), entry->widget);
+    GtkWindow *win = GTK_WINDOW(parent->widget);
+    gtk_window_set_child(win, erm_vk_wrap(win, entry->widget, FALSE, gn4_keyboard_submit));
     return TRUE;
   }
   if (GN4_IS_MOTION(parent->widget))
@@ -2200,6 +2260,8 @@ static Gn4Widget *gn4_create_widget(Gn4State *st, long id, const char *type,
     return NULL;
   }
   gn4_voice_notes_keys(entry);
+  if (GTK_IS_ENTRY(signal_widget) || GTK_IS_TEXT_VIEW(signal_widget))
+    erm_vk_watch(signal_widget);
   return entry;
 }
 
@@ -2228,6 +2290,13 @@ static gboolean gn4_detach_widget(Gn4State *st, Gn4Widget *entry) {
   }
 
   logical_parent = gn4_widget_lookup(st, entry->parent_id);
+  if (logical_parent && GTK_IS_WINDOW(logical_parent->widget)) {
+    ErmKeyboard *kb = erm_vk_for(widget);
+    if (kb && kb->body == widget) {
+      gtk_window_set_child(GTK_WINDOW(logical_parent->widget), NULL);
+      return TRUE;
+    }
+  }
   if (logical_parent) {
     GtkWidget *expected_parent = logical_parent->signal_widget
                                      ? logical_parent->signal_widget
@@ -2977,7 +3046,9 @@ gboolean gn4_send_hello(Gn4State *st) {
   ei_x_encode_tuple_header(&hello, 2);
   ei_x_encode_atom(&hello, st->register_name);
   ei_x_encode_atom(&hello, st->node_name);
-  ei_x_encode_map_header(&hello, 13);
+  ei_x_encode_map_header(&hello, 14);
+  ei_x_encode_atom(&hello, "virtual_keyboard");
+  ei_x_encode_atom(&hello, erm_vk_enabled() ? "true" : "false");
   ei_x_encode_atom(&hello, "video_preflight");
   ei_x_encode_atom(&hello, "true");
   ei_x_encode_atom(&hello, "video_audio");
