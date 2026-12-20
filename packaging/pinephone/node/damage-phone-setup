@@ -130,7 +130,14 @@ def publish(fd, gid, data):
 
 def check(fd, gid):
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(OWNER, flags, dir_fd=fd), "rb") as owner:
+    try:
+        owner_fd = os.open(OWNER, flags, dir_fd=fd)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"Missing {CONFIG / OWNER}. For a new device run sudo damage-phone-setup ak_ADDRESS USERNAME. "
+            "For an existing device restore the original owner file."
+        ) from None
+    with os.fdopen(owner_fd, "rb") as owner:
         info = os.fstat(owner.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID
                 or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o640):
@@ -169,6 +176,7 @@ def main(argv=None):
         else:
             publish(fd, gid, config_text(name, uid, args.address))
             print(f"Bound Damage administrator to {name} (UID {uid}).")
+            print("Start Damage and ECAI with sudo systemctl enable --now damage.service")
     finally:
         os.close(fd)
 

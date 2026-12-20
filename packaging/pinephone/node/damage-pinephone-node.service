@@ -1,7 +1,8 @@
 [Unit]
 Description=DamageBDD and ECAI for PinePhone
 After=network.target
-Conflicts=damage.service
+# A fresh install must wait for an administrator to provision the owner.
+ConditionPathExists=/etc/damage-pinephone/owner.config
 StartLimitIntervalSec=120
 StartLimitBurst=3
 

@@ -218,7 +218,10 @@ fi
 echo "Testing compiled revision $compiled_commit with launchers from $commit."
 install -m 755 "$kit/node/run-node" "$node/"
 install -Dm 755 "$kit/node/damage-phone-setup" "$payload/usr/bin/damage-phone-setup"
-install -Dm 644 "$kit/node/damage-pinephone-node.service" "$payload/usr/lib/systemd/system/damage-pinephone-node.service"
+units="$payload/usr/lib/systemd/system"
+install -Dm 644 "$kit/node/damage-pinephone-node.service" "$units/damage.service"
+# Keep old enablement links and service commands pointing at the one node.
+ln -s damage.service "$units/damage-pinephone-node.service"
 install -Dm 644 "$kit/node/damage-pinephone.conf" "$payload/usr/lib/sysusers.d/damage-pinephone.conf"
 install -Dm 644 "$kit/config/sys.config" "$payload/etc/damage-pinephone/sys.config"
 for app in damage cowboy_swagger; do
@@ -296,10 +299,17 @@ mkdir "$dist"
     grep -Fxq 'pkgname = damage-pinephone-node' "$tmp/info"
     grep -Fxq 'arch = aarch64' "$tmp/info"
     tar -tf "${files[0]}" > "$tmp/entries"
-    for path in usr/bin/damage-phone-setup usr/lib/systemd/system/damage-pinephone-node.service \
+    for path in usr/bin/damage-phone-setup usr/lib/systemd/system/damage.service \
+        usr/lib/systemd/system/damage-pinephone-node.service \
         etc/damage-pinephone/sys.config opt/damage-pinephone/run-node; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in package"
     done
+    mkdir "$tmp/units"
+    tar -C "$tmp/units" -xf "${files[0]}" usr/lib/systemd/system/{damage,damage-pinephone-node}.service
+    installed="$tmp/units/usr/lib/systemd/system"
+    cmp "$kit/node/damage-pinephone-node.service" "$installed/damage.service"
+    [[ $(readlink "$installed/damage-pinephone-node.service") == damage.service ]] ||
+        fail 'The old node unit must be an alias of damage.service.'
     if grep -Eq '(^|/)(owner.config|\.erlang.cookie|damage.key)$' "$tmp/entries"; then fail 'Unexpected credentials'; fi
     install -m 644 "${files[0]}" "$dist/damage-pinephone-node.pkg.tar.zst"
 )

@@ -73,10 +73,22 @@ printf '#!/bin/sh\necho "fixture link check"\n' > "$w/bin/ldd"
 cat > "$w/bin/systemctl" <<'SH'
 #!/bin/sh
 echo "$*" >> "$TEST_UNITS"
-case "$*" in *is-active*) exit "${TEST_ACTIVE:-3}";; *daemon-reload*|*enable\ erm-phone.service) exit 0;; *) exit 99;; esac
+case "$*" in
+    '--user is-active --quiet erm.service erm-phone.service') exit "${TEST_ACTIVE:-3}" ;;
+    '--user --no-reload enable erm.service')
+        dir="$XDG_CONFIG_HOME/systemd/user"
+        mkdir -p "$dir/graphical-session.target.wants"
+        ln -sfn "$dir/erm.service" "$dir/graphical-session.target.wants/erm.service" ;;
+    '--user daemon-reload'|'--user --no-pager status erm.service'|'--user stop erm.service') exit 0 ;;
+    *) exit 99 ;;
+esac
 SH
 chmod 700 "$w/bin/"*
 export PATH="$w/bin:$PATH"
+units=$XDG_CONFIG_HOME/systemd/user
+wants=$units/graphical-session.target.wants
+mkdir -p "$units" "$w/vendor"
+export SYSTEMD_UNIT_PATH="$units:$w/vendor"
 cp test.run bad.run
 printf 'corruption' >> bad.run
 reject bash bad.run
@@ -90,6 +102,23 @@ reject bash test.run
 grep -q 'owned by another package' "$cli"
 rm -- "$cli"
 pass 'unrelated binary preserved'
+for name in erm.service erm-phone.service; do
+    echo 'another runtime' > "$units/$name"
+    reject bash test.run
+    grep -qx 'another runtime' "$units/$name"
+    rm "$units/$name"
+    ln -s /dev/null "$units/$name"
+    reject bash test.run
+    [[ $(readlink "$units/$name") == /dev/null ]]
+    rm "$units/$name"
+done
+if command -v systemd-analyze >/dev/null; then
+    echo 'desktop runtime' > "$w/vendor/erm.service"
+    reject bash test.run
+    grep -Fq 'Will not shadow' "$w/reject"
+    rm "$w/vendor/erm.service"
+fi
+pass 'unrelated ERM services and masks preserved'
 base=$HOME/.local/opt/erm-phone
 export TEST_DOCTOR_RESULT=3
 reject bash test.run
@@ -98,6 +127,12 @@ unset TEST_DOCTOR_RESULT
 pass 'failed doctor cannot activate release'
 bash test.run
 [[ -x $cli && $("$cli" version) == fixture1 ]]
+[[ -f $units/erm.service && ! -L $units/erm.service ]]
+[[ $(readlink "$units/erm-phone.service") == erm.service && $units/erm-phone.service -ef $units/erm.service ]]
+[[ $wants/erm.service -ef $units/erm.service ]]
+grep -Fxq 'ExecStart=%h/.local/bin/erm-phone foreground' "$units/erm.service"
+"$cli" status
+"$cli" stop
 grep -Fq "$cli" "$XDG_DATA_HOME/applications/erm-phone.desktop"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$XDG_DATA_HOME/applications/erm-phone.desktop"; fi
 pass 'installation under home with spaces and desktop entry'
@@ -115,7 +150,7 @@ grep -Fq "$XDG_STATE_HOME/erm-phone/runtime/models" "$cfg"
 grep -Fq "erm_phone_${UID}@127.0.0.1" "$TEST_LOG"
 grep -Fq "$XDG_RUNTIME_DIR/erm-phone/otp" "$TEST_LOG"
 grep -Fq '{http_enabled, false}' "$cfg"
-grep -Fq -- '--user --no-reload enable erm-phone.service' "$TEST_UNITS"
+grep -Fxq -- '--user --no-reload enable erm.service' "$TEST_UNITS"
 if grep -Ev '^--user ' "$TEST_UNITS" || grep -Eq 'damage|ecai' "$TEST_UNITS"; then exit 1; fi
 if grep -Eq '(node_admins|phone_owner|erm_bridge|\{damage,|\{ecai,)' "$cfg"; then exit 1; fi
 pass 'foreground uses private paths and loopback identity'
@@ -134,12 +169,19 @@ mkdir -p "$XDG_CONFIG_HOME/erm-phone"
 echo keep > "$XDG_CONFIG_HOME/erm-phone/damage.config"
 echo fixture2 > "$f/BUILD"
 bash "$kit/package.sh" "$f" "$w/two.run"
+# Recreate the original installer layout and exercise a real upgrade.
+rm "$units/erm-phone.service" "$wants/erm.service"
+mv "$units/erm.service" "$units/erm-phone.service"
+ln -s "$units/erm-phone.service" "$wants/erm-phone.service"
 export TEST_ACTIVE=0
 reject bash two.run
-[[ $(readlink "$base/current") == "$first" ]]
+[[ $(readlink "$base/current") == "$first" && ! -L $units/erm-phone.service && ! -e $units/erm.service ]]
 unset TEST_ACTIVE
 pass 'running service protected'
 bash two.run
+[[ -L $units/erm-phone.service && $units/erm-phone.service -ef $units/erm.service ]]
+[[ $wants/erm.service -ef $units/erm.service && ! -L $wants/erm-phone.service ]]
+pass 'old phone unit migrated to one login service with a compatibility alias'
 [[ $(readlink "$base/previous") == "$first" && $("$cli" version) == fixture2 ]]
 grep -qx keep "$XDG_CONFIG_HOME/erm-phone/damage.config"
 pass 'upgrade retains previous release and user configuration'

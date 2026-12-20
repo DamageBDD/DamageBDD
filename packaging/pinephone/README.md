@@ -8,6 +8,15 @@ Target the PinePhone A64 with a 64-bit Arch Linux ARM or Manjaro ARM userland, s
 | `erm-phone-aarch64.run` | Each graphical login | ERM, GTKGS, the phone layouts, a private command socket, a desktop entry and a systemd user unit |
 | `pinephone.json`, `SHA256SUMS.pinephone` | Verification | Revision, release and component digests |
 
+The system runs Damage and ECAI together as the dedicated `damage` account. ERM runs under each graphical login and talks to the node over a local socket.
+
+| Service | Status command | Previous phone name |
+| --- | --- | --- |
+| System node | `systemctl status damage` | `damage-pinephone-node.service` |
+| Graphical session | `systemctl --user status erm` | `erm-phone.service` |
+
+Both previous names are aliases. Use the short names for enablement. The desktop package's `erm-user.service` is separate from the phone session.
+
 ## Install on the phone
 
 Use a trusted build or independently verified release CID. Verify the tar digest from the build log before extracting. The checksum file inside the archive detects damage in transit. It cannot authenticate the source on its own.
@@ -30,17 +39,27 @@ The following commands are for a clean device. Install missing GTK4, X11/XCB, Op
 ```sh
 sudo pacman -U ./damage-pinephone-node.pkg.tar.zst
 sudo systemd-sysusers /usr/lib/sysusers.d/damage-pinephone.conf
-read -r -p 'Damage admin public address (ak_...): ' ADMIN_AK
-sudo damage-phone-setup "$ADMIN_AK"
-sudo systemctl enable --now damage-pinephone-node.service
+ADMIN_AK='ak_REPLACE_WITH_YOUR_PUBLIC_ADDRESS'
+sudo damage-phone-setup "$ADMIN_AK" &&
+    sudo -u damage damage-phone-setup --check &&
+    sudo systemctl enable --now damage.service
+sudo journalctl -b -u damage.service -n 50 --no-pager
+```
+
+Wait for the journal to show `Damage and ECAI are ready.` before initializing a **new** wallet. In a terminal in the owner's graphical session, run the installer and client as the owner.
+
+```sh
 bash ./erm-phone-aarch64.run
 ~/.local/bin/erm-phone init
 ~/.local/bin/erm-phone open home
+systemctl --user status erm.service
 ```
 
-Wait for the journal to show `Damage and ECAI are ready.` before initializing a new wallet. The initializer prompts twice with terminal echo off. It never accepts a password argument. It refuses to replace an existing identity. Use **Unlock node** in ERM after a restart. Back up the protected state and keep the password separately before relying on the wallet. The bridge never returns a recovery phrase.
+The initializer prompts twice with terminal echo off. It never accepts a password argument. It refuses to replace an existing identity. Use **Unlock node** in ERM after a restart. Back up the protected state and keep the password separately before relying on the wallet. The bridge never returns a recovery phrase.
 
 A system administrator can explicitly provision a different local login on first setup with `sudo damage-phone-setup "$ADMIN_AK" USERNAME`. The default uses the calling sudo user's UID. Provisioning cannot be repeated to reclaim the phone. Renaming or deleting the owner requires deliberate administrator intervention. Stop the service before changing accounts and avoid reusing the owner's UID and name.
+
+If `/etc/damage-pinephone/owner.config` is absent, systemd skips startup. Start the unit after setup. A malformed binding still fails the pre-start check. If the phone already had an owner, restore the original protected file from backup and verify it with `sudo -u damage damage-phone-setup --check`. Never create an empty owner file or initialize another wallet to recover an existing installation.
 
 ### Every other login
 
@@ -63,14 +82,35 @@ The session can open ECAI Chat and the two dashboards. Each person signs in with
 - Chat retains account authentication and metering. Configure the account provider or provision a model, funded account and required chain/contract services for node inference. Local Ollama defaults to `127.0.0.1:11434` and `qwen3:0.6b`. No weights, blockchain, IPFS daemon or credentials are bundled.
 
 ```sh
-systemctl status damage-pinephone-node.service
-sudo journalctl -u damage-pinephone-node.service -n 80 --no-pager
+systemctl status damage.service
+sudo journalctl -u damage.service -n 80 --no-pager
+systemctl --user status erm.service
 ~/.local/bin/erm-phone doctor
 ~/.local/bin/erm-phone check
 ~/.local/bin/erm-phone logs
 ```
 
-For upgrades, stop ERM under each login with `~/.local/bin/erm-phone stop`. Stop the node, update its package, review any `.pacnew` config and restart it. Keep the existing owner file and wallet. Run the new user installer under each login. The previous verified ERM version stays under `~/.local/opt/erm-phone/previous`. Rerun the trusted previous installer to revert the session.
+### Upgrade from the longer phone unit names
+
+Keep the existing owner file, wallet and configuration. Back them up before the upgrade. Stop ERM under each installed login with `~/.local/bin/erm-phone stop`. Check for a custom `damage.service` and any drop-ins with `systemctl cat damage.service` before switching. If another deployment already owns this name, resolve the conflict before installing.
+
+For a previously enabled phone node, migrate the boot link once.
+
+```sh
+sudo systemctl disable --now damage-pinephone-node.service &&
+    sudo pacman -U ./damage-pinephone-node.pkg.tar.zst &&
+    sudo systemctl daemon-reload
+systemctl cat damage.service
+```
+
+Check that the installed unit uses `/opt/damage-pinephone/run-node` and review any `.pacnew` files before starting it. If the node was intentionally disabled, leave it disabled.
+
+```sh
+sudo -u damage damage-phone-setup --check &&
+    sudo systemctl enable --now damage.service
+```
+
+Run `bash ./erm-phone-aarch64.run` as each graphical user, then `~/.local/bin/erm-phone open home`. The installer migrates the managed unit under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/` and keeps the previous release under `~/.local/opt/erm-phone/previous`. It refuses to overwrite an unrelated unit or mask. Use **Unlock node** for an existing wallet.
 
 ## Build from a complete DamageBDD checkout
 

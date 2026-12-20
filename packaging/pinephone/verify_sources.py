@@ -13,6 +13,9 @@ unit = (kit / 'node/damage-pinephone-node.service').read_text()
 user_unit = (kit / 'session/erm-phone.service').read_text()
 
 assert "User=damage\nGroup=damage" in unit and "damage-phone-setup --check" in unit
+assert 'ConditionPathExists=/etc/damage-pinephone/owner.config' in unit.split('[Service]')[0]
+assert 'Conflicts=damage.service' not in unit
+assert "conflicts=('damage')" in (kit / 'node/PKGBUILD').read_text()
 assert 'WantedBy=graphical-session.target' in user_unit
 assert 'damage' not in user_unit and 'ecai' not in user_unit
 assert 'node_admins' not in profile and 'phone_owner' not in profile

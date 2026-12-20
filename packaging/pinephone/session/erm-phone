@@ -5,7 +5,7 @@ fail() { echo "$2" >&2; exit "$1"; }
 [[ $EUID != 0 ]] || fail 64 'Run under your phone login.'
 root=$(dirname -- "$(readlink -f -- "$0")")
 base="$HOME/.local/opt/erm-phone"
-unit=erm-phone.service
+unit=erm.service
 state=${XDG_STATE_HOME:-$HOME/.local/state}/erm-phone
 conf=${XDG_CONFIG_HOME:-$HOME/.config}/erm-phone
 runtime=${XDG_RUNTIME_DIR:-$state/run}/erm-phone
@@ -132,7 +132,7 @@ case ${1:-open} in
             end, Check(40).' || {
                 rc=$?
                 if [[ $rc == 77 ]]; then fail 77 'Only the provisioned phone owner can initialize the node.'; fi
-                fail 69 'Check the local damage-pinephone-node service and its bridge.'
+                fail 69 'Check systemctl status damage.service and the local bridge. A new phone needs owner setup first.'
             }
         IFS= read -rs -p 'New node password: ' first
         printf '\n'

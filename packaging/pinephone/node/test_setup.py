@@ -140,6 +140,9 @@ class OwnerSetup(unittest.TestCase):
             module.main(["--check"])
         self.directory.mkdir()
         self.directory.chmod(0o750)
+        with self.assertRaisesRegex(FileNotFoundError, r"owner.config.*sudo damage-phone-setup"):
+            module.main(["--check"])
+        self.assertFalse(self.owner.exists())
         self.owner.symlink_to("missing")
         with self.assertRaises(ValueError):
             module.main([ACCOUNT])
