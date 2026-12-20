@@ -1,12 +1,11 @@
-%% A touch-friendly application launcher. Search only filters buttons.
-%% The phone desktop also offers installed applications through erm_appmenu.
+%% The phone desktop and standalone launcher share a searchable application catalog.
 -module(erm_launcher).
 -behaviour(gen_server).
 
 -export([start/1, show/0, close/0, desktop/1, start_desktop/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
--record(state, {monitor, buttons, matches, mode = launcher}).
+-record(state, {monitor, buttons, matches, mode, prefs, query = <<>>, pending}).
 
 %% The CLI has already awaited the running user's renderer. Never ask
 %% erm_sup to start GTK from a child's init callback under that supervisor.
@@ -42,85 +41,95 @@ close() ->
         Pid -> gen_server:stop(Pid)
     end.
 
-apps() ->
-    [
-        {"Games", erm_games},
-        {"ERM Gym", erm_gym},
-        {"ERM Shop", erm_shop},
-        {"Theme & Appearance", erm_appearance},
-        {"ECAI Chat", erm_chat},
-        {"ERM Workbench", erm_workbench},
-        {"ECAI Locate", erm_locate},
-        {"ECAI Operator", erm_ecai_operator},
-        {"Unlock DamageBDD node", erm_node_unlock},
-        {"Dose", erm_dose}
-    ].
-
-init({desktop, #{window := Options, css := Css, shortcuts := Shortcuts}}) ->
-    ok = gtkgs:set_themed_stylesheet(erm_launcher_style, Css),
+init({desktop, #{window := Options, shortcuts := Shortcuts}}) ->
     Titled = lists:keystore(title, 1, Options, {title, "ERM Desktop"}),
     Window = lists:keystore(window_role, 1, Titled, {window_role, "erm-phone-desktop"}),
-    build(desktop, Window, Shortcuts ++ installed());
+    build(desktop, Window, Shortcuts);
 init(_Config) ->
     build(launcher, [{title, "ERM Applications"}, {wm_class, "erm_launcher"},
-                     {width, 360}, {height, 560}, {show, false}], apps()).
+                     {width, 360}, {height, 560}, {show, false}], []).
 
-%% An unreadable desktop entry must never prevent access to the phone.
-installed() ->
-    try
-        {ok, Rows} = erm_appmenu:items(),
-        [{Name, {application, Value}} ||
-            #{label := Name, value := Value} <- Rows]
-    catch _:_ -> [] end.
-
-build(Mode, Window, Apps) ->
+build(Mode, Window, Shortcuts) ->
     Server = gtkgs:server(),
-    case gtkgs:create_tree(Server, tree(Mode, Window)) of
+    Prefs = erm_launcher_settings:load(Mode),
+    Apps = erm_launcher_catalog:items(Mode, Shortcuts),
+    ok = gtkgs:set_themed_stylesheet(erm_launcher_style, css()),
+    case gtkgs:create_tree(Server, tree(Mode, Window, Prefs)) of
         {ok, [_]} ->
-            Buttons = [button(Name, Target) || {Name, Target} <- Apps],
-            S = #state{monitor = monitor(process, Server), buttons = Buttons, matches = Buttons, mode = Mode},
+            Buttons = [button(A, maps:get(view, Prefs)) || A <- Apps],
+            S = #state{monitor = monitor(process, Server), buttons = Buttons,
+                       matches = Buttons, mode = Mode, prefs = Prefs},
             ok = present(S),
             {ok, S};
         {error, Reason} -> {stop, Reason}
     end.
 
-tree(Mode, Window) ->
-    Heading = case Mode of
-        desktop -> [{label, [{text, "ERM Desktop"}, {align, start}, {class, "ph_desktop"}]}];
-        launcher -> []
-    end,
-    [{window, launcher_window, [{chat_shortcuts, true} | Window], [
-        {frame, [{orient, vertical}, {spacing, 8}, {margin, 12}], Heading ++ [
-            {entry, launcher_search, [{placeholder, "Find an application"},
-                {accessible_label, "Find an application"}, {change_events, true}, {hexpand, true}]},
-            {scrolled, [{orient, vertical}, {expand, true}, {hscroll, never}, {vscroll, automatic}], [
-                {frame, launcher_list, [{orient, vertical}, {spacing, 6}, {hexpand, true}]}
+tree(Mode, Window, #{view := View, search := Position}) ->
+    Title = case Mode of desktop -> "ERM Desktop"; launcher -> "Applications" end,
+    Options = lists:keystore(class, 1, Window, {class, "erm_launcher"}),
+    [{window, launcher_window, [{chat_shortcuts, true} | Options], [
+        {frame, [{orient, vertical}, {margin, 10}], [
+            {frame, [{orient, horizontal}, {spacing, 6}], [
+                {label, [{text, Title}, {hexpand, true}, {align, start}, {class, "la_title"}]},
+                {button, launcher_view, view_control(View)}
             ]},
-            {label, launcher_status, [{wrap, true}]}
+            {frame, launcher_top, [], search_at(top, Position)},
+            {label, launcher_status, [{wrap, true}, {show, false}, {class, "la_status"}]},
+            {scrolled, launcher_scroll, [{orient, vertical}, {expand, true},
+                    {hscroll, never}, {vscroll, automatic}, {class, "la_scroll"}], [
+                {flow, launcher_list, [{spacing, 8}, {homogeneous, true}, {min_children, 1},
+                    {max_children, columns(View)}, {hexpand, true}, {valign, start}]}
+            ]},
+            {frame, launcher_bottom, [], search_at(bottom, Position)}
         ]}
     ]}].
 
-button(Name, Target) ->
-    %% Keep long desktop entry names from widening the phone window. Retain
-    %% the full label for accessibility and search.
-    Options = case Target of
-        {application, _} ->
-            Label = case string:length(Name) > 26 of
-                true -> unicode:characters_to_binary([string:slice(Name, 0, 25), "…"]);
-                false -> Name
-            end,
-            [{label, Label}, {accessible_label, Name}];
-        Fun when is_function(Fun, 0) -> [{label, Name}, {class, "ph_shortcut"}];
-        _ -> [{label, Name}]
-    end,
-    {gtkgs_ref, _, _} = Ref = gtkgs:create(button, launcher_list,
-        [{show, true}, {min_height, 48}, {hexpand, true} | Options]),
-    {Ref, string:casefold(unicode:characters_to_binary(Name)), Target}.
+columns(icons) -> 6;
+columns(list) -> 1.
 
-%% Focusing the search field on login would cover the launcher with the
-%% touchscreen keyboard. Give it focus only when the user taps it.
-present(#state{mode = desktop, buttons = [{First, _, _} | _]}) ->
-    ok = gtkgs:config(First, {setfocus, true}),
+view_control(icons) -> control("List", "view-list-symbolic", "Switch to list view");
+view_control(list) -> control("Icons", "view-grid-symbolic", "Switch to icon view").
+
+control(Label, Icon, Help) ->
+    [{label, Label}, {icon_name, Icon}, {icon_size, 20}, {icon_position, start}, {hexpand, false},
+     {min_height, 50}, {accessible_label, Help}, {tooltip, Help}, {class, "la_control"}].
+
+%% Only the results scroll. There is exactly one editable search field, also
+%% when the virtual keyboard takes space away from the results.
+search_at(Position, Position) -> search(Position, <<>>);
+search_at(_, _) -> [].
+
+search(Position, Text) ->
+    Move = case Position of
+        top -> control("Bottom", "go-bottom-symbolic", "Move search to bottom");
+        bottom -> control("Top", "go-top-symbolic", "Move search to top")
+    end,
+    Class = case Position of top -> "la_top"; bottom -> "la_bottom" end,
+    [{frame, launcher_bar, [{orient, horizontal}, {spacing, 8}, {hexpand, true}, {class, Class}], [
+        {entry, launcher_search, [{placeholder, "Search apps"}, {text, Text},
+            {accessible_label, "Search applications"}, {change_events, true},
+            {width_chars, 6}, {min_height, 52}, {hexpand, true}, {class, "la_search"}]},
+        {button, launcher_position, Move}
+    ]}].
+
+button(#{keywords := Keywords} = App, View) ->
+    {gtkgs_ref, _, _} = Ref = gtkgs:create(button, launcher_list,
+        [{show, true}, {hexpand, true} | appearance(App, View)]),
+    {Ref, string:casefold(Keywords), App}.
+
+appearance(#{label := Name, icon := Icon, shortcut := Shortcut}, View) ->
+    {Position, Size, Width, Height, Style} = case View of
+        icons -> {top, 38, 94, 108, "la_tile"};
+        list -> {start, 30, 0, 64, "la_row"}
+    end,
+    Class = case Shortcut of true -> Style ++ " la_pinned"; false -> Style end,
+    [{label, Name}, {accessible_label, Name}, {tooltip, Name}, {classes, Class},
+     {icon_name, Icon}, {icon_size, Size}, {icon_position, Position},
+     {min_height, Height}, {min_width, Width}].
+
+%% Focusing the search field on login would open the touchscreen keyboard.
+present(#state{mode = desktop}) ->
+    ok = gtkgs:config(launcher_view, {setfocus, true}),
     gtkgs:config(launcher_window, {show, true});
 present(_) ->
     ok = gtkgs:config(launcher_window, {show, true}),
@@ -138,16 +147,30 @@ handle_info({gtkgs, launcher_search, change, _, [#{text := Text}]}, S) ->
 handle_info({gtkgs, launcher_search, keypress, _, ['Return', Text]}, S) ->
     Next = filter(Text, S),
     case Next#state.matches of
-        [First | _] -> launch(First);
-        [] -> ok
+        [First | _] -> {noreply, launch(First, Next)};
+        [] -> {noreply, Next}
+    end;
+handle_info({gtkgs, launcher_view, click, _, _}, #state{prefs = Prefs, buttons = Buttons} = S) ->
+    View = case maps:get(view, Prefs) of icons -> list; list -> icons end,
+    ok = gtkgs:config(launcher_list, {max_children, columns(View)}),
+    [ok = gtkgs:config(Ref, appearance(App, View)) || {Ref, _, App} <- Buttons],
+    ok = gtkgs:config(launcher_view, view_control(View)),
+    ok = gtkgs:config(launcher_scroll, {scroll_y, 0}),
+    {noreply, remember(Prefs#{view := View}, S)};
+handle_info({gtkgs, launcher_position, click, _, _}, #state{prefs = Prefs, query = Text} = S) ->
+    {Position, Slot} = case maps:get(search, Prefs) of
+        top -> {bottom, launcher_bottom};
+        bottom -> {top, launcher_top}
     end,
-    {noreply, Next};
+    ok = gtkgs:destroy(launcher_bar),
+    {ok, [_]} = gtkgs:create_tree(Slot, search(Position, Text)),
+    ok = gtkgs:config(launcher_position, {setfocus, true}),
+    {noreply, remember(Prefs#{search := Position}, S)};
 handle_info({gtkgs, Ref, click, _, _}, S) ->
     case lists:keyfind(Ref, 1, S#state.matches) of
-        false -> ok;
-        Button -> launch(Button)
-    end,
-    {noreply, S};
+        false -> {noreply, S};
+        Button -> {noreply, launch(Button, S)}
+    end;
 handle_info({gtkgs, launcher_window, hidden, _, _}, #state{mode = desktop} = S) ->
     {noreply, home(S)};
 handle_info({gtkgs, launcher_window, keypress, _, [escape | _]}, #state{mode = desktop} = S) ->
@@ -156,39 +179,79 @@ handle_info({gtkgs, launcher_window, keypress, _, [escape | _]}, S) -> {stop, no
 handle_info({gtkgs, launcher_window, Event, _, _}, S) when Event =:= destroy; Event =:= hidden ->
     {stop, normal, S};
 handle_info({'DOWN', Mon, process, _, _}, #state{monitor = Mon} = S) -> {stop, normal, S};
+handle_info({'DOWN', Ref, process, _, Reason}, #state{pending = Ref} = S) ->
+    case Reason of
+        normal -> ok;
+        media_disabled -> status("Media playback is disabled in this profile.");
+        _ -> status("Could not open this application.")
+    end,
+    {noreply, S#state{pending = undefined}};
 handle_info(_, S) -> {noreply, S}.
+
+remember(Prefs, S) ->
+    case erm_launcher_settings:save(Prefs) of
+        ok -> results(S#state.matches);
+        {error, _} -> status("Layout changed for this session only. Could not save settings.")
+    end,
+    S#state{prefs = Prefs}.
 
 home(S) ->
     ok = gtkgs:config(launcher_search, {text, ""}),
-    Next = filter("", S),
+    Next = filter(<<>>, S),
     ok = present(Next),
     Next.
 
 filter(Text, #state{buttons = Buttons, matches = Old} = S) ->
-    Query = string:casefold(string:trim(Text)),
-    Matches = [B || {_, Name, _} = B <- Buttons, string:find(Name, Query) =/= nomatch],
+    Query = string:casefold(string:trim(unicode:characters_to_binary(Text))),
+    Matches = [B || {_, Keys, _} = B <- Buttons, string:find(Keys, Query) =/= nomatch],
     [gtkgs:config(Ref, {show, false}) || {Ref, _, _} <- Old -- Matches],
     [gtkgs:config(Ref, {show, true}) || {Ref, _, _} <- Matches -- Old],
-    status(case Matches of [] -> "No matching applications"; _ -> "" end),
-    S#state{matches = Matches}.
+    ok = gtkgs:config(launcher_scroll, {scroll_y, 0}),
+    results(Matches),
+    S#state{matches = Matches, query = Text}.
 
-launch({_, _, Target}) ->
-    try activate(Target) of
-        {error, _} -> status("Could not open this application.");
-        _ -> status("")
-    catch
-        _:_ -> status("Could not open this application.")
-    end.
+results([]) -> status("No matching applications");
+results(_) -> status("").
 
-activate(Action) when is_function(Action, 0) -> Action();
-activate({application, Value}) -> erm_appmenu:activate(Value);
-activate(Module) -> Module:show().
+%% A slow application startup must not freeze the desktop or link a failing
+%% application to the launcher. Ignore a second tap until startup completes.
+launch({_, _, #{target := Target}}, #state{pending = undefined} = S) ->
+    status(""),
+    {_, Ref} = spawn_monitor(fun() ->
+        case erm_launcher_catalog:activate(Target) of
+            {error, media_disabled} -> exit(media_disabled);
+            {error, _} -> exit(unavailable);
+            _ -> ok
+        end
+    end),
+    S#state{pending = Ref};
+launch(_, S) -> S.
 
-status(Text) -> gtkgs:config(launcher_status, {label, Text}).
+status(Text) -> gtkgs:config(launcher_status, [{label, Text}, {show, Text =/= ""}]).
 
-terminate(_, #state{mode = Mode}) ->
-    case Mode of
-        desktop -> try gtkgs:remove_stylesheet(erm_launcher_style) catch _:_ -> ok end;
-        launcher -> ok
-    end,
+terminate(_, _) ->
+    try gtkgs:remove_stylesheet(erm_launcher_style) catch _:_ -> ok end,
     try gtkgs:destroy(launcher_window) catch _:_ -> ok end.
+
+css() -> <<"
+.erm_launcher {background:{{bg}};color:{{text}};font-family:{{font}};}
+.erm_launcher .la_title {font-size:{{20px}};font-weight:800;}
+.erm_launcher .la_top {margin-top:8px;}
+.erm_launcher .la_scroll {margin:10px 0;}
+.erm_launcher .la_scroll,.erm_launcher viewport,.erm_launcher flowboxchild
+    {background:transparent;padding:0;border:none;}
+.erm_launcher .la_tile,.erm_launcher .la_row,.erm_launcher .la_control {
+    background:{{card}};color:{{text}};border:1px solid {{border}};border-radius:14px;
+    padding:6px 12px;font-size:{{17px}};font-weight:600;box-shadow:none;text-shadow:none;}
+.erm_launcher .la_tile {padding:6px 3px;font-size:{{14px}};}
+.erm_launcher .la_control {padding:4px 10px;font-size:{{15px}};}
+.erm_launcher .la_search {background:{{input}};color:{{text}};border:1px solid {{border}};
+    border-radius:14px;font-size:{{17px}};padding:0 12px;}
+.erm_launcher .la_pinned {background:{{tint}};border-color:{{accent}};color:{{accent_text}};}
+.erm_launcher .la_tile image,.erm_launcher .la_row image {color:{{accent_text}};}
+.erm_launcher .la_status {color:{{accent_text}};padding:6px;font-size:{{14px}};}
+.erm_launcher .la_scroll button:hover,.erm_launcher .la_control:hover {background:{{hover}};}
+.erm_launcher .la_scroll button:active,.erm_launcher .la_control:active {background:{{active}};}
+.erm_launcher .la_scroll button:focus-visible,.erm_launcher .la_control:focus-visible,
+.erm_launcher .la_search:focus-within {outline:2px solid {{focus}};outline-offset:-2px;}
+">>.

@@ -27,6 +27,7 @@ cat > "$XDG_DATA_HOME/applications/test.desktop" <<'ENTRY'
 [Desktop Entry]
 Type=Application
 Name=Test application
+Icon=utilities-terminal
 Exec=/bin/true
 ENTRY
 cat > "$tmp/erm_phone_bridge.erl" <<'ERL'
@@ -36,7 +37,8 @@ role() -> application:get_env(erm, test_role, session).
 ERL
 cat > "$tmp/erm_cli_apps.erl" <<'ERL'
 -module(erm_cli_apps).
--export([open/1]).
+-export([open/1, list/0]).
+list() -> [{N, N} || N <- ["home","chat","dashboard","node-unlock","workbench","games","maps"]].
 open(Name) -> phone_test_owner ! {opened, Name}, ok.
 ERL
 cat > "$tmp/erm_phone_power.erl" <<'ERL'
@@ -56,7 +58,7 @@ init([]) -> {ok, {#{}, []}}.
 ERL
 erlc -Werror -o "$ebin" "$erm/src/gtknode4_backend.erl"
 erlc -Werror -pa "$ebin" -o "$ebin" "$tmp/"*.erl "$erm/test/erm_games_ui_fake.erl" "$kit/ui/erm_pinephone.erl" \
-    "$erm/src/"{erm_log,erm_theme,gtknode4,gtknode4_fake,gtknode4_sup,gtkgs,gtkgs_motion,erm_launcher,erm_appmenu}.erl
+    "$erm/src/"{erm_log,erm_theme,gtknode4,gtknode4_fake,gtknode4_sup,gtkgs,gtkgs_motion,erm_launcher*,erm_appmenu}.erl
 erl +S 2:2 -boot no_dot_erlang -noshell -pa "$ebin" -eval '
     application:set_env(erm, log_to_file, false),
     {ok, Gtk} = gtknode4_sup:start_link(#{mode => fake, backend => erm_games_ui_fake}),
@@ -83,7 +85,49 @@ erl +S 2:2 -boot no_dot_erlang -noshell -pa "$ebin" -eval '
         undefined = whereis(erm_pinephone),
         Buttons = gtkgs:read(Get(launcher_list),children),
         Apps = [gtkgs:read(B,label) || B <- Buttons],
-        true = lists:member(<<"ECAI Chat">>,Apps),
+        [Chat] = [B || B <- Buttons, gtkgs:read(B,label) =:= <<"ECAI Chat">>],
+        [Work] = [B || B <- Buttons, gtkgs:read(B,label) =:= <<"ERM Workbench">>],
+        false = lists:member(<<"ERM Home">>,Apps),
+        [Terminal] = [B || B <- Buttons, gtkgs:read(B,label) =:= <<"Test application">>],
+        <<"utilities-terminal">> = gtkgs:read(Terminal,icon_name),
+        Settings = filename:join(filename:basedir(user_config,"erm"),"launcher.json"),
+        Click = fun(Key) ->
+            ok = gtkgs:inject(Get(Key),clicked,#{}),
+            _ = sys:get_state(Pid)
+        end,
+        Check = fun(Place, Columns, Icon, Height) ->
+            [Bar] = gtkgs:read(Get(Place),children),
+            Bar = Get(launcher_bar),
+            #{max_children := Columns} = gtkgs:read(Get(launcher_list),options),
+            #{icon_position := Icon,min_height := Height} = gtkgs:read(Work,options),
+            Scroll = Get(launcher_scroll),
+            Scroll = gtkgs:read(Get(launcher_list),parent)
+        end,
+        case Role of
+            session ->
+                Check(launcher_bottom,6,top,108),
+                ok = gtkgs:inject(Get(launcher_search),changed,#{text => <<"wORk">>}),
+                Click(launcher_view),
+                Click(launcher_position),
+                Check(launcher_top,1,start,64),
+                <<"wORk">> = gtkgs:read(Get(launcher_search),text),
+                false = gtkgs:read(Chat,shown),
+                true = gtkgs:read(Work,shown),
+                ok = gtkgs:inject(Work,clicked,#{}),
+                receive {opened,"workbench"} -> ok after 1000 -> error(workbench_failed) end,
+                {ok, Saved} = file:read_file(Settings),
+                #{<<"view">> := <<"list">>,<<"search">> := <<"top">>} = json:decode(Saved),
+                ok = erm_pinephone:show();
+            owner ->
+                %% A fresh launcher uses saved preferences without retaining a search.
+                Check(launcher_top,1,start,64),
+                <<>> = gtkgs:read(Get(launcher_search),text),
+                Click(launcher_position),
+                Click(launcher_view),
+                Check(launcher_bottom,6,top,108),
+                {ok, Saved} = file:read_file(Settings),
+                #{<<"view">> := <<"icons">>,<<"search">> := <<"bottom">>} = json:decode(Saved)
+        end,
         receive controls -> ok after 1000 -> error(no_phone_controls) end,
         lists:foreach(fun({Label, Page}) ->
             [Button] = [B || B <- Buttons,gtkgs:read(B,label) =:= Label],
@@ -100,6 +144,13 @@ erl +S 2:2 -boot no_dot_erlang -noshell -pa "$ebin" -eval '
         Pid = whereis(erm_launcher),
         ok = supervisor:terminate_child(Sup,erm_launcher)
     end,[session,owner]),
+    Pref = filename:join(filename:basedir(user_config,"erm"),"launcher.json"),
+    ok = file:write_file(Pref, <<"{invalid}">>),
+    #{view := icons, search := bottom} = erm_launcher_settings:load(desktop),
+    ok = file:delete(Pref),
+    ok = file:make_symlink(Pref ++ ".other", Pref),
+    {error, unsafe_path} = erm_launcher_settings:save(#{view => list, search => top}),
+    false = filelib:is_file(Pref ++ ".other"),
     ok = gen_server:stop(Sup),
     ok = gen_server:stop(Gtk),
     io:format("ERM PinePhone desktop and panel launch checks passed.~n"), halt().'

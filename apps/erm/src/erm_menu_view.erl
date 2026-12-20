@@ -2,10 +2,17 @@
 %% two affected rows. Provider values never become widget data or labels.
 -module(erm_menu_view).
 -export([open/3, render/2, show/1, close/1, layout/3]).
+-ifdef(TEST).
+-export([plan/4,fields/3]).
+-endif.
 -import(erm_menu_model, [page/1,info/1]).
 
+%% Room for the virtual keyboard plus the search controls and one result.
+-define(PHONE_HEIGHT,688).
+
 open(Input, Opts, Instance) ->
-    {W,H,Tag} = monitor(Instance),
+    Phone = maps:get(touch,Opts,false) =:= phone,
+    {W,H,Tag} = monitor_area(Instance,Phone),
     Items = case Opts of
         #{layout:=windows} -> erm_window_layout:group(Tag,Input);
         _ -> Input
@@ -15,33 +22,54 @@ open(Input, Opts, Instance) ->
     {ok,Css} = file:read_file(filename:join(priv(),"menu.css")),
     ok = gtkgs:set_themed_stylesheet(erm_menu,Css),
     Title = maps:get(title,Opts,<<"Choose an item">>),
+    Class = case Phone andalso Height < ?PHONE_HEIGHT of
+        true -> Style ++ " em_short";
+        false -> Style
+    end,
     Win = widget(window,gtkgs:server(),[{title,Title},{wm_class,"erm_menu"},
         {wm_instance,Instance},{width,Width},{height,Height},{show,false},{chat_shortcuts,true},
-        {class,"erm_menu " ++ Style}]),
+        {class,"erm_menu " ++ Class}]),
     Root = box(Win,vertical,"em_sheet"),
     Top = box(Root,horizontal,"em_top"),
-    label(Top,<<"ERM">>,"em_brand"),
-    label(Top,Title,"em_title"),
+    Phone orelse label(Top,<<"ERM">>,"em_brand"),
+    Heading = case Phone andalso Width < 460 of
+        true when Title =:= <<"Windows & tabs">> -> <<"Windows">>;
+        true -> clip(unicode:characters_to_binary(Title),12);
+        false -> Title
+    end,
+    label(Top,Heading,"em_title"),
     spacer(Top),
     Count = label(Top,<<>>,"em_count"),
     button(Top,<<"×"/utf8>>,cancel,"em_close",<<"Cancel">>),
     Search = box(Root,horizontal,"em_search"),
-    widget(button,Search,[{icon_name,"system-search-symbolic"},{icon_size,18},
+    widget(button,Search,[{icon_name,"system-search-symbolic"},{icon_size,if Phone -> 28; true -> 18 end},
         {class,"em_glass"},{data,focus},{accessible_label,"Focus search"}]),
     Entry = widget(entry,Search,[{placeholder,maps:get(prompt,Opts,<<"Search…"/utf8>>)},
         {accessible_label,Title},{change_events,true},{data,query},{width_chars,10},
         {hexpand,true},{class,"em_input"}]),
-    List = box(Root,vertical,"em_results"),
-    SizePx = case Style of "em_touch" -> 26; _ -> 21 end,
+    %% Keep navigation and search outside the scrolling result area when
+    %% the on-screen keyboard shrinks the available height.
+    List = case Phone of
+        true -> widget(scrolled,Root,[{orient,vertical},{vexpand,true},{hexpand,true},
+                        {hscroll,never},{vscroll,automatic},{class,"em_results"}]);
+        false -> box(Root,vertical,"em_results")
+    end,
+    SizePx = case Style of "em_phone" -> 44; "em_touch" -> 26; _ -> 21 end,
     {_,Parents} = erm_window_layout:containers(List,Layout),
     Slots = [slot(P,SizePx,Layout,R) || {P,R} <- lists:zip(Parents,page(Model),trim)],
     Empty = widget(label,List,[{class,"em_empty"},{align,start},{wrap,true},
         {max_width_chars,max(16,(Width-56) div 10)}]),
     widget(frame,List,[{vexpand,true}]),
     Footer = box(Root,horizontal,"em_footer"),
-    button(Footer,<<"↑"/utf8>>,previous,"em_nav",<<"Previous result">>),
-    button(Footer,<<"↓"/utf8>>,next,"em_nav",<<"Next result">>),
-    case Width >= 520 of
+    case Phone of
+        true ->
+            button(Footer,<<"↑"/utf8>>,page_up,"em_nav",<<"Previous page">>),
+            button(Footer,<<"↓"/utf8>>,page_down,"em_nav",<<"Next page">>);
+        false ->
+            button(Footer,<<"↑"/utf8>>,previous,"em_nav",<<"Previous result">>),
+            button(Footer,<<"↓"/utf8>>,next,"em_nav",<<"Next result">>)
+    end,
+    case Width >= 520 andalso not Phone of
         true -> label(Footer,<<"Navigate     Esc  Close">>,"em_legend");
         false -> ok
     end,
@@ -62,10 +90,14 @@ priv() ->
 %% Install the placement rule before GTK maps the window. Appending a
 %% one-shot rule for this exact instance works even with stale WM rules.
 %% Reuse the geometry request so there is no extra process on startup.
-monitor(Instance) ->
+monitor_area(Instance,Phone) ->
+    %% The dedicated renderer uses root pixels (GDK_SCALE=1). Ask for
+    %% the work area excluding the phone panel's reserved dock space.
+    RectArgs = case Phone of true -> ["-p","cur"]; false -> [] end,
+    Fallback = case Phone of true -> {360,600,undefined}; false -> {1024,768,undefined} end,
     Args = ["-n","chain",",","rule","once","maxage=5","instance=" ++ binary_to_list(Instance),
-            "manage=on","floating=on","floatplacement=center","focus=on",",","monitor_rect",
-            ",","echo","|",",","get_attr","monitors.focus.tag"],
+            "manage=on","floating=on","floatplacement=center","focus=on",",","monitor_rect"]
+            ++ RectArgs ++ [",","echo","|",",","get_attr","monitors.focus.tag"],
     case erm_menu_exec:run("herbstclient",Args,500,65536) of
         {ok,Output} ->
             try
@@ -73,10 +105,13 @@ monitor(Instance) ->
                 [Rect,Tag] = binary:split(Output,<<"|\n">>),
                 [_,_,W,H] = string:lexemes(binary_to_list(Rect)," \t\r\n"),
                 {list_to_integer(W),list_to_integer(H),Tag}
-            catch _:_ -> {1024,768,undefined} end;
-        _ -> {1024,768,undefined}
+            catch _:_ -> Fallback end;
+        _ -> Fallback
     end.
 
+plan(W,H,#{touch:=phone},Items) ->
+    #{height:=Height} = Plan = erm_window_layout:plan(phone,{W-16,H-16},Items),
+    Plan#{style=>"em_phone",height=>max(Height,min(?PHONE_HEIGHT,H-16))};
 plan(W,H,#{layout:=windows}=Opts,Items) ->
     {_,_,Style} = layout(W,H,maps:get(touch,Opts,false)),
     Preferred = erm_window_layout:preferred_height(desktop,Items),
@@ -115,6 +150,14 @@ slot(P,Size,Layout,R) ->
                 || {K,C,Props} <- fields(R,Size,Layout)],
     #{row=>Row,divider=>Divider,children=>maps:from_list(Children),icon_size=>Size,last=>R}.
 
+fields({Id,_,#{label:=Text,detail:=Meta}=Item},Size,#{style:="em_phone"}) ->
+    Label = case Meta of
+        <<>> -> Text;
+        _ -> <<Text/binary,"\n",Meta/binary>>
+    end,
+    Icon = phone_icon(Item),
+    [{target,"em_target",[{data,{choose,Id}},{label,Label},{accessible_label,Label},
+        {icon_name,Icon},{icon_position,start},{icon_size,Size},{hexpand,true}]}];
 fields({Id,_,#{label:=Text,detail:=Meta}=Item},Size,#{width:=Width}=Layout) ->
     Action = {data,{choose,Id}},
     Hint = {accessible_label,Text},
@@ -131,10 +174,26 @@ fields({Id,_,#{label:=Text,detail:=Meta}=Item},Size,#{width:=Width}=Layout) ->
      {gap,"em_gap",[Action,Hint,{hexpand,true}]},
      {detail,"em_detail",[Action,{label,D},{tooltip,Meta},{accessible_label,Meta}]}].
 
+%% The window index sends the class followed by two spaces and a tag.
+%% Never treat its value as a file path or use it to identify a selection.
+phone_icon(#{icon:=<<"focus-windows-symbolic">>=Fallback,tag:=_,detail:=Detail}) ->
+    case binary:split(Detail,<<"  [">>) of
+        [Class,_] -> erm_launcher_catalog:window_icon(Class);
+        _ -> Fallback
+    end;
+phone_icon(Item) -> maps:get(icon,Item,<<"go-next-symbolic">>).
+
 row_class({_,true,_}) -> "em_row em_selected";
 row_class({_,_,#{urgent:=true}}) -> "em_row em_urgent";
 row_class(_) -> "em_row".
 
+show(#{window:=Win,layout:=#{style:="em_phone"},slots:=Slots}) ->
+    %% Do not raise the virtual keyboard until the user taps search.
+    case Slots of
+        [#{children:=#{target:=First}}|_] -> set(First,{setfocus,true});
+        [] -> ok
+    end,
+    set(Win,{show,true});
 show(#{window:=Win,entry:=Entry}) ->
     set(Win,{show,true}),
     set(Entry,{setfocus,true}).

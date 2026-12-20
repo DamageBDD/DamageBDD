@@ -134,7 +134,7 @@ cp "$kit/greetd-erm.conf" opt/erm-user/share/erm-desktop/
 if [[ ${BAD_DM:-} == launcher ]]; then echo stale > opt/erm-user/bin/erm-desktop; fi
 if [[ ${BAD_DM:-} == greetd ]]; then echo stale > opt/erm-user/share/erm-desktop/greetd-erm.conf; fi
 touch usr/lib/systemd/user/erm-session.target usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session
-touch opt/erm-user/lib/erm-1/ebin/{erm_virtual_keyboard,erm_pinephone,erm_launcher,erm_panel,erm_panel_metrics,erm_dpms,erm_phone_power,erm_phone_power_ui}.beam
+touch opt/erm-user/lib/erm-1/ebin/{erm_virtual_keyboard,erm_pinephone,erm_launcher,erm_launcher_catalog,erm_launcher_settings,erm_panel,erm_panel_metrics,erm_dpms,erm_phone_power,erm_phone_power_ui}.beam
 mkdir -p opt/erm-user/lib/erm-1/priv usr/lib/systemd/system usr/share/{erm-pinephone,plymouth/themes/erm-pinephone}
 touch opt/erm-user/lib/erm-1/priv/erm_phone_keys usr/share/erm-pinephone/erm.bmp
 touch usr/share/plymouth/themes/erm-pinephone/{erm-pinephone.plymouth,erm-pinephone.script,logo.png}

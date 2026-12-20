@@ -253,7 +253,7 @@ ERM_PANEL_ZONES=Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York
 | `ERM_PANEL` | `auto` | Set `off` to disable auto-start and the panel shortcuts. |
 | `ERM_KDECONNECT_INDICATOR` | `1` | Set `0` to skip launching the additional KDE tray indicator at login. The ERM widget and daemon stay active. |
 | `ERM_PANEL_EDGE` | `top` | `top` or `bottom`. |
-| `ERM_PANEL_HEIGHT` | `38` | 34–80 X root pixels. Surface defaults to 48 and PinePhone to 54. |
+| `ERM_PANEL_HEIGHT` | `38` | 34–80 X root pixels. Surface defaults to 48. PinePhone uses 96 by default and accepts 34–128. |
 | `ERM_PANEL_ZONES` | Sydney, Kolkata, London, New York | Up to six comma-separated IANA names. Wide bars show the first one or two. An empty value disables pins. |
 | `ERM_DESKTOP_RELEASE` | Detected from the bundled configuration | Set the release root for a copied configuration installed outside `/opt/erm-user`. |
 

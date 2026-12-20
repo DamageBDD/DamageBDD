@@ -13,7 +13,7 @@ setup() ->
     Dir = filename:join(os:getenv("TMPDIR", "/tmp"),
         "erm-gtk-test-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12)))),
     ok = file:make_dir(Dir),
-    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake}),
+    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake, backend => erm_games_ui_fake}),
     unlink(Sup),
     ok = gtknode4:await_ready(1000),
     {Sup, Dir}.

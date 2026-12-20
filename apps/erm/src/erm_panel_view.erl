@@ -50,21 +50,36 @@ show(#{win:=Win,xid:=Xid,rect:=Rect}) ->
 
 %% Fixed widths at the right edge make native tray coordinates independent
 %% of title length, tag count and changes to the local clock.
-layout(W,Phone) ->
+layout(W,true) ->
+    %% The panel renderer uses root pixels. On portrait phones reserve two
+    %% tray slots (next page + one icon), battery and time before titles.
+    {Brand,Count,Meter,Clock,Slot} = if
+        W>=640 -> {80,88,168,96,72};
+        W>=440 -> {56,64,108,72,48};
+        W>=360 -> {48,54,108,62,40};
+        true   -> {40,46,108,56,32}
+    end,
+    Capacity = if W>=1200 -> 4; W>=800 -> 3; true -> 2 end,
+    Device = if W>=960 -> erm_panel_devices:width(W); true -> 0 end,
+    Ram = if W>=850 -> 96; true -> 0 end,
+    Net = if W>=1110 -> 136; true -> 0 end,
+    Budget = max(0,W-Brand-Count-Meter-Clock-Slot*Capacity-Device-Ram-Net-44),
+    #{width=>W,phone=>true,clock_width=>Clock,capacity=>Capacity,slot_width=>Slot,
+      pins=>0,device_width=>Device,brand_width=>Brand,count_width=>Count,
+      tag_budget=>Budget,meter_width=>Meter,ram_width=>Ram,net_width=>Net};
+layout(W,false) ->
     Clock = if W>=850 -> 174; true -> 72 end,
     Capacity = if W>=1650 -> 9; W>=1350 -> 7; W>=1050 -> 6; W>=760 -> 5;
                   W>=500 -> 4; W>=360 -> 2; true -> 1 end,
     Pins = if W>=1780 -> 2; W>=1450 -> 1; true -> 0 end,
-    %% The phone's primary meter is the battery. CPU remains in the
-    %% activity flyout, and landscape needn't repeat battery next to RAM.
-    Meter = if Phone -> 108; W>=1210 -> 176; W>=435 -> 88; true -> 0 end,
-    Ram = if W>=1250, not Phone -> 182; W>=850 -> 96; true -> 0 end,
+    Meter = if W>=1210 -> 176; W>=435 -> 88; true -> 0 end,
+    Ram = if W>=1250 -> 182; W>=850 -> 96; true -> 0 end,
     Net = if W>=1110 -> 136; true -> 0 end,
     Brand = if W>=660 -> 76; true -> 36 end,
     Count = if W>=660 -> 64; true -> 48 end,
-    DeviceWidth = if Phone, W<500 -> 0; true -> erm_panel_devices:width(W) end,
+    DeviceWidth = erm_panel_devices:width(W),
     Budget = W-DeviceWidth-Clock-Capacity*?SLOT-Pins*148-Meter-Ram-Net-Brand-Count-44,
-    #{width=>W,phone=>Phone,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
+    #{width=>W,phone=>false,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
       brand_width=>Brand,count_width=>Count,tag_budget=>Budget,
       meter_width=>Meter,ram_width=>Ram,net_width=>Net}.
 
@@ -77,13 +92,17 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size}=Config,Primary) ->
     Window = window("ERM Panel",Rect,Edge),
     Phone = maps:get(phone,Config,false),
     Layout = layout(W,Phone),
-    Root = row(maps:get(win,Window),"ep_bar"),
-    Mark = if W>=660 -> "≡  ERM"; true -> "≡" end,
+    Style = if Phone, W>=640 -> "ep_bar ep_phone"; Phone -> "ep_bar ep_compact";
+               true -> "ep_bar" end,
+    Root = row(maps:get(win,Window),Style),
+    Mark = if W>=660, not Phone -> "≡  ERM"; true -> "≡" end,
     control(Root,I,menu,Mark,"ep_brand",maps:get(brand_width,Layout),"ERM applications and session"),
     Tags = row(Root,"ep_tags"),
     %% Keep untrusted title length out of the dock's minimum width. The
     %% viewport can shrink while the tray and clock retain exact positions.
-    Viewport = widget(scrolled,Root,[{orient,horizontal},{hexpand,true},
+    Narrow = Phone andalso W<440,
+    case Narrow of true -> widget(frame,Root,[{hexpand,true}]); false -> ok end,
+    Viewport = widget(scrolled,Root,[{orient,horizontal},{hexpand,true},{show,not Narrow},
         {hscroll,automatic},{vscroll,never},{class,"ep_view"}]),
     Title = row(Viewport,"ep_titles"),
     Counter = control(Root,I,windows,"","ep_count",maps:get(count_width,Layout),"Open windows"),
@@ -117,7 +136,11 @@ update(B,#{tags:=Tags}=D) ->
         #{window_count:=N} -> ok;
         #{counter:=Counter} ->
             Count = integer_to_list(N),
-            set(Counter,[{label,bin(["▣ ",Count])},
+            Display = case B of
+                #{phone:=true} when N>99 -> "99+";
+                _ -> ["▣ ",Count]
+            end,
+            set(Counter,[{label,bin(Display)},
                          {accessible_label,bin([Count," open windows"])}]);
         _ -> ok
     end,
@@ -154,7 +177,15 @@ titles(#{strip_width:=Width,monitor:=D}=B) ->
             Local = erm_window_layout:group(current_tag(maps:get(tags,D)),Rows),
             [R#{focused=>false} || R <- Local]
     end,
-    render_titles(B,erm_window_layout:strip(Width-8,Ordered));
+    %% The title fitter measures at 13px. Budget proportionally for the
+    %% phone's 20px titles and scale their button requests back to pixels.
+    Items = case B of
+        #{phone:=true,width:=W} when W>=640 ->
+            [{Id,Active,T,Name,Size*20 div 13} || {Id,Active,T,Name,Size} <-
+                erm_window_layout:strip((Width-8)*13 div 20,Ordered)];
+        _ -> erm_window_layout:strip(Width-8,Ordered)
+    end,
+    render_titles(B,Items);
 titles(B) -> B.
 
 render_titles(#{recent:=Items}=B,Items) -> B;
@@ -217,7 +248,9 @@ previous_slots(#{tag_state:=Tags}=B) ->
     {Keys,[]};
 previous_slots(_) -> {[],[]}.
 
-tag_mode(#{phone:=true,tag_budget:=B},_) when B<48 -> icon;
+tag_mode(#{phone:=true,tag_budget:=B},_) when B<72 -> hidden;
+tag_mode(#{phone:=true,tag_budget:=B},_) when B<180 -> icon;
+tag_mode(#{phone:=true},_) -> compact;
 tag_mode(#{width:=W},_) when W<760 -> compact;
 tag_mode(#{tag_budget:=Budget},Tags) ->
     case lists:sum([tag_width(T) || T <- Tags]) > Budget of
@@ -226,7 +259,13 @@ tag_mode(#{tag_budget:=Budget},Tags) ->
     end.
 
 tag_slots(_,[]) -> {[],[]};
-tag_slots(icon,_) -> {[{menu,bin("▾")}],["ep_selected"]};
+tag_slots(hidden,_) -> {[],[]};
+tag_slots(icon,Tags) ->
+    Mark = case current_tag(Tags) of
+        <<N>> when N >= $0, N =< $9 -> [N," ▾"];
+        _ -> "▾"
+    end,
+    {[{menu,bin(Mark)}],["ep_selected"]};
 tag_slots(full,Tags) -> lists:unzip([{N,tag_class(M)} || {M,N} <- Tags]);
 tag_slots(compact,Tags) ->
     Current = case current_tag(Tags) of
@@ -272,7 +311,7 @@ tag_class($:) -> "ep_occupied";
 tag_class(_) -> "ep_empty".
 
 clocks(#{clock:=C,away:=A,pins:=N,clock_width:=CW}=B,#{time:=T,date:=Date},Pins) ->
-    Text = case CW of 72 -> T; _ -> [Date,"   ",T] end,
+    Text = case CW of 174 -> [Date,"   ",T]; _ -> T end,
     set(C,{label,bin(Text)}),
     Away = [[clip(City,10)," ",Time] || #{city:=City,time:=Time} <- lists:sublist(Pins,N)],
     Width = 148*length(Away),
@@ -350,7 +389,13 @@ tray(#{capacity:=Cap,icons:=Old}=B,Items,Count,Page) ->
     Layout = {Index,Pages,[Id || #{id:=Id} <- Visible],Skip,N},
     case icon_sources(Visible) =:= icon_sources(Old) of
         true -> ok;
-        false -> ok = gtkgs:set_stylesheet(erm_panel_tray,erm_panel_icons:css(Visible))
+        false ->
+            Size = case B of
+                #{phone:=true,width:=W} when W>=640 -> 36;
+                #{phone:=true} -> 26;
+                _ -> 18
+            end,
+            ok = gtkgs:set_stylesheet(erm_panel_tray,erm_panel_icons:css(Visible,Size))
     end,
     case B of
         #{tray_layout:=Layout,tray_buttons:=Buttons} ->
@@ -364,22 +409,23 @@ tray(#{capacity:=Cap,icons:=Old}=B,Items,Count,Page) ->
 
 rebuild_tray(#{tray:=T,xid:=Id,slots:=Slots,clock_width:=CW,rect:={X,_,W,H}}=B,
              Visible,Index,Pages,Skip,N) ->
+    Slot = maps:get(slot_width,B,?SLOT),
     [gtkgs:destroy(R) || R <- Slots],
     More = case Pages>1 of
         false -> [];
         true -> [slot(T,"›",next_tray,"ep_more",["Next tray page  ",integer_to_list(Index+1),
-                  " / ",integer_to_list(Pages)])]
+                  " / ",integer_to_list(Pages)],Slot)]
     end,
-    Buttons = [widget(button,T,[{data,{activate,Key}},{width,?SLOT}|icon_options(Num,Item)])
+    Buttons = [widget(button,T,[{data,{activate,Key}},{width,Slot}|icon_options(Num,Item)])
                || {Num,#{id:=Key}=Item} <- lists:enumerate(Visible)],
     Pad = case N of
         0 -> [];
-        _ -> [widget(frame,T,[{width,N*?SLOT}])]
+        _ -> [widget(frame,T,[{width,N*Slot}])]
     end,
-    Left = W-CW-N*?SLOT,
-    ok = erm_panel_x11:tray(Id,{Left,0,N*?SLOT,H},?SLOT,Skip),
+    Left = W-CW-N*Slot,
+    ok = erm_panel_x11:tray(Id,{Left,0,N*Slot,H},Slot,Skip),
     remeasure(B#{page=>Index,icons=>Visible,tray_buttons=>Buttons,slots=>More++Buttons++Pad,
-                 icon_x=>X+Left-length(Visible)*?SLOT}).
+                 icon_x=>X+Left-length(Visible)*Slot}).
 
 icon_sources(Items) -> [maps:with([icon,pixmap],Item) || Item <- Items].
 
@@ -395,9 +441,9 @@ update_icon(Ref,Pos,Before,After) ->
         Changes -> set(Ref,Changes)
     end.
 
-slot(Parent,Text,Action,Class,Title) ->
+slot(Parent,Text,Action,Class,Title,Width) ->
     B = button(Parent,Text,Action,bin(["ep_slot ",Class]),Title),
-    set(B,{width,?SLOT}), B.
+    set(B,{width,Width}), B.
 
 inside({X,Y,W,H},A,B) -> A>=X andalso A<X+W andalso B>=Y andalso B<Y+H.
 
@@ -408,15 +454,16 @@ hit(#{rect:={X,_,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
         true ->
             Left = maps:get(icon_x,Bar,X+W-C),
             Items = maps:get(icons,Bar),
-            case A>=Left andalso A<Left+length(Items)*?SLOT of
-                true -> {icon,maps:get(id,lists:nth((A-Left) div ?SLOT+1,Items))};
+            Slot = maps:get(slot_width,Bar,?SLOT),
+            case A>=Left andalso A<Left+length(Items)*Slot of
+                true -> {icon,maps:get(id,lists:nth((A-Left) div Slot+1,Items))};
                 false -> control_at(Bar,A-X,Left-X-page_width(Bar))
             end
     end.
 
 %% icon_x already accounts for the native tray and the visible icons.
 %% Only the page arrow sits to its left, on the primary monitor.
-page_width(#{primary:=true,capacity:=Cap,tray_total:=N}) when N>Cap -> ?SLOT;
+page_width(#{primary:=true,capacity:=Cap,tray_total:=N}=B) when N>Cap -> maps:get(slot_width,B,?SLOT);
 page_width(_) -> 0.
 
 %% Keyboard activation and clicks before the hover timer fires use the
@@ -544,4 +591,23 @@ base_css() ->
 .ep .ep_current button.ep_detail { color: {{accent_text}}; }
 .ep .ep_sheet button.ep_find { color: {{accent_text}}; }
 .ep .ep_win_footer { margin-top: 6px; }
+.ep .ep_phone button.ep_brand, .ep .ep_compact button.ep_brand { font-size: 32px; }
+.ep .ep_phone button.ep_count, .ep .ep_phone button.ep_clock { font-size: 26px; }
+.ep .ep_phone button.ep_battery, .ep .ep_phone button.ep_title { font-size: 20px; }
+.ep .ep_phone .ep_tags button, .ep .ep_compact .ep_tags button {
+  min-width: 62px; padding: 0 4px; font-size: 22px; }
+.ep .ep_phone button.ep_slot { font-size: 19px; }
+.ep .ep_phone button.ep_more { font-size: 36px; }
+.ep .ep_compact button.ep_count, .ep .ep_compact button.ep_clock { font-size: 16px; }
+.ep .ep_touch .ep_h1 { font-size: 24px; }
+.ep .ep_touch .ep_time, .ep .ep_touch .ep_meta { font-size: 18px; }
+.ep .ep_touch button.ep_close, .ep .ep_touch .ep_win_footer button.ep_menu {
+  min-width: 80px; min-height: 80px; margin: 0; padding: 0; font-size: 34px; }
+.ep .ep_touch button.ep_win, .ep .ep_touch button.ep_menu {
+  min-height: 88px; margin: 4px 0; padding: 0 14px; font-size: 22px;
+  border-radius: 14px; background-color: {{card}}; }
+.ep .ep_touch.ep_narrow button.ep_win, .ep .ep_touch.ep_narrow button.ep_choice { font-size: 18px; }
+.ep .ep_touch button.ep_win.ep_current { background-color: {{tint}}; color: {{accent_text}}; }
+.ep .ep_touch button.ep_win:hover, .ep .ep_touch button.ep_menu:hover { background-color: {{hover}}; }
+.ep .ep_touch button.ep_win:active, .ep .ep_touch button.ep_menu:active { background-color: {{active}}; }
 ">>.

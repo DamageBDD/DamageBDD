@@ -121,6 +121,40 @@ layout_test() ->
     ?assert(Width<360 andalso Rows>=1),
     ?assertMatch({_,7,"em_touch"},erm_menu_view:layout(1920,1080,true)).
 
+phone_layout_test() ->
+    ?assertEqual(phone,erm_menu:touch("pinephone","0")),
+    ?assertEqual(phone,erm_menu:touch("pinephone",false)),
+    ?assertEqual(true,erm_menu:touch(false,"1")),
+    ?assertEqual(false,erm_menu:touch(false,false)),
+    Rows = [#{label=>binary:copy(<<"Long title ">>,100),value=>N} || N <- lists:seq(1,40)],
+    lists:foreach(fun({W,H}) ->
+        #{width:=Width,height:=Height,per:=Per,columns:=1,style:="em_phone"} =
+            Plan = erm_menu_view:plan(W,H,#{touch=>phone,layout=>windows},Rows),
+        ?assert(Width < W andalso Height < H andalso Per > 0),
+        ?assert(Height >= 276 + 96*Per),
+        ?assertEqual(Plan,erm_menu_view:plan(W,H,#{touch=>phone},Rows)),
+        ?assertEqual({ok,1+Per},selection(move(new(Rows,Per,false),page_down))),
+        #{height:=PanelHeight,per:=PanelPer,columns:=1} =
+            erm_window_layout:plan(phone_panel,{W,H},Rows),
+        ?assert(PanelHeight =< H andalso PanelHeight >= 220 + 96*PanelPer)
+    end,[{360,620},{720,640},{720,1344},{1440,624}]),
+    ?assertMatch(#{per:=1,height:=H} when H < 360,
+        erm_menu_view:plan(720,360,#{touch=>phone},[])).
+
+phone_row_test() ->
+    Row = #{label=><<"Budget">>,detail=><<"Editor [work]">>,icon=><<"accessories-text-editor">>,
+            keywords=><<"secret">>,value=>make_ref()},
+    [Visible] = page(new([Row],1,false)),
+    [{target,_,Props}] = erm_menu_view:fields(Visible,44,#{style=>"em_phone"}),
+    ?assertEqual({choose,1},proplists:get_value(data,Props)),
+    ?assertEqual(<<"Budget\nEditor [work]">>,proplists:get_value(label,Props)),
+    ?assertEqual(start,proplists:get_value(icon_position,Props)),
+    ?assertEqual(maps:get(icon,Row),proplists:get_value(icon_name,Props)),
+    Rows = erm_menu:parse("windows",<<"Chat",0,"detail",31,"erm_chat  [work]",31,"tag",31,"work">>),
+    [Window] = page(new(Rows,1,false)),
+    [{target,_,Opts}] = erm_menu_view:fields(Window,44,#{style=>"em_phone"}),
+    ?assertEqual(erm_launcher_catalog:window_icon(<<"erm_chat">>),proplists:get_value(icon_name,Opts)).
+
 large_window_page_test() ->
     Rows = [#{label=><<"Report">>,value=>I,detail=>integer_to_binary(I)}
             || I <- lists:seq(1,40)],

@@ -165,7 +165,7 @@ row(F, Locales, Id, Value) ->
         IconName -> IconName
     end,
     Search = [Id, Generic, Comment, Get(<<"Keywords">>), maps:get(<<"Categories">>, F, <<>>)],
-    #{label => Name, detail => Detail, icon => Icon, value => Value,
+    #{desktop_id => Id, label => Name, detail => Detail, icon => Icon, value => Value,
       keywords => binary:replace(iolist_to_binary(lists:join(<<" ">>, Search)), <<";">>, <<" ">>, [global])}.
 
 %% Keep visible strings on one line, including escaped newlines and tabs.

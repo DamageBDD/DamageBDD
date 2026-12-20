@@ -92,10 +92,11 @@ init([]) ->
 config(Env) ->
     Platform = Env("PLATFORM",""),
     Phone = Platform =:= "pinephone" orelse Env("ERM_LAYOUT_PROFILE","") =:= "pinephone",
-    Default = if Phone -> 54; Platform =:= "surface" -> 48; true -> 38 end,
+    %% The dock runs at GDK_SCALE=1. Reserve 48 logical pixels at 2x.
+    {Default,Max} = if Phone -> {96,128}; Platform =:= "surface" -> {48,80}; true -> {38,80} end,
     Edge = case Env("ERM_PANEL_EDGE","top") of "bottom" -> bottom; _ -> top end,
     Zones = Env("ERM_PANEL_ZONES","Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York"),
-    #{edge=>Edge,phone=>Phone,height=>number(Env("ERM_PANEL_HEIGHT",""),34,80,Default),
+    #{edge=>Edge,phone=>Phone,height=>number(Env("ERM_PANEL_HEIGHT",""),34,Max,Default),
       primary=>number(Env("ERM_PANEL_PRIMARY",""),0,65535,0),
       zones=>lists:sublist(lists:uniq([string:trim(Z) || Z <-
           binary:split(unicode:characters_to_binary(Zones),<<",">>,[global]),Z=/= <<>>]),6)}.

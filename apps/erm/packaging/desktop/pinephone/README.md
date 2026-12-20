@@ -92,8 +92,11 @@ for supported layouts, hardware limitations and recovery.
    Check the searchable native GTKGS desktop, application list, dashboard and
    chat shortcuts. The panel shows charge percentage and state, with `BAT —`
    for a missing reading. Tap it for activity and check the state changes
-   when connecting the charger. Choose ERM Home in the panel to return to
-   the desktop or run `/opt/erm-user/erm-phone open home` from the session.
+   when connecting the charger. Choose **ERM Launcher** in the panel or
+   run `/opt/erm-user/erm-phone open home` from the session. Tap **List**
+   and **Icons** to change views. Tap **Top** or **Bottom** beside the
+   search field, then open the keyboard and scroll the results. Check
+   that search stays visible and the layout survives a new login.
    Use `Mod4+Shift+Q` with an external keyboard or `herbstclient quit` from
    the session to log out.
 3. Check `sudo journalctl -b -u greetd` and

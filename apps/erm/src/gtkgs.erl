@@ -1663,6 +1663,9 @@ native_option({icon_name, Name}, Acc) ->
 native_option({icon_size, N}, Acc) when is_integer(N), N >= 1, N =< 256 ->
     maps:put(icon_size, N, Acc);
 native_option({icon_size, Value}, _) -> error({invalid_icon_size, Value});
+native_option({icon_position, Pos}, Acc) when Pos =:= start; Pos =:= top ->
+    maps:put(icon_position, Pos, Acc);
+native_option({icon_position, Pos}, _) -> error({invalid_icon_position, Pos});
 native_option({max_width, N}, Acc) when is_integer(N), N >= 1, N =< 16384 ->
     maps:put(max_width, N, Acc);
 native_option({max_width, V}, _) -> error({invalid_max_width, V});

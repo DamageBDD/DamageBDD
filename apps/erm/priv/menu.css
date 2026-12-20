@@ -83,3 +83,31 @@ window.erm_menu {
 .erm_menu.em_touch .em_nav, .erm_menu.em_touch .em_close, .erm_menu.em_touch .em_accept {
   min-height: 42px; min-width: 46px;
 }
+
+/* The standalone phone renderer runs at scale 1. These are root pixels.
+   Match the 96px pitch and header/footer allowance in erm_window_layout. */
+.erm_menu.em_phone .em_sheet { padding: 6px 10px; }
+.erm_menu.em_phone .em_top { margin: 0 0 8px; }
+.erm_menu.em_phone .em_title { margin-left: 0; font-size: 20px; }
+.erm_menu.em_phone .em_count { margin-right: 5px; font-size: 14px; }
+.erm_menu.em_phone .em_search { padding: 0 8px 0 0; }
+.erm_menu.em_phone .em_glass { min-width: 72px; min-height: 72px; margin: 0; }
+.erm_menu.em_phone entry.em_input { min-height: 72px; font-size: 22px; }
+.erm_menu.em_phone .em_results { margin: 8px 0; }
+.erm_menu.em_phone .em_row { margin: 3px 0; min-height: 90px; border-radius: 14px; }
+.erm_menu.em_phone .em_target {
+  min-height: 90px; padding: 0 12px; font-size: 22px; font-weight: 500;
+}
+.erm_menu.em_phone .em_target:active { background: {{active}}; border-radius: 14px; }
+.erm_menu.em_phone .em_footer { padding-top: 8px; }
+.erm_menu.em_phone .em_close, .erm_menu.em_phone .em_nav {
+  min-width: 72px; min-height: 72px; font-size: 28px; border-radius: 12px;
+}
+.erm_menu.em_phone .em_accept {
+  min-width: 84px; min-height: 72px; padding: 0 10px; font-size: 19px; border-radius: 12px;
+}
+.erm_menu.em_short .em_glass, .erm_menu.em_short entry.em_input,
+.erm_menu.em_short .em_close, .erm_menu.em_short .em_nav, .erm_menu.em_short .em_accept {
+  min-height: 52px;
+}
+.erm_menu.em_short .em_title { font-size: 18px; }

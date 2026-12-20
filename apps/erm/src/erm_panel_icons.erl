@@ -1,11 +1,14 @@
 %%% StatusNotifier images for gtkgs buttons. Keep the whole path in memory,
 %%% from the D-Bus pixel array to the GTK stylesheet.
 -module(erm_panel_icons).
--export([css/1, label/1, png/3]).
+-export([css/1, css/2, label/1, png/3]).
 
 -spec css([map()]) -> binary().
-css(Items) ->
-    iolist_to_binary([rule(N, source(Item)) || {N, Item} <- lists:enumerate(Items)]).
+css(Items) -> css(Items,18).
+
+css(Items,Size) when is_integer(Size),Size>0,Size=<36 ->
+    Pixels = integer_to_binary(Size),
+    iolist_to_binary([rule(N,source(Item),Pixels) || {N,Item} <- lists:enumerate(Items)]).
 
 -spec label(map()) -> binary().
 label(Item) ->
@@ -39,10 +42,10 @@ initials(Title) when is_binary(Title) ->
     end;
 initials(_) -> <<"?">>.
 
-rule(_, none) -> [];
-rule(N, Source) ->
+rule(_, none, _) -> [];
+rule(N, Source, Pixels) ->
     [".ep button.ep_icon", integer_to_binary(N), " { background-image: ", image(Source),
-     "; background-size: 18px 18px; background-repeat: no-repeat; background-position: center; }\n"].
+     "; background-size: ",Pixels,"px ",Pixels,"px; background-repeat: no-repeat; background-position: center; }\n"].
 
 image({theme, Name}) ->
     ["-gtk-icontheme(\"", Name, "\")"];

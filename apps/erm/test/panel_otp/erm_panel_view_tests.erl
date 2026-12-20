@@ -19,11 +19,13 @@ themed_tags_test() ->
 config_test() ->
     Get = fun(M) -> erm_panel:config(fun(K,D) -> maps:get(K,M,D) end) end,
     ?assertMatch(#{edge:=top,height:=38,phone:=false,primary:=0,zones:=[_,_,_,_]}, Get(#{})),
-    ?assertMatch(#{phone:=true,height:=54},Get(#{"ERM_LAYOUT_PROFILE"=>"pinephone"})),
+    ?assertMatch(#{phone:=true,height:=96},Get(#{"ERM_LAYOUT_PROFILE"=>"pinephone"})),
+    ?assertMatch(#{phone:=true,height:=112},Get(#{"PLATFORM"=>"pinephone","ERM_PANEL_HEIGHT"=>"112"})),
+    ?assertMatch(#{phone:=false,height:=38},Get(#{"ERM_PANEL_HEIGHT"=>"112"})),
     ?assertMatch(#{edge:=bottom,height:=80,primary:=3,zones:=[]},
                  Get(#{"ERM_PANEL_EDGE"=>"bottom","ERM_PANEL_HEIGHT"=>"80",
                        "ERM_PANEL_PRIMARY"=>"3","ERM_PANEL_ZONES"=>""})),
-    ?assertMatch(#{edge:=top,height:=54,phone:=true,primary:=0,zones:=[<<"America/New_York">>]},
+    ?assertMatch(#{edge:=top,height:=96,phone:=true,primary:=0,zones:=[<<"America/New_York">>]},
                  Get(#{"PLATFORM"=>"pinephone","ERM_PANEL_HEIGHT"=>"400",
                        "ERM_PANEL_EDGE"=>"left","ERM_PANEL_PRIMARY"=>"-1",
                        "ERM_PANEL_ZONES"=>" America/New_York,America/New_York"})).
@@ -35,18 +37,60 @@ pinephone_layout_test() ->
           net_width:=Net,ram_width:=Ram} = Layout,
         ?assert(Meter>=108),
         ?assert(Budget>=0),
-        Bar = Layout#{rect=>{0,0,W,54},icons=>[]},
+        Bar = Layout#{rect=>{0,0,W,96},icons=>[]},
         Start = W-Clock-Device-Net-Ram-Meter,
         ?assertEqual(windows,?V:hit(Bar,Start-1,20)),
         ?assertEqual(activity,?V:hit(Bar,Start,20)),
         ?assertEqual(activity,?V:hit(Bar,Start+Meter-1,20)),
         ?assertEqual(clock,?V:hit(Bar,W-1,20))
-    end || W <- [360,640,720,1280]],
+    end || W <- [360,640,720,1280,1440]],
     ?assertEqual([["/opt/erm-user/erm-phone","open","home"],
                   ["/opt/erm-user/erm-phone","open","dashboard"],
                   ["/opt/erm-user/erm-phone","open","chat"],
                   ["/opt/erm-user/bin/erm-desktop","menu","apps"]],
                  [Cmd || {_,{spawn,Cmd},true} <- erm_panel_flyout:phone_apps("/opt/erm-user")]).
+
+phone_tray_targets_test() ->
+    %% Keep the tray and window buttons aligned when native XEmbed and
+    %% StatusNotifier icons share the reduced portrait width.
+    [begin
+        #{slot_width:=Slot,capacity:=Cap,clock_width:=Clock,meter_width:=Meter,
+          count_width:=Count,brand_width:=Menu} = L = ?V:layout(W,true),
+        ?assert(Menu>=48 andalso Count>=48),
+        ?assert(Slot>=40 andalso Cap>=2),
+        Left = W-Clock-2*Slot,
+        ?assert(Left>=Menu+Count+Meter),
+        B = L#{rect=>{0,0,W,96},icons=>[#{id=>mail}],icon_x=>Left,primary=>true,tray_total=>2},
+        ?assertEqual({icon,mail},?V:hit(B,Left,20)),
+        ?assertEqual({icon,mail},?V:hit(B,Left+Slot-1,20)),
+        ?assertEqual(bar,?V:hit(B,Left+Slot,20)),
+        ?assertEqual(clock,?V:hit(B,Left+2*Slot,20)),
+        ?assertEqual(windows,?V:hit(B,?V:count_anchor(B),20)),
+        More = B#{tray_total=>3,icon_x=>Left+Slot},
+        ?assertEqual(bar,?V:hit(More,Left,20)),
+        ?assertEqual(?V:count_anchor(B),?V:count_anchor(More))
+    end || W <- [360,480,640,720]].
+
+phone_windows_test() ->
+    R = #{id=><<"0x1">>,title=><<"ECAI Chat">>,app=><<"erm_chat">>,
+          tag=><<"1">>,focused=>true},
+    Opts = maps:from_list(erm_panel_flyout:phone_window(R)),
+    ?assertMatch(#{icon_position:=start,icon_size:=44,classes:="ep_win ep_current",
+        label:= <<"ECAI Chat\nWorkspace 1">>,icon_name:= <<"chat-message-new-symbolic">>},Opts),
+    Dirty = maps:from_list(erm_panel_flyout:phone_window(R#{title=><<"A\nB">>,
+        app=><<"../icon.png">>,focused=>false})),
+    ?assertMatch(#{icon_name:= <<"application-x-executable-symbolic">>,classes:="ep_win"},Dirty),
+    ?assertEqual(2,length(binary:split(maps:get(label,Dirty),<<"\n">>,[global]))),
+    [begin
+        Monitor = #{rect=>{0,0,W,H},tags=>[{$#,<<"1">>}],windows=>lists:duplicate(50,R)},
+        B = (?V:layout(W,true))#{rect=>{0,0,W,96},index=>0,monitor=>Monitor},
+        {"Windows",{left,Width,Height},{_,_,#{per:=N,columns:=1,phone:=true}}} =
+            erm_panel_flyout:spec(windows,B),
+        ?assert(Width=<W-8 andalso Height=<H-106 andalso N>0),
+        ?assert(Height>=220+N*96),
+        {"ERM",_,[{"ERM Launcher",_,true}|Entries]} = erm_panel_flyout:spec(menu,B),
+        ?assertEqual(maps:get(tag_budget,B)<72,lists:keymember("Workspaces",1,Entries))
+    end || {W,H} <- [{360,720},{720,1440},{1440,720}]].
 
 geometry_test() ->
     B = #{rect=>{900,20,720,38},monitor=>#{rect=>{900,20,720,900}}},

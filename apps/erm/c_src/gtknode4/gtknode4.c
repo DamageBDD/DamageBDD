@@ -98,6 +98,7 @@ typedef struct {
   char *accessible_label;
   char *accessible_description;
   char *icon_name;
+  char *icon_position;
   char *placeholder;
   char *input_purpose;
   char *orientation;
@@ -312,6 +313,7 @@ static void gn4_options_clear(Gn4Options *opts) {
   g_free(opts->accessible_label);
   g_free(opts->accessible_description);
   g_free(opts->icon_name);
+  g_free(opts->icon_position);
   g_free(opts->placeholder);
   g_free(opts->input_purpose);
   g_free(opts->orientation);
@@ -457,6 +459,7 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_STRING_OPTION("accessible_label", accessible_label)
     GN4_STRING_OPTION("accessible_description", accessible_description)
     GN4_STRING_OPTION("icon_name", icon_name)
+    GN4_STRING_OPTION("icon_position", icon_position)
     GN4_STRING_OPTION("placeholder", placeholder)
     GN4_STRING_OPTION("input_purpose", input_purpose)
     GN4_STRING_OPTION("orientation", orientation)
@@ -1675,6 +1678,57 @@ static gboolean gn4_input_purpose(const char *name, GtkInputPurpose *purpose) {
   return FALSE;
 }
 
+/* A caption and themed image share one focus stop and one click target.
+ * Keep the caption intact for accessibility, including when it ellipsizes. */
+static GtkWidget *gn4_button_image(GtkButton *button) {
+  GtkWidget *child = gtk_button_get_child(button);
+  if (GTK_IS_BOX(child)) child = gtk_widget_get_first_child(child);
+  return GTK_IS_IMAGE(child) ? child : NULL;
+}
+
+static GtkLabel *gn4_button_caption(GtkButton *button) {
+  GtkWidget *child = gtk_button_get_child(button);
+  if (!GTK_IS_BOX(child)) return NULL;
+  GtkWidget *caption = gtk_widget_get_last_child(child);
+  return GTK_IS_LABEL(caption) ? GTK_LABEL(caption) : NULL;
+}
+
+static const char *gn4_button_text(GtkButton *button) {
+  GtkLabel *caption = gn4_button_caption(button);
+  return caption ? gtk_label_get_text(caption) : gtk_button_get_label(button);
+}
+
+static void gn4_button_set_text(GtkButton *button, const char *text) {
+  GtkLabel *caption = gn4_button_caption(button);
+  if (caption) gtk_label_set_text(caption, text);
+  else gtk_button_set_label(button, text);
+}
+
+static void gn4_icon_button(GtkButton *button, Gn4Options *opts) {
+  gboolean tile = !strcmp(opts->icon_position, "top");
+  GtkWidget *box = gtk_box_new(tile ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL,
+                               tile ? 6 : 12);
+  GtkIconTheme *theme = gtk_icon_theme_get_for_display(gtk_widget_get_display(GTK_WIDGET(button)));
+  const char *icon = gtk_icon_theme_has_icon(theme, opts->icon_name)
+      ? opts->icon_name : "application-x-executable-symbolic";
+  GtkWidget *image = gtk_image_new_from_icon_name(icon);
+  GtkWidget *caption = gtk_label_new(opts->label);
+  gtk_label_set_ellipsize(GTK_LABEL(caption), PANGO_ELLIPSIZE_END);
+  gtk_label_set_xalign(GTK_LABEL(caption), tile ? 0.5f : 0.0f);
+  if (tile) {
+    gtk_label_set_justify(GTK_LABEL(caption), GTK_JUSTIFY_CENTER);
+    gtk_label_set_max_width_chars(GTK_LABEL(caption), 9);
+    gtk_label_set_wrap(GTK_LABEL(caption), TRUE);
+    gtk_label_set_wrap_mode(GTK_LABEL(caption), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_lines(GTK_LABEL(caption), 2);
+  }
+  gtk_widget_set_hexpand(caption, TRUE);
+  gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(box), image);
+  gtk_box_append(GTK_BOX(box), caption);
+  gtk_button_set_child(button, box);
+}
+
 static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
   GtkWidget *widget = entry->widget;
   GtkWidget *target = entry->signal_widget ? entry->signal_widget : widget;
@@ -1699,13 +1753,15 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   /* Validate markup and chat option target types before mutating widgets.
    * pango_parse_markup does not permit HTML links, scripts or resources. */
-  if ((opts->icon_name && (!GTK_IS_BUTTON(target) || !opts->icon_name[0] ||
+  if ((opts->icon_position && (!opts->icon_name || !opts->label ||
+       (strcmp(opts->icon_position, "top") && strcmp(opts->icon_position, "start")))) ||
+      (opts->icon_name && (!GTK_IS_BUTTON(target) || !opts->icon_name[0] ||
        !g_utf8_validate(opts->icon_name, -1, NULL))) ||
       (opts->has_icon_size && (!GTK_IS_BUTTON(target) ||
        !isfinite(opts->icon_size) || opts->icon_size < 1 || opts->icon_size > 256 ||
        floor(opts->icon_size) != opts->icon_size ||
-       (!opts->icon_name && (opts->label ||
-        !GTK_IS_IMAGE(gtk_button_get_child(GTK_BUTTON(target))))))) ||
+       (!opts->icon_name && (!gn4_button_image(GTK_BUTTON(target)) ||
+        (opts->label && !gn4_button_caption(GTK_BUTTON(target))))))) ||
       (opts->has_max_width && (!G_TYPE_CHECK_INSTANCE_TYPE(widget, gn4_clamp_get_type()) ||
        opts->max_width < 1 || opts->max_width > 16384)) ||
       (opts->has_lens_shortcuts && !GTK_IS_WINDOW(widget)) ||
@@ -1818,19 +1874,21 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
 
   if (opts->has_pointer_events)
     gn4_pointer_events(entry, opts->pointer_events);
-  if (opts->label) {
+  if (opts->icon_position) {
+    gn4_icon_button(GTK_BUTTON(target), opts);
+  } else if (opts->label) {
     if (GTK_IS_BUTTON(target))
-      gtk_button_set_label(GTK_BUTTON(target), opts->label);
+      gn4_button_set_text(GTK_BUTTON(target), opts->label);
     else if (GTK_IS_LABEL(target)) {
       gtk_label_set_text(GTK_LABEL(target), opts->label);
       gtk_label_set_attributes(GTK_LABEL(target), NULL);
     }
   }
-  if (opts->icon_name &&
+  if (opts->icon_name && !opts->icon_position &&
       g_strcmp0(gtk_button_get_icon_name(GTK_BUTTON(target)), opts->icon_name) != 0)
     gtk_button_set_icon_name(GTK_BUTTON(target), opts->icon_name);
   if (opts->has_icon_size)
-    gtk_image_set_pixel_size(GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(target))),
+    gtk_image_set_pixel_size(GTK_IMAGE(gn4_button_image(GTK_BUTTON(target))),
                              (int)opts->icon_size);
   /* Mask before any text/change notification. A keyboard mode change must
    * never unmask an already protected entry. */
@@ -2480,11 +2538,12 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
   GtkWidget *widget = entry->widget;
   GtkWidget *target = entry->signal_widget ? entry->signal_widget : widget;
   if (strcmp(key, "icon_name") == 0 && GTK_IS_BUTTON(target)) {
-    gn4_send_reply_ok_binary(st, ref, gtk_button_get_icon_name(GTK_BUTTON(target)));
+    GtkWidget *image = gn4_button_image(GTK_BUTTON(target));
+    gn4_send_reply_ok_binary(st, ref, image ? gtk_image_get_icon_name(GTK_IMAGE(image)) : NULL);
   } else if (strcmp(key, "icon_size") == 0 && GTK_IS_BUTTON(target) &&
-             GTK_IS_IMAGE(gtk_button_get_child(GTK_BUTTON(target)))) {
+             gn4_button_image(GTK_BUTTON(target))) {
     gn4_send_reply_ok_long(st, ref, gtk_image_get_pixel_size(
-        GTK_IMAGE(gtk_button_get_child(GTK_BUTTON(target)))));
+        GTK_IMAGE(gn4_button_image(GTK_BUTTON(target)))));
   } else if (strcmp(key, "tooltip") == 0) {
     gn4_send_reply_ok_binary(st, ref, gtk_widget_get_tooltip_text(widget));
   } else if (strcmp(key, "max_width") == 0 &&
@@ -2569,7 +2628,7 @@ static void gn4_handle_read(Gn4State *st, const erlang_ref *ref,
   } else if (strcmp(key, "label") == 0) {
     if (GTK_IS_BUTTON(target))
       gn4_send_reply_ok_binary(st, ref,
-                               gtk_button_get_label(GTK_BUTTON(target)));
+                               gn4_button_text(GTK_BUTTON(target)));
     else if (GTK_IS_LABEL(target))
       gn4_send_reply_ok_binary(st, ref,
                                gtk_label_get_text(GTK_LABEL(target)));
@@ -2785,7 +2844,7 @@ static void gn4_handle_tuple_command(Gn4State *st, const char *buf, int *idx,
     GtkWidget *widget = name ? gn4_get_widget(st, name) : NULL;
     const char *text = NULL;
     if (GTK_IS_BUTTON(widget))
-      text = gtk_button_get_label(GTK_BUTTON(widget));
+      text = gn4_button_text(GTK_BUTTON(widget));
     else if (GTK_IS_LABEL(widget))
       text = gtk_label_get_text(GTK_LABEL(widget));
     if (reply) {
@@ -3187,7 +3246,7 @@ gboolean gn4_set_widget_label(Gn4State *st, const char *widget_name,
                               const char *text) {
   GtkWidget *widget = gn4_get_widget(st, widget_name);
   if (GTK_IS_BUTTON(widget)) {
-    gtk_button_set_label(GTK_BUTTON(widget), text);
+    gn4_button_set_text(GTK_BUTTON(widget), text);
     return TRUE;
   }
   if (GTK_IS_LABEL(widget)) {

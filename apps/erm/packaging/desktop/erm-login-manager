@@ -323,7 +323,7 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
             fi
         done
         [ -s "$1/../ebin/erm_virtual_keyboard.beam" ] || fail 'missing ERM keyboard'
-        for module in erm_pinephone erm_launcher erm_panel erm_panel_metrics erm_dpms erm_phone_power erm_phone_power_ui; do
+        for module in erm_pinephone erm_launcher erm_launcher_catalog erm_launcher_settings erm_panel erm_panel_metrics erm_dpms erm_phone_power erm_phone_power_ui; do
             [ -s "$1/../ebin/$module.beam" ] || fail "missing phone desktop module $module"
         done
         (cd "$1" && sha256sum --check --quiet --strict "$phone/keyboard.sha256") ||

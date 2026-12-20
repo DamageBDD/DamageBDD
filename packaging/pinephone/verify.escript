@@ -21,7 +21,8 @@ main([Root, Kind, Kit]) ->
              [{damage,4888}, {ecai,9003}]};
         "erm_phone" ->
             {[erm], [damage,ecai], "session/sys.config.template",
-             [erm_cli_apps, erm_cli_server, erm_phone_bridge, erm_phone_session,
+             [erm_launcher, erm_launcher_catalog, erm_launcher_settings, erm_appmenu,
+              erm_cli_apps, erm_cli_server, erm_phone_bridge, erm_phone_session,
               erm_phone_dashboard, erm_pinephone, erm_chat, erm_node_unlock, gtkgs], []}
     end,
     Required = [A || A <- Apps, lists:member(A, [damage,ecai,erm])],

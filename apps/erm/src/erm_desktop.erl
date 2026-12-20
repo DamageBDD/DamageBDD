@@ -162,7 +162,8 @@ phone_check() ->
          erm_dm_sessions, erm_dm_users, erm_dm_session_host, erm_dm_greeter_host,
          erm_dm_xorg, erm_dm_ops, erm_dm_config, erm_dm_switch, erm_display, erm_log,
          gtkgs, gtknode4, gtknode4_port, gtknode4_sup, erm_virtual_keyboard,
-         erm_pinephone, erm_cli, erm_cli_server]] ++
+         erm_pinephone, erm_launcher, erm_launcher_catalog, erm_launcher_settings,
+         erm_appmenu, erm_cli, erm_cli_server, erm_cli_apps]] ++
     [{auth_helper, regular(filename:join(priv_dir(), "erm_greetd_auth"))},
      {tty_owner, regular(filename:join(priv_dir(), "erm_tty_owner"))},
      {gtk_node, regular(filename:join([priv_dir(), "bin", "gtknode4"]))}].

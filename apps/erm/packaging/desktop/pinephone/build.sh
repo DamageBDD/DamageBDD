@@ -51,7 +51,7 @@ priv=${ebin%/ebin}/priv
 erlc -o "$ebin" "$erm/src/gtknode4_backend.erl"
 erlc -pa "$ebin" -I "$erm/src" -o "$ebin" \
     "$erm/src/"{erm_desktop,erm_display,erm_dm*,erm_log,erm_askpass,erm_virtual_keyboard,gtkgs,gtkgs_motion,gtknode4,gtknode4_port,gtknode4_sup}.erl \
-    "$erm/src/"{erm_panel*,erm_launcher,erm_gtk_session,erm_theme,erm_appmenu,erm_menu*,erm_window_layout}.erl \
+    "$erm/src/"{erm_panel*,erm_launcher*,erm_gtk_session,erm_theme,erm_appmenu,erm_menu*,erm_window_layout}.erl \
     "$erm/src/"{erm_dpms,erm_phone_power,erm_phone_power_ui}.erl \
     "$erm/../../packaging/pinephone/ui/erm_pinephone.erl"
 install -Dm644 "$erm/priv/menu.css" "$priv/menu.css"
@@ -73,7 +73,7 @@ erl -boot no_dot_erlang -noshell -eval '
         {ok,{M,_}} = beam_lib:chunks(filename:join(Ebin,atom_to_list(M) ++ ".beam"),[exports])
     end,[erm_pinephone,erm_cli,erm_cli_server,erm_cli_apps,erm_virtual_keyboard,erm_dm_ui,
          erm_dpms,erm_phone_power,erm_phone_power_ui,
-         erm_launcher,erm_gtk_session,erm_theme,erm_appmenu,erm_menu,erm_menu_exec,
+         erm_launcher,erm_launcher_catalog,erm_launcher_settings,erm_gtk_session,erm_theme,erm_appmenu,erm_menu,erm_menu_exec,
          erm_menu_model,erm_menu_session,erm_menu_view,erm_menu_x11,erm_panel,erm_panel_sup,
          erm_panel_view,erm_panel_metrics,erm_panel_x11,erm_panel_x11_wire]),
     {ok,B} = file:read_file(filename:join(Dir,"start_clean.boot")),

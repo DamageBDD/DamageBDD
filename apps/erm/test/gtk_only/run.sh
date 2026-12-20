@@ -19,7 +19,8 @@ erlc -Werror -o "$tmp" apps/erm/src/gtknode4_backend.erl
 erlc -Werror -DTEST -DERM_GTK_ONLY_TEST -pa "$tmp" -I apps/erm/include -I apps/zx/include -o "$tmp" \
     apps/erm/src/{erm,erm_app,erm_sup,erm_otp_compat,erm_gtk_session,erm_log}.erl \
     apps/erm/src/{gtkgs,gtkgs_motion,gtknode4,gtknode4_sup,gtknode4_fake}.erl \
-    apps/erm/src/{erm_askpass,erm_fonts,erm_theme,erm_ui,erm_config,erm_launcher,erm_logview}.erl \
+    apps/erm/src/{erm_askpass,erm_fonts,erm_theme,erm_ui,erm_config,erm_launcher*,erm_logview}.erl \
+    apps/erm/src/{erm_cli_apps,erm_appmenu}.erl \
     apps/erm/src/{erm_nostr_client,erm_shop,erm_shop_demo,erm_workout,erm_tray,erm_volume}.erl \
     apps/erm/src/{erm_panel_dbus_wire,erm_panel_clock,erm_posture,erm_dose,erm_zones}.erl \
     apps/nosternity/src/nosternity_gui.erl apps/zx/src/{zx,zx_local}.erl \

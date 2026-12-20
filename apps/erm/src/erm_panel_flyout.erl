@@ -5,7 +5,7 @@
 -import(erm_panel_view,[widget/3, row/2, col/2, label/3, button/5, set/2, bin/1,
                         clip/2, pct/1, rate/1, bytes/1]).
 -ifdef(TEST).
--export([geometry/3, zone_text/3, window_page/3, phone_apps/1]).
+-export([geometry/3, zone_text/3, window_page/3, phone_apps/1, spec/2, phone_window/1]).
 -endif.
 
 open(Kind,Bar,Pin,S) ->
@@ -16,7 +16,13 @@ open(Kind,Bar,Pin,S) ->
     Edge = maps:get(edge,maps:get(config,S)),
     Rect = geometry(Bar,Size,Edge),
     Win = erm_panel_view:window(Title,Rect,overlay),
-    Sheet = col(maps:get(win,Win),"ep_sheet"),
+    Touch = maps:get(phone,Bar,false) andalso
+        (Kind =:= windows orelse Kind =:= menu orelse Kind =:= tags orelse is_tuple(Kind)),
+    Sheet = col(maps:get(win,Win),if
+        Touch, element(3,Rect)<440 -> "ep_sheet ep_touch ep_narrow";
+        Touch -> "ep_sheet ep_touch";
+        true -> "ep_sheet"
+    end),
     Header = row(Sheet,"ep_header"),
     label(Header,Title,"ep_h1"),
     widget(frame,Header,[{hexpand,true}]),
@@ -33,8 +39,8 @@ open(Kind,Bar,Pin,S) ->
             Monitor = maps:with([rect],maps:get(monitor,Bar)),
             window_list(Sheet,P#{placement=>Pos#{monitor=>Monitor},edge=>Edge},Content);
         _ ->
-            Menu = scroll(Sheet),
-            [item(Menu,Choice) || Choice <- Content],
+            Menu = scroll(Sheet,Touch),
+            [item(Menu,Choice,Touch) || Choice <- Content],
             P
     end,
     erm_panel_view:show(View),
@@ -80,26 +86,39 @@ spec(clock,_) -> {"World clock",{right,490,566},[]};
 spec(activity,_) -> {"System activity",{activity,472,466},[]};
 spec(windows,#{monitor:=D}=Bar) ->
     {Tag,Rows} = window_groups(D),
-    #{width:=W,height:=H} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
+    #{width:=W,height:=H} = Layout = window_plan(Bar,Rows),
     {"Windows",{left,W,H},{Tag,Rows,Layout}};
+spec(menu,#{phone:=true,index:=I}=Bar) ->
+    Apps = phone_apps(os:getenv("ERM_DESKTOP_RELEASE","/opt/erm-user")),
+    Devices = [{"KDE Connect",{open,I,kdeconnect},true} || maps:get(device_width,Bar)=:=0],
+    Tags = [{"Workspaces",{open,I,tags},true} || maps:get(tag_budget,Bar)<72],
+    menu("ERM",left,Apps++Tags++Devices,Bar);
 spec(menu,#{width:=W,index:=I}=Bar) ->
     Extra = case W<435 of
         true -> [{"System activity",{open,I,activity},true}];
         false -> []
     end,
     Devices = [{"KDE Connect",{open,I,kdeconnect},true} || maps:get(device_width,Bar)=:=0],
-    Apps = case Bar of
-        #{phone:=true} -> phone_apps(os:getenv("ERM_DESKTOP_RELEASE","/opt/erm-user"));
-        _ -> apps()
-    end,
-    menu("ERM",left,Extra++Devices++Apps);
-spec(tags,#{monitor:=#{tags:=Tags,index:=I}}) ->
-    menu("Workspaces",left,[{N,{use,I,N},true} || {_,N} <- Tags]);
-spec({sni,Key,Rows},_) ->
+    menu("ERM",left,Extra++Devices++apps(),Bar);
+spec(tags,#{monitor:=#{tags:=Tags,index:=I}}=Bar) ->
+    menu("Workspaces",left,[{N,{use,I,N},true} || {_,N} <- Tags],Bar);
+spec({sni,Key,Rows},Bar) ->
     menu("Tray menu",right,[{Text,{item,Key,Id},Enabled} ||
-                            #{id:=Id,label:=Text,enabled:=Enabled} <- Rows]).
+                            #{id:=Id,label:=Text,enabled:=Enabled} <- Rows],Bar).
 
-menu(Name,Side,Items) -> {Name,{Side,294,min(580,76+length(Items)*34)},Items}.
+menu(Name,Side,Items,#{phone:=true}) -> {Name,{Side,520,124+length(Items)*96},Items};
+menu(Name,Side,Items,_) -> {Name,{Side,294,min(580,76+length(Items)*34)},Items}.
+
+window_plan(#{phone:=true}=Bar,Rows) ->
+    #{height:=H,per:=Per} = Layout = erm_window_layout:plan(phone_panel,available(Bar),Rows),
+    %% A single page has no pager. Don't leave its space below the list.
+    Height = case Rows of
+        [] -> min(H,200);
+        _ when length(Rows)>Per -> H;
+        _ -> min(H,erm_window_layout:preferred_height(phone_panel,Rows)-80)
+    end,
+    Layout#{phone=>true,height=>Height};
+window_plan(Bar,Rows) -> erm_window_layout:plan(panel,available(Bar),Rows).
 
 tool(Name) ->
     Dir = case code:priv_dir(erm) of
@@ -114,8 +133,8 @@ phone_apps(Root) ->
     Client = filename:join(Root,"erm-phone"),
     Desktop = filename:join([Root,"bin","erm-desktop"]),
     [{Title,{spawn,[Client,"open",Page]},true} || {Title,Page} <-
-        [{"ERM Home","home"},{"DAMAGE Dashboard","dashboard"},{"ECAI Chat","chat"}]] ++
-    [{"Applications",{spawn,[Desktop,"menu","apps"]},true}].
+        [{"ERM Launcher","home"},{"DamageBDD dashboard","dashboard"},{"ECAI Chat","chat"}]] ++
+    [{"System apps",{spawn,[Desktop,"menu","apps"]},true}].
 
 apps() ->
     Menus = [{Label,{spawn,[tool("erm-menu"),"launch",Mode]},true} ||
@@ -130,13 +149,29 @@ apps() ->
     Menus ++ [{"Terminal",{spawn,[tool("term.sh"),"--plain"]},true}] ++
         Commands ++ [{"Session…",{spawn,[tool("session-menu")]},true}].
 
-item(P,{Text,Action,Enabled}) ->
+item(P,{Text,Action,Enabled},true) ->
+    Icon = case Action of
+        {spawn,[_,"open","home"]} -> "go-home-symbolic";
+        {spawn,[_,"open","dashboard"]} -> "view-grid-symbolic";
+        {spawn,[_,"open","chat"]} -> "chat-message-new-symbolic";
+        {spawn,[_,"menu","apps"]} -> "view-app-grid-symbolic";
+        {open,_,kdeconnect} -> "phone-symbolic";
+        {open,_,tags} -> "view-paged-symbolic";
+        {use,_,_} -> "focus-windows-symbolic";
+        _ -> "go-next-symbolic"
+    end,
+    widget(button,P,[{class,"ep_menu ep_choice"},{data,Action},{enable,Enabled},{hexpand,true},
+        {icon_position,start},{icon_name,Icon},{icon_size,40},
+        {label,clip(Text,128)},{accessible_label,bin(Text)}]);
+item(P,{Text,Action,Enabled},false) ->
     B = button(P,clip(Text,29),Action,"ep_menu",Text),
     set(B,{enable,Enabled}).
 
-scroll(P) ->
+scroll(P) -> scroll(P,false).
+scroll(P,Touch) ->
+    Horizontal = case Touch of true -> never; false -> automatic end,
     widget(scrolled,P,[{orient,vertical},{vexpand,true},{hexpand,true},
-                       {hscroll,automatic},{vscroll,automatic}]).
+                       {hscroll,Horizontal},{vscroll,automatic}]).
 
 pin(#{xid:=X}=P) ->
     ok = erm_panel_x11:focus(X),
@@ -155,7 +190,7 @@ close(#{win:=Win,xid:=X,kind:=Kind}) ->
 %% Only construct one page of buttons, even on desktops with hundreds of
 %% clients. Each target carries its XID, never a row number or a title.
 window_list(Sheet,P,{Tag,Rows,#{per:=Per}=Layout}) ->
-    Body = scroll(Sheet),
+    Body = scroll(Sheet,maps:get(phone,Layout,false)),
     Empty = label(Body,"No open windows","ep_meta"),
     Footer = row(Sheet,"ep_win_footer"),
     Find = case element(3,maps:get(rect,P)) < 410 of
@@ -193,7 +228,7 @@ windows(P,_) -> P.
 update_windows(#{entries:=Rows,current_tag:=Tag}=P,{Tag,Rows}) -> P;
 update_windows(#{win_page:=Page,placement:=Bar,edge:=Edge,rect:=Old,current_tag:=Previous,
                  win:=Win,xid:=Id,per:=OldPer}=P,{Tag,Rows}) ->
-    #{width:=W,height:=H,per:=Per} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
+    #{width:=W,height:=H,per:=Per} = Layout = window_plan(Bar,Rows),
     Rect = geometry(Bar,{left,W,H},Edge),
     case Rect of
         Old -> ok;
@@ -237,6 +272,13 @@ draw_page(#{body:=Body,per:=Per,meta:=Meta,empty:=Empty,window_rows:=Old,
     Divider = erm_window_layout:show_divider(Visible,Refs,Previous),
     P#{window_rows=>Refs,entries=>Rows,win_page=>Page,grid=>NewGrid,shape=>Shape,divider=>Divider}.
 
+%% Use one accessible touch target per window. Both lines ellipsize at the
+%% available width and the XID stays bound while titles or focus change.
+window_row(Body,#{id:=Id}=Item,#{phone:=true}=Layout) ->
+    Divider = erm_window_layout:divider(Body,Layout),
+    Fields = phone_window(Item),
+    Title = widget(button,Body,[{data,{jump,Id}},{hexpand,true}|Fields]),
+    #{row=>Title,divider=>Divider,name=>Title,item=>Item,fields=>Fields};
 window_row(Body,#{id:=Id}=Item,Layout) ->
     {Class,Name,Info} = Fields = window_fields(Item,Layout),
     Divider = erm_window_layout:divider(Body,Layout),
@@ -248,6 +290,22 @@ window_row(Body,#{id:=Id}=Item,Layout) ->
     Detail = widget(button,Row,[{class,"ep_detail"},{data,Action}|Info]),
     #{row=>Row,divider=>Divider,name=>Title,detail=>Detail,item=>Item,fields=>Fields}.
 
+phone_window(#{title:=Title,app:=App,tag:=Tag,focused:=Focus}) ->
+    Class = case Focus of true -> "ep_win ep_current"; false -> "ep_win" end,
+    Detail = case string:lowercase(App) of
+        <<"erm_",_/binary>> -> ["Workspace ",clip(Tag,40)];
+        <<>> -> ["Workspace ",clip(Tag,40)];
+        _ -> [clip(App,80),"  ·  ",clip(Tag,40)]
+    end,
+    Text = bin([clip(Title,512),"\n",Detail]),
+    [{classes,Class},{icon_position,start},{icon_size,44},
+     {icon_name,erm_launcher_catalog:window_icon(App)},
+     {label,Text},{tooltip,Title},{accessible_label,Text}].
+
+paint_window(#{row:=Row,fields:=Before}=R,Item,#{phone:=true}) ->
+    Fields = phone_window(Item),
+    case Fields of Before -> ok; _ -> set(Row,Fields) end,
+    R#{item=>Item,fields=>Fields};
 paint_window(#{row:=Row,name:=Title,detail:=Detail,fields:={Before,OldName,OldInfo}}=R,Item,Layout) ->
     {Class,Name,Info} = Fields = window_fields(Item,Layout),
     case Class of Before -> ok; _ -> set(Row,{classes,Class}) end,

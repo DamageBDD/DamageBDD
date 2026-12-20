@@ -21,10 +21,10 @@ desktop() ->
             case layout() of
                 {ok, [{window, phone_home, Options, _}], Actions} ->
                     ok = erm_phone_power:ensure_started(session),
-                    Shortcuts = [{label(A), fun() -> launch(A) end} || A <- Actions] ++
-                        [{"Power & screen", fun() -> erm_phone_power_ui:show(settings, session) end},
-                         {"Power menu", fun() -> erm_phone_power_ui:show(menu, session) end}],
-                    erm_launcher:desktop(#{window => Options, css => css(), shortcuts => Shortcuts});
+                    Shortcuts = [{A, label(A), fun() -> launch(A) end} || A <- Actions] ++
+                        [{phone_settings, "Power & screen", fun() -> erm_phone_power_ui:show(settings, session) end},
+                         {phone_power, "Power menu", fun() -> erm_phone_power_ui:show(menu, session) end}],
+                    erm_launcher:desktop(#{window => Options, shortcuts => Shortcuts});
                 Error -> Error
             end;
         _ -> {error, not_a_user_session}
@@ -179,11 +179,9 @@ css() -> <<
 .erm_phone .ph_brand {font-size:{{12px}};color:{{hero_accent}};letter-spacing:1px;font-weight:700;}
 .erm_phone .ph_title {font-size:{{28px}};color:{{hero_text}};font-weight:800;}
 .erm_phone .ph_section {font-size:{{15px}};font-weight:700;margin-top:7px;color:{{muted}};}
-.erm_phone .ph_desktop {font-size:{{20px}};font-weight:800;color:{{text}};padding:2px 4px;}
 .erm_phone button {background:{{card}};color:{{text}};border:1px solid {{border}};
     border-radius:14px;box-shadow:none;text-shadow:none;font-size:{{17px}};font-weight:600;padding:6px 10px;}
 .erm_phone button label {color:inherit;}
-.erm_phone button.ph_shortcut {background:{{tint}};color:{{accent_text}};border-color:{{accent}};}
 .erm_phone button:hover {background:{{hover}};}
 .erm_phone button.ph_primary {background:{{accent}};border-color:{{accent}};color:{{on_accent}};}
 .erm_phone button.ph_primary:hover {background:{{accent_hover}};}

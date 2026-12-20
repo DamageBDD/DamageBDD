@@ -179,7 +179,13 @@ sudo systemd-sysusers /usr/lib/sysusers.d/damage-pinephone.conf
 sudo journalctl -b -u damage.service -n 50 --no-pager
 ```
 
-Wait for the journal to show `Damage and ECAI are ready.` On an ERM DM installation, reboot after checking the selection above. Sign in with your Linux account. The searchable ERM Desktop and panel start automatically. The panel shows battery percentage and charging state from `/sys/class/power_supply`, or `BAT —` if unavailable. Tap it for system activity. Use the panel's ERM Home action to return to the desktop.
+Wait for the journal to show `Damage and ECAI are ready.` On an ERM DM installation, reboot after checking the selection above. Sign in with your Linux account. The searchable ERM Desktop and panel start automatically. The panel shows battery percentage and charging state from `/sys/class/power_supply`, or `BAT —` if unavailable. Tap it for system activity.
+
+Use the panel's **ERM Launcher** action to return to the desktop. **System apps** opens the separate desktop entry picker. Tap the window count for a list of open windows. The phone panel defaults to 96 screen pixels at its native scale. Window buttons are 88 pixels tall with 8 pixels between rows. An existing `ERM_PANEL_HEIGHT` override takes precedence.
+
+The launcher opens in icon view with search at the bottom. Tap **List** or **Icons** to switch views. Tap **Top** or **Bottom** beside the search field to move it. The current query stays in place while you change views. Only the results scroll, including while the keyboard is open. Each user’s choices are saved to `$XDG_CONFIG_HOME/erm/launcher.json` (normally `~/.config/erm/launcher.json`). For example, `{"view":"list","search":"top"}` selects a list with search at the top on next launch.
+
+The launcher combines ERM commands, local tools and installed applications. Access to **Unlock node** remains owner-only. Optional apps still depend on their runtime features. Listing an app leaves the phone’s media, voice and map settings unchanged.
 
 Choose **Unlock node** and enter the wallet password. The temporary setup process exits before the long-running service starts, so the wallet starts locked. Skip `erm-phone init` in this flow. Before funding the wallet, back up `/etc/damage-pinephone/` and `/var/lib/damage-pinephone/`, including the encrypted `keys/damage.key`. Keep the password separately. The bridge never returns a recovery phrase.
 
@@ -348,6 +354,10 @@ Run the cache tests on a Linux development host as a regular user. They simulate
 bash packaging/pinephone/test-cache.sh
 bash packaging/pinephone/test-cached-runner.sh
 bash packaging/pinephone/test-deploy.sh
+bash packaging/pinephone/test-desktop.sh
+bash apps/erm/test/launcher_catalog/run.sh  # Add --with-gtk for the native Xvfb button test.
+escript apps/erm/test/panel_otp/run.escript
+escript apps/erm/test/menu_isolated/run.escript
 bash apps/erm/test/phone_power/run.sh
 bash apps/erm/test/phone_power_ui/run.sh
 # Install mkimage on the build host to include the real PinePhone Pro script tests.

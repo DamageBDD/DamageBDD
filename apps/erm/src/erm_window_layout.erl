@@ -77,6 +77,8 @@ show_divider(Items,Slots,Old) ->
 %% Fixed header/footer, row pitch, horizontal padding and icon, title scale,
 %% extra line height, preferred single-column width. Match the GTKGS styles.
 metrics(panel)   -> {101,36, 90,100,18,640};
+metrics(phone_panel) -> {220,96,108,145,24,800};
+metrics(phone)   -> {276,96,108,145,24,800};
 metrics(compact) -> {175,38,120,100,20,760};
 metrics(desktop) -> {175,47,120,100,20,760};
 metrics(touch)   -> {210,60,136,130,25,840}.
@@ -113,6 +115,15 @@ panel_spacing(#{width:=Width,height:=Height,columns:=Cols,rows:=Rows}=Plan,W,H) 
         false -> Wide
     end.
 
+%% Phone rows have one wide button with a title and optional subtitle.
+%% GTK ellipsizes both lines, so a long title never changes the page.
+fit_area(Style,{AvailableW,AvailableH},Items) when Style=:=phone; Style=:=phone_panel ->
+    {Chrome,Pitch,Insets,Scale,_,Preferred} = metrics(Style),
+    W = max(1,min(Preferred,AvailableW)),
+    H = max(1,AvailableH),
+    Rows = min(max(1,length(Items)),max(1,(H-Chrome) div Pitch)),
+    #{width=>W,height=>min(H,Chrome+Rows*Pitch),columns=>1,rows=>Rows,per=>Rows,
+      room=>max(32,(W-Insets)*100 div Scale),lines=>1};
 fit_area(Style,{AvailableW,AvailableH},Items) ->
     {Chrome,Pitch,Insets,Scale,_,_} = metrics(Style),
     W = max(1,AvailableW),

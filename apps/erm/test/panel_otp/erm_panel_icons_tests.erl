@@ -29,6 +29,9 @@ theme_and_initials_test() ->
     ?assertEqual(<<"?">>, erm_panel_icons:label(#{title => <<255>>})),
     ?assertEqual(<<>>, erm_panel_icons:label(Named)),
     Css = erm_panel_icons:css([Missing, Named]),
+    ?assertNotEqual(nomatch,binary:match(Css,<<"background-size: 18px 18px">>)),
+    Phone = erm_panel_icons:css([Missing,Named],36),
+    ?assertNotEqual(nomatch,binary:match(Phone,<<"background-size: 36px 36px">>)),
     ?assertMatch(<<".ep button.ep_icon2 ", _/binary>>, Css),
     ?assertNotEqual(nomatch, binary:match(Css, <<"-gtk-icontheme(\"org.example.Mail-symbolic\")">>)),
     ?assertEqual(nomatch, binary:match(Css, <<"/tmp/app">>)).

@@ -3,7 +3,7 @@
 -module(erm_menu).
 -export([pick/2, open/2, main/0]).
 -ifdef(TEST).
--export([parse/2, loop/5]).
+-export([parse/2, loop/5, touch/2]).
 -endif.
 
 -type item() :: binary() | #{label := binary(), value := term(), detail => binary(),
@@ -77,6 +77,9 @@ loop(#{window:=Win,entry:=Entry}=V,M,#{socket:=Socket}=X,{Caller,Backend}=Watch,
             finish(erm_menu_model:choose(M,Id),V,M,X,Watch,Dirty);
         {gtkgs,_,click,accept,_} ->
             finish(erm_menu_model:selection(M),V,M,X,Watch,Dirty);
+        {gtkgs,_,click,Dir,_} when Dir=:=page_up; Dir=:=page_down ->
+            %% Leave the keyboard closed when paging by touch.
+            navigate(Dir,V,M,X,Watch,Dirty);
         {gtkgs,_,click,Action,_} ->
             ok = gtkgs:config(Entry,{setfocus,true}),
             navigate(Action,V,M,X,Watch,Dirty);
@@ -144,7 +147,11 @@ launch(Mode,_) ->
     complete(select(source(Mode))).
 
 select({Opts,Rows,Action}) ->
-    {Action,pick(Rows,Opts#{touch=>os:getenv("ERM_MENU_TOUCH")=:="1"})}.
+    Mode = touch(os:getenv("ERM_LAYOUT_PROFILE"),os:getenv("ERM_MENU_TOUCH")),
+    {Action,pick(Rows,Opts#{touch=>Mode})}.
+
+touch("pinephone",_) -> phone;
+touch(_,Flag) -> Flag=:="1".
 
 complete({Action,{ok,Value}}) -> perform(Action,Value);
 complete({_,cancel}) -> 1;

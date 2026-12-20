@@ -40,7 +40,7 @@ done
 ln -s /usr/lib/systemd/system/sddm.service "$alias_path"
 ln -s /usr/lib/systemd/system/multi-user.target "$root/etc/systemd/system/default.target"
 dm() { "$desktop/erm-login-manager" --root "$root" "$@"; }
-for module in erm_pinephone erm_launcher erm_panel erm_panel_metrics erm_phone_power erm_phone_power_ui erm_dpms; do
+for module in erm_pinephone erm_launcher erm_launcher_catalog erm_launcher_settings erm_panel erm_panel_metrics erm_phone_power erm_phone_power_ui erm_dpms; do
     echo fixture > "$priv/../ebin/$module.beam"
 done
 if dm enable --yes >/dev/null 2>&1; then echo 'Missing keyboard accepted' >&2; exit 1; fi
