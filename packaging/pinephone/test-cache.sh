@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# Exercise the real build.sh in disposable Git clones. Stand-ins for the ARM
+# tools record compilation, verification, boot and package boundaries.
+set -euo pipefail
+kit=$(cd -- "$(dirname -- "$0")" && pwd -P)
+w=$(mktemp -d /tmp/phone-cache.XXXXXXXX)
+trap 'rm -rf -- "$w"' EXIT
+unset "${!GIT_@}" PHONE_COMMIT PHONE_OUT PHONE_RELEASE ERM_BUILD_OTP_ROOT ERM_BUILD_REBAR3 EXPECTED BAD_COMMIT
+export HOME="$w" PATH="$w/bin:/usr/bin:/bin" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export PHONE_CACHE_DIR="$w/cache" PHONE_CACHE_IMAGE=sha256:$(printf 'a%.0s' {1..64})
+export XDG_CACHE_HOME="$w/scratch"
+mkdir -p "$w"/{repo,bin,cache,usr/include,usr/lib}
+touch "$w"/usr/include/{erl_nif,ei}.h "$w"/usr/lib/libei.a
+echo clean > "$w/bin/start_clean.boot"
+cd "$w/repo"
+git init -q
+p=packaging/pinephone
+mkdir -p "$p"/{bridge,node,ui,session,config} apps/{damage,ecai,erm}/c_src \
+    apps/erm/{src,priv/icons,packaging/userspace} apps/damage/{src,priv/templates/ui/dashboard} apps/ecai/src
+cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
+cp "$kit"/config/sys.config "$p/config/"
+touch rebar.config rebar.lock apps/damage/src/secrets.erl
+touch apps/damage/src/damage.app.src apps/erm/src/erm.app.src apps/ecai/src/ecai.app.src \
+    apps/damage/priv/templates/ui/dashboard/node_unlock_modal.mustache apps/erm/priv/icons/erm.png \
+    apps/ecai/c_src/ecai_nif.c apps/erm/c_src/erm_dpms_nif.c apps/damage/c_src/secrets_pqc_oqs_nif.c \
+    "$p"/ui/{erm_pinephone.erl,pinephone.layout.config,test.mustache} "$p"/bridge/erm_phone_bridge.erl \
+    "$p"/node/{damage-phone-setup,damage-pinephone-node.service,damage-pinephone.conf,PKGBUILD,test_setup.py} \
+    "$p"/session/{install.sh,erm-phone.desktop,erm-phone.service,sys.config.template} "$p"/README.md
+echo fixture > "$p/README.md"
+mkdir -p apps/erm/c_src/gtknode4
+touch apps/erm/c_src/gtknode4/Makefile
+for patch in phone bridge/bridge; do
+    f=${patch##*/}
+    printf '%s\n' '--- /dev/null' "+++ b/$f" '@@ -0,0 +1 @@' "+$f" > "$p/$patch.patch"
+done
+for cmd in pkg-config make rebar3 erlc; do printf '#!/bin/sh\nexit 0\n' > "$w/bin/$cmd"; done
+printf '#!/bin/sh\necho Linux aarch64\n' > "$w/bin/uname"
+printf '#!/bin/sh\necho aarch64-linux-gnu\n' > "$w/bin/cc"
+printf '#!/bin/sh\necho "$HOME"\n' > "$w/bin/erl"
+cat > "$w/bin/escript" <<'SH'
+#!/bin/sh
+case "$1" in
+    */verify.escript) echo "verify $3" ;;
+    */smoke.escript) echo 'Phone bridge, role, setup, unlock and HTTP denial tests passed.' ;;
+    *) exit 47 ;;
+esac
+SH
+cat > apps/erm/packaging/userspace/rebar3.sh <<'SH'
+set -eu
+echo "compile $5"
+if [[ ! -f _build/default/lib/probe ]]; then
+    mkdir -p _build/default/lib
+    echo 'fetch dependencies'
+    cp rebar.lock _build/default/lib/probe
+fi
+cmp _build/default/lib/probe rebar.lock
+r=_build/prod/rel/$5
+mkdir -p "$r"/{erts-16/bin,lib/damage-1/priv,lib/cowboy_swagger-1/priv,releases/"$PHONE_VERSION"}
+echo start > "$r/releases/$PHONE_VERSION/start.boot"
+SH
+cat > "$p/node/run-node" <<'SH'
+#!/bin/sh
+echo 'node v1'
+exit 23
+SH
+cat > "$p/session/erm-phone" <<'SH'
+#!/bin/sh
+if [ "$1" = smoke ]; then echo 'ERM boot smoke passed.'; fi
+SH
+cat > "$w/bin/makepkg" <<'SH'
+#!/bin/bash
+set -eu
+echo 'packaging'
+cd payload
+printf 'pkgname = damage-pinephone-node\narch = aarch64\n' > .PKGINFO
+tar -cf "$PKGDEST/damage-pinephone-node-1-aarch64.pkg.tar.zst" .PKGINFO usr opt etc
+SH
+printf 'echo installer > "$2"\n' > "$p/session/package.sh"
+chmod +x "$w/bin/"*
+commit_fixture() {
+    git add -- "$p" apps rebar.*
+    git -c user.name=Fixture -c user.email=f@example.org commit -qm "$1"
+}
+attempt() {
+    local rc=0
+    bash "$p/build.sh" "$2" > "$w/log" 2>&1 || rc=$?
+    if [[ $rc != "$1" ]]; then cat "$w/log" >&2; exit 1; fi
+}
+has() { grep -Fq "$1" "$w/log" || { cat "$w/log" >&2; exit 1; }; }
+lacks() { if grep -Fq "$1" "$w/log"; then cat "$w/log" >&2; exit 1; fi; }
+commit_fixture base
+before=$(git rev-parse HEAD)
+attempt 1 smoke
+has 'No compatible'; lacks 'compile '
+attempt 23 build
+has 'fetch dependencies'; has 'compile erm_phone'; lacks 'packaging'
+test -s "$w/cache/releases.tar"
+tar -tf "$w/cache/releases.tar" > "$w/files"
+if grep -Eq '(run-node|erm-phone/erm-phone|owner.config|[.]erlang.cookie|[.]git/)' "$w/files"; then exit 1; fi
+attempt 23 build
+has 'cache hit: releases'; has 'verify damage_phone_node'; has 'verify erm_phone'
+has 'node v1'; lacks 'compile '; lacks 'packaging'
+echo 'ok - a failed boot retains both verified releases and retries the boot'
+sed -i "s/node v1/node v2/;s/exit 23/echo 'Node boot smoke passed.'/" "$p/node/run-node"
+commit_fixture launcher
+attempt 0 smoke
+has "Testing compiled revision $before with launchers from $(git rev-parse HEAD)"
+has 'node v2'; has 'ERM boot smoke passed.'; lacks 'compile '; lacks 'packaging'
+[[ ! -f _build/pinephone/damage-pinephone-aarch64.tar ]]
+attempt 0 build
+has 'cache hit: deps'; lacks 'fetch dependencies'; has 'compile erm_phone'; has 'packaging'
+grep -Fq "$(git rev-parse HEAD)" _build/pinephone/pinephone.json
+echo 'ok - launcher-only retry and accurate commit in a newly assembled package'
+mv _build "$w/first"
+attempt 0 build
+has 'cache hit: releases'; lacks 'compile '; has 'packaging'
+mv _build "$w/second"
+echo '% runtime only' >> "$p/config/sys.config"
+commit_fixture config
+attempt 0 smoke
+has 'cache hit: releases'; lacks 'compile '; lacks 'packaging'
+PHONE_RELEASE=2.0 attempt 1 smoke
+has 'No compatible'; lacks 'compile '
+echo corrupt >> "$w/cache/releases.tar"
+attempt 1 smoke
+has 'SHA-256 mismatch'; lacks 'compile '
+attempt 0 build
+has 'cache hit: deps'; has 'compile damage_phone_node'
+mv _build "$w/third"
+echo change >> apps/damage/src/secrets.erl
+commit_fixture source
+attempt 1 smoke
+has 'No compatible'; lacks 'compile '
+attempt 0 build
+has 'cache hit: deps'; lacks 'fetch dependencies'; has 'compile erm_phone'
+mv _build "$w/fourth"
+echo changed >> rebar.lock
+commit_fixture deps
+attempt 0 build
+has 'fetch dependencies'; has 'compile erm_phone'
+echo 'ok - changed release, code, dependencies and corrupt cache cannot pass as hits'
+mv _build "$w/fifth"
+PHONE_CACHE_DIR='' attempt 0 build
+has 'fetch dependencies'; lacks 'cache hit'; lacks 'cache saved'
+echo 'ok - normal standalone builds work without a cache'
+
+# Run the feature's actual first docstring in fresh clones. The system tools
+# produce a small Arch fixture. The phone path still uses the real build.sh.
+mv _build "$w/sixth"
+mkdir -p bin apps/damage/priv/pkg
+printf 'exit 0\n' > bin/check-beam-sources.sh
+echo unit > apps/damage/priv/pkg/damage.service
+git add bin/check-beam-sources.sh
+cp "$kit/system-release.sh" "$p/"
+commit_fixture system
+git tag v1.2.3
+git init -q --bare "$w/origin"
+git remote add origin "$w/origin"
+git push -q origin --tags HEAD:develop
+printf '#!/bin/sh\nif [ "$1" = -m ]; then echo aarch64; else echo Linux aarch64; fi\n' > "$w/bin/uname"
+printf '#!/bin/sh\nexit 0\n' > "$w/bin/damage-builder-check"
+printf '#!/bin/sh\necho "Machine: AArch64"\n' > "$w/bin/readelf"
+cat > "$w/bin/erl" <<'SH'
+#!/bin/sh
+case "$*" in
+    *damage.rel*) cat _build/prod/rel/damage/releases/*/damage.rel ;;
+    *) echo "$HOME" ;;
+esac
+SH
+cat > "$w/bin/rebar3" <<'SH'
+#!/bin/sh
+set -eu
+echo "system Rebar $*"
+test "$REBAR_CACHE_DIR" = "$HOME/.cache/pinephone-v1/rebar3"
+mkdir -p _build/default/lib _build/prod/rel/damage/releases/1.2.3 _build/pkg/arch/damage
+echo fixture > _build/default/lib/fixture
+echo 1.2.3 > _build/prod/rel/damage/releases/1.2.3/damage.rel
+echo "arch=('any')" > _build/pkg/arch/damage/PKGBUILD
+SH
+mv "$w/bin/makepkg" "$w/bin/phone-makepkg"
+cat > "$w/bin/makepkg" <<'SH'
+#!/bin/sh
+set -eu
+case ${1:-} in
+    --nodeps) exec "$HOME/bin/phone-makepkg" "$@" ;;
+    --printsrcinfo) echo 'pkgbase = damage'; exit ;;
+esac
+echo 'system makepkg'
+root=$(git rev-parse --show-toplevel)
+mkdir -p usr/lib/systemd/system
+mkdir -p opt/damage/share/damage/build opt/damage/erts-16/bin opt/damage/postinst.d
+cp "$root/apps/damage/priv/pkg/damage.service" usr/lib/systemd/system/
+cp "$root/rebar.lock" opt/damage/share/damage/build/
+git rev-parse HEAD > opt/damage/share/damage/build/commit_hash.txt
+if [ "${BAD_COMMIT:-}" ]; then echo wrong > opt/damage/share/damage/build/commit_hash.txt; fi
+echo hook > opt/damage/postinst.d/20-systemd.sh
+echo fixture > opt/damage/erts-16/bin/beam.smp
+printf 'pkgname = damage\narch = aarch64\n' > .PKGINFO
+tar -cf damage-1.2.3-aarch64.pkg.tar.zst .PKGINFO usr opt
+SH
+chmod +x "$w/bin/"*
+export PHONE_CACHE_DIR="$HOME/.cache/pinephone-v1"
+mkdir -p "$PHONE_CACHE_DIR"
+PHONE_RELEASE=auto attempt 0 build
+has 'compile erm_phone'
+grep -Fq '"release": "1.2.3"' _build/pinephone/pinephone.json
+feature="$kit/../../features/devops/docker_build_manjaro_arm_aarch64.feature"
+awk '/^[[:space:]]*"""[[:space:]]*$/ {if (++n==2) exit; next}
+     n==1 {sub(/^    /,""); print}
+     END {if(n!=2) exit 1}' "$feature" |
+    sed "s|/opt/workspace|$w/runner|g; s|/tmp/damagebdd-build-cache|$w/damagebdd-build-cache|g" > "$w/feature"
+feature_attempt() {
+    local rc=0
+    rm -rf -- "$w/runner"
+    git clone -q -b develop "$w/origin" "$w/runner"
+    (cd "$w/runner" && sh "$w/feature") > "$w/log" 2>&1 || rc=$?
+    if [[ $rc != "$1" ]]; then tail -40 "$w/log" >&2; exit 1; fi
+}
+EXPECTED=wrong feature_attempt 1
+lacks 'system Rebar'
+feature_attempt 0
+has 'system Rebar as prod release'; has 'cache hit: releases'; lacks 'compile erm_phone'
+test -s "$PHONE_CACHE_DIR/system.tar"
+feature_attempt 0
+has 'cache hit: system from'; has 'cache hit: releases'; lacks 'system Rebar'; lacks 'system makepkg'
+has 'Verified vendor systemd unit'; has 'Node boot smoke passed.'; has 'ERM boot smoke passed.'
+(cd "$w/runner/_build/pkg/arch/damage/nft" && sha256sum -c SHA256SUMS && sha256sum -c SHA256SUMS.pinephone)
+echo 'ok - the feature reuses the phone build and verified system package in a fresh checkout'
+echo corruption >> "$PHONE_CACHE_DIR/system.tar"
+BAD_COMMIT=1 feature_attempt 1
+has 'Ignoring damaged system cache'; has 'cache hit: system-deps'; lacks 'cache saved system for'
+feature_attempt 0
+has 'system makepkg'; has 'cache saved system for'
+echo 'ok - corrupt package cache rebuilds and incorrect package commit blocks publication'
+git tag v1.2.4
+git push -q origin refs/tags/v1.2.4
+feature_attempt 0
+has 'cache hit: system-deps'; has 'system Rebar as prod release'
+has 'compile erm_phone'; lacks 'cache hit: releases'
+echo 'ok - changed tags invalidate both finished artifacts at the same commit'
+git tag -d v1.2.4 >/dev/null
+echo '% different settings' >> "$p/config/sys.config"
+commit_fixture settings
+source "$p/cache.sh"
+[[ $(phone_git_version) == "1.2.3+build.1.ref$(git log -1 --format=%h)" ]]
+PHONE_RELEASE=auto attempt 0 smoke
+has 'cache hit: releases'; lacks 'compile '; lacks 'packaging'
+echo 'ok - a launcher-only retry retains the original version across commits'

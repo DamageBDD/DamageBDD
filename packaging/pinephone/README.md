@@ -100,6 +100,59 @@ bash packaging/pinephone/test-cached.sh phone --local-head
 
 Both commands use committed HEAD only. The check runs isolated GTKGS tests before the ARM toolchain checks. The phone build repeats the checks and returns a verified transfer archive and log under `_build/pinephone-local/`. Omit `--local-head` to fetch `develop`. The optional `release` mode runs the pinned v4 feature's build block against remote `develop`. None of these modes publishes or mints.
 
+### Retry a failed smoke test
+
+The first `phone` run fills a named Docker volume. It saves Rebar downloads, compiled dependencies and plugins, then saves the verified `damage_phone_node` and `erm_phone` releases together **before** any bridge or boot smoke test. Each attempt uses a fresh checkout and fresh runtime state. A previous run made without this cache cannot seed it.
+
+If the commit and version are unchanged, repeat the same command. A release hit skips both release builds, rechecks the staged files and runs the smoke tests again. Packaging still requires every check to pass.
+
+```sh
+bash packaging/pinephone/test-cached.sh phone --local-head
+```
+
+After committing a launcher or runtime config fix, use the same image and `PHONE_RELEASE` value for a fast retry.
+
+```sh
+bash packaging/pinephone/test-cached.sh smoke --local-head
+```
+
+`smoke` prints the compiled and launcher commits. It uses the current scripts and configs, runs the preflight and boot tests, and exits without packaging. It fails if the pair is absent, damaged or incompatible. Run `phone --local-head` again for a package stamped with the new commit. That rebuilds the releases using matching compiled dependencies. Changes to the lockfile or Rebar configuration invalidate those dependencies.
+
+The runner prints the volume name. The local-only `phone --local-head` and `smoke --local-head` modes use a private volume for this checkout and image. Their shallow, tagless checkout can produce a different application version from the same Git commit with full history. Use the release rehearsal below to prepare the publishing cache.
+
+Set `PHONE_CACHE=0` to bypass the volume for one run.
+
+```sh
+PHONE_CACHE=0 bash packaging/pinephone/test-cached.sh phone --local-head
+```
+
+### Reuse a local rehearsal in the DamageBDD feature
+
+Install the updated `steps_docker` module on the DamageBDD runner and put these changes on `origin/develop`. Run the following on the same Docker daemon as the feature. Use the v4 image already cached there.
+
+```sh
+bash packaging/pinephone/test-cached.sh release --local-head
+```
+
+This runs just the reviewed build block of `features/devops/docker_build_manjaro_arm_aarch64.feature`. It fetches `develop` and requires the remote commit to equal local HEAD. It stops before IPFS upload and minting. Omit `--local-head` to rehearse the current remote tip from another checkout.
+
+For a faster phone-only check on `develop`, run `bash packaging/pinephone/test-cached.sh phone` without a version override. It uses the Git version of the pinned builder. The first full rehearsal or feature run will still need to build the separate system package. Use `bash packaging/pinephone/test-cached.sh smoke` to retry the shared phone pair.
+
+The feature's admin-only `with PinePhone build cache` step requires the pinned Dockerfile CID and v4 image tag. It checks the ARM64 image and runs by immutable ID. The rehearsal and feature both mount `damage-pinephone-develop-<image ID hex>`. A different daemon or image gets a cold cache. A runner already using the volume holds a nonblocking lock. Use a trusted Docker host since the cache contains executable code.
+
+Look for `PinePhone cache hit: system` and `PinePhone cache hit: releases` on the next matching build. A hit skips the system compile, package generation and both phone release builds. The feature checks the embedded commit and lockfile, systemd unit, install hook and ARM64 VM, then verifies and boots both phone releases before repackaging the phone files. The publishing steps still run in the actual feature.
+
+The volume retains Rebar downloads, separate compiled dependency trees for the two build profiles, one verified system package and one phone pair. A new commit or changed Git version invalidates finished artifacts. Cache corruption triggers a rebuild. To reclaim space, run `docker volume rm` with the exact printed name after all containers using it have been removed.
+
+### Test the cache changes
+
+Run the cache tests on a Linux development host as a regular user. They simulate the ARM toolchain and Docker CLI and require neither an ARM device nor a Docker daemon.
+
+```sh
+bash packaging/pinephone/test-cache.sh
+bash packaging/pinephone/test-cached-runner.sh
+```
+
 ### Device acceptance
 
 1. Confirm only the system service owns the two loopback listeners. Run `ss -ltnp` with suitable permissions. Check the device journal for startup errors.

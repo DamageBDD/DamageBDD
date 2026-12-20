@@ -3,6 +3,9 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
 
+-define(BUILDER, <<"damagebdd/manjaro-arm-builder:aarch64-v4">>).
+-define(CID, <<"QmSPtNLe1cJQ9hYei1vxJuAV4wNRGTZoW3sJHgVLN3BEDg">>).
+
 with_work_dir(Test) ->
     Root = os:getenv("TMPDIR", "/tmp"),
     Dir = filename:absname(filename:join(Root, "damage-test-" ++
@@ -62,6 +65,55 @@ specific_script_diagnostic_test() ->
     ?assertMatch({_, _}, binary:match(Hint, <<"/tmp/damagebdd-script.sh">>)),
     ?assertEqual(nomatch, binary:match(Hint, <<"socket">>)),
     ?assertNotEqual(Hint, steps_docker:docker_error_hint(<<"open docker.sock: permission denied">>)).
+
+pinephone_step_requires_admin_test() ->
+    Parts = damage_step_tokenizer:tokenize(
+        <<"I run docker image tagged \"", ?BUILDER/binary, "\" with PinePhone build cache">>
+    ),
+    Context = steps_docker:record_build(?CID, ?BUILDER, #{}),
+    ?assertThrow(unauthorized, steps_docker:step([], Context, <<"Then">>, 1, Parts, <<>>)).
+
+pinephone_pinned_build_test() ->
+    Ctx = steps_docker:record_build(?CID, ?BUILDER, #{}),
+    ?assertMatch(#{docker_image_tag := ?BUILDER, docker_pinephone_cid := ?CID}, Ctx),
+    lists:foreach(fun(Other) ->
+        ?assertNot(maps:is_key(docker_pinephone_cid, Other))
+    end, [
+        steps_docker:record_build(<<"other">>, ?BUILDER, Ctx),
+        steps_docker:record_build(?CID, <<"other">>, Ctx),
+        steps_docker:record_build(?CID, ?BUILDER, Ctx#{fail => <<"build failed">>})
+    ]).
+
+inspection(Output) ->
+    #{cmd_result => {ok, [{stdout, [Output]}]}}.
+
+pinephone_cache_args_test() ->
+    Hex = binary:copy(<<"a1">>, 32),
+    Id = <<"sha256:", Hex/binary>>,
+    Inspect = inspection(<<"linux/arm64 ", Id/binary, "\n">>),
+    ?assertEqual({ok, Id}, steps_docker:pinephone_image(Inspect)),
+    Mount = "type=volume,src=damage-pinephone-develop-" ++ binary_to_list(Hex) ++
+        ",dst=/home/damage/.cache",
+    ["run" | Generic] = steps_docker:run_args("out", "script", <<"job">>, <<"damage">>, Id),
+    ?assertNot(lists:member("--mount", Generic)),
+    ?assertNot(lists:member("--rm", Generic)),
+    ?assert(lists:suffix([binary_to_list(Id), "/bin/sh", "/tmp/damagebdd-script.sh"], Generic)),
+    ?assertEqual(["run", "--pull=never", "--platform", "linux/arm64", "--mount", Mount,
+        "-e", "PHONE_CACHE_IMAGE=" ++ binary_to_list(Id) | Generic],
+        steps_docker:run_args("out", "script", <<"job">>, <<"damage">>, {pinephone, Id})).
+
+pinephone_bad_inspect_test() ->
+    Hex = binary:copy(<<"ab">>, 32),
+    Line = <<"linux/arm64 sha256:", Hex/binary>>,
+    Failed = (inspection(Line))#{fail => <<"docker image inspect failed">>},
+    ?assertEqual(Failed, steps_docker:pinephone_image(Failed)),
+    lists:foreach(fun(Output) ->
+        ?assertMatch(#{fail := _}, steps_docker:pinephone_image(inspection(Output)))
+    end, [
+        <<>>, <<"linux/amd64 sha256:", Hex/binary>>, <<"linux/arm64 sha256:00">>,
+        <<"linux/arm64 sha256:", (string:uppercase(Hex))/binary>>,
+        <<Line/binary, ",dst=/tmp">>, <<Line/binary, "\n", Line/binary, "\n">>
+    ]).
 
 %% Optional local integration test. Never pull an image or run the build.
 %% Exercise both the named builder user and a guaranteed different numeric UID.

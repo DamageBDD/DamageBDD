@@ -1,23 +1,41 @@
 #!/usr/bin/env bash
 # Local test of the Manjaro AArch64 builder. Never builds, pulls or retags an image.
-# Usage: bash packaging/pinephone/test-cached.sh [check|phone|release] [--local-head]
-# check and phone accept --local-head for committed changes that are not pushed.
-# release runs only the known v4 shell block against origin/develop.
+# Usage: bash packaging/pinephone/test-cached.sh [check|phone|smoke|release] [--local-head]
+# smoke requires a compatible pair. It never rebuilds or packages releases.
+# release runs the pinned v4 shell block against origin/develop. With
+# --local-head it also requires develop to match the local commit.
 set -euo pipefail
 die() { printf 'pinephone: %s\n' "$*" >&2; exit 1; }
 mode=${1:-check}
 local_head=${2:-}
-case "$mode" in check|phone|release) ;; *) die 'Use check, phone or release.' ;; esac
+case "$mode" in check|phone|smoke|release) ;; *) die 'Use check, phone, smoke or release.' ;; esac
+case ${PHONE_CACHE:-1} in 0|1) ;; *) die 'PHONE_CACHE must be 0 or 1.' ;; esac
+[[ $mode != smoke || ${PHONE_CACHE:-1} == 1 ]] || die 'smoke requires PHONE_CACHE=1.'
 [[ $# -le 2 && ( -z "$local_head" || "$local_head" == --local-head ) ]] || die 'Optional second argument is --local-head'
-[[ "$mode" != release || -z "$local_head" ]] || die 'release tests origin/develop like the feature. Use phone --local-head for local commits.'
+private=false
+if [[ -n $local_head && $mode != release ]]; then private=true; fi
 image=${IMAGE:-damagebdd/manjaro-arm-builder:aarch64-v4}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 info=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$image") ||
     die "No cached $image on this Docker daemon. Use the host and Docker context that ran the build."
 read -r platform image_id <<< "$info"
-[[ $platform == linux/arm64 && "$image_id" == sha256:* ]] || die "Expected a linux/arm64 image. Found $info"
+[[ $platform == linux/arm64 && $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die "Expected a linux/arm64 image. Found $info"
 printf 'Cached %s (%s)\n' "$image" "$info"
+mount_args=()
+if [[ $mode != check && ${PHONE_CACHE:-1} == 1 ]]; then
+    # The feature and rehearsal can have different working directories.
+    # Only the full origin/develop build shares the publishing volume.
+    volume="damage-pinephone-develop-${image_id#sha256:}"
+    if [[ $private == true ]]; then
+        namespace=$(printf '%s\0' "$root" local "$image_id" | sha256sum | cut -c1-24)
+        volume="damage-pinephone-local-$namespace"
+    fi
+    printf 'Cache volume: %s\n' "$volume"
+    # Let Docker populate the volume from the v4 image's damage-owned cache.
+    mount_args=(--mount "type=volume,src=$volume,dst=/home/damage/.cache"
+                -e "PHONE_CACHE_IMAGE=$image_id")
+fi
 umask 077
 mkdir -p _build/pinephone-local
 out=$(mktemp -d "$root/_build/pinephone-local/$mode.XXXXXXXX")
@@ -33,8 +51,10 @@ trap 'exit 143' TERM
 printf 'Log: %s/build.log\n' "$out"
 
 expected=''
-if [[ -n "$local_head" ]]; then
-    expected=$(git rev-parse --verify HEAD)
+version=${PHONE_RELEASE:-auto}
+if [[ -n $local_head ]]; then expected=$(git rev-parse --verify HEAD); fi
+if [[ $private == true ]]; then
+    version=${PHONE_RELEASE:-0.1.0}
     printf 'Using committed local HEAD %s. Uncommitted edits are excluded.\n' "$expected"
     git clone -q --no-local --depth=1 --no-tags --no-checkout --template= -- "$root" "$tmp/tree"
     [[ $(git -C "$tmp/tree" rev-parse HEAD) == "$expected" ]] || die 'HEAD changed while preparing the checkout.'
@@ -46,10 +66,11 @@ if [[ -n "$local_head" ]]; then
 fi
 
 if [[ "$mode" == release ]]; then
+    if [[ -n $expected ]]; then printf 'Requiring origin/develop at %s.\n' "$expected"; fi
     feature=features/devops/docker_build_manjaro_arm_aarch64.feature
     # Pin the exact reviewed v4 feature. No later IPFS or mint steps are executed.
-    printf '%s  %s\n' ffb44bd93a72856f6f1c3a480864230c22b9f98633c0379c9edbab2b47a45c46 "$feature" |
-        sha256sum -c - || die 'Expected the original v4 feature in this checkout.'
+    printf '%s  %s\n' 3d2dac586fe7610aa05b584c18cb318f3b7796ed41235e0f60d6c559287a0d1c "$feature" |
+        sha256sum -c - || die 'Expected the cache-enabled v4 feature in this checkout.'
     awk '/^[[:space:]]*"""[[:space:]]*$/ {if (++n==2) exit; next}
          n==1 {sub(/^    /,""); print}
          END {if(n!=2) exit 1}' "$feature" > "$tmp/release.sh"
@@ -60,18 +81,38 @@ fi
 payload=$(cat <<'INNER'
 set -euo pipefail
 cd /opt/workspace
-export XDG_CACHE_HOME=$(mktemp -d /tmp/damage-cache.XXXXXXXX)
 [[ $(uname -m) == aarch64 && $(id -un) == damage && $EUID != 0 ]]
-if [[ -n "$EXPECTED" ]]; then
+# Never leave source checkouts, OTP cookies or smoke-test state on the volume.
+XDG_CACHE_HOME=$(mktemp -d /tmp/damage-cache.XXXXXXXX)
+export XDG_CACHE_HOME
+unset PHONE_CACHE_DIR REBAR_CACHE_DIR
+# In release mode the exact feature script acquires the same lock itself.
+if [[ $MODE != release && -n ${PHONE_CACHE_IMAGE:-} ]]; then
+    export PHONE_CACHE_DIR="$HOME/.cache/pinephone-v1"
+    export REBAR_CACHE_DIR="$PHONE_CACHE_DIR/rebar3"
+    (umask 077; mkdir -p "$REBAR_CACHE_DIR" "$HOME/.cache/ccache")
+    exec 8>>"$PHONE_CACHE_DIR/build.lock"
+    flock -n 8 || { echo 'Another builder is using this PinePhone cache.' >&2; exit 75; }
+    printf 'Rebar package cache: %s\n' "$REBAR_CACHE_DIR"
+fi
+if [[ $MODE != release && -n "$EXPECTED" ]]; then
     mkdir /tmp/phone-tree
     cd /tmp/phone-tree
     tar --no-same-owner -xf /tmp/source.tar
     git checkout --force --quiet --detach "$EXPECTED"
     [[ $(git rev-parse HEAD) == "$EXPECTED" ]]
 else
-    git fetch --tags origin develop
+    if [[ $(git rev-parse --is-shallow-repository) == true ]]; then
+        git fetch --unshallow --tags origin develop
+    else
+        git fetch --tags origin develop
+    fi
     git merge --ff-only FETCH_HEAD
     [[ $(git rev-parse HEAD) == "$(git rev-parse FETCH_HEAD)" ]]
+    if [[ -n $EXPECTED && $(git rev-parse HEAD) != "$EXPECTED" ]]; then
+        echo 'Local HEAD must be pushed to origin/develop for this rehearsal.' >&2
+        exit 1
+    fi
 fi
 git diff --exit-code HEAD -- .
 git log -1 --oneline
@@ -86,11 +127,18 @@ sh bin/check-beam-sources.sh
 bash packaging/pinephone/build.sh check
 case "$MODE" in
     check) exit 0 ;;
+    smoke)
+        PHONE_COMMIT="$(git rev-parse HEAD)" PHONE_RELEASE="$VERSION" bash packaging/pinephone/build.sh smoke
+        exit 0
+        ;;
     phone)
         PHONE_COMMIT="$(git rev-parse HEAD)" PHONE_RELEASE="$VERSION" bash packaging/pinephone/build.sh build
         (cd _build/pinephone && sha256sum -c SHA256SUMS.pinephone)
         ;;
     release)
+        # Reject a branch advance during the second fetch inside the feature.
+        EXPECTED=$(git rev-parse HEAD)
+        export EXPECTED
         /bin/sh /tmp/release.sh
         (cd _build/pkg/arch/damage/nft && sha256sum -c SHA256SUMS && sha256sum -c SHA256SUMS.pinephone)
         ;;
@@ -103,10 +151,11 @@ INNER
 )
 cid=$(docker create --pull=never --platform linux/arm64 --network=host \
     --user damage --cap-drop=ALL --security-opt=no-new-privileges:true -w /opt/workspace \
-    -e "MODE=$mode" -e "EXPECTED=$expected" -e "VERSION=${PHONE_RELEASE:-0.1.0}" \
+    "${mount_args[@]}" \
+    -e "MODE=$mode" -e "EXPECTED=$expected" -e "VERSION=$version" \
     --entrypoint /bin/bash "$image_id" -c "$payload")
 [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || die 'Invalid Docker container ID'
-if [[ -n "$expected" ]]; then docker cp "$tmp/source.tar" "$cid:/tmp/source.tar"; fi
+if [[ $private == true ]]; then docker cp "$tmp/source.tar" "$cid:/tmp/source.tar"; fi
 if [[ "$mode" == release ]]; then docker cp "$tmp/release.sh" "$cid:/tmp/release.sh"; fi
 docker start -a "$cid" 2>&1 | tee "$out/build.log"
 [[ $(docker inspect --format '{{.State.ExitCode}}' "$cid") == 0 ]] || die "Build failed. See $out/build.log"

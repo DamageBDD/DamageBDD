@@ -6,14 +6,12 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
   Scenario: Build and verify the manjaro-arm-aarch64 installation release
     Given the build release discovery is configured
     When I build an image from Dockerfile at "QmSPtNLe1cJQ9hYei1vxJuAV4wNRGTZoW3sJHgVLN3BEDg" as tag "damagebdd/manjaro-arm-builder:aarch64-v4" with params "--platform linux/arm64 --build-arg 'PACMAN_DISABLE_SANDBOX=1' --build-arg 'REPO_URL=https://github.com/DamageBDD/DamageBDD.git' --build-arg 'REPO_REF=develop'"
-    Then I run docker image tagged "damagebdd/manjaro-arm-builder:aarch64-v4"
+    Then I run docker image tagged "damagebdd/manjaro-arm-builder:aarch64-v4" with PinePhone build cache
     """
     set -eux
     cd /opt/workspace
 
-    # Some builder layers leave $HOME/.cache unwritable by the damage user.
-    # Move disposable caches only; retain HOME and the voice SDK install prefixes.
-    # This private cache stays with this container, outside the checkout/package.
+    # Only the builder's named cache persists. Keep per-run state private.
     [ "$(id -u)" -ne 0 ] || {
         echo "[damagebdd] Refusing a root release build; use the damage user." >&2
         exit 1
@@ -32,6 +30,18 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         echo "Builder requires flock (util-linux)" >&2
         exit 1
     }
+    unset PHONE_CACHE_DIR REBAR_CACHE_DIR
+    if [ -n "${PHONE_CACHE_IMAGE:-}" ]; then
+        PHONE_CACHE_DIR="$HOME/.cache/pinephone-v1"
+        REBAR_CACHE_DIR="$PHONE_CACHE_DIR/rebar3"
+        export PHONE_CACHE_DIR REBAR_CACHE_DIR
+        (umask 077; mkdir -p "$REBAR_CACHE_DIR")
+        exec 8>>"$PHONE_CACHE_DIR/build.lock"
+        flock -n 8 || {
+            echo "Another builder is using this PinePhone cache." >&2
+            exit 75
+        }
+    fi
     LOCK_FILE=$(git rev-parse --git-path damage-build.lock)
     exec 9>>"$LOCK_FILE"
     flock -n 9 || {
@@ -39,15 +49,21 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         exit 1
     }
     if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
-        git fetch --unshallow --tags
+        git fetch --unshallow --tags origin develop
     else
-        git fetch --tags
+        git fetch --tags origin develop
     fi
-    git pull --ff-only
+    git merge --ff-only FETCH_HEAD
+    GIT_SHA=$(git rev-parse HEAD)
+    test "$GIT_SHA" = "$(git rev-parse FETCH_HEAD)"
+    test "$GIT_SHA" = "${EXPECTED:-$GIT_SHA}" || {
+        echo "develop moved during the rehearsal. Check the new revision." >&2
+        exit 1
+    }
     git diff --exit-code HEAD -- .
     sh bin/check-beam-sources.sh
     # Fail before spending time compiling an OTP release if native libs are missing.
-    damage-builder-check
+    (cd "$HOME" && damage-builder-check)
     pkg-config --print-errors --exists gtk4 shumate-1.0 liboqs
     # Fail before releasing if this checkout is missing the paired mobile build.
     bash packaging/pinephone/build.sh check
@@ -64,9 +80,8 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
     # Preserve the dependency set committed with this checkout.
     test -f rebar.lock
     git diff --exit-code HEAD -- rebar.lock
-    GIT_SHA=$(git rev-parse HEAD)
     rm -rf _build
-    rebar3 as prod release
+    bash packaging/pinephone/system-release.sh prepare "$GIT_SHA"
     git diff --exit-code HEAD -- rebar.lock
 
     # Read the actual assembled OTP release. Because include_erts=true, this
@@ -90,15 +105,9 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         exit 1
     fi
 
-    rebar3 as prod pkg gen -t arch --fpm=false
-    git diff --exit-code HEAD -- rebar.lock
     cd _build/pkg/arch/damage
-
-    # rebar3_pkg may generate a host/default arch value. This package contains
-    # native ERTS/NIFs, so force the generated PKGBUILD to the real target.
-    sed -Ei "s/^arch=.*/arch=('aarch64')/" PKGBUILD
+    test -s .SRCINFO
     grep -Fx "arch=('aarch64')" PKGBUILD
-    makepkg
 
     # Select only the main DamageBDD package and reject mislabeled builds.
     PACKAGE=''
@@ -114,13 +123,21 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
     done
     [ -n "$PACKAGE" ] || { echo "No aarch64 damage package found" >&2; exit 1; }
 
+    # The system release embeds both files through the root relx overlay.
+    tar -tf "$PACKAGE" > package.list
+    REV_PATH=$(grep -E '^([.]/)?opt/damage/share/damage/build/commit_hash[.]txt$' package.list)
+    LOCK_PATH=$(grep -E '^([.]/)?opt/damage/share/damage/build/rebar[.]lock$' package.list)
+    tar -xOf "$PACKAGE" "$REV_PATH" > checked-commit
+    printf '%s\n' "$GIT_SHA" | cmp - checked-commit
+    tar -xOf "$PACKAGE" "$LOCK_PATH" > checked-lock
+    cmp checked-lock /opt/workspace/rebar.lock
+
     # Release integrity gate: a package that cannot install its systemd unit
     # must never be uploaded to IPFS or minted as an installable release.
     # Package-owned vendor units belong under /usr/lib, not /etc overrides.
-    LISTING=$(tar -tf "$PACKAGE")
-    UNIT_PATH=$(printf '%s\n' "$LISTING" | awk '
+    UNIT_PATH=$(awk '
         /^\.?\/?usr\/lib\/systemd\/system\/damage\.service$/ { print }
-    ')
+    ' package.list)
     [ "$(printf '%s\n' "$UNIT_PATH" | sed '/^$/d' | wc -l)" -eq 1 ] || {
         echo "Missing or duplicated vendor systemd unit in package: usr/lib/systemd/system/damage.service" >&2
         exit 1
@@ -138,9 +155,9 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
 
     # 20-systemd.sh is executed by package installation. Verify the old
     # hard-coded /etc unit requirement is absent before publication.
-    HOOK_PATH=$(printf '%s\n' "$LISTING" | awk '
+    HOOK_PATH=$(awk '
         /^\.?\/?opt\/damage\/postinst\.d\/20-systemd\.sh$/ { print }
-    ')
+    ' package.list)
     [ "$(printf '%s\n' "$HOOK_PATH" | sed '/^$/d' | wc -l)" -eq 1 ] || {
         echo "Missing or duplicated post-install systemd hook in package" >&2
         exit 1
@@ -151,7 +168,7 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         exit 1
     fi
 
-    BEAM_PATH=$(printf '%s\n' "$LISTING" | awk '/(^|\/)erts-[^/]+\/bin\/beam\.smp$/ {print; exit}')
+    BEAM_PATH=$(awk '/(^|\/)erts-[^/]+\/bin\/beam\.smp$/ {print; exit}' package.list)
     [ -n "$BEAM_PATH" ] || {
         echo "Production package does not contain bundled ERTS" >&2
         exit 1
@@ -166,6 +183,8 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
         exit 1
     }
 
+    # Save only a validated system package. Always build a fresh NFT directory.
+    (cd /opt/workspace && bash packaging/pinephone/system-release.sh record "$GIT_SHA" "$PACKAGE")
     NFT_DIR="$PWD/nft"
     mkdir -p "$NFT_DIR"
     # Assemble both PinePhone releases at the same commit in a clean checkout.
@@ -183,7 +202,7 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
     )
     install -m 0644 "$PACKAGE" "$NFT_DIR/damage.pkg.tar.zst"
     cp PKGBUILD "$NFT_DIR/PKGBUILD"
-    makepkg --printsrcinfo > "$NFT_DIR/.SRCINFO"
+    cp .SRCINFO "$NFT_DIR/.SRCINFO"
 
     printf '%s\n' "$GIT_SHA" > "$NFT_DIR/GIT_COMMIT"
     printf '%s\n' "$RELEASE_VSN" > "$NFT_DIR/RELEASE_VERSION"
