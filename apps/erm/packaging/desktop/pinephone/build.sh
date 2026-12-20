@@ -95,5 +95,5 @@ find . -type f ! -perm /111 -exec chmod 0644 {} +
 bin/erm-desktop check-release
 cd "$work"
 cp "$kit/phone.install" .
-sed "s/@VERSION@/${vsn//-/./}/" "$kit/PKGBUILD" > PKGBUILD
+sed "s/@VERSION@/${vsn//-/.}/" "$kit/PKGBUILD" > PKGBUILD
 PKGDEST="$output" PKGEXT=.pkg.tar.zst makepkg --nodeps --clean
