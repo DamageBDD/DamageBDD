@@ -18,6 +18,15 @@ grep -Fxq 'export PATH=$BIN LC_ALL=C' "$lab/boot"
 for tool in awk cat chmod cmp cp diff flock grep head mkdir mkimage mktemp od rm sed sha256sum stat tail tr wc; do
     ln -s "$(command -v "$tool")" "$BIN/$tool"
 done
+cat > "$BIN/modinfo" <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $1 == -k && $3 == -F && $4 == filename && $5 == panel_simple ]]
+file=$FIXTURE/usr/lib/modules/$2/kernel/drivers/gpu/drm/panel/panel-simple.ko.zst
+[[ -f $file ]] || exit 1
+echo "$file"
+MOCK
+chmod +x "$BIN/modinfo"
 cat > "$BIN/mkinitcpio" <<'MOCK'
 #!/bin/bash
 set -eu
@@ -26,6 +35,22 @@ if [[ $1 == --help ]]; then echo --nopost; exit 0; fi
 grep -Fxq 'PRESETS=(default)' "$2"
 grep -Fxq "default_image=${2%/*}/initramfs-linux.img" "$2"
 grep -Fq -- '--nopost' "$2"
+# Emulate the preset's effective -c and -k, including a staged restore.
+source "$2"
+config=${default_config:-$ALL_config}
+if [[ $config == /etc/mkinitcpio.conf ]]; then config=$FIXTURE$config; fi
+[[ $config == "$FIXTURE"/etc/mkinitcpio.conf || $config == "${2%/*}"/mkinitcpio.conf ]]
+source "$config"
+for module in "${MODULES[@]}"; do
+    case $module in
+        rockchipdrm|pwm_bl) continue ;;
+        panel_simple|panel-simple)
+            if modinfo -k "${default_kver:-$ALL_kver}" -F filename panel_simple >/dev/null; then continue; fi ;;
+    esac
+    echo "==> ERROR: module not found: '$module'" >&2
+    exit 1
+done
+printf '%s\n' "${MODULES[*]}" > "$FIXTURE/built-modules"
 echo rebuilt > "${2%/*}/initramfs-linux.img"
 [[ ${FAIL_BUILD:-} != 1 ]]
 MOCK
@@ -63,7 +88,10 @@ cp "$BIN/systemctl" usr/bin/plymouth
 for file in erm-pinephone.plymouth erm-pinephone.script logo.png; do
     echo theme > "usr/share/plymouth/themes/erm-pinephone/$file"
 done
-mkdir -p usr/lib/modules/6.11.3-1-MANJARO-ARM
+modules=usr/lib/modules/6.11.3-1-MANJARO-ARM
+panel=kernel/drivers/gpu/drm/panel
+mkdir -p "$modules/$panel"
+echo "$panel/panel-himax-hx8394.ko" > "$modules/modules.builtin"
 echo hook > usr/lib/initcpio/install/plymouth
 echo bitmap > usr/share/erm-pinephone/erm.bmp
 printf 'Pine64 PinePhone Pro\0' > proc/device-tree/model
@@ -139,6 +167,8 @@ for arch in arm arm64; do
     before=$lab/original-$arch
     cp -R boot "$before"
     run check
+    [[ ! -e built-modules ]]
+    cmp etc/mkinitcpio.conf "$lab/original-etc/mkinitcpio.conf"
     diff -r "$before" boot
     UNMOUNTED=1 reject enable
     echo 'default_options="-g /boot/unrelated.img"' >> etc/mkinitcpio.d/linux-pinephonepro.preset
@@ -171,6 +201,7 @@ for arch in arm arm64; do
     [[ ! -e etc/plymouth/plymouthd.conf && ! -e var/lib/erm-phone-boot/active ]]
     run enable
     run enable
+    grep -Fxq 'rockchipdrm pwm_bl' built-modules
     if [[ -e $before/boot.bmp ]]; then
         cmp "$before/boot.bmp" boot/boot.bmp
     else
@@ -181,7 +212,8 @@ for arch in arm arm64; do
     tail -c +73 boot/boot.scr | cmp - boot/boot.txt
     # The architecture byte is at offset 29 in the legacy image header.
     cmp -i 29:29 -n 1 boot/boot.scr "$before/boot.scr"
-    cmp etc/mkinitcpio.conf "$lab/original-etc/mkinitcpio.conf"
+    sed 's/ panel_simple / /' "$lab/original-etc/mkinitcpio.conf" | cmp - etc/mkinitcpio.conf
+    cmp var/lib/erm-phone-boot/active/original/mkinitcpio.conf "$lab/original-etc/mkinitcpio.conf"
     grep -Fxq rebuilt boot/initramfs-linux.img
     cmp "$before/initramfs-linux.img" var/lib/erm-phone-boot/active/pre-enable-initramfs.img
     for file in Image idbloader.img u-boot.itb dtbs/test.dtb; do cmp "boot/$file" "$before/$file"; done
@@ -193,8 +225,12 @@ for arch in arm arm64; do
     cp "$lab/expected.txt" boot/boot.txt
     FAIL_BUILD=1 reject restore
     diff -r "$lab/enabled-$arch" boot
+    grep -Fxq 'MODULES=(rockchipdrm pwm_bl)' etc/mkinitcpio.conf
+    rm built-modules
     run restore
     run restore
+    grep -Fxq 'rockchipdrm pwm_bl' built-modules
+    rm built-modules
     # A restore rebuilds the current kernel's image rather than rolling it back.
     grep -Fxq rebuilt boot/initramfs-linux.img
     diff -r -x initramfs-linux.img "$before" boot
@@ -204,3 +240,43 @@ for arch in arm arm64; do
     cp "$before/initramfs-linux.img" boot/
     echo "ok - PinePhone Pro $arch legacy script, verified payload, rollback and exact script restore"
 done
+
+# Never infer the target driver's availability from the running kernel.
+preset=etc/mkinitcpio.d/linux-pinephonepro.preset
+echo 'default_kver="6.12.0-NEW"' >> "$preset"
+reject check
+reject enable
+grep -Fq '6.12.0-NEW' "$lab/rejected"
+cp "$lab/original-etc/mkinitcpio.d/linux-pinephonepro.preset" "$preset"
+echo 'default_config="/etc/custom.conf"' >> "$preset"
+reject check
+grep -Fq '/etc/mkinitcpio.conf' "$lab/rejected"
+cp "$lab/original-etc/mkinitcpio.d/linux-pinephonepro.preset" "$preset"
+echo 'default_kver="$(: > SHOULD_NOT_RUN)"' >> "$preset"
+reject check
+grep -Fq 'literal kernel' "$lab/rejected"
+[[ ! -e SHOULD_NOT_RUN ]]
+cp "$lab/original-etc/mkinitcpio.d/linux-pinephonepro.preset" "$preset"
+echo "$panel/panel-himax-hx8394.ko.other" > "$modules/modules.builtin"
+reject check
+reject enable
+grep -Fq panel_simple "$lab/rejected"
+diff -r "$before" boot
+cmp etc/mkinitcpio.conf "$lab/original-etc/mkinitcpio.conf"
+
+# A kernel that actually supplies panel_simple must keep the original request.
+echo module > "$modules/$panel/panel-simple.ko.zst"
+run enable
+grep -Fxq 'rockchipdrm panel_simple pwm_bl' built-modules
+cmp etc/mkinitcpio.conf "$lab/original-etc/mkinitcpio.conf"
+run restore
+rm "$modules/$panel/panel-simple.ko.zst"
+echo "$panel/panel-himax-hx8394.ko" > "$modules/modules.builtin"
+cp "$before/initramfs-linux.img" boot/
+sed -i 's/ pwm_bl)/ pwm_bl missing_driver)/' etc/mkinitcpio.conf
+reject enable
+grep -Fq "module not found: 'missing_driver'" "$lab/rejected"
+grep -Fq 'panel_simple pwm_bl missing_driver' etc/mkinitcpio.conf
+diff -r "$before" boot
+[[ ! -e var/lib/erm-phone-boot/active ]]
+echo 'ok - verified built-in Pro panel, preset kernel selection and strict module failures'

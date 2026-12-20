@@ -79,6 +79,8 @@ For manual setup with the updated package installed, run `sudo erm-phone-boot ch
 * **Manjaro PinePhone Pro** uses the existing mounted `/boot` with `Image`, `boot.txt`, `boot.scr` and `initramfs-linux.img`. The helper verifies the script checksum and exact match with its source, then uses `mkimage` to repack a staged script with the original ARM or ARM64 header. It replaces the stock Manjaro `bootsplash.bootfile` token with `splash plymouth.ignore-serial-consoles`. Serial diagnostics remain enabled. GPIO commands, partition IDs, kernel loading and fallback boot commands stay intact. The helper supplies `boot.bmp` if missing and writes the verified `boot.scr` last. It never flashes firmware or creates an extlinux directory.
 * **Extlinux** uses one identifiable default Linux entry in `/boot/extlinux/extlinux.conf`. The helper installs the menu background and preserves the fallback entries. It refuses an ambiguous boot partition with both loaders.
 
+Some Manjaro Pro installations still request `panel_simple` in `/etc/mkinitcpio.conf`. If that module is missing, the helper checks the preset kernel's `modules.builtin` for the HX8394 panel driver. Only then does it remove the obsolete entry from the literal `MODULES` list. For example, `MODULES=(rockchipdrm panel_simple pwm_bl)` becomes `MODULES=(rockchipdrm pwm_bl)`. The correction stays active for future kernel builds. Other missing modules still stop setup and prevent reboot.
+
 The 720×1440 U-Boot background, Plymouth and greeter share the same ERM artwork. The first greeter requests framebuffer preservation and fades in the chooser over 240 ms. Actual continuity depends on bootloader video and BMP support, kernel mode setting and the Xorg driver. A loader that skips drawing the menu may first show ERM in Plymouth. The login screen still works without a splash.
 
 To undo the splash from the build host, run the following before removing Plymouth or ERM. This restores the previous boot settings and leaves the phone running.
@@ -86,6 +88,8 @@ To undo the splash from the build host, run the following before removing Plymou
 ```sh
 packaging/pinephone/deploy.sh --restore-splash steven@pinephone
 ```
+
+Restore returns the exact original `mkinitcpio.conf`. If it contains an unavailable `panel_simple`, the restore build uses a temporary corrected copy. After restore, review that entry before the next kernel upgrade or manual initramfs rebuild.
 
 With the updated package, `sudo erm-phone-boot restore` also works directly on the phone. Build 71 needs the host command for PinePhone Pro. Restoration uses the current kernel preset and the saved boot files under `/var/lib/erm-phone-boot/active/original`. The separate `pre-enable-initramfs.img` is for offline recovery with the matching original kernel only. Conflicting local edits stop automatic restore. Changing the login manager separately uses `sudo erm-dm restore --yes`.
 

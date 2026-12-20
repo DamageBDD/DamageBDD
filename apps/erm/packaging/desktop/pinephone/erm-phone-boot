@@ -302,6 +302,61 @@ SERVICE
         if [[ -f $file ]]; then chmod --reference="$file" "$dest"; else chmod 0644 "$dest"; fi
     done
 fi
+# Older Manjaro installations request panel_simple even on Pro kernels with
+# the actual HX8394 driver built in. Only repair that specific mismatch.
+prepare_pro_panel() {
+    local config=$next/mkinitcpio.conf kernel
+    grep -Eq '^[[:blank:]]*MODULES=\([[:blank:]]*([[:alnum:]_+?.-]+[[:blank:]]+)*panel[-_]simple[)[:blank:]]' "$config" || return 0
+    # Check the preset target, even before the first reboot after an upgrade.
+    # A different -c could bypass our edit or be lost during restore.
+    kernel=$(awk '
+        /^[ \t]*(ALL|default)_(kver|config)[+]?=/ {
+            sub(/^[ \t]*/,"")
+            key=substr($0,1,index($0,"=")-1)
+            sub(/^[^=]*=/,"")
+            sub(/[ \t]+#.*/,""); sub(/[ \t]+$/,"")
+            if (/^"[^"]*"$/ || /^\047[^\047]*\047$/) $0=substr($0,2,length($0)-2)
+            if (key ~ /[+]$/ || key in value) exit 1
+            value[key]=$0
+        }
+        END {
+            config=("default_config" in value ? value["default_config"] : value["ALL_config"])
+            kernel=("default_kver" in value ? value["default_kver"] : value["ALL_kver"])
+            if (config!="/etc/mkinitcpio.conf" || kernel !~ /^[0-9][[:alnum:]_.+-]*$/) exit 1
+            print kernel
+        }
+    ' "${presets[0]}") || die 'Panel repair requires a literal kernel version and /etc/mkinitcpio.conf in the Pro preset.'
+    command -v modinfo >/dev/null || die 'Missing modinfo for the PinePhone Pro panel check.'
+    if modinfo -k "$kernel" -F filename panel_simple >/dev/null 2>&1; then return 0; fi
+    grep -Fxq 'kernel/drivers/gpu/drm/panel/panel-himax-hx8394.ko' \
+        "$root/usr/lib/modules/$kernel/modules.builtin" ||
+        die "Missing panel_simple and no verified built-in HX8394 panel for $kernel. Check the installed kernel."
+
+    awk '
+        /^[ \t]*MODULES[+]?=/ {
+            if (++n != 1 || !/^[ \t]*MODULES=\([[:alnum:]_+?. \t-]+\)[ \t]*(#.*)?$/) exit 1
+            start=index($0,"("); stop=index($0,")")
+            count=split(substr($0,start+1,stop-start-1),mods,/[ \t]+/)
+            out=substr($0,1,start); sep=""
+            for (i=1;i<=count;i++) {
+                if (mods[i] ~ /^panel[-_]simple$/) { removed++; continue }
+                if (mods[i]!="") { out=out sep mods[i]; sep=" " }
+            }
+            $0=out substr($0,stop)
+        }
+        { print }
+        END { if (removed!=1) exit 1 }
+    ' "$config" > "$tmp/mkinitcpio.conf" || die 'Expected one literal MODULES array with one panel_simple entry.'
+    if [[ $action == restore ]]; then
+        echo "HX8394 is built into $kernel. Restoring the original panel_simple setting but omitting it from this rebuild."
+    else
+        # Edit only the candidate. The existing boot transaction saves the
+        # exact original and rolls back on any later failure.
+        cat "$tmp/mkinitcpio.conf" > "$config"
+        echo "HX8394 is built into $kernel. Removing unavailable panel_simple from the proposed MODULES list."
+    fi
+}
+if [[ $layout == pro ]]; then prepare_pro_panel; fi
 if [[ $action == check ]]; then echo "Ready to configure ${targets[*]} and $image."; exit 0; fi
 
 mkdir -pm755 "$drop" "$root/etc/plymouth"
@@ -311,6 +366,10 @@ staged=$tmp/${image##*/}
 preset=$tmp/${presets[0]##*/}
 cp "${presets[0]}" "$preset"
 printf '\nPRESETS=(default)\ndefault_image=%q\nunset default_uki default_efi_image\n' "$staged" >> "$preset"
+if [[ $action == restore && -f $tmp/mkinitcpio.conf ]]; then
+    # Do not edit the saved original just to rebuild the restore image.
+    printf 'default_config=%q\n' "$tmp/mkinitcpio.conf" >> "$preset"
+fi
 if mkinitcpio --help 2>&1 | grep -w -- '--nopost' >/dev/null; then
     printf '%s\n' 'default_options="${default_options:-} --nopost"' >> "$preset"
 fi
