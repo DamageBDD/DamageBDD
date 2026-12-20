@@ -4,10 +4,11 @@ PartOf=graphical-session.target
 ConditionEnvironment=DISPLAY
 Conflicts=erm.service erm-phone.service erm-user.service
 After=erm.service erm-phone.service erm-user.service
-Wants=erm-pinephone-home.service
+Wants=erm-pinephone-home.service erm-pinephone-panel.service
 
 [Service]
 Type=exec
+Environment=ERM_PINEPHONE_DESKTOP=1
 ExecStart=/opt/erm-user/erm-phone foreground
 Restart=on-failure
 RestartSec=5

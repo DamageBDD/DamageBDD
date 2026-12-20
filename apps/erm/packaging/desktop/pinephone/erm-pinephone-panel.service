@@ -1,0 +1,20 @@
+[Unit]
+Description=ERM PinePhone battery and session panel
+PartOf=erm-pinephone.service
+After=erm-pinephone.service
+ConditionEnvironment=ERM_MANAGED_SESSION=1
+ConditionEnvironment=DISPLAY
+
+[Service]
+# The panel uses X11 root pixels. Its own clean renderer stays at 1x while
+# the authenticated desktop uses 2x, without starting another ERM runtime.
+Type=exec
+Environment=PLATFORM=pinephone ERM_PANEL_MANAGED=0 ERM_MENU_TOUCH=1
+ExecStart=/opt/erm-user/bin/erm-desktop panel
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+KillMode=mixed
+TimeoutStopSec=15

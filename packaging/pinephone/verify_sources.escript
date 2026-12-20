@@ -13,10 +13,11 @@ main(["smoke", Config, Root, Scratch]) ->
     smoke(consult(Config), filename:absname(Root), filename:absname(Scratch));
 main(["manifest", Dir, Revision]) ->
     Sha = list_to_binary(Revision),
-    #{<<"git_sha">> := Sha, <<"node">> := Node, <<"session">> := Session} =
+    #{<<"git_sha">> := Sha, <<"node">> := Node, <<"session">> := Session, <<"dm">> := DM} =
         json:decode(read(filename:join(Dir, "pinephone.json"))),
     asset(Dir, <<"damage-pinephone-node.pkg.tar.zst">>, Node),
-    asset(Dir, <<"erm-phone-aarch64.run">>, Session).
+    asset(Dir, <<"erm-phone-aarch64.run">>, Session),
+    asset(Dir, <<"erm-pinephone-dm.pkg.tar.zst">>, DM).
 
 read(Path) ->
     {ok, Data} = file:read_file(Path),
@@ -90,9 +91,12 @@ feature(Path) ->
                          [exit_status, {args, ["-n", "-c", binary_to_list(Shell)]}]),
         receive {Port, {exit_status, Status}} -> 0 = Status after 5000 -> error(shell_timeout) end
     end, ["sh", "bash"]),
-    #{<<"package_path">> := <<"damage.pkg.tar.zst">>} = Meta = json:decode(Metadata),
+    #{<<"package_path">> := <<"damage.pkg.tar.zst">>,
+      <<"pinephone_dm">> := <<"erm-pinephone-dm.pkg.tar.zst">>,
+      <<"pinephone_archive">> := <<"damage-pinephone-aarch64.tar">>} = Meta = json:decode(Metadata),
     [require(Shell, <<"test -s ", (maps:get(Key, Meta))/binary>>) ||
-        Key <- [<<"pinephone_node">>, <<"pinephone_session">>, <<"pinephone_manifest">>]],
+        Key <- [<<"pinephone_node">>, <<"pinephone_session">>, <<"pinephone_dm">>,
+                <<"pinephone_manifest">>, <<"pinephone_archive">>]],
     true = require(Shell, <<"packaging/pinephone/build.sh build">>) <
            require(Shell, <<"sha256sum --check SHA256SUMS.pinephone">>),
     require(Shell, <<"sha256sum damage.pkg.tar.zst > SHA256SUMS">>),

@@ -5,7 +5,8 @@
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
          bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1, count_anchor/1]).
 -ifdef(TEST).
--export([layout/1, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1, stylesheet/1]).
+-export([layout/1, layout/2, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1, stylesheet/1]).
+layout(W) -> layout(W,false).
 -endif.
 
 -define(SLOT, 26).
@@ -49,30 +50,33 @@ show(#{win:=Win,xid:=Xid,rect:=Rect}) ->
 
 %% Fixed widths at the right edge make native tray coordinates independent
 %% of title length, tag count and changes to the local clock.
-layout(W) ->
+layout(W,Phone) ->
     Clock = if W>=850 -> 174; true -> 72 end,
     Capacity = if W>=1650 -> 9; W>=1350 -> 7; W>=1050 -> 6; W>=760 -> 5;
                   W>=500 -> 4; W>=360 -> 2; true -> 1 end,
     Pins = if W>=1780 -> 2; W>=1450 -> 1; true -> 0 end,
-    Cpu = if W>=1210 -> 176; W>=435 -> 88; true -> 0 end,
-    Ram = if W>=1250 -> 182; W>=850 -> 96; true -> 0 end,
+    %% The phone's primary meter is the battery. CPU remains in the
+    %% activity flyout, and landscape needn't repeat battery next to RAM.
+    Meter = if Phone -> 108; W>=1210 -> 176; W>=435 -> 88; true -> 0 end,
+    Ram = if W>=1250, not Phone -> 182; W>=850 -> 96; true -> 0 end,
     Net = if W>=1110 -> 136; true -> 0 end,
     Brand = if W>=660 -> 76; true -> 36 end,
     Count = if W>=660 -> 64; true -> 48 end,
-    DeviceWidth = erm_panel_devices:width(W),
-    Budget = W-DeviceWidth-Clock-Capacity*?SLOT-Pins*148-Cpu-Ram-Net-Brand-Count-44,
-    #{width=>W,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
+    DeviceWidth = if Phone, W<500 -> 0; true -> erm_panel_devices:width(W) end,
+    Budget = W-DeviceWidth-Clock-Capacity*?SLOT-Pins*148-Meter-Ram-Net-Brand-Count-44,
+    #{width=>W,phone=>Phone,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
       brand_width=>Brand,count_width=>Count,tag_budget=>Budget,
-      cpu_width=>Cpu,ram_width=>Ram,net_width=>Net}.
+      meter_width=>Meter,ram_width=>Ram,net_width=>Net}.
 
 tag_width({_,N}) ->
     case string:length(N) of 1 -> ?MIN_TAG_WIDTH; Size -> 16+min(6,Size)*13 end.
 
-open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
+open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size}=Config,Primary) ->
     Top = case Edge of top -> Y; bottom -> Y+H-Size end,
     Rect = {X,Top,W,Size},
     Window = window("ERM Panel",Rect,Edge),
-    Layout = layout(W),
+    Phone = maps:get(phone,Config,false),
+    Layout = layout(W,Phone),
     Root = row(maps:get(win,Window),"ep_bar"),
     Mark = if W>=660 -> "≡  ERM"; true -> "≡" end,
     control(Root,I,menu,Mark,"ep_brand",maps:get(brand_width,Layout),"ERM applications and session"),
@@ -83,7 +87,11 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
         {hscroll,automatic},{vscroll,never},{class,"ep_view"}]),
     Title = row(Viewport,"ep_titles"),
     Counter = control(Root,I,windows,"","ep_count",maps:get(count_width,Layout),"Open windows"),
-    Cpu = control(Root,I,activity,"","ep_percent",maps:get(cpu_width,Layout),"Processor"),
+    {Class,Hint} = case Phone of
+        true -> {"ep_battery","Battery"};
+        false -> {"ep_percent","Processor"}
+    end,
+    Meter = control(Root,I,activity,"",Class,maps:get(meter_width,Layout),Hint),
     Mem = control(Root,I,activity,"","ep_ram",maps:get(ram_width,Layout),"Memory"),
     Net = control(Root,I,activity,"","ep_net",maps:get(net_width,Layout),"Network"),
     Pins = control(Root,I,clock,"","ep_away",0,"World clock"),
@@ -92,7 +100,7 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size},Primary) ->
     Clock = control(Root,I,clock,"","ep_clock",maps:get(clock_width,Layout),"Local time and world clock"),
     B = maps:merge(Window,Layout#{viewport=>Viewport,strip_width=>0,recent=>[]}),
     update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,counter=>Counter,
-              cpu=>Cpu,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
+              meter=>Meter,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
               device_button=>Device,icons=>[],slots=>[],page=>0},D).
 
 %% Preview targets have fixed widths and no native tooltip obscuring the
@@ -209,6 +217,7 @@ previous_slots(#{tag_state:=Tags}=B) ->
     {Keys,[]};
 previous_slots(_) -> {[],[]}.
 
+tag_mode(#{phone:=true,tag_budget:=B},_) when B<48 -> icon;
 tag_mode(#{width:=W},_) when W<760 -> compact;
 tag_mode(#{tag_budget:=Budget},Tags) ->
     case lists:sum([tag_width(T) || T <- Tags]) > Budget of
@@ -217,6 +226,7 @@ tag_mode(#{tag_budget:=Budget},Tags) ->
     end.
 
 tag_slots(_,[]) -> {[],[]};
+tag_slots(icon,_) -> {[{menu,bin("▾")}],["ep_selected"]};
 tag_slots(full,Tags) -> lists:unzip([{N,tag_class(M)} || {M,N} <- Tags]);
 tag_slots(compact,Tags) ->
     Current = case current_tag(Tags) of
@@ -272,14 +282,30 @@ clocks(#{clock:=C,away:=A,pins:=N,clock_width:=CW}=B,#{time:=T,date:=Date},Pins)
         _ -> remeasure(B#{away_width=>Width})
     end.
 
-metrics(#{width:=W,cpu:=C,memory:=M,net:=N},[Latest|_]=History) ->
+metrics(#{width:=W,phone:=Phone,meter:=C,memory:=M,net:=N},[Latest|_]=History) ->
     #{cpu:=Cpu,memory:=Mem,rx:=Rx,battery:=Bat} = Latest,
-    Graph = if W>=1210 -> ["  ",spark(History)]; true -> [] end,
-    Power = if is_number(Bat), W>=1250 -> ["    BAT ",pct(Bat)]; true -> [] end,
-    if W>=435 -> set(C,[{label,bin(["CPU ",pct(Cpu),Graph])}]);
+    Power = if not Phone, is_number(Bat), W>=1250 -> ["    BAT ",pct(Bat)]; true -> [] end,
+    if Phone -> set(C,battery_options(Bat,maps:get(battery_status,Latest,undefined)));
+       W>=435 ->
+           Graph = if W>=1210 -> ["  ",spark(History)]; true -> [] end,
+           set(C,[{label,bin(["CPU ",pct(Cpu),Graph])}]);
        true -> ok end,
     if W>=850 -> set(M,{label,bin(["RAM ",pct(Mem),Power])}); true -> ok end,
     if W>=1110 -> set(N,[{label,bin(["↓ ",rate(Rx)])}]); true -> ok end.
+
+%% Keep both lines bounded even if a driver supplies an unexpected status.
+battery_options(undefined,_) ->
+    [{label,bin("BAT —")},{accessible_label,<<"Battery unavailable">>}];
+battery_options(Bat,Status) ->
+    State = case Status of
+        <<"Charging">> -> "Charging";
+        <<"Discharging">> -> "On battery";
+        <<"Full">> -> "Full";
+        <<"Not charging">> -> "Not charging";
+        _ -> "Unknown"
+    end,
+    [{label,bin(["BAT ",pct(Bat),"\n",State])},
+     {accessible_label,bin(["Battery ",pct(Bat),", ",State])}].
 
 spark(H) ->
     [case V of
@@ -400,10 +426,10 @@ count_anchor(#{rect:={X,_,W,_},clock_width:=Clock,count_width:=Count}=Bar) ->
     {_,_,StatsStart} = controls(Bar,Right),
     StatsStart-Count div 2.
 
-controls(#{cpu_width:=Cpu,ram_width:=Ram,net_width:=Net}=Bar,Right) ->
+controls(#{meter_width:=Meter,ram_width:=Ram,net_width:=Net}=Bar,Right) ->
     Devices = Right-maps:get(device_width,Bar,0),
     StatsEnd = Devices-maps:get(away_width,Bar,0),
-    {Devices,StatsEnd,StatsEnd-Cpu-Ram-Net}.
+    {Devices,StatsEnd,StatsEnd-Meter-Ram-Net}.
 
 control_at(#{brand_width:=Brand,count_width:=Count}=Bar,X,Right) ->
     {Devices,StatsEnd,StatsStart} = controls(Bar,Right),
@@ -477,6 +503,7 @@ base_css() ->
 .ep .ep_peer button.ep_menu { background-color: {{card_alt}}; font-size: 12px; }
 .ep .ep_peer button.ep_menu:hover { color: {{accent_text}}; background-color: {{hover}}; }
 .ep button.ep_percent { color: {{accent_text}}; }
+.ep button.ep_battery { color: {{accent_text}}; font-size: 14px; margin: 0; }
 .ep button.ep_ram { color: {{secondary}}; }
 .ep button.ep_net { color: {{info}}; }
 .ep button.ep_away { color: {{muted}}; font: 12px monospace; }

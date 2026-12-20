@@ -16,6 +16,7 @@ for script in "$src"/*.sh "$kit"/*.sh "$kit/erm-phone" "$src/node/run-node" "$sr
 pass 'shell syntax'
 bash "$src/test-strip.sh"
 bash "$src/test-autostart.sh"
+bash "$src/test-desktop.sh"
 if [[ -n ${1:-} ]]; then
     (cd "$1" && git apply --check "$src/phone.patch" "$src/bridge/bridge.patch")
     pass 'phone overlay applies to source'
@@ -208,9 +209,15 @@ cp test.run dist/erm-phone-aarch64.run
 echo node > dist/damage-pinephone-node.pkg.tar.zst
 echo readme > dist/PINEPHONE.md
 revision=$(printf 'a%.0s' {1..40})
+reject bash "$src/manifest.sh" dist "$revision" 2.0.1
+echo dm > dist/erm-pinephone-dm.pkg.tar.zst
 bash "$src/manifest.sh" dist "$revision" 2.0.1
 escript "$src/verify_sources.escript" manifest dist "$revision"
 reject escript "$src/verify_sources.escript" manifest dist "$(printf 'b%.0s' {1..40})"
+echo changed >> dist/erm-pinephone-dm.pkg.tar.zst
+reject escript "$src/verify_sources.escript" manifest dist "$revision"
+(cd dist && reject sha256sum --check SHA256SUMS.pinephone)
+echo dm > dist/erm-pinephone-dm.pkg.tar.zst
 echo changed >> dist/erm-phone-aarch64.run
 reject escript "$src/verify_sources.escript" manifest dist "$revision"
 (cd dist && reject sha256sum --check SHA256SUMS.pinephone)

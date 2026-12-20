@@ -2,12 +2,36 @@
 -module(erm_pinephone).
 -behaviour(gen_server).
 
--export([show/0, start_link/0, layout/0, layout/1]).
+-export([show/0, desktop/0, start_link/0, layout/0, layout/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(ACTIONS, [phone_chat, phone_unlock, phone_damage]).
 
 show() ->
+    %% Only the packaged user service opts in. The private installer keeps
+    %% its small dismissible Home window on the user's existing desktop.
+    case os:getenv("ERM_PINEPHONE_DESKTOP") of
+        "1" -> desktop();
+        _ -> home()
+    end.
+
+desktop() ->
+    case {os:getenv("ERM_MANAGED_SESSION"), os:getenv("DISPLAY")} of
+        {"1", [_ | _]} ->
+            case layout() of
+                {ok, [{window, phone_home, Options, _}], Actions} ->
+                    Shortcuts = [{label(A), fun() -> launch(A) end} || A <- Actions],
+                    erm_launcher:desktop(#{window => Options, css => css(), shortcuts => Shortcuts});
+                Error -> Error
+            end;
+        _ -> {error, not_a_user_session}
+    end.
+
+label(phone_chat) -> "ECAI Chat";
+label(phone_unlock) -> "Unlock node";
+label(phone_damage) -> "DamageBDD dashboard".
+
+home() ->
     case whereis(?MODULE) of
         undefined ->
             Spec = #{id => ?MODULE, start => {?MODULE, start_link, []}, restart => temporary},
@@ -152,9 +176,11 @@ css() -> <<
 .erm_phone .ph_brand {font-size:{{12px}};color:{{hero_accent}};letter-spacing:1px;font-weight:700;}
 .erm_phone .ph_title {font-size:{{28px}};color:{{hero_text}};font-weight:800;}
 .erm_phone .ph_section {font-size:{{15px}};font-weight:700;margin-top:7px;color:{{muted}};}
+.erm_phone .ph_desktop {font-size:{{20px}};font-weight:800;color:{{text}};padding:2px 4px;}
 .erm_phone button {background:{{card}};color:{{text}};border:1px solid {{border}};
     border-radius:14px;box-shadow:none;text-shadow:none;font-size:{{17px}};font-weight:600;padding:6px 10px;}
 .erm_phone button label {color:inherit;}
+.erm_phone button.ph_shortcut {background:{{tint}};color:{{accent_text}};border-color:{{accent}};}
 .erm_phone button:hover {background:{{hover}};}
 .erm_phone button.ph_primary {background:{{accent}};border-color:{{accent}};color:{{on_accent}};}
 .erm_phone button.ph_primary:hover {background:{{accent_hover}};}

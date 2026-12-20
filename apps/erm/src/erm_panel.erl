@@ -90,10 +90,12 @@ init([]) ->
                 xi=>erm_panel_x11:buttons()})}.
 
 config(Env) ->
-    Default = case Env("PLATFORM","") of "pinephone" -> 54; "surface" -> 48; _ -> 38 end,
+    Platform = Env("PLATFORM",""),
+    Phone = Platform =:= "pinephone" orelse Env("ERM_LAYOUT_PROFILE","") =:= "pinephone",
+    Default = if Phone -> 54; Platform =:= "surface" -> 48; true -> 38 end,
     Edge = case Env("ERM_PANEL_EDGE","top") of "bottom" -> bottom; _ -> top end,
     Zones = Env("ERM_PANEL_ZONES","Australia/Sydney,Asia/Kolkata,Europe/London,America/New_York"),
-    #{edge=>Edge,height=>number(Env("ERM_PANEL_HEIGHT",""),34,80,Default),
+    #{edge=>Edge,phone=>Phone,height=>number(Env("ERM_PANEL_HEIGHT",""),34,80,Default),
       primary=>number(Env("ERM_PANEL_PRIMARY",""),0,65535,0),
       zones=>lists:sublist(lists:uniq([string:trim(Z) || Z <-
           binary:split(unicode:characters_to_binary(Zones),<<",">>,[global]),Z=/= <<>>]),6)}.
@@ -134,7 +136,7 @@ paint(#{history:=[]}=S) -> S;
 paint(#{bars:=[]}=S) -> S;
 paint(#{painter:=_}=S) -> S#{repaint=>true};
 paint(#{bars:=Bars,history:=History,popup:=P}=S) ->
-    Targets = [maps:with([width,cpu,memory,net],B) || B <- Bars],
+    Targets = [maps:with([width,phone,meter,memory,net],B) || B <- Bars],
     Activity = case P of #{kind:=activity} -> P; _ -> none end,
     Pid = spawn_link(fun() ->
         lists:foreach(fun(B) -> erm_panel_view:metrics(B,History) end,Targets),
@@ -317,6 +319,8 @@ click({jump,Id},#{popup:=#{kind:=windows,window_rows:=Refs}}=S) ->
         false -> S
     end;
 click({spawn,Args},S) -> dispatch(["spawn"|Args],S);
+click(windows,#{config:=#{phone:=true}}=S) ->
+    case focused(S) of none -> S; B -> toggle(windows,B,S) end;
 click(windows,S) -> click({spawn,[erm_panel_flyout:tool("erm-menu"),"launch","windows"]},S);
 click(next_tray,S) -> tray(close(S),maps:get(page,primary(S))+1);
 click({activate,Id},S) ->

@@ -46,8 +46,15 @@ set -- lib/erm-*/ebin
 [[ $# == 1 && -s $1/erm.app && -s $1/erm_pinephone.beam ]] || die 'Missing phone ERM application.'
 ebin=$release/$1
 priv=${ebin%/ebin}/priv
-# Rebuild even when the installer predates the keyboard or dropped DM helpers.
-erlc -I "$erm/src" -o "$ebin" "$erm/src/"{erm_desktop,erm_display,erm_dm*,erm_log,erm_askpass,erm_virtual_keyboard,gtkgs,gtkgs_motion,gtknode4*}.erl
+# The standalone packager may also receive an installer from before the
+# touchscreen desktop. Keep the launcher, panel and login helpers in sync.
+erlc -o "$ebin" "$erm/src/gtknode4_backend.erl"
+erlc -pa "$ebin" -I "$erm/src" -o "$ebin" \
+    "$erm/src/"{erm_desktop,erm_display,erm_dm*,erm_log,erm_askpass,erm_virtual_keyboard,gtkgs,gtkgs_motion,gtknode4,gtknode4_port,gtknode4_sup}.erl \
+    "$erm/src/"{erm_panel*,erm_launcher,erm_gtk_session,erm_theme,erm_appmenu,erm_menu*,erm_window_layout}.erl \
+    "$erm/../../packaging/pinephone/ui/erm_pinephone.erl"
+install -Dm644 "$erm/priv/menu.css" "$priv/menu.css"
+install -Dm644 "$erm/../../packaging/pinephone/ui/pinephone.layout.config" "$priv/layouts/pinephone.layout.config"
 cp -R "$erm/c_src" "$work/c_src"
 make -B -C "$work/c_src" -f Makefile.dm TARGET="$priv/erm_greetd_auth" TTY_TARGET="$priv/erm_tty_owner"
 make -B -C "$work/c_src/gtknode4" SHUMATE_LIBS= SHUMATE_CFLAGS= PRIV_BIN="$priv/bin" all
@@ -60,7 +67,10 @@ erl -boot no_dot_erlang -noshell -eval '
     [Dir,Ebin] = init:get_plain_arguments(),
     lists:foreach(fun(M) ->
         {ok,{M,_}} = beam_lib:chunks(filename:join(Ebin,atom_to_list(M) ++ ".beam"),[exports])
-    end,[erm_pinephone,erm_cli,erm_cli_server,erm_cli_apps,erm_virtual_keyboard,erm_dm_ui]),
+    end,[erm_pinephone,erm_cli,erm_cli_server,erm_cli_apps,erm_virtual_keyboard,erm_dm_ui,
+         erm_launcher,erm_gtk_session,erm_theme,erm_appmenu,erm_menu,erm_menu_exec,
+         erm_menu_model,erm_menu_session,erm_menu_view,erm_menu_x11,erm_panel,erm_panel_sup,
+         erm_panel_view,erm_panel_metrics,erm_panel_x11,erm_panel_x11_wire]),
     {ok,B} = file:read_file(filename:join(Dir,"start_clean.boot")),
     {script,_,Ops} = binary_to_term(B),
     false = lists:member({apply,{c,erlangrc,[]}},Ops),

@@ -18,14 +18,35 @@ themed_tags_test() ->
 
 config_test() ->
     Get = fun(M) -> erm_panel:config(fun(K,D) -> maps:get(K,M,D) end) end,
-    ?assertMatch(#{edge:=top,height:=38,primary:=0,zones:=[_,_,_,_]}, Get(#{})),
+    ?assertMatch(#{edge:=top,height:=38,phone:=false,primary:=0,zones:=[_,_,_,_]}, Get(#{})),
+    ?assertMatch(#{phone:=true,height:=54},Get(#{"ERM_LAYOUT_PROFILE"=>"pinephone"})),
     ?assertMatch(#{edge:=bottom,height:=80,primary:=3,zones:=[]},
                  Get(#{"ERM_PANEL_EDGE"=>"bottom","ERM_PANEL_HEIGHT"=>"80",
                        "ERM_PANEL_PRIMARY"=>"3","ERM_PANEL_ZONES"=>""})),
-    ?assertMatch(#{edge:=top,height:=54,primary:=0,zones:=[<<"America/New_York">>]},
+    ?assertMatch(#{edge:=top,height:=54,phone:=true,primary:=0,zones:=[<<"America/New_York">>]},
                  Get(#{"PLATFORM"=>"pinephone","ERM_PANEL_HEIGHT"=>"400",
                        "ERM_PANEL_EDGE"=>"left","ERM_PANEL_PRIMARY"=>"-1",
                        "ERM_PANEL_ZONES"=>" America/New_York,America/New_York"})).
+
+pinephone_layout_test() ->
+    [begin
+        Layout = ?V:layout(W,true),
+        #{meter_width:=Meter,tag_budget:=Budget,clock_width:=Clock,device_width:=Device,
+          net_width:=Net,ram_width:=Ram} = Layout,
+        ?assert(Meter>=108),
+        ?assert(Budget>=0),
+        Bar = Layout#{rect=>{0,0,W,54},icons=>[]},
+        Start = W-Clock-Device-Net-Ram-Meter,
+        ?assertEqual(windows,?V:hit(Bar,Start-1,20)),
+        ?assertEqual(activity,?V:hit(Bar,Start,20)),
+        ?assertEqual(activity,?V:hit(Bar,Start+Meter-1,20)),
+        ?assertEqual(clock,?V:hit(Bar,W-1,20))
+    end || W <- [360,640,720,1280]],
+    ?assertEqual([["/opt/erm-user/erm-phone","open","home"],
+                  ["/opt/erm-user/erm-phone","open","dashboard"],
+                  ["/opt/erm-user/erm-phone","open","chat"],
+                  ["/opt/erm-user/bin/erm-desktop","menu","apps"]],
+                 [Cmd || {_,{spawn,Cmd},true} <- erm_panel_flyout:phone_apps("/opt/erm-user")]).
 
 geometry_test() ->
     B = #{rect=>{900,20,720,38},monitor=>#{rect=>{900,20,720,900}}},

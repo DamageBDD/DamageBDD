@@ -1,11 +1,12 @@
 # DamageBDD, ECAI and ERM on PinePhone
 
-Target the PinePhone A64 with a 64-bit Arch Linux ARM or Manjaro ARM userland, systemd and an existing Wayland or X11 session. The transfer archive contains two independently installable components. Both include Erlang. System libraries still come from the phone.
+Target the PinePhone A64 with a 64-bit Arch Linux ARM or Manjaro ARM userland and systemd. Both the cached Docker build and the publishing feature include ERM DM in `damage-pinephone-aarch64.tar`. Choose one graphical setup below. All packages include Erlang. System libraries still come from the phone.
 
 | File | Install once for | Contents |
 | --- | --- | --- |
 | `damage-pinephone-node.pkg.tar.zst` | The device | Damage and ECAI in one headless VM, the service account definition, a phone profile and the owner setup tool |
-| `erm-phone-aarch64.run` | Each graphical login | ERM, GTKGS, the phone layouts, a private command socket, a desktop entry and a systemd user unit |
+| `erm-pinephone-dm.pkg.tar.zst` | The device | Touchscreen login via greetd, native GTKGS desktop, battery panel and ERM for all graphical logins |
+| `erm-phone-aarch64.run` | Optional, per login | ERM Home for an existing Wayland or X11 desktop without switching display managers |
 | `pinephone.json`, `SHA256SUMS.pinephone` | Verification | Revision, release and component digests |
 
 The system runs Damage and ECAI together as the dedicated `damage` account. ERM runs under each graphical login and talks to the node over a local socket.
@@ -13,7 +14,8 @@ The system runs Damage and ECAI together as the dedicated `damage` account. ERM 
 | Service | Status command | Previous phone name |
 | --- | --- | --- |
 | System node | `systemctl status damage` | `damage-pinephone-node.service` |
-| Graphical session | `systemctl --user status erm` | `erm-phone.service` |
+| ERM DM session | `systemctl --user status erm-pinephone erm-pinephone-panel` | — |
+| Private installer | `systemctl --user status erm` | `erm-phone.service` |
 
 Both previous names are aliases. Use the short names for enablement. The desktop package's `erm-user.service` is separate from the phone session.
 
@@ -34,6 +36,20 @@ sha256sum -c SHA256SUMS.pinephone
 
 Check the `git_sha` field in `pinephone.json` against `git rev-parse HEAD` on the build host. Deploy the archive printed by the last successful `phone` run. The separate `smoke` command never writes a package. The package launcher calls `damage_phone_setup` through its own bundled ERTS. The user installer includes the GTKGS dashboard. No system Erlang, Python, browser or additional setup file is needed on the phone.
 
+### Install the node and ERM DM
+
+Keep a working SSH or serial recovery login. Check for a direct Phosh, Plasma or auto-login service that owns tty1 outside `display-manager.service`. Resolve any conflict first. The DM package conflicts with the desktop `erm-user` package. Its first install selects ERM for the next graphical boot and saves the previous display manager. Upgrades keep your existing selection.
+
+```sh
+sudo pacman -U ./damage-pinephone-node.pkg.tar.zst ./erm-pinephone-dm.pkg.tar.zst &&
+    sudo erm-dm check &&
+    sudo erm-dm status
+```
+
+If ERM is unselected and you want it at boot, run `sudo erm-dm enable --yes` after preflight succeeds. Confirm `sudo erm-dm status` shows ERM selected before rebooting. Restore the saved manager with `sudo erm-dm restore --yes`. These operations leave the live display running.
+
+To keep the current graphical environment instead, install just `sudo pacman -U ./damage-pinephone-node.pkg.tar.zst` and follow the private installer instructions below.
+
 ### First owner
 
 Run setup from the regular local login that should own the phone. The first user to complete `sudo damage-phone-setup` gets local control of the node wallet. Setup prompts twice for a new wallet password. It runs the bundled Damage wallet code as `damage`, checks that the encrypted keystore can be reopened and adds the generated public `ak_` address to `node_admins`. No external address, network connection or separate wallet initialization is required.
@@ -43,7 +59,6 @@ Run setup from the regular local login that should own the phone. The first user
 The following commands are for a clean device. Install missing GTK4, X11/XCB, OpenSSL, ncurses, zstd and util-linux runtime dependencies through your distribution. The node package declares its core dependencies. For optional post-quantum operations the compatible liboqs shared library must also be installed.
 
 ```sh
-sudo pacman -U ./damage-pinephone-node.pkg.tar.zst
 sudo systemd-sysusers /usr/lib/sysusers.d/damage-pinephone.conf
 /usr/bin/damage-phone-setup --version &&
     sudo /usr/bin/damage-phone-setup &&
@@ -52,13 +67,7 @@ sudo systemd-sysusers /usr/lib/sysusers.d/damage-pinephone.conf
 sudo journalctl -b -u damage.service -n 50 --no-pager
 ```
 
-Wait for the journal to show `Damage and ECAI are ready.` In a terminal in the owner's graphical session, run the installer and client as the owner.
-
-```sh
-bash ./erm-phone-aarch64.run
-~/.local/bin/erm-phone open home
-systemctl --user status erm.service
-```
+Wait for the journal to show `Damage and ECAI are ready.` On an ERM DM installation, reboot after checking the selection above. Sign in with your Linux account. The searchable ERM Desktop and panel start automatically. The panel shows battery percentage and charging state from `/sys/class/power_supply`, or `BAT —` if unavailable. Tap it for system activity. Use the panel's ERM Home action to return to the desktop.
 
 Choose **Unlock node** and enter the wallet password. The temporary setup process exits before the long-running service starts, so the wallet starts locked. Skip `erm-phone init` in this flow. Before funding the wallet, back up `/etc/damage-pinephone/` and `/var/lib/damage-pinephone/`, including the encrypted `keys/damage.key`. Keep the password separately. The bridge never returns a recovery phrase.
 
@@ -68,54 +77,45 @@ For a separate admin address on a **fresh** phone, replace the no-argument setup
 
 If `/etc/damage-pinephone/owner.config` is absent, systemd skips startup. Start the unit after setup. A malformed binding still fails the pre-start check. If the phone already had an owner, restore the original protected file from backup and verify it with `sudo -u damage damage-phone-setup --check`. Never create an empty owner file or initialize another wallet to recover an existing installation.
 
-### Every other login
+### Private installer only
 
-Run these commands as that user, with no sudo. The icon opens the GTKGS home window. The user service follows the graphical login on desktops that activate `graphical-session.target`. On other shells tap the icon to start ERM on demand.
+Skip this section with ERM DM. On an existing desktop, run these commands as each graphical user. The icon opens the GTKGS home window. The user service follows the graphical login on desktops that activate `graphical-session.target`.
 
 ```sh
 bash ./erm-phone-aarch64.run
 ~/.local/bin/erm-phone open home
 ```
 
+### Every other login
+
 Each person opens **DamageBDD dashboard** and signs in with their own Damage email and password. This requires an unlocked node and a working account provider. It opens a **User** view even if the owner has already unlocked the wallet. The user package has no Damage or ECAI server applications. The wallet action is hidden for other logins. The service independently checks the connected peer UID and the saved local account name. The first web signup or ERM launch cannot claim ownership.
 
 ### Native dashboard
 
-- Open the dashboard from Home, the desktop shortcut or `~/.local/bin/erm-phone dashboard`. Open ECAI Chat with `~/.local/bin/erm-phone ecai`. Chat keeps its own authentication and metering.
+- Open the dashboard or ECAI Chat from the desktop. For CLI examples, use `/opt/erm-user/erm-phone` with ERM DM wherever the private installer uses `~/.local/bin/erm-phone`. Chat keeps its own authentication and metering.
 - On a phone with automatic owner setup, choose **Unlock node** and enter the wallet password. A different, explicitly configured administrator address permits wallet unlock only. No one gains admin rights by opening a window or checking wallet status.
 - This read-only screen shows the signed-in address. Tap **Refresh balances** to retrieve DAMAGE, AE and sats. Stale or missing balances show **Unavailable**. Administrators also see local Damage and ECAI status, VM uptime, memory and process count. This screen cannot send funds or change node settings.
 - **Sign out**, closing the dashboard, ending ERM or losing the connection ends the session. Sessions expire after 15 minutes, including while in use. Sign-out leaves the shared node unlocked. The owner can use **Unlock node** again and re-enter the wallet password to sign back in.
-- Upgrade both the system package and each user's ERM installer together. Preserve the wallet and owner configuration. An existing phone does not need to repeat first-owner setup.
+- Upgrade the node and your selected ERM package together. Preserve the wallet and owner configuration. An existing phone does not need to repeat first-owner setup.
 
 ## Operation
 
 - The private service state is in `/var/lib/damage-pinephone`. The package preserves `/etc/damage-pinephone/sys.config` on upgrade. Setup separately creates `/etc/damage-pinephone/owner.config` as root with group damage and mode 0640. Do not add normal logins to the damage group.
 - The bridge uses `/run/damage-erm/bridge.sock`. Local accounts can query their role and submit normal credentials. Wallet status, initialization and unlock require the owner. The client verifies the service UID before sending a password. The authenticated connection accepts only a refresh for its own account. It carries no web token, private key or shared Erlang cookie.
 - Local HTTP services remain on `127.0.0.1:4888` and `127.0.0.1:9003`. Loopback is accessible to all local accounts. Keep application authentication enabled. The phone blocks both HTTP wallet password routes.
-- The ERM VM uses a per-login distribution cookie and local GTK peer. Its HTTP listener, desktop manager, panel startup, automatic terminals, file indexing, speech and media workers are disabled. It uses `ERM_LAYOUT_PROFILE=pinephone`, a scrollable 360 × 640 logical-pixel home with 56-pixel buttons, a separate chat history view and compact sign-in and unlock windows. It leaves display scaling and the existing compositor alone.
+- The ERM VM uses a per-login distribution cookie and local GTK peer. Its HTTP listener, automatic terminals, file indexing, speech and media workers are disabled. ERM DM uses a dedicated panel renderer and the native ERM launcher under the authenticated user. It uses X11, GTK scale 2 and a maximized layout. The private installer uses the existing compositor and keeps the compact Home screen.
 - The phone node disables automatic contract and schedule bootstrap, CLN, relay listeners, the trading supervisor, SMTP listener, SSH listeners, managed Kubo, browser provisioning, cloud setup, bulk indexing, code learning and demos. The service uses two normal schedulers. ECAI keeps local search, conversation history and the chat pool. Settings for supported integrations are in the profile. Some omitted workers require a different release.
 - Chat retains account authentication and metering. Configure the account provider or provision a model, funded account and required chain/contract services for node inference. Local Ollama defaults to `127.0.0.1:11434` and `qwen3:0.6b`. No weights, blockchain, IPFS daemon or credentials are bundled.
 
 ```sh
 systemctl status damage.service
 sudo journalctl -u damage.service -n 80 --no-pager
-systemctl --user status erm.service
-~/.local/bin/erm-phone doctor
-~/.local/bin/erm-phone check
-~/.local/bin/erm-phone logs
+systemctl --user status erm-pinephone.service erm-pinephone-panel.service
+journalctl --user -b -u erm-pinephone -u erm-pinephone-home -u erm-pinephone-panel
+/opt/erm-user/erm-phone doctor
 ```
 
-### Boot login and ERM Home
-
-The phone keeps the operating system's existing display manager. The user service runs after graphical login. Running ERM as the system greeter or enabling automatic OS login would change the account boundary. The desktop `erm-dm` command needs a separate desktop installation with greetd, Xorg, herbstluftwm and working pre-login input. Its helpers are excluded from this release.
-
-```sh
-systemctl get-default
-systemctl status display-manager.service --no-pager
-systemctl list-unit-files 'sddm*' 'greetd*' 'phosh*' 'gdm*' 'lightdm*'
-```
-
-If a working display manager is already selected, use `sudo systemctl set-default graphical.target` for graphical boot. If no manager is selected, identify which login service matches the installed desktop before enabling it. For example, an installed and configured SDDM can be selected with `sudo systemctl enable sddm.service` if no other manager owns the display. Keep a working recovery login before changing the boot screen. If the phone skips sign-in, check that manager's automatic login settings. A direct Phosh session may have its own lock screen.
+### Optional autostart with the private installer
 
 To show ERM Home after login, run the following as the phone user. This writes an XDG autostart entry on desktops that support it. The entry survives upgrades. The key stays locked until the owner enters its password.
 
@@ -146,7 +146,7 @@ sudo -u damage damage-phone-setup --check &&
     sudo systemctl enable --now damage.service
 ```
 
-Run `bash ./erm-phone-aarch64.run` as each graphical user, then `~/.local/bin/erm-phone open home`. The installer migrates the managed unit under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/` and keeps the previous release under `~/.local/opt/erm-phone/previous`. It refuses to overwrite an unrelated unit or mask. Use **Unlock node** for an existing wallet.
+With ERM DM, upgrade the DM package with the node and check the boot selection above. For the private installer only, run `bash ./erm-phone-aarch64.run` as each graphical user, then `~/.local/bin/erm-phone open home`. The installer migrates the managed unit under `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/` and keeps the previous release under `~/.local/opt/erm-phone/previous`. It refuses to overwrite an unrelated unit or mask. Use **Unlock node** for an existing wallet.
 
 ## Build from a complete DamageBDD checkout
 
@@ -163,7 +163,7 @@ PHONE_RELEASE=0.1.0 bash packaging/pinephone/build.sh build
 
 Use the actual release version in place of the example. The builder clones committed HEAD, applies the two phone overlays inside that clone, checks the lockfile and builds `damage_phone_node` and `erm_phone`. It verifies ARM64 ELF files and both boot graphs, tests the owner bridge with disposable wallet fixtures, and boots both real releases headlessly with isolated state and temporary ports. A failure stops assembly. Transfer `_build/pinephone/damage-pinephone-aarch64.tar` to the phone. Move previous output aside before a repeat build or select an empty `PHONE_OUT` for the separate files.
 
-The supplied `features/devops/docker_build_manjaro_arm_aarch64.feature` still checks out `develop`. Make the changes available on that ref before running it. That scenario publishes and mints using the existing release flow. The standard manifest still references the regular system package. The same IPFS directory also contains the phone node, user installer, guide, checksums and `pinephone.json`. To avoid uploading duplicate payloads the single transfer tar stays in the builder. Use the local command above for a transfer tar without publication.
+The supplied `features/devops/docker_build_manjaro_arm_aarch64.feature` checks out `develop`. Make the changes available on that ref before running it. That scenario publishes and mints using the existing release flow. The standard manifest still references the regular system package. The same IPFS directory contains the transfer tar, `phone-tar.sha256`, node, DM, private installer, guide, checksums and `pinephone.json`. The local build produces the archive without publishing it.
 
 ### Check a committed change with the cached ARM image
 
@@ -238,6 +238,11 @@ bash packaging/pinephone/test-cached-runner.sh
 ```
 
 ### Device acceptance
+
+For ERM DM, check touchscreen authentication, the searchable desktop and
+the panel after login. Plug and unplug the charger and check the displayed
+percentage and state against the battery under `/sys/class/power_supply/`.
+Log out, log in again and confirm there is a single panel.
 
 1. Confirm only the system service owns the two loopback listeners. Run `ss -ltnp` with suitable permissions. Check the device journal for startup errors.
 2. As the owner, use the masked GTKGS unlock dialog. Confirm that **Administrator** opens without a browser and the address matches the generated one. Sign out and reopen the dashboard. Check that a wrong password fails while the node remains unlocked. Unlock again and verify that stopping Damage clears the screen. With a different explicit administrator, verify that unlock alone never opens an admin session.

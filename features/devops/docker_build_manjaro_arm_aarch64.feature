@@ -62,8 +62,9 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
     }
     git diff --exit-code HEAD -- .
     test -s packaging/pinephone/setup/damage_phone_setup.erl &&
-    test -s packaging/pinephone/ui/erm_phone_dashboard.erl || {
-        echo "Fetched develop lacks PinePhone OTP setup or the GTKGS dashboard. Push the phone changes before publishing." >&2
+    test -s packaging/pinephone/ui/erm_phone_dashboard.erl &&
+    test -s apps/erm/packaging/desktop/pinephone/build.sh || {
+        echo "Fetched develop lacks PinePhone OTP setup, the GTKGS dashboard or ERM DM. Push the phone changes before publishing." >&2
         exit 1
     }
     sh bin/check-beam-sources.sh
@@ -192,18 +193,24 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
     (cd /opt/workspace && bash packaging/pinephone/system-release.sh record "$GIT_SHA" "$PACKAGE")
     NFT_DIR="$PWD/nft"
     mkdir -p "$NFT_DIR"
-    # Assemble both PinePhone releases at the same commit in a clean checkout.
+    # Assemble the node, session and display manager at the same commit.
     # The canonical Damage package and its single-asset manifest stay intact.
     (
         cd /opt/workspace
         PHONE_COMMIT="$GIT_SHA" PHONE_RELEASE="$RELEASE_VSN" PHONE_OUT="$NFT_DIR" \
             bash packaging/pinephone/build.sh build
         git diff --exit-code HEAD -- rebar.lock
+        install -m 0644 _build/pinephone/damage-pinephone-aarch64.tar "$NFT_DIR/"
         cd "$NFT_DIR"
         test -s damage-pinephone-node.pkg.tar.zst
         test -s erm-phone-aarch64.run
+        test -s erm-pinephone-dm.pkg.tar.zst
         test -s pinephone.json
         sha256sum --check SHA256SUMS.pinephone
+        test -s damage-pinephone-aarch64.tar
+        tar -tf damage-pinephone-aarch64.tar
+        tar -xOf damage-pinephone-aarch64.tar erm-pinephone-dm.pkg.tar.zst | cmp - erm-pinephone-dm.pkg.tar.zst
+        sha256sum damage-pinephone-aarch64.tar > phone-tar.sha256
     )
     install -m 0644 "$PACKAGE" "$NFT_DIR/damage.pkg.tar.zst"
     cp PKGBUILD "$NFT_DIR/PKGBUILD"
@@ -243,8 +250,10 @@ Feature: Publish DamageBDD for Manjaro ARM aarch64
       "package_path": "damage.pkg.tar.zst",
       "artifact_type": "arch_package",
       "pinephone_manifest": "pinephone.json",
+      "pinephone_archive": "damage-pinephone-aarch64.tar",
       "pinephone_node": "damage-pinephone-node.pkg.tar.zst",
       "pinephone_session": "erm-phone-aarch64.run",
+      "pinephone_dm": "erm-pinephone-dm.pkg.tar.zst",
       "package_format": "pkg.tar.zst",
       "architecture": "aarch64",
       "build_system": "docker + rebar3 + makepkg",

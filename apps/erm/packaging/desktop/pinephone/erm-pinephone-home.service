@@ -1,6 +1,8 @@
 [Unit]
-Description=Show ERM Home after successful login
+Description=Launch the native ERM desktop after successful PinePhone login
 PartOf=erm-pinephone.service
+ConditionEnvironment=ERM_MANAGED_SESSION=1
+ConditionEnvironment=DISPLAY
 After=erm-pinephone.service
 
 [Service]

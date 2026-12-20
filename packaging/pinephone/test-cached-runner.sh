@@ -55,6 +55,9 @@ case "$1" in
                 sh -n "$2"
                 grep -Fq 'test -s packaging/pinephone/setup/damage_phone_setup.erl' "$2"
                 grep -Fq 'test -s packaging/pinephone/ui/erm_phone_dashboard.erl' "$2"
+                grep -Fq 'test -s apps/erm/packaging/desktop/pinephone/build.sh' "$2"
+                grep -Fq 'test -s erm-pinephone-dm.pkg.tar.zst' "$2"
+                grep -Fq 'sha256sum damage-pinephone-aarch64.tar > phone-tar.sha256' "$2"
                 echo 'rehearsal' >> "$HOME/actions" ;;
             */) echo "${2##*/}" >> "$HOME/exports"; cp "$HOME/${2##*/}" "$3" ;;
             *) exit 88 ;;
@@ -66,8 +69,13 @@ case "$1" in
 esac
 MOCK
 chmod 700 "$w/bin/docker"
-tar -C "$w" -cf "$w/damage-pinephone-aarch64.tar" bin/docker
-(cd "$w" && sha256sum damage-pinephone-aarch64.tar > phone-tar.sha256)
+archive() {
+    tar -C "$w" -cf "$w/damage-pinephone-aarch64.tar" erm-phone-aarch64.run "$@"
+    (cd "$w" && sha256sum damage-pinephone-aarch64.tar > phone-tar.sha256)
+}
+echo installer > "$w/erm-phone-aarch64.run"
+echo dm > "$w/erm-pinephone-dm.pkg.tar.zst"
+archive erm-pinephone-dm.pkg.tar.zst
 
 attempt() {
     local expected=$1 rc=ok
@@ -89,12 +97,17 @@ reject_early() {
 pending=packaging/pinephone/new-file.erl
 echo 'pending' > "$pending"
 reject_early phone --local-head
-grep -Fq 'Commit your packaging/pinephone changes first' "$w/log"
+grep -Fq 'Commit your PinePhone packaging changes first' "$w/log"
 git add "$pending"
 reject_early release --local-head
 [[ ! -s $w/actions ]]
 git restore --staged "$pending"
 rm "$pending"
+mkdir -p apps/erm/packaging/desktop/pinephone
+echo 'pending' > apps/erm/packaging/desktop/pinephone/build.sh
+reject_early phone --local-head
+grep -Fq 'Commit your PinePhone packaging changes first' "$w/log"
+rm apps/erm/packaging/desktop/pinephone/build.sh
 echo '# modified' >> "$runner"
 reject_early smoke --local-head
 [[ ! -s $w/actions ]]
@@ -118,6 +131,7 @@ attempt ok check --local-head
 [[ $(cat "$w/images") == "$v5" ]]
 grep -Fq 'test -s packaging/pinephone/setup/damage_phone_setup.erl' "$w/payload"
 grep -Fq 'test -s packaging/pinephone/ui/erm_phone_dashboard.erl' "$w/payload"
+grep -Fq 'test -s apps/erm/packaging/desktop/pinephone/build.sh' "$w/payload"
 [[ -z $volume && ! -s $w/exports ]]
 attempt ok phone --local-head
 local_volume=$volume
@@ -159,6 +173,14 @@ START_EXIT=1 attempt failed phone --local-head
 [[ ! -s $w/exports ]]
 STATUS_EXIT=1 attempt failed smoke --local-head
 [[ ! -s $w/exports ]]
+archive
+attempt failed phone --local-head
+grep -Fq 'Expected exactly one erm-pinephone-dm.pkg.tar.zst' "$w/log"
+archive erm-pinephone-dm.pkg.tar.zst erm-pinephone-dm.pkg.tar.zst
+attempt failed release
+grep -Fq 'Expected exactly one erm-pinephone-dm.pkg.tar.zst' "$w/log"
+echo 'ok - reject checksummed archives with a missing or duplicate DM package'
+archive erm-pinephone-dm.pkg.tar.zst
 echo corrupt >> "$w/damage-pinephone-aarch64.tar"
 attempt failed phone --local-head
 grep -q 'FAILED' "$w/log"

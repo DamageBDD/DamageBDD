@@ -18,6 +18,9 @@ p=packaging/pinephone
 mkdir -p "$p"/{bridge,node,ui,session,config,setup} apps/{damage,ecai,erm}/c_src \
     apps/erm/{src,priv/icons,packaging/userspace} apps/damage/{src,priv/templates/ui/dashboard} apps/ecai/src
 cp "$kit"/{build.sh,cache.sh,manifest.sh} "$p/"
+mkdir -p apps/erm/packaging/desktop/pinephone
+cp "$kit/../../apps/erm/packaging/desktop/pinephone/"{build.sh,PKGBUILD,phone.install,*.service} \
+    apps/erm/packaging/desktop/pinephone/
 cp "$kit"/config/sys.config "$p/config/"
 touch rebar.config rebar.lock apps/damage/src/secrets.erl
 touch apps/damage/src/damage.app.src apps/erm/src/erm.app.src apps/ecai/src/ecai.app.src \
@@ -82,10 +85,31 @@ set -eu
 echo 'packaging'
 cd payload
 if [[ ${STALE_PHONE_SETUP:-} == 1 ]]; then echo 'legacy' > usr/bin/damage-phone-setup; fi
-printf 'pkgname = damage-pinephone-node\narch = aarch64\n' > .PKGINFO
+printf 'pkgname = damage-pinephone-node\narch = aarch64\npkgver = %s-1\n' "${PHONE_VERSION//-/.}" > .PKGINFO
 tar -cf "$PKGDEST/damage-pinephone-node-1-aarch64.pkg.tar.zst" .PKGINFO usr opt etc
 SH
 printf 'echo installer > "$2"\n' > "$p/session/package.sh"
+cat > apps/erm/packaging/desktop/build.sh <<'SH'
+set -eu
+[[ $# == 2 && $1 == pinephone && $(cat "$2") == installer ]]
+echo 'packaging ERM DM'
+kit="$(dirname "$0")/pinephone"
+version=${PHONE_VERSION//-/.}
+case ${BAD_DM:-} in
+    missing) exit 0 ;;
+    stale) version=previous ;;
+esac
+printf 'pkgname = erm-pinephone-dm\narch = aarch64\npkgver = %s-1\n' "$version" > .PKGINFO
+cp "$kit/phone.install" .INSTALL
+mkdir -p usr/{bin,lib/systemd/user,lib/erm-greeter/bin,lib/erm-session/bin} etc/greetd opt/erm-user/{bin,lib/erm-1/ebin}
+touch usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone opt/erm-user/bin/{erm-desktop,phone-autostart}
+touch usr/lib/systemd/user/erm-session.target usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session
+touch opt/erm-user/lib/erm-1/ebin/{erm_virtual_keyboard,erm_pinephone,erm_launcher,erm_panel,erm_panel_metrics}.beam
+cp "$kit/"*.service usr/lib/systemd/user/
+if [[ ${BAD_DM:-} == panel ]]; then rm usr/lib/systemd/user/erm-pinephone-panel.service; fi
+if [[ ${BAD_DM:-} == session ]]; then echo old > usr/lib/systemd/user/erm-pinephone.service; fi
+tar -cf "erm-pinephone-dm-$version-1-aarch64.pkg.tar.zst" .PKGINFO .INSTALL usr opt etc
+SH
 chmod +x "$w/bin/"*
 commit_fixture() {
     git add -- "$p" apps rebar.*
@@ -98,6 +122,15 @@ attempt() {
 }
 has() { grep -Fq "$1" "$w/log" || { cat "$w/log" >&2; exit 1; }; }
 lacks() { if grep -Fq "$1" "$w/log"; then cat "$w/log" >&2; exit 1; fi; }
+check_bundle() (
+    cd "$1"
+    mkdir "$w/extracted"
+    tar -xf damage-pinephone-aarch64.tar -C "$w/extracted"
+    cmp erm-pinephone-dm.pkg.tar.zst "$w/extracted/erm-pinephone-dm.pkg.tar.zst"
+    grep -Fq '"dm": {"asset_path": "erm-pinephone-dm.pkg.tar.zst"' "$w/extracted/pinephone.json"
+    (cd "$w/extracted" && sha256sum --quiet --check SHA256SUMS.pinephone)
+    rm -r "$w/extracted"
+)
 commit_fixture base
 before=$(git rev-parse HEAD)
 echo dirty >> "$p/node/damage-phone-setup"
@@ -124,14 +157,28 @@ has 'node v2'; has 'ERM boot smoke passed.'; lacks 'compile '; lacks 'packaging'
 attempt 0 build
 has 'cache hit: deps'; lacks 'fetch dependencies'; has 'compile erm_phone'; has 'packaging'
 grep -Fq "$(git rev-parse HEAD)" _build/pinephone/pinephone.json
+check_bundle _build/pinephone
 echo 'ok - launcher-only retry and accurate commit in a newly assembled package'
 mv _build "$w/first"
 STALE_PHONE_SETUP=1 attempt 1 build
 has 'cache hit: releases'; has 'Stale damage-phone-setup'
 test ! -e _build/pinephone/damage-pinephone-aarch64.tar
 echo 'ok - rejected uncommitted kit and a stale launcher in the final package'
+for fault in missing stale panel session; do
+    BAD_DM=$fault attempt 1 build
+    has 'cache hit: releases'; has 'packaging ERM DM'; lacks 'compile '
+    case $fault in
+        missing) has 'Expected one erm-pinephone-dm package' ;;
+        stale) has 'Wrong package, architecture or release for erm-pinephone-dm' ;;
+        panel) has 'Missing usr/lib/systemd/user/erm-pinephone-panel.service' ;;
+        session) has 'Stale erm-pinephone.service' ;;
+    esac
+    test ! -e _build/pinephone/damage-pinephone-aarch64.tar
+done
 attempt 0 build
-has 'cache hit: releases'; lacks 'compile '; has 'packaging'
+has 'cache hit: releases'; lacks 'compile '; has 'packaging ERM DM'
+check_bundle _build/pinephone
+echo 'ok - missing, stale and incomplete DM fail closed, retry bundles DM from cached ERM'
 mv _build "$w/second"
 echo '% runtime only' >> "$p/config/sys.config"
 commit_fixture config
@@ -242,7 +289,9 @@ test -s "$PHONE_CACHE_DIR/system.tar"
 feature_attempt 0
 has 'cache hit: system from'; has 'cache hit: releases'; lacks 'system Rebar'; lacks 'system makepkg'
 has 'Verified vendor systemd unit'; has 'Node boot smoke passed.'; has 'ERM boot smoke passed.'
-(cd "$w/runner/_build/pkg/arch/damage/nft" && sha256sum -c SHA256SUMS && sha256sum -c SHA256SUMS.pinephone)
+nft="$w/runner/_build/pkg/arch/damage/nft"
+(cd "$nft" && sha256sum -c SHA256SUMS SHA256SUMS.pinephone phone-tar.sha256)
+check_bundle "$nft"
 echo 'ok - the feature reuses the phone build and verified system package in a fresh checkout'
 echo corruption >> "$PHONE_CACHE_DIR/system.tar"
 BAD_COMMIT=1 feature_attempt 1

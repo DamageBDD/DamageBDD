@@ -3,29 +3,18 @@
 Install this optional Arch Linux ARM or Manjaro ARM package to select the
 ERM touchscreen login on tty1 for the next boot. The package uses greetd
 with PAM, rootless Xorg and herbstluftwm. The DM does not run Damage or
-unlock its wallet. A successful system login starts ERM Home under the
-authenticated UID. Damage access still requires the normal ERM unlock or
-sign-in.
+unlock its wallet. A successful system login starts ERM Desktop and the
+battery panel under the authenticated UID. Damage access still requires
+the normal ERM unlock or sign-in.
 
 ## Build and install
 
-Use an AArch64 Arch build environment with base-devel, GTK4, libX11, zstd
-and the full development Erlang installation matching the major OTP version
-of a trusted ERM PinePhone installer. Build as a regular user. Verify the
-installer against a trusted release digest before use. Internal checksums
-only detect corruption. Use the original archive member, never a deployed
-user directory.
-
-```sh
-apps/erm/packaging/desktop/build.sh pinephone "$HOME/erm-phone-aarch64.run"
-```
-
-This reads the installer without executing it. It bundles the phone runtime,
-rebuilds the DM and GTKGS modules plus the native renderer, PAM helper and
-VT broker, and writes an `erm-pinephone-dm-*.pkg.tar.zst` to the current
-directory. No edits to the outer phone build or separate per-user installs
-are required. The desktop `erm-user` system package owns the same paths and
-conflicts with this one.
+The Docker feature and `bash packaging/pinephone/test-cached.sh phone --local-head`
+both include `erm-pinephone-dm.pkg.tar.zst` in `damage-pinephone-aarch64.tar`.
+Verify the archive against a trusted digest before extracting it and check
+`sha256sum -c SHA256SUMS.pinephone` inside the extracted directory.
+The package includes the ERM runtime for all users. Skip the per-user installer.
+The desktop `erm-user` system package owns the same paths and conflicts with it.
 
 Keep a working SSH or serial recovery login. Check for a direct Phosh,
 Plasma or auto-login service outside `display-manager.service` that owns
@@ -34,7 +23,7 @@ systemd's display-manager selection. Install exactly the new artifact on
 the phone.
 
 ```sh
-sudo pacman -U ./erm-pinephone-dm-*.pkg.tar.zst
+sudo pacman -U ./erm-pinephone-dm.pkg.tar.zst
 sudo erm-dm check
 sudo erm-dm status
 ```
@@ -56,11 +45,15 @@ Only reboot after status confirms ERM is selected and preflight passes.
    `erm-pinephone.service` runs as a **user** unit and conflicts with older
    per-user runtime units for this login. It leaves private releases intact.
    The session uses X11 with GTK scale 2 and a single maximized layout.
-   To reopen Home, run `/opt/erm-user/erm-phone open home` from the session.
+   Check the searchable native GTKGS desktop, application list, dashboard and
+   chat shortcuts. The panel shows charge percentage and state, with `BAT —`
+   for a missing reading. Tap it for activity and check the state changes
+   when connecting the charger. Choose ERM Home in the panel to return to
+   the desktop or run `/opt/erm-user/erm-phone open home` from the session.
    Use `Mod4+Shift+Q` with an external keyboard or `herbstclient quit` from
    the session to log out.
 3. Check `sudo journalctl -b -u greetd` and
-   `journalctl --user -b -u erm-pinephone -u erm-pinephone-home` for errors.
+   `journalctl --user -b -u erm-pinephone -u erm-pinephone-home -u erm-pinephone-panel` for errors.
    The automatic file checks cannot verify the real touchscreen, seat or PAM
    exchange. Exercise both logout and a second login on hardware.
 

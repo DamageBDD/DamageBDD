@@ -244,7 +244,7 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
             /opt/erm-user/bin/erm-tty-owner /opt/erm-user/bin/phone-autostart /opt/erm-user/erm-phone; do
             [ -x "$prefix$tool" ] || fail "missing phone launcher $tool"
         done
-        for unit in erm-session.target erm-pinephone.service erm-pinephone-home.service; do
+        for unit in erm-session.target erm-pinephone.service erm-pinephone-home.service erm-pinephone-panel.service; do
             [ -s "$prefix/usr/lib/systemd/user/$unit" ] || fail "missing phone unit $unit"
         done
         for config in /etc/erm/greeter.config /etc/erm/session-host.config /etc/greetd/erm.toml; do
@@ -263,6 +263,9 @@ if [ "$action" = enable ] || [ "$action" = check ]; then
             fi
         done
         [ -s "$1/../ebin/erm_virtual_keyboard.beam" ] || fail 'missing ERM keyboard'
+        for module in erm_pinephone erm_launcher erm_panel erm_panel_metrics; do
+            [ -s "$1/../ebin/$module.beam" ] || fail "missing phone desktop module $module"
+        done
         (cd "$1" && sha256sum --check --quiet --strict "$phone/keyboard.sha256") ||
             fail 'the prompt, GTKGS renderer and keyboard must match the installed release'
         [ -s "$prefix/etc/pam.d/greetd" ] || [ -s "$prefix/usr/lib/pam.d/greetd" ] ||

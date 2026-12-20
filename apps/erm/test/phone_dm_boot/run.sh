@@ -11,7 +11,7 @@ priv=$release/lib/erm-1/priv
 units=$root/usr/lib/systemd/system
 alias_path=$root/etc/systemd/system/display-manager.service
 mkdir -p "$priv/bin" "$priv/../ebin" "$share" "$release/bin" "$units" "$root"/etc/{pam.d,greetd,erm,systemd/system}
-cp "$desktop/erm-desktop" "$release/bin/"
+install -m755 "$desktop/erm-desktop" "$release/bin/"
 cp "$desktop/../greetd/config.toml" "$root/etc/greetd/erm.toml"
 cp "$root/etc/greetd/erm.toml" "$share/greetd.toml"
 cp "$desktop/../sysconfig/greeter.config" "$desktop/pinephone/session-host.config" "$root/etc/erm/"
@@ -36,6 +36,9 @@ done
 ln -s /usr/lib/systemd/system/sddm.service "$alias_path"
 ln -s /usr/lib/systemd/system/multi-user.target "$root/etc/systemd/system/default.target"
 dm() { "$desktop/erm-login-manager" --root "$root" "$@"; }
+for module in erm_pinephone erm_launcher erm_panel erm_panel_metrics; do
+    echo fixture > "$priv/../ebin/$module.beam"
+done
 if dm enable --yes >/dev/null 2>&1; then echo 'Missing keyboard accepted' >&2; exit 1; fi
 [[ $(readlink "$alias_path") == /usr/lib/systemd/system/sddm.service ]]
 echo fixture > "$priv/../ebin/erm_virtual_keyboard.beam"
@@ -45,6 +48,11 @@ echo stale >> "$priv/erm_greetd_auth"
 if dm enable --yes >/dev/null 2>&1; then echo 'Mismatched greeter accepted' >&2; exit 1; fi
 [[ $(readlink "$alias_path") == /usr/lib/systemd/system/sddm.service ]]
 cp "$root/clean-helper" "$priv/erm_greetd_auth"
+panel=$root/usr/lib/systemd/user/erm-pinephone-panel.service
+mv "$panel" "$root/disabled"
+if dm enable --yes >/dev/null 2>&1; then echo 'Missing phone panel accepted' >&2; exit 1; fi
+[[ $(readlink "$alias_path") == /usr/lib/systemd/system/sddm.service ]]
+mv "$root/disabled" "$panel"
 dm check
 dm enable --yes
 dm enable --yes

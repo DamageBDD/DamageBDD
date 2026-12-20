@@ -18,10 +18,10 @@ image=${IMAGE:-damagebdd/manjaro-arm-builder:aarch64-v5}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 if [[ -n $local_head ]]; then
-    changes=$(git status --porcelain=v1 --untracked-files=all -- packaging/pinephone)
+    changes=$(git status --porcelain=v1 --untracked-files=all -- packaging/pinephone apps/erm/packaging/desktop)
     if [[ -n $changes ]]; then
         printf '%s\n' "$changes" >&2
-        die 'Commit your packaging/pinephone changes first. --local-head builds committed HEAD only.'
+        die 'Commit your PinePhone packaging changes first. --local-head builds committed HEAD only.'
     fi
 fi
 inspect_builder() {
@@ -87,7 +87,7 @@ if [[ "$mode" == release ]]; then
     if [[ -n $expected ]]; then printf 'Requiring origin/develop at %s.\n' "$expected"; fi
     feature=features/devops/docker_build_manjaro_arm_aarch64.feature
     # Pin the exact reviewed v5 feature. No later IPFS or mint steps are executed.
-    printf '%s  %s\n' 38e481bdb3e973a249c4526974e29b5dea274545ce00103d3f3a6aec2adfbea6 "$feature" |
+    printf '%s  %s\n' 9ab12059686224eaa5bb7320c5b78111b73859581ecb71bffcca2aba6b8d1f81 "$feature" |
         sha256sum -c - || die 'Expected the cache-enabled v5 feature in this checkout.'
     awk '/^[[:space:]]*"""[[:space:]]*$/ {if (++n==2) exit; next}
          n==1 {sub(/^    /,""); print}
@@ -135,8 +135,9 @@ fi
 git diff --exit-code HEAD -- .
 git log -1 --oneline
 test -s packaging/pinephone/setup/damage_phone_setup.erl &&
-test -s packaging/pinephone/ui/erm_phone_dashboard.erl || {
-    echo 'This revision lacks PinePhone OTP setup or the GTKGS dashboard. Check HEAD and origin/develop.' >&2
+test -s packaging/pinephone/ui/erm_phone_dashboard.erl &&
+test -s apps/erm/packaging/desktop/pinephone/build.sh || {
+    echo 'This revision lacks PinePhone OTP setup, the GTKGS dashboard or ERM DM. Check HEAD and origin/develop.' >&2
     exit 1
 }
 test -s rebar.lock
@@ -156,14 +157,14 @@ case "$MODE" in
         ;;
     phone)
         PHONE_COMMIT="$(git rev-parse HEAD)" PHONE_RELEASE="$VERSION" bash packaging/pinephone/build.sh build
-        (cd _build/pinephone && sha256sum -c SHA256SUMS.pinephone)
+        (cd _build/pinephone && test -s erm-pinephone-dm.pkg.tar.zst && sha256sum -c SHA256SUMS.pinephone)
         ;;
     release)
         # Reject a branch advance during the second fetch inside the feature.
         EXPECTED=$(git rev-parse HEAD)
         export EXPECTED
         /bin/sh /tmp/release.sh
-        (cd _build/pkg/arch/damage/nft && sha256sum -c SHA256SUMS && sha256sum -c SHA256SUMS.pinephone)
+        (cd _build/pkg/arch/damage/nft && sha256sum -c SHA256SUMS SHA256SUMS.pinephone phone-tar.sha256)
         ;;
 esac
 cd _build/pinephone
@@ -185,7 +186,10 @@ docker start -a "$cid" 2>&1 | tee "$out/build.log"
 if [[ "$mode" == phone || "$mode" == release ]]; then
     docker cp "$cid:/tmp/damage-pinephone-aarch64.tar" "$out/"
     docker cp "$cid:/tmp/phone-tar.sha256" "$out/"
-    (cd "$out" && sha256sum -c phone-tar.sha256 && tar -tf damage-pinephone-aarch64.tar)
+    (cd "$out" && sha256sum -c phone-tar.sha256)
+    tar -tf "$out/damage-pinephone-aarch64.tar" |
+        awk '{print} $0 == "erm-pinephone-dm.pkg.tar.zst" {dm++} END {exit (dm != 1)}' ||
+        die 'Expected exactly one erm-pinephone-dm.pkg.tar.zst in the PinePhone archive.'
     printf 'Verified local archive: %s/damage-pinephone-aarch64.tar\n' "$out"
 fi
 echo "Local $mode passed. No feature submission, IPFS upload or mint."

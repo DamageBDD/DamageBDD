@@ -5,7 +5,7 @@
 -import(erm_panel_view,[widget/3, row/2, col/2, label/3, button/5, set/2, bin/1,
                         clip/2, pct/1, rate/1, bytes/1]).
 -ifdef(TEST).
--export([geometry/3, zone_text/3, window_page/3]).
+-export([geometry/3, zone_text/3, window_page/3, phone_apps/1]).
 -endif.
 
 open(Kind,Bar,Pin,S) ->
@@ -29,7 +29,7 @@ open(Kind,Bar,Pin,S) ->
         kdeconnect -> erm_panel_devices:open(Sheet,P,maps:get(kdeconnect,S));
         windows ->
             %% Retain the anchor, not a stale copy of the desktop or tray.
-            Pos = maps:with([rect,anchor],Bar),
+            Pos = maps:with([rect,anchor,phone],Bar),
             Monitor = maps:with([rect],maps:get(monitor,Bar)),
             window_list(Sheet,P#{placement=>Pos#{monitor=>Monitor},edge=>Edge},Content);
         _ ->
@@ -82,13 +82,17 @@ spec(windows,#{monitor:=D}=Bar) ->
     {Tag,Rows} = window_groups(D),
     #{width:=W,height:=H} = Layout = erm_window_layout:plan(panel,available(Bar),Rows),
     {"Windows",{left,W,H},{Tag,Rows,Layout}};
-spec(menu,#{width:=W,index:=I}) ->
+spec(menu,#{width:=W,index:=I}=Bar) ->
     Extra = case W<435 of
         true -> [{"System activity",{open,I,activity},true}];
         false -> []
     end,
-    Devices = [{"KDE Connect",{open,I,kdeconnect},true} || erm_panel_devices:width(W)=:=0],
-    menu("ERM",left,Extra++Devices++apps());
+    Devices = [{"KDE Connect",{open,I,kdeconnect},true} || maps:get(device_width,Bar)=:=0],
+    Apps = case Bar of
+        #{phone:=true} -> phone_apps(os:getenv("ERM_DESKTOP_RELEASE","/opt/erm-user"));
+        _ -> apps()
+    end,
+    menu("ERM",left,Extra++Devices++Apps);
 spec(tags,#{monitor:=#{tags:=Tags,index:=I}}) ->
     menu("Workspaces",left,[{N,{use,I,N},true} || {_,N} <- Tags]);
 spec({sni,Key,Rows},_) ->
@@ -103,6 +107,15 @@ tool(Name) ->
         Priv -> Priv
     end,
     filename:join([Dir,"herbstluftwm","bin",Name]).
+
+%% Use the bundled phone client and the native app picker. The desktop's
+%% optional helpers are not part of the phone package.
+phone_apps(Root) ->
+    Client = filename:join(Root,"erm-phone"),
+    Desktop = filename:join([Root,"bin","erm-desktop"]),
+    [{Title,{spawn,[Client,"open",Page]},true} || {Title,Page} <-
+        [{"ERM Home","home"},{"DAMAGE Dashboard","dashboard"},{"ECAI Chat","chat"}]] ++
+    [{"Applications",{spawn,[Desktop,"menu","apps"]},true}].
 
 apps() ->
     Menus = [{Label,{spawn,[tool("erm-menu"),"launch",Mode]},true} ||
@@ -149,7 +162,10 @@ window_list(Sheet,P,{Tag,Rows,#{per:=Per}=Layout}) ->
         true -> "Search…";
         false -> "Search windows and tabs"
     end,
-    button(Footer,Find,windows,"ep_find","Open the full picker"),
+    case maps:get(placement,P) of
+        #{phone:=true} -> ok;
+        _ -> button(Footer,Find,windows,"ep_find","Open the full picker")
+    end,
     widget(frame,Footer,[{hexpand,true}]),
     Prev = button(Footer,"‹",{turn,-1},"ep_menu","Previous page"),
     Num = label(Footer,"","ep_meta"),

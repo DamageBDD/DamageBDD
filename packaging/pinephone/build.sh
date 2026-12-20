@@ -21,6 +21,7 @@ source_check() {
     for file in apps/damage/src/secrets.erl apps/damage/priv/templates/ui/dashboard/node_unlock_modal.mustache \
         rebar.config rebar.lock apps/damage/src/damage.app.src apps/ecai/src/ecai.app.src apps/erm/src/erm.app.src \
         apps/erm/packaging/userspace/rebar3.sh apps/erm/c_src/gtknode4/Makefile \
+        apps/erm/packaging/desktop/build.sh apps/erm/packaging/desktop/pinephone/{build.sh,PKGBUILD,phone.install,erm-pinephone-panel.service} \
         apps/ecai/c_src/ecai_nif.c apps/erm/c_src/erm_dpms_nif.c apps/damage/c_src/secrets_pqc_oqs_nif.c; do
         [[ -f $file ]] || fail "Incomplete DamageBDD checkout, missing $file"
     done
@@ -74,7 +75,7 @@ tmp=$(mktemp -d "$cache/build.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 
 commit=$(git rev-parse --verify HEAD)
-[[ -z $(git status --porcelain --untracked-files=all -- packaging/pinephone) ]] ||
+[[ -z $(git status --porcelain --untracked-files=all -- packaging/pinephone apps/erm/packaging/desktop) ]] ||
     fail 'Commit the PinePhone kit before building. Only committed sources can be packaged.'
 [[ -z ${PHONE_COMMIT:-} || $PHONE_COMMIT == "$commit" ]] || fail 'The release checkout changed during the build.'
 git clone -q --no-hardlinks -- "$source_dir" "$tmp/tree"
@@ -101,7 +102,9 @@ fi
 export PHONE_VERSION="$version-g${commit:0:12}"
 if [[ $action == build ]]; then
     mkdir -p -- "$out"
-    for name in damage-pinephone-node.pkg.tar.zst erm-phone-aarch64.run pinephone.json SHA256SUMS.pinephone PINEPHONE.md; do
+    artifacts=(damage-pinephone-node.pkg.tar.zst erm-phone-aarch64.run erm-pinephone-dm.pkg.tar.zst
+               pinephone.json SHA256SUMS.pinephone PINEPHONE.md)
+    for name in "${artifacts[@]}"; do
         [[ ! -e "$out/$name" && ! -L "$out/$name" ]] || fail "Move the previous $out/$name before building."
     done
 fi
@@ -279,49 +282,81 @@ fi
 sed "s/@PKGVER@/${PHONE_VERSION//-/.}/" "$kit/node/PKGBUILD" > "$pkg/PKGBUILD"
 dist="$tmp/dist"
 mkdir "$dist"
+verify_package() {
+    local name=$1
+    local -a files=("$name"-*-aarch64.pkg.tar.zst)
+    [[ ${#files[@]} == 1 && -f ${files[0]} && -s ${files[0]} && ! -L ${files[0]} ]] ||
+        fail "Expected one $name package."
+    package=${files[0]}
+    tar -xOf "$package" .PKGINFO > "$tmp/info"
+    grep -Fxq "pkgname = $name" "$tmp/info" &&
+        grep -Fxq 'arch = aarch64' "$tmp/info" &&
+        grep -Fxq "pkgver = ${PHONE_VERSION//-/.}-1" "$tmp/info" ||
+        fail "Wrong package, architecture or release for $name."
+    tar -tf "$package" > "$tmp/entries"
+}
 (
     cd "$pkg"
     umask 022
     PKGDEST="$pkg" makepkg --nodeps --noconfirm
-    files=("$pkg"/damage-pinephone-node-*-aarch64.pkg.tar.zst)
-    [[ ${#files[@]} == 1 && -s ${files[0]} ]] || fail 'Expected one PinePhone package.'
-    tar -xOf "${files[0]}" .PKGINFO > "$tmp/info"
-    grep -Fxq 'pkgname = damage-pinephone-node' "$tmp/info"
-    grep -Fxq 'arch = aarch64' "$tmp/info"
-    tar -tf "${files[0]}" > "$tmp/entries"
+    verify_package damage-pinephone-node
     for path in usr/bin/damage-phone-setup usr/lib/systemd/system/damage.service \
         usr/lib/systemd/system/damage-pinephone-node.service \
         etc/damage-pinephone/sys.config opt/damage-pinephone/run-node; do
         grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in package"
     done
-    tar -xOf "${files[0]}" usr/bin/damage-phone-setup | cmp - "$kit/node/damage-phone-setup" ||
+    tar -xOf "$package" usr/bin/damage-phone-setup | cmp - "$kit/node/damage-phone-setup" ||
         fail 'Stale damage-phone-setup in the final package.'
     for mod in damage_phone_setup damage_phone_dashboard; do
         entry=$(grep -Ex "opt/damage-pinephone/lib/damage-[^/]+/ebin/$mod[.]beam" "$tmp/entries") ||
             fail "Missing $mod in the final package."
-        tar -xOf "${files[0]}" "$entry" | cmp - "$payload/$entry" || fail "Mismatched $mod in the final package."
+        tar -xOf "$package" "$entry" | cmp - "$payload/$entry" || fail "Mismatched $mod in the final package."
     done
     mkdir "$tmp/units"
-    tar -C "$tmp/units" -xf "${files[0]}" usr/lib/systemd/system/{damage,damage-pinephone-node}.service
+    tar -C "$tmp/units" -xf "$package" usr/lib/systemd/system/{damage,damage-pinephone-node}.service
     installed="$tmp/units/usr/lib/systemd/system"
     cmp "$kit/node/damage-pinephone-node.service" "$installed/damage.service"
     [[ $(readlink "$installed/damage-pinephone-node.service") == damage.service ]] ||
         fail 'The old node unit must be an alias of damage.service.'
     if grep -Eq '(^|/)(owner.config|\.erlang.cookie|damage.key)$' "$tmp/entries"; then fail 'Unexpected credentials'; fi
-    install -m 644 "${files[0]}" "$dist/damage-pinephone-node.pkg.tar.zst"
+    install -m 644 "$package" "$dist/damage-pinephone-node.pkg.tar.zst"
 )
 bash "$kit/session/package.sh" "$user" "$dist/erm-phone-aarch64.run"
+# Package only the verified installer from this build, including on a release
+# cache hit. Keep makepkg's working files outside the transfer directory.
+(
+    mkdir "$tmp/dm"
+    cd "$tmp/dm"
+    desktop="$kit/../../apps/erm/packaging/desktop"
+    bash "$desktop/build.sh" pinephone "$dist/erm-phone-aarch64.run"
+    verify_package erm-pinephone-dm
+    for path in .INSTALL usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/erm-phone \
+        usr/lib/erm-greeter/bin/erm_greeter usr/lib/erm-session/bin/erm_session \
+        opt/erm-user/bin/{erm-desktop,phone-autostart} usr/lib/systemd/user/erm-session.target \
+        usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service; do
+        grep -Fxq "$path" "$tmp/entries" || fail "Missing $path in ERM DM package."
+    done
+    for mod in erm_virtual_keyboard erm_pinephone erm_launcher erm_panel erm_panel_metrics; do
+        grep -Eq "^opt/erm-user/lib/erm-[^/]+/ebin/$mod[.]beam$" "$tmp/entries" ||
+            fail "Missing $mod in ERM DM package."
+    done
+    tar -xf "$package" .INSTALL usr/lib/systemd/user/erm-pinephone{,-home,-panel}.service
+    cmp .INSTALL "$desktop/pinephone/phone.install" || fail 'Stale ERM DM install hook.'
+    for unit in erm-pinephone{,-home,-panel}.service; do
+        cmp "usr/lib/systemd/user/$unit" "$desktop/pinephone/$unit" || fail "Stale $unit in ERM DM package."
+    done
+    install -m 644 "$package" "$dist/erm-pinephone-dm.pkg.tar.zst"
+)
 install -m 644 "$kit/README.md" "$dist/PINEPHONE.md"
 bash "$kit/manifest.sh" "$dist" "$commit" "$version"
 escript "$kit/verify_sources.escript" manifest "$dist" "$commit"
-# Keep the one-file transfer archive outside the NFT directory. The installer
-# and native package already contain compressed payloads.
+# The Docker feature publishes this same archive beside the individual files.
 chmod 0644 "$dist"/*
 bundle_dir="$source_dir/_build/pinephone"
 mkdir -p "$bundle_dir"
 bundle="$bundle_dir/damage-pinephone-aarch64.tar"
 tar -C "$dist" --sort=name --owner=0 --group=0 --numeric-owner -cf "$tmp/phone.tar" \
-    damage-pinephone-node.pkg.tar.zst erm-phone-aarch64.run SHA256SUMS.pinephone pinephone.json PINEPHONE.md
+    "${artifacts[@]}"
 install -m 644 "$tmp/phone.tar" "$bundle"
 sha256sum "$bundle"
 for f in "$dist"/*; do install -m 644 "$f" "$out/"; done
