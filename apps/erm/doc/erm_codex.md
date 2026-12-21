@@ -83,6 +83,24 @@ export. Reopening a failed or interrupted turn never retries the prompt.
 If the original Codex rollout has been removed, keep the local record and
 create a fresh export for the next attempt.
 
+## Recover after a Codex logout
+
+If ERM asks you to sign in, leave the work item open or reopen it later.
+In a terminal as the desktop user, select the same `CODEX_HOME` used by ERM
+and run `codex login status`. Run `codex login` with the original ChatGPT
+account and workspace. If Codex reports a revoked or reused refresh token
+and still shows a stale login, run `codex logout` before signing in again.
+This signs out other clients sharing that profile. Never paste tokens or
+credentials into ERM Chat.
+
+Review the conversation before sending again. A request recorded locally
+may have been rejected before Codex accepted the turn. In that case the
+open window keeps your draft. If logout interrupted an accepted turn,
+partial edits are set aside on the next attempt. The previous candidate
+and saved thread remain available. Send a follow-up or choose **Revise**
+explicitly. ERM checks the account again on each send. Signing in or
+reopening the window never sends a message.
+
 ## Read source when the shell fails
 
 New chats register two read-only tools through the experimental Codex App

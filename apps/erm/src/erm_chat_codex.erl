@@ -299,8 +299,11 @@ event(#{<<"type">> := <<"ready">>} = E, S) ->
                         turn := maps:get(<<"turn_id">>, E, undefined)}),
     Recent = lists:nthtail(max(0, length(History) - 96), History),
     S1 = lists:foldl(fun replay/2, S0, Recent),
-    S2 = case {History, Busy, State, gtkgs:read(cd_composer, text)} of
-        {[], false, <<"exported">>, <<>>} ->
+    Login = maps:get(<<"login_required">>, E, false),
+    Prefill = History =:= [] orelse (Login andalso maps:get(<<"thread_id">>, E, null) =:= null
+        andalso not lists:any(fun(Row) -> maps:get(<<"type">>, Row) =:= <<"user">> end, History)),
+    S2 = case {Prefill, Busy, State, gtkgs:read(cd_composer, text)} of
+        {true, false, <<"exported">>, <<>>} ->
             Intent = maps:get(<<"intent">>, E, <<>>),
             set(cd_composer, {text, Intent}),
             S1#{intent := Intent};
@@ -311,25 +314,17 @@ event(#{<<"type">> := <<"ready">>} = E, S) ->
     Recovery = maps:get(<<"recovery">>, E, null),
     Status = case {Busy, Recovery} of
         {true, _} -> <<"Codex is working…"/utf8>>;
+        {false, _} when Login -> maps:get(<<"text">>, lists:last(History));
         {false, Advice} when is_binary(Advice) -> Advice;
         _ -> <<"Ready">>
     end,
     controls(note(Status, S2#{recovery => Recovery}));
 event(#{<<"type">> := <<"user">>, <<"text">> := Text}, S) ->
-    S1 = case {maps:get(cancel, S), maps:get(report, S)} of
-        {undefined, _} -> S;
-        {_, none} -> set(cd_composer, {text, <<>>}), S;
-        {_, {_, Old}} ->
-            set(cd_composer, {text, <<>>}),
-            Saved = case Old =:= maps:get(intent, S) of true -> <<>>; false -> Old end,
-            S#{report := none, restore := Saved}
-    end,
     %% The aggregated diff belongs to one turn. Clear a previous preview
     %% even if this turn ultimately fails or makes no new changes.
     set(cd_diff, {text, <<>>}),
     set(cd_changes, {show, false}),
-    controls(message(user, Text, view(false, S1#{busy := true, intent := undefined,
-                                              unsent_update := false})));
+    controls(message(user, Text, view(false, S#{busy := true})));
 event(#{<<"type">> := <<"steer">>, <<"text">> := Text}, S) ->
     note(<<"Update sent.">>, message(steer, Text, S));
 event(#{<<"type">> := <<"delta">>, <<"text">> := Chunk}, S) ->
@@ -346,7 +341,16 @@ event(#{<<"type">> := <<"diff">>, <<"text">> := Text}, S) ->
     set(cd_changes, {show, Text =/= <<>>}),
     case Text of <<>> -> view(false, S); _ -> S end;
 event(#{<<"type">> := <<"status">>, <<"turn_id">> := Turn, <<"text">> := Text}, S) ->
-    controls(note(Text, S#{turn := Turn}));
+    %% Only clear this window's draft once turn/start was accepted.
+    S1 = case {maps:get(cancel, S), maps:get(report, S)} of
+        {undefined, _} -> S;
+        {_, none} -> set(cd_composer, {text, <<>>}), S;
+        {_, {_, Old}} ->
+            set(cd_composer, {text, <<>>}),
+            Saved = case Old =:= maps:get(intent, S) of true -> <<>>; false -> Old end,
+            S#{report := none, restore := Saved}
+    end,
+    controls(note(Text, S1#{turn := Turn, intent := undefined, unsent_update := false}));
 event(#{<<"type">> := <<"status">>, <<"text">> := Text}, S) -> note(Text, S);
 event(#{<<"type">> := <<"state">>, <<"state">> := State} = E, S) ->
     controls(note(maps:get(<<"text">>, E, State),

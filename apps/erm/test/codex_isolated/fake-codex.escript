@@ -59,7 +59,12 @@ handle(#{<<"method">>:=<<"account/read">>,<<"id">>:=Id},S=#{dir:=Dir,initialized
                     filelib:is_file(filename:join(Dir,"api-auth"))} of
         {true,_} -> null;
         {_,true} -> #{type=><<"apiKey">>};
-        _ -> #{type=><<"chatgpt">>,email=><<"nobody@example.invalid">>,planType=><<"pro">>}
+        _ ->
+            Email = case filelib:is_file(filename:join(Dir,"other-user")) of
+                true -> <<"other@example.invalid">>;
+                false -> <<"nobody@example.invalid">>
+            end,
+            #{type=><<"chatgpt">>,email=>Email,planType=><<"pro">>}
     end,
     reply(Id,#{account=>Account,requiresOpenaiAuth=>true}),S;
 handle(#{<<"method">>:=<<"command/exec">>,<<"id">>:=Id,
@@ -85,6 +90,10 @@ handle(#{<<"method">>:=<<"turn/start">>,<<"id">>:=Id,
          <<"params">>:=#{<<"threadId">>:=T,<<"input">>:=Input}},S=#{thread:=T}) ->
     Text = iolist_to_binary([B || #{<<"text">>:=B} <- Input]),
     case mode(Text) of
+        <<"expired">> ->
+            emit(#{id=>Id,error=>#{code=>-32000,message=><<"private-marker">>,
+                                  data=>#{codexErrorInfo=><<"unauthorized">>}}}),
+            S;
         <<"earlyreject">> ->
             emit(#{id=>Id,error=>#{code=>-32602,message=><<"First turn rejected before rollout">>}}),
             S;
@@ -151,13 +160,13 @@ ask(Id,Tool,Args,S=#{thread:=T,turn:=#{id:=U}}) ->
            params=>#{callId=>uuid(),threadId=>T,turnId=>Turn,tool=>Tool,arguments=>Args}}),S.
 
 mode(Text) ->
-    case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|nochange|browse)">>,[global,{capture,[1],binary}]) of
+    case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|expired|logout|unauthorized|autherror|nochange|browse)">>,[global,{capture,[1],binary}]) of
         {match,Matches} -> hd(lists:last(Matches));
         nomatch -> <<"nochange">>
     end.
 
 turn(Mode,S=#{thread:=T,turn:=#{id:=U}}) ->
-    Changes = lists:member(Mode,[<<"alpha">>,<<"beta">>,<<"wait">>,<<"fail">>,<<"crash">>]),
+    Changes = lists:member(Mode,[<<"alpha">>,<<"beta">>,<<"wait">>,<<"fail">>,<<"crash">>,<<"logout">>]),
     case Changes of
         true ->
             {ok,_} = file:read_file(?FILEPATH),
@@ -169,6 +178,9 @@ turn(Mode,S=#{thread:=T,turn:=#{id:=U}}) ->
     Delta = Ident#{itemId=>ItemId},
     case Mode of
         <<"foreign">> ->
+            Auth = #{codexErrorInfo=><<"unauthorized">>},
+            notify(<<"error">>,Ident#{error=>Auth,willRetry=>true}),
+            notify(<<"error">>,Ident#{turnId=>uuid(),error=>Auth,willRetry=>false}),
             notify(<<"item/agentMessage/delta">>,Delta#{threadId=>uuid(),delta=><<"wrong thread">>}),
             notify(<<"item/agentMessage/delta">>,Delta#{turnId=>uuid(),delta=><<"wrong turn">>});
         _ -> ok
@@ -176,6 +188,16 @@ turn(Mode,S=#{thread:=T,turn:=#{id:=U}}) ->
     notify(<<"item/agentMessage/delta">>,Delta#{delta=><<"Fixture ">>}),
     notify(<<"item/agentMessage/delta">>,Delta#{delta=>Mode}),
     case Mode of
+        <<"autherror">> ->
+            notify(<<"error">>,Ident#{willRetry=>false,error=>#{codexErrorInfo=>
+                #{httpConnectionFailed=>#{httpStatusCode=>401}}}}),S;
+        <<"logout">> ->
+            notify(<<"account/updated">>,#{authMode=>null,planType=>null}),S;
+        <<"unauthorized">> ->
+            Turn = maps:get(turn,S),
+            Error = #{message=><<"Your refresh token has expired private-marker">>},
+            notify(<<"turn/completed">>,Ident#{turn=>Turn#{status:=<<"failed">>,error=>Error}}),
+            maps:remove(turn,S);
         <<"wait">> -> S;
         <<"browse">> -> ask(<<"wrong-turn">>,<<"erm_list_files">>,#{},S);
         <<"approval">> ->

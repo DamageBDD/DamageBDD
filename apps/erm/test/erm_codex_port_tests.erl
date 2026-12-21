@@ -18,6 +18,7 @@ transport_test_() ->
         {"fragmented UTF-8 and coalesced events",fun chunks/2},
         {"out-of-order replies and bidirectional request IDs",fun concurrent/2},
         {"late replies, RPC errors and server notifications",fun errors/2},
+        {"logout wins over a coalesced success reply",fun signed_out/2},
         {"malformed JSON cancels pending requests",fun malformed/2},
         {"frame size is bounded before JSON parsing",fun too_large/2},
         {"unexpected process exit and pending callers",fun exited/2},
@@ -100,6 +101,7 @@ errors(P,_) ->
     after 2000 -> error(no_request) end,
     ?assertEqual({ok,true},req(P,<<"alive">>)).
 
+signed_out(P,_) -> closed(P,<<"logout">>,login_required).
 malformed(P,_) -> closed(P,<<"garbage">>,<<"Invalid Codex JSON-RPC frame">>).
 too_large(P,_) -> closed(P,<<"large">>,<<"Codex JSON-RPC frame exceeds 32 MiB">>).
 exited(P,_) -> closed(P,<<"die">>,<<"Codex App Server exited (status 23)">>).
@@ -158,6 +160,9 @@ loop() ->
             emit(#{<<"id">>=><<"id">>,<<"method">>=><<"unsupported">>,<<"params">>=>Params}),
             #{<<"id">>:=<<"id">>,<<"error">>:=#{<<"code">> := -32601}} = read();
         #{<<"method">>:=<<"alive">>,<<"id">>:=Id} -> reply(Id,true);
+        #{<<"method">>:=<<"logout">>,<<"id">>:=Id} ->
+            raw([json:encode(#{method=><<"account/updated">>,params=>#{authMode=>null}}),"\n",
+                 json:encode(#{id=>Id,result=>true}),"\n"]);
         #{<<"method">>:=<<"garbage">>} -> raw("invalid JSON\n");
         #{<<"method">>:=<<"large">>} ->
             Chunk = binary:copy(<<"x">>,65536),
