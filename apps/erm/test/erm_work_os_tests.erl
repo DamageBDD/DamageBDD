@@ -16,6 +16,23 @@ cancellation_scope_test() ->
         erm_work_os:run("/missing/executable", [], #{interrupt => stdin})
     end)).
 
+progress_scope_test() ->
+    Parent = self(),
+    Ref = make_ref(),
+    Notice = fun(Phase) -> Parent ! {Ref, Phase} end,
+    ?assertEqual(ok, erm_work_os:progress(outside)),
+    ?assertEqual(ok, erm_work_os:with_progress(Notice, fun() ->
+        ok = erm_work_os:progress(waiting),
+        %% A failed observer has no authority over the transaction.
+        ok = erm_work_os:with_progress(fun(_) -> error(observer_gone) end,
+                                      fun() -> erm_work_os:progress(hidden) end),
+        ok = erm_work_os:progress(testing)
+    end)),
+    ?assertEqual(ok, erm_work_os:progress(outside)),
+    receive {Ref, waiting} -> ok after 0 -> error(missing_progress) end,
+    receive {Ref, testing} -> ok after 0 -> error(missing_progress) end,
+    receive {Ref, Unexpected} -> error({unexpected_progress, Unexpected}) after 0 -> ok end.
+
 aborted_log_test() ->
     Log = <<"/tmp/erm-abort-", (erm_work_os:key())/binary, ".log">>,
     try

@@ -3,7 +3,8 @@
 -module(erm_work_os).
 -include_lib("kernel/include/file.hrl").
 -export([key/0, digest/1, require/2, uid/0, state/0, realpath/1, mkdir/1,
-         atomic_write/2, lock/2, lock/3, try_lock/2, alive/1, run/3, with_cancel/2, checkpoint/0]).
+         atomic_write/2, lock/2, lock/3, try_lock/2, alive/1, run/3, with_cancel/2, checkpoint/0,
+         with_progress/2, progress/1]).
 
 %% Cancellation is scoped to the current worker. The caller chooses safe
 %% boundaries so lock release, atomic writes and Git updates can finish.
@@ -15,6 +16,24 @@ with_cancel(Stop, Run) when is_function(Stop, 0), is_function(Run, 0) ->
             undefined -> erase({?MODULE, cancel});
             _ -> put({?MODULE, cancel}, Previous)
         end
+    end.
+
+%% A worker may publish bounded phase notifications without depending on a UI.
+%% Progress is informational only: a dead observer must not stop a Git transaction.
+with_progress(Notify, Run) when is_function(Notify, 1), is_function(Run, 0) ->
+    Previous = put({?MODULE, progress}, Notify),
+    try Run()
+    after
+        case Previous of
+            undefined -> erase({?MODULE, progress});
+            _ -> put({?MODULE, progress}, Previous)
+        end
+    end.
+
+progress(Phase) ->
+    case get({?MODULE, progress}) of
+        undefined -> ok;
+        Notify -> try Notify(Phase), ok catch _:_ -> ok end
     end.
 
 checkpoint() ->

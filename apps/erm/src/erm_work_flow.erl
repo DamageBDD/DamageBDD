@@ -462,11 +462,20 @@ advance(S=#{repo:=Repo},I,Main) ->
     clean(Repo,Path,Branch,Expected),
     %% After this point complete the Git update and ledger receipt together.
     erm_work_os:checkpoint(),
-    State = case Main of true -> <<"integrating">>; false -> <<"accepting">> end,
-    {S1,Pending} = change(S,I,<<"advance">>,#{<<"state">>=>State}),
-    git(Path,["merge","--no-autostash","--no-overwrite-ignore","--ff-only",Target]),
-    clean(Repo,Path,Branch,Target),
-    advanced(S1,Pending,Main).
+    case Main of
+        true -> erm_work_os:progress({merge, applying, Target});
+        false -> ok
+    end,
+    %% A cancellation arriving after the final checkpoint cannot interrupt
+    %% publication or its ledger receipt. The caller still observes the actual
+    %% result, and a process/host crash remains recoverable from the intent.
+    erm_work_os:with_cancel(fun() -> false end, fun() ->
+        State = case Main of true -> <<"integrating">>; false -> <<"accepting">> end,
+        {S1,Pending} = change(S,I,<<"advance">>,#{<<"state">>=>State}),
+        git(Path,["merge","--no-autostash","--no-overwrite-ignore","--ff-only",Target]),
+        clean(Repo,Path,Branch,Target),
+        advanced(S1,Pending,Main)
+    end).
 
 advanced(S,I,true) -> erm_work_store:finish(S,I);
 advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
@@ -475,6 +484,7 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
     require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
     #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
       <<"scope">>:=Scope,<<"title">>:=Title} = I,
+    erm_work_os:progress({merge, preparing, Candidate}),
     clean(Repo,Repo,<<"main">>,Main),
     clean(Repo,Path,Branch,Candidate),
     erm_work_os:checkpoint(),
@@ -491,7 +501,9 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
     erm_work_os:checkpoint(),
     erm_work_store:ref(S,I,<<"integration">>,Commit),
     {S1,I1} = change(S,I,<<"merge_candidate">>,#{<<"onto">>=>Main,<<"integration">>=>Commit}),
+    erm_work_os:progress({merge, testing, Commit}),
     {S2,Verified,Log} = verify(S1,I1,Commit,Profile),
+    erm_work_os:progress({merge, rechecking, Commit}),
     clean(Repo,Path,Branch,Candidate),
     {_,Done} = advance(S2,Verified,true),
     Done#{<<"log">>=>Log}.

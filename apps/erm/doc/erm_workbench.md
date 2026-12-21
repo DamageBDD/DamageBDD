@@ -378,7 +378,20 @@ available actions and any blocker. Hover over a button for details.
 5. Choose **Merge into main**. Check the task, candidate ID and main ID,
    then choose **Confirm merge**. ERM tests the combined commit with EUnit,
    checks both clean checkouts again and fast-forwards local main. Nothing
-   is pushed. **Cancel** leaves both branches unchanged.
+   is pushed. **Cancel** dismisses the confirmation without changing branches.
+
+Combined-commit checks run in a monitored background process, never on the
+GTK Workbench process. The progress strip identifies the work item, actual
+phase, tested commit (once prepared), and elapsed time, independently of
+**Pause updates**. The already-loaded work list remains selectable; paths can
+be copied and the next request drafted. **Refresh** and **Find** are deferred
+until the merge releases its repository lock. The current repository and
+mutating actions remain locked to avoid conflicting writes and stale approval.
+Choose **Cancel merge checks** to stop waiting or abort the sandbox safely.
+After the last clean-check and cancellation checkpoint, publishing the tested
+commit and recording its receipt cannot be cancelled; the UI reports the
+actual result. An unexpected worker exit requires refreshing/recovering the
+ledger before attempting another merge.
 
 The desktop uses the saved repository and stable item ID. If the candidate,
 item or main changes, review the refreshed selection before trying again.
@@ -413,7 +426,7 @@ before accepting it.
 | Control | Effect |
 | --- | --- |
 | **Cancel** | Dismiss an unconfirmed action. |
-| **Abort operation** | Stop the foreground task at the next safe point. A stopped EUnit run returns to review. A stopped merge check leaves the accepted item queued for another merge attempt. |
+| **Abort operation** / **Cancel merge checks** | Stop the active operation at the next safe point. A stopped EUnit run returns to review. A stopped merge check leaves the accepted item queued for another merge attempt. Once publishing begins, wait for the actual Git/ledger result. |
 | **Abort checks** | Cancel the selected queued or running automatic verification. An old result cannot approve a retry. |
 | **Stop** in ERM Chat | Interrupt report preparation or a Codex turn. Text already sent cannot be recalled. |
 | **Stop worker** | Disable new automatic intake and checks for this repository until **Start worker**. Use **Abort checks** to interrupt an active job. |
