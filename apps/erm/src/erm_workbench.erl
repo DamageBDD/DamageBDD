@@ -48,7 +48,7 @@ init([]) ->
               pending => false, view => {make_ref(), status},
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
               selected => undefined, item => undefined, reviewed => undefined,
-              confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>},
+              confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>, pool_strategy => <<"candidate_first">>},
         erlang:send_after(?SCAN_MS, self(), poll_downloads),
         {ok, submit(repos, ["repos"], S)}
     catch _:_ ->
@@ -150,6 +150,11 @@ handle_info({gtkgs, wb_pool_mode, click, _, _}, #{job := idle, confirm := none, 
     Mode=case maps:get(pool_mode,S) of <<"fail_fast">> -> <<"collect_all">>; _ -> <<"fail_fast">> end,
     set(wb_pool_mode,{label,mode_label(Mode)}),
     {noreply,S#{pool_mode:=Mode}};
+handle_info({gtkgs, wb_pool_strategy, click, _, _}, #{job := idle, confirm := none, pool_display := Display} = S)
+        when Display =/= undefined ->
+    Strategy=case maps:get(pool_strategy,S) of <<"candidate_first">> -> <<"merge_first">>; _ -> <<"candidate_first">> end,
+    set(wb_pool_strategy,{label,strategy_label(Strategy)}),
+    {noreply,S#{pool_strategy:=Strategy}};
 handle_info({gtkgs, wb_pool_apply, click, _, _}, #{job := idle, confirm := none} = S) ->
     {noreply, configure_pool(S)};
 handle_info({gtkgs, wb_start_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
@@ -262,7 +267,8 @@ saved(Path, S) ->
 %% redirect a reply based on the selected row, current query or active window.
 bind(Repo, #{target := Repo} = S) -> S;
 bind(Repo, S) ->
-    New = S#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>},
+    New = S#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>, pool_strategy := <<"candidate_first">>},
+    set(wb_pool_strategy,[{label,strategy_label(<<"candidate_first">>)},{enable,false}]),
     set(wb_pool_mode,[{label,mode_label(<<"fail_fast">>)},{enable,false}]),
     set(wb_pool_apply,{enable,false}),
     set(wb_start_worker, {show, false}),
@@ -399,6 +405,7 @@ buttons(#{confirm := Confirmation} = S) ->
     Ready = Normal andalso maps:get(pool_display,S,undefined) =/= undefined,
     set(wb_pool_apply, {enable, Ready}),
     set(wb_pool_mode, {enable, Ready}),
+    set(wb_pool_strategy, {enable, Ready}),
     [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
     [set(Name, {show, not Normal}) || Name <- [wb_question, wb_confirm, wb_cancel]],
     S.
@@ -442,12 +449,14 @@ short(Sha) -> binary:part(Sha, 0, min(12, byte_size(Sha))).
 
 pool_view(#{<<"max_workers">>:=W,<<"schedulers">>:=C}=P,S) ->
     Mode=maps:get(<<"verification_mode">>,P,<<"fail_fast">>),
-    Pair={W,C,Mode},
-    Selected=case maps:get(pool_display,S,undefined) of
-        Pair -> maps:get(pool_mode,S);
+    Strategy=maps:get(<<"verification_strategy">>,P,<<"candidate_first">>),
+    Pair={W,C,Mode,Strategy},
+    {Selected,SelectedStrategy}=case maps:get(pool_display,S,undefined) of
+        Pair -> {maps:get(pool_mode,S),maps:get(pool_strategy,S)};
         _ -> set(wb_pool_workers,{text,integer_to_binary(W)}),
              set(wb_pool_schedulers,{text,integer_to_binary(C)}),
-             set(wb_pool_mode,{label,mode_label(Mode)}), Mode
+             set(wb_pool_mode,{label,mode_label(Mode)}),
+             set(wb_pool_strategy,{label,strategy_label(Strategy)}), {Mode,Strategy}
     end,
     Resource=maps:get(<<"resources">>,P,#{}),
     Mem=maps:get(<<"available_bytes">>,Resource,null),
@@ -458,18 +467,22 @@ pool_view(#{<<"max_workers">>:=W,<<"schedulers">>:=C}=P,S) ->
         [maps:get(<<"active">>,P,0),W,maps:get(<<"allocated_schedulers">>,P,0),
          MemText,TempText,maps:get(<<"admission">>,P,<<"inactive">>)]),
     set(wb_pool_note,{label,unicode:characters_to_binary(Note)}),
-    buttons(S#{pool_display:=Pair,pool_mode:=Selected});
+    buttons(S#{pool_display:=Pair,pool_mode:=Selected,pool_strategy:=SelectedStrategy});
 pool_view(_,S) -> S.
 
 mode_label(<<"fail_fast">>) -> <<"Fail fast">>;
 mode_label(<<"collect_all">>) -> <<"Collect all failures">>.
 
+strategy_label(<<"candidate_first">>) -> <<"Candidate first">>;
+strategy_label(<<"merge_first">>) -> <<"Merge first">>.
+
 configure_pool(#{target:=Repo,pool_display:=Display}=S) when is_binary(Repo), Display =/= undefined ->
     case input(wb_repo)=:=Repo andalso saved(Repo,S) of
         true ->
             W=input(wb_pool_workers), C=input(wb_pool_schedulers), Mode=maps:get(pool_mode,S),
+            Strategy=maps:get(pool_strategy,S),
             perform(pool,Repo,fun() ->
-                erm_work:request(["--repo",Repo,"worker","pool","--workers",W,"--schedulers",C,"--mode",Mode])
+                erm_work:request(["--repo",Repo,"worker","pool","--workers",W,"--schedulers",C,"--mode",Mode,"--strategy",Strategy])
             end,S);
         false -> S
     end;
@@ -488,7 +501,7 @@ worker(_, _, S) -> S.
 
 perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
-        <<"verify">> -> "Running EUnit on the candidate…";
+        <<"verify">> -> "Running EUnit using the configured verification strategy…";
         <<"merge">> -> "Testing the combined commit before updating local main…";
         <<"report">> -> "Preparing an editable report from the local log…";
         <<"abort">> -> "Stopping this verification attempt…";
@@ -831,7 +844,7 @@ line(_) -> <<>>.
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
                                   wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker,
-                                  wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode,
+                                  wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy,
                                   wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) ->
@@ -881,10 +894,14 @@ build(Repo) ->
     widget(label, undefined, Pool, [{label, "Schedulers/job"}]),
     entry(Pool, wb_pool_schedulers, "BEAM schedulers per job (1–32)",
           [{text,"4"},{hexpand,false},{width_chars,4}]),
-    widget(label, undefined, Pool, [{label, "Verification mode"}]),
-    button(Pool, wb_pool_mode, "Fail fast", [{enable,false},{tooltip,
+    Policy = row(PoolBox),
+    widget(label, undefined, Policy, [{label, "Failure handling"}]),
+    button(Policy, wb_pool_mode, "Fail fast", [{enable,false},{tooltip,
         "Click to switch between Fail fast and Collect all failures; then Apply. Applies to new verification attempts."}]),
-    button(Pool, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
+    widget(label, undefined, Policy, [{label, "Verification order"}]),
+    button(Policy, wb_pool_strategy, "Candidate first", [{enable,false},{tooltip,
+        "Merge first checks the reconciled preview directly if main advanced; candidate first checks the original first. Apply saves the selection."}]),
+    button(Policy, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
     label(PoolBox, wb_pool_note, "Loading verifier settings…", "wb_note"),
     label(Root, undefined, "Work items", "wb_section"),
     widget(listbox, wb_rows, Root, [{items, []}, {expand, true}, {min_height, 120}, {accessible_label, "Work items"}]),

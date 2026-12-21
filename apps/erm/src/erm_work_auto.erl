@@ -6,7 +6,7 @@
 -import(erm_work_os,[require/2]).
 
 -if(defined(TEST) orelse defined(ERM_WORKBENCH_UI_ISOLATED)).
--export([once/2,one/4,one_id/5]).
+-export([once/2,one/4,one_id/5,verify_candidate/4]).
 -endif.
 
 with(Repo, Fun) ->
@@ -45,7 +45,7 @@ queue(#{items:=Items}) ->
 
 queue_entry(I) ->
     Keys = [<<"id">>,<<"title">>,<<"state">>,<<"candidate">>,<<"patch">>,
-            <<"verification_order">>,<<"auto_profile">>],
+            <<"verification_order">>,<<"auto_profile">>,<<"verification_strategy">>,<<"verification_mode">>],
     case maps:get(<<"state">>,I) of
         <<"auto_verifying">> -> maps:with([<<"auto_job">>,<<"auto_log">>|Keys],I);
         _ -> maps:with(Keys,I)
@@ -174,7 +174,7 @@ completed(_,_,_) -> [].
 
 result(Id,Fields) ->
     (maps:with([<<"state">>,<<"profile">>,<<"auto_profile">>,<<"candidate">>,<<"patch">>,
-                <<"preview_main">>,<<"preview">>,<<"preview_log">>,<<"auto_error">>],Fields))#{
+                <<"preview_main">>,<<"preview">>,<<"preview_log">>,<<"auto_error">>,<<"verification_strategy">>,<<"verification_mode">>],Fields))#{
         <<"id">>=>Id,<<"log">>=>maps:get(<<"auto_log">>,Fields,null)}.
 
 %% Keep the outcome legible in the GTK label through idle polls. The CLI
@@ -352,40 +352,54 @@ claim(S=#{home:=Home,main:=Main},Profile,Id) ->
                     Key=erm_work_os:key(),
                     Log=filename:join(Home,<<Key/binary,".log">>),
                     Marker=marker(Home,Key),
+                    Policy=erm_work_pool:settings(Home),
                     {_,Job}=erm_work_store:change(S,I,<<"auto_start">>,
                         #{<<"state">>=><<"auto_verifying">>,<<"auto_job">>=>Key,
                           <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"profile">>=>null,
-                          <<"preview">>=>null,<<"preview_main">>=>Main,<<"preview_log">>=>null}),
+                          <<"preview">>=>null,<<"preview_main">>=>Main,<<"preview_log">>=>null,
+                          <<"verification_strategy">>=>maps:get(verification_strategy,Policy),
+                          <<"verification_mode">>=>maps:get(verification_mode,Policy)}),
                     ok=erm_work_os:atomic_write(Marker,<<>>),
                     {Job,Main,Marker}
             end
     end.
 
 run(Repo,Job,Main) ->
-    Mode=erm_work_pool:verification_mode(Repo),
-    erm_work_pool:with_verification_mode(Mode,fun() -> verify_candidate(Repo,Job,Main) end).
+    Mode=maps:get(<<"verification_mode">>,Job),
+    erm_work_pool:with_verification_mode(Mode,fun() ->
+        verify_candidate(Repo,Job,Main,fun erm_work_verify:run/4)
+    end).
 
+%% Only this fixed trusted callback executes tests in production. A private
+%% preview is never installed on the branch or used to advance main.
 verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
-           <<"auto_profile">>:=Profile,<<"scope">>:=Scope,<<"id">>:=Id,
-           <<"path">>:=Path,<<"branch">>:=Branch}=Job, Main) ->
+           <<"auto_profile">>:=Profile,<<"verification_strategy">>:=Strategy,
+           <<"path">>:=Path,<<"branch">>:=Branch}=Job, Main, Run) ->
     erm_work_git:clean(Repo,Path,Branch,Base),
-    require(erm_work_verify:run(Repo,Candidate,Profile,Log),"Candidate verification failed"),
-    case Base =:= Main of
-        true -> {passed,Candidate,null};
-        false ->
-            %% Verify the original branch commit and the combined result. The
-            %% latter is a private preview and is never reused to advance main.
-            erm_work_os:checkpoint(),
-            Preview = erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
-                        <<"ECAI verification preview for ",Id/binary>>),
-            erm_work_os:checkpoint(),
-            erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
-            Second = <<Log/binary,".preview.log">>,
-            try
-                require(erm_work_verify:run(Repo,Preview,Profile,Second),"Merged preview failed"),
-                {passed,Preview,Second}
-            catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Second}
+    case {Base =:= Main, Strategy} of
+        {false, <<"merge_first">>} ->
+            %% This is the only executable target for a drifted merge-first
+            %% attempt. Use the primary log so the live observer can follow it.
+            verify_preview(Repo,Main,Job,Log,Run);
+        {Same, _} ->
+            require(Run(Repo,Candidate,Profile,Log),"Candidate verification failed"),
+            case Same of
+                true -> {passed,Candidate,null};
+                false -> verify_preview(Repo,Main,Job,<<Log/binary,".preview.log">>,Run)
             end
+    end.
+
+verify_preview(Repo,Main,#{<<"candidate">>:=Candidate,<<"scope">>:=Scope,
+        <<"id">>:=Id,<<"auto_profile">>:=Profile}=Job, Log, Run) ->
+    erm_work_os:checkpoint(),
+    Preview = erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
+                <<"ECAI verification preview for ",Id/binary>>),
+    erm_work_os:checkpoint(),
+    erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
+    try
+        require(Run(Repo,Preview,Profile,Log),"Merged preview failed"),
+        {passed,Preview,Log}
+    catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Log}
     end.
 
 finish(S,#{<<"id">>:=Id}=Job,Main,Result) ->
@@ -422,7 +436,9 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
     %% revision actions can reset these on the work item before the next poll.
     Complete = maps:merge(#{<<"preview">>=>null,<<"preview_log">>=>null},Fields),
     Evidence = Complete#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,I),
-        <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"preview_main">>=>Main},
+        <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"preview_main">>=>Main,
+        <<"verification_strategy">>=>maps:get(<<"verification_strategy">>,I,null),
+        <<"verification_mode">>=>maps:get(<<"verification_mode">>,I,null)},
     {_,New} = erm_work_store:change(S,I,Action,Evidence),
     result(Id,New).
 

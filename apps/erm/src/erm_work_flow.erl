@@ -83,7 +83,7 @@ ancestor(Repo,Base,Head) ->
 reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"onto">>,<<"integration">>,
     <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
     <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>,<<"codex_token">>,
-    <<"codex_handoff">>,<<"report_profile">>],null).
+    <<"codex_handoff">>,<<"report_profile">>,<<"verification_strategy">>,<<"verification_mode">>],null).
 
 export(S,I,Repair) ->
     {Updated,Action,Token,Dest,Count,Excluded} = snapshot(S,I,Repair),
@@ -207,11 +207,50 @@ verify_modules(WithStore,Selector,Csv,Run) ->
         end)
     end).
 
-verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,Profile) ->
+%% Manual and automatic verification share the persisted failure policy and
+%% strategy. A manual candidate-first check keeps its historical single-target
+%% semantics; final integration always builds the clean combined commit.
+manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
+        I=#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope,
+            <<"id">>:=Id,<<"path">>:=Path,<<"branch">>:=Branch},Profile) ->
+    Policy=erm_work_pool:settings(Home),
+    Strategy=maps:get(verification_strategy,Policy), Mode=maps:get(verification_mode,Policy),
+    Evidence=#{<<"verification_strategy">>=>Strategy,<<"verification_mode">>=>Mode,
+               <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,<<"auto_log">>=>null},
+    erm_work_pool:with_verification_mode(Mode,fun() ->
+        case Strategy of
+            <<"candidate_first">> -> verify(S,I,Candidate,Profile,Evidence);
+            <<"merge_first">> ->
+                clean(Repo,Path,Branch,Base),
+                erm_work_os:checkpoint(),
+                Target=case Base =:= Main of
+                    true -> Candidate;
+                    false ->
+                        try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
+                                <<"ECAI verification preview for ",Id/binary>>)
+                        catch throw:{work_error,Why}=Error ->
+                            change(S,I,<<"merge_preview_failed">>,Evidence#{<<"state">>=><<"review">>,
+                                <<"profile">>=>null,<<"report_profile">>=>Profile,
+                                <<"preview_main">>=>Main,<<"auto_error">>=>erm_work_info:display(Why,1200)}),
+                            throw(Error)
+                        end
+                end,
+                erm_work_os:checkpoint(),
+                erm_work_store:ref(S,I,<<"preview">>,Target),
+                verify(S,I,Target,Profile,Evidence#{<<"preview">>=>Target,<<"preview_main">>=>Main})
+        end
+    end).
+
+verify(S,I,Commit,Profile) -> verify(S,I,Commit,Profile,#{}).
+verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,Profile,Evidence) ->
     Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
-    Details = #{<<"commit">>=>Commit,<<"profile">>=>Profile,<<"log">>=>Log,<<"previous">>=>Before},
+    Fields=case maps:get(<<"preview">>,Evidence,null) of
+        Commit when Commit =/= map_get(<<"candidate">>,I) -> Evidence#{<<"preview_log">>=>Log,<<"auto_log">>=>Log};
+        _ -> Evidence
+    end,
+    Details = maps:merge(Fields,#{<<"commit">>=>Commit,<<"profile">>=>Profile,<<"log">>=>Log,<<"previous">>=>Before}),
     {S1,Pending} = change(event(S,Id,<<"verification">>,Details),I,<<"start_verify">>,
-                          #{<<"state">>=><<"verifying">>,<<"profile">>=>null,<<"auto_error">>=>null}),
+                          Fields#{<<"state">>=><<"verifying">>,<<"profile">>=>null,<<"auto_error">>=>null}),
     try
         erm_work_os:checkpoint(),
         PassedCheck = case maps:get(<<"integration">>,I,null) of
@@ -219,7 +258,13 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
             _ -> erm_work_verify:run(Repo,Commit,Profile,Log)
         end,
         erm_work_os:checkpoint(),
-        require(PassedCheck,"Verification failed")
+        require(PassedCheck,"Verification failed"),
+        case maps:get(<<"preview_main">>,Evidence,null) of
+            Pinned when is_binary(Pinned) ->
+                require(oid(Repo,<<"refs/heads/main">>) =:= Pinned,
+                        "Main advanced during verification. Retry against current main.");
+            _ -> ok
+        end
     catch
         throw:{work_cancelled,_}=Cancelled ->
             Back = case Before of <<"queued">> -> <<"queued">>; _ -> <<"review">> end,
@@ -414,12 +459,18 @@ action(Cmd,S,I,Opts,Data) ->
             element(2,change(S,I,<<"retry_verification">>,
                 #{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"auto_error">>=>null,
                   <<"auto_log">>=>null,<<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
-                  <<"report_profile">>=>null,<<"verification_order">>=>length(maps:get(events,S))+1}));
+                  <<"report_profile">>=>null,<<"verification_strategy">>=>null,<<"verification_mode">>=>null,
+                  <<"verification_order">>=>length(maps:get(events,S))+1}));
         <<"verify">> ->
-            {_,Passed,Log} = verify(S,I,Candidate,Profile),
+            {_,Passed,Log} = manual_verify(S,I,Profile),
             Passed#{<<"log">>=>Log};
         <<"accept">> ->
             require(maps:get(<<"profile">>,I) =/= null, "Verification is missing"),
+            case {maps:get(<<"verification_strategy">>,I,null),maps:get(<<"preview_main">>,I,null)} of
+                {<<"merge_first">>,Pinned} when is_binary(Pinned) ->
+                    require(Pinned =:= maps:get(main,S),"Main advanced. Retry merge-first verification before accepting.");
+                _ -> ok
+            end,
             element(2,advance(S,I,false));
         <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
         <<"merge">> -> integrate(S,I,Profile);
