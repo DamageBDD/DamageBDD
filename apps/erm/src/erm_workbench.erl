@@ -47,6 +47,7 @@ init([]) ->
         S = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
+              merge_progress => none, deferred_view => none,
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
               selected => undefined, item => undefined, reviewed => undefined,
               confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>, pool_strategy => <<"candidate_first">>},
@@ -95,7 +96,7 @@ handle_info({gtkgs, wb_watch, click, _, _}, #{watching := On} = S) ->
     {noreply, S1};
 handle_info(poll_downloads, S) ->
     erlang:send_after(?SCAN_MS, self(), poll_downloads),
-    {noreply, poll(S)};
+    {noreply, poll(update_merge_progress(S))};
 handle_info({poll_done, Pid, Result}, #{poll := {Pid, Ref, Repo, View}} = S) ->
     demonitor(Ref, [flush]),
     {noreply, polled(Repo, View, Result, S#{poll := idle})};
@@ -103,6 +104,11 @@ handle_info({'DOWN', Ref, process, _, _}, #{poll := {_, Ref, Repo, _}} = S) ->
     {noreply, polled(Repo, undefined, failed, S#{poll := idle})};
 handle_info({gtkgs, wb_rows, select, _, [I | _]}, #{job := idle, rows := Rows} = S)
         when is_integer(I), I >= 0, I < length(Rows) ->
+    {noreply, select(lists:nth(I + 1, Rows), S)};
+%% Browsing the already-loaded items is read-only and does not contend for
+%% the ledger lock held by the merge worker. Never change its pinned item.
+handle_info({gtkgs, wb_rows, select, _, [I | _]}, #{merge_progress := Merge, rows := Rows} = S)
+        when is_map(Merge), is_integer(I), I >= 0, I < length(Rows) ->
     {noreply, select(lists:nth(I + 1, Rows), S)};
 handle_info({gtkgs, wb_copy, click, _, _}, #{path := Path} = S) when is_binary(Path) ->
     case gtkgs:config(wb_window, {clipboard_text, Path}) of
@@ -138,10 +144,19 @@ handle_info({gtkgs, wb_close_view, click, _, _}, S) -> {noreply, close_view(S)};
 handle_info({gtkgs, wb_previous, click, _, _}, S) -> {noreply, page(-1, S)};
 handle_info({gtkgs, wb_next, click, _, _}, S) -> {noreply, page(1, S)};
 handle_info({gtkgs, wb_abort, click, _, _}, #{job := {_,_,_}, cancel := Flag} = S) ->
-    atomics:put(Flag, 1, 1),
-    set(wb_abort, {enable, false}),
-    message("Stopping at the next safe point. Completed steps will be kept…"),
-    {noreply, S};
+    case maps:get(merge_progress, S) of
+        #{phase := Phase} when Phase =:= applying; Phase =:= refreshing -> {noreply, S};
+        #{stopping := true} -> {noreply, S};
+        Merge when is_map(Merge) ->
+            atomics:put(Flag, 1, 1),
+            set(wb_abort, {enable, false}),
+            {noreply, update_merge_progress(S#{merge_progress := Merge#{stopping := true}})};
+        none ->
+            atomics:put(Flag, 1, 1),
+            set(wb_abort, {enable, false}),
+            message("Stopping at the next safe point. Completed steps will be kept…"),
+            {noreply, S}
+    end;
 handle_info({gtkgs, wb_cancel, click, _, _}, #{job := idle} = S) ->
     {noreply, buttons(S#{confirm := none})};
 handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
@@ -167,17 +182,20 @@ handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none} = S) ->
         {_, Action, _, _} -> {noreply, action(Action, false, S)};
         false -> {noreply, S}
     end;
+handle_info({work_progress, Pid, {merge, Phase, Commit}},
+            #{job := {Pid, _, {action, _, <<"merge">>}}, merge_progress := Merge} = S)
+        when is_map(Merge) ->
+    M1 = Merge#{phase := Phase, commit := Commit},
+    set(wb_abort, {enable, not maps:get(stopping, M1) andalso
+                          Phase =/= applying andalso Phase =/= refreshing}),
+    {noreply, update_merge_progress(S#{merge_progress := M1})};
 handle_info({work_done, Pid, Result}, #{job := {Pid, Ref, Kind}} = S) ->
     demonitor(Ref, [flush]),
-    set(wb_abort, {show, false}),
-    controls(true),
-    set(wb_forget, {enable, saved(input(wb_repo), S)}),
-    {noreply, render(Kind, Result, S#{job := idle, cancel := undefined})};
+    {noreply, deferred_view(render(Kind, Result, finish_job(S)))};
 handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}} = S) ->
-    set(wb_abort, {show, false}),
-    controls(true),
-    message("Workbench stopped. Refresh before retrying."),
-    {noreply, clear(S#{job := idle, cancel := undefined, pending := true})};
+    S1 = finish_job(S),
+    message("Operation stopped unexpectedly. Outcome unknown; refresh before retrying."),
+    {noreply, deferred_view(clear(S1#{pending := true}))};
 handle_info(_, S) -> {noreply, S}.
 
 %% A bounded job may finish even if the window closes. Never cancel a
@@ -228,6 +246,21 @@ open_chat(Repo, #{<<"id">> := Id, <<"token">> := Token} = Item, Draft, #{chats :
         end
     end, S#{chats := Live}).
 
+%% A refresh/find requires the repository lock. Defer it instead of waiting
+%% on that lock (or blanking the existing list) during combined-commit checks.
+request(Kind, #{merge_progress := Merge, target := Repo} = S)
+        when is_map(Merge), (Kind =:= status orelse Kind =:= find) ->
+    Query = string:trim(input(wb_query)),
+    View = case {Kind, Query} of
+        {find, <<>>} -> status;
+        {find, _} -> {find, Query};
+        _ -> status
+    end,
+    message(case View of
+        {find, _} -> "Search queued. Current items remain available while merge checks run.";
+        status -> "Refresh queued. Current items remain available while merge checks run."
+    end),
+    S#{deferred_view := {Repo, View}};
 request(_, #{job := Job} = S) when Job =/= idle -> S;
 request(Kind, S) ->
     Repo = input(wb_repo),
@@ -393,18 +426,89 @@ spawn_job(Kind, Fun, S) ->
     Owner = self(),
     Flag = atomics:new(1, []),
     Stopped = fun() -> atomics:get(Flag, 1) =:= 1 end,
+    S1 = case Kind of
+        {action, Repo, <<"merge">>} ->
+            #{<<"id">> := Id, <<"title">> := Title} = maps:get(item, S),
+            %% Leave navigation and drafting available. The writer lock is
+            %% deliberately retained, so same-repository mutations remain
+            %% disabled and refreshes are deferred.
+            [set(N, {enable, true}) || N <- [wb_rows, wb_query, wb_scope, wb_refresh, wb_find]],
+            set(wb_abort, {label, "Cancel merge checks"}),
+            set(wb_merge_progress, {show, true}),
+            Rows = maps:get(rows, S),
+            Labels = [case maps:get(<<"id">>, Row) of
+                Id -> <<(line(Title))/binary, "  ·  Merge in progress"/utf8>>;
+                _ -> row_label(Row)
+            end || Row <- Rows],
+            set(wb_rows, [{items, Labels},
+                          {selected_index, index_of(Id, [maps:get(<<"id">>, R) || R <- Rows], -1)}]),
+            update_merge_progress(S#{merge_progress := #{repo => Repo, id => Id, title => Title,
+                started => erlang:monotonic_time(second), phase => waiting, commit => undefined,
+                stopping => false, last_text => undefined}});
+        _ ->
+            set(wb_abort, {label, "Abort operation"}), S
+    end,
     set(wb_abort, [{show, true}, {enable, true}]),
     {Pid, Ref} = spawn_monitor(fun() ->
         process_flag(sensitive, true),
-        Result = try erm_work_os:with_cancel(Stopped, fun() ->
-            erm_work_os:checkpoint(),
-            case is_function(Fun, 1) of true -> Fun(Stopped); false -> Fun() end
+        Notify = fun(Phase) -> Owner ! {work_progress, self(), Phase} end,
+        Result = try erm_work_os:with_progress(Notify, fun() ->
+            erm_work_os:with_cancel(Stopped, fun() ->
+                erm_work_os:checkpoint(),
+                case is_function(Fun, 1) of true -> Fun(Stopped); false -> Fun() end
+            end)
         end) catch
             throw:{work_cancelled, Why} -> {aborted, Why}
         end,
         Owner ! {work_done, self(), Result}
     end),
-    S#{job := {Pid, Ref, Kind}, cancel := Flag}.
+    S1#{job := {Pid, Ref, Kind}, cancel := Flag}.
+
+%% No filesystem, Git, verifier or lock calls in this heartbeat. Phase
+%% notifications are accepted only from the monitored job, and elapsed time
+%% updates even when automatic download updates are paused.
+update_merge_progress(#{merge_progress := none} = S) -> S;
+update_merge_progress(#{merge_progress := M} = S) ->
+    #{title := Title, started := Started, phase := Phase, commit := Commit,
+      stopping := Stopping, last_text := Last} = M,
+    Elapsed = max(0, erlang:monotonic_time(second) - Started),
+    Label = case {Phase, Stopping} of
+        {applying, _} -> "Publishing tested commit (cannot cancel)";
+        {refreshing, _} -> "Refreshing merge result";
+        {_, true} -> "Cancelling at a safe point";
+        {waiting, _} -> "Waiting for repository/verifier locks";
+        {preparing, _} -> "Preparing combined commit";
+        {testing, _} -> "Running EUnit on combined commit";
+        {rechecking, _} -> "Rechecking branch and main"
+    end,
+    Sha = case Commit of C when is_binary(C) -> [" · ", short(C)]; _ -> [] end,
+    Text = unicode:characters_to_binary([line(Title), " · ", Label, Sha, " · ",
+                                         integer_to_list(Elapsed), "s"]),
+    case Text =:= Last of
+        true -> S;
+        false ->
+            set(wb_merge_progress, [{label, Text}, {tooltip, Text}]),
+            S#{merge_progress := M#{last_text := Text}}
+    end.
+
+finish_job(S) ->
+    set(wb_abort, [{show, false}, {label, "Abort operation"}]),
+    set(wb_merge_progress, {show, false}),
+    controls(true),
+    set(wb_forget, {enable, saved(input(wb_repo), S)}),
+    S#{job := idle, cancel := undefined, merge_progress := none}.
+
+%% Reconcile the original operation first, then honor the most recent explicit
+%% read request. A cancellation may itself start a refresh worker; wait for it.
+deferred_view(#{job := idle, target := Repo, deferred_view := {Repo, View}} = S)
+        when is_binary(Repo) ->
+    {Kind, Args} = case View of
+        {find, Q} -> {find, ["find", Q]};
+        status -> {status, ["status"]}
+    end,
+    submit(Kind, ["--repo", Repo | Args], S#{deferred_view := none, view := {make_ref(), View}});
+deferred_view(#{job := idle} = S) -> S#{deferred_view := none};
+deferred_view(S) -> S.
 
 %% Static widget names and verbs keep patch text, prompts and copied
 %% commands out of the dispatcher. Never reuse a button for a different verb.
@@ -438,9 +542,10 @@ review_key(Item) ->
 
 buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
-    set(wb_start_worker, {enable, Normal}),
-    set(wb_stop_worker, {enable, Normal}),
-    Ready = Normal andalso maps:get(pool_display,S,undefined) =/= undefined,
+    Writable = Normal andalso maps:get(merge_progress, S) =:= none,
+    set(wb_start_worker, {enable, Writable}),
+    set(wb_stop_worker, {enable, Writable}),
+    Ready = Writable andalso maps:get(pool_display,S,undefined) =/= undefined,
     set(wb_pool_apply, {enable, Ready}),
     set(wb_pool_mode, {enable, Ready}),
     set(wb_pool_strategy, {enable, Ready}),
@@ -542,7 +647,7 @@ worker(_, _, S) -> S.
 perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit using the configured verification strategy…";
-        <<"merge">> -> "Testing the combined commit before updating local main…";
+        <<"merge">> -> "Merge running in background. Browse items or draft your next request.";
         <<"report">> -> "Preparing an editable report from the local log…";
         <<"abort">> -> "Stopping this verification attempt…";
         worker -> "Starting the verification worker…";
@@ -565,6 +670,10 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
                 end,
                 %% A late abort may stop the refresh after the write has
                 %% already committed. Never describe that write as aborted.
+                case Action of
+                    <<"merge">> -> erm_work_os:progress({merge, refreshing, undefined});
+                    _ -> ok
+                end,
                 try {refresh, Result, run(["--repo", Repo | Args])}
                 catch throw:{work_cancelled,_} -> {refresh_stopped,Result} end
         end
@@ -908,8 +1017,13 @@ build(Repo) ->
     Header = row(Root),
     widget(label, undefined, Header, [{label, "Workbench"}, {class, "wb_title"}]),
     label(Header, wb_note, "Loading trusted repositories…", "wb_note"),
-    button(Header, wb_abort, "Abort operation", [{show, false},
+    %% Give cancellation and progress their own row; a long title/status
+    %% cannot push the cancel button outside the workbench viewport.
+    Operation = row(Root),
+    button(Operation, wb_abort, "Abort operation", [{show, false},
         {tooltip, "Stop the current operation at a safe point. Completed Git changes are kept."}]),
+    widget(label, wb_merge_progress, Operation, [{label, ""}, {class, "wb_note"},
+        {show, false}, {wrap, true}, {hexpand, true}, {max_width_chars, 112}]),
     label(Root, undefined, "Trusted repositories", "wb_section"),
     widget(listbox, wb_recent, Root, [{items, []}, {min_height, 68}, {show, false},
                                       {accessible_label, "Trusted repositories"}]),

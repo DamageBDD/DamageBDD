@@ -315,7 +315,7 @@ with_verifier(Fun) ->
         "        Pid -> Pid ! {verifying, Commit, Policy}, pause(500)\n"
         "    end.\n"
         "pause(0) -> error(abort_timeout);\n"
-        "pause(N) -> erm_work_os:checkpoint(), timer:sleep(20), pause(N - 1).\n">>, [exclusive]),
+        "pause(N) -> erm_work_os:checkpoint(), receive wb_verifier_continue -> true after 20 -> pause(N - 1) end.\n">>, [exclusive]),
     {ok, erm_work_verify, Beam} = compile:noenv_file(File, [binary, warnings_as_errors]),
     {module, erm_work_verify} = code:load_binary(erm_work_verify, File, Beam),
     try Fun()
@@ -362,6 +362,32 @@ merge(Pid, Repo, Id, Base, Widgets) ->
             Policy = case Button of wb_verify -> reuse; wb_confirm -> clean end,
             Commit = receive {verifying, Sha, Policy} -> Sha after 5000 -> error(verifier_not_started) end,
             ?assertEqual(true, Read(wb_abort, enable)),
+            case Button of
+                wb_confirm ->
+                    wait(fun() -> maps:get(phase, maps:get(merge_progress, State())) =:= testing end),
+                    ?assert(Read(wb_merge_progress, show)),
+                    ?assertNotEqual(nomatch, binary:match(Read(wb_merge_progress, label), <<"Running EUnit">>)),
+                    ?assertNotEqual(nomatch, binary:match(Read(wb_merge_progress, label), binary:part(Commit, 0, 12))),
+                    %% The real ledger lock is held by this slow integration.
+                    %% GTK selection, copying and drafting still respond.
+                    [ ?assert(Read(N, enable)) || N <- [wb_rows, wb_query, wb_refresh, wb_find] ],
+                    [ ?assertNot(Read(N, enable)) || N <- [wb_merge, wb_confirm, wb_new, wb_pool_apply] ],
+                    ?assertEqual(ok, gen_server:call(Pid, show, 1000)),
+                    ?assertEqual(erm_work_git:oid(Repo, <<Commit/binary, "^1">>), Head()),
+                    Job = maps:get(job, State()),
+                    ok = gtkgs:inject(W(wb_rows), selection_changed, #{index => 0}),
+                    Click(wb_copy),
+                    wait(fun() -> Read(wb_window, clipboard_text) =:= Path end),
+                    ok = gtkgs:config(W(wb_query), {text, <<"My next feature">>}),
+                    Click(wb_refresh),
+                    wait(fun() -> maps:get(deferred_view, State()) =:= {Repo, status} end),
+                    ?assertEqual(Job, maps:get(job, State())),
+                    ?assertMatch([_], Read(wb_rows, items)),
+                    %% An injected stale confirmation must not start a second job.
+                    ok = gtkgs:inject(W(wb_confirm), clicked, #{}),
+                    ?assertEqual(Job, maps:get(job, State()));
+                _ -> ok
+            end,
             Click(wb_abort),
             Await(Expected),
             ?assertMatch([#{<<"status_label">> := <<"Verification aborted">>, <<"profile">> := null}],
@@ -412,8 +438,21 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     ?assertEqual(Candidate, erm_work_git:oid(Path, <<"HEAD">>)),
     ?assertEqual(false, Read(wb_confirm, show)),
     Confirm(),
-    Click(wb_confirm),
-    Await(<<"pending_learning">>),
+    true = register(wb_slow_verifier, self()),
+    try
+        Click(wb_confirm),
+        Checked = receive {verifying, Sha, clean} -> Sha after 5000 -> error(verifier_not_started) end,
+        wait(fun() -> maps:get(phase, maps:get(merge_progress, State())) =:= testing end),
+        ?assertEqual(NewMain, Head()),
+        %% The UI remains responsive even when display updates are paused.
+        ?assertEqual(ok, gen_server:call(Pid, show, 1000)),
+        {MergePid, _, _} = maps:get(job, State()),
+        MergePid ! wb_verifier_continue,
+        Await(<<"pending_learning">>),
+        ?assertEqual(Checked, Head())
+    after unregister(wb_slow_verifier) end,
+    ?assertNot(Read(wb_merge_progress, show)),
+    ?assert(Read(wb_rows, enable)),
     Landed = Head(),
     ?assertEqual(<<NewMain/binary, " ", Candidate/binary>>,
                  erm_work_git:git(Repo, ["show", "-s", "--format=%P", Landed])),
