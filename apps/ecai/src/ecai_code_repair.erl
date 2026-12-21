@@ -1,6 +1,7 @@
 -module(ecai_code_repair).
 
 -export([
+    execution_advice/4,
     scan_now/0,
     propose/3,
     propose/4,
@@ -16,6 +17,11 @@
     feedback_repairs/0,
     replay_feedback/0
 ]).
+
+%% Local aggregate counts only. No evidence, outage or timeout means no hint.
+execution_advice(App, Module, Base, Sha) ->
+    ecai_code_experience:advice(#{application => App, module => Module,
+        base_commit => Base, analysis => #{source_sha256 => Sha}}).
 
 scan_now() ->
     ecai_patch_manager:scan_now().

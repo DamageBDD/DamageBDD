@@ -73,7 +73,9 @@
 
 start_link() -> start_link(#{}).
 start_link(Opts) -> gen_server:start_link({local, ?SERVER}, ?MODULE, Opts, []).
-stop() -> gen_server:call(?SERVER, stop).
+%% A stop reply can arrive while the old PID still owns the registered
+%% name. Wait for termination before callers reopen the same DETS store.
+stop() -> gen_server:stop(?SERVER, normal, 5000).
 status() -> gen_server:call(?SERVER, status).
 
 put_analysis(App, Module, Analysis) ->

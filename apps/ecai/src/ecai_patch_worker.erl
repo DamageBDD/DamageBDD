@@ -30,6 +30,7 @@
     prompt_provenance/3,
     patch_prompt/4,
     should_retry_invalid_patch/4,
+    persist_repair/2,
     persist_worker_update/5
 ]).
 -endif.
@@ -1475,6 +1476,9 @@ persist_repair(Repair00, Opts) ->
         end,
     case persist_worker_update(Fingerprint, Version, Existing, Merged2, Opts) of
         ok ->
+            %% Observe only the new payload after durable ownership checks.
+            %% A merged repair may still contain an older attempt's output.
+            _ = ecai_code_experience:record_verification(Repair0),
             _ = ecai_learning_snapshot:write(Opts),
             {ok, Merged2};
         {error, _} = Error ->
@@ -1861,7 +1865,8 @@ compact_patch_context(Context) when is_map(Context) ->
             source_path => maps:get(source_path, Context, undefined),
             base_commit => maps:get(base_commit, Context, undefined),
             analysis => Analysis,
-            related_modules => Related
+            related_modules => Related,
+            execution_advice => ecai_code_experience:advice(Context)
         }
     );
 compact_patch_context(_) ->
