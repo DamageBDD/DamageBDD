@@ -27,7 +27,15 @@ custom_branding_test() ->
         contains(Home, <<"src=\"https://example.org/logo.svg?x=1&amp;y=2\"">>),
         contains(Home, <<"alt=\"A &amp; B &lt;Node&gt; logo\"">>),
         contains(Home, <<"rel=\"icon\" href=\"/branding/favicon.svg\"">>),
-        contains(Home, <<"--node-accent:#123abc;">>),
+        %% The public shell uses either a local CSS variable or the shared
+        %% theme tokens. The browser colour must use the configured value.
+        contains(Home, <<"name=\"theme-color\" content=\"#123abc\"">>),
+        contains(Home, <<"href=\"/api/themes/css?app=nosternity\"">>),
+        case re:run(Home, <<"--node-accent\\s*:\\s*(#[a-fA-F0-9]+)\\s*[;}]">>,
+                     [{capture, [1], binary}]) of
+            {match, [Accent]} -> ?assertEqual(<<"#123abc">>, Accent);
+            nomatch -> contains(Home, <<"var(--theme-accent">>)
+        end,
         contains(Home, <<"&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;">>),
         excludes(Home, <<"<script>alert">>),
         %% An operator's environment update is observed by the next request.
@@ -85,7 +93,8 @@ discovery_matches_branding_test() ->
         ?assertNot(maps:is_key(<<"icon">>, jsx:decode(RelativeBody, [return_maps])))
     end).
 
-contains(Body, Fragment) -> ?assertNotEqual(nomatch, binary:match(Body, Fragment)).
+contains(Body, Fragment) ->
+    ?assertNotEqual(nomatch, binary:match(Body, Fragment), {missing_fragment, Fragment}).
 excludes(Body, Fragment) -> ?assertEqual(nomatch, binary:match(Body, Fragment)).
 
 set_branding() ->

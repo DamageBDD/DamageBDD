@@ -110,15 +110,7 @@ logger_handler_forwards_without_formatting_test() ->
         msg => {string, <<"boom">>},
         meta => #{application => damage}
     },
-    ok = damage_ecai_logger_handler:log(
-        Event,
-        #{config => #{server => self(), max_queue => 10}}
-    ),
-    receive
-        {damage_ecai_logger_event, Event} -> ok
-    after 1000 ->
-        ?assert(false)
-    end.
+    ?assertEqual([{damage_ecai_logger_event, Event}], handler_messages([Event], 10)).
 
 logger_handler_drops_internal_events_test() ->
     Event = #{
@@ -126,12 +118,22 @@ logger_handler_drops_internal_events_test() ->
         msg => {string, <<"health report">>},
         meta => #{application => ecai, damage_ecai_internal => true}
     },
-    ok = damage_ecai_logger_handler:log(
-        Event,
-        #{config => #{server => self(), max_queue => 10}}
-    ),
-    receive
-        {damage_ecai_logger_event, _} -> ?assert(false)
-    after 20 ->
-        ok
+    ?assertEqual([], handler_messages([Event], 10)).
+
+logger_handler_drops_at_queue_limit_test() ->
+    First = #{level => error, msg => {string, <<"first">>}, meta => #{application => damage}},
+    Second = First#{msg => {string, <<"second">>}},
+    ?assertEqual([{damage_ecai_logger_event, First}], handler_messages([First, Second], 1)).
+
+%% The handler counts every queued message, including unrelated EUnit traffic.
+%% Keep events in a fresh mailbox until we inspect it from the sending process.
+handler_messages(Events, MaxQueue) ->
+    Sink = spawn(fun() -> receive stop -> ok end end),
+    try
+        Config = #{config => #{server => Sink, max_queue => MaxQueue}},
+        lists:foreach(fun(Event) -> ok = damage_ecai_logger_handler:log(Event, Config) end, Events),
+        {messages, Messages} = process_info(Sink, messages),
+        Messages
+    after
+        Sink ! stop
     end.

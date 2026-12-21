@@ -40,18 +40,51 @@ transcript_validation_test() ->
     ?assertEqual({error,transcription_unavailable},ecai_voice_notes:decode_transcript(<<"private failure body">>)),
     ?assertEqual({error,transcription_unavailable},ecai_voice_notes:decode_transcript(jsx:encode(#{text=>binary:copy(<<"x">>,16001)}))).
 
-compressed_codecs_test_() -> {timeout,30,fun() ->
-    %% The test runner generates real Opus/WebM, Opus/Ogg and AAC/MP4 fixtures.
-    Dir=os:getenv("VOICE_NOTE_FIXTURES"),?assert(is_list(Dir)),
+compressed_codecs_test_() ->
+    {setup, fun codec_dir/0, fun(Temp) -> ok = file:del_dir_r(Temp) end,
+        fun(Temp) -> {timeout, 30, fun() -> compressed_codecs(Temp) end} end}.
+
+codec_dir() ->
+    Name = "voice-codecs-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12))),
+    Dir = filename:absname(filename:join(os:getenv("TMPDIR", "/tmp"), Name)),
+    ok = file:make_dir(Dir),
+    ok = file:change_mode(Dir, 8#700),
+    Dir.
+
+compressed_codecs(Temp) ->
     {ok,C}=ecai_voice_notes:config(),
+    %% Direct EUnit and ERM's clean environment lack the shell runner's fixtures.
+    Dir = case os:getenv("VOICE_NOTE_FIXTURES") of
+        false -> generate_clips(Temp, maps:get(ffmpeg, C)), Temp;
+        Existing -> Existing
+    end,
     [begin {ok,Audio}=file:read_file(filename:join(Dir,"note."++Ext)),
-        {ok,Wav,Ms}=ecai_voice_notes:normalize(Audio,Type,C#{temp_dir=>Dir}),
+        {ok,Wav,Ms}=ecai_voice_notes:normalize(Audio,Type,C#{temp_dir=>Temp}),
         ?assert(Ms>=900 andalso Ms=<1200),?assertMatch({ok,_},ecai_voice_wav:decode(Wav))
      end || {Ext,Type} <- [{"webm",webm},{"ogg",ogg},{"mp4",mp4}]],
     {ok,Long}=file:read_file(filename:join(Dir,"long.webm")),
-    ?assertEqual({error,audio_too_long},ecai_voice_notes:normalize(Long,webm,C#{max_duration_ms=>1000,temp_dir=>Dir})),
-    ?assertEqual([],filelib:wildcard(filename:join(Dir,"ecai-note-*")))
-end}.
+    ?assertEqual({error,audio_too_long},ecai_voice_notes:normalize(Long,webm,C#{max_duration_ms=>1000,temp_dir=>Temp})),
+    ?assertEqual([],filelib:wildcard(filename:join(Temp,"ecai-note-*"))).
+
+generate_clips(Dir, Ffmpeg) ->
+    Exe = case os:find_executable(Ffmpeg) of
+        false -> error({ffmpeg_required, Ffmpeg});
+        Path -> Path
+    end,
+    Args = ["-nostdin", "-v", "error", "-n", "-f", "lavfi", "-i",
+        "sine=frequency=220:sample_rate=16000:duration=2",
+        "-t", "1", "-c:a", "libopus", "note.webm",
+        "-t", "1", "-c:a", "libopus", "note.ogg",
+        "-t", "1", "-c:a", "aac", "note.mp4",
+        "-c:a", "libopus", "long.webm"],
+    Port = open_port({spawn_executable, Exe}, [exit_status, {cd, Dir}, {args, Args}]),
+    receive
+        {Port, {exit_status, 0}} -> ok;
+        {Port, {exit_status, Status}} -> error({ffmpeg_fixture_failed, Status})
+    after 10000 ->
+        try port_close(Port) catch error:badarg -> ok end,
+        error(ffmpeg_fixture_timeout)
+    end.
 
 multipart_test() ->
     W=wav(),{Type,Body}=ecai_voice_notes:multipart(W,<<"ta">>),

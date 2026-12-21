@@ -14,7 +14,7 @@ paths=()
 for path in "$root"/_build/default/lib/*/ebin; do
     [[ -d "$path" ]] && paths+=( -pa "$path" )
 done
-erlc "${paths[@]}" -o "$work/nosternity/ebin" \
+erlc -DTEST "${paths[@]}" -o "$work/nosternity/ebin" \
     apps/nosternity/src/nosternity_config.erl \
     apps/nosternity/src/nosternity_branding.erl \
     apps/nosternity/src/nosternity_page.erl \

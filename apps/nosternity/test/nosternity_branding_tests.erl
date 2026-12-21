@@ -3,7 +3,7 @@
 
 defaults_test() ->
     with_branding([], fun() ->
-        Vars = nosternity_branding:template_vars(),
+        Vars = nosternity_branding:template_vars(#{}),
         ?assertEqual(<<"Nosternity Search">>, maps:get(name, Vars)),
         ?assertEqual(<<"Nosternity Search">>, maps:get(title, Vars)),
         ?assertEqual(<<"#6750a4">>, maps:get(accent_color, Vars)),
@@ -14,6 +14,19 @@ defaults_test() ->
         ?assertEqual(<<"Nosternity Search">>, nosternity_branding:page_title(<<>>)),
         ?assertEqual(<<"Note | Nosternity Search">>, nosternity_branding:page_title(<<"Note">>)),
         ?assertEqual(maps:with([name, description], Vars), nosternity_branding:relay_info())
+    end).
+
+theme_accent_test() ->
+    with_branding([], fun() ->
+        Brand = #{<<"accent">> => <<"#9dd576">>},
+        Vars = fun() -> nosternity_branding:template_vars(Brand) end,
+        ?assertMatch(#{accent_color := <<"#9dd576">>}, Vars()),
+        ok = application:set_env(nosternity, node_accent_color, "#123abc"),
+        ?assertMatch(#{accent_color := <<"#123abc">>}, Vars()),
+        ok = application:set_env(nosternity, node_accent_color, <<"#123abc;display:none">>),
+        ?assertError({invalid_configuration, node_accent_color}, Vars()),
+        ok = application:unset_env(nosternity, node_accent_color),
+        ?assertMatch(#{accent_color := <<"#9dd576">>}, Vars())
     end).
 
 custom_unicode_and_discovery_test() ->

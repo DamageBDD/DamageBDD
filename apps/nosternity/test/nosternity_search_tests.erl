@@ -15,7 +15,10 @@ search_relay_test_() ->
         ?_test(with_relay(fun deletion_author_and_delay/0)),
         ?_test(with_relay(fun address_deletion_cutoff/0)),
         ?_test(with_relay(fun expiry/0)),
-        ?_test(with_relay(fun ephemeral_live_generation/0)),
+        %% The relay counts every message in its subscriber's mailbox.
+        %% Keep unrelated EUnit traffic out of this live subscription.
+        {spawn, ?_test(with_relay(fun ephemeral_live_generation/0))},
+        {spawn, ?_test(with_relay(fun subscriber_backpressure/0))},
         ?_test(with_relay(fun durability/0)),
         ?_test(with_relay(fun capacity/0)),
         ?_test(with_relay(fun websocket_wire/0)),
@@ -284,6 +287,20 @@ ephemeral_live_generation() ->
     end,
     restart(),
     ?assertEqual([], ids([#{<<"ids">> => [id(E)]}])).
+
+subscriber_backpressure() ->
+    G = make_ref(),
+    {ok, _} = nosternity_relay:subscribe(<<"busy">>, [#{<<"limit">> => 0}], G),
+    %% This process owns the backlog and terminates with the test.
+    Max = nosternity_config:get(subscriber_queue_max),
+    lists:foreach(fun(_) -> self() ! backlog end, lists:seq(1, Max)),
+    publish([event(20001, <<"busy subscriber">>, [], 1, 1700000000)]),
+    receive
+        {nosternity_closed, <<"busy">>, G} -> ok;
+        {nosternity_event, <<"busy">>, G, _} -> error(delivered_to_full_mailbox)
+    after 1000 -> error(subscriber_not_closed)
+    end,
+    ?assertMatch(#{subscriptions := 0}, nosternity_relay:status()).
 
 durability() ->
     E = event(1, <<"persistent searchable note">>, [[<<"t">>, <<"durable">>]], 1, 1700000000),

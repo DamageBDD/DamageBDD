@@ -12,6 +12,9 @@ tracks() ->
        license=>#{url=><<"https://creativecommons.org/licenses/by-nc-sa/3.0/">>}}].
 
 roundtrip_test() -> with_dir(fun(D) ->
+    %% Other EUnit suites can already have loaded the NIF module. The index
+    %% must leave its state unchanged, including in the standalone cold VM.
+    InitialEcai = code:is_loaded(ecai),
     {ok,Info}=ecai_music_index:build(tracks(),D),
     ?assertEqual(2,maps:get(docs,Info)),
     ?assertEqual(<<"ecai-terms/v1">>,maps:get(pipeline,Info)),
@@ -23,7 +26,7 @@ roundtrip_test() -> with_dir(fun(D) ->
         ?assertEqual(hd(tracks()),T),
         {ok,[],_}=ecai_music_index:search(C,<<"forest trance">>,10),
         {ok,[_],_}=ecai_music_index:search(C,<<"night walk">>,10),
-        ?assertEqual(false,code:is_loaded(ecai))
+        ?assertEqual(InitialEcai,code:is_loaded(ecai))
     after ok=ecai_music_index:close(C) end,
     %% Closing and reopening must preserve integrity and retrieval.
     {ok,C2}=ecai_music_index:load(D),

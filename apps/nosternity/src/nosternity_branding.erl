@@ -2,9 +2,14 @@
 %% Templates must use ordinary escaped Mustache variables for these strings.
 -module(nosternity_branding).
 -export([template_vars/0, page_title/1, relay_info/0]).
+-ifdef(TEST).
+-export([template_vars/1]).
+-endif.
 
 template_vars() ->
-    Brand = theme_branding(),
+    template_vars(theme_branding()).
+
+template_vars(Brand) ->
     Logo = brand_value(Brand, <<"logo">>, nosternity_config:get(node_logo_url)),
     Favicon = brand_value(Brand, <<"favicon">>, nosternity_config:get(node_favicon_url)),
     #{
@@ -13,10 +18,18 @@ template_vars() ->
         description => brand_value(Brand, <<"tagline">>, nosternity_config:get(node_description)),
         logo_url => Logo,
         favicon_url => Favicon,
-        accent_color => brand_value(Brand, <<"accent">>, nosternity_config:get(node_accent_color)),
+        accent_color => node_accent(Brand),
         has_logo => Logo =/= <<>>,
         has_favicon => Favicon =/= <<>>
     }.
+
+%% Even an empty Damage catalogue supplies a built-in accent. An explicit
+%% operator setting must still be validated and observed on the next request.
+node_accent(Brand) ->
+    case application:get_env(nosternity, node_accent_color) of
+        {ok, _} -> nosternity_config:get(node_accent_color);
+        undefined -> brand_value(Brand, <<"accent">>, nosternity_config:get(node_accent_color))
+    end.
 
 page_title(<<>>) ->
     maps:get(title, template_vars());

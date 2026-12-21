@@ -7,7 +7,7 @@ cd "$root"
 work="$(mktemp -d "${TMPDIR:-/tmp}/storage-tests.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/ebin"
-erlc -Werror -I apps/damage/include -o "$work/ebin" \
+erlc -DTEST -Werror -I apps/damage/include -o "$work/ebin" \
     apps/damage/src/damage_config.erl \
     apps/nosternity/src/nosternity_config.erl \
     apps/nosternity/src/nosternity_branding.erl \
