@@ -30,6 +30,10 @@ automation_test_() ->
         {"independent repo queues, deduplicated linked trees", fun multiple/1},
         {"supervised scanner restarts independently of its job", fun supervised/1},
         {"hard exit in a live VM releases its verifier lease", fun killed_owner/1},
+        {"parallel item leases isolate live attempts, crashes and manual verification",fun pool_parallel/1},
+        {"supervised pool admits two distinct jobs and drains",fun pool_supervised/1},
+        {"fail-fast mode persists and preserves other pool settings",fun verification_mode/1},
+        {"failed attempt releases its lease while another verifier continues",fun pool_failure_isolated/1},
         {"forgetting a checkout revokes automatic intake", fun forgotten/1}
     ]].
 
@@ -660,3 +664,125 @@ killed_owner(Repo) ->
     receive locked -> ok after 2000 -> error(missing_lock) end,
     exit(Pid,kill),
     ?assertEqual(recovered,erm_work_os:lock(Lock,fun() -> recovered end)).
+
+pool_parallel(Repo) ->
+    A=enqueue(Repo,<<"parallel A">>), B=enqueue(Repo,<<"parallel B">>),
+    Parent=self(), IA=id(A), IB=id(B),
+    Start=fun(Id) ->
+        spawn_monitor(fun() ->
+            erm_work_auto:one_id(Repo,<<"check">>,fixture,Id,fun(_,Job,_) ->
+                Parent ! {pool_claimed,self(),Job},
+                receive finish -> {passed,maps:get(<<"candidate">>,Job),null} after 10000 -> error(timeout) end
+            end)
+        end)
+    end,
+    {PA,RA}=Start(IA), {PB,RB}=Start(IB),
+    try
+        receive {pool_claimed,PA,#{<<"id">>:=IA}} -> ok after 5000 -> error(no_a) end,
+        receive {pool_claimed,PB,#{<<"id">>:=IB}} -> ok after 5000 -> error(no_b) end,
+        ?assertEqual(<<"auto_verifying">>,state(Repo,A)),
+        ?assertEqual(<<"auto_verifying">>,state(Repo,B)),
+        ?assertEqual(idle,erm_work_auto:one_id(Repo,<<"check">>,fixture,IA,
+                          fun(_,_,_)->error(duplicate_claim) end)),
+        ?assertMatch({error,_},request(Repo,["recover",IA])),
+        ?assertThrow({work_error,_},erm_work_auto:with_verifier(
+            fun(F)->erm_work_store:with(Repo,true,F) end,fun()->error(manual_overlap) end)),
+        exit(PA,kill),
+        receive {'DOWN',RA,process,PA,killed}->ok after 2000->error(no_down) end,
+        until_ready(fun()->case erm_work_auto:one_id(Repo,<<"check">>,fixture,IA) of
+            idle->false; _->true end end),
+        ?assertEqual(<<"checked">>,state(Repo,A)),
+        ?assertEqual(<<"auto_verifying">>,state(Repo,B)),
+        PB ! finish,
+        receive {'DOWN',RB,process,PB,normal}->ok after 5000->error(no_finish) end,
+        ?assertEqual(<<"checked">>,state(Repo,B)),
+        ?assertEqual(2,length([ok || #{<<"action">>:=<<"auto_start">>}<-history(Repo,A)])),
+        ?assertEqual(1,length([ok || #{<<"action">>:=<<"auto_start">>}<-history(Repo,B)]))
+    after exit(PA,kill),exit(PB,kill) end.
+
+pool_supervised(Repo) ->
+    A=enqueue(Repo,<<"pool A">>), B=enqueue(Repo,<<"pool B">>),
+    Home=erm_work_worker:home(Repo),
+    Prev=application:get_env(erm,work_verification),
+    try
+        application:set_env(erm,work_verification,#{enabled=>true,profile=>check,
+                       pool=>#{reserve_gib=>1,worker_gib=>1}}),
+        #{<<"max_workers">>:=2,<<"schedulers">>:=1}=run(Repo,
+            ["worker","pool","--workers","2","--schedulers","1"]),
+        ?assertMatch({error,_},request(Repo,["worker","pool","--workers","0","--schedulers","1"])),
+        {ok,Node}=erm_work_sup:start_link(), unlink(Node),
+        try
+            %% Keep both admitted workers waiting at the manual gate so
+            %% simultaneous supervisor ownership can be observed reliably.
+            erm_work_os:lock(filename:join(Home,<<"verify-queue.lock">>),fun()->
+                ready(Repo),
+                [Sup]=[P || {{repository,H},P,supervisor,_}<-supervisor:which_children(erm_work_sup),H=:=Home],
+                until_ready(fun()->length(erm_work_service:active_jobs(Sup))=:=2 end),
+                ?assertEqual(lists:sort([id(A),id(B)]),
+                             lists:sort([Id || {Id,_,1}<-erm_work_service:active_jobs(Sup)])),
+                _=run(Repo,["worker","pool","--workers","1","--schedulers","1"]),
+                ?assertEqual(2,length(erm_work_service:active_jobs(Sup))),
+                _=run(Repo,["worker","stop"])
+            end),
+            until_ready(fun()->not erm_work_worker:owns_queue(Home) end),
+            ?assertEqual(<<"verification_queued">>,state(Repo,A)),
+            ?assertEqual(<<"verification_queued">>,state(Repo,B)),
+            _=run(Repo,["worker","start"]),
+            until_ready(fun()->state(Repo,A)=:=<<"checked">> andalso state(Repo,B)=:=<<"checked">> end),
+            ?assertMatch(#{<<"pool">>:=#{<<"max_workers">>:=1,<<"schedulers">>:=1}},
+                         run(Repo,["worker","status"]))
+        after gen_server:stop(Node) end
+    after
+        case Prev of undefined->application:unset_env(erm,work_verification);
+            {ok,V}->application:set_env(erm,work_verification,V) end
+    end.
+
+verification_mode(Repo) ->
+    Home=erm_work_worker:home(Repo),
+    ?assertEqual(<<"fail_fast">>,erm_work_pool:verification_mode(Repo)),
+    %% A v1 pool file without a mode upgrades without changing its limits.
+    ok=erm_work_os:atomic_write(erm_work_worker:path(Home,<<"pool.json">>),
+                               json:encode(#{max_workers=>2,schedulers=>6})),
+    ?assertMatch(#{max_workers:=2,schedulers:=6,verification_mode:=<<"fail_fast">>},
+                 erm_work_pool:settings(Home)),
+    Set=fun(Mode)->run(Repo,["worker","pool","--workers","2","--schedulers","6","--mode",Mode]) end,
+    ?assertMatch(#{<<"verification_mode">>:=<<"collect_all">>},Set("collect_all")),
+    ?assertMatch(#{<<"pool">>:=#{<<"verification_mode">>:=<<"collect_all">>}},run(Repo,["worker","status"])),
+    ?assertMatch({error,_},request(Repo,["worker","pool","--workers","3","--schedulers","8","--mode","bogus"])),
+    ?assertMatch({error,_},request(Repo,["worker","status","--mode","fail_fast"])),
+    ?assertMatch(#{max_workers:=2,schedulers:=6,verification_mode:=<<"collect_all">>},erm_work_pool:settings(Home)),
+    ?assertMatch(#{<<"verification_mode">>:=<<"collect_all">>},
+        run(Repo,["worker","pool","--workers","3","--schedulers","8"])),
+    erm_work_pool:with_verification_mode(<<"collect_all">>,fun()->
+        Set("fail_fast"),
+        ?assertEqual(<<"collect_all">>,erm_work_pool:verification_mode(Repo))
+    end),
+    ?assertEqual(<<"fail_fast">>,erm_work_pool:verification_mode(Repo)).
+
+pool_failure_isolated(Repo) ->
+    A=enqueue(Repo,<<"first failure">>), B=enqueue(Repo,<<"independent active">>),
+    C=enqueue(Repo,<<"next queued">>),
+    IA=id(A), IB=id(B), IC=id(C), Parent=self(),
+    {PB,RB}=spawn_monitor(fun()->
+        erm_work_auto:one_id(Repo,<<"check">>,fixture,IB,fun(_,Job,_)->
+            Parent!{running,self()},
+            receive finish -> {passed,maps:get(<<"candidate">>,Job),null} end
+        end)
+    end),
+    try
+        receive {running,PB}->ok after 5000->error(no_independent_job) end,
+        Failed=erm_work_auto:one_id(Repo,<<"eunit">>,fixture,IA,fun(_,Job,_)->
+            ok=file:write_file(maps:get(<<"auto_log">>,Job),<<"ERM FAIL FAST: first failure\n">>),
+            throw({work_error,<<"Candidate verification failed">>})
+        end),
+        ?assertMatch(#{<<"state">>:=<<"review">>,<<"profile">>:=null,
+                       <<"auto_error">>:=<<"Candidate verification failed">>},Failed),
+        ?assertEqual(<<"auto_verifying">>,state(Repo,B)),
+        ?assertMatch(#{<<"auto_job">>:=null,<<"preview">>:=null,<<"preview_log">>:=null},item(Repo,A)),
+        ?assertMatch({ok,<<"ERM FAIL FAST:",_/binary>>},file:read_file(maps:get(<<"log">>,Failed))),
+        ?assertMatch(#{<<"state">>:=<<"checked">>},erm_work_auto:one_id(Repo,<<"check">>,fixture,IC)),
+        PB!finish,
+        receive {'DOWN',RB,process,PB,normal}->ok after 5000->error(no_finish) end,
+        ?assertEqual(<<"checked">>,state(Repo,B)),
+        ?assertEqual(<<"review">>,state(Repo,A))
+    after exit(PB,kill) end.

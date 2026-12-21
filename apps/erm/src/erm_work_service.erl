@@ -2,7 +2,7 @@
 %% the ERM node. Poller restarts must never cancel a running verification.
 -module(erm_work_service).
 -behaviour(supervisor).
--export([start_link/3,init/1,lease/3,hold/4,start_job/4,active/1,job/3,run_job/3]).
+-export([start_link/3,init/1,lease/3,hold/4,start_job/6,active/1,active_jobs/1,job/5,run_job/5]).
 
 start_link(Repo,Home,Default) ->
     supervisor:start_link(?MODULE,{Repo,Home,Default}).
@@ -46,26 +46,32 @@ hold(Sup,Repo,Home,Default) ->
     end.
 
 active(Sup) ->
-    case lists:keyfind(verification,1,supervisor:which_children(Sup)) of
-        {verification,Pid,worker,_} when is_pid(Pid) -> Pid;
-        _ -> undefined
-    end.
+    case active_jobs(Sup) of [{_,Pid,_}|_] -> Pid; [] -> undefined end.
 
-start_job(Sup,Repo,Profile,Owner) ->
-    Spec = #{id=>verification,start=>{?MODULE,job,[Repo,Profile,Owner]},
+active_jobs(Sup) ->
+    try [{Id,Pid,S} || {{verification,Id,S},Pid,worker,_} <- supervisor:which_children(Sup),
+                        is_pid(Pid),is_process_alive(Pid)]
+    catch exit:_ -> [] end.
+
+start_job(Sup,Repo,Profile,Owner,Id,Schedulers) ->
+    %% One supervisor child for each item. The admission manager serializes
+    %% decisions across all repository supervisors in this desktop node.
+    Spec = #{id=>{verification,Id,Schedulers},
+             start=>{?MODULE,job,[Repo,Profile,Owner,Id,Schedulers]},
              restart=>temporary,shutdown=>3000,type=>worker,modules=>[?MODULE]},
     case supervisor:start_child(Sup,Spec) of
         {ok,Pid} -> Pid;
         {error,{already_started,Pid}} -> Pid;
-        {error,already_present} -> active(Sup)
+        {error,already_present} -> undefined;
+        {error,_} -> undefined
     end.
 
-job(Repo,Profile,Owner) -> proc_lib:start_link(?MODULE,run_job,[Repo,Profile,Owner]).
+job(Repo,Profile,Owner,Id,Schedulers) ->
+    proc_lib:start_link(?MODULE,run_job,[Repo,Profile,Owner,Id,Schedulers]).
 
-run_job(Repo,Profile,Owner) ->
+run_job(Repo,Profile,Owner,Id,Schedulers) ->
     process_flag(sensitive,true),
     proc_lib:init_ack({ok,self()}),
-    %% Only after the exclusive verifier lock is available may the next
-    %% poll recover a job interrupted by a crash.
-    try erm_work_auto:one(Repo,Profile,Owner)
-    catch throw:{work_error,_} -> ok end.
+    try erm_work_pool:with_schedulers(Schedulers,fun() ->
+        erm_work_auto:one_id(Repo,Profile,Owner,Id)
+    end) catch throw:{work_error,_} -> ok end.

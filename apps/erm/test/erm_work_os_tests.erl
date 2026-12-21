@@ -32,7 +32,7 @@ aborted_log_test() ->
 abort_sandbox_test_() ->
     Flags = ["--unshare-pid", "--die-with-parent", "--new-session",
              "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
-             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc"],
+             "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev"],
     Supported = try
         filelib:is_regular("/usr/bin/flock") andalso
         erm_work_os:run("/usr/bin/bwrap", Flags ++ ["--", "/usr/bin/true"],
@@ -68,7 +68,14 @@ abort_sandbox(Flags) ->
         ?assertThrow({work_cancelled, _}, erm_work_os:with_cancel(Locked, fun() -> Run(Args, 4000) end)),
         wait_free(Locked, 50),
         ?assertThrow({work_error, <<"Workbench command timed out">>}, Run(Args, 500)),
-        wait_free(Locked, 50)
+        wait_free(Locked, 50),
+        %% A failing verifier VM returns status 91 without waiting for any
+        %% test-owned background process. The same namespace must reap it.
+        Fail = ["--bind",File,"/lease","--","/usr/bin/sh","-c",
+                "/usr/bin/flock /lease /usr/bin/sleep 15 & "
+                "while /usr/bin/flock -n /lease /usr/bin/true; do /usr/bin/sleep 0.05; done; exit 91"],
+        ?assertMatch({91,_},Run(Fail,4000)),
+        wait_free(Locked,50)
     after file:del_dir_r(Temp) end.
 
 wait_free(Locked, 0) -> ?assertNot(Locked());

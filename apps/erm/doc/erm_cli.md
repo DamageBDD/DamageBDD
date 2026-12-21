@@ -150,3 +150,84 @@ in a TEST build; production has no TCP listener. Native AF_UNIX integration is
 explicitly skipped when the test host forbids Unix sockets. The real package
 archive checks need FPM and bsdtar; fixture tests do not produce a distributable
 native package.
+
+### Adaptive verification pool
+
+The desktop node supervises a pool of independently leased automatic verifier
+jobs. Existing installations remain at one worker with four BEAM schedulers
+until configured. In Workbench's trusted checkout view, set **Verifiers**
+and **Schedulers/job** and press **Apply**. Or use:
+
+```sh
+erm work worker pool --workers 2 --schedulers 8
+erm work worker status
+erm work watch --once
+```
+
+The settings are persisted beside the shared Git ledger
+(`worker.pool.json`); linked worktrees use the same policy. Settings apply
+to future admissions, not to already running jobs. Stop worker drains all
+active jobs, while Abort checks revokes only the selected attempt.
+
+Optional node-level `sys.config` (Erlang application environment):
+
+```erlang
+{erm, [{work_verification, #{enabled => true, profile => eunit,
+    pool => #{max_workers => 1, schedulers => 4, host_max_workers => 4,
+              reserve_gib => 12, worker_gib => 8, thermal_c => 80}}}]}
+```
+
+The desktop node enforces the host-wide slots/scheduler budget across its
+trusted repositories, reserves CPU headroom and estimated RAM for each
+admitted job, and defers new jobs at high CPU load or CPU temperature.
+When CPU temperature is not available it is displayed as unknown; RAM
+and CPU admission still apply. Memory sizes are admission estimates, not
+hard cgroup memory limits. The Linux cgroup-v2 limits are used where
+available; the policy cannot guarantee resources against other processes.
+Current jobs finish normally when admission pauses. The offline sandbox,
+dependency cache's private staging and atomic read-only pack publication,
+and wall-time limit are retained. The standard cumulative CPU limit scales
+with the scheduler allocation; manual verification retains its original
+limit. No additional payouts or remote workers are enabled by this setting.
+
+Manual verification/merge remains exclusive with automatic jobs in the
+same repository. Drain them first. Upgrade all local Workbench clients and
+the node together: older clients know only the previous exclusive-lock
+protocol. Do not manually delete lease files. If downgrading, stop the
+pool and confirm zero active jobs first.
+
+### Verification mode
+
+**Fail fast** is the default for new and existing verifier-pool settings.
+In Workbench, select a trusted checkout, click **Verification mode** to
+switch between **Fail fast** and **Collect all failures**, and press **Apply**.
+The setting is shared by all worktrees of that checkout and affects new
+verification attempts only. The CLI uses the same persistent policy:
+
+```sh
+erm work worker pool --workers 2 --schedulers 8 --mode fail_fast
+erm work worker pool --workers 2 --schedulers 8 --mode collect_all
+erm work worker status --json
+```
+
+Omitting `--mode` preserves the saved selection. For a node-wide default,
+set `verification_mode => <<"fail_fast">>` or
+`verification_mode => <<"collect_all">>` in the existing `pool` map.
+
+In fail-fast mode, the offline EUnit subprocess receives a trusted OTP
+event reporter. The first reported error, skip or cancellation (including
+test timeout or fixture setup/cleanup failure) emits the source, reason and
+completed-test count, then exits nonzero. Bubblewrap reaps that attempt's
+private process namespace; ERM retains its log and records the existing
+`auto_failed` event and `review` state. The candidate is never accepted and
+the merged-preview phase is not attempted. The slot becomes available to
+the next queued item; independently running jobs are unaffected. EUnit
+may have already started concurrent tests before reporting a failure;
+the failing VM and its private namespace are stopped rather than waiting
+for them to complete. Collect-all mode uses the usual EUnit reporting and
+remains a failing result if any test fails. Structural/compiler/native
+build failures, sandbox errors and wall-time limits stop both modes.
+
+No candidate files or Rebar settings are rewritten. The reporter is
+loaded from the same installed release as the verifier. Upgrade CLI and
+desktop node together and restart the ERM user service after installation.

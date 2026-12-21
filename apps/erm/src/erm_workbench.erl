@@ -48,7 +48,7 @@ init([]) ->
               pending => false, view => {make_ref(), status},
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
               selected => undefined, item => undefined, reviewed => undefined,
-              confirm => none, viewer => none, chats => #{}},
+              confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>},
         erlang:send_after(?SCAN_MS, self(), poll_downloads),
         {ok, submit(repos, ["repos"], S)}
     catch _:_ ->
@@ -145,6 +145,13 @@ handle_info({gtkgs, wb_cancel, click, _, _}, #{job := idle} = S) ->
     {noreply, buttons(S#{confirm := none})};
 handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
     {noreply, action(Action, true, S)};
+handle_info({gtkgs, wb_pool_mode, click, _, _}, #{job := idle, confirm := none, pool_display := Display} = S)
+        when Display =/= undefined ->
+    Mode=case maps:get(pool_mode,S) of <<"fail_fast">> -> <<"collect_all">>; _ -> <<"fail_fast">> end,
+    set(wb_pool_mode,{label,mode_label(Mode)}),
+    {noreply,S#{pool_mode:=Mode}};
+handle_info({gtkgs, wb_pool_apply, click, _, _}, #{job := idle, confirm := none} = S) ->
+    {noreply, configure_pool(S)};
 handle_info({gtkgs, wb_start_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
     {noreply, worker(worker, "start", S)};
 handle_info({gtkgs, wb_stop_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
@@ -255,9 +262,13 @@ saved(Path, S) ->
 %% redirect a reply based on the selected row, current query or active window.
 bind(Repo, #{target := Repo} = S) -> S;
 bind(Repo, S) ->
-    New = S#{target := Repo, cursor := #{}, pending := false},
+    New = S#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>},
+    set(wb_pool_mode,[{label,mode_label(<<"fail_fast">>)},{enable,false}]),
+    set(wb_pool_apply,{enable,false}),
     set(wb_start_worker, {show, false}),
     set(wb_stop_worker, {show, false}),
+    set(wb_pool, {show, is_binary(Repo)}),
+    set(wb_pool_note, {label, "Loading verifier settings…"}),
     watch_note(New, <<"Watching downloads">>),
     New.
 
@@ -303,7 +314,9 @@ polled(_, _, failed, S) ->
 polled(_, _, {error, Why}, S) ->
     watch_note(S, Why), S;
 polled(Repo, View, {Summary, Next, Reply}, S = #{job := Job, view := Current}) ->
-    S1 = S#{cursor := Next},
+    S0 = S#{cursor := Next},
+    S1 = case Job =:= idle andalso View =:= Current of
+        true -> pool_view(maps:get(<<"pool">>,Summary,#{}),S0); false -> S0 end,
     case Job =:= idle andalso View =:= Current of
         true -> worker_buttons(maps:get(<<"worker">>, Summary, undefined));
         false -> ok
@@ -383,6 +396,9 @@ buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     set(wb_start_worker, {enable, Normal}),
     set(wb_stop_worker, {enable, Normal}),
+    Ready = Normal andalso maps:get(pool_display,S,undefined) =/= undefined,
+    set(wb_pool_apply, {enable, Ready}),
+    set(wb_pool_mode, {enable, Ready}),
     [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
     [set(Name, {show, not Normal}) || Name <- [wb_question, wb_confirm, wb_cancel]],
     S.
@@ -423,6 +439,41 @@ confirmation(<<"followup">>, _) ->
 confirmation(_, _) -> none.
 
 short(Sha) -> binary:part(Sha, 0, min(12, byte_size(Sha))).
+
+pool_view(#{<<"max_workers">>:=W,<<"schedulers">>:=C}=P,S) ->
+    Mode=maps:get(<<"verification_mode">>,P,<<"fail_fast">>),
+    Pair={W,C,Mode},
+    Selected=case maps:get(pool_display,S,undefined) of
+        Pair -> maps:get(pool_mode,S);
+        _ -> set(wb_pool_workers,{text,integer_to_binary(W)}),
+             set(wb_pool_schedulers,{text,integer_to_binary(C)}),
+             set(wb_pool_mode,{label,mode_label(Mode)}), Mode
+    end,
+    Resource=maps:get(<<"resources">>,P,#{}),
+    Mem=maps:get(<<"available_bytes">>,Resource,null),
+    Temp=maps:get(<<"temperature_c">>,Resource,null),
+    MemText=case Mem of M when is_integer(M)->io_lib:format("~.1f GiB available",[M/(1 bsl 30)]); _->"RAM unknown" end,
+    TempText=case Temp of T when is_number(T)->io_lib:format("~.1f°C",[float(T)]); _->"CPU temperature unknown" end,
+    Note=io_lib:format("~B/~B active · ~B schedulers · ~ts · ~ts · ~ts",
+        [maps:get(<<"active">>,P,0),W,maps:get(<<"allocated_schedulers">>,P,0),
+         MemText,TempText,maps:get(<<"admission">>,P,<<"inactive">>)]),
+    set(wb_pool_note,{label,unicode:characters_to_binary(Note)}),
+    buttons(S#{pool_display:=Pair,pool_mode:=Selected});
+pool_view(_,S) -> S.
+
+mode_label(<<"fail_fast">>) -> <<"Fail fast">>;
+mode_label(<<"collect_all">>) -> <<"Collect all failures">>.
+
+configure_pool(#{target:=Repo,pool_display:=Display}=S) when is_binary(Repo), Display =/= undefined ->
+    case input(wb_repo)=:=Repo andalso saved(Repo,S) of
+        true ->
+            W=input(wb_pool_workers), C=input(wb_pool_schedulers), Mode=maps:get(pool_mode,S),
+            perform(pool,Repo,fun() ->
+                erm_work:request(["--repo",Repo,"worker","pool","--workers",W,"--schedulers",C,"--mode",Mode])
+            end,S);
+        false -> S
+    end;
+configure_pool(S) -> S.
 
 worker_buttons(State) ->
     set(wb_start_worker, {show, State =:= <<"stopped">>}),
@@ -590,6 +641,7 @@ action_result(Action, {refresh, Result, Data}, S) ->
         {<<"followup">>, {ok, #{<<"id">> := Id}}} -> S#{selected := Id, view := {make_ref(), status}};
         {worker, {ok, _}} -> worker_buttons(<<"running">>), S;
         {stop_worker, {ok, _}} -> worker_buttons(<<"stopped">>), S;
+        {pool, {ok, Settings}} -> pool_view(Settings,S);
         _ -> S
     end,
     Kind = case maps:get(view, S1) of {_, status} -> status; _ -> find end,
@@ -609,6 +661,7 @@ success(<<"retry">>) -> "Verification requested. Check the worker status for pro
 success(<<"prepare">>) -> "Candidate prepared. Review the diff and run EUnit.";
 success(<<"recover">>) -> "Recovery finished. Check the selected item.";
 success(<<"learned">>) -> "Recorded the matching ECAI learning cycle.";
+success(pool) -> "Verifier pool settings saved. Running jobs keep their allocation and verification mode.";
 success(worker) -> "Verification worker running.";
 success(stop_worker) -> "New checks paused for this repository. Use Abort checks to stop an active verification.";
 success(_) -> "Snapshot ready. Open ERM Chat or attach the archive to ChatGPT.".
@@ -778,6 +831,7 @@ line(_) -> <<>>.
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
                                   wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker,
+                                  wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode,
                                   wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) ->
@@ -819,6 +873,19 @@ build(Repo) ->
         {tooltip, "Disable automatic intake for this repository until restarted. Use Abort checks to stop the active job."}]),
     button(Actions, wb_watch, "Pause updates", [
         {tooltip, "Pause new scans in this window. A running check can finish."}]),
+    PoolBox = widget(frame, wb_pool, Root, [{orient, vertical},{spacing, 4},{show, false}]),
+    Pool = row(PoolBox),
+    widget(label, undefined, Pool, [{label, "Verifiers"}]),
+    entry(Pool, wb_pool_workers, "Maximum concurrent verifiers (1–16)",
+          [{text,"1"},{hexpand,false},{width_chars,4}]),
+    widget(label, undefined, Pool, [{label, "Schedulers/job"}]),
+    entry(Pool, wb_pool_schedulers, "BEAM schedulers per job (1–32)",
+          [{text,"4"},{hexpand,false},{width_chars,4}]),
+    widget(label, undefined, Pool, [{label, "Verification mode"}]),
+    button(Pool, wb_pool_mode, "Fail fast", [{enable,false},{tooltip,
+        "Click to switch between Fail fast and Collect all failures; then Apply. Applies to new verification attempts."}]),
+    button(Pool, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
+    label(PoolBox, wb_pool_note, "Loading verifier settings…", "wb_note"),
     label(Root, undefined, "Work items", "wb_section"),
     widget(listbox, wb_rows, Root, [{items, []}, {expand, true}, {min_height, 120}, {accessible_label, "Work items"}]),
     Details = row(Root),

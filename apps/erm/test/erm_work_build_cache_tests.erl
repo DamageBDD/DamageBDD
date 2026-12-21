@@ -283,4 +283,34 @@ cli_policy_test() ->
          ["verify","--warm"],["deps","--warm=1"]]),
     {ok,#{<<"help">>:=Help}} = erm_work:request(["--help"]),
     ?assertNotEqual(nomatch,binary:match(Help,<<"deps --warm">>)).
+parallel_restore_test() ->
+    fixture(fun(C=#{root:=Root,deps:=Deps,dir:=PackDir}) ->
+        P = <<"compile">>,
+        #{<<"bytes">>:=Size}=seed(C,P,fun build/2),
+        Pack=join(PackDir,"ecai-compile-v1.pack"),
+        {ok,Before}=file:read_file(Pack),
+        Parent=self(),
+        Start=fun(Tag)->
+            spawn_monitor(fun()->
+                {hit,1,Size}=restore(C,P,Tag),
+                Out=join(Root,Tag++"-build"), ok=erm_work_os:mkdir(Out),
+                ok=erm_work_verify:stage_cached(Deps,Out,P,join(Root,Tag)),
+                Parent!{staged,self(),Out},
+                receive mutate->ok=file:write_file(join(Out,"_build/default/checkouts/alpha/ebin/alpha.beam"),<<"private">>) end
+            end)
+        end,
+        {A,AR}=Start("parallel-a"), {B,BR}=Start("parallel-b"),
+        try
+            receive {staged,A,_}->ok after 5000->error(no_a) end,
+            BO=receive {staged,B,OutB}->OutB after 5000->error(no_b) end,
+            A!mutate,
+            receive {'DOWN',AR,process,A,normal}->ok after 5000->error(a_timeout) end,
+            ?assertMatch({ok,<<"FOR1",_/binary>>},file:read_file(join(BO,"_build/default/checkouts/alpha/ebin/alpha.beam"))),
+            ?assertEqual({ok,Before},file:read_file(Pack)),
+            B!mutate,
+            receive {'DOWN',BR,process,B,normal}->ok after 5000->error(b_timeout) end,
+            ?assertMatch({hit,1,Size},restore(C,P,"after-parallel"))
+        after exit(A,kill),exit(B,kill) end
+    end).
+
 -endif.

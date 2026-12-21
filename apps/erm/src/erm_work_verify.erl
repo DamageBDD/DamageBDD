@@ -5,7 +5,7 @@
 -ifdef(TEST).
 -export([stage_cached/4, sandbox/4]).
 -export([rebar_args/2, eunit_passed/1, locate_build/3]).
--export([diagnostic/3]).
+-export([diagnostic/3, cpu_budget/3, limits/3, log_exit/3, guard_env/3, guard_mount/4]).
 -export([ca_mount/1, sandbox_accounts/2]).
 -export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3, stage_checkouts/2]).
 -endif.
@@ -15,6 +15,8 @@
 -define(TASKS, 2048).
 -define(MAX_DIAGNOSTIC, (1 bsl 20)).
 -define(WORKER, "erm_work_verify.beam").
+-define(REPORTER, "erm_work_eunit_guard.beam").
+-define(REPORTER_DIR, "/erm-verifier-reporter").
 -define(CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt").
 
 %% Final integration always builds from the source-only snapshot.
@@ -58,9 +60,12 @@ run(Repo, Commit, Profile, LogPath, Filter, Policy) ->
                     [] -> [];
                     [Csv] -> ["  scoped modules ", Csv, "  (diagnostic only)"]
                 end,
-                ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, Scope, "\n"]),
                 erm_work_os:checkpoint(),
-                Result = verify(Repo, Commit, Profile, Log, Filter, Policy),
+                Mode = erm_work_pool:verification_mode(Repo),
+                ok = file:write(Log, ["Candidate ", Commit, "  profile ", Profile, Scope,
+                                      "  verification mode ", Mode, "\n"]),
+                erm_work_os:checkpoint(),
+                Result = verify(Repo, Commit, Profile, Log, Filter, Policy, Mode),
                 erm_work_os:checkpoint(),
                 Result
             catch
@@ -82,7 +87,7 @@ unavailable(Log, Reason) ->
     ok = file:write(Log, ["\nVerification unavailable: ", Reason, "\n"]),
     throw({work_error, iolist_to_binary(Reason)}).
 
-verify(Repo, Commit, Profile, Log, Filter, Policy) ->
+verify(Repo, Commit, Profile, Log, Filter, Policy, Mode) ->
     Info = erm_work_git:git(Repo, ["rev-list", "--parents", "-1", Commit]),
     [First | Parents] = binary:split(Info, <<" ">>, [global]),
     require(First =:= Commit, "Expected an exact commit object"),
@@ -95,7 +100,7 @@ verify(Repo, Commit, Profile, Log, Filter, Policy) ->
         0 when Profile =:= <<"check">> ->
             ok = file:write(Log, "Structural check only. No compilation or tests.\n"),
             true;
-        0 -> build(Repo, Commit, Profile, Log, Filter, Policy);
+        0 -> build(Repo, Commit, Profile, Log, Filter, Policy, Mode);
         _ -> false
     end.
 
@@ -113,7 +118,7 @@ diagnostic(Log, Out, Offset) ->
         false -> ok
     end.
 
-build(Repo, Commit, Profile, Log, Filter, Policy) ->
+build(Repo, Commit, Profile, Log, Filter, Policy, Mode) ->
     Deps = erm_work_deps:lookup(Repo, Commit),
     erm_work_os:checkpoint(),
     case Deps of
@@ -146,19 +151,45 @@ build(Repo, Commit, Profile, Log, Filter, Policy) ->
         ok = file:write_file(filename:join(Temp, <<"hosts">>),
                              <<"127.0.0.1 localhost\n">>, [exclusive]),
         Cache = cache(Repo, Commit, Profile, Deps, Temp, Policy, Log),
-        Args = sandbox(Input, Beam, Deps, Cache),
+        Args = guard_mount(sandbox(Input, Beam, Deps, Cache), Temp, Profile, Mode),
+        ok = file:write(Log,["Verifier schedulers ",erm_work_pool:scheduler_flags(),"\n"]),
         case lists:member("SSL_CERT_FILE", Args) of
             true -> ok;
             false -> ok = file:write(Log, "No system CA bundle found for offline HTTP tests.\n")
         end,
-        Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log),
+        Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log, standard),
         require(Probe, "Cannot establish isolated Bubblewrap sandbox"),
         snapshot(Repo, Commit, Input),
-        execute(Beam, Args ++ ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit | Filter],
-                900000, Log)
+        execute(Beam, Args ++ ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit, Mode | Filter],
+                900000, Log, cpu_budget(Policy, Profile, Filter))
     after
         file:del_dir_r(Temp)
     end.
+
+%% The trusted listener is optional and staged only for fail-fast EUnit.
+%% It must come from the installed verifier, not from the candidate tree.
+guard_mount(Args,Temp,<<"eunit">>,<<"fail_fast">>) ->
+    Mod=erm_work_eunit_guard,
+    {Mod,Bytes,ReporterFile}=code:get_object_code(Mod),
+    {?MODULE,_,VerifierFile}=code:get_object_code(?MODULE),
+    %% Inspect the object without loading it on the host (on_load code must
+    %% never be run from the checkout). Both BEAMs must be from one release.
+    require(filename:dirname(ReporterFile)=:=filename:dirname(VerifierFile),
+            "Verifier reporter is not from the installed release. Restart with matching modules."),
+    {ok,{Mod,_}}=beam_lib:md5(Bytes),
+    Reporter=filename:join(Temp,<< ?REPORTER >>),
+    ok=file:write_file(Reporter,Bytes,[exclusive]),
+    {Prefix,["--"]}=lists:split(length(Args)-1,Args),
+    Prefix++["--dir",?REPORTER_DIR,"--ro-bind",Reporter,?REPORTER_DIR++"/"++?REPORTER,"--"];
+guard_mount(Args,_,_,_) -> Args.
+
+%% OTP's EUNIT environment option appends a structured reporter to the
+%% existing EUnit options. No edits to rebar.config, selector or source.
+%% This environment is applied only to the isolated Rebar child port.
+guard_env("eunit","fail_fast",Flags) ->
+    [{"EUNIT","[{report,{erm_work_eunit_guard,[]}}]"},
+     {"ERL_FLAGS",Flags++" -pa "++?REPORTER_DIR}];
+guard_env(_,_,_) -> [{"EUNIT",false}].
 
 cache(Repo,Commit,Profile,Deps,Temp,Policy,Log) ->
     Dest = filename:join(Temp,<<"cache">>),
@@ -271,7 +302,7 @@ sandbox(Input, Beam, Deps) ->
      "--setenv", "HOME", "/home/builder", "--setenv", "USER", "builder",
      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
      "--setenv", "REBAR_OFFLINE", "1", "--setenv", "ERM_NATIVE_VOICE", "0",
-     "--setenv", "ERL_FLAGS", "+S 4:4"] ++ Binds ++ Links ++ Offline ++ Trust ++ ["--"].
+     "--setenv", "ERL_FLAGS", erm_work_pool:scheduler_flags()] ++ Binds ++ Links ++ Offline ++ Trust ++ ["--"].
 
 ca_mount([]) -> [];
 ca_mount([Path | Rest]) ->
@@ -283,17 +314,25 @@ ca_mount([Path | Rest]) ->
         _ -> ca_mount(Rest)
     end.
 
+%% Linux accounts CPU across all threads of each process. A clean rebar3
+%% invocation compiles every dependency and runs the whole suite in one VM.
+%% Only the trusted final integration path may select the larger budget.
+cpu_budget(clean, <<"eunit">>, []) -> clean_eunit;
+cpu_budget(_, _, _) -> standard.
+
 %% systemd-run starts the process in a transient user scope. Its trusted BEAM
 %% checks actual cgroup membership before starting Bubblewrap. On a headless
 %% host without a user manager the original, more restrictive UID cap applies.
-execute(Beam, Args, Timeout, Log) ->
+execute(Beam, Args, Timeout, Log, Budget) ->
     UseScope = case os:getenv("XDG_RUNTIME_DIR") of
         false -> false;
         Dir -> lists:any(fun(Name) ->
                     element(1, file:read_file_info(filename:join(Dir, Name))) =:= ok
                 end, ["systemd/private", "bus"])
     end,
-    {Exe, Argv} = scoped(UseScope, Beam, Args),
+    {Exe, Argv} = scoped(UseScope, Beam, Args, Budget),
+    [Cpu | _] = [Opt || "--cpu=" ++ _ = Opt <- Argv],
+    ok = file:write(Log, io_lib:format("Sandbox limits ~s, wall ~B ms.~n", [Cpu,Timeout])),
     Keep = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"],
     Clear = [{K, false} || {K, _} <- os:env(), not lists:member(K, Keep)],
     Env = maps:to_list(maps:from_list(Clear ++ [{"PATH", "/usr/bin:/bin"},
@@ -303,14 +342,42 @@ execute(Beam, Args, Timeout, Log) ->
         true -> "Checking systemd scope (TasksMax=2048).\n";
         false -> "No user manager. Enforcing per-user NPROC limit of 2048.\n"
     end),
-    Write = fun(Data,Offset) -> diagnostic(Log,Data,Offset) end,
-    {Status, _} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
-                              timeout => Timeout, max => 8 bsl 20, on_data => Write, interrupt => stdin}),
-    Status =:= 0.
+    Key=make_ref(),
+    put(Key,{0,<<>>}),
+    Write = fun(Data,Offset) ->
+        {_,Previous}=get(Key),
+        put(Key,{Offset+byte_size(Data),summary_tail(Previous,Data)}),
+        diagnostic(Log,Data,Offset)
+    end,
+    Started = erlang:monotonic_time(millisecond),
+    try
+        {Status, _} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
+                                  timeout => Timeout, max => 8 bsl 20, on_data => Write, interrupt => stdin}),
+        log_exit(Log, Status, erlang:monotonic_time(millisecond) - Started)
+    after
+        case erase(Key) of
+            {N,Tail} when N > ?MAX_DIAGNOSTIC ->
+                ok=file:write(Log,"\n[final diagnostic tail]\n"),
+                ok=diagnostic(Log,Tail);
+            _ -> ok
+        end
+    end.
 
-scoped(UseScope, Beam, Args) ->
+%% Write after the bounded diagnostic stream, including on abrupt child exit.
+log_exit(_, 0, _) -> true;
+log_exit(Log, Status, Elapsed) ->
+    ok = file:write(Log, io_lib:format("~nSandbox exit status ~B after ~B ms.~n",
+                                       [Status, Elapsed])),
+    false.
+
+-ifdef(TEST).
+scoped(UseScope, Beam, Args) -> scoped(UseScope, Beam, Args, standard).
+limits(Scoped, Current) -> limits(Scoped, Current, standard).
+-endif.
+
+scoped(UseScope, Beam, Args, Budget) ->
     {ok, Current} = file:read_file("/proc/self/limits"),
-    Limits = limits(UseScope, Current),
+    Limits = limits(UseScope, Current, Budget),
     case UseScope of
         true ->
             {"/usr/bin/systemd-run", ["--user", "--scope", "--quiet", "--property=TasksMax=2048",
@@ -320,15 +387,24 @@ scoped(UseScope, Beam, Args) ->
             ["--", "/usr/bin/escript", Beam, "sandbox", "/usr/bin/bwrap" | Args]}
     end.
 
-limits(Scoped, Current) ->
-    Caps = [{"core", "Max core file size", 0}, {"cpu", "Max cpu time", 900},
-            {"fsize", "Max file size", 128 bsl 20}] ++
-           [{"nproc", "Max processes", ?TASKS} || not Scoped],
+limits(Scoped, Current, Budget) ->
+    %% Allow two CPU-seconds per wall second for a clean integration.
+    %% Keep a short SIGXCPU warning interval and respect stricter host caps.
+    {CpuSoft, CpuHard} = case Budget of
+        clean_eunit -> {1790, 1800};
+        standard ->
+            Cap=900*max(4,erm_work_pool:scheduler_count()) div 4,
+            {Cap,Cap}
+    end,
+    Caps = [{"core", "Max core file size", 0, 0},
+            {"cpu", "Max cpu time", CpuSoft, CpuHard},
+            {"fsize", "Max file size", 128 bsl 20, 128 bsl 20}] ++
+           [{"nproc", "Max processes", ?TASKS, ?TASKS} || not Scoped],
     [begin
         {match, [Soft, Hard]} = re:run(Current, "^" ++ Label ++ "\\s+(\\S+)\\s+(\\S+)",
                                       [multiline, {capture, [1, 2], binary}]),
-        "--" ++ Option ++ "=" ++ limit(Soft, Cap) ++ ":" ++ limit(Hard, Cap)
-    end || {Option, Label, Cap} <- Caps].
+        "--" ++ Option ++ "=" ++ limit(Soft, SoftCap) ++ ":" ++ limit(Hard, HardCap)
+    end || {Option, Label, SoftCap, HardCap} <- Caps].
 
 limit(<<"unlimited">>, Cap) -> integer_to_list(Cap);
 limit(N, Cap) -> integer_to_list(min(Cap, binary_to_integer(N))).
@@ -345,7 +421,8 @@ main(["scope" | Args]) ->
     end;
 main(["sandbox", "/usr/bin/bwrap" | Args]) ->
     launch(Args);
-main(["build", Profile, Commit | Filter]) ->
+main(["build", Profile, Commit, Mode | Filter])
+        when Mode =:= "fail_fast"; Mode =:= "collect_all" ->
     Args = rebar_args(Profile, Filter),
     %% Already isolated. The only writable build location is a fresh tmpfs.
     timer:apply_after(895000, erlang, halt, [124]),
@@ -368,7 +445,13 @@ main(["build", Profile, Commit | Filter]) ->
     ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
     prepare_locate(Profile, Filter),
     Tail = case Filter of [] -> undefined; [_] -> <<>> end,
-    child("/usr/bin/rebar3", Args, Tail).
+    Env=guard_env(Profile,Mode,os:getenv("ERL_FLAGS","+S 4:4")),
+    case run_child("/usr/bin/rebar3", Args, Tail, Env) of
+        0 -> halt(0);
+        Exit ->
+            io:format("~nRebar exit status ~B.~n", [Exit]),
+            halt(Exit)
+    end.
 
 %% This trusted outer VM owns the sandbox on both launch paths. Only ERM
 %% holds the writer for its stdin. An abort or EOF ends this VM, triggering
@@ -549,7 +632,11 @@ child(Executable, Args, Tail) ->
     halt(run_child(Executable, Args, Tail)).
 
 run_child(Executable, Args, Tail) ->
-    Port = open_port({spawn_executable, Executable}, [binary, exit_status, stderr_to_stdout, {args, Args}]),
+    run_child(Executable, Args, Tail, []).
+
+run_child(Executable, Args, Tail, Env) ->
+    Port = open_port({spawn_executable, Executable},
+                     [binary, exit_status, stderr_to_stdout, {args, Args},{env,Env}]),
     io:setopts(standard_io, [binary, {encoding, latin1}]),
     forward(Port, Tail).
 

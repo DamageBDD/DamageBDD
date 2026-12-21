@@ -3,7 +3,7 @@
 -module(erm_work_os).
 -include_lib("kernel/include/file.hrl").
 -export([key/0, digest/1, require/2, uid/0, state/0, realpath/1, mkdir/1,
-         atomic_write/2, lock/2, alive/1, run/3, with_cancel/2, checkpoint/0]).
+         atomic_write/2, lock/2, try_lock/2, alive/1, run/3, with_cancel/2, checkpoint/0]).
 
 %% Cancellation is scoped to the current worker. The caller chooses safe
 %% boundaries so lock release, atomic writes and Git updates can finish.
@@ -105,12 +105,7 @@ lock(Path, Fun) ->
 acquire(Path, Owner, Fun, N) ->
     case file:make_symlink(Owner, Path) of
         ok ->
-            %% An untrappable exit(kill) bypasses after, even though the
-            %% owning BEAM can keep running. A separate process watches
-            %% this one holder and may only remove its exact nonce.
-            Holder = self(),
-            Guard = spawn(fun() -> guard(Holder,Path,Owner) end),
-            try Fun() after file:delete(Path), Guard ! released end;
+            held(Path,Owner,Fun);
         {error, eexist} when N > 0 ->
             checkpoint(),
             reclaim(Path),
@@ -119,6 +114,25 @@ acquire(Path, Owner, Fun, N) ->
         {error, eexist} -> require(false, ["Workbench is busy. Check the lock at ", Path]);
         {error, Why} -> require(false, ["Cannot lock ", Path, " (", file:format_error(Why), ")"])
     end.
+
+%% Nonblocking acquisition is used while holding the short ledger lock.
+%% The callback is never run if an actual holder still owns the path.
+try_lock(Path,Fun) ->
+    Owner = list_to_binary(os:getpid() ++ "-" ++ binary_to_list(key())),
+    reclaim(Path),
+    case file:make_symlink(Owner,Path) of
+        ok -> {ok,held(Path,Owner,Fun)};
+        {error,eexist} -> busy;
+        {error,Why} -> require(false,["Cannot lock ",Path," (",file:format_error(Why),")"])
+    end.
+
+held(Path,Owner,Fun) ->
+    %% An untrappable exit(kill) bypasses after, even though the
+    %% owning BEAM can keep running. A separate process watches
+    %% this one holder and may only remove its exact nonce.
+    Holder = self(),
+    Guard = spawn(fun() -> guard(Holder,Path,Owner) end),
+    try Fun() after file:delete(Path), Guard ! released end.
 
 guard(Holder,Path,Owner) ->
     Ref = erlang:monitor(process,Holder),
