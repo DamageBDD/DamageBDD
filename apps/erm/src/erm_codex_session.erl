@@ -7,6 +7,9 @@
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,format_status/1]).
 -import(erm_work_os,[require/2]).
 -define(TIMEOUT, 30000).
+-define(LOGIN, <<"Codex needs a ChatGPT sign-in. Run codex login status and codex login as the "
+                 "desktop user with the same CODEX_HOME and ChatGPT account. API keys are disabled. "
+                 "Check history, then send again manually.">>).
 -define(MAX_TEXT, 65536).
 -define(VERIFIER_CHANGED, <<"Workbench verifier changed during startup. Restart with the current release.">>).
 -define(MAX_REPLY, 1024*1024).
@@ -88,6 +91,8 @@ handle_call({steer,U,Text},_,S=#{busy:=true,turn:=U,port:=P,doc:=#{thread:=T}=D,
                 try save(C,Next)
                 catch _:_ -> status(S,<<"Update accepted. Local history write failed.">>) end,
                 {reply,ok,S#{doc:=Next}};
+            {error,login_required} ->
+                {reply,{error,?LOGIN},fail(login_required,S)};
             _ ->
                 {reply,{error,<<"Update unconfirmed. Check this turn before retrying.">>},S}
         end
@@ -195,7 +200,11 @@ attach(Who,S=#{subscribers:=Subs,doc:=D,ctx:=C}) ->
         <<"state">>=>State,<<"busy">>=>maps:get(busy,S),<<"thread_id">>=>maps:get(thread,D),
         <<"turn_id">>=>maps:get(turn,S,undefined),<<"history">>=>Hist,<<"id">>=>maps:get(id,C)},
     Recovery = verifier_recovery(I),
-    Who ! {erm_codex,self(),Ready#{<<"recovery">>=>Recovery}},
+    Login = case lists:reverse(Hist) of
+        [#{<<"login_required">>:=true}|_] -> not maps:get(busy,S);
+        _ -> false
+    end,
+    Who ! {erm_codex,self(),Ready#{<<"recovery">>=>Recovery,<<"login_required">>=>Login}},
     case maps:get(partial,S,<<>>) of
         <<>> -> ok;
         Chunk -> Who ! {erm_codex,self(),event(<<"delta">>,Chunk)}
@@ -205,7 +214,7 @@ attach(Who,S=#{subscribers:=Subs,doc:=D,ctx:=C}) ->
         View -> Who ! {erm_codex,self(),event(<<"diff">>,View)}
     end,
     case {maps:get(active,D),maps:get(busy,S)} of
-        {true,false} -> Who ! {erm_codex,self(),event(<<"status">>,
+        {true,false} when not Login -> Who ! {erm_codex,self(),event(<<"status">>,
            <<"Previous turn incomplete. Its scratch edits will be set aside before your next message.">>)};
         _ -> ok
     end,
@@ -251,10 +260,21 @@ handle_info({start_turn,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D,cancel:=Cance
     status(S,<<"Opening Codex on the isolated export…"/utf8>>),
     try
         check_cancel(Cancel),
-        case maps:get(active,D) of
-            true -> ok = erm_work_codex:reset(C);
-            false -> ok
+        Clean = case maps:get(active,D) of
+            true ->
+                ok = erm_work_codex:reset(C),
+                save(C,D#{active:=false});
+            false -> D
         end,
+        self() ! {open_port,Ref},
+        {noreply,S#{doc:=Clean}}
+    catch
+        throw:{work_error,Why} -> {noreply,fail(reason(Why),S)};
+        _:_ -> {noreply,fail(<<"Cannot prepare a clean Codex workspace. Inspect the current export.">>,S)}
+    end;
+handle_info({open_port,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,cancel:=Cancel}) ->
+    try
+        check_cancel(Cancel),
         ok = erm_work_codex:check(C),
         check_cancel(Cancel),
         case erm_codex_port:start_link(self(),maps:get(dir,C)) of
@@ -265,8 +285,8 @@ handle_info({start_turn,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D,cancel:=Cance
             _ -> {noreply,fail(<<"Install the Codex CLI and run codex login.">>,S)}
         end
     catch
-        throw:{work_error,Why} -> {noreply,fail(reason(Why),S)};
-        _:_ -> {noreply,fail(<<"Cannot prepare a clean Codex workspace. Inspect the current export.">>,S)}
+        throw:{work_error,Why} -> {noreply,fail(Why,S)};
+        _:_ -> {noreply,fail(<<"Cannot open Codex on this export.">>,S)}
     end;
 handle_info({connect,Ref},S=#{ref:=Ref,busy:=true,port:=P,ctx:=C,doc:=D}) ->
     %% Account checks and thread/resume can wait on multiple RPC deadlines.
@@ -275,7 +295,7 @@ handle_info({connect,Ref},S=#{ref:=Ref,busy:=true,port:=P,ctx:=C,doc:=D}) ->
     Setup = spawn_monitor(fun() ->
         process_flag(sensitive,true),
         Result = try connect(P,C,D) catch
-            throw:{work_error,Why} -> {error,reason(Why)};
+            throw:{work_error,Why} -> {error,Why};
             _:_ -> {error,<<"Codex setup failed. Check codex login status and CLI compatibility.">>}
         end,
         Owner ! {connected,Ref,self(),Result}
@@ -313,9 +333,13 @@ handle_info({inference,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,doc:=D,prompt:=Text})
 handle_info({codex_rpc,P,Method,Params},S=#{port:=P,busy:=true,turn:=U,doc:=#{thread:=T}})
   when is_binary(U) ->
     case Params of
-        #{<<"threadId">>:=T,<<"turnId">>:=U} -> {noreply,progress(Method,Params,S)};
         #{<<"threadId">>:=T,<<"turn">>:=#{<<"id">>:=U}=Turn}
-          when Method=:=<<"turn/completed">> -> {noreply,complete(Turn,S)};
+          when Method=:=<<"turn/completed">> ->
+            case maps:get(<<"turnId">>,Params,U) of
+                U -> {noreply,complete(Turn,S)};
+                _ -> {noreply,S}
+            end;
+        #{<<"threadId">>:=T,<<"turnId">>:=U} -> {noreply,progress(Method,Params,S)};
         _ -> {noreply,S}
     end;
 handle_info({codex_request,P,Id,<<"item/tool/call">>,
@@ -351,7 +375,7 @@ handle_info({codex_request,P,Id,Method,_},S=#{port:=P}) ->
     _ = erm_codex_port:respond(P,Id,Answer),
     status(S,<<"Declined a request for additional access.">>),
     {noreply,S};
-handle_info({codex_closed,P,Why},S=#{port:=P}) -> {noreply,fail(reason(Why),S)};
+handle_info({codex_closed,P,Why},S=#{port:=P}) -> {noreply,fail(Why,S)};
 handle_info({'EXIT',P,_},S=#{port:=P}) ->
     {noreply,fail(<<"Codex disconnected. Check your session before sending again.">>,S)};
 handle_info({'DOWN',Ref,process,Pid,_},S=#{lease:={Pid,Ref}}) ->
@@ -413,6 +437,7 @@ probe(P,Dir,Scope) ->
     Params = #{<<"command">>=>Command,<<"cwd">>=>Dir,<<"timeoutMs">>=>4000,
                <<"outputBytesCap">>=>1024,<<"permissionProfile">>=><<"erm-snapshot">>},
     case erm_codex_port:request(P,<<"command/exec">>,Params,5500) of
+        {error,login_required} -> throw({work_error,login_required});
         {ok,#{<<"exitCode">>:=0,<<"stdout">>:=<<"erm-ok">>}} -> ok;
         {ok,#{<<"stderr">>:=<<"bwrap:",_/binary>>}} ->
             <<"Bubblewrap could not start the Codex sandbox.">>;
@@ -449,9 +474,11 @@ account(#{<<"account">>:=#{<<"type">>:=<<"chatgpt">>}=A}=Reply) ->
         Id when is_binary(Id), Id=/= <<>> -> Id;
         _ -> maps:get(<<"email">>,A,null)
     end,
-    require(is_binary(Key) andalso Key=/= <<>>,"Cannot identify this Codex account. Run codex login."),
-    erm_work_os:digest(term_to_binary({Key,maps:get(<<"workspaceName">>,A,null)}));
-account(_) -> throw({work_error,<<"Sign in with ChatGPT using codex login. API-key sessions are disabled.">>}).
+    case is_binary(Key) andalso Key=/= <<>> of
+        true -> erm_work_os:digest(term_to_binary({Key,maps:get(<<"workspaceName">>,A,null)}));
+        false -> throw({work_error,login_required})
+    end;
+account(_) -> throw({work_error,login_required}).
 
 permissions(C) ->
     #{<<"default_permissions">>:=<<"erm-snapshot">>,
@@ -491,6 +518,9 @@ validate_thread(_,_) ->
 rpc(P,M,Args) ->
     case erm_codex_port:request(P,M,Args,?TIMEOUT) of
         {ok,R} -> R;
+        {error,login_required} -> throw({work_error,login_required});
+        {error,_} when M =:= <<"account/read">> ->
+            throw({work_error,<<"Cannot check the Codex account. Check codex login status and CLI compatibility.">>});
         {error,Msg} -> throw({work_error,[M,<<" failed. ">>,reason(Msg)]})
     end.
 
@@ -506,7 +536,10 @@ start_turn(S=#{port:=P,connection:={Thread,Account},ctx:=C,doc:=D,prompt:=Prompt
         check_cancel(maps:get(cancel,S)),
         Params = #{<<"threadId">>=>Thread,<<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Prompt}]},
         U = case erm_codex_port:request(P,<<"turn/start">>,Params,?TIMEOUT,stop_check(S)) of
+            {ok,#{<<"turn">>:=#{<<"status">>:=<<"failed">>}=Failed}} ->
+                throw({work_error,turn_failure(Failed)});
             {ok,#{<<"turn">>:=#{<<"id">>:=Id}}} -> Id;
+            {error,login_required} -> throw({work_error,login_required});
             {error,Msg} ->
                 check_cancel(maps:get(cancel,S)),
                 throw({work_error,[<<"turn/start failed. ">>,reason(Msg)]})
@@ -516,10 +549,15 @@ start_turn(S=#{port:=P,connection:={Thread,Account},ctx:=C,doc:=D,prompt:=Prompt
         emit(S,(event(<<"status">>,<<"Codex is working in the snapshot.">>))#{<<"turn_id">>=>U}),
         S#{doc:=Doc,turn:=U,timer:=erlang:send_after(?MAX_TURN_MS,self(),{turn_timeout,Ref})}
     catch
-        throw:{work_error,Why} -> fail(reason(Why),S);
+        throw:{work_error,Why} -> fail(Why,S);
         _:_ -> fail(<<"Codex could not start this turn.">>,S)
     end.
 
+progress(<<"error">>,#{<<"error">>:=Error}=Params,S) ->
+    case maps:get(<<"willRetry">>,Params,false) =:= false andalso erm_codex_port:login_required(Error) of
+        true -> fail(login_required,S);
+        false -> S
+    end;
 progress(<<"item/agentMessage/delta">>,#{<<"delta">>:=Text},S=#{partial:=SoFar})
   when is_binary(Text) ->
     Delta = clip(Text,?MAX_REPLY-byte_size(SoFar)),
@@ -569,9 +607,18 @@ complete(#{<<"status">>:=<<"completed">>},S=#{partial:=Partial,ctx:=C,revise:=Re
         _:_ -> fail(<<"Cannot confirm the submission. Check Workbench status before retrying.">>,S1)
     end;
 complete(#{<<"status">>:=<<"interrupted">>},S) -> fail(<<"Codex interrupted. No changes submitted.">>,S);
-complete(#{<<"error">>:=#{<<"message">>:=Msg}},S) when is_binary(Msg) ->
-    fail(<<"Codex failed. ",(reason(Msg))/binary>>,S);
-complete(_,S) -> fail(<<"Codex failed. No changes submitted.">>,S).
+complete(Turn,S) -> fail(turn_failure(Turn),S).
+
+turn_failure(Turn) ->
+    Error = maps:get(<<"error">>,Turn,null),
+    case erm_codex_port:login_required(Error) of
+        true -> login_required;
+        false ->
+            case Error of
+                #{<<"message">>:=Msg} when is_binary(Msg) -> <<"Codex failed. ",(reason(Msg))/binary>>;
+                _ -> <<"Codex failed. No changes submitted.">>
+            end
+    end.
 
 close(S=#{port:=P,timer:=Timer,setup:=Setup}) ->
     case Setup of undefined -> ok; {_,Monitor} -> demonitor(Monitor,[flush]) end,
@@ -579,6 +626,9 @@ close(S=#{port:=P,timer:=Timer,setup:=Setup}) ->
     case P of undefined -> ok; _ -> erm_codex_port:stop(P) end,
     S#{port:=undefined,timer:=undefined,setup:=undefined}.
 
+fail(login_required,S=#{doc:=D}) ->
+    finish(<<"error">>,?LOGIN,#{<<"status">>=><<"error">>,<<"login_required">>=>true},
+           maps:get(active,D),close(S));
 fail(Msg,S=#{doc:=D}) ->
     finish(<<"error">>,reason(Msg),#{<<"status">>=><<"error">>},maps:get(active,D),close(S)).
 

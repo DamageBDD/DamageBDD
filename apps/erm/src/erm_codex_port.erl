@@ -3,6 +3,7 @@
 -module(erm_codex_port).
 -behaviour(gen_server).
 -export([start_link/2, request/4, request/5, notify/3, respond/3, stop/1]).
+-export([login_required/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(MAX_FRAME, 32 bsl 20).
@@ -178,6 +179,7 @@ frames(Chunk,S=#{size:=Size,parts:=Parts}) ->
             Clean = S#{size:=0,parts:=[]},
             case decode(Line,Clean) of
                 {ok,Next} -> frames(Rest,Next);
+                {error,_,_}=Stop -> Stop;
                 error -> {error,<<"Invalid Codex JSON-RPC frame">>,Clean}
             end;
         _ -> {error,<<"Codex JSON-RPC frame exceeds 32 MiB">>,S}
@@ -190,6 +192,11 @@ decode(Line,S) ->
     catch error:_ -> error end.
 
 %% Server request IDs and local request IDs occupy independent namespaces.
+%% Stop processing the stream immediately. A queued completion or a
+%% pending setup request must not outlive the authenticated connection.
+dispatch(#{<<"method">>:=<<"account/updated">>,<<"params">>:=#{<<"authMode">>:=Mode}}=Msg,S)
+  when not is_map_key(<<"id">>,Msg), Mode =/= <<"chatgpt">> ->
+    {error,login_required,S};
 dispatch(#{<<"method">>:=Method}=Msg,S=#{owner:=Owner}) when is_binary(Method) ->
     Params = maps:get(<<"params">>,Msg,#{}),
     case maps:find(<<"id">>,Msg) of
@@ -198,10 +205,37 @@ dispatch(#{<<"method">>:=Method}=Msg,S=#{owner:=Owner}) when is_binary(Method) -
     end,
     {ok,S};
 dispatch(#{<<"id">>:=Id,<<"error">>:=Error},S) ->
-    complete(Id,{error,diagnostic(Error)},S);
+    Why = case login_required(Error) of true -> login_required; false -> diagnostic(Error) end,
+    complete(Id,{error,Why},S);
 dispatch(#{<<"id">>:=Id,<<"result">>:=Result},S) ->
     complete(Id,{ok,Result},S);
 dispatch(_,_) -> error.
+
+%% App Server can report the same failure in a JSON-RPC error, a turn
+%% error or a notification. Never forward authentication diagnostics.
+login_required(#{<<"code">>:=401}) -> true;
+login_required(#{<<"httpStatusCode">>:=401}) -> true;
+login_required(#{<<"codexErrorInfo">>:=<<"unauthorized">>}) -> true;
+login_required(#{<<"codexErrorInfo">>:=Info}=Error) when is_map(Info) ->
+    lists:any(fun login_required/1,maps:values(Info)) orelse
+        login_required(maps:remove(<<"codexErrorInfo">>,Error));
+login_required(#{<<"data">>:=Data}=Error) ->
+    login_required(Data) orelse login_required(maps:remove(<<"data">>,Error));
+login_required(Error) when is_map(Error) ->
+    lists:any(fun(Key) ->
+        case maps:get(Key,Error,null) of
+            B when is_binary(B) ->
+                re:run(B,<<"(http|status|response)[^0-9]{0,16}401\\b|401 unauthorized|"
+                           "^unauthorized\\b|not (logged|signed) in|logged out|signed out|"
+                           "codex login|log out and sign in|refresh[ _-]token|"
+                           "(access token|session|authentication) (has )?expired|"
+                           "(token|session)[_-](expired|revoked|invalidated)|"
+                           "invalid[ _-]token|authentication required|login required">>,
+                       [caseless,{capture,none}]) =:= match;
+            _ -> false
+        end
+    end,[<<"message">>,<<"additionalDetails">>]);
+login_required(_) -> false.
 
 diagnostic(#{<<"message">>:=Message}) when is_binary(Message), byte_size(Message) =< 2048 ->
     re:replace(Message,<<"[\\x00-\\x1f\\x7f]">>,<<" ">>,[global,{return,binary}]);

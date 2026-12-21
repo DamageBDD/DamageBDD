@@ -22,6 +22,8 @@ sessions_test_() ->
         {"literal search pages through pinned candidate bytes",fun search/1},
         {"a failed shell probe preserves an older conversation",fun legacy_thread/1},
         {"logged out cannot submit a turn",fun unauthenticated/1},
+        {"logout preserves the thread and requires the original account",fun logout/1},
+        {"authentication failures are safe before and after acceptance",fun expired/1},
         {"API-key authentication cannot silently use paid inference",fun api_key/1},
         {"network-enabled profile refuses to launch a turn",fun config/1},
         {"server sandbox downgrade refuses to launch a turn",fun unsafe_thread/1},
@@ -380,6 +382,49 @@ legacy_thread(Repo) ->
     ?assertMatch([_],requests(<<"thread/resume">>)),
     empty(Repo).
 
+logout(Repo) ->
+    #{<<"id">>:=Id} = I = new(Repo,"recover"),
+    Binding = erm_codex_store:bind(Repo,Id),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-logout">>),
+    {#{<<"type">>:=<<"error">>,<<"login_required">>:=true,<<"thread_id">>:=T},_} = events(P),
+    ?assert(is_binary(T)),
+    ?assertMatch(#{<<"incomplete">>:=true},erm_codex_store:summary(Binding)),
+    empty(Repo),
+    close(P),
+    {Q,#{<<"thread_id">>:=T,<<"login_required">>:=true}} = open(Repo,I),
+    mark("other-user"),
+    ok = erm_codex_session:send(Q,<<"fixture-alpha">>),
+    {#{<<"type">>:=<<"error">>,<<"text">>:=Reason,<<"thread_id">>:=T},_} = events(Q),
+    ?assertNotEqual(nomatch,binary:match(Reason,<<"different ChatGPT sign-in">>)),
+    ?assertMatch(#{<<"incomplete">>:=false},erm_codex_store:summary(Binding)),
+    ?assertEqual([],requests(<<"thread/resume">>)),
+    ?assertMatch([_],requests(<<"turn/start">>)),
+    ok = file:delete(filename:join(os:getenv("CODEX_HOME"),"other-user")),
+    ok = erm_codex_session:send(Q,<<"fixture-nochange">>),
+    ?assertMatch({#{<<"type">>:=<<"result">>,<<"thread_id">>:=T,<<"status">>:=<<"unchanged">>},_},events(Q)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=T}}],requests(<<"thread/resume">>)),
+    ?assertEqual(2,length(requests(<<"turn/start">>))),
+    empty(Repo).
+
+expired(Repo) ->
+    I = new(Repo,"expired"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-expired">>),
+    {#{<<"login_required">>:=true,<<"thread_id">>:=null},_} = events(P),
+    ok = erm_codex_session:send(P,<<"fixture-unauthorized">>),
+    {#{<<"login_required">>:=true,<<"thread_id">>:=T},_} = events(P),
+    ?assert(is_binary(T)),
+    ok = erm_codex_session:send(P,<<"fixture-autherror">>),
+    {#{<<"login_required">>:=true,<<"thread_id">>:=T},_} = events(P),
+    close(P),
+    {_,#{<<"history">>:=History,<<"login_required">>:=true}} = open(Repo,I),
+    Bytes = iolist_to_binary(json:encode(History)),
+    ?assertEqual(nomatch,binary:match(Bytes,<<"private-marker">>)),
+    ?assertNotEqual(nomatch,binary:match(Bytes,<<"codex login status">>)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=T}}],requests(<<"thread/resume">>)),
+    empty(Repo).
+
 unauthenticated(Repo) -> logged_out(Repo,"no-auth").
 api_key(Repo) -> logged_out(Repo,"api-auth").
 
@@ -403,7 +448,9 @@ approval(Repo) ->
 logged_out(Repo,Marker) ->
     mark(Marker),
     {P,_} = open(Repo,new(Repo,"sign in")),
-    failure(P,<<"fixture-alpha">>),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    {#{<<"type">>:=<<"error">>,<<"login_required">>:=true,<<"thread_id">>:=null},Before} = events(P),
+    ?assertEqual([],texts(<<"user">>,Before)),
     ?assertMatch([_],requests(<<"account/read">>)),
     ?assertEqual([],requests(<<"turn/start">>)),
     empty(Repo).

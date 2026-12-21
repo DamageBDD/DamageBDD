@@ -475,6 +475,16 @@ codex(WB, Repo, Widgets) ->
     ?assertEqual(<<"fixture-nochange">>,gtkgs:read(maps:get(cd_composer,WA),text)),
     ?assertEqual(<<"fixture-wait">>,gtkgs:read(maps:get(cd_composer,WB2),text)),
     ?assertEqual([], filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl"))),
+    %% Rejection before a turn ID must leave the edited draft available.
+    ComposerA = maps:get(cd_composer,WA),
+    ok = gtkgs:config(ComposerA,{text,<<"fixture-expired">>}),
+    ok = gtkgs:inject(maps:get(cd_send,WA), clicked, #{}),
+    wait(fun() ->
+        binary:match(gtkgs:read(maps:get(cd_status,WA),label),<<"codex login status">>) =/= nomatch
+            andalso gtkgs:read(maps:get(cd_send,WA),show)
+    end),
+    ?assertEqual(<<"fixture-expired">>,gtkgs:read(ComposerA,text)),
+    ok = gtkgs:config(ComposerA,{text,<<"fixture-nochange">>}),
     ok = gtkgs:inject(maps:get(cd_send,WA), clicked, #{}),
     ok = gtkgs:inject(maps:get(cd_send,WB2), clicked, #{}),
     wait(fun() -> lists:member(<<"Fixture wait">>,labels(B)) end),
