@@ -9,6 +9,12 @@
 automation_test_() ->
     [{Label,{timeout,30,fun() -> fixture(Test) end}} || {Label,Test} <- [
         {"parallel sessions with the same title and base", fun parallel/1},
+        {"concurrent identical request IDs return one durable session",fun keyed_sessions/1},
+        {"interrupted reservation recovers without a duplicate",fun keyed_recover/1},
+        {"resume and explicit duplicate import are idempotent",fun resume_workflow/1},
+        {"archive publication does not hold ledger or overwrite other items",fun detached_archive/1},
+        {"timed-out archive publication leaves a resumable item and no orphan",fun archive_timeout/1},
+        {"ledger timeout migrates, persists and bounds contention",fun ledger_timeout/1},
         {"stale or contradictory routing evidence", fun invalid/1},
         {"concatenated downloads cannot route to the first session", fun concatenated/1},
         {"token filename fallback and unrelated downloads", fun by_name/1},
@@ -150,6 +156,147 @@ untouched(#{<<"path">> := Path, <<"base">> := Base}) ->
     ?assertEqual(Base,oid(Path,<<"HEAD">>)),
     ?assertEqual(<<>>,git(Path,["status","--porcelain"])),
     ?assertEqual({ok,<<"before\n">>},file:read_file(filename:join(Path,?EXAMPLE))).
+
+keyed_args(Key) -> ["session","same title","--app","erm","--request-id",Key].
+
+keyed_sessions(Repo) ->
+    Parent=self(), Args=keyed_args("logical-session-1"),
+    Start=fun()->spawn_monitor(fun()->Parent!{session_result,self(),request(Repo,Args)} end) end,
+    {A,RA}=Start(), {B,RB}=Start(),
+    Get=fun(P)->receive {session_result,P,{ok,Result}}->Result after 10000->error(no_session) end end,
+    First=Get(A), Second=Get(B),
+    receive {'DOWN',RA,process,A,normal}->ok after 2000->error(no_exit) end,
+    receive {'DOWN',RB,process,B,normal}->ok after 2000->error(no_exit) end,
+    ?assertEqual(maps:with([<<"id">>,<<"token">>,<<"archive">>,<<"base">>],First),
+                 maps:with([<<"id">>,<<"token">>,<<"archive">>,<<"base">>],Second)),
+    ?assertEqual(<<"logical-session-1">>,maps:get(<<"request_id">>,First)),
+    ?assertMatch(#{<<"items">>:=[_]},run(Repo,["status"])),
+    ?assertMatch({error,_},request(Repo,["session","different description","--app","erm","--request-id","logical-session-1"])),
+    ?assertMatch({error,_},request(Repo,["session","same title","--app","damage","--request-id","logical-session-1"])),
+    ?assertMatch({error,_},request(Repo,keyed_args("../unsafe"))),
+    Independent=run(Repo,keyed_args("logical-session-2")),
+    ?assertNotEqual(id(First),id(Independent)),
+    ?assertEqual(id(First),id(run(Repo,Args))),
+    untouched(First), untouched(Independent).
+
+keyed_recover(Repo) ->
+    Key = <<"recovery-key">>, Text = <<"same title">>, Scope = <<"apps/erm">>,
+    Hash=erm_work_flow:request_digest(<<"session">>,Text,Scope,null),
+    %% Simulate a process dying after the durable reserve but before creating
+    %% its worktree or archive. The retry must return the recorded identity.
+    Pending=erm_work_store:with(Repo,true,fun(S)->
+        {_,I}=erm_work_store:reserve(S,Text,Scope,null,null,
+            #{<<"request_id">>=>Key,<<"request_digest">>=>Hash}), I
+    end),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"new main\n">>),
+    Recovered=run(Repo,keyed_args(Key)),
+    ?assertEqual(id(Pending),id(Recovered)),
+    ?assertEqual(maps:get(<<"base">>,Pending),maps:get(<<"base">>,Recovered)),
+    ?assertEqual(<<"exported">>,maps:get(<<"state">>,Recovered)),
+    ?assert(filelib:is_regular(maps:get(<<"archive">>,Recovered))),
+    ?assertMatch(#{<<"items">>:=[_]},run(Repo,["status"])),
+    untouched(Recovered), {advanced,Main}.
+
+resume_workflow(Repo) ->
+    A=run(Repo,keyed_args("resume-key")),
+    Id=id(A), Patch=download(name(A),reply(A,<<"resume patch">>)),
+    B=run(Repo,keyed_args("other-key")),
+    #{<<"state">>:=<<"received">>}=Received=run(Repo,["import",Patch,"--to",Id]),
+    ?assertEqual(Received,run(Repo,["import",Patch,"--to",Id])),
+    ?assertMatch({error,_},request(Repo,["import",Patch,"--to",id(B)])),
+    ?assertMatch({error,_},request(Repo,["import",Patch])),
+    #{<<"state">>:=<<"verification_queued">>,<<"candidate">>:=Commit,
+       <<"verification_order">>:=Order}=run(Repo,["resume",Id,"--patch",Patch]),
+    ?assertMatch(#{<<"state">>:=<<"verification_queued">>,<<"candidate">>:=Commit,<<"verification_order">>:=Order},
+        run(Repo,["resume",Id,"--patch",Patch])),
+    ?assertEqual(id(A),id(run(Repo,keyed_args("resume-key")))),
+    ?assertEqual(1,length([ok || #{<<"action">>:=<<"retry_verification">>}<-history(Repo,A)])),
+    ?assertMatch(#{<<"state">>:=<<"checked">>},erm_work_auto:one_id(Repo,<<"check">>,fixture,Id)),
+    ?assertMatch(#{<<"state">>:=<<"checked">>},run(Repo,["resume",Id,"--patch",Patch])),
+    run(Repo,["retry",Id]),
+    ?assertMatch(#{<<"state">>:=<<"review">>},
+        erm_work_auto:one_id(Repo,<<"eunit">>,fixture,Id,fun(_,_,_)->throw({work_error,<<"failed">>}) end)),
+    ?assertMatch(#{<<"state">>:=<<"review">>},run(Repo,["resume",Id,"--patch",Patch])),
+    ?assertEqual(2,length([ok || #{<<"action">>:=<<"retry_verification">>}<-history(Repo,A)])),
+    untouched(A), untouched(B).
+
+detached_archive(Repo) ->
+    A=run(Repo,["new","archive test","--app","erm","--request-id","archive-key"]),
+    With=fun(F)->erm_work_store:with(Repo,true,F) end,
+    Context=With(fun(S)->S end), Raw=erm_work_store:resolve(Context,id(A)),
+    Parent=self(),
+    {P,Ref}=spawn_monitor(fun()->
+        R=erm_work_flow:keyed_export(With,Context,Raw,fun(Build)->
+            Parent!{building,self()},receive continue->Build() after 5000->error(blocked) end
+        end),
+        Parent!{done,self(),R}
+    end),
+    receive {building,P}->ok after 3000->error(no_archive) end,
+    B=run(Repo,keyed_args("independent")),
+    P!continue,
+    receive {done,P,#{<<"state">>:=<<"exported">>}}->ok after 5000->error(no_export) end,
+    receive {'DOWN',Ref,process,P,normal}->ok after 1000->error(no_exit) end,
+    ?assertEqual(<<"exported">>,state(Repo,A)),
+    ?assertEqual(<<"exported">>,state(Repo,B)),
+    untouched(A),untouched(B).
+
+archive_timeout(Repo) ->
+    A=run(Repo,["new","archive timeout","--app","erm","--request-id","archive-timeout-key"]),
+    Home=erm_work_worker:home(Repo),
+    run(Repo,["worker","pool","--workers","1","--schedulers","4","--lock-timeout-ms","100"]),
+    With=fun(F)->erm_work_store:with(Repo,true,F) end,
+    Context=With(fun(S)->S end), Raw=erm_work_store:resolve(Context,id(A)),
+    Parent=self(), Path=filename:join(Home,<<"native.lock">>),
+    try
+        ?assertThrow({work_error,_},erm_work_flow:keyed_export(With,Context,Raw,fun(Build)->
+            Archive={_,_,_,Dest,_,_}=Build(),
+            put(archive_timeout_dest,Dest),
+            {Holder,Ref}=spawn_monitor(fun()->erm_work_os:lock(Path,fun()->
+                Parent!{locked,self()},receive unlock->ok after 3000->error(timeout) end
+            end) end),
+            put(archive_timeout_holder,{Holder,Ref}),
+            receive {locked,Holder}->Archive after 2000->error(no_lock) end
+        end)),
+        ?assertNot(filelib:is_regular(erase(archive_timeout_dest)))
+    after
+        case erase(archive_timeout_holder) of
+            {H,R}->H!unlock,receive {'DOWN',R,process,H,normal}->ok after 2000->error(no_release) end;
+            _->ok
+        end
+    end,
+    ?assertEqual(<<"active">>,state(Repo,A)),
+    ?assertMatch(#{<<"state">>:=<<"exported">>},run(Repo,["resume",id(A)])),
+    ?assertMatch(#{<<"items">>:=[_]},run(Repo,["status"])),
+    untouched(A).
+
+ledger_timeout(Repo) ->
+    Home=erm_work_worker:home(Repo),
+    ?assertEqual(30000,maps:get(lock_timeout_ms,erm_work_pool:settings(Home))),
+    ok=erm_work_os:atomic_write(erm_work_worker:path(Home,<<"pool.json">>),json:encode(#{max_workers=>2,schedulers=>6})),
+    ?assertEqual(30000,maps:get(lock_timeout_ms,erm_work_pool:settings(Home))),
+    Set=fun(T)->run(Repo,["worker","pool","--workers","2","--schedulers","6","--lock-timeout-ms",T]) end,
+    ?assertMatch(#{<<"lock_timeout_ms">>:=100},Set("100")),
+    ?assertMatch({error,_},request(Repo,["worker","pool","--workers","2","--schedulers","6","--lock-timeout-ms","99"])),
+    ?assertMatch({error,_},request(Repo,["worker","status","--lock-timeout-ms","100"])),
+    ?assertMatch(#{<<"lock_timeout_ms">>:=100},run(Repo,["worker","pool","--workers","2","--schedulers","6"])),
+    Path=filename:join(Home,<<"native.lock">>), Parent=self(),
+    Hold=fun(Release)->spawn_monitor(fun()->erm_work_os:lock(Path,fun()->
+        Parent!{locked,self()},receive unlock->ok after Release->ok end end) end) end,
+    {P,R}=Hold(10000),
+    receive {locked,P}->ok after 2000->error(no_lock) end,
+    {error,Why}=request(Repo,keyed_args("timeout-key")),
+    ?assertMatch(<<"Workbench is busy.",_/binary>>,Why),
+    ?assertNotEqual(nomatch,binary:match(Why,<<"owner ">>)),
+    P!unlock, receive {'DOWN',R,process,P,normal}->ok after 2000->error(no_release) end,
+    ?assertMatch(#{<<"items">>:=[]},run(Repo,["status"])),
+    ?assertMatch(#{<<"lock_timeout_ms">>:=1000},Set("1000")),
+    {P2,R2}=Hold(350),
+    receive {locked,P2}->ok after 2000->error(no_lock) end,
+    A=run(Repo,keyed_args("timeout-key")),
+    receive {'DOWN',R2,process,P2,normal}->ok after 2000->error(no_release) end,
+    ?assertEqual(id(A),id(run(Repo,keyed_args("timeout-key")))),
+    ?assertMatch(#{<<"pool">>:=#{<<"lock_timeout_ms">>:=1000}},run(Repo,["worker","status"])),
+    untouched(A).
 
 parallel(Repo) ->
     A = session(Repo,"fix the same panel"),

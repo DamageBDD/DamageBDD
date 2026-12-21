@@ -276,3 +276,74 @@ change affects future attempts. The optional `verify --module` diagnostic
 continues to inspect the immutable candidate and cannot change the
 work item's acceptance evidence. Upgrade the CLI and desktop node
 together before selecting the new setting.
+
+### Idempotent requests and resuming a workflow
+
+Supply one stable request ID per intended ChatGPT session. Reuse it when
+retrying after a timeout, process interruption or ambiguous command exit.
+The ID is local to the Git common directory and bound to the original
+description, scope, operation and security selector.
+
+```sh
+REQUEST_ID="$(uuidgen)" # save this before retrying; never regenerate it on retry
+ITEM=$(erm work session "Repair the verifier" --app erm --request-id "$REQUEST_ID" --json | jq -er '.id')
+erm work resume "$ITEM" --patch ~/Downloads/erm-verifier.patch
+```
+
+The reservation records the request ID atomically before creating the
+worktree. A repeated request returns the existing item (and its current
+export, if still exported), or completes an interrupted initial
+reservation. It does not replace an exported token or reset an advanced
+candidate. A different description/scope/operation with the same ID is
+rejected. Use a different ID for another intentional session even if
+its title is identical. Without an explicit request ID, each CLI
+session invocation is a new logical request. Workbench persists an
+unacknowledged draft's ID before submitting it and reuses the ID on
+retry of that same draft, including after a window restart. Successful
+creation consumes the draft so a later identical description can
+create a separate item.
+
+`resume ITEM [--patch FILE]` loads the current durable state, restores an
+interrupted reservation, exports if necessary, imports an explicitly
+specified patch, prepares it, and schedules an unattempted candidate
+once. The active worker determines the verification profile. Repeated
+explicit imports of the same patch into the same current item/token
+return the existing item; a different target, stale token, or implicit
+duplicate is not silently accepted. A previously failed or aborted
+verification remains available for review; use explicit `retry ITEM`
+to schedule another attempt. Resume never accepts, queues for merge,
+merges, overwrites a conflicting patch or retries a failed build without
+approval. If the patch was already received, `resume ITEM` needs no
+local patch file.
+
+### Ledger lock wait
+
+The Workbench pool's **Ledger wait (ms)** field controls how long each
+new ledger/request-lock acquisition waits. The default is 30000 ms;
+the valid range is 100–300000 ms. Apply persists the value for the
+repository and all linked worktrees.
+
+```sh
+erm work worker pool --workers 2 --schedulers 8 --lock-timeout-ms 30000
+erm work worker status --json
+```
+
+Omitting `--lock-timeout-ms` preserves the saved value. The node default
+can be set using `lock_timeout_ms => 30000` in the existing `pool` map.
+The wait uses a monotonic deadline, cancellable exponential backoff
+(up to 1 second) and jitter; a timeout reports elapsed time and observed
+lock owner, and never removes a live owner's lock. New operations read
+the saved limit. This is a wait budget per acquisition, not a timeout
+for a build or the entire multi-stage workflow. Other internal locks
+keep their existing independent budgets.
+
+Keyed session archives and optional title inference run outside the
+ledger critical section. The resulting export is published only if the
+item still matches the original snapshot, using the freshly read ledger
+to preserve unrelated changes. A timeout before publication discards
+the unrecorded archive. A hard process exit or ambiguous filesystem
+write can still leave an unrecorded archive; `doctor` reports orphan
+exports. Recovery never guesses which orphan to adopt. Worktree
+creation, legacy explicit export/prepare, and exclusive manual
+verification/integration still use existing ledger transactions.
+Install matching CLI and desktop releases before using the new policy.

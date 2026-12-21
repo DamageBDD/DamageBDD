@@ -46,6 +46,7 @@ workbench() ->
                     Read(wb_pool_workers,text)=:=<<"1">> end),
         ?assertEqual(<<"Fail fast">>,Read(wb_pool_mode,label)),
         ?assertEqual(<<"Candidate first">>,Read(wb_pool_strategy,label)),
+        ?assertEqual(<<"30000">>,Read(wb_pool_timeout,text)),
         ?assertEqual(true,Read(wb_pool_strategy,enable)),
         ok=gtkgs:inject(W(wb_pool_strategy),clicked,#{}),
         wait(fun()->Read(wb_pool_strategy,label)=:=<<"Merge first">> end),
@@ -53,9 +54,14 @@ workbench() ->
         wait(fun()->Read(wb_pool_mode,label)=:=<<"Collect all failures">> end),
         Set(wb_pool_workers,<<"2">>),
         Set(wb_pool_schedulers,<<"8">>),
+        Set(wb_pool_timeout,<<"45000">>),
         Click(wb_pool_apply,<<"Verifier pool settings saved">>),
-        ?assertMatch(#{max_workers:=2,schedulers:=8,verification_mode:=<<"collect_all">>,verification_strategy:=<<"merge_first">>},
+        ?assertMatch(#{max_workers:=2,schedulers:=8,verification_mode:=<<"collect_all">>,verification_strategy:=<<"merge_first">>,lock_timeout_ms:=45000},
                      erm_work_pool:settings(erm_work_worker:home(Repo))),
+        Set(wb_pool_timeout,<<"99">>),
+        Click(wb_pool_apply,<<"Invalid verifier pool setting">>),
+        ?assertEqual(45000,maps:get(lock_timeout_ms,erm_work_pool:settings(erm_work_worker:home(Repo)))),
+        Set(wb_pool_timeout,<<"45000">>),
         Set(wb_pool_workers,<<"0">>),
         Click(wb_pool_apply,<<"Invalid verifier pool setting">>),
         ?assertEqual(2,maps:get(max_workers,erm_work_pool:settings(erm_work_worker:home(Repo)))),
@@ -111,12 +117,12 @@ workbench() ->
         wait(fun() -> Read(wb_recent, items) =:= [Other, Repo] andalso
                       maps:get(job, sys:get_state(Pid)) =:= idle end),
         wait(fun()->Read(wb_pool_strategy,label)=:=<<"Candidate first">> andalso
-                    Read(wb_pool_strategy,enable) end),
+                    Read(wb_pool_strategy,enable) andalso Read(wb_pool_timeout,text)=:=<<"30000">> end),
         ok = gtkgs:inject(W(wb_recent), selection_changed, #{index => 1}),
         wait(fun() -> Read(wb_repo, text) =:= Repo andalso
                       Read(wb_rows, items) =/= [] andalso
                       maps:get(job, sys:get_state(Pid)) =:= idle end),
-        wait(fun()->Read(wb_pool_strategy,label)=:=<<"Merge first">> end),
+        wait(fun()->Read(wb_pool_strategy,label)=:=<<"Merge first">> andalso Read(wb_pool_timeout,text)=:=<<"45000">> end),
         ok = gtkgs:inject(W(wb_pool_strategy), clicked, #{}),
         wait(fun()->Read(wb_pool_strategy,label)=:=<<"Candidate first">> end),
         Click(wb_pool_apply,<<"Verifier pool settings saved">>),
@@ -154,11 +160,31 @@ session(Pid, Repo, Downloads, Widgets) ->
     wait(fun() -> maps:get(watching, State()) =:= false andalso maps:get(poll, State()) =:= idle end),
     PausedCursor = maps:get(cursor, State()),
     ?assertEqual(<<"Resume updates">>, Read(wb_watch, label)),
-    ok = gtkgs:config(W(wb_query), {text, <<"Parallel wallet tab">>}),
+    Query = <<"Parallel wallet tab">>,
+    ok = gtkgs:config(W(wb_query), {text, Query}),
+    Home = erm_work_worker:home(Repo),
+    wait(fun()->maps:get(<<"state">>,erm_work_worker:status(Home))=:=<<"running">> end),
+    _=erm_work_pool:configure(Repo,1,4,undefined,undefined,100),
+    Parent=self(), Lock=filename:join(Home,<<"native.lock">>),
+    {Holder,Ref}=spawn_monitor(fun()->erm_work_os:lock(Lock,fun()->
+        Parent!locked,receive unlock->ok after 5000->error(lock_timeout) end
+    end) end),
+    receive locked->ok after 2000->error(no_lock) end,
+    try
+        Click(wb_session),
+        wait(fun()-> binary:match(Read(wb_note,label),<<"Workbench is busy">>)=/=nomatch
+             andalso maps:get(job,State())=:=idle end)
+    after Holder!unlock end,
+    receive {'DOWN',Ref,process,Holder,normal}->ok after 2000->error(no_release) end,
+    RequestDigest=erm_work_flow:request_digest(<<"session">>,Query,<<"apps/erm">>,null),
+    Draft=filename:join(Home,<<"ui-request-",RequestDigest/binary>>),
+    {ok,RequestKey}=file:read_file(Draft),
+    _=erm_work_pool:configure(Repo,1,4,undefined,undefined,30000),
     Click(wb_session),
     wait(fun() -> binary:match(Read(wb_note, label), <<"Snapshot ready">>) =/= nomatch end),
-    [#{<<"token">> := Token, <<"base">> := Base, <<"archive">> := Archive, <<"id">> := Id}] =
-        maps:get(rows, State()),
+    [#{<<"token">> := Token, <<"base">> := Base, <<"archive">> := Archive, <<"id">> := Id,
+       <<"request_id">>:=RequestKey}] = maps:get(rows, State()),
+    wait(fun()->not filelib:is_regular(Draft) end),
     ?assert(filelib:is_regular(Archive)),
     ?assertEqual(<<"Copy archive path">>, Read(wb_copy_extra, label)),
     Click(wb_copy_extra),

@@ -2,6 +2,7 @@
 %% foreground job slot. Approval, integration and deployment remain explicit.
 -module(erm_workbench).
 -behaviour(gen_server).
+-include_lib("kernel/include/file.hrl").
 -export([show/0, start_link/0, close/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -347,7 +348,44 @@ submit(Kind, Args, S) ->
         session -> "Preparing a ChatGPT snapshot…";
         _ -> "Loading work…"
     end),
-    spawn_job(Kind, fun() -> run(Args) end, clear(S)).
+    spawn_job(Kind, fun() -> submit_request(Kind,Args) end, clear(S)).
+
+%% Keep a request key on disk before the first write. A failed/aborted
+%% click (including a window or VM crash) reuses the same key when the
+%% same draft is submitted. A confirmed success consumes only that draft.
+submit_request(Kind,Args=["--repo",Repo,_,Query,"--scope",Scope])
+  when Kind=:=session; Kind=:=new ->
+    try
+        Home=erm_work_worker:home(Repo),
+        Digest=erm_work_flow:request_digest(atom_to_binary(Kind),Query,Scope,null),
+        Path=filename:join(Home,<<"ui-request-",Digest/binary>>),
+        Key=erm_work_os:lock(<<Path/binary,".lock">>,fun()->draft_key(Path) end),
+        case run(Args++["--request-id",Key]) of
+            #{<<"request_id">>:=Key}=Item -> {draft_result,Path,Key,Item};
+            Other -> Other
+        end
+    catch throw:{work_error,Why} -> {error,line(Why)} end;
+submit_request(_,Args) -> run(Args).
+
+draft_key(Path) ->
+    Uid=erm_work_os:uid(),
+    case file:read_link_info(Path) of
+        {error,enoent} ->
+            Key=erm_work_os:key(),
+            ok=erm_work_os:atomic_write(Path,Key), Key;
+        {ok,#file_info{type=regular,mode=M,uid=Uid,links=1,size=32}} when M band 8#077=:=0 ->
+            {ok,Key}=file:read_file(Path),
+            erm_work_os:require(re:run(Key,<<"^[a-f0-9]{32}$">>,[{capture,none}])=:=match,
+                                "Invalid pending Workbench request key"), Key;
+        _ -> erm_work_os:require(false,"Unsafe pending Workbench request key")
+    end.
+
+ack_draft(Path,Key) ->
+    %% If acknowledgement fails, keep the key. Replaying it is safe.
+    try erm_work_os:lock(<<Path/binary,".lock">>,fun()->
+        case file:read_file(Path) of {ok,Key}->file:delete(Path); _->ok end
+    end) catch _:_ -> ok end.
+
 
 spawn_job(Kind, Fun, S) ->
     controls(false),
@@ -450,11 +488,13 @@ short(Sha) -> binary:part(Sha, 0, min(12, byte_size(Sha))).
 pool_view(#{<<"max_workers">>:=W,<<"schedulers">>:=C}=P,S) ->
     Mode=maps:get(<<"verification_mode">>,P,<<"fail_fast">>),
     Strategy=maps:get(<<"verification_strategy">>,P,<<"candidate_first">>),
-    Pair={W,C,Mode,Strategy},
+    Timeout=maps:get(<<"lock_timeout_ms">>,P,30000),
+    Pair={W,C,Mode,Strategy,Timeout},
     {Selected,SelectedStrategy}=case maps:get(pool_display,S,undefined) of
         Pair -> {maps:get(pool_mode,S),maps:get(pool_strategy,S)};
         _ -> set(wb_pool_workers,{text,integer_to_binary(W)}),
              set(wb_pool_schedulers,{text,integer_to_binary(C)}),
+             set(wb_pool_timeout,{text,integer_to_binary(Timeout)}),
              set(wb_pool_mode,{label,mode_label(Mode)}),
              set(wb_pool_strategy,{label,strategy_label(Strategy)}), {Mode,Strategy}
     end,
@@ -480,9 +520,9 @@ configure_pool(#{target:=Repo,pool_display:=Display}=S) when is_binary(Repo), Di
     case input(wb_repo)=:=Repo andalso saved(Repo,S) of
         true ->
             W=input(wb_pool_workers), C=input(wb_pool_schedulers), Mode=maps:get(pool_mode,S),
-            Strategy=maps:get(pool_strategy,S),
+            Strategy=maps:get(pool_strategy,S), Timeout=input(wb_pool_timeout),
             perform(pool,Repo,fun() ->
-                erm_work:request(["--repo",Repo,"worker","pool","--workers",W,"--schedulers",C,"--mode",Mode,"--strategy",Strategy])
+                erm_work:request(["--repo",Repo,"worker","pool","--workers",W,"--schedulers",C,"--mode",Mode,"--strategy",Strategy,"--lock-timeout-ms",Timeout])
             end,S);
         false -> S
     end;
@@ -538,6 +578,10 @@ run(Args) ->
         {error, Reason} -> {error, line(Reason)}
     end.
 
+render(Kind,{draft_result,Path,Key,Item},S) ->
+    Result=render(Kind,Item,S),
+    ack_draft(Path,Key),
+    Result;
 render(cancelled, {aborted, _}, S) ->
     message("Refresh aborted. Refresh again to check the latest state."), clear(S#{pending := true});
 render(Kind, {aborted, _}, S) when Kind =:= status; Kind =:= find; Kind =:= repos ->
@@ -595,6 +639,10 @@ render(session, #{<<"archive">> := Archive} = Item, S) when is_binary(Archive) -
     set(wb_query, {text, <<>>}),
     message("Snapshot ready. Open ERM Chat or attach the archive to ChatGPT."),
     rows([Item#{<<"detail">> => Archive}], S);
+render(session, #{<<"id">> := _} = Item, S) ->
+    set(wb_query,{text,<<>>}),
+    message("Existing session resumed. Continue from its recorded state."),
+    rows([Item],S);
 render(new, #{<<"title">> := Title, <<"path">> := _} = Item, S) when is_binary(Title) ->
     set(wb_query, {text, <<>>}),
     message("Worktree created. Refresh to show all work."),
@@ -844,7 +892,7 @@ line(_) -> <<>>.
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
                                   wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker,
-                                  wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy,
+                                  wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy, wb_pool_timeout,
                                   wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) ->
@@ -894,6 +942,9 @@ build(Repo) ->
     widget(label, undefined, Pool, [{label, "Schedulers/job"}]),
     entry(Pool, wb_pool_schedulers, "BEAM schedulers per job (1–32)",
           [{text,"4"},{hexpand,false},{width_chars,4}]),
+    widget(label, undefined, Pool, [{label, "Ledger wait (ms)"}]),
+    entry(Pool, wb_pool_timeout, "Maximum wait for ledger lock (100–300000 ms)",
+          [{text,"30000"},{hexpand,false},{width_chars,7}]),
     Policy = row(PoolBox),
     widget(label, undefined, Policy, [{label, "Failure handling"}]),
     button(Policy, wb_pool_mode, "Fail fast", [{enable,false},{tooltip,

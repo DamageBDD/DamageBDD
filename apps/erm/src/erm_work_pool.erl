@@ -2,7 +2,7 @@
 %% process's BEAM flags. A slot's scheduler allocation is immutable.
 -module(erm_work_pool).
 -include_lib("kernel/include/file.hrl").
--export([settings/1, configure/3, configure/4, configure/5, verification_mode/1, verification_strategy/1, with_verification_mode/2, resources/0, plan/5, admit/6, status/2,
+-export([settings/1, configure/3, configure/4, configure/5, configure/6, verification_mode/1, verification_strategy/1, with_verification_mode/2, resources/0, plan/5, admit/6, status/2,
          scheduler_flags/0, with_schedulers/2, scheduler_count/0]).
 -import(erm_work_os,[require/2]).
 -define(GIB, (1 bsl 30)).
@@ -12,7 +12,7 @@ defaults() ->
     Pool = maps:get(pool,Env,#{}),
     Default=#{max_workers=>1,schedulers=>4,host_max_workers=>4,
               reserve_gib=>12,worker_gib=>8,thermal_c=>80,verification_mode=><<"fail_fast">>,
-              verification_strategy=><<"candidate_first">>},
+              verification_strategy=><<"candidate_first">>,lock_timeout_ms=>30000},
     require(is_map(Pool),"Invalid verifier pool settings"),
     validate(maps:merge(Default,maps:with(maps:keys(Default),Pool))).
 
@@ -21,7 +21,7 @@ validate(P) ->
         V = maps:get(K,P), require(is_integer(V) andalso V>=Min andalso V=<Max,
                                   ["Invalid verifier pool setting ",atom_to_binary(K)])
     end,[{max_workers,1,16},{host_max_workers,1,32},{schedulers,1,32},
-         {reserve_gib,1,256},{worker_gib,1,256},{thermal_c,50,95}]),
+         {reserve_gib,1,256},{worker_gib,1,256},{thermal_c,50,95},{lock_timeout_ms,100,300000}]),
     require(lists:member(maps:get(verification_mode,P),[<<"fail_fast">>,<<"collect_all">>]),
             "Invalid verification mode (fail_fast or collect_all)"),
     require(lists:member(maps:get(verification_strategy,P),[<<"candidate_first">>,<<"merge_first">>]),
@@ -40,7 +40,8 @@ settings(Home) ->
                 #{<<"max_workers">>:=W,<<"schedulers">>:=S}=Stored=json:decode(B),
                 Mode=maps:get(<<"verification_mode">>,Stored,maps:get(verification_mode,D)),
                 Strategy=maps:get(<<"verification_strategy">>,Stored,maps:get(verification_strategy,D)),
-                validate(D#{max_workers:=W,schedulers:=S,verification_mode:=Mode,verification_strategy:=Strategy})
+                Timeout=maps:get(<<"lock_timeout_ms">>,Stored,maps:get(lock_timeout_ms,D)),
+                validate(D#{max_workers:=W,schedulers:=S,verification_mode:=Mode,verification_strategy:=Strategy,lock_timeout_ms:=Timeout})
             catch _:_ -> throw({work_error,<<"Invalid verifier pool settings">>}) end;
         _ -> throw({work_error,<<"Unsafe verifier pool settings file">>})
     end.
@@ -52,16 +53,20 @@ configure(Repo,Workers,Schedulers,Requested) ->
     configure(Repo,Workers,Schedulers,Requested,undefined).
 
 configure(Repo,Workers,Schedulers,Requested,RequestedStrategy) ->
+    configure(Repo,Workers,Schedulers,Requested,RequestedStrategy,undefined).
+
+configure(Repo,Workers,Schedulers,Requested,RequestedStrategy,RequestedTimeout) ->
     require(erm_work_sup:allowed(),"Use the unprivileged desktop account"),
     Home = erm_work_worker:home(Repo),
     erm_work_os:lock(erm_work_worker:path(Home,<<"pool.lock">>),fun() ->
         Current=settings(Home),
         Mode=case Requested of undefined -> maps:get(verification_mode,Current); _ -> Requested end,
         Strategy=case RequestedStrategy of undefined -> maps:get(verification_strategy,Current); _ -> RequestedStrategy end,
-        P=validate(Current#{max_workers:=Workers,schedulers:=Schedulers,verification_mode:=Mode,verification_strategy:=Strategy}),
+        Timeout=case RequestedTimeout of undefined -> maps:get(lock_timeout_ms,Current); _ -> RequestedTimeout end,
+        P=validate(Current#{max_workers:=Workers,schedulers:=Schedulers,verification_mode:=Mode,verification_strategy:=Strategy,lock_timeout_ms:=Timeout}),
         erm_work_os:checkpoint(),
         ok=erm_work_os:atomic_write(erm_work_worker:path(Home,<<"pool.json">>),
-            json:encode(#{max_workers=>Workers,schedulers=>Schedulers,verification_mode=>Mode,verification_strategy=>Strategy})),
+            json:encode(#{max_workers=>Workers,schedulers=>Schedulers,verification_mode=>Mode,verification_strategy=>Strategy,lock_timeout_ms=>Timeout})),
         public(P)
     end).
 
@@ -205,8 +210,8 @@ status(Home,Published) ->
     P=public(settings(Home)),
     Current=maps:get(<<"pool">>,Published,#{}),
     case file:read_link_info(erm_work_worker:path(Home,<<"pool.json">>)) of
-        {error,enoent} -> maps:merge(maps:merge(P,Current),maps:with([<<"verification_mode">>,<<"verification_strategy">>],P));
-        _ -> maps:merge(maps:merge(P,Current),maps:with([<<"max_workers">>,<<"schedulers">>,<<"verification_mode">>,<<"verification_strategy">>],P))
+        {error,enoent} -> maps:merge(maps:merge(P,Current),maps:with([<<"verification_mode">>,<<"verification_strategy">>,<<"lock_timeout_ms">>],P));
+        _ -> maps:merge(maps:merge(P,Current),maps:with([<<"max_workers">>,<<"schedulers">>,<<"verification_mode">>,<<"verification_strategy">>,<<"lock_timeout_ms">>],P))
     end.
 
 with_schedulers(N,Fun) when is_integer(N),N>=1,N=<32 ->
