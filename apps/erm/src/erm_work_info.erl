@@ -174,6 +174,7 @@ guidance(#{repo := Repo, main := Main} = Store, #{<<"state">> := State} = Item) 
         case Action of
             status -> <<"git -C ", (quote(Detail))/binary, " status --short">>;
             merge_blocked -> command(Store, Repo, history, maps:get(<<"id">>, Item));
+            preview -> <<(command(Store, Repo, review, maps:get(<<"id">>, Item)))/binary, " --preview">>;
             _ -> command(Store, Repo, Action, maps:get(<<"id">>, Item))
         end
     catch error:_ -> <<>> end,
@@ -242,11 +243,14 @@ status_label(_, Verb, #{<<"state">> := State} = Item) ->
         <<"auto_verifying">> -> <<"Verifying">>;
         <<"review">> when Verb =:= history -> <<"Verification failed">>;
         <<"review">> -> <<"Ready for review">>;
-        <<"checked">> -> <<"Structural check passed">>;
+        <<"checked">> ->
+            case merged_only(Item) of true -> <<"Merged preview check passed">>; false -> <<"Structural check passed">> end;
         <<"verified">> ->
-            case maps:get(<<"profile">>, Item, null) of
-                <<"compile">> -> <<"Compile passed">>;
-                <<"eunit">> -> <<"EUnit passed">>;
+            case {merged_only(Item),maps:get(<<"profile">>, Item, null)} of
+                {true,<<"compile">>} -> <<"Merged preview compile passed">>;
+                {true,<<"eunit">>} -> <<"Merged preview EUnit passed">>;
+                {false,<<"compile">>} -> <<"Compile passed">>;
+                {false,<<"eunit">>} -> <<"EUnit passed">>;
                 _ -> <<"Check verification history">>
             end;
         <<"accepted">> -> <<"Accepted on work branch">>;
@@ -255,6 +259,11 @@ status_label(_, Verb, #{<<"state">> := State} = Item) ->
         <<"queued">> -> <<"Merge blocked">>;
         _ -> binary:replace(State, <<"_">>, <<" ">>, [global])
     end.
+
+merged_only(Item) ->
+    Preview=maps:get(<<"preview">>,Item,null),
+    maps:get(<<"verification_strategy">>,Item,null)=:=<<"merge_first">> andalso
+        is_binary(Preview) andalso Preview=/=maps:get(<<"candidate">>,Item,null).
 
 %% Allow-list actions independently of copied shell hints. Even a blocked
 %% checkout can show its immutable candidate and ledger history.
@@ -278,6 +287,7 @@ transitions(<<"received">>, _, _) -> [prepare, repair];
 transitions(<<"repair">>, _, _) -> [repair];
 transitions(<<"review">>, _, _) -> [verify, retry, repair];
 transitions(<<"checked">>, _, _) -> [verify, retry, repair];
+transitions(<<"verified">>, retry, #{<<"verification_strategy">> := <<"merge_first">>}) -> [verify,retry,repair];
 transitions(<<"verified">>, _, #{<<"profile">> := P}) when P =:= <<"compile">>; P =:= <<"eunit">> ->
     [accept, retry, repair];
 transitions(<<"verified">>, _, _) -> [verify, repair];
@@ -390,14 +400,18 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
         _ -> maps:get(<<"auto_log">>,I,<<>>)
     end,
     Reason = string:trim(Why, trailing, ". "),
-    {<<"Automatic verification stopped. ", Reason/binary,
+    {<<"Verification stopped. ", Reason/binary,
        ". View the log, draft a report to Codex or retry checks.">>, history, Log};
 action(_, _, <<"received">>) -> {<<"Prepare the patch in an isolated Git index, then review the diff.">>, prepare, <<>>};
 action(_, _, <<"repair">>) -> {<<"Check history for the patch error. Run repair for a corrected export.">>, history, <<>>};
 action(_, _, <<"checked">>) -> {<<"Only the structural check passed. Choose Verify EUnit before accepting.">>, verify, <<>>};
 action(#{main := Main}, #{<<"preview_main">> := Old}, <<"verified">>) when is_binary(Old), Old =/= Main ->
     {<<"Main has moved. Retry checks for a fresh merged preview. Review diff before accepting.">>, retry, <<>>};
-action(_, _, <<"verified">>) -> {<<"Review diff, then accept the candidate on its work branch. Main stays unchanged.">>, review, <<>>};
+action(_, Item, <<"verified">>) ->
+    case merged_only(Item) of
+        true -> {<<"Merged preview passed. Original candidate was not checked separately. Review the preview before accepting; main stays unchanged.">>, preview, <<>>};
+        false -> {<<"Review diff, then accept the candidate on its work branch. Main stays unchanged.">>, review, <<>>}
+    end;
 action(_, _, <<"accepted">>) -> {<<"Queue for merge to prepare integration with local main.">>, queue, <<>>};
 action(#{events := Events, main := Main} = Store, #{<<"id">> := Id, <<"candidate">> := Candidate}, S)
   when S =:= <<"review">>; S =:= <<"queued">> ->

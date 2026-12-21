@@ -45,12 +45,16 @@ workbench() ->
         wait(fun()->Read(wb_pool,show) andalso Read(wb_pool_mode,enable) andalso
                     Read(wb_pool_workers,text)=:=<<"1">> end),
         ?assertEqual(<<"Fail fast">>,Read(wb_pool_mode,label)),
+        ?assertEqual(<<"Candidate first">>,Read(wb_pool_strategy,label)),
+        ?assertEqual(true,Read(wb_pool_strategy,enable)),
+        ok=gtkgs:inject(W(wb_pool_strategy),clicked,#{}),
+        wait(fun()->Read(wb_pool_strategy,label)=:=<<"Merge first">> end),
         ok=gtkgs:inject(W(wb_pool_mode),clicked,#{}),
         wait(fun()->Read(wb_pool_mode,label)=:=<<"Collect all failures">> end),
         Set(wb_pool_workers,<<"2">>),
         Set(wb_pool_schedulers,<<"8">>),
         Click(wb_pool_apply,<<"Verifier pool settings saved">>),
-        ?assertMatch(#{max_workers:=2,schedulers:=8,verification_mode:=<<"collect_all">>},
+        ?assertMatch(#{max_workers:=2,schedulers:=8,verification_mode:=<<"collect_all">>,verification_strategy:=<<"merge_first">>},
                      erm_work_pool:settings(erm_work_worker:home(Repo))),
         Set(wb_pool_workers,<<"0">>),
         Click(wb_pool_apply,<<"Invalid verifier pool setting">>),
@@ -62,6 +66,8 @@ workbench() ->
         Set(wb_pool_schedulers,<<"4">>),
         Click(wb_pool_apply,<<"Verifier pool settings saved">>),
         ?assertEqual(<<"fail_fast">>,erm_work_pool:verification_mode(Repo)),
+        ?assertEqual(<<"merge_first">>,erm_work_pool:verification_strategy(Repo)),
+        ?assertEqual(<<"Merge first">>,Read(wb_pool_strategy,label)),
         Click(wb_new, <<"Describe">>),
         Set(wb_query, <<"Repair wallet $(touch injected)">>),
         Click(wb_find, <<"0 work items">>),
@@ -104,10 +110,16 @@ workbench() ->
         Click(wb_trust, <<"0 work items">>),
         wait(fun() -> Read(wb_recent, items) =:= [Other, Repo] andalso
                       maps:get(job, sys:get_state(Pid)) =:= idle end),
+        wait(fun()->Read(wb_pool_strategy,label)=:=<<"Candidate first">> andalso
+                    Read(wb_pool_strategy,enable) end),
         ok = gtkgs:inject(W(wb_recent), selection_changed, #{index => 1}),
         wait(fun() -> Read(wb_repo, text) =:= Repo andalso
                       Read(wb_rows, items) =/= [] andalso
                       maps:get(job, sys:get_state(Pid)) =:= idle end),
+        wait(fun()->Read(wb_pool_strategy,label)=:=<<"Merge first">> end),
+        ok = gtkgs:inject(W(wb_pool_strategy), clicked, #{}),
+        wait(fun()->Read(wb_pool_strategy,label)=:=<<"Candidate first">> end),
+        Click(wb_pool_apply,<<"Verifier pool settings saved">>),
         ok = gtkgs:inject(Window, hidden, #{}),
         wait(fun() -> whereis(erm_workbench) =:= undefined end),
         ?assertEqual([], gtkgs:stylesheets()),

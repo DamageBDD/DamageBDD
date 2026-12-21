@@ -199,7 +199,7 @@ pool and confirm zero active jobs first.
 ### Verification mode
 
 **Fail fast** is the default for new and existing verifier-pool settings.
-In Workbench, select a trusted checkout, click **Verification mode** to
+In Workbench, select a trusted checkout, click **Failure handling** to
 switch between **Fail fast** and **Collect all failures**, and press **Apply**.
 The setting is shared by all worktrees of that checkout and affects new
 verification attempts only. The CLI uses the same persistent policy:
@@ -220,7 +220,7 @@ test timeout or fixture setup/cleanup failure) emits the source, reason and
 completed-test count, then exits nonzero. Bubblewrap reaps that attempt's
 private process namespace; ERM retains its log and records the existing
 `auto_failed` event and `review` state. The candidate is never accepted and
-the merged-preview phase is not attempted. The slot becomes available to
+any later verification phase is not attempted. The slot becomes available to
 the next queued item; independently running jobs are unaffected. EUnit
 may have already started concurrent tests before reporting a failure;
 the failing VM and its private namespace are stopped rather than waiting
@@ -231,3 +231,48 @@ build failures, sandbox errors and wall-time limits stop both modes.
 No candidate files or Rebar settings are rewritten. The reporter is
 loaded from the same installed release as the verifier. Upgrade CLI and
 desktop node together and restart the ERM user service after installation.
+
+### Verification order (merge-first)
+
+Set **Verification order** in the Workbench verifier pool and press
+**Apply**. This setting is independent of **Verification mode** (failure
+handling). Existing repositories retain **Candidate first** by default.
+
+```sh
+erm work worker pool --workers 2 --schedulers 8 --mode fail_fast --strategy merge_first
+erm work worker status --json
+# Restore the previous order without changing failure handling:
+erm work worker pool --workers 2 --schedulers 8 --strategy candidate_first
+```
+
+- **Candidate first**: the automatic worker checks the original candidate
+  first. If its base differs from current local main, it also checks the
+  ECAI merged preview, but only after the original passes. Explicit
+  full-profile manual verification retains its original single-candidate
+  behavior.
+- **Merge first**: when main has advanced, create a private semantic
+  merge of the pinned main and immutable candidate, then verify that
+  combined commit directly. Do not execute the original candidate
+  separately. When the candidate already uses current main as its base,
+  verify it once, without creating a merge commit. Both the automatic
+  worker and manual full-profile verification honor this choice.
+
+A semantic conflict stops merge-first verification before tests begin;
+a failed preview remains in review with its own log. A successful
+preview records both pinned parents, the tested commit, strategy, and
+failure mode. Use **Merged preview** (or `erm work review ID --preview`)
+to inspect changes relative to the pinned main. Neither the preview nor
+verification modifies the worktree, candidate branch, or main. The
+automatic worker requeues a successful attempt if main moves during
+verification; manual verification requires a retry instead. A stale
+merge-first result cannot be accepted. The final merge continues to
+construct and verify a fresh, clean integration against current main
+before updating its ref; preview verification never replaces that gate.
+
+Omitting `--strategy` preserves the saved choice. For a node-wide
+default, set `verification_strategy => <<"merge_first">>` in the existing
+`pool` map. Both choices are snapshotted when a job is claimed, and a
+change affects future attempts. The optional `verify --module` diagnostic
+continues to inspect the immutable candidate and cannot change the
+work item's acceptance evidence. Upgrade the CLI and desktop node
+together before selecting the new setting.

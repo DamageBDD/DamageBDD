@@ -6,7 +6,7 @@
 
 main() -> main(init:get_plain_arguments()).
 main(["--version"]) ->
-    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1~n",
+    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1 + merge-first v1~n",
               [erlang:system_info(otp_release)]);
 main(Args) ->
     case run(Args) of
@@ -92,7 +92,7 @@ help() ->
       "  watch [--once] [--profile check|compile|eunit]    Observe the ERM node worker\n"
       "    --once prints one snapshot. --profile checks the active profile. Ctrl+C detaches.\n"
       "  worker start [--profile check|compile|eunit] | worker status | worker stop\n"
-      "  worker pool --workers N --schedulers N [--mode fail_fast|collect_all]   Set verifier policy\n"
+      "  worker pool --workers N --schedulers N [--mode fail_fast|collect_all] [--strategy candidate_first|merge_first]   Set verifier policy\n"
       "  rename [ITEM] --title TEXT | abandon [ITEM] --reason TEXT | checkpoint [ITEM]\n"
       "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
       "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] [--preview]\n"
@@ -137,7 +137,7 @@ spec(Cmd) ->
         <<"codex">> -> {required,["--message","--revise","--diagnostics","--history"],[]};
         <<"scan">> -> {none,[],[]};
         <<"watch">> -> {none,["--once","--profile"],[]};
-        <<"worker">> -> {required,["--profile","--workers","--schedulers","--mode"],[]};
+        <<"worker">> -> {required,["--profile","--workers","--schedulers","--mode","--strategy"],[]};
         <<"import">> -> {required,["--to"],[]};
         <<"associate">> -> {required,[],["--to"]};
         <<"dismiss">> -> {required,[],["--reason"]};
@@ -227,10 +227,12 @@ dispatch(<<"worker">>,<<"pool">>,Opts) ->
     Workers=pool_integer(maps:get(<<"--workers">>,Opts)),
     Schedulers=pool_integer(maps:get(<<"--schedulers">>,Opts)),
     erm_work_pool:configure(maps:get(<<"--repo">>,Opts,cwd()),Workers,Schedulers,
-                            maps:get(<<"--mode">>,Opts,undefined));
+                            maps:get(<<"--mode">>,Opts,undefined),
+                            maps:get(<<"--strategy">>,Opts,undefined));
 dispatch(<<"worker">>,Action,Opts) ->
     require(not maps:is_key(<<"--workers">>,Opts) andalso not maps:is_key(<<"--schedulers">>,Opts)
-            andalso not maps:is_key(<<"--mode">>,Opts),
+            andalso not maps:is_key(<<"--mode">>,Opts)
+            andalso not maps:is_key(<<"--strategy">>,Opts),
             "Pool options require worker pool"),
     erm_work_worker:command(maps:get(<<"--repo">>,Opts,cwd()),Action,
                             maps:get(<<"--profile">>,Opts,undefined));

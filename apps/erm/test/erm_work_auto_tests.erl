@@ -33,6 +33,14 @@ automation_test_() ->
         {"parallel item leases isolate live attempts, crashes and manual verification",fun pool_parallel/1},
         {"supervised pool admits two distinct jobs and drains",fun pool_supervised/1},
         {"fail-fast mode persists and preserves other pool settings",fun verification_mode/1},
+        {"verification strategy persists independently of failure policy",fun verification_strategy/1},
+        {"merge-first tests only current main plus candidate and pins policy",fun merge_first/1},
+        {"merge-first same base verifies exactly once",fun merge_first_same/1},
+        {"merge-first conflict blocks every test and manual verification",fun merge_first_conflict/1},
+        {"merge-first failure retains the tested preview and its log",fun merge_first_failed/1},
+        {"merge-first requeues if main advances during the attempt",fun merge_first_stale/1},
+        {"merge-first manual check uses private preview",fun merge_first_manual/1},
+        {"candidate-first still stops before preview on original failure",fun candidate_first_failure/1},
         {"failed attempt releases its lease while another verifier continues",fun pool_failure_isolated/1},
         {"forgetting a checkout revokes automatic intake", fun forgotten/1}
     ]].
@@ -758,6 +766,159 @@ verification_mode(Repo) ->
         ?assertEqual(<<"collect_all">>,erm_work_pool:verification_mode(Repo))
     end),
     ?assertEqual(<<"fail_fast">>,erm_work_pool:verification_mode(Repo)).
+
+verification_strategy(Repo) ->
+    Home=erm_work_worker:home(Repo),
+    ok=erm_work_os:atomic_write(erm_work_worker:path(Home,<<"pool.json">>),
+        json:encode(#{max_workers=>2,schedulers=>6,verification_mode=><<"collect_all">>})),
+    ?assertEqual(<<"candidate_first">>,erm_work_pool:verification_strategy(Repo)),
+    Set=fun(Options)->run(Repo,["worker","pool","--workers","2","--schedulers","6"|Options]) end,
+    ?assertMatch(#{<<"verification_mode">>:=<<"collect_all">>,<<"verification_strategy">>:=<<"merge_first">>},
+        Set(["--strategy","merge_first"])),
+    ?assertMatch(#{<<"verification_mode">>:=<<"fail_fast">>,<<"verification_strategy">>:=<<"merge_first">>},
+        Set(["--mode","fail_fast"])),
+    ?assertMatch(#{<<"verification_strategy">>:=<<"merge_first">>},Set([])),
+    ?assertMatch(#{<<"pool">>:=#{<<"verification_strategy">>:=<<"merge_first">>}},
+        run(Repo,["worker","status"])),
+    ?assertMatch({error,_},request(Repo,["worker","pool","--workers","2","--schedulers","6","--strategy","bogus"])),
+    ?assertMatch({error,_},request(Repo,["worker","status","--strategy","merge_first"])),
+    ?assertMatch(#{max_workers:=2,schedulers:=6,verification_strategy:=<<"merge_first">>},
+        erm_work_pool:settings(Home)).
+
+strategy(Repo,Name) ->
+    run(Repo,["worker","pool","--workers","1","--schedulers","4","--strategy",Name]).
+
+advance_main(Repo,Path,Value) ->
+    ok=file:write_file(filename:join(Repo,Path),Value),
+    git(Repo,["commit","-qam","advance main"]),
+    oid(Repo,<<"HEAD">>).
+
+%% The injection point is exactly the production verifier invocation, not
+%% the semantic merge or publication. Count the executed Git objects.
+targets(Repo,A,Profile,Run) ->
+    erm_work_auto:one_id(Repo,Profile,fixture,id(A),fun(R,Job,Main)->
+        erm_work_auto:verify_candidate(R,Job,Main,Run)
+    end).
+
+merge_first(Repo) ->
+    A=enqueue(Repo,<<"candidate change">>),
+    Candidate=maps:get(<<"candidate">>,A),
+    Upstream=advance_main(Repo,<<"apps/damage/example">>,<<"upstream fix\n">>),
+    strategy(Repo,"merge_first"),
+    put(merge_first_calls,[]),
+    Result=erm_work_auto:one_id(Repo,<<"eunit">>,fixture,id(A),fun(R,Job,Main)->
+        %% Applying a different policy while running must not change its target.
+        strategy(Repo,"candidate_first"),
+        erm_work_auto:verify_candidate(R,Job,Main,fun(R1,Commit,Profile,Log)->
+            put(merge_first_calls,[Commit|get(merge_first_calls)]),
+            ?assertEqual(<<"eunit">>,Profile),
+            case Commit =:= Candidate of
+                true -> false;
+                false ->
+                    ?assertEqual(Upstream,oid(R1,<<Commit/binary,"^1">>)),
+                    ?assertEqual(Candidate,oid(R1,<<Commit/binary,"^2">>)),
+                    ?assertEqual(<<"upstream fix">>,git(R1,["show",<<Commit/binary,":apps/damage/example">>])),
+                    ?assertEqual(<<"candidate change">>,git(R1,["show",<<Commit/binary,":apps/erm/example">>])),
+                    ok=file:write_file(Log,<<"preview passed\n">>),
+                    true
+            end
+        end)
+    end),
+    #{<<"state">>:=<<"verified">>,<<"preview">>:=Preview,<<"preview_main">>:=Upstream,
+      <<"log">>:=Log,<<"preview_log">>:=Log,<<"verification_strategy">>:=<<"merge_first">>,
+      <<"verification_mode">>:=<<"fail_fast">>}=Result,
+    ?assertEqual([Preview],erase(merge_first_calls)),
+    ?assertMatch(#{<<"review_commit">>:=Preview},run(Repo,["review",id(A),"--preview"])),
+    ?assertEqual({ok,<<"preview passed\n">>},file:read_file(Log)),
+    ?assertEqual(<<"Merged preview EUnit passed">>,maps:get(<<"status_label">>,run(Repo,["hint",id(A)]))),
+    New=advance_main(Repo,<<"apps/damage/example">>,<<"new main\n">>),
+    ?assertMatch({error,_},request(Repo,["accept",id(A)])),
+    ?assertNot(lists:member(<<"accept">>,maps:get(<<"actions">>,run(Repo,["hint",id(A)])))),
+    untouched(A),
+    {advanced,New}.
+
+merge_first_same(Repo) ->
+    A=enqueue(Repo,<<"same base">>),
+    Candidate=maps:get(<<"candidate">>,A),
+    strategy(Repo,"merge_first"),
+    put(merge_first_calls,[]),
+    ?assertMatch(#{<<"state">>:=<<"verified">>,<<"preview">>:=Candidate,<<"preview_log">>:=null},
+        targets(Repo,A,<<"eunit">>,fun(_,C,_,_)->put(merge_first_calls,[C|get(merge_first_calls)]),true end)),
+    ?assertEqual([Candidate],erase(merge_first_calls)),
+    untouched(A).
+
+merge_first_failed(Repo) ->
+    A=enqueue(Repo,<<"failed preview">>),
+    Candidate=maps:get(<<"candidate">>,A),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"upstream\n">>),
+    strategy(Repo,"merge_first"),
+    put(merge_first_calls,[]),
+    #{<<"state">>:=<<"review">>,<<"profile">>:=null,<<"preview">>:=Preview,
+      <<"preview_main">>:=Main,<<"log">>:=Log,<<"preview_log">>:=Log,
+      <<"auto_error">>:=<<"Merged preview failed">>}=
+        targets(Repo,A,<<"eunit">>,fun(_,C,_,L)->
+            put(merge_first_calls,[C|get(merge_first_calls)]),
+            ok=file:write_file(L,<<"first failing test\n">>),false
+        end),
+    ?assertEqual([Preview],erase(merge_first_calls)),
+    ?assertNotEqual(Candidate,Preview),
+    ?assertEqual({ok,<<"first failing test\n">>},file:read_file(Log)),
+    ?assertMatch({error,_},request(Repo,["accept",id(A)])),
+    untouched(A), {advanced,Main}.
+
+merge_first_conflict(Repo) ->
+    A=enqueue(Repo,<<"conflicting proposal">>),
+    B=enqueue(Repo,<<"manual conflict">>),
+    Main=advance_main(Repo,?EXAMPLE,<<"incompatible main\n">>),
+    strategy(Repo,"merge_first"),
+    put(merge_first_calls,[]),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"profile">>:=null,<<"auto_error">>:=<<"Cannot merge",_/binary>>},
+        targets(Repo,A,<<"eunit">>,fun(_,C,_,_)->put(merge_first_calls,[C]),true end)),
+    ?assertEqual([],erase(merge_first_calls)),
+    abort(Repo,B),
+    ?assertMatch({error,_},request(Repo,["verify",id(B),"--profile","check"])),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"profile">>:=null,<<"auto_error">>:=<<"Cannot merge",_/binary>>},item(Repo,B)),
+    untouched(A), untouched(B),
+    {advanced,Main}.
+
+merge_first_stale(Repo) ->
+    A=enqueue(Repo,<<"stale during tests">>),
+    _=advance_main(Repo,<<"apps/damage/example">>,<<"main one\n">>),
+    strategy(Repo,"merge_first"),
+    ?assertMatch(#{<<"state">>:=<<"verification_queued">>,<<"profile">>:=null,<<"preview">>:=null},
+        targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->
+            _=advance_main(Repo,<<"apps/damage/example">>,<<"main two\n">>),true
+        end)),
+    New=oid(Repo,<<"HEAD">>),
+    ?assertMatch(#{<<"state">>:=<<"checked">>,<<"preview_main">>:=New},
+        erm_work_auto:one_id(Repo,<<"check">>,fixture,id(A))),
+    untouched(A),
+    {advanced,New}.
+
+merge_first_manual(Repo) ->
+    A=enqueue(Repo,<<"manual preview">>),
+    Candidate=maps:get(<<"candidate">>,A),
+    abort(Repo,A),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"upstream\n">>),
+    strategy(Repo,"merge_first"),
+    #{<<"state">>:=<<"checked">>,<<"preview">>:=Preview,<<"preview_main">>:=Main,
+      <<"verification_strategy">>:=<<"merge_first">>,<<"preview_log">>:=Log,<<"log">>:=Log}=
+        run(Repo,["verify",id(A),"--profile","check"]),
+    ?assertEqual(Main,oid(Repo,<<Preview/binary,"^1">>)),
+    ?assertEqual(Candidate,oid(Repo,<<Preview/binary,"^2">>)),
+    ?assert(filelib:is_regular(Log)),
+    untouched(A), {advanced,Main}.
+
+candidate_first_failure(Repo) ->
+    A=enqueue(Repo,<<"old candidate failure">>),
+    Candidate=maps:get(<<"candidate">>,A),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"new main\n">>),
+    put(merge_first_calls,[]),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"preview">>:=null,
+                   <<"auto_error">>:=<<"Candidate verification failed">>},
+        targets(Repo,A,<<"eunit">>,fun(_,C,_,_)->put(merge_first_calls,[C|get(merge_first_calls)]),false end)),
+    ?assertEqual([Candidate],erase(merge_first_calls)),
+    untouched(A), {advanced,Main}.
 
 pool_failure_isolated(Repo) ->
     A=enqueue(Repo,<<"first failure">>), B=enqueue(Repo,<<"independent active">>),
