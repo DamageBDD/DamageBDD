@@ -1,5 +1,9 @@
 -module(erm_media_autoplay_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -include("erm_playlist.hrl").
 
 fresh_queue_joins_scan_test() ->
@@ -132,3 +136,4 @@ with_state(Tracks, Scanned, Statuses, Fun) ->
         lists:foreach(fun erase/1, [autoplay_tracks, autoplay_scanned_tracks,
                                    autoplay_statuses, autoplay_events, autoplay_mpv_entries])
     end.
+-endif.

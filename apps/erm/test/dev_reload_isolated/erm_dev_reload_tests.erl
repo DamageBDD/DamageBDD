@@ -1,6 +1,10 @@
 -module(erm_dev_reload_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 -define(A,erm_reload_fixture_a).
 -define(B,erm_reload_fixture_b).
 
@@ -263,3 +267,4 @@ with_repo(Fun)->
         persistent_term:erase(erm_reload_test_on_load),file:del_dir_r(Root),
         case Previous of undefined->application:unset_env(erm,dev_reload);{ok,V}->application:set_env(erm,dev_reload,V) end
     end.
+-endif.

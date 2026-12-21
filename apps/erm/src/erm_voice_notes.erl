@@ -29,7 +29,10 @@ review(Id,Speaker,Split,Text)->call({review,Id,Speaker,Split,Text}).
 analyze(Id)->call({job,Id,analysis}).
 transcribe(Id)->call({job,Id,transcription}).
 rebuild_model()->call(rebuild_model).
-evaluate_test()->call(evaluate_test).
+evaluate_test()->
+    try call(evaluate_test)
+    catch exit:{noproc,{gen_server,call,_}} -> {error,not_started}
+    end.
 export_dataset()->call(export_dataset).
 call(Q)->gen_server:call(?MODULE,Q,15000).
 init(Input)->

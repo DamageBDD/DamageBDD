@@ -22,7 +22,7 @@ cp "$ERM_RELOAD_TEST_ROOT/apps/erm/test/dev_reload_isolated/erm_sup.erl.fixture"
     filename:join([Root,"apps","erm","src","erm_optional_services.erl"]),
     filename:join(Tmp,"erm_reload_test_sup.erl"),filename:join(Tmp,"erm_share.erl"),filename:join(Tmp,"erm_sup.erl"),
     filename:join([Root,"apps","erm","test","dev_reload_isolated","erm_dev_reload_tests.erl"])],
- Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,{outdir,Tmp}])||F<-Files],
+ Results=[compile:file(F,[{d,erm_isolated},warnings_as_errors,return_errors,return_warnings,{outdir,Tmp}])||F<-Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end,Results) of
    true->ok;false->io:format("~p~n",[Results]),halt(1) end,
  true=code:add_patha(Tmp),ok=file:set_cwd(Tmp),

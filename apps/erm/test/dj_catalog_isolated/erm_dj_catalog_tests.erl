@@ -1,6 +1,10 @@
 -module(erm_dj_catalog_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 -define(CATALOG, erm_dj_catalog).
 -define(F, erm_dj_catalog_fixture).
 
@@ -352,7 +356,9 @@ with_catalog(Slots,Test) ->
                          "-" ++ os:getpid()),
     ok = file:make_dir(Root),
     _ = ?F:start(),
-    Opts = #{data_dir => Root, starter_root => false, quota_bytes => Slots * single_charge(), page_interval_ms => 2, retry_ms => 25,
+    %% Keep the disk probe active on the verifier's 256 MiB tmpfs.
+    Opts = #{data_dir => Root, starter_root => false, min_free_bytes => 1 bsl 20,
+             quota_bytes => Slots * single_charge(), page_interval_ms => 2, retry_ms => 25,
              audio_variant => full, provider_module => ?F, media_module => ?F, ipfs_module => ?F},
     try
         start_catalog(Opts),
@@ -393,3 +399,4 @@ await(Fun,Deadline) ->
                 false -> timer:sleep(10), await(Fun,Deadline)
             end
     end.
+-endif.

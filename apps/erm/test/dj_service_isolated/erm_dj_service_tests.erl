@@ -1,5 +1,9 @@
 -module(erm_dj_service_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 lifecycle_test()->
  D=tmp(), {ok,_}=erm_dj:start_link(#{data_dir=>D}),
  try
@@ -101,3 +105,4 @@ legacy_config_starts_supervised_catalog_on_dj_demand_test() ->
   gen_server:stop(Sup),application:unset_env(erm,dj),application:unset_env(erm,display_manager),
   file:del_dir_r(D)
  end.
+-endif.

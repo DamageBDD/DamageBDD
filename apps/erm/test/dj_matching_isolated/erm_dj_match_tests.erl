@@ -1,5 +1,9 @@
 -module(erm_dj_match_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -include("erm_playlist.hrl").
 -export([command/3]).
 
@@ -305,3 +309,4 @@ with_root(F)->
 stop(Name)->case whereis(Name) of undefined->ok;_->gen_server:stop(Name) end.
 restore_env(K,undefined)->application:unset_env(erm,K);
 restore_env(K,{ok,V})->application:set_env(erm,K,V).
+-endif.

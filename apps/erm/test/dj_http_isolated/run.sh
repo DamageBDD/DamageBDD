@@ -9,7 +9,7 @@ cp "$ECDJ_APP_ROOT/test/dj_http_isolated/gun.erl.fixture" "$ECDJ_TEST_DIR/gun.er
  App=os:getenv("ECDJ_APP_ROOT"), Tmp=os:getenv("ECDJ_TEST_DIR"),
  Files=[filename:join(Tmp,"gun.erl"), filename:join(App,"src/erm_dj_http.erl"),
         filename:join(App,"test/dj_http_isolated/erm_dj_http_protocol_tests.erl")],
- Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,{outdir,Tmp}]) || F<-Files],
+ Results=[compile:file(F,[{d,erm_isolated},warnings_as_errors,return_errors,return_warnings,{outdir,Tmp}]) || F<-Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end, Results) of
   false -> io:format("~p~n",[Results]), halt(1);
   true -> ok

@@ -615,6 +615,36 @@ An explicit `ERM_WORK_DEPS` override bypasses reuse. Set
 `ERM_WORK_BUILD_CACHE=0` to disable reads in the CLI or the worker's service
 environment. Restart the service after changing its environment.
 
+### Native EUnit requirements
+
+Full EUnit runs and focused `ecai_locate*` tests need the native
+`elocate` executable. When the snapshot includes ECAI's
+`scripts/build_locate.escript` and the executable is absent, the worker
+runs that builder inside the offline sandbox before Rebar stages the
+application's `priv/locate` directory. The builder's native toolchain
+must be available there. Its output stays in the disposable build.
+
+The motion and voice training suites use GTK4, Xvfb, xvfb-run, xauth,
+X keyboard data and xkbcomp. Voice training also uses xdotool. The
+sandbox supplies synthetic account records, loopback name resolution
+and private storage for compiled keyboard maps. It does not mount the
+desktop display or the host account database. Both GTK suites use Cairo
+with GLX disabled on their private Xvfb displays. When available, xdpyinfo
+or xdotool checks the authenticated display before the test starts.
+If the probe fails, inspect the Xvfb diagnostics in the suite output.
+A server crash at this stage prevents the native GTK checks from running.
+
+After the display probe, the motion and voice runners start Erlang with
+long names on `127.0.0.1`. The GTK supervisor derives the C-node host from
+that address. This uses the native loopback handshake without looking up
+the machine hostname. If the C-node exits before it becomes ready, check
+that EPMD and Erlang distribution can communicate on IPv4 loopback inside
+the sandbox. The tests require no external network access.
+
+Workbench runs the verifier from the installed release. Changes to the
+sandbox take effect after installing the updated desktop release and
+restarting its worker. Retrying a candidate alone uses the same verifier.
+
 ### Tests and timing
 
 To run the focused tests from a trusted checkout, use the OTP commands below.

@@ -1,5 +1,9 @@
 -module(erm_dj_catalog_starter_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -define(C,erm_dj_catalog).
 -define(F,erm_dj_catalog_fixture).
 -define(ROOT,<<"QmPZ4o2JpbEeEkvX2g9KZ9Pu6eauXS9EYjpeaTcCPZzxGg">>).
@@ -241,3 +245,4 @@ until(Fun,Deadline) ->
                 false -> timer:sleep(10),until(Fun,Deadline)
             end
     end.
+-endif.

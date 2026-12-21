@@ -1,6 +1,10 @@
 -module(erm_music_index_ecai_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 playlist_extraction_to_native_ecai_roundtrip_test() -> with_library(fun(D,Music) ->
     Path = audio(Music,"source.flac"),start_all(),
     {ok,[Expected]} = erm_music_index:select(#{artist => <<"Export artist">>,
@@ -100,3 +104,4 @@ with_library(F) ->
         file:del_dir_r(D)
     end.
 stop(Name) -> case whereis(Name) of undefined -> ok; _ -> gen_server:stop(Name) end.
+-endif.

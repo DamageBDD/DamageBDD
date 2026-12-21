@@ -4,14 +4,14 @@ ERM_INDEX_APP=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 ERM_INDEX_TMP=$(mktemp -d)
 export ERM_INDEX_APP ERM_INDEX_TMP
 trap 'rm -rf "$ERM_INDEX_TMP"' EXIT INT TERM
-"${ERL:-erl}" -noshell -eval '
+"${ERL:-erl}" -noshell ${JSX_EBIN:+-pa "$JSX_EBIN"} -eval '
  App=os:getenv("ERM_INDEX_APP"), Tmp=os:getenv("ERM_INDEX_TMP"),
  Files=[filename:join([App,"src",N++".erl"]) || N <-
    ["erm_music_index","erm_music_index_data","erm_dj_match","erm_dj","erm_dj_media",
     "erm_dj_http","erm_dj_ektoplazm","erm_dj_policy","erm_dj_ranker","erm_dj_engine",
     "playlist","media_scan"]] ++
    [filename:join(App,"test/music_index_isolated/erm_music_index_tests.erl")],
- Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,
+ Results=[compile:file(F,[{d,erm_isolated},warnings_as_errors,return_errors,return_warnings,
    {i,filename:join(App,"include")},{outdir,Tmp}]) || F <- Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end,Results) of
    true -> ok; false -> io:format("~p~n",[Results]),halt(1) end,

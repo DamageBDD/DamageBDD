@@ -1,6 +1,10 @@
 -module(erm_dj_http_protocol_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 request(Scenario, Extra) ->
     request(Scenario,Extra,<<"https://ektoplazm.com/source">>).
 request(Scenario,Extra,URL) ->
@@ -86,3 +90,4 @@ signed_file_server_test() ->
     ?assertEqual({error,untrusted_url},request(wrong_file,#{},Source)),
     ?assertEqual({error,untrusted_url},request(file_server,#{})),
     ?assertEqual({error,untrusted_url},erm_dj_http:validate_url(<<"https://ziggurat.ektoplazm.com/files/a.zip">>)).
+-endif.

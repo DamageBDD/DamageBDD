@@ -1,5 +1,9 @@
 -module(erm_music_revision_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -include("erm_playlist.hrl").
 
 queue_changes_leave_music_revision_stable_test() -> with_root(fun(D) ->
@@ -64,3 +68,4 @@ with_root(F) ->
         case OldPath of false -> os:unsetenv("PATH"); _ -> os:putenv("PATH",OldPath) end,
         file:del_dir_r(D)
     end.
+-endif.

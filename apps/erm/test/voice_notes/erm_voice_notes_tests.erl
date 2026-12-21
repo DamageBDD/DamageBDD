@@ -2,6 +2,10 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
 
+evaluation_without_server_test() ->
+    ?assertEqual(undefined, whereis(erm_voice_notes)),
+    ?assertEqual({error,not_started}, erm_voice_notes:evaluate_test()).
+
 partition_and_calibration_test()->
     Rows=dataset(),{ok,M}=erm_voice_notes_model:build(Rows),
     ?assertEqual(2,maps:get(training_count,M)),

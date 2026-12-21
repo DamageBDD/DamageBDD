@@ -26,7 +26,9 @@ reducer_test() ->
     ?assertEqual(0.0,erm_voice_widget:level(-120)),
     ?assertEqual(1.0,erm_voice_widget:level(0)).
 
-bus_cleanup_test() ->
+%% Delivery is bounded by the subscriber's mailbox length.
+bus_cleanup_test_() -> {spawn, fun bus_cleanup/0}.
+bus_cleanup() ->
     {ok,_}=erm_voice_events:ensure_started(),
     {ok,_,_}=erm_voice_events:subscribe(),
     Parent=self(),
@@ -43,6 +45,11 @@ bus_cleanup_test() ->
     ?assertEqual([], [E || E=#{producer:=Producer}<-erm_voice_events:snapshot(),Producer=:=P]),
     ok=erm_voice_events:unsubscribe().
 
+-ifndef(erm_isolated).
+%% The runner stages the WAV directory, native checks and named GTK node.
+motion_integration_test_() ->
+    erm_isolated_runner:suite(?FILE, ?MODULE, "motion/run.sh").
+-else.
 ecai_pcm_adapter_test() ->
     {ok,_}=erm_voice_events:ensure_started(),
     {ok,_,_}=erm_voice_events:subscribe(),
@@ -73,11 +80,12 @@ pcm_fixture() ->
 native_test_() -> {timeout,30,fun native/0}.
 native() ->
     application:set_env(erm,log_to_file,false),
-    {ok,Host}=inet:gethostname(),
-    {ok,Sup}=gtknode4_sup:start_link(#{mode=>local_cnode,port=>#{cnode_node=>list_to_atom("gtknode4@"++Host),env=>[{"DISPLAY",os:getenv("DISPLAY")},
+    %% Let the supervisor use the same numeric loopback host as the BEAM.
+    {ok,Sup}=gtknode4_sup:start_link(#{mode=>local_cnode,port=>#{env=>[{"DISPLAY",os:getenv("DISPLAY")},
         {"XAUTHORITY",os:getenv("XAUTHORITY")} ]}}), unlink(Sup),
     try
         ok=gtknode4:await_ready(10000),
+        ?assertMatch(#{cnode_node:='gtknode4@127.0.0.1'},gtknode4_port:status()),
         Window=gtkgs:create(window,gtkgs:server(),[{width,360},{height,420}]),
         Stage=gtkgs:create(motion,Window,[]),
         ok=gtkgs_motion:seek(Stage,0),
@@ -212,3 +220,4 @@ await_motion(Stage,Id,Cursor) ->
         {ok,#{seq:=Next}}->await_motion(Stage,Id,Next);
         Error->error(Error)
     end.
+-endif.

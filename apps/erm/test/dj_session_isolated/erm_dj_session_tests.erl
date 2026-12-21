@@ -1,6 +1,10 @@
 -module(erm_dj_session_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 session_test_()->
     {foreach,fun setup/0,fun cleanup/1,[
         fun idle_start/0,fun requested_music/0,fun owned_eof_advances/0,
@@ -790,3 +794,4 @@ wait_idle()->wait(fun()->maps:get(busy,erm_dj_session:status())=:=false end).
 wait(F)->wait(F,100).
 wait(F,0)->?assert(F());
 wait(F,N)->case F() of true->ok;false->timer:sleep(10),wait(F,N-1) end.
+-endif.

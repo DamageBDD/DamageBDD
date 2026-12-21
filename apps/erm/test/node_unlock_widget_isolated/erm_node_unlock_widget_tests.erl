@@ -1,6 +1,10 @@
 -module(erm_node_unlock_widget_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 widget_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun unlock_and_retry/0,
@@ -101,3 +105,4 @@ close_during_request() ->
     ok = click(node_unlock_close),
     receive {'DOWN', UiMon, process, _, normal} -> ok after 1000 -> error(window_still_open) end,
     receive {'DOWN', WorkMon, process, Worker, _} -> ok after 1000 -> error(worker_still_alive) end.
+-endif.
