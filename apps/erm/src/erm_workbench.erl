@@ -136,6 +136,16 @@ handle_info({gtkgs, wb_copy_command, click, _, _}, #{command := Cmd} = S) when C
 handle_info({gtkgs, wb_close_view, click, _, _}, S) -> {noreply, close_view(S)};
 handle_info({gtkgs, wb_previous, click, _, _}, S) -> {noreply, page(-1, S)};
 handle_info({gtkgs, wb_next, click, _, _}, S) -> {noreply, page(1, S)};
+handle_info({gtkgs, wb_log_top, click, _, _}, #{log_text := _, viewer := {_, Pages, _}} = S) ->
+    {noreply, display_page(1, {element(1, Pages), 0, 0}, S)};
+handle_info({gtkgs, wb_log_bottom, click, _, _}, #{log_text := _, viewer := {_, Pages, _}} = S) ->
+    Last = tuple_size(Pages),
+    End = char_count(element(Last, Pages)),
+    {noreply, display_page(Last, {element(Last, Pages), End, End}, S)};
+handle_info({gtkgs, wb_log_find, click, _, _}, #{log_text := _} = S) ->
+    {noreply, find_log(S)};
+handle_info({gtkgs, wb_log_query, keypress, _, ['Return' | _]}, #{log_text := _} = S) ->
+    {noreply, find_log(S)};
 handle_info({gtkgs, wb_abort, click, _, _}, #{job := {_,_,_}, cancel := Flag} = S) ->
     atomics:put(Flag, 1, 1),
     set(wb_abort, {enable, false}),
@@ -577,7 +587,8 @@ action_result(Action, {view, #{<<"diff">> := Diff, <<"review_commit">> := Commit
             show_view(Title, Diff, buttons(S#{reviewed := review_key(Item)}));
         <<"preview">> -> show_view(<<"Merged preview ", (short(Commit))/binary>>, Diff, S)
     end;
-action_result(_, {view, #{<<"log_text">> := Text}}, S) -> show_view(<<"Verification log">>, erm_work_info:clean_log(Text), S);
+action_result(_, {view, #{<<"log_text">> := Text}}, S) ->
+    show_view(<<"Verification log">>, erm_work_info:clean_log(Text), true, S);
 action_result(_, {view, #{<<"events">> := Events}}, S) ->
     Lines = [[integer_to_binary(N), "  ", A, "\n", D, "\n\n"] ||
               #{<<"seq">> := N, <<"action">> := A, <<"detail">> := D} <- lists:reverse(Events)],
@@ -616,6 +627,9 @@ success(_) -> "Snapshot ready. Open ERM Chat or attach the archive to ChatGPT.".
 %% Only the visible page is sent to GTK. Keep newlines and tabs, render as
 %% plain text, and retain every page of large diffs for inspection.
 show_view(Title, Data, S) ->
+    show_view(Title, Data, false, S).
+
+show_view(Title, Data, IsLog, S) ->
     Utf8 = case unicode:characters_to_binary(Data) of
         Bytes when is_binary(Bytes) -> Bytes;
         _ -> <<"[Non-UTF-8 bytes shown as Latin-1]\n", (unicode:characters_to_binary(Data, latin1))/binary>>
@@ -627,7 +641,13 @@ show_view(Title, Data, S) ->
     set(wb_view_bar, {show, true}),
     set(wb_viewer, {show, true}),
     message(Title),
-    page(0, S#{viewer := {Title, Pages, 1}}).
+    set(wb_log_bar, {show, IsLog}),
+    set(wb_log_query, {text, <<>>}),
+    S1 = case IsLog of
+        true -> S#{log_text => Text};
+        false -> maps:remove(log_text, S)
+    end,
+    page(0, S1#{viewer := {Title, Pages, 1}}).
 
 pages(Text) when byte_size(Text) =< 131072 -> [Text];
 pages(Text) ->
@@ -639,26 +659,79 @@ pages(Text) ->
     <<Page:Len/binary, Rest/binary>> = Text,
     [Page | pages(Rest)].
 
-page(Delta, #{viewer := {Title, Pages, Index}} = S) ->
+page(Delta, #{viewer := {_, Pages, Index}} = S) ->
+    display_page(min(tuple_size(Pages), max(1, Index + Delta)), top, S);
+page(_, S) -> S.
+
+display_page(I, Range, #{viewer := {Title, Pages, _}} = S) ->
     Count = tuple_size(Pages),
-    I = min(Count, max(1, Index + Delta)),
     set(wb_view_title, {label, <<Title/binary, "    ", (integer_to_binary(I))/binary,
                                 "/", (integer_to_binary(Count))/binary>>}),
     set(wb_previous, [{show, Count > 1}, {enable, I > 1}]),
     set(wb_next, [{show, Count > 1}, {enable, I < Count}]),
-    set(wb_diff, {text, element(I, Pages)}),
-    set(wb_viewer, {scroll_y, 0}),
-    S#{viewer := {Title, Pages, I}};
-page(_, S) -> S.
+    set(wb_log_result, {label, <<>>}),
+    case Range of
+        top ->
+            set(wb_diff, {text, element(I, Pages)}),
+            set(wb_viewer, {scroll_y, 0});
+        {Visible, Start, End} ->
+            set(wb_diff, [{text, Visible}, {reveal_start, Start}, {reveal_end, End}])
+    end,
+    maps:remove(log_match, S#{viewer := {Title, Pages, I}}).
+
+find_log(#{log_text := Text, viewer := {_, Pages, _}} = S) ->
+    Query = input(wb_log_query),
+    From = case maps:get(log_match, S, none) of
+        {Query, Next} -> Next;
+        _ -> 0
+    end,
+    case Query of
+        <<>> ->
+            set(wb_log_result, {label, "Enter text"}),
+            set(wb_log_query, {setfocus, true}),
+            maps:remove(log_match, S);
+        _ ->
+            Match = case binary:match(Text, Query, [{scope, {From, byte_size(Text) - From}}]) of
+                nomatch when From > 0 -> binary:match(Text, Query);
+                Result -> Result
+            end,
+            case Match of
+                nomatch ->
+                    set(wb_log_result, {label, "No match"}),
+                    maps:remove(log_match, S);
+                {Pos, Len} ->
+                    {I, Offset} = log_page(Pages, 1, Pos),
+                    Page = element(I, Pages),
+                    %% Include the rest of a match split by the page boundary.
+                    Size = max(byte_size(Page), Offset + Len),
+                    Visible = binary:part(Text, Pos - Offset, Size),
+                    Start = char_count(binary:part(Page, 0, Offset)),
+                    S1 = display_page(I, {Visible, Start, Start + char_count(Query)}, S),
+                    set(wb_log_result, {label, case Pos < From of true -> "Wrapped"; false -> "Found" end}),
+                    S1#{log_match => {Query, Pos + Len}}
+            end
+    end.
+
+log_page(Pages, I, Pos) ->
+    Size = byte_size(element(I, Pages)),
+    case Pos < Size of
+        true -> {I, Pos};
+        false -> log_page(Pages, I + 1, Pos - Size)
+    end.
+
+%% GtkTextIter offsets count Unicode code points, not UTF-8 bytes.
+char_count(Text) -> length(unicode:characters_to_list(Text)).
 
 close_view(#{viewer := none} = S) -> S;
 close_view(S) ->
+    set(wb_log_bar, {show, false}),
+    set(wb_log_query, {text, <<>>}),
     set(wb_diff, {text, <<>>}),
     set(wb_viewer, {show, false}),
     set(wb_view_bar, {show, false}),
     set(wb_attention, {show, true}),
     set(wb_footer, {show, true}),
-    S#{viewer := none}.
+    maps:without([log_text, log_match], S#{viewer := none}).
 
 repo_label(#{<<"available">> := true, <<"path">> := Path}) -> line(Path);
 repo_label(#{<<"path">> := Path, <<"reason">> := Why}) ->
@@ -846,6 +919,12 @@ build(Repo) ->
     button(View, wb_previous, "Previous", []),
     button(View, wb_next, "Next", []),
     button(View, wb_close_view, "Close", []),
+    LogBar = widget(frame, wb_log_bar, Root, [{orient, horizontal}, {spacing, 8}, {show, false}]),
+    button(LogBar, wb_log_top, "Top", []),
+    button(LogBar, wb_log_bottom, "Bottom", []),
+    entry(LogBar, wb_log_query, "Find in log (case-sensitive)", []),
+    button(LogBar, wb_log_find, "Find next", []),
+    label(LogBar, wb_log_result, "", "wb_section"),
     Viewer = widget(scrolled, wb_viewer, Root, [{expand, true}, {show, false}, {min_height, 140},
                                                 {hscroll, automatic}, {vscroll, automatic}]),
     widget(editor, wb_diff, Viewer, [{expand, true}, {editable, false}, {wrap, false}, {class, "wb_diff"},

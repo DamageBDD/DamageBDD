@@ -169,6 +169,8 @@ typedef struct {
   gboolean viewport;
   gboolean has_scroll_y;
   double scroll_y;
+  gboolean has_reveal_start, has_reveal_end;
+  double reveal_start, reveal_end;
   gboolean has_pointer_events;
   gboolean pointer_events;
   gboolean has_expand;
@@ -568,6 +570,8 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
     GN4_NUMBER_OPTION("longitude", has_longitude, longitude)
     GN4_NUMBER_OPTION("zoom_level", has_zoom_level, zoom_level)
     GN4_NUMBER_OPTION("scroll_y", has_scroll_y, scroll_y)
+    GN4_NUMBER_OPTION("reveal_start", has_reveal_start, reveal_start)
+    GN4_NUMBER_OPTION("reveal_end", has_reveal_end, reveal_end)
 
 #undef GN4_NUMBER_OPTION
 
@@ -582,6 +586,13 @@ static gboolean gn4_decode_options(const char *buf, int *idx,
       opts->orbit_pulse < 0 || opts->orbit_pulse > 1))
     return FALSE;
   if (opts->has_scroll_y && (!isfinite(opts->scroll_y) || opts->scroll_y < 0))
+    return FALSE;
+  if (opts->has_reveal_start != opts->has_reveal_end ||
+      (opts->has_reveal_start &&
+       (!isfinite(opts->reveal_start) || !isfinite(opts->reveal_end) ||
+        opts->reveal_start < 0 || opts->reveal_end < opts->reveal_start ||
+        opts->reveal_end > G_MAXINT || floor(opts->reveal_start) != opts->reveal_start ||
+        floor(opts->reveal_end) != opts->reveal_end)))
     return FALSE;
   if (opts->has_icon_size && (!isfinite(opts->icon_size) || opts->icon_size < 1 ||
       opts->icon_size > 256 || floor(opts->icon_size) != opts->icon_size))
@@ -1926,6 +1937,17 @@ static gboolean gn4_apply_options(Gn4Widget *entry, Gn4Options *opts) {
     else if (GTK_IS_PICTURE(target))
       gtk_picture_set_filename(GTK_PICTURE(target),
                                opts->text[0] ? opts->text : NULL);
+  }
+  if (opts->has_reveal_start && GTK_IS_TEXT_VIEW(target)) {
+    GtkTextView *view = GTK_TEXT_VIEW(target);
+    GtkTextBuffer *buffer = gtk_text_view_get_buffer(view);
+    GtkTextIter start, end;
+    gtk_text_buffer_get_iter_at_offset(buffer, &start, (int)opts->reveal_start);
+    gtk_text_buffer_get_iter_at_offset(buffer, &end, (int)opts->reveal_end);
+    gtk_text_buffer_select_range(buffer, &start, &end);
+    /* A mark survives deferred layout after replacing a large page. */
+    gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer),
+                                 0.0, TRUE, 0.0, 0.5);
   }
   if (opts->markup) {
     gtk_label_set_text(GTK_LABEL(target), markup_text);

@@ -236,6 +236,32 @@ inspect(Pid, Widgets, Button, Expected) ->
     wait(fun() -> gtkgs:read(W(wb_viewer), show) andalso maps:get(job, sys:get_state(Pid)) =:= idle end),
     ?assertEqual(false, gtkgs:read(W(wb_diff), editable)),
     ?assertNotEqual(nomatch, binary:match(gtkgs:read(W(wb_diff), text), Expected)),
+    ?assertEqual(Button =:= wb_log, gtkgs:read(W(wb_log_bar), show)),
+    case Button of
+        wb_log ->
+            Log = gtkgs:read(W(wb_diff), text),
+            Click = fun(Name) -> ok = gtkgs:inject(W(Name), clicked, #{}) end,
+            Result = fun(Label) ->
+                wait(fun() -> gtkgs:read(W(wb_log_result), label) =:= Label end)
+            end,
+            ok = gtkgs:config(W(wb_log_query), {text, <<"missing-erm-log-fixture">>}),
+            Click(wb_log_find),
+            Result(<<"No match">>),
+            ok = gtkgs:config(W(wb_log_query), {text, Expected}),
+            Click(wb_log_find),
+            Result(<<"Found">>),
+            ?assertEqual(Expected, gtkgs:read(W(wb_diff), selected_text)),
+            [Click(wb_log_find) || _ <- binary:matches(Log, Expected)],
+            Result(<<"Wrapped">>),
+            Click(wb_log_bottom),
+            Result(<<>>),
+            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) ==
+                          gtkgs:read(W(wb_viewer), scroll_max) end),
+            Click(wb_log_top),
+            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) == 0 end),
+            ?assertEqual(Log, gtkgs:read(W(wb_diff), text));
+        _ -> ok
+    end,
     ok = gtkgs:inject(W(wb_close_view), clicked, #{}),
     wait(fun() -> not gtkgs:read(W(wb_viewer), show) end).
 
