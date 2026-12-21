@@ -3,14 +3,15 @@
 -module(erm_work_store).
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
--export([with/3, path/1, save/1, event/4, change/4, reserve/5, resolve/2, ref/4,
+-export([with/3, path/1, save/1, event/4, change/4, reserve/5, reserve/6, resolve/2, ref/4,
          finish/2, findings/1, inbox/1, outbox/1]).
 
 with(Cwd, ViaRegistry, Fun) ->
     Repo = erm_work_os:realpath(erm_work_git:git(Cwd, ["rev-parse","--show-toplevel"])),
     Home = filename:join(erm_work_git:common(Repo), <<"erm-work">>),
     erm_work_os:mkdir(Home),
-    erm_work_os:lock(filename:join(Home, <<"native.lock">>), fun() ->
+    Timeout = maps:get(lock_timeout_ms,erm_work_pool:settings(Home)),
+    erm_work_os:lock(filename:join(Home, <<"native.lock">>), Timeout, fun() ->
         Main = erm_work_git:oid(Repo, <<"refs/heads/main">>),
         require(Main =/= <<>>, "This workflow requires a local main branch"),
         Context = #{repo=>Repo, home=>Home, main=>Main, via_registry=>ViaRegistry},
@@ -89,7 +90,10 @@ change(S=#{items:=Items}, Item=#{<<"id">>:=Id}, Action, Fields) ->
     Others = [R || R <- Items, maps:get(<<"id">>,R) =/= Id],
     {save(event(S#{items:=[New|Others]},Id,Action,Updates)), New}.
 
-reserve(S=#{repo:=Repo,main:=Base}, Intent, Scope, Security, Parent) ->
+reserve(S,Intent,Scope,Security,Parent) ->
+    reserve(S,Intent,Scope,Security,Parent,#{}).
+
+reserve(S=#{repo:=Repo,main:=Base}, Intent, Scope, Security, Parent, Request) ->
     Id = erm_work_os:key(),
     <<"apps/",App/binary>> = Scope,
     Dir = filename:join(erm_work_os:state(),<<"erm/worktrees">>),
@@ -102,11 +106,11 @@ reserve(S=#{repo:=Repo,main:=Base}, Intent, Scope, Security, Parent) ->
     Branch = <<"erm/",Name/binary>>,
     Defaults = maps:from_keys([<<"token">>,<<"patch">>,<<"candidate">>,<<"profile">>,
                                <<"onto">>,<<"integration">>,<<"deployed">>],null),
-    Item = Defaults#{<<"id">>=>Id, <<"intent">>=>Intent, <<"title">>=>erm_work_info:display(Intent,80),
+    Item = (maps:merge(Defaults,Request))#{<<"id">>=>Id, <<"intent">>=>Intent, <<"title">>=>erm_work_info:display(Intent,80),
                      <<"aliases">>=><<"[]">>, <<"modules">>=><<"[]">>, <<"scope">>=>Scope,
                      <<"branch">>=>Branch, <<"path">>=>Path, <<"state">>=><<"creating">>,
                      <<"base">>=>Base, <<"security">>=>Security, <<"parent">>=>Parent},
-    change(S,Item,<<"reserved">>,maps:with([<<"base">>,<<"path">>,<<"branch">>],Item)).
+    change(S,Item,<<"reserved">>,maps:with([<<"base">>,<<"path">>,<<"branch">>,<<"request_id">>,<<"request_digest">>],Item)).
 
 resolve(#{repo:=Repo,items:=Items}, null) ->
     case [I || I=#{<<"path">>:=P} <- Items, P =:= Repo] of

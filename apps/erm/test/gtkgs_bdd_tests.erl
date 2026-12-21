@@ -27,9 +27,8 @@ setup() ->
     SupPid.
 
 cleanup(SupPid) ->
-    exit(SupPid, kill),
-    wait_until_stopped(50),
-    ok.
+    %% Wait for the supervisor to shut down both registered children.
+    gen_server:stop(SupPid, shutdown, 5000).
 
 object_state_and_event_contract() ->
     Server = gtkgs:server(),
@@ -140,17 +139,8 @@ cleanup_registered() ->
         undefined ->
             ok;
         Pid ->
-            exit(Pid, kill),
-            wait_until_stopped(50)
-    end.
-
-wait_until_stopped(0) ->
-    ok;
-wait_until_stopped(Attempts) ->
-    case whereis(gtknode4_sup) of
-        undefined ->
-            ok;
-        _ ->
-            timer:sleep(10),
-            wait_until_stopped(Attempts - 1)
+            try cleanup(Pid)
+            catch
+                exit:noproc -> ok
+            end
     end.

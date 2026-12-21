@@ -80,11 +80,17 @@ associate(S = #{inbox := Rows, repo := Repo}, Selector, Target) ->
     [#{<<"digest">> := Sha, <<"token">> := Bound, <<"dismissed">> := Reason,
        <<"data">> := Data} = Patch] = Matches,
     require(Reason =:= null, "Previously dismissed patch"),
-    require(Bound =:= null, "Duplicate patch already associated"),
     Headers = headers(Data),
     {Action, Item} = route(S, Headers, Target),
     validate_name(maps:get(<<"name">>,Patch), maps:get(<<"token">>,Item)),
     #{<<"state">> := State, <<"token">> := Token} = Item,
+    case Bound of
+        null -> new_association(S,Repo,Rows,Patch,Action,Item,State,Token,Sha);
+        Token when Target =/= null, map_get(<<"patch">>,Item)=:=Sha -> Item;
+        _ -> require(false,"Duplicate patch already associated")
+    end.
+
+new_association(S,Repo,Rows,Patch,Action,Item,State,Token,Sha) ->
     require(State =:= <<"exported">> andalso is_binary(Token),
             "Export again before replacing an earlier patch"),
     clean(Repo, Item),

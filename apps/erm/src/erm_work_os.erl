@@ -3,7 +3,7 @@
 -module(erm_work_os).
 -include_lib("kernel/include/file.hrl").
 -export([key/0, digest/1, require/2, uid/0, state/0, realpath/1, mkdir/1,
-         atomic_write/2, lock/2, try_lock/2, alive/1, run/3, with_cancel/2, checkpoint/0]).
+         atomic_write/2, lock/2, lock/3, try_lock/2, alive/1, run/3, with_cancel/2, checkpoint/0]).
 
 %% Cancellation is scoped to the current worker. The caller chooses safe
 %% boundaries so lock release, atomic writes and Git updates can finish.
@@ -98,22 +98,53 @@ atomic_write(Path, Data) ->
 %% A unique, atomic owner record works across independent BEAM instances.
 %% Only reclaim a dead OS process. Serialize competing reclaimers per token
 %% and recheck the owner before deleting it.
-lock(Path, Fun) ->
-    Token = list_to_binary(os:getpid() ++ "-"),
-    acquire(Path, <<Token/binary,(key())/binary>>, Fun, 80).
+lock(Path, Fun) -> lock(Path, 2000, Fun).
 
-acquire(Path, Owner, Fun, N) ->
+%% The deadline is monotonic and covers waiting, not the protected operation.
+%% Jitter avoids synchronized BEAM clients hammering the same ledger.
+lock(Path, Timeout, Fun) when is_integer(Timeout), Timeout >= 0 ->
+    Owner = list_to_binary(os:getpid() ++ "-" ++ binary_to_list(key())),
+    Start = erlang:monotonic_time(millisecond),
+    acquire(Path, Owner, Fun, Start + Timeout, Start, 25).
+
+acquire(Path, Owner, Fun, Deadline, Start, Delay) ->
+    checkpoint(),
     case file:make_symlink(Owner, Path) of
-        ok ->
-            held(Path,Owner,Fun);
-        {error, eexist} when N > 0 ->
-            checkpoint(),
+        ok -> held(Path,Owner,Fun);
+        {error,eexist} ->
             reclaim(Path),
-            timer:sleep(25),
-            acquire(Path, Owner, Fun, N-1);
-        {error, eexist} -> require(false, ["Workbench is busy. Check the lock at ", Path]);
-        {error, Why} -> require(false, ["Cannot lock ", Path, " (", file:format_error(Why), ")"])
+            Now = erlang:monotonic_time(millisecond),
+            case Deadline - Now of
+                Left when Left > 0 ->
+                    Wait = min(Left, Delay div 2 + rand:uniform(max(1,Delay div 2))),
+                    timer:sleep(Wait),
+                    acquire(Path,Owner,Fun,Deadline,Start,min(1000,Delay*2));
+                _ ->
+                    %% Reclaim may just have removed a dead owner. Try once
+                    %% more without extending the deadline.
+                    case file:make_symlink(Owner,Path) of
+                        ok -> held(Path,Owner,Fun);
+                        {error,eexist} -> busy_error(Path,Now-Start);
+                        {error,Why} -> lock_error(Path,Why)
+                    end
+            end;
+        {error,Why} -> lock_error(Path,Why)
     end.
+
+busy_error(Path,Waited) ->
+    Owner = case file:read_link(Path) of
+        {ok,Token} ->
+            case re:run(Token, "^[0-9]+-[0-9a-f]{32}$", [{capture,none}]) of
+                match -> Token;
+                _ -> <<"unrecognized owner">>
+            end;
+        _ -> <<"released or unavailable">>
+    end,
+    require(false,["Workbench is busy. Check the lock at ",Path,
+                   " (waited ",integer_to_binary(Waited)," ms; owner ",Owner,")"]).
+
+lock_error(Path,Why) ->
+    require(false,["Cannot lock ",Path," (",file:format_error(Why),")"]).
 
 %% Nonblocking acquisition is used while holding the short ledger lock.
 %% The callback is never run if an actual holder still owns the path.

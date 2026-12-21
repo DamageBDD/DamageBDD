@@ -1,24 +1,23 @@
 %% Write the pending state before an external effect. Recovery reconciles
 %% the observed Git heads and never infers success from partial build logs.
 -module(erm_work_flow).
--export([create/6, export/3, action/5, report_target/3]).
+-export([create/6, keyed/8, resume/3, request_digest/4, export/3, action/5, report_target/3]).
 -export([verify_modules/3]).
 -ifdef(TEST).
--export([verify_modules/4]).
+-export([verify_modules/4,keyed_export/4]).
 -endif.
 -import(erm_work_os,[require/2]).
 -import(erm_work_git,[git/2,clean/4,oid/2]).
 -import(erm_work_store,[change/4,event/4]).
 
-create(S=#{repo:=Repo,main:=Base},Text,Scope,Data,Security,Parent) ->
-    require(re:run(Scope, <<"^apps/[a-z][a-z0-9_]*\\z">>, [{capture,none}]) =:= match,
-            "Use a single apps/NAME scope"),
-    require(git(Repo,["ls-tree","-d",Base,"--",Scope]) =/= <<>>,["Missing on main ",Scope]),
-    Intent = erm_work_info:display(Text,1200),
-    require(Intent =/= <<>>, "Describe the work first"),
+create(S,Text,Scope,Data,Security,Parent) ->
+    create(S,Text,Scope,Data,Security,Parent,#{}).
+
+create(S=#{repo:=Repo,main:=Base},Text,Scope,Data,Security,Parent,Request) ->
+    Intent=validated_intent(Repo,Base,Text,Scope),
     Modules = erm_work_info:hints(Intent,Data),
     erm_work_os:checkpoint(),
-    {S1,I} = erm_work_store:reserve(S,Intent,Scope,Security,Parent),
+    {S1,I} = erm_work_store:reserve(S,Intent,Scope,Security,Parent,Request),
     {S2,Active} = restore(S1,I),
     erm_work_os:checkpoint(),
     Fields = #{<<"modules">>=>encode(Modules)},
@@ -28,6 +27,169 @@ create(S=#{repo:=Repo,main:=Base},Text,Scope,Data,Security,Parent) ->
         {Title,Aliases} ->
             change(S2,Active,<<"suggested">>,Fields#{<<"title">>=>Title,<<"aliases">>=>encode(Aliases)})
     end.
+
+validated_intent(Repo,Base,Text,Scope) ->
+    require(re:run(Scope, <<"^apps/[a-z][a-z0-9_]*\\z">>, [{capture,none}]) =:= match,
+            "Use a single apps/NAME scope"),
+    require(git(Repo,["ls-tree","-d",Base,"--",Scope]) =/= <<>>,["Missing on main ",Scope]),
+    Intent = erm_work_info:display(Text,1200),
+    require(Intent =/= <<>>, "Describe the work first"),
+    Intent.
+
+%% Request identity is independent of the mutable title and main head.
+%% The first reservation stores it in the same atomic ledger transaction.
+request_digest(Kind,Text,Scope,Security) ->
+    erm_work_os:digest(term_to_binary({Kind,Text,Scope,Security})).
+
+keyed(Repo,With,Kind,Text,Scope,Security,Key,WantExport) ->
+    require(re:run(Key,<<"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$">>,[{capture,none}])=:=match,
+            "Request ID must be 1–128 ASCII letters, digits or ._:-"),
+    Hash=request_digest(Kind,Text,Scope,Security),
+    Home=filename:join(erm_work_git:common(Repo),<<"erm-work">>),
+    ok=erm_work_os:mkdir(Home),
+    Timeout=maps:get(lock_timeout_ms,erm_work_pool:settings(Home)),
+    %% A request-specific lock serializes duplicate clicks and other VMs.
+    %% Never hold the global ledger lock while waiting for this lock.
+    Path=filename:join(Home,<<"request-",(erm_work_os:digest(Key))/binary,".lock">>),
+    erm_work_os:lock(Path,Timeout,fun() ->
+        {Context0,Item0,New}=With(fun(S=#{items:=Items,repo:=R,main:=Base})->
+            case [I || I<-Items,maps:get(<<"request_id">>,I,null)=:=Key] of
+                [] ->
+                    Intent=validated_intent(R,Base,Text,Scope),
+                    {S1,Reserved}=erm_work_store:reserve(S,Intent,Scope,Security,null,
+                        #{<<"request_id">>=>Key,<<"request_digest">>=>Hash}),
+                    {S2,Active}=restore(S1,Reserved),
+                    {S2,Active,true};
+                [I] ->
+                    require(maps:get(<<"request_digest">>,I,null)=:=Hash,
+                            "Request ID is already bound to a different description, scope or operation"),
+                    case maps:get(<<"state">>,I) of
+                        <<"creating">> ->
+                            {S1,Active}=restore(S,I), {S1,Active,true};
+                        _ -> {S,I,false}
+                    end;
+                _ -> require(false,"Duplicate request identity in ledger")
+            end
+        end),
+        {Context,Item}=case New of
+            true -> keyed_hints(With,Item0,Security);
+            false -> {Context0,Item0}
+        end,
+        Id=maps:get(<<"id">>,Item),
+        ExportedBefore=lists:any(fun(E)->maps:get(<<"item">>,E)=:=Id end,maps:get(exports,Context)),
+        case {WantExport,maps:get(<<"state">>,Item),ExportedBefore} of
+            {true,<<"active">>,false} -> keyed_export(With,Context,Item);
+            _ -> session_result(Context,Item)
+        end
+    end).
+
+%% ECAI index reads and the optional loopback title model may take
+%% seconds. They are not part of the mandatory reservation transaction.
+keyed_hints(With,I=#{<<"id">>:=Id,<<"intent">>:=Intent},Security) ->
+    Modules=erm_work_info:hints(Intent,erm_work_info:snapshot()),
+    Fields=#{<<"modules">>=>encode(Modules)},
+    Hint=case erm_work_info:suggest(Intent,Modules,Security=/=null) of
+        none when Modules=:=[] -> none;
+        none -> {<<"module_hints">>,Fields};
+        {Title,Aliases} -> {<<"suggested">>,Fields#{<<"title">>=>Title,<<"aliases">>=>encode(Aliases)}}
+    end,
+    With(fun(S)->
+        Current=erm_work_store:resolve(S,Id),
+        case {Current=:=I,Hint} of
+            {true,{Event,Update}} -> change(S,I,Event,Update);
+            _ -> {S,Current}
+        end
+    end).
+
+%% Archive construction reads immutable Git objects and can be expensive.
+%% Build it outside the ledger lock, then compare the entire original item
+%% before publishing only this export row into the freshly loaded ledger.
+keyed_export(With,Context,Item) ->
+    keyed_export(With,Context,Item,fun(Build)->Build() end).
+
+keyed_export(With,Context,Item=#{<<"id">>:=Id},BuildArchive) ->
+    {#{exports:=[Row]},Action,Token,Dest,Count,Excluded}=
+        BuildArchive(fun()->snapshot((maps:with([repo,home],Context))#{exports=>[]},Item,false) end),
+    Stage=make_ref(),
+    put(Stage,unpublished),
+    {S1,Final}=try With(fun(S=#{exports:=Exports,repo:=Repo})->
+        Current=erm_work_store:resolve(S,Id),
+        case Current =:= Item of
+            true ->
+                clean(Repo,maps:get(<<"path">>,Item),maps:get(<<"branch">>,Item),maps:get(<<"base">>,Item)),
+                %% Once the ledger write begins its outcome may be ambiguous
+                %% on I/O failure. Never delete an archive it might reference.
+                put(Stage,publishing),
+                change(S#{exports:=[Row|Exports]},Item,Action,
+                       (reset())#{<<"state">>=><<"exported">>,<<"token">>=>Token});
+            false ->
+                %% A concurrent explicit export/recovery changed the row.
+                %% Our unique archive was never recorded; discard only it.
+                file:delete(Dest),
+                require(maps:get(<<"state">>,Current)=/=<<"active">>,
+                        "Work item changed during export; retry the same request ID"),
+                {S,Current}
+        end
+    end)
+    catch Class:Reason:Stack ->
+        case get(Stage) of unpublished->file:delete(Dest); _->ok end,
+        erlang:raise(Class,Reason,Stack)
+    after erase(Stage) end,
+    case maps:get(<<"token">>,Final,null) of
+        Token -> erm_work_info:enrich(S1,Final#{<<"reply">>=><<"erm-",Token/binary,".patch">>,
+                        <<"archive">>=>Dest,<<"files">>=>Count,<<"excluded">>=>Excluded});
+        _ -> session_result(S1,Final)
+    end.
+
+session_result(S=#{exports:=Exports},I=#{<<"id">>:=Id,<<"state">>:=<<"exported">>,<<"token">>:=Token}) ->
+    case [R || R=#{<<"item">>:=D,<<"token">>:=T}<-Exports,D=:=Id,T=:=Token] of
+        [#{<<"archive">>:=Path,<<"manifest">>:=Raw}] ->
+            require(filelib:is_regular(Path),"Snapshot missing. Use export explicitly to replace it."),
+            M=json:decode(Raw),
+            erm_work_info:enrich(S,I#{<<"archive">>=>Path,<<"reply">>=><<"erm-",Token/binary,".patch">>,
+                 <<"files">>=>map_size(maps:get(<<"files">>,M)),<<"excluded">>=>length(maps:get(<<"excluded">>,M,[]))});
+        _ -> require(false,"Missing or ambiguous export. Check work history.")
+    end;
+session_result(S,I) -> erm_work_info:enrich(S,I).
+
+%% Each completed transition is durable. Re-read before advancing; never
+%% replay acceptance, repair, merge, or a previously attempted verification.
+resume(With,Selector,Patch) ->
+    Result=With(fun(S)->
+        I=erm_work_store:resolve(S,Selector),
+        #{<<"id">>:=Id,<<"state">>:=State}=I,
+        case {State,Patch} of
+            {<<"creating">>,_} -> restore(S,I), {next,Id};
+            {<<"active">>,_} -> {export,S,I};
+            {<<"exported">>,null} -> session_result(S,I);
+            {<<"exported">>,_} -> erm_work_inbox:import_patch(S,Patch,Id), {next,Id};
+            {<<"received">>,_} ->
+                same_patch(S,I,Patch),
+                erm_work_inbox:prepare(S,I), {next,Id};
+            {<<"review">>,_} ->
+                same_patch(S,I,Patch),
+                case maps:get(<<"verification_order">>,I,null)=:=null andalso
+                     maps:get(<<"report_profile">>,I,null)=:=null andalso
+                     maps:get(<<"auto_error">>,I,null)=:=null of
+                    true -> action(<<"retry">>,S,I,#{},#{});
+                    false -> session_result(S,I)
+                end;
+            _ -> same_patch(S,I,Patch), session_result(S,I)
+        end
+    end),
+    case Result of
+        {next,Id} -> resume(With,Id,Patch);
+        {export,Context,I} ->
+            keyed_export(With,Context,I),
+            resume(With,maps:get(<<"id">>,I),Patch);
+        _ -> Result
+    end.
+
+same_patch(_,_,null) -> ok;
+same_patch(S,#{<<"id">>:=Id,<<"patch">>:=Sha},Path) when is_binary(Sha) ->
+    %% Explicit duplicate imports validate the digest and routing again.
+    erm_work_inbox:import_patch(S,Path,Id), ok;
+same_patch(_,_,_) -> require(false,"Cannot attach a patch in this state").
 
 encode(Term) -> iolist_to_binary(json:encode(Term)).
 

@@ -27,7 +27,7 @@ main(["work" | Args]) ->
                   erm_codex_port, erm_codex_session, erm_codex_store, erm_codex_sup, ecai_semantic_merge,
                   ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured,
                   erm_work_build_cache, erm_work_pool, erm_work_eunit_guard, ecai_index_job_codec]),
-            io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1 + merge-first v1 ~ts~n",
+            io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1 + merge-first v1 + idempotent workflow v1 ~ts~n",
                       [erlang:system_info(otp_release), escript:script_name()]);
         _ -> erm_work:main(Args)
     end;

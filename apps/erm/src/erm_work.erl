@@ -6,7 +6,7 @@
 
 main() -> main(init:get_plain_arguments()).
 main(["--version"]) ->
-    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1 + merge-first v1~n",
+    io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1 + merge-first v1 + idempotent workflow v1~n",
               [erlang:system_info(otp_release)]);
 main(Args) ->
     case run(Args) of
@@ -85,18 +85,19 @@ help() ->
       "  repos | trust [PATH] | forget PATH\n"
       "  status | doctor | next | find QUERY | hint [ITEM] | history [ITEM] | path [ITEM]\n"
       "  new REQUEST [--app NAME | --scope apps/NAME] [--security REF] [--export]\n"
-      "  session REQUEST [--app NAME | --scope apps/NAME]   Create a ChatGPT snapshot\n"
+      "  session REQUEST [--app NAME | --scope apps/NAME] [--request-id KEY]   Create/resume a ChatGPT snapshot\n"
       "  codex ITEM [--message TEXT] [--revise] [--diagnostics]   Send a turn to Codex\n"
       "  codex ITEM --history    Read recorded messages without contacting Codex\n"
       "  scan    Match downloaded patches to work items and queue verification\n"
       "  watch [--once] [--profile check|compile|eunit]    Observe the ERM node worker\n"
       "    --once prints one snapshot. --profile checks the active profile. Ctrl+C detaches.\n"
       "  worker start [--profile check|compile|eunit] | worker status | worker stop\n"
-      "  worker pool --workers N --schedulers N [--mode fail_fast|collect_all] [--strategy candidate_first|merge_first]   Set verifier policy\n"
+      "  worker pool --workers N --schedulers N [--mode fail_fast|collect_all] [--strategy candidate_first|merge_first] [--lock-timeout-ms MS]   Set verifier policy\n"
       "  rename [ITEM] --title TEXT | abandon [ITEM] --reason TEXT | checkpoint [ITEM]\n"
       "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
       "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] [--preview]\n"
       "  retry [ITEM]    Requeue an existing candidate for automatic verification\n"
+      "  resume ITEM [--patch FILE]    Finish preparation and queue an unattempted candidate\n"
       "  abort ITEM      Stop queued or running automatic verification for this item\n"
       "  repair [ITEM] [--onto-main]\n"
       "  deps [--fetch]    Stage trusted main dependencies. Only --fetch can download.\n"
@@ -132,12 +133,12 @@ parse([Cmd|Rest]) -> parse_command(Cmd,Rest).
 
 spec(Cmd) ->
     case Cmd of
-        <<"new">> -> {required,["--app","--scope","--security","--export"],[]};
-        <<"session">> -> {required,["--app","--scope","--security"],[]};
+        <<"new">> -> {required,["--app","--scope","--security","--export","--request-id"],[]};
+        <<"session">> -> {required,["--app","--scope","--security","--request-id"],[]};
         <<"codex">> -> {required,["--message","--revise","--diagnostics","--history"],[]};
         <<"scan">> -> {none,[],[]};
         <<"watch">> -> {none,["--once","--profile"],[]};
-        <<"worker">> -> {required,["--profile","--workers","--schedulers","--mode","--strategy"],[]};
+        <<"worker">> -> {required,["--profile","--workers","--schedulers","--mode","--strategy","--lock-timeout-ms"],[]};
         <<"import">> -> {required,["--to"],[]};
         <<"associate">> -> {required,[],["--to"]};
         <<"dismiss">> -> {required,[],["--reason"]};
@@ -149,6 +150,7 @@ spec(Cmd) ->
         <<"deployed">> -> {optional,[],["--receipt"]};
         <<"review">> -> {optional,["--preview"],[]};
         <<"retry">> -> {optional,[],[]};
+        <<"resume">> -> {required,["--patch"],[]};
         <<"abort">> -> {required,[],[]};
         <<"verify">> -> {optional,["--profile","--module"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
@@ -228,11 +230,13 @@ dispatch(<<"worker">>,<<"pool">>,Opts) ->
     Schedulers=pool_integer(maps:get(<<"--schedulers">>,Opts)),
     erm_work_pool:configure(maps:get(<<"--repo">>,Opts,cwd()),Workers,Schedulers,
                             maps:get(<<"--mode">>,Opts,undefined),
-                            maps:get(<<"--strategy">>,Opts,undefined));
+                            maps:get(<<"--strategy">>,Opts,undefined),
+                            case maps:find(<<"--lock-timeout-ms">>,Opts) of {ok,T}->pool_integer(T); error->undefined end);
 dispatch(<<"worker">>,Action,Opts) ->
     require(not maps:is_key(<<"--workers">>,Opts) andalso not maps:is_key(<<"--schedulers">>,Opts)
             andalso not maps:is_key(<<"--mode">>,Opts)
-            andalso not maps:is_key(<<"--strategy">>,Opts),
+            andalso not maps:is_key(<<"--strategy">>,Opts)
+            andalso not maps:is_key(<<"--lock-timeout-ms">>,Opts),
             "Pool options require worker pool"),
     erm_work_worker:command(maps:get(<<"--repo">>,Opts,cwd()),Action,
                             maps:get(<<"--profile">>,Opts,undefined));
@@ -255,6 +259,18 @@ dispatch(Cmd,Arg,Opts) ->
         WithStore(fun(S) -> execute(Cmd,Arg,Opts,S,erm_work_info:snapshot()) end)
     end,
     case Cmd of
+        C when C =:= <<"session">>; C =:= <<"new">>, is_map_key(<<"--request-id">>,Opts) ->
+            Scope = maps:get(<<"--scope">>,Opts,<<"apps/",(maps:get(<<"--app">>,Opts,<<"erm">>))/binary>>),
+            Want = C =:= <<"session">> orelse maps:is_key(<<"--export">>,Opts),
+            Key = maps:get(<<"--request-id">>,Opts,erm_work_os:key()),
+            Kind = case Want of true -> <<"session">>; false -> <<"new">> end,
+            erm_work_flow:keyed(Root,WithStore,Kind,Arg,Scope,maps:get(<<"--security">>,Opts,null),Key,Want);
+        <<"resume">> ->
+            Patch = case maps:get(<<"--patch">>,Opts,null) of
+                null -> null;
+                File -> filename:absname(File,maps:get(<<"--repo">>,Opts,cwd()))
+            end,
+            erm_work_flow:resume(WithStore,Arg,Patch);
         <<"deps">> ->
             Repo = erm_work_git:git(Root,["rev-parse","--show-toplevel"]),
             Fetch = maps:get(<<"--fetch">>,Opts,false),
