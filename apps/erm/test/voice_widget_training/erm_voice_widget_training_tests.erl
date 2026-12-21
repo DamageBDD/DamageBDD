@@ -1,5 +1,6 @@
 -module(erm_voice_widget_training_tests).
 -include_lib("eunit/include/eunit.hrl").
+
 -export([init/1]).
 init([])->{ok,{{one_for_one,1,5},[]}}.
 repeated_enrolment_presentation_test()->
@@ -69,17 +70,24 @@ presentation(Last,Extra)->
     Snapshot=maps:merge(#{phase=>idle,enrolled=>true,last=>Last,
         capture=>#{ready=>true,processing=>false,suppressed=>false,echo_guard_remaining_ms=>0}},Extra),
     erm_voice_training:present(#{action=>stop_music,snapshot=>Snapshot}).
+-ifndef(erm_isolated).
+%% Keep presentation tests independent of the native GTK build. Allow
+%% time for compilation in addition to the inner 180 second UI test.
+training_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh", 300).
+-else.
 training_test_()->
     case os:getenv("WIDGET_DEBUG_ONLY") of
         "1"->{timeout,90,fun debug_only/0};
         _->{timeout,180,fun training/0}
     end.
-debug_only()->
+start_gtk()->
     application:set_env(erm,log_to_file,false),
-    {ok,Host}=inet:gethostname(),
     {ok,Gtk}=gtknode4_sup:start_link(#{mode=>local_cnode,port=>#{
-        cnode_node=>list_to_atom("gtknode4@"++Host),env=>[{"DISPLAY",os:getenv("DISPLAY")},
+        env=>[{"DISPLAY",os:getenv("DISPLAY")},
             {"XAUTHORITY",os:getenv("XAUTHORITY")} ]}}),unlink(Gtk),
+    Gtk.
+debug_only()->
+    Gtk=start_gtk(),
     {ok,Sup}=supervisor:start_link({local,erm_sup},?MODULE,[]),unlink(Sup),
     Backend=erm_phrase_lab_tests:setup(0.7),
     try
@@ -98,11 +106,7 @@ debug_only()->
         erm_phrase_lab_tests:cleanup(Backend),exit(Sup,shutdown),exit(Gtk,shutdown)
     end.
 training()->
-    application:set_env(erm,log_to_file,false),
-    {ok,Host}=inet:gethostname(),
-    {ok,Gtk}=gtknode4_sup:start_link(#{mode=>local_cnode,port=>#{
-        cnode_node=>list_to_atom("gtknode4@"++Host),env=>[{"DISPLAY",os:getenv("DISPLAY")},
-            {"XAUTHORITY",os:getenv("XAUTHORITY")} ]}}),unlink(Gtk),
+    Gtk=start_gtk(),
     {ok,Sup}=supervisor:start_link({local,erm_sup},?MODULE,[]),unlink(Sup),
     Backend=erm_phrase_lab_tests:setup(0.7),
     try
@@ -406,3 +410,4 @@ after 5000->port_close(P),error(command_timeout) end.
 wait(F)->wait(F,200).
 wait(_,0)->error(wait_timeout);
 wait(F,N)->case F() of true->ok;false->timer:sleep(20),wait(F,N-1) end.
+-endif.

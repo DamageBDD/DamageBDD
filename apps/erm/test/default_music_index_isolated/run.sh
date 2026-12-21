@@ -11,7 +11,7 @@ trap 'rm -rf "$ERM_DEFAULT_INDEX_TMP"' EXIT INT TERM
     "erm_sup","erm_voice_events","erm_tts","whisper_trigger_srv","erm_voice_settings","erm_tmux",
     "erm_cli_server","erm_dj_session"]] ++
    [filename:join(App,"test/default_music_index_isolated/erm_default_music_index_tests.erl")],
- Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,
+ Results=[compile:file(F,[{d,erm_isolated},warnings_as_errors,return_errors,return_warnings,
    {i,filename:join(App,"include")},{outdir,Tmp}]) || F <- Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end,Results) of
    true -> ok; false -> io:format("~p~n",[Results]),halt(1) end,

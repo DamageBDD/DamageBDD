@@ -1,5 +1,9 @@
 -module(erm_voice_settings_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -include_lib("kernel/include/file.hrl").
 
 voice_settings_test_() ->
@@ -155,3 +159,4 @@ bad_file_and_inputs(_) ->
     ?assertMatch({error,_},erm_voice_settings:save(#{backend=>native})),
     ?assertEqual({ok,Corrupt},file:read_file(File)).
 settings_file() -> filename:join(filename:basedir(user_config,"erm"),"voice.config").
+-endif.

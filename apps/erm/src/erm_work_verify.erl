@@ -4,9 +4,9 @@
          dependency_digest/1]).
 -ifdef(TEST).
 -export([stage_cached/4, sandbox/4]).
--export([rebar_args/2, eunit_passed/1]).
+-export([rebar_args/2, eunit_passed/1, locate_build/3]).
 -export([diagnostic/3]).
--export([ca_mount/1]).
+-export([ca_mount/1, sandbox_accounts/2]).
 -export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3, stage_checkouts/2]).
 -endif.
 -include_lib("kernel/include/file.hrl").
@@ -137,6 +137,14 @@ build(Repo, Commit, Profile, Log, Filter, Policy) ->
         require(beam_lib:md5(Bytes) =:= {ok, {?MODULE, Expected}},
                 "Workbench verifier changed during startup. Restart with the current release."),
         ok = file:write_file(Beam, Bytes, [exclusive]),
+        %% Supply only synthetic identities. Bubblewrap retains the caller's
+        %% numeric IDs and never needs the host's NSS files or DNS settings.
+        {ok, #file_info{uid = Uid, gid = Gid}} = file:read_file_info("/proc/self"),
+        {Passwd, Group} = sandbox_accounts(Uid, Gid),
+        ok = file:write_file(filename:join(Temp, <<"passwd">>), Passwd, [exclusive]),
+        ok = file:write_file(filename:join(Temp, <<"group">>), Group, [exclusive]),
+        ok = file:write_file(filename:join(Temp, <<"hosts">>),
+                             <<"127.0.0.1 localhost\n">>, [exclusive]),
         Cache = cache(Repo, Commit, Profile, Deps, Temp, Policy, Log),
         Args = sandbox(Input, Beam, Deps, Cache),
         case lists:member("SSL_CERT_FILE", Args) of
@@ -225,6 +233,19 @@ sandbox(Input, Beam, Deps, undefined) -> sandbox(Input,Beam,Deps);
 sandbox(Input, Beam, Deps, Cache) ->
     ["--ro-bind",Cache,"/dependency-cache" | sandbox(Input,Beam,Deps)].
 
+sandbox_accounts(Uid, Gid) ->
+    User = case Uid of
+        0 -> [];
+        _ -> ["builder:x:", integer_to_list(Uid), ":", integer_to_list(Gid),
+              ":builder:/home/builder:/bin/false\n"]
+    end,
+    Group = case Gid of
+        0 -> [];
+        _ -> ["builder:x:", integer_to_list(Gid), ":\n"]
+    end,
+    {iolist_to_binary(["root:x:0:0:root:/root:/bin/false\n", User]),
+     iolist_to_binary(["root:x:0:\n", Group])}.
+
 sandbox(Input, Beam, Deps) ->
     Binds = lists:append([["--ro-bind-try", "/usr/" ++ D, "/usr/" ++ D]
                           || D <- ["bin", "lib", "lib64", "libexec", "include", "share"]]),
@@ -236,10 +257,17 @@ sandbox(Input, Beam, Deps) ->
                       "/etc/ssl/cert.pem", "/etc/pki/tls/certs/ca-bundle.crt",
                       "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"]),
     ["--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+     "--hostname", "localhost",
      "--die-with-parent", "--new-session", "--clearenv", "--proc", "/proc", "--dev", "/dev",
      "--dir", "/home/builder", "--size", "268435456", "--tmpfs", "/tmp",
+     %% X servers may write compiled keyboard maps here. Keep them inside
+     %% the same bounded scratch filesystem as the private X11 sockets.
+     "--dir", "/tmp/xkb", "--symlink", "/tmp/xkb", "/var/lib/xkb",
      "--size", "2147483648", "--tmpfs", "/build", "--chdir", "/build",
      "--ro-bind", Input, "/input", "--ro-bind", Beam, "/" ?WORKER,
+     "--ro-bind", filename:join(filename:dirname(Beam), <<"passwd">>), "/etc/passwd",
+     "--ro-bind", filename:join(filename:dirname(Beam), <<"group">>), "/etc/group",
+     "--ro-bind", filename:join(filename:dirname(Beam), <<"hosts">>), "/etc/hosts",
      "--setenv", "HOME", "/home/builder", "--setenv", "USER", "builder",
      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
      "--setenv", "REBAR_OFFLINE", "1", "--setenv", "ERM_NATIVE_VOICE", "0",
@@ -338,6 +366,7 @@ main(["build", Profile, Commit | Filter]) ->
         40 -> ok
     end,
     ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
+    prepare_locate(Profile, Filter),
     Tail = case Filter of [] -> undefined; [_] -> <<>> end,
     child("/usr/bin/rebar3", Args, Tail).
 
@@ -351,6 +380,40 @@ launch(Args) ->
         halt(125)
     end),
     child("/usr/bin/bwrap", Args, undefined).
+
+%% Only inside the disposable build. Use the same native builder as the
+%% desktop stager, before Rebar stages the application's priv directory.
+prepare_locate(Profile, Filter) ->
+    case locate_build(<<"/build/apps/ecai">>, Profile, Filter) of
+        none -> ok;
+        {Builder, Target} ->
+            ok = filelib:ensure_dir(Target),
+            io:put_chars("Building the ECAI elocate executable for EUnit.\n"),
+            Status = run_child("/usr/bin/escript", [Builder, "--output", Target], undefined),
+            case {Status, file:read_link_info(Target)} of
+                {0, {ok, #file_info{type = regular, mode = Mode, size = Size}}}
+                  when Size > 0, (Mode band 8#111) =/= 0 -> ok;
+                _ ->
+                    io:format("Native elocate build failed (exit ~p). Expected executable ~ts~n",
+                              [Status, Target]),
+                    halt(1)
+            end
+    end.
+
+locate_build(App, "eunit", Filter) ->
+    Needed = case Filter of
+        [] -> true;
+        [Csv] -> lists:any(fun(Name) -> lists:prefix("ecai_locate", Name) end,
+                           string:split(Csv, ",", all))
+    end,
+    Builder = filename:join(App, <<"scripts/build_locate.escript">>),
+    Target = filename:join(App, <<"priv/locate/elocate">>),
+    case Needed andalso filelib:is_regular(Builder) andalso
+         file:read_link_info(Target) =:= {error, enoent} of
+        true -> {Builder, Target};
+        false -> none
+    end;
+locate_build(_, _, _) -> none.
 
 rebar_args("compile", []) -> ["compile"];
 rebar_args("eunit", []) -> ["eunit"];
@@ -483,6 +546,9 @@ copy(Source, Dest, Links) ->
     end.
 
 child(Executable, Args, Tail) ->
+    halt(run_child(Executable, Args, Tail)).
+
+run_child(Executable, Args, Tail) ->
     Port = open_port({spawn_executable, Executable}, [binary, exit_status, stderr_to_stdout, {args, Args}]),
     io:setopts(standard_io, [binary, {encoding, latin1}]),
     forward(Port, Tail).
@@ -494,12 +560,12 @@ forward(Port, Tail) ->
             forward(Port, summary_tail(Tail, Data));
         {Port, {exit_status, 0}} when is_binary(Tail) ->
             case eunit_passed(Tail) of
-                true -> halt(0);
+                true -> 0;
                 false ->
                     io:put_chars("\nScoped EUnit found no passing test summary. Check module names and output.\n"),
-                    halt(1)
+                    1
             end;
-        {Port, {exit_status, Status}} -> halt(Status)
+        {Port, {exit_status, Status}} -> Status
     end.
 
 %% Rebar can return zero for an empty suite. Inspect the bounded end of

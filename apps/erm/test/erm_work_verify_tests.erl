@@ -71,6 +71,27 @@ module_selector_test() ->
     TooMany = lists:join(",", ["m" ++ integer_to_list(N) || N <- lists:seq(1,65)]),
     ?assertThrow({work_error,_}, erm_work_verify:module_names(iolist_to_binary(TooMany))).
 
+locate_build_test() ->
+    with_repo(fun(Root, _) ->
+        App = join(Root, <<"apps/ecai">>),
+        Builder = join(App, <<"scripts/build_locate.escript">>),
+        Target = join(App, <<"priv/locate/elocate">>),
+        Plan = fun(Profile, Filter) -> erm_work_verify:locate_build(App, Profile, Filter) end,
+        ?assertEqual(none, Plan("eunit", [])),
+        ok = filelib:ensure_dir(Builder),
+        ok = file:write_file(Builder, <<"fixture">>),
+        ?assertEqual({Builder, Target}, Plan("eunit", [])),
+        ?assertEqual({Builder, Target}, Plan("eunit", ["other_tests,ecai_locate_identity_tests"])),
+        ?assertEqual(none, Plan("eunit", ["erm_codex_session_tests"])),
+        ?assertEqual(none, Plan("compile", [])),
+        ok = filelib:ensure_dir(Target),
+        ok = file:write_file(Target, <<"existing">>),
+        ?assertEqual(none, Plan("eunit", [])),
+        ok = file:delete(Target),
+        ok = file:make_symlink("absent", Target),
+        ?assertEqual(none, Plan("eunit", []))
+    end).
+
 scoped_eunit_summary_test() ->
     lists:foreach(fun(Output) -> ?assert(erm_work_verify:eunit_passed(Output)) end,
         [<<27,"[0;32m21 tests, 0 failures\n",27,"[0m">>, <<"1 tests, 0 failures\r\n">>,
@@ -210,10 +231,19 @@ read_only_binds(["--ro-bind", From, To | Rest]) -> [{From, To} | read_only_binds
 read_only_binds([_ | Rest]) -> read_only_binds(Rest);
 read_only_binds([]) -> [].
 
+sandbox_accounts_test() ->
+    {Root, RootGroup} = erm_work_verify:sandbox_accounts(0, 0),
+    ?assertEqual(<<"root:x:0:0:root:/root:/bin/false\n">>, Root),
+    ?assertEqual(<<"root:x:0:\n">>, RootGroup),
+    ?assertEqual({<<Root/binary,"builder:x:1001:2002:builder:/home/builder:/bin/false\n">>,
+                  <<RootGroup/binary,"builder:x:2002:\n">>},
+                 erm_work_verify:sandbox_accounts(1001, 2002)).
+
 isolation_test() ->
-    Args = erm_work_verify:sandbox(<<"/snapshot">>, <<"/beam">>, <<"/deps">>),
+    Args = erm_work_verify:sandbox(<<"/snapshot">>, <<"/private/beam">>, <<"/deps">>),
     lists:foreach(fun(Arg) -> ?assert(lists:member(Arg, Args)) end,
                   ["--unshare-all", "--disable-userns", "--clearenv", "--die-with-parent",
+                   "--hostname", "localhost", "/tmp/xkb", "/var/lib/xkb",
                    "REBAR_OFFLINE", "ERM_NATIVE_VOICE", "2147483648", "/dependencies"]),
     lists:foreach(fun(Arg) -> ?assertNot(lists:member(Arg, Args)) end,
                   ["--share-net", "--bind", "--dev-bind"]),
@@ -223,7 +253,10 @@ isolation_test() ->
                "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"],
     Trust = erm_work_verify:ca_mount(Sources),
     ?assert(lists:suffix(Trust ++ ["--"], Args)),
-    ?assertEqual([{<<"/snapshot">>, "/input"}, {<<"/beam">>, "/erm_work_verify.beam"},
+    ?assertEqual([{<<"/snapshot">>, "/input"}, {<<"/private/beam">>, "/erm_work_verify.beam"},
+                  {<<"/private/passwd">>, "/etc/passwd"},
+                  {<<"/private/group">>, "/etc/group"},
+                  {<<"/private/hosts">>, "/etc/hosts"},
                   {<<"/deps">>, "/dependencies"}] ++ read_only_binds(Trust),
                  read_only_binds(Args)),
     {"/usr/bin/systemd-run", Scope} = erm_work_verify:scoped(true, <<"/beam">>, Args),

@@ -1,5 +1,9 @@
 -module(erm_dj_catalog_playback_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -define(F,erm_dj_catalog_fixture).
 
 catalog_to_autonomous_playback_test() ->
@@ -581,7 +585,8 @@ with_catalog(CatalogOpts,Fun) ->
         {ok,_}=erm_dj:start_link(Opts),
         {ok,_}=erm_music_index:start_link(),
         {ok,_}=erm_dj_catalog:start_link(maps:merge(Opts#{provider_module=>?F,media_module=>?F,
-            ipfs_module=>?F,starter_root=>false,page_interval_ms=>2},CatalogOpts)),
+            ipfs_module=>?F,starter_root=>false,min_free_bytes=>1 bsl 20,
+            page_interval_ms=>2},CatalogOpts)),
         until(fun()->length(erm_dj:catalog_tracks())=:=3 end),
         Fun(Root)
     after
@@ -599,3 +604,4 @@ until(F,Deadline) ->
             true->timer:sleep(10),until(F,Deadline);false->error(wait_timed_out)
         end
     end.
+-endif.

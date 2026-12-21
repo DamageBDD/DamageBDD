@@ -1,6 +1,10 @@
 -module(erm_inherited_session_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run_inherited.sh").
+-else.
+
 inherited_lifecycle_test_() ->
     {timeout, 30, [
         {"existing DM display and authority survive ERM logout", fun inherited_logout/0},
@@ -138,24 +142,31 @@ with_case(Mode, Fun) ->
     External = open_port({spawn_executable, os:find_executable("python3")},
         [binary, exit_status, {args, ["-c", "import time; time.sleep(30)"]}]),
     try Fun(External, XA) after
-        case whereis(erm_dm_sup) of undefined -> ok; Pid -> catch gen_server:stop(Pid, normal, 10000) end,
+        case whereis(erm_dm_sup) of
+            undefined -> ok;
+            Pid -> try gen_server:stop(Pid, normal, 10000) catch exit:_ -> ok end
+        end,
         erm_dm_ops:stop_port(External)
     end.
 
 path(Name) -> filename:join(os:getenv("ERM_DM_TEST_ROOT"), Name).
 events() -> case file:read_file(path("events")) of {ok, B} -> B; _ -> <<>> end.
+session_status() ->
+    try erm_dm_session_host:status() catch exit:_ -> unavailable end.
+
 wait_running(0) -> error(session_not_ready);
 wait_running(N) ->
-    case catch erm_dm_session_host:status() of
+    case session_status() of
         #{phase := running} -> ok;
         _ -> timer:sleep(25), wait_running(N - 1)
     end.
 wait_waiting(0) -> error(runtime_wait_not_reported);
 wait_waiting(N) ->
-    case catch erm_dm_session_host:status() of
+    case session_status() of
         #{phase := waiting_for_runtime} -> ok;
         _ -> timer:sleep(25), wait_waiting(N - 1)
     end.
 wait_down(Pid) ->
     Ref = monitor(process, Pid),
     receive {'DOWN', Ref, process, Pid, _} -> ok after 10000 -> error(session_did_not_stop) end.
+-endif.

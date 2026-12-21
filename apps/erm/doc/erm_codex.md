@@ -98,7 +98,12 @@ The probe sends no source text and does not change permissions.
 - `erm_list_files` returns a page of exported names. Use `filter` to match
   a literal substring in a path.
 - `erm_read_file` reads an exact listed path as UTF-8 text up to 4 MiB per
-  file. Both tools accept the previous page's `next_offset` as `offset`.
+  file. For a large file, pass `find` with a case-sensitive literal of 1 to
+  1024 UTF-8 bytes. Search returns up to 32 non-overlapping matches per page,
+  each with a byte offset and a preview of up to 192 bytes. Omit `find` and
+  pass a match's `offset` to read from there. Older threads may need a new
+  session to expose the optional search argument.
+  Both tools accept the previous page's `next_offset` as `offset`.
   A null offset ends the result.
 
 Both tools read pinned Git objects from the filtered export, including the
@@ -172,6 +177,21 @@ integration queueing and merging are explicit, separate operations. No
 automatic push, installation, deployment or learning run occurs.
 
 ## Boundaries and recovery
+
+If Workbench reports **Workbench verifier changed during startup**, the running
+verifier and the installed module disagree. The build stopped before
+compilation. ERM Chat shows recovery instructions even when reopened
+and hides **Revise with failure** while waiting for a retry. The CLI
+returns the same guidance for `--diagnostics` without sending a prompt.
+Keep the candidate. Once the matching desktop release is installed
+and the worker is idle, run
+these commands as the desktop user from the trusted checkout.
+
+```sh
+systemctl --user restart erm-user.service
+"$ERM" work retry "$ITEM"
+"$ERM" work watch
+```
 
 - Only regular files listed by the pinned export are materialized. ERM
   reconstructs them from Git objects. There is no managed working tree,

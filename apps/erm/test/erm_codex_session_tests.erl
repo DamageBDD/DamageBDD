@@ -11,6 +11,7 @@ sessions_test_() ->
         {"two concurrent chats stage distinct verification candidates",fun parallel/1},
         {"follow-ups reopen the same durable thread",fun resume/1},
         {"explicit revision keeps the thread and prior verification evidence",fun revise/1},
+        {"verifier release mismatch directs retry without inference",fun verifier_changed/1},
         {"a rejected first turn has no rollout to resume",fun rejected/1},
         {"a re-export invalidates an open chat",fun stale/1},
         {"mid-turn failure never queues a partial edit",fun failed/1},
@@ -18,6 +19,7 @@ sessions_test_() ->
         {"interruption cancels a running turn",fun cancel/1},
         {"updates target one running turn and survive reopening",fun update/1},
         {"new and resumed threads can read filtered source without a shell",fun browse/1},
+        {"literal search pages through pinned candidate bytes",fun search/1},
         {"a failed shell probe preserves an older conversation",fun legacy_thread/1},
         {"logged out cannot submit a turn",fun unauthenticated/1},
         {"API-key authentication cannot silently use paid inference",fun api_key/1},
@@ -189,6 +191,30 @@ resume(Repo) ->
     ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=Thread}}],requests(<<"thread/resume">>)),
     ?assertEqual(2,length(requests(<<"turn/start">>))).
 
+verifier_changed(Repo) ->
+    I = #{<<"id">>:=Id} = new(Repo,"verifier restart"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    _ = queued(Repo,I,P,<<"alpha">>),
+    {_,#{<<"candidate">>:=Candidate}} = erm_work_store:with(Repo,true,fun(S) ->
+        erm_work_store:change(S,erm_work_store:resolve(S,Id),<<"auto_failed">>,
+            #{<<"state">>=><<"review">>,<<"auto_error">>=>
+              <<"Workbench verifier changed during startup. Restart with the current release.">>})
+    end),
+    {error,Advice} = erm_codex_session:send(P,<<>>,#{revise=>true,diagnostics=>true}),
+    ?assertNotEqual(nomatch,binary:match(Advice,<<"erm work retry ",Id/binary>>)),
+    ?assertEqual(1,length(requests(<<"turn/start">>))),
+    close(P),
+    {Q,#{<<"state">>:=<<"review">>,<<"recovery">>:=Advice}} = open(Repo,I),
+    _ = run(Repo,["retry",Id]),
+    receive
+        {erm_codex,Q,#{<<"type">>:=<<"state">>,<<"state">>:=<<"verification_queued">>,
+                       <<"recovery">>:=null}} -> ok
+    after ?WAIT -> error(retry_not_observed)
+    end,
+    ?assertEqual(1,length(requests(<<"turn/start">>))),
+    #{<<"verification">>:=[#{<<"id">>:=Id,<<"candidate">>:=Candidate}]} = run(Repo,["status"]).
+
 revise(Repo) ->
     I = #{<<"id">>:=Id} = new(Repo,"revise after check"),
     {P,_} = open(Repo,I),
@@ -305,11 +331,36 @@ browse(Repo) ->
     end,[first,resume]),
     [#{<<"params">>:=#{<<"dynamicTools">>:=Tools}}] = requests(<<"thread/start">>),
     ?assertEqual([<<"erm_list_files">>,<<"erm_read_file">>],[maps:get(<<"name">>,D) || D <- Tools]),
+    ?assertMatch([_,#{<<"inputSchema">>:=#{<<"properties">>:=#{<<"find">>:=_}}}],Tools),
     ?assertMatch([#{<<"params">>:=#{<<"capabilities">>:=#{<<"experimentalApi">>:=true}}},_],
                  requests(<<"initialize">>)),
     ?assertEqual(2,length(requests(<<"command/exec">>))),
     ?assertMatch([_],requests(<<"thread/resume">>)),
     empty(Repo).
+
+search(Repo) ->
+    #{<<"id">>:=Id} = new(Repo,"literal search"),
+    C = erm_work_codex:open(Repo,Id),
+    Path = filename:join(maps:get(dir,C),?FILEPATH),
+    Unit = <<16#20AC/utf8,".\n">>,
+    ok = file:write_file(Path,binary:copy(Unit,40)),
+    #{<<"status">>:=<<"verification_queued">>} = erm_work_codex:submit(C),
+    ok = file:write_file(Path,<<"scratch only\n">>),
+    Read = fun(Args) ->
+        erm_work_codex:browse(C,<<"erm_read_file">>,Args#{<<"path">>=>?FILEPATH})
+    end,
+    Query = #{<<"find">>=><<".">>},
+    #{matches:=Hits,next_offset:=163} = Read(Query),
+    ?assertEqual(lists:seq(3,158,5),[N || #{offset:=N} <- Hits]),
+    #{matches:=[#{offset:=0,preview:=Preview}|_]} = Read(#{<<"find">>=>Unit}),
+    %% The 192-byte preview limit falls inside the next three-byte character.
+    ?assertEqual(binary:copy(Unit,38),Preview),
+    #{matches:=Rest,next_offset:=null} = Read(Query#{<<"offset">>=>163}),
+    ?assertEqual(lists:seq(163,198,5),[N || #{offset:=N} <- Rest]),
+    ?assertEqual(#{text=><<".\n">>,next_offset=>null},Read(#{<<"offset">>=>198})),
+    ?assertEqual(#{matches=>[],next_offset=>null},Read(#{<<"find">>=><<"scratch">>})),
+    ?assertThrow({work_error,_},Read(Query#{<<"offset">>=>1})),
+    ?assertThrow({work_error,_},Read(#{<<"find">>=><<>>})).
 
 legacy_thread(Repo) ->
     #{<<"id">>:=Id} = I = new(Repo,"older thread"),

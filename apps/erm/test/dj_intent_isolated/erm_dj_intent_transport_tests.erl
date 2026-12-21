@@ -1,6 +1,10 @@
 -module(erm_dj_intent_transport_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 raw() -> <<"Can you put on Massive Attack for me">>.
 result() -> #{action => <<"select">>, artist => <<"Massive Attack">>, tags => [],
               tempo_min => 0, tempo_max => 0, value => 0}.
@@ -168,3 +172,4 @@ headers(S, Acc) ->
     end.
 
 received() -> receive {seen, P, H, B} -> {P, H, B} after 1000 -> error(missing_model_request) end.
+-endif.

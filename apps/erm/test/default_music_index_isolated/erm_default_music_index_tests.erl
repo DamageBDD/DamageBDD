@@ -1,6 +1,10 @@
 -module(erm_default_music_index_tests).
--behaviour(supervisor).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+-behaviour(supervisor).
 -export([init/1]).
 
 %% The test supervisor starts the actual playlist/index specs returned by ERM's
@@ -143,3 +147,4 @@ with_library(F) ->
         lists:foreach(fun({K,false})->os:unsetenv(K);({K,V})->os:putenv(K,V) end,OldOs),
         file:del_dir_r(D)
     end.
+-endif.

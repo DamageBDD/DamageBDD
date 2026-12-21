@@ -1517,7 +1517,11 @@ trace_redraw_dedupe_test() ->
         erase(Key)
     end.
 
-trace_preserves_delivery_test() ->
+trace_preserves_delivery_test_() ->
+    %% This process stands in for the coordinator, including its queue limit.
+    {spawn, fun trace_preserves_delivery/0}.
+
+trace_preserves_delivery() ->
     %% Repeated redraws must still reach the coordinator before output dedupe.
     undefined = whereis(erm_voice),
     true = register(erm_voice, self()),

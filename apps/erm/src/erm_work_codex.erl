@@ -60,7 +60,11 @@ browse_page(<<"erm_list_files">>,Args,Offset,Files,_) ->
     #{paths=>Page,next_offset=>Next};
 browse_page(<<"erm_read_file">>,#{<<"path">>:=Path}=Args,Offset,Files,Repo) ->
     require(is_binary(Path) andalso maps:is_key(Path,Files) andalso
-            maps:without([<<"path">>,<<"offset">>],Args) =:= #{},"Unknown snapshot file"),
+            maps:without([<<"path">>,<<"offset">>,<<"find">>],Args) =:= #{},"Unknown snapshot file"),
+    Find = maps:get(<<"find">>,Args,undefined),
+    require(Find =:= undefined orelse
+            (is_binary(Find) andalso byte_size(Find) > 0 andalso byte_size(Find) =< 1024
+             andalso is_binary(unicode:characters_to_binary(Find))),"Invalid search text"),
     {_,Oid} = maps:get(Path,Files),
     Size = binary_to_integer(git(Repo,["cat-file","-s",Oid])),
     require(Offset =< Size andalso Size =< 4 bsl 20,"Invalid offset or file over 4 MiB"),
@@ -68,15 +72,38 @@ browse_page(<<"erm_read_file">>,#{<<"path">>:=Path}=Args,Offset,Files,Repo) ->
     require(byte_size(Bytes) =:= Size andalso binary:match(Bytes,<<0>>) =:= nomatch
             andalso is_binary(unicode:characters_to_binary(Bytes)),"Expected UTF-8 text"),
     no_private_key(Bytes),
-    Slice = binary:part(Bytes,Offset,min(?PAGE,Size-Offset)),
+    require(Offset =:= Size orelse (binary:at(Bytes,Offset) band 16#C0) =/= 16#80,
+            "Use a UTF-8 byte boundary"),
+    case Find of
+        undefined -> text_page(Bytes,Offset);
+        _ -> search_page(Bytes,binary:compile_pattern(Find),Offset,32,[])
+    end;
+browse_page(_,_,_,_,_) -> require(false,"Invalid snapshot request").
+
+%% Stop after one page and a single lookahead, even for very common literals.
+search_page(Bytes,Pattern,Offset,Left,Acc) ->
+    case binary:match(Bytes,Pattern,[{scope,{Offset,byte_size(Bytes)-Offset}}]) of
+        nomatch -> #{matches=>lists:reverse(Acc),next_offset=>null};
+        {Pos,_} when Left =:= 0 -> #{matches=>lists:reverse(Acc),next_offset=>Pos};
+        {Pos,Len} ->
+            Hit = #{offset=>Pos,preview=>excerpt(Bytes,Pos,192)},
+            search_page(Bytes,Pattern,Pos+Len,Left-1,[Hit|Acc])
+    end.
+
+text_page(Bytes,Offset) ->
+    Text = excerpt(Bytes,Offset,?PAGE),
+    End = Offset + byte_size(Text),
+    Next = case End =:= byte_size(Bytes) of true -> null; false -> End end,
+    #{text=>Text,next_offset=>Next}.
+
+excerpt(Bytes,Offset,Limit) ->
+    Slice = binary:part(Bytes,Offset,min(Limit,byte_size(Bytes)-Offset)),
     Text = case unicode:characters_to_binary(Slice) of
         {incomplete,Good,_} -> Good;
         {error,_,_} -> require(false,"Use the returned byte offset");
         Good -> Good
     end,
-    End = Offset + byte_size(Text),
-    #{text=>binary:copy(Text),next_offset=>case End of Size -> null; _ -> End end};
-browse_page(_,_,_,_,_) -> require(false,"Invalid snapshot request").
+    binary:copy(Text).
 
 path_page([],_,_,Acc) -> {lists:reverse(Acc),null};
 path_page([N|Rest],K,Left,Acc) when Left >= byte_size(N)+1 ->

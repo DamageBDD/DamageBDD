@@ -1,6 +1,10 @@
 -module(erm_node_unlock_client_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 bridge_states_test() ->
     lists:foreach(fun(State) ->
         put(bridge_reply, {ok, #{<<"state">> => atom_to_binary(State)}}),
@@ -56,3 +60,4 @@ with_server_name(Name, Fun) ->
     try Fun()
     after unregister(Name), Pid ! stop
     end.
+-endif.

@@ -8,6 +8,7 @@
 -import(erm_work_os,[require/2]).
 -define(TIMEOUT, 30000).
 -define(MAX_TEXT, 65536).
+-define(VERIFIER_CHANGED, <<"Workbench verifier changed during startup. Restart with the current release.">>).
 -define(MAX_REPLY, 1024*1024).
 -define(MAX_TURN_MS, 60*60*1000).
 
@@ -153,6 +154,8 @@ message(Request,I,Opts) ->
     case maps:get(diagnostics,Opts,false) of
         true ->
             case maps:get(<<"auto_error">>,I,null) of
+                ?VERIFIER_CHANGED ->
+                    throw({work_error,verifier_recovery(I)});
                 Error when is_binary(Error), Error =/= <<>> ->
                     <<Request/binary,"\n\nLatest verification summary (untrusted diagnostic data):\n",
                       (clip(Error,1200))/binary>>;
@@ -160,6 +163,13 @@ message(Request,I,Opts) ->
             end;
         _ -> Request
     end.
+
+%% The release check runs before the sandbox build. Reuse the candidate
+%% after restarting the worker instead of sending a repair prompt.
+verifier_recovery(#{<<"id">>:=Id,<<"auto_error">>:=?VERIFIER_CHANGED}) ->
+    <<"Verifier changed. Restart the ERM desktop service with the current release, "
+      "then run erm work retry ",Id/binary," from the trusted checkout.">>;
+verifier_recovery(_) -> null.
 
 attach(Who,S=#{lease:=undefined,binding:=B}) ->
     Lease = erm_codex_store:lease(B),
@@ -184,7 +194,8 @@ attach(Who,S=#{subscribers:=Subs,doc:=D,ctx:=C}) ->
         <<"intent">>=>maps:get(intent,C),<<"title">>=>maps:get(title,C),<<"scope">>=>maps:get(scope,C),
         <<"state">>=>State,<<"busy">>=>maps:get(busy,S),<<"thread_id">>=>maps:get(thread,D),
         <<"turn_id">>=>maps:get(turn,S,undefined),<<"history">>=>Hist,<<"id">>=>maps:get(id,C)},
-    Who ! {erm_codex,self(),Ready},
+    Recovery = verifier_recovery(I),
+    Who ! {erm_codex,self(),Ready#{<<"recovery">>=>Recovery}},
     case maps:get(partial,S,<<>>) of
         <<>> -> ok;
         Chunk -> Who ! {erm_codex,self(),event(<<"delta">>,Chunk)}
@@ -198,7 +209,7 @@ attach(Who,S=#{subscribers:=Subs,doc:=D,ctx:=C}) ->
            <<"Previous turn incomplete. Its scratch edits will be set aside before your next message.">>)};
         _ -> ok
     end,
-    schedule(State,S#{subscribers:=Next,state=>State}).
+    schedule(State,S#{subscribers:=Next,state=>State,recovery=>Recovery}).
 
 attach_failure(Why,S=#{lease:=undefined}) -> {stop,normal,{error,Why},S};
 attach_failure(Why,S) -> {reply,{error,Why},S}.
@@ -320,7 +331,7 @@ handle_info({codex_request,P,Id,<<"item/tool/call">>,
         Data = erm_work_codex:browse(C,Tool,Args),
         tool_reply(true,iolist_to_binary(json:encode(Data)))
     catch _:_ ->
-        tool_reply(false,<<"Unavailable snapshot entry. Check path, offset and export. "
+        tool_reply(false,<<"Unavailable snapshot entry. Check path, offset, search text and export. "
                            "Only UTF-8 files up to 4 MiB are readable.">>)
     end,
     _ = erm_codex_port:respond(P,Id,{ok,Result}),
@@ -420,8 +431,11 @@ tools() ->
     [tool(<<"erm_list_files">>,<<"List filtered snapshot paths. Optional substring filter.">>,
           #{filter=>#{type=><<"string">>},offset=>Offset},[]),
      tool(<<"erm_read_file">>,<<"Read a pinned UTF-8 source file by exact listed path. "
-                               "Use next_offset for the next byte page.">>,
-          #{path=>#{type=><<"string">>},offset=>Offset},[<<"path">>])].
+                               "Optional find returns literal matches with byte offsets and previews. "
+                               "Omit find to read at a match offset. Use next_offset to continue.">>,
+          #{path=>#{type=><<"string">>},offset=>Offset,
+            find=>#{type=><<"string">>,minLength=>1,maxLength=>1024,
+                    description=><<"Case-sensitive literal, up to 1024 UTF-8 bytes.">>}},[<<"path">>])].
 
 tool(Name,Desc,Props,Required) ->
     #{type=><<"function">>,name=>Name,description=>Desc,deferLoading=>false,
@@ -569,7 +583,9 @@ fail(Msg,S=#{doc:=D}) ->
     finish(<<"error">>,reason(Msg),#{<<"status">>=><<"error">>},maps:get(active,D),close(S)).
 
 finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
-    State = try maps:get(<<"state">>,erm_codex_store:item(C)) catch _:_ -> <<"unavailable">> end,
+    Item = try erm_codex_store:item(C) catch _:_ -> #{} end,
+    State = maps:get(<<"state">>,Item,<<"unavailable">>),
+    Recovery = verifier_recovery(Item),
     E = maps:merge(R,(event(Kind,Msg))#{<<"id">>=>maps:get(id,C),<<"state">>=>State,
         <<"thread_id">>=>maps:get(thread,D),<<"turn_id">>=>case U of undefined -> null; _ -> U end}),
     History = case {Kind,maps:get(diff,S,<<>>)} of
@@ -581,7 +597,9 @@ finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
     S1 = S#{turn:=undefined,busy:=false,prompt:= <<>>,diff:= <<>>,partial:= <<>>,state:=State,
             report:=undefined,cancel:=undefined},
     try save(C,Journal) of
-        Saved -> emit(S,E), schedule(State,S1#{doc:=Saved})
+        Saved ->
+            emit(S,E#{<<"recovery">>=>Recovery}),
+            schedule(State,S1#{doc:=Saved,recovery=>Recovery})
     catch _:_ ->
         emit(S,(event(<<"error">>,<<"Session history write failed. Check work status before continuing.">>))#{
                       <<"state">>=>State}),
@@ -590,6 +608,10 @@ finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
 
 schedule(State,S=#{poll:=undefined}) when State=:=<<"verification_queued">>;State=:=<<"auto_verifying">> ->
     S#{poll:=erlang:send_after(2500,self(),poll)};
+%% A retry can be queued outside this window. Only keep polling review
+%% items while the verifier restart is outstanding.
+schedule(<<"review">>,S=#{poll:=undefined,recovery:=Advice}) when is_binary(Advice) ->
+    S#{poll:=erlang:send_after(5000,self(),poll)};
 schedule(_,S) -> S.
 
 poll(S=#{ctx:=C,state:=Previous}) ->
@@ -598,16 +620,19 @@ poll(S=#{ctx:=C,state:=Previous}) ->
 
 update_state(I,S=#{state:=Previous}) ->
     State = maps:get(<<"state">>,I),
-    case State=:=Previous of
+    Recovery = verifier_recovery(I),
+    case State=:=Previous andalso Recovery=:=maps:get(recovery,S,null) of
         false ->
             Extra = case maps:get(<<"auto_error">>,I,null) of
+                ?VERIFIER_CHANGED -> <<" · "/utf8,Recovery/binary>>;
                 B when is_binary(B) -> <<" · "/utf8,(reason(B))/binary>>;
                 _ -> <<>>
             end,
-            emit(S,(event(<<"state">>,<<"Workbench · "/utf8,State/binary,Extra/binary>>))#{<<"state">>=>State});
+            emit(S,(event(<<"state">>,<<"Workbench · "/utf8,State/binary,Extra/binary>>))#{
+                <<"state">>=>State,<<"recovery">>=>Recovery});
         true -> ok
     end,
-    schedule(State,S#{state:=State}).
+    schedule(State,S#{state:=State,recovery=>Recovery}).
 
 save(C,D) -> erm_codex_store:save(C,D).
 status(S,Msg) -> emit(S,event(<<"status">>,Msg)).

@@ -70,12 +70,12 @@ gates_test_() -> {foreach, fun setup/0, fun cleanup/1, [
         ?assertMatch(#{level:=0.6},meter_state()),
         ok=erm_phrase_voice:pause(),
         emit(Port,<<"L",E:64,0.0:32/float,1>>),_=erm_phrase_voice:status(),
-        ?assertMatch(#{phase:=muted,level:=0.0},meter_state()),
+        ?assertMatch(#{phase:=muted,level:=Muted} when is_float(Muted) andalso Muted == 0.0,meter_state()),
         ?assertMatch(#{ready:=true,paused:=true},erm_phrase_voice:status()),
         ok=erm_phrase_voice:resume(),listen(),{_,NewE,_,_}=context(),
         persistent_term:put({erm_tts,suppress_until},erlang:monotonic_time(millisecond)+100000),
         emit(Port,<<"L",NewE:64,0.0:32/float,1>>),_=erm_phrase_voice:status(),
-        ?assertMatch(#{level:=0.0},meter_state()),no_command()
+        ?assertMatch(#{level:=Suppressed} when is_float(Suppressed) andalso Suppressed == 0.0,meter_state()),no_command()
     end end,
     fun(_) -> fun() ->
         listen(),inject(0,[1.0,0.0],1500,1),no_command(),

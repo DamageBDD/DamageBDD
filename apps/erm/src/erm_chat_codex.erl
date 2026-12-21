@@ -308,7 +308,13 @@ event(#{<<"type">> := <<"ready">>} = E, S) ->
     end,
     set(cd_transcript, {scroll_end, true}),
     set(cd_composer, {focus, true}),
-    controls(note(case Busy of true -> <<"Codex is working…"/utf8>>; false -> <<"Ready">> end, S2));
+    Recovery = maps:get(<<"recovery">>, E, null),
+    Status = case {Busy, Recovery} of
+        {true, _} -> <<"Codex is working…"/utf8>>;
+        {false, Advice} when is_binary(Advice) -> Advice;
+        _ -> <<"Ready">>
+    end,
+    controls(note(Status, S2#{recovery => Recovery}));
 event(#{<<"type">> := <<"user">>, <<"text">> := Text}, S) ->
     S1 = case {maps:get(cancel, S), maps:get(report, S)} of
         {undefined, _} -> S;
@@ -343,10 +349,12 @@ event(#{<<"type">> := <<"status">>, <<"turn_id">> := Turn, <<"text">> := Text}, 
     controls(note(Text, S#{turn := Turn}));
 event(#{<<"type">> := <<"status">>, <<"text">> := Text}, S) -> note(Text, S);
 event(#{<<"type">> := <<"state">>, <<"state">> := State} = E, S) ->
-    controls(note(maps:get(<<"text">>, E, State), S#{state := State}));
+    controls(note(maps:get(<<"text">>, E, State),
+                  S#{state := State, recovery => maps:get(<<"recovery">>, E, null)}));
 event(#{<<"type">> := Kind, <<"text">> := Text} = E, S)
         when Kind =:= <<"result">>; Kind =:= <<"error">> ->
-    finish(Text, S#{state := maps:get(<<"state">>, E, maps:get(state, S))});
+    finish(Text, S#{state := maps:get(<<"state">>, E, maps:get(state, S)),
+                    recovery => maps:get(<<"recovery">>, E, null)});
 event(_, S) -> S.
 
 %% Replaying history is display-only. It never resends a prompt or opens a command.
@@ -390,7 +398,8 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     set(cd_composer, [{editable, CanWrite}, {submit_on_enter, Enter}]),
     set(cd_send, {show, Send andalso Idle}),
     set(cd_revise, {show, Revise andalso Idle}),
-    set(cd_diagnostics, {show, not Report andalso allowed(diagnostics, State) andalso Idle}),
+    Recovering = State =:= <<"review">> andalso is_binary(maps:get(recovery, S, null)),
+    set(cd_diagnostics, {show, not Report andalso allowed(diagnostics, State) andalso Idle andalso not Recovering}),
     set(cd_send_report, {show, Report andalso Idle andalso is_pid(maps:get(session, S))}),
     set(cd_discard_report, {show, Report andalso Idle}),
     set(cd_steer, [{show, Update}, {enable, CanUpdate}]),
@@ -406,6 +415,7 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
         _ when Report -> <<"Review and edit the excerpt before sending.">>;
         {_, true, _} when Enter -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
         {_, true, _} -> <<"Click Send to Codex to start a new turn.">>;
+        {_, _, true} when Recovering -> <<"Restart the verifier and retry this candidate in Workbench.">>;
         {_, _, true} -> <<"Revision queues a replacement candidate for verification.">>;
         _ when State =:= <<"verification_queued">> -> <<"Queued for verification. Check the worker in Workbench.">>;
         _ when State =:= <<"auto_verifying">> -> <<"Checking this candidate before the next edit.">>;

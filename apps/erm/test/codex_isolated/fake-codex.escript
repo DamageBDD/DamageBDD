@@ -109,6 +109,14 @@ handle(#{<<"id">>:=<<"files">>,<<"result">>:=#{<<"success">>:=true,
     #{<<"paths">>:=[<<"apps/erm/example">>]} = json:decode(List),
     ask(<<"excluded">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>},S);
 handle(#{<<"id">>:=<<"excluded">>,<<"result">>:=#{<<"success">>:=false}},S) ->
+    ask(<<"hidden-search">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>,find=><<"e">>},S);
+handle(#{<<"id">>:=<<"hidden-search">>,<<"result">>:=#{<<"success">>:=false}},S) ->
+    ask(<<"search">>,<<"erm_read_file">>,#{path=><<"apps/erm/example">>,find=><<"e">>},S);
+handle(#{<<"id">>:=<<"search">>,<<"result">>:=#{<<"success">>:=true,
+         <<"contentItems">>:=[#{<<"text">>:=Body}]}},S) ->
+    #{<<"matches">>:=[#{<<"offset">>:=1,<<"preview">>:=<<"efore\n">>},
+                       #{<<"offset">>:=5,<<"preview">>:=<<"e\n">>}],
+      <<"next_offset">>:=null} = json:decode(Body),
     ask(<<"source">>,<<"erm_read_file">>,#{path=><<"apps/erm/example">>},S);
 handle(#{<<"id">>:=<<"source">>,<<"result">>:=#{<<"success">>:=true,
          <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=Body}]}},S) ->

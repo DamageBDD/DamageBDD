@@ -3,6 +3,10 @@
 -module(erm_dj_dependency_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
+
 standalone_default_recommendation_keeps_service_alive_test()->with_dj(#{},fun(Pid,_)->
     ?assertEqual(non_existing,code:which(ecai_dj_package)),
     ?assertEqual(non_existing,code:which(ecai_music_recommender)),
@@ -137,3 +141,4 @@ fixture(Module,Variant)->
     {module,Module}=code:load_binary(Module,Temp,Beam),file:delete(Temp),ok.
 clear_optional()->lists:foreach(fun(M)->code:purge(M),code:delete(M) end,
     [ecai_dj_package,ecai_music_recommender]).
+-endif.

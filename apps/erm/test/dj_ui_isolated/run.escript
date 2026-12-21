@@ -17,7 +17,7 @@ main(_) ->
         case eunit:test(erm_dj_ui_tests,[verbose]) of ok->ok;_->error(tests_failed) end
     after file:del_dir_r(Tmp) end.
 compile(File,Tmp,Root)->
-    case compile:file(File,[report,warnings_as_errors,{outdir,Tmp},
+    case compile:file(File,[{d,erm_isolated},report,warnings_as_errors,{outdir,Tmp},
             {i,filename:join(Root,"apps/erm/include")}]) of
         {ok,_}->ok;Error->error({compile_failed,File,Error})
     end.

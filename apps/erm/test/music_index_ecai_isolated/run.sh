@@ -4,7 +4,7 @@ ERM_NATIVE_APP=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 ERM_NATIVE_TMP=$(mktemp -d)
 export ERM_NATIVE_APP ERM_NATIVE_TMP
 trap 'rm -rf "$ERM_NATIVE_TMP"' EXIT INT TERM
-"${ERL:-erl}" -noshell -eval '
+"${ERL:-erl}" -noshell ${JSX_EBIN:+-pa "$JSX_EBIN"} -eval '
  App=os:getenv("ERM_NATIVE_APP"), Tmp=os:getenv("ERM_NATIVE_TMP"),
  Ecai=filename:join(filename:dirname(App),"ecai"),
  Files=[filename:join([App,"src",N++".erl"]) || N <-
@@ -16,7 +16,7 @@ trap 'rm -rf "$ERM_NATIVE_TMP"' EXIT INT TERM
     "ecai_private_store","ecai_disk_segment","ecai_disk_docstore",
     "ecai_disk_manifest","ecai_text_query"]] ++
    [filename:join(App,"test/music_index_ecai_isolated/erm_music_index_ecai_tests.erl")],
- Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,
+ Results=[compile:file(F,[{d,erm_isolated},warnings_as_errors,return_errors,return_warnings,
    {i,filename:join(App,"include")},{outdir,Tmp}]) || F <- Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end,Results) of
    true -> ok; false -> io:format("~p~n",[Results]),halt(1) end,

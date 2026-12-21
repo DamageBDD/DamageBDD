@@ -1,6 +1,10 @@
 -module(erm_dj_ui_tests).
 -include_lib("eunit/include/eunit.hrl").
 
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.escript").
+-else.
+
 status_without_starting_services_test()->
     Names=[erm_mpv,erm_mpv_proc,gtkgs,gtknode4],
     ?assert(lists:all(fun(N)->whereis(N)=:=undefined end,Names)),
@@ -476,3 +480,4 @@ expect_action(F,A)->receive {dj_action,F,A,P}->P after 1500->error({no_action,F,
 await(F)->await(F,100).
 await(_,0)->error(timeout);
 await(F,N)->case F() of true->ok;_->timer:sleep(10),await(F,N-1) end.
+-endif.

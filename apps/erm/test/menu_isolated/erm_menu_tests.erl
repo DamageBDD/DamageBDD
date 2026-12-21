@@ -93,12 +93,15 @@ current_tag_first_test() ->
     ?assertEqual(none,Boundary(First)),
     ?assertEqual(none,Boundary(move(First,page_down))).
 
-accept_before_paint_test() ->
+%% The loop treats any linked process exit as a display disconnect.
+accept_before_paint_test_() -> {spawn, fun accept_before_paint/0}.
+accept_before_paint() ->
     {V,M} = fixture(),
     self() ! {gtkgs,input,keypress,query,['Return',<<"second">>]},
     ?assertEqual({ok,<<"second">>},run(V,M)).
 
-cancel_and_stale_test() ->
+cancel_and_stale_test_() -> {spawn, fun cancel_and_stale/0}.
+cancel_and_stale() ->
     {V,M} = fixture(),
     self() ! {gtkgs,input,keypress,query,['Return',<<"no match">>]},
     self() ! {gtkgs,button,click,{choose,1},[]},

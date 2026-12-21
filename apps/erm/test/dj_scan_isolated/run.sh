@@ -8,7 +8,7 @@ trap 'rm -rf "$DJ_SCAN_TMP"' EXIT INT TERM
  App=os:getenv("DJ_SCAN_APP"), Tmp=os:getenv("DJ_SCAN_TMP"),
  Files=[filename:join([App,"src",N++".erl"])||N<-["playlist","media_scan","erm_dj_match"]]++
    [filename:join(App,"test/dj_scan_isolated/erm_dj_scan_tests.erl")],
- Results=[compile:file(F,[warnings_as_errors,return_errors,return_warnings,
+ Results=[compile:file(F,[{d,erm_isolated},warnings_as_errors,return_errors,return_warnings,
     {i,filename:join(App,"include")},{outdir,Tmp}])||F<-Files],
  case lists:all(fun({ok,_,[]})->true;(_)->false end,Results) of
    false->io:format("~p~n",[Results]),halt(1);true->ok end,

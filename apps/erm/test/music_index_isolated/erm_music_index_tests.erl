@@ -1,5 +1,9 @@
 -module(erm_music_index_tests).
 -include_lib("eunit/include/eunit.hrl").
+
+-ifndef(erm_isolated).
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+-else.
 -include("erm_playlist.hrl").
 
 first_recommendation_and_warm_queries_test() -> with_library(fun(D, Music) ->
@@ -270,3 +274,4 @@ with_library(F) ->
         file:del_dir_r(D)
     end.
 stop(Name) -> case whereis(Name) of undefined -> ok; _ -> gen_server:stop(Name) end.
+-endif.
