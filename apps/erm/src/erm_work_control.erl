@@ -5,7 +5,7 @@
 -behaviour(gen_server).
 -include_lib("kernel/include/file.hrl").
 -export([start_link/1,init/1,handle_info/2,handle_cast/2,handle_call/3,
-         request/3,enabled/1,configured/2]).
+         request/3,enabled/1,configured/2,admit/5]).
 -import(erm_work_worker,[path/2,status/1,public/1]).
 -import(erm_work_os,[require/2]).
 
@@ -16,7 +16,23 @@ init(Profile) ->
     self() ! discover,
     {ok,Profile}.
 
+handle_call({admit,Sup,Repo,Profile,Owner,Q},_,S) ->
+    Reply=try
+        All=[P || {{repository,_},P,supervisor,_}<-supervisor:which_children(erm_work_sup),is_pid(P)],
+        {ok,erm_work_pool:admit(Sup,Repo,Profile,Owner,Q,All)}
+    catch throw:{work_error,Why} -> {error,Why}; _:_ -> {error,<<"Verifier resources unavailable">>} end,
+    {reply,Reply,S};
 handle_call(_,_,S) -> {reply,{error,unsupported},S}.
+admit(Sup,Repo,Profile,Owner,Q) ->
+    case Owner of
+        fixture -> erm_work_pool:admit(Sup,Repo,Profile,Owner,Q,[]);
+        _ ->
+            case gen_server:call(?MODULE,{admit,Sup,Repo,Profile,Owner,Q},10000) of
+                {ok,Result} -> Result;
+                {error,Why} -> throw({work_error,Why})
+            end
+    end.
+
 handle_cast(_,S) -> {noreply,S}.
 handle_info(discover,Profile) ->
     %% Never wait for Git or a verifier on the desktop startup path.

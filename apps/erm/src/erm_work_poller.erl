@@ -51,7 +51,8 @@ handle_info(poll,#{repo:=Repo,home:=Home,owner:=Owner,
             end,
             Base = maps:remove(<<"paused">>,Old#{<<"state">>:=Phase,
                 <<"mark">>:=maps:get(mark,Next),<<"downloads">>:=maps:get(<<"downloads">>,Report),
-                <<"verification">>:=maps:get(<<"verification">>,Report)}),
+                <<"verification">>:=maps:get(<<"verification">>,Report),
+                <<"pool">>=>maps:get(<<"pool">>,Report,#{})}),
             New = case erm_work_auto:announce(Report,Cursor) of
                 true -> append(Base,Report);
                 false -> Base

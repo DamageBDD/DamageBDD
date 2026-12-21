@@ -2,11 +2,11 @@
 %% work accept / queue / merge control. No verifier command comes from a reply.
 -module(erm_work_auto).
 -export([with_verifier/2, abort/2]).
--export([scan/1, observe/2, recover/2, queue/1, announce/2, service_tick/3, one/3]).
+-export([scan/1, observe/2, recover/2, queue/1, announce/2, service_tick/3, one/3, one_id/4]).
 -import(erm_work_os,[require/2]).
 
 -if(defined(TEST) orelse defined(ERM_WORKBENCH_UI_ISOLATED)).
--export([once/2,one/4]).
+-export([once/2,one/4,one_id/5]).
 -endif.
 
 with(Repo, Fun) ->
@@ -83,11 +83,14 @@ announce(_,_) -> true.
 %% alternative verifier or download intake when the node is stopped.
 observe(Repo,Prev) ->
     {Report,Next} = poll(Repo,Prev,undefined,observe),
-    case erm_work_worker:status(erm_work_worker:home(Repo)) of
-        #{<<"state">>:= <<"running">>} -> {Report#{<<"worker">> => <<"running">>},Next};
-        #{<<"state">>:= <<"stopping">>} ->
-            {Report#{<<"worker">> => <<"stopping">>, <<"message">>:= <<"Worker stopping">>},Next};
-        _ -> {Report#{<<"worker">> => <<"stopped">>, <<"message">>:= <<"Verification inactive">>},Next}
+    Home = erm_work_worker:home(Repo),
+    Status = erm_work_worker:status(Home),
+    Pool = erm_work_pool:status(Home,Status),
+    View = Report#{<<"pool">>=>Pool},
+    case Status of
+        #{<<"state">>:= <<"running">>} -> {View#{<<"worker">> => <<"running">>},Next};
+        #{<<"state">>:= <<"stopping">>} -> {View#{<<"worker">> => <<"stopping">>, <<"message">>:= <<"Worker stopping">>},Next};
+        _ -> {View#{<<"worker">> => <<"stopped">>, <<"message">>:= <<"Verification inactive">>},Next}
     end.
 
 service_tick(#{repo:=Repo,supervisor:=Sup,profile:=Profile,owner:=Owner},Prev,Drain) ->
@@ -106,7 +109,8 @@ poll(Repo,Prev,Profile,Mode) ->
         true ->
             {Text,_} = watch_message([],[],Last),
             {#{<<"changed">>=>false,<<"message">>=>Text,<<"downloads">>=>Dir,
-               <<"replies">>=>[],<<"verification">>=>[],<<"results">>=>[]},Last#{samples:=Seen}};
+               <<"replies">>=>[],<<"verification">>=>[],<<"results">>=>[],
+               <<"pool">>=>maps:get(pool,Last,#{})},Last#{samples:=Seen}};
         false -> dispatch(Repo,Profile,Dir,Last,Stable,Seen,Mode)
     end.
 
@@ -129,10 +133,10 @@ idle_stamp(_,_,_) -> undefined.
 dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
     Replies = poll_replies(Repo,Dir,Stable),
     Prior = case Service of
-        undefined -> undefined;
-        {Supervisor,_,_} -> erm_work_service:active(Supervisor)
+        undefined -> [];
+        {Supervisor,_,_} -> erm_work_service:active_jobs(Supervisor)
     end,
-    Running = is_pid(Prior) andalso is_process_alive(Prior),
+    Running = Prior =/= [],
     {Q,Head,Mark,Results,Idle} = with(Repo,fun(S) ->
         Events = maps:get(events,S),
         Count = length(Events),
@@ -140,22 +144,24 @@ dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
         {Queue,maps:get(main,S),Count,completed(Events,maps:get(mark,Last,Count),Count),
          idle_stamp(Queue,Running,S)}
     end),
-    Worker = case {Running,Q,Mode} of
-        {true,_,_} -> Prior;
-        {false,[_|_],service} ->
-            {Sup,Profile,Owner} = Service,
-            erm_work_service:start_job(Sup,Repo,Profile,Owner);
-        _ -> undefined
+    {Workers,Pool} = case {Mode,Service} of
+        {service,{Sup,Profile,Owner}} ->
+            erm_work_control:admit(Sup,Repo,Profile,Owner,Q);
+        {drain,_} -> {Prior,(maps:get(pool,Last,#{}))#{<<"active">>=>length(Prior),
+                     <<"active_ids">>=>[Id || {Id,_,_}<-Prior],
+                     <<"allocated_schedulers">>=>lists:sum([S || {_,_,S}<-Prior]),<<"admission">>=><<"draining">>}};
+        _ -> {[],#{}}
     end,
+    Worker = case Workers of [{_,Pid,_}|_] -> Pid; [] -> undefined end,
     %% Retrying a busy verifier lease does not start another verification.
     %% A real restart has its own auto_job even if the candidate is unchanged.
     Changed = Replies =/= [] orelse maps:get(mark,Last,Mark) =/= Mark
               orelse maps:get(head,Last,Head) =/= Head orelse maps:get(queue,Last,[]) =/= Q,
     {Text,Notice} = watch_message(Q,Results,case Changed of true -> #{}; false -> Last end),
     {#{<<"changed">>=>Changed,<<"message">>=>Text,<<"downloads">>=>Dir,
-       <<"replies">>=>Replies,<<"verification">>=>Q,<<"results">>=>Results},
+       <<"replies">>=>Replies,<<"verification">>=>Q,<<"results">>=>Results,<<"pool">>=>Pool},
      #{repo=>Repo,directory=>Dir,samples=>Seen,worker=>Worker,mark=>Mark,head=>Head,queue=>Q,
-       notice=>Notice,idle=>Idle}}.
+       notice=>Notice,idle=>Idle,pool=>Pool}}.
 
 %% A worker can both start and finish between two polls. Read exactly the
 %% appended events, so a retry cannot change the outcome of a previous job.
@@ -201,30 +207,60 @@ watch_message(_,Results,_) ->
 
 lock(#{home:=H}) -> filename:join(H,<<"verify-queue.lock">>).
 
-%% Only the verifier lease spans the sandbox execution. Other operations can
-%% acquire the short repository lock while that lease is held.
+%% Old programs and manual merge/verify share this gate. Updated automatic
+%% jobs hold it only while claiming, and hold a distinct item lease until
+%% their result is committed. Manual operations fail busy rather than
+%% overlapping any job, including an aborted job still cleaning up.
+item_lock(Home,Id) ->
+    require(is_binary(Id) andalso re:run(Id,<<"^[a-f0-9]{32}\\z">>,[{capture,none}]) =:= match,
+            "Invalid work item identity"),
+    filename:join(Home,<<"verify-item-",Id/binary,".lock">>).
+
 with_verifier(WithStore,Fun) ->
-    erm_work_os:lock(WithStore(fun lock/1),Fun).
+    Home = WithStore(fun(#{home:=H}) -> H end),
+    erm_work_os:lock(lock(#{home=>Home}),fun() ->
+        {ok,Names}=file:list_dir(Home),
+        lists:foreach(fun(Name) ->
+            B=unicode:characters_to_binary(Name),
+            case re:run(B,<<"^verify-item-[a-f0-9]{32}[.]lock\\z">>,[{capture,none}]) of
+                match -> require(erm_work_os:try_lock(filename:join(Home,B),fun()->ok end)=:={ok,ok},
+                                 "Automatic verification active. Wait or stop the pool before manual verification or merge.");
+                _ -> ok
+            end
+        end,Names),
+        Fun()
+    end).
 
 one(Repo,Profile,Owner) ->
     one(Repo,Profile,Owner,fun run/3).
 
 one(Repo,Profile,Owner,Run) ->
-    with_verifier(fun(F) -> with(Repo,F) end,fun() ->
-        case with(Repo,fun(#{home:=Home}=S) ->
-            %% Recheck after waiting for the verifier lease. A graceful
-            %% stop must leave all jobs which have not been claimed queued.
-            case may_claim(Home,Owner) of
-                true -> claim(S,Profile);
-                false -> idle
-            end
-        end) of
+    Q=with(Repo,fun queue/1),
+    case Q of
+        [] -> idle;
+        [#{<<"id">>:=Id}|_] -> one_id(Repo,Profile,Owner,Id,Run)
+    end.
+
+one_id(Repo,Profile,Owner,Id) ->
+    one_id(Repo,Profile,Owner,Id,fun run/3).
+
+one_id(Repo,Profile,Owner,Id,Run) ->
+    Home=with(Repo,fun(#{home:=H})->H end),
+    case erm_work_os:try_lock(item_lock(Home,Id),fun() ->
+        Claim=erm_work_os:lock(lock(#{home=>Home}),fun() ->
+            with(Repo,fun(S) ->
+                case may_claim(Home,Owner) of
+                    true -> claim(S,Profile,Id);
+                    false -> idle
+                end
+            end)
+        end),
+        case Claim of
             idle -> idle;
             {Job,Main,Marker} ->
                 try
                     Outcome = try erm_work_os:with_cancel(fun() -> revoked(Marker) end,fun() ->
-                        erm_work_os:checkpoint(),
-                        Run(Repo,Job,Main)
+                        erm_work_os:checkpoint(), Run(Repo,Job,Main)
                     end) catch
                         throw:{work_cancelled,_} -> aborted;
                         throw:{work_error,Why} -> {failed,erm_work_info:display(Why,1200)};
@@ -232,11 +268,13 @@ one(Repo,Profile,Owner,Run) ->
                     end,
                     with(Repo,fun(S) -> finish(S,Job,Main,Outcome) end)
                 after
-                    erase({?MODULE,Marker}),
-                    file:delete(Marker)
+                    erase({?MODULE,Marker}), file:delete(Marker)
                 end
         end
-    end).
+    end) of
+        {ok,Result} -> Result;
+        busy -> idle
+    end.
 
 %% Each attempt owns a distinct liveness marker under the private ledger
 %% directory. A second VM can stop a job without knowing any operating system
@@ -284,41 +322,50 @@ release(Home,#{<<"state">>:= <<"auto_verifying">>,<<"auto_job">>:=Key}) when is_
     file:delete(marker(Home,Key));
 release(_,_) -> ok.
 
-recover(S,I) ->
-    erm_work_os:lock(lock(S),fun() ->
-        element(2,requeue(S,I))
-    end).
+recover(#{home:=Home}=S,#{<<"id">>:=Id}=I) ->
+    %% Already under ledger lock: never wait on either admission gate or
+    %% item lease. A crashed process's lease can be reclaimed atomically.
+    case erm_work_os:try_lock(lock(S),fun() ->
+        erm_work_os:try_lock(item_lock(Home,Id),fun() -> element(2,requeue(S,I)) end)
+    end) of
+        {ok,{ok,New}} -> New;
+        _ -> require(false,"Verification still active. Abort it or wait before recovery.")
+    end.
 
 requeue(#{home:=Home}=S,I) ->
     release(Home,I),
     erm_work_store:change(S,I,<<"verification_interrupted">>,
         #{<<"state">>=><<"verification_queued">>,<<"auto_job">>=>null,<<"profile">>=>null}).
 
-claim(S=#{home:=Home,main:=Main},Profile) ->
-    case queue(S) of
-        [] -> idle;
-        [#{<<"id">>:=Id,<<"state">>:=State}|_] ->
-            I = erm_work_store:resolve(S,Id),
+claim(S=#{home:=Home,main:=Main},Profile,Id) ->
+    case lists:keyfind(Id,1,[{maps:get(<<"id">>,E),E} || E<-queue(S)]) of
+        false -> idle;
+        {Id,#{<<"state">>:=State}} ->
+            I=erm_work_store:resolve(S,Id),
             case State of
                 <<"auto_verifying">> ->
-                    %% Acquiring this exclusive lease proves the old worker
-                    %% cannot publish a result. Never trust a partial log.
-                    {S1,_} = requeue(S,I),
-                    claim(S1,Profile);
+                    %% Only this item's lease is held. Other live attempts
+                    %% must not be requeued or have their markers removed.
+                    {S1,_}=requeue(S,I),
+                    claim(S1,Profile,Id);
                 _ ->
-                    Key = erm_work_os:key(),
-                    Log = filename:join(Home,<<Key/binary,".log">>),
-                    Marker = marker(Home,Key),
-                    {_,Job} = erm_work_store:change(S,I,<<"auto_start">>,
+                    Key=erm_work_os:key(),
+                    Log=filename:join(Home,<<Key/binary,".log">>),
+                    Marker=marker(Home,Key),
+                    {_,Job}=erm_work_store:change(S,I,<<"auto_start">>,
                         #{<<"state">>=><<"auto_verifying">>,<<"auto_job">>=>Key,
                           <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"profile">>=>null,
                           <<"preview">>=>null,<<"preview_main">>=>Main,<<"preview_log">>=>null}),
-                    ok = erm_work_os:atomic_write(Marker,<<>>),
+                    ok=erm_work_os:atomic_write(Marker,<<>>),
                     {Job,Main,Marker}
             end
     end.
 
-run(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
+run(Repo,Job,Main) ->
+    Mode=erm_work_pool:verification_mode(Repo),
+    erm_work_pool:with_verification_mode(Mode,fun() -> verify_candidate(Repo,Job,Main) end).
+
+verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
            <<"auto_profile">>:=Profile,<<"scope">>:=Scope,<<"id">>:=Id,
            <<"path">>:=Path,<<"branch">>:=Branch}=Job, Main) ->
     erm_work_git:clean(Repo,Path,Branch,Base),

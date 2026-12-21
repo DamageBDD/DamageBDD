@@ -22,7 +22,8 @@ command(Repo,<<"status">>,undefined) ->
     S = public(status(Home)),
     %% Always include durable queued work, even when the VM has exited.
     Q = erm_work_store:with(Repo,true,fun erm_work_auto:queue/1),
-    S#{<<"verification">>:=Q,<<"policy_enabled">>=>erm_work_control:enabled(Home)};
+    S#{<<"verification">>:=Q,<<"policy_enabled">>=>erm_work_control:enabled(Home),
+       <<"pool">>=>erm_work_pool:status(Home,S)};
 command(_,_,_) ->
     throw({work_error,<<"Use worker start [--profile eunit|compile|check], worker status or worker stop">>}).
 
