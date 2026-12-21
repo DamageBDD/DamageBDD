@@ -70,7 +70,15 @@ init_loaded() ->
         Reconciler
     ],
     {ok, {{rest_for_one, 10, 10}, Core ++ review_queue_specs() ++ health_monitor_specs() ++
-        autonomy_specs()}}.
+        autonomy_specs() ++ experience_specs()}}.
+
+%% Last in rest_for_one. The optional advisory service cannot restart the
+%% code learner, patch verifier, review queue or recovery controller.
+experience_specs() ->
+    case application:get_env(ecai, code_experience_enabled, false) of
+        true -> [worker(ecai_code_experience)];
+        _ -> []
+    end.
 
 %% The external ERM maintenance VM deliberately is NOT a child here. It must
 %% survive a failed Damage release. Authority/journal precede the controller.

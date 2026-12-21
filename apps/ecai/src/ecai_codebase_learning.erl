@@ -1,6 +1,12 @@
 -module(ecai_codebase_learning).
 
 -export([
+    execution_open/1,
+    execution_next/2,
+    execution_observe/3,
+    execution_finish/1,
+    execution_abort/1,
+    execution_status/0,
     refresh/0,
     status/0,
     snapshot/0,
@@ -65,6 +71,14 @@
     tag_version/2
 ]).
 
+%% Local CI adapter API. Every call in a run belongs to the opening process.
+execution_open(Spec) -> ecai_code_experience:open(Spec).
+execution_next(Ref, Eligible) -> ecai_code_experience:next(Ref, Eligible).
+execution_observe(Ref, Receipt, Trace) -> ecai_code_experience:observe(Ref, Receipt, Trace).
+execution_finish(Ref) -> ecai_code_experience:finish(Ref).
+execution_abort(Ref) -> ecai_code_experience:abort(Ref).
+execution_status() -> ecai_code_experience:status().
+
 refresh() ->
     case ecai_code_runtime_config:learning_admission() of
         {ok, _Policy} -> ecai_codebase_learner:learn_now();
@@ -74,6 +88,7 @@ refresh() ->
 status() ->
     #{
         learner => safe_call(fun ecai_codebase_learner:status/0),
+        execution_learning => execution_status(),
         source_repository => safe_call(fun ecai_source_repository:status/0),
         store => safe_call(fun ecai_learning_store:status/0),
         patch_manager => safe_call(fun ecai_patch_manager:status/0),

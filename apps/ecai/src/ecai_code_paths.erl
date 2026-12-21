@@ -14,7 +14,12 @@
     security_git_root/1
 ]).
 
+-ifdef(TEST).
+%% The isolated integration test VM must not load a deployed node's settings.
+-define(SYSTEM_STATE_ROOT, application:get_env(ecai, test_system_state_root, "/var/lib/damage")).
+-else.
 -define(SYSTEM_STATE_ROOT, "/var/lib/damage").
+-endif.
 
 state_root() ->
     state_root(#{}).

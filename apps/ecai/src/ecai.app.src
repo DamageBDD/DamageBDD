@@ -89,6 +89,8 @@
             {autonomy_interval_ms, 30000},
             %% [] permits all DamageBDD node admins; nonempty is an intersection.
             {code_admin_accounts, []},
+            %% Native advisory trace learning. No change to test or review gates.
+            {code_experience_enabled, false},
             {code_review_push_enabled, false},
             {code_review_required_approvals, 1},
             {code_review_run_eunit, true},
