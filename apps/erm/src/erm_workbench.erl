@@ -175,6 +175,8 @@ handle_info({gtkgs, wb_pool_apply, click, _, _}, #{job := idle, confirm := none}
     {noreply, configure_pool(S)};
 handle_info({gtkgs, wb_start_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
     {noreply, worker(worker, "start", S)};
+handle_info({gtkgs, wb_retry_eligible, click, _, _}, #{job := idle, confirm := none} = S) ->
+    {noreply, retry_eligible(S)};
 handle_info({gtkgs, wb_stop_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
     {noreply, worker(stop_worker, "stop", S)};
 handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none} = S) ->
@@ -543,6 +545,7 @@ review_key(Item) ->
 buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     Writable = Normal andalso maps:get(merge_progress, S) =:= none,
+    set(wb_retry_eligible, {enable, Writable andalso is_binary(maps:get(target,S))}),
     set(wb_start_worker, {enable, Writable}),
     set(wb_stop_worker, {enable, Writable}),
     Ready = Writable andalso maps:get(pool_display,S,undefined) =/= undefined,
@@ -644,12 +647,21 @@ worker(Action, Command, #{target := Repo} = S) when is_binary(Repo) ->
     end;
 worker(_, _, S) -> S.
 
+retry_eligible(#{target := Repo} = S) when is_binary(Repo) ->
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) of
+        true -> perform(retry_eligible,Repo,fun() ->
+            erm_work:request(["--repo",Repo,"retry-eligible"]) end,S);
+        false -> S
+    end;
+retry_eligible(S) -> S.
+
 perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit using the configured verification strategy…";
         <<"merge">> -> "Merge running in background. Browse items or draft your next request.";
         <<"report">> -> "Preparing an editable report from the local log…";
         <<"abort">> -> "Stopping this verification attempt…";
+        retry_eligible -> "Checking stale candidates against updated main…";
         worker -> "Starting the verification worker…";
         stop_worker -> "Stopping new intake and verification…";
         _ -> "Loading work…"
@@ -818,6 +830,9 @@ action_result(Action, {refresh, Result, Data}, S) ->
     Updated = render(Kind, Data, close_view(S1)),
     case Result of
         {error, Why} -> message(Why);
+        {ok, #{<<"requeued">>:=Ids,<<"skipped">>:=Skipped}} when Action =:= retry_eligible ->
+            message([io_lib:format("Requeued ~B stale candidate(s); ~B blocked.",[length(Ids),length(Skipped)]),
+                case Skipped of [#{<<"reason">>:=Reason}|_] -> [" First blocker: ",Reason]; [] -> "" end]);
         {ok, _} -> message(success(Action))
     end,
     Updated.
@@ -1000,7 +1015,7 @@ line(_) -> <<>>.
 
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
-                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker,
+                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker, wb_retry_eligible,
                                   wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy, wb_pool_timeout,
                                   wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
@@ -1046,6 +1061,8 @@ build(Repo) ->
         {tooltip, "Enable automatic intake and verification for this repository on the ERM node"}]),
     button(Actions, wb_stop_worker, "Stop worker", [{show, false},
         {tooltip, "Disable automatic intake for this repository until restarted. Use Abort checks to stop the active job."}]),
+    button(Actions, wb_retry_eligible, "Retry eligible", [{enable,false},
+        {tooltip,"Queue stale unaccepted candidates against current main without rewriting branches"}]),
     button(Actions, wb_watch, "Pause updates", [
         {tooltip, "Pause new scans in this window. A running check can finish."}]),
     PoolBox = widget(frame, wb_pool, Root, [{orient, vertical},{spacing, 4},{show, false}]),

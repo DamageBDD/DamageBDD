@@ -287,7 +287,7 @@ transitions(<<"received">>, _, _) -> [prepare, repair];
 transitions(<<"repair">>, _, _) -> [repair];
 transitions(<<"review">>, _, _) -> [verify, retry, repair];
 transitions(<<"checked">>, _, _) -> [verify, retry, repair];
-transitions(<<"verified">>, retry, #{<<"verification_strategy">> := <<"merge_first">>}) -> [verify,retry,repair];
+transitions(<<"verified">>, retry, _) -> [verify,retry,repair];
 transitions(<<"verified">>, _, #{<<"profile">> := P}) when P =:= <<"compile">>; P =:= <<"eunit">> ->
     [accept, retry, repair];
 transitions(<<"verified">>, _, _) -> [verify, repair];
