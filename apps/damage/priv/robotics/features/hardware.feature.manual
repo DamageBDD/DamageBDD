@@ -1,0 +1,22 @@
+@manual @hardware @adult_only
+Feature: Robot J commissioning (human-executed; not a runner input)
+  Background:
+    Given an adult has identified a Robot J and disconnected all other controllers
+    And the robot is supported with wheels clear and physical power switch reachable
+
+  Scenario: Identify motor 1 direction 1
+    When the adult runs the commissioning helper for motor 1 direction 1 speed 1
+    Then the adult records which wheel moved and its direction
+    And the adult independently observes the wheel stop
+    And transport acceptance alone is not physical evidence
+
+  Scenario: Identify motor 2 direction 2
+    When the adult runs the commissioning helper for motor 2 direction 2 speed 1
+    Then the adult records which wheel moved and its direction
+    And the adult independently observes the wheel stop
+
+  Scenario: Emergency stop procedure
+    Given motor power is off
+    When the adult rehearses reaching the physical power switch
+    Then the adult can immediately isolate power
+    And no wireless stop is relied upon following Bluetooth loss
