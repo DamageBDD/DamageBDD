@@ -520,7 +520,7 @@ actions() -> [
     {wb_log, <<"log">>, "View log", "Read the latest verification log locally"},
     {wb_report, <<"report">>, "Report to Codex", "Open an editable failure report. Review it before sending"},
     {wb_abort_checks, <<"abort">>, "Abort checks", "Stop only this verification attempt and keep the candidate for review"},
-    {wb_verify, <<"verify">>, "Verify EUnit", "Run the full offline EUnit profile on this candidate now"},
+    {wb_verify, <<"verify">>, "Verify EUnit", "Run offline EUnit for this work item's application"},
     {wb_retry, <<"retry">>, "Retry checks", "Queue automatic verification, including a preview if main moved"},
     {wb_repair, <<"repair">>, "Repair", "Create a replacement snapshot for a corrected reply"},
     {wb_accept, <<"accept">>, "Accept", "Advance only the managed work branch to the reviewed commit"},

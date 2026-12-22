@@ -104,7 +104,8 @@ help() ->
       "  deps --warm [--profile eunit|compile] [--fetch]\n"
       "    Compile prepared dependencies offline for one profile (default eunit).\n"
       "    Add --fetch to refresh trusted main sources before compiling.\n"
-      "  verify [ITEM] [--profile check|compile|eunit] [--module MOD[,MOD...]]\n"
+      "  verify [ITEM] [--profile check|compile|eunit] [--full | --module MOD[,MOD...]]\n"
+      "    EUnit tests the work item's app. --full and EUnit merges test the umbrella.\n"
       "    --module runs scoped EUnit only. It leaves acceptance and integration unchanged.\n"
       "  accept [ITEM] | queue [ITEM]\n"
       "  merge [ITEM] [--profile compile|eunit] | recover [ITEM] | retire [ITEM]\n"
@@ -152,7 +153,7 @@ spec(Cmd) ->
         <<"retry">> -> {optional,[],[]};
         <<"resume">> -> {required,["--patch"],[]};
         <<"abort">> -> {required,[],[]};
-        <<"verify">> -> {optional,["--profile","--module"],[]};
+        <<"verify">> -> {optional,["--profile","--module","--full"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
         _ ->
             Groups = [{none,<<"status repos next doctor inbox learning security">>},
@@ -183,6 +184,9 @@ parse_command(Cmd,Rest) ->
                     ((lists:member(Cmd,[<<"verify">>,<<"watch">>,<<"worker">>])) andalso Profile =:= <<"check">>),"Invalid verification profile"),
             require(not maps:is_key(<<"--module">>,Opts) orelse Profile =:= <<"eunit">>,
                     "--module requires the eunit profile"),
+            require(not maps:is_key(<<"--full">>,Opts) orelse
+                    (Profile =:= <<"eunit">> andalso not maps:is_key(<<"--module">>,Opts)),
+                    "--full requires EUnit without --module"),
             {Cmd,Arg,Opts}
     end.
 
@@ -193,7 +197,7 @@ options([<<"-",_/binary>>=Word|Rest],Allowed,Arg,Opts) ->
     require(lists:member(Name,Allowed) andalso not maps:is_key(Name,Opts),
             ["Unexpected or repeated option ",Name]),
     case lists:member(Name,[<<"--once">>,<<"--preview">>,<<"--fetch">>,<<"--json">>,<<"--export">>,<<"--onto-main">>,
-                            <<"--revise">>,<<"--diagnostics">>,<<"--history">>,<<"--warm">>]) of
+                            <<"--revise">>,<<"--diagnostics">>,<<"--history">>,<<"--warm">>,<<"--full">>]) of
         true ->
             require(Inline =:= [],["Unexpected value for ",Name]),
             options(Rest,Allowed,Arg,Opts#{Name=>true});
@@ -451,7 +455,11 @@ render(#{<<"title">>:=_,<<"path">>:=P}=R) ->
                                      {ok,V} <- [maps:find(K,R)]],
     Hints = [V || K <- [<<"hint">>,<<"detail">>,<<"command">>],{ok,V} <- [maps:find(K,R)],
                   V =/= <<>>,V =/= P,V =/= maps:get(<<"archive">>,R,null)],
-    lines([label(R),P]++Extras++Hints,"");
+    Scope = case R of
+        #{<<"profile">>:= <<"eunit">>,<<"eunit_scope">>:=S} when is_binary(S) -> [["EUnit  ",S]];
+        _ -> []
+    end,
+    lines([label(R),P]++Scope++Extras++Hints,"");
 render(#{<<"path">>:=P}) -> P;
 render(Result) -> json:format(Result).
 

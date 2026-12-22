@@ -246,6 +246,22 @@ checkout changed. Review the whole diff, including deletions and build scripts.
 Reply headers are routing hints that must match the local export. Anyone with
 the archive can copy them. They do not authenticate a contributor.
 
+### Choose EUnit coverage
+
+Automatic verification, **Retry checks** and **Verify EUnit** run EUnit for
+the application in the work item's stored scope. For example, an `apps/ecai`
+candidate and its private merge preview run ECAI's inline, companion and
+standalone test modules. Rebar may still compile other apps and run their
+build hooks. Any compilation error, failing test, empty selection or missing
+test summary blocks the application check.
+
+The first line of the private log and the `eunit_scope` field in JSON identify
+the selected application or `umbrella`. A passing application check allows
+review and acceptance on the work branch. To run the whole umbrella before
+acceptance, use `erm work verify ITEM --full`. An EUnit merge always runs
+the whole suite on the clean combined commit. Both checks use the configured
+failure policy.
+
 ### Run selected EUnit modules
 
 For a candidate in `review`, `checked` or `verified`, run a scoped diagnostic
@@ -272,11 +288,11 @@ run requires a zero exit and a positive EUnit summary for the selection as a
 whole. A missing summary, unavailable sandbox, failed test or replaced candidate
 returns a nonzero exit. An interrupted diagnostic leaves no passing evidence.
 
-Scoped runs preserve the item state, any earlier full verification and the
-merged preview. A scoped pass cannot authorise acceptance or integration.
+Module diagnostics preserve the item state, prior verification and the
+merged preview. A module pass cannot authorise acceptance or integration.
 Run the ordinary verification sequence when ready.
 
-### Verify and integrate the full candidate
+### Verify and integrate the candidate
 
 ```text
 erm work verify ITEM --profile eunit
@@ -369,8 +385,8 @@ available actions and any blocker. Hover over a button for details.
    **Patch received**, choose **Prepare patch**.
 3. Choose **Review diff** to inspect the stored candidate. If available,
    **Merged preview** shows the combined changes against the recorded main.
-   Large diffs have page controls. **Verify EUnit** runs the full candidate
-   suite. **Retry checks** queues the worker again, including a fresh preview
+   Large diffs have page controls. **Verify EUnit** tests the item's application.
+   **Retry checks** queues the worker again, including a fresh preview
    when main has moved. A structural check alone leaves **Accept** hidden.
 4. After compile or EUnit succeeds, open **Review diff** for the current
    candidate. Choose **Accept** to advance only its work branch. Choose
@@ -630,7 +646,7 @@ environment. Restart the service after changing its environment.
 
 ### Native EUnit requirements
 
-Full EUnit runs and focused `ecai_locate*` tests need the native
+Umbrella EUnit runs, `apps/ecai` checks and focused `ecai_locate*` tests need the native
 `elocate` executable. When the snapshot includes ECAI's
 `scripts/build_locate.escript` and the executable is absent, the worker
 runs that builder inside the offline sandbox before Rebar stages the

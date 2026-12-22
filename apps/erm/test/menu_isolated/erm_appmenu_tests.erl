@@ -2,34 +2,23 @@
 -include_lib("eunit/include/eunit.hrl").
 
 bundled_apps_test() ->
-    with_dirs(fun(User, First, _) ->
-        %% Give code:priv_dir/1 a release layout in this in-memory test VM.
-        App = filename:join(First, "erm-0.1.0"),
-        Ebin = filename:join(App, "ebin"),
-        Priv = filename:absname(filename:join([filename:dirname(?FILE), "..", "..", "priv"])),
-        ok = filelib:ensure_path(Ebin),
-        ok = file:make_symlink(Priv, filename:join(App, "priv")),
-        true = code:add_patha(Ebin),
-        try
-            ?assertNot(lists:member(<<"ERM Lens">>, labels())),
-            ok = file:make_dir(User),
-            ok = file:make_symlink("/bin/true", filename:join(User, "erm")),
-            {ok, Rows} = erm_appmenu:items(),
-            Model = erm_menu_model:new(Rows, 8, true),
-            lists:foreach(fun({Name, _}) -> check_app(Name, Model, Rows) end,
-                          erm_cli_apps:list()),
-            ?assertEqual("erm-lens.desktop", selected(Model, <<"shorts">>)),
-            ?assertEqual("erm-dj.desktop", selected(Model, <<"ECDJ">>)),
-            ?assertEqual("erm-player.desktop", selected(Model, <<"MPV">>)),
-            write(User, "erm-lens", "[Desktop Entry]\nHidden=true\n"),
-            app(User, "erm-chat", "My Chat", ""),
-            Updated = labels(),
-            ?assertNot(lists:member(<<"ERM Lens">>, Updated)),
-            ?assertNot(lists:member(<<"ECAI Chat">>, Updated)),
-            ?assert(lists:member(<<"My Chat">>, Updated))
-        after
-            true = code:del_path(Ebin)
-        end
+    with_dirs(bundled, fun(User, _, _) ->
+        ?assertNot(lists:member(<<"ERM Lens">>, labels())),
+        ok = file:make_dir(User),
+        ok = file:make_symlink("/bin/true", filename:join(User, "erm")),
+        {ok, Rows} = erm_appmenu:items(),
+        Model = erm_menu_model:new(Rows, 8, true),
+        lists:foreach(fun({Name, _}) -> check_app(Name, Model, Rows) end,
+                      erm_cli_apps:list()),
+        ?assertEqual("erm-lens.desktop", selected(Model, <<"shorts">>)),
+        ?assertEqual("erm-dj.desktop", selected(Model, <<"ECDJ">>)),
+        ?assertEqual("erm-player.desktop", selected(Model, <<"MPV">>)),
+        write(User, "erm-lens", "[Desktop Entry]\nHidden=true\n"),
+        app(User, "erm-chat", "My Chat", ""),
+        Updated = labels(),
+        ?assertNot(lists:member(<<"ERM Lens">>, Updated)),
+        ?assertNot(lists:member(<<"ECAI Chat">>, Updated)),
+        ?assert(lists:member(<<"My Chat">>, Updated))
     end).
 
 check_app(Name, Model, Rows) ->
@@ -122,7 +111,9 @@ write(Dir, Id, Data) ->
     ok = file:write_file(Path, Data),
     Path.
 
-with_dirs(Fun) ->
+with_dirs(Fun) -> with_dirs(empty, Fun).
+
+with_dirs(Bundle, Fun) ->
     Root = filename:join(os:getenv("TMPDIR", "/tmp"), "erm-appmenu-" ++
         binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8)))),
     ok = file:make_dir(Root),
@@ -132,7 +123,20 @@ with_dirs(Fun) ->
     Old = [{Key, os:getenv(Key)} || {Key, _} <- Env],
     try
         lists:foreach(fun({K, V}) -> true = os:putenv(K, V) end, Env),
-        Fun(User, First, Last)
+        %% Rebar exposes the real priv/applications even with a private PATH.
+        %% Absolute TryExec entries can then depend on software on the host.
+        App = filename:join(Root, "erm-0.1.0"),
+        Ebin = filename:join(App, "ebin"),
+        ok = filelib:ensure_path(Ebin),
+        case Bundle of
+            empty -> ok;
+            bundled ->
+                Priv = filename:absname(filename:join([filename:dirname(?FILE), "..", "..", "priv"])),
+                ok = file:make_symlink(Priv, filename:join(App, "priv"))
+        end,
+        true = code:add_patha(Ebin),
+        try Fun(User, First, Last)
+        after true = code:del_path(Ebin) end
     after
         lists:foreach(fun({K, false}) -> os:unsetenv(K); ({K, V}) -> os:putenv(K, V) end, Old),
         file:del_dir_r(Root)

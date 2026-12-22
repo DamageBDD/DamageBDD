@@ -185,9 +185,23 @@ plan(P,R,Local,HostSchedulers,HostWorkers) ->
     end,
     #{slots=>N,schedulers=>S,reason=>Reason}.
 
+%% Manual ticks and the temporary repositories of isolated test supervisors
+%% exercise the real planner without depending on the build host's load.
+-ifdef(TEST).
+admission_resources(Repo,Owner) ->
+    Options = application:get_env(erm,work_verification,#{}),
+    case Owner =:= fixture orelse lists:member(Repo,maps:get(fixture_repos,Options,[])) of
+        true -> #{cpus=>8,total_bytes=>32*?GIB,available_bytes=>24*?GIB,
+                  temperature_c=>40,load1=>0.0};
+        false -> resources()
+    end.
+-else.
+admission_resources(_,_) -> resources().
+-endif.
+
 %% Serialized by erm_work_control across repositories in the desktop VM.
 admit(Sup,Repo,Profile,Owner,Queue,All) ->
-    Home=erm_work_worker:home(Repo), P=settings(Home), R=resources(),
+    Home=erm_work_worker:home(Repo), P=settings(Home), R=admission_resources(Repo,Owner),
     Active=erm_work_service:active_jobs(Sup),
     Hosts=lists:usort([Sup|All]),
     Jobs=lists:append([erm_work_service:active_jobs(S) || S<-Hosts]),

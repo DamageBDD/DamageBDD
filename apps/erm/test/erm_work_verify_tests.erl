@@ -71,6 +71,68 @@ module_selector_test() ->
     TooMany = lists:join(",", ["m" ++ integer_to_list(N) || N <- lists:seq(1,65)]),
     ?assertThrow({work_error,_}, erm_work_verify:module_names(iolist_to_binary(TooMany))).
 
+application_selector_test() ->
+    with_repo(fun(Root, _) ->
+        Args = fun(App) -> erm_work_verify:application_args(binary_to_list(Root), App) end,
+        lists:foreach(fun(App) -> ?assertThrow({work_error,_}, Args(App)) end,
+            ["", "../ecai", "ecai,erm", "ecai\n", "--module=foo", "ecai"]),
+        write(Root,"apps/ecai/src/ecai.app.src",<<>>),
+        write(Root,"apps/ecai/src/ecai_worker.erl",<<>>),
+        write(Root,"apps/ecai/test/ecai_worker_tests.erl",<<>>),
+        write(Root,"apps/erm/test/other_tests.erl",<<>>),
+        ?assertEqual(["eunit","--application=ecai"], Args("ecai")),
+        write(Root,"apps/ecai/test/nested/independent_tests.erl",<<>>),
+        write(Root,"apps/ecai/test/another_tests.erl",<<>>),
+        ?assertEqual(["eunit","--application=ecai","--module=another_tests,independent_tests"],
+                     Args("ecai")),
+        write(Root,"apps/ecai/test/other,unsafe.erl",<<>>),
+        ?assertThrow({work_error,_}, Args("ecai"))
+    end).
+
+%% A real Rebar run catches both the missing standalone module problem
+%% and duplicate execution of companion tests via --dir and --application.
+application_rebar_test_() ->
+    case os:find_executable("rebar3") of
+        false -> [];
+        Rebar -> {timeout,60,fun() -> with_repo(fun(Root, _) ->
+            write(Root,"rebar.config","{project_app_dirs,[\"apps/*\"]}.\n"),
+            lists:foreach(fun(App) ->
+                write(Root,"apps/"++App++"/src/"++App++".app.src",
+                      ["{application,",App,",[{description,\"fixture\"},{vsn,\"1\"},",
+                       "{applications,[kernel,stdlib]},{modules,[]}]}.\n"])
+            end,["ecai","erm"]),
+            Test = fun(Path, Name, Body) ->
+                write(Root,"apps/"++Path++"/"++Name++".erl",
+                      ["-module(",Name,").\n-include_lib(\"eunit/include/eunit.hrl\").\n",
+                       "example_test() -> ",Body,".\n"])
+            end,
+            Test("ecai/src","ecai_fixture","ok"),
+            Test("ecai/test","ecai_fixture_tests","ok"),
+            Test("ecai/test","independent_tests","ok"),
+            Test("erm/src","other_fixture","error(unrelated_failure)"),
+            Run = fun(Args) ->
+                erm_work_os:run(Rebar,Args,#{cwd=>Root,timeout=>18000,max=>1 bsl 20,
+                    env=>[{"HOME",Root},{"REBAR_OFFLINE","1"},{"ERL_FLAGS","+S 2:2"},
+                          {"ERL_AFLAGS",false},{"ERL_ZFLAGS",false},{"EUNIT",false}]})
+            end,
+            Args = erm_work_verify:application_args(binary_to_list(Root),"ecai"),
+            {0,Passed} = Run(Args),
+            ?assert(erm_work_verify:eunit_passed(Passed)),
+            ?assertNotEqual(nomatch,binary:match(Passed,<<"3 tests, 0 failures">>)),
+            {1,Full} = Run(erm_work_verify:rebar_args("eunit",[])),
+            ?assertNotEqual(nomatch,binary:match(Full,<<"unrelated_failure">>)),
+            Test("ecai/test","independent_tests","error(scoped_failure)"),
+            {1,Failed} = Run(Args),
+            ?assertNotEqual(nomatch,binary:match(Failed,<<"scoped_failure">>)),
+            ?assertEqual(nomatch,binary:match(Failed,<<"unrelated_failure">>))
+        end) end}
+    end.
+
+write(Root,Path,Bytes) ->
+    File = join(Root,Path),
+    ok = filelib:ensure_dir(File),
+    ok = file:write_file(File,Bytes).
+
 locate_build_test() ->
     with_repo(fun(Root, _) ->
         App = join(Root, <<"apps/ecai">>),
@@ -81,6 +143,8 @@ locate_build_test() ->
         ok = filelib:ensure_dir(Builder),
         ok = file:write_file(Builder, <<"fixture">>),
         ?assertEqual({Builder, Target}, Plan("eunit", [])),
+        ?assertEqual({Builder, Target}, Plan("eunit", ["application","ecai"])),
+        ?assertEqual(none, Plan("eunit", ["application","erm"])),
         ?assertEqual({Builder, Target}, Plan("eunit", ["other_tests,ecai_locate_identity_tests"])),
         ?assertEqual(none, Plan("eunit", ["erm_codex_session_tests"])),
         ?assertEqual(none, Plan("compile", [])),

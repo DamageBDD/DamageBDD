@@ -1,10 +1,10 @@
 %% Verify the exact Git object under review. No candidate code runs on the host.
 -module(erm_work_verify).
--export([run/4, run_clean/4, run_modules/4, module_names/1, main/1, ensure_ebins/1,
+-export([run/4, run_candidate/5, run_clean/4, run_modules/4, module_names/1, main/1, ensure_ebins/1,
          dependency_digest/1]).
 -ifdef(TEST).
 -export([stage_cached/4, sandbox/4]).
--export([rebar_args/2, eunit_passed/1, locate_build/3]).
+-export([rebar_args/2, application_args/2, eunit_passed/1, locate_build/3]).
 -export([diagnostic/3, cpu_budget/3, limits/3, log_exit/3, guard_env/3, guard_mount/4]).
 -export([ca_mount/1, sandbox_accounts/2]).
 -export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3, stage_checkouts/2]).
@@ -23,6 +23,24 @@
 run(Repo, Commit, Profile, LogPath) ->
     run(Repo, Commit, Profile, LogPath, [], reuse).
 
+%% Only a work item's stored application can narrow a candidate or preview.
+%% Integration uses run_clean/4 and explicit module diagnostics use run_modules/4.
+run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"apps/", App/binary>>) ->
+    valid_app(App),
+    run(Repo, Commit, <<"eunit">>, LogPath, [<<"application">>, App], reuse);
+run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"umbrella">>) ->
+    run(Repo, Commit, <<"eunit">>, LogPath);
+run_candidate(_, _, <<"eunit">>, _, _) ->
+    throw({work_error, <<"Invalid EUnit application scope">>});
+run_candidate(Repo, Commit, Profile, LogPath, _) ->
+    run(Repo, Commit, Profile, LogPath).
+
+valid_app(App) ->
+    case re:run(App, <<"^[a-z][a-z0-9_]{0,254}\\z">>, [{capture,none}]) of
+        match -> ok;
+        nomatch -> throw({work_error, <<"Invalid EUnit application scope">>})
+    end.
+
 run_clean(Repo, Commit, Profile, LogPath) ->
     run(Repo, Commit, Profile, LogPath, [], clean).
 
@@ -34,15 +52,15 @@ run_modules(Repo, Commit, Csv, LogPath) ->
 %% depend on the rest of the release or create atoms from user input here.
 module_names(Csv) when is_binary(Csv), byte_size(Csv) =< 16384 ->
     Names = binary:split(Csv, <<",">>, [global]),
-    Valid = fun(N) ->
-        re:run(N, <<"^[a-z][a-zA-Z0-9_@]{0,254}\\z">>, [{capture, none}]) =:= match
-    end,
-    case length(Names) =< 64 andalso lists:all(Valid, Names)
+    case length(Names) =< 64 andalso lists:all(fun valid_module/1, Names)
          andalso lists:uniq(Names) =:= Names of
         true -> Names;
         false -> invalid_modules()
     end;
 module_names(_) -> invalid_modules().
+
+valid_module(N) ->
+    re:run(N, <<"^[a-z][a-zA-Z0-9_@]{0,254}\\z">>, [{capture, none}]) =:= match.
 
 invalid_modules() ->
     throw({work_error, <<"Expected 1-64 distinct Erlang module names, comma-separated without spaces">>}).
@@ -57,7 +75,9 @@ run(Repo, Commit, Profile, LogPath, Filter, Policy) ->
             try
                 ok = file:change_mode(LogPath, 8#600),
                 Scope = case Filter of
+                    [] when Profile =:= <<"eunit">> -> "  scope umbrella";
                     [] -> [];
+                    [<<"application">>, App] -> ["  scope apps/", App];
                     [Csv] -> ["  scoped modules ", Csv, "  (diagnostic only)"]
                 end,
                 erm_work_os:checkpoint(),
@@ -444,7 +464,7 @@ main(["build", Profile, Commit, Mode | Filter])
     end,
     ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
     prepare_locate(Profile, Filter),
-    Tail = case Filter of [] -> undefined; [_] -> <<>> end,
+    Tail = case Filter of [] -> undefined; _ -> <<>> end,
     Env=guard_env(Profile,Mode,os:getenv("ERL_FLAGS","+S 4:4")),
     case run_child("/usr/bin/rebar3", Args, Tail, Env) of
         0 -> halt(0);
@@ -486,6 +506,7 @@ prepare_locate(Profile, Filter) ->
 locate_build(App, "eunit", Filter) ->
     Needed = case Filter of
         [] -> true;
+        ["application", Name] -> Name =:= "ecai";
         [Csv] -> lists:any(fun(Name) -> lists:prefix("ecai_locate", Name) end,
                            string:split(Csv, ",", all))
     end,
@@ -500,10 +521,39 @@ locate_build(_, _, _) -> none.
 
 rebar_args("compile", []) -> ["compile"];
 rebar_args("eunit", []) -> ["eunit"];
+rebar_args("eunit", ["application", App]) -> application_args("/input", App);
 rebar_args("eunit", [Csv]) ->
     _ = module_names(list_to_binary(Csv)),
     ["eunit", "--module=" ++ Csv];
 rebar_args(_, _) -> invalid_modules().
+
+%% Rebar's --application includes inline tests and each source module's
+%% companion _tests, but omits independent suites under test/. Discover
+%% those in the read-only snapshot inside the sandbox, before any hooks run.
+application_args(Root, App) ->
+    valid_app(App),
+    Dir = filename:join([Root, "apps", App]),
+    Src = filename:join(Dir, "src"),
+    case filelib:is_regular(filename:join(Src, App ++ ".app.src")) of
+        false -> throw({work_error, <<"Missing scoped OTP application">>});
+        true -> ok
+    end,
+    Paired = [M ++ "_tests" || M <- erl_modules(Src)],
+    Extra = ordsets:subtract(erl_modules(filename:join(Dir, "test")), lists:sort(Paired)),
+    Args = ["eunit", "--application=" ++ App],
+    case Extra of
+        [] -> Args;
+        _ ->
+            Csv = string:join(Extra, ","),
+            case length(Csv) =< 65535 andalso lists:all(fun valid_module/1, Extra) of
+                true -> Args ++ ["--module=" ++ Csv];
+                false -> throw({work_error, <<"Invalid or oversized application test selection">>})
+            end
+    end.
+
+erl_modules(Dir) ->
+    lists:usort(filelib:fold_files(Dir, "^[^.].*\\.erl$", true,
+        fun(Path, Acc) -> [filename:basename(Path, ".erl") | Acc] end, [])).
 
 checked_group(Group, Root, Pid) ->
     try

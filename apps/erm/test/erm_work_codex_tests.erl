@@ -26,6 +26,8 @@ fixture(Fun) ->
     Repo = filename:join(Tmp,<<"work">>),
     Settings = [{"HOME",Tmp},{"XDG_STATE_HOME",filename:join(Tmp,<<"state">>)},
         {"ERM_WORK_MODEL",false},{"ERM_WORK_DOWNLOADS",filename:join(Tmp,<<"Downloads">>)},
+        %% The handoff needs a failed build even on a fully provisioned host.
+        {"ERM_WORK_DEPS",filename:join(Tmp,<<"missing-deps">>)},
         {"ERM_WORK_ECAI",filename:join(Tmp,<<"fixture">>)}],
     Prev = [{K,os:getenv(K)} || {K,_} <- Settings],
     ok = erm_work_os:mkdir(Tmp),
@@ -220,8 +222,10 @@ browser(R) ->
     ?assertMatch(#{<<"state">>:=<<"checked">>},item(C)),
     ?assertThrow({work_error,_},open(R,Id)),
     ?assertThrow({work_error,_},submit(C#{revise=>true})),
-    ?assertMatch({error,_},erm_work:request(["--repo",R,"verify",Id])),
-    #{<<"items">>:=[#{<<"candidate">>:=Old,<<"actions">>:=Actions}=Failed]} = run(R,["status"]),
+    ?assertMatch({error,<<"Expected an absolute dependency directory without links",_/binary>>},
+                 erm_work:request(["--repo",R,"verify",Id])),
+    #{<<"items">>:=[#{<<"candidate">>:=Old,<<"actions">>:=Actions,
+                      <<"state">>:=<<"review">>,<<"profile">>:=null}=Failed]} = run(R,["status"]),
     ?assert(lists:member(<<"report">>,Actions)),
     {ok,#{<<"report_text">>:=Text,<<"item">>:=#{<<"id">>:=Id,<<"token">>:=Next,
             <<"candidate">>:=Old,<<"state">>:=<<"review">>}=Bound}} =

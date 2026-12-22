@@ -173,7 +173,7 @@ completed(Events,Prev,Count) when is_integer(Prev), Prev >= 0, Prev < Count ->
 completed(_,_,_) -> [].
 
 result(Id,Fields) ->
-    (maps:with([<<"state">>,<<"profile">>,<<"auto_profile">>,<<"candidate">>,<<"patch">>,
+    (maps:with([<<"state">>,<<"profile">>,<<"auto_profile">>,<<"eunit_scope">>,<<"candidate">>,<<"patch">>,
                 <<"preview_main">>,<<"preview">>,<<"preview_log">>,<<"auto_error">>,<<"verification_strategy">>,<<"verification_mode">>],Fields))#{
         <<"id">>=>Id,<<"log">>=>maps:get(<<"auto_log">>,Fields,null)}.
 
@@ -353,8 +353,10 @@ claim(S=#{home:=Home,main:=Main},Profile,Id) ->
                     Log=filename:join(Home,<<Key/binary,".log">>),
                     Marker=marker(Home,Key),
                     Policy=erm_work_pool:settings(Home),
+                    TestScope=case Profile of <<"eunit">> -> maps:get(<<"scope">>,I); _ -> null end,
                     {_,Job}=erm_work_store:change(S,I,<<"auto_start">>,
                         #{<<"state">>=><<"auto_verifying">>,<<"auto_job">>=>Key,
+                          <<"eunit_scope">>=>TestScope,
                           <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"profile">>=>null,
                           <<"preview">>=>null,<<"preview_main">>=>Main,<<"preview_log">>=>null,
                           <<"verification_strategy">>=>maps:get(verification_strategy,Policy),
@@ -364,10 +366,11 @@ claim(S=#{home:=Home,main:=Main},Profile,Id) ->
             end
     end.
 
-run(Repo,Job,Main) ->
+run(Repo,#{<<"eunit_scope">>:=Scope}=Job,Main) ->
     Mode=maps:get(<<"verification_mode">>,Job),
+    Run=fun(R,C,P,L) -> erm_work_verify:run_candidate(R,C,P,L,Scope) end,
     erm_work_pool:with_verification_mode(Mode,fun() ->
-        verify_candidate(Repo,Job,Main,fun erm_work_verify:run/4)
+        verify_candidate(Repo,Job,Main,Run)
     end).
 
 %% Only this fixed trusted callback executes tests in production. A private
@@ -437,6 +440,7 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
     Complete = maps:merge(#{<<"preview">>=>null,<<"preview_log">>=>null},Fields),
     Evidence = Complete#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,I),
         <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"preview_main">>=>Main,
+        <<"eunit_scope">>=>maps:get(<<"eunit_scope">>,I,null),
         <<"verification_strategy">>=>maps:get(<<"verification_strategy">>,I,null),
         <<"verification_mode">>=>maps:get(<<"verification_mode">>,I,null)},
     {_,New} = erm_work_store:change(S,I,Action,Evidence),

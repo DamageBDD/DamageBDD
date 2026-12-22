@@ -59,6 +59,21 @@ tick(Repo,Cursor,Profile) ->
     Service = #{repo=>Repo,profile=>Profile,supervisor=>whereis(erm_test_jobs),owner=>fixture},
     erm_work_auto:service_tick(Service,Cursor,false).
 
+%% Keep the child at the claim gate until it is monitored. A fast check can
+%% otherwise finish before the pool has even collected its active job list.
+tick_worker(Repo,Cursor,Profile) ->
+    Gate = filename:join(erm_work_worker:home(Repo),<<"verify-queue.lock">>),
+    {Tick,Pid,Ref} = erm_work_os:lock(Gate,fun() ->
+        {_,#{worker:=Worker,pool:=Pool}} = Result = tick(Repo,Cursor,Profile),
+        ?assertMatch(#{<<"admission">>:= <<"ready">>,<<"active">>:=1},Pool),
+        ?assert(is_pid(Worker)),
+        {Result,Worker,monitor(process,Worker)}
+    end),
+    receive
+        {'DOWN',Ref,process,Pid,normal} -> Tick;
+        {'DOWN',Ref,process,Pid,Why} -> error({verifier_exit,Why})
+    after 10000 -> error(verifier_timeout) end.
+
 fixture(Test) ->
     Root = <<"/tmp/erm automatic ",(erm_work_os:key())/binary>>,
     Repo = filename:join(Root, <<"main checkout">>),
@@ -466,10 +481,7 @@ polling(Repo) ->
     Path = download(name(A),reply(A,<<"arrived">>)),
     {#{<<"replies">> := []},Seen} = tick(Repo,#{},<<"check">>),
     ?assertEqual(<<"exported">>,state(Repo,A)),
-    {#{<<"changed">> := true},#{worker := Pid} = Running} =
-        tick(Repo,Seen,<<"check">>),
-    Ref = monitor(process,Pid),
-    receive {'DOWN',Ref,process,Pid,_} -> ok after 10000 -> error(verifier_timeout) end,
+    {#{<<"changed">> := true},Running} = tick_worker(Repo,Seen,<<"check">>),
     {#{<<"changed">> := true, <<"verification">> := [],<<"results">>:=[Result],
        <<"message">>:= <<"Structural check passed",_/binary>>},Done} =
         tick(Repo,Running,<<"check">>),
@@ -486,10 +498,8 @@ failure_report(Repo) ->
     A = session(Repo,"report the failure"),
     download(name(A),reply(A,<<"arrived">>)),
     {_,Seen} = tick(Repo,#{},<<"eunit">>),
-    {#{<<"verification">>:=[#{<<"candidate">>:=Candidate}]},#{worker:=Pid}=Running} =
-        tick(Repo,Seen,<<"eunit">>),
-    Ref = monitor(process,Pid),
-    receive {'DOWN',Ref,process,Pid,_} -> ok after 10000 -> error(verifier_timeout) end,
+    {#{<<"verification">>:=[#{<<"candidate">>:=Candidate}]},Running} =
+        tick_worker(Repo,Seen,<<"eunit">>),
     {#{<<"changed">>:=true,<<"verification">>:=[],<<"results">>:=[R],
        <<"message">>:= <<"Verification failed",_/binary>>}=Report,Done} =
         tick(Repo,Running,<<"eunit">>),
@@ -497,9 +507,11 @@ failure_report(Repo) ->
     ?assertEqual(id(A),id(R)),
     #{<<"state">>:= <<"review">>,<<"profile">>:=null,<<"candidate">>:=Candidate,
       <<"auto_profile">>:= <<"eunit">>,<<"auto_error">>:=Error,<<"log">>:=Log,
-      <<"preview_log">>:=null} = R,
+      <<"preview_log">>:=null,<<"eunit_scope">>:= <<"apps/erm">>} = R,
     ?assert(is_binary(Error) andalso Error=/= <<>>),
     ?assert(filelib:is_regular(Log)),
+    {ok,LogText} = file:read_file(Log),
+    ?assertNotEqual(nomatch,binary:match(LogText,<<"profile eunit  scope apps/erm">>)),
     {#{<<"results">>:=[],<<"changed">>:=false},_} = tick(Repo,Done,<<"eunit">>),
     %% Starting a new watcher must not replay historical results.
     {#{<<"results">>:=[]},_} = tick(Repo,#{},<<"eunit">>),
@@ -539,9 +551,7 @@ queued_abort(Repo) ->
     #{<<"state">>:= <<"review">>,<<"auto_job">>:=null,<<"profile">>:=null,
       <<"candidate">>:=C,<<"patch">>:=Patch,<<"auto_error">>:= <<"Verification aborted">>} = abort(Repo,A),
     {#{<<"message">>:= <<"Verification aborted",_/binary>>,<<"results">>:=[Aborted],
-       <<"verification">>:=[Waiting]},#{worker:=Pid}} = tick(Repo,Before,<<"check">>),
-    Ref = monitor(process,Pid),
-    receive {'DOWN',Ref,process,Pid,_} -> ok after 10000 -> error(verifier_timeout) end,
+       <<"verification">>:=[Waiting]},_} = tick_worker(Repo,Before,<<"check">>),
     ?assertEqual(id(A),id(Aborted)),
     ?assertEqual(id(B),id(Waiting)),
     ?assertThrow({work_error,_},abort(Repo,A)),
@@ -701,9 +711,9 @@ observer(Repo) ->
     ?assertEqual(lists:sort(Files),lists:sort(element(2,file:list_dir(Home)))),
     ?assertNot(erm_work_worker:owns_queue(Home)).
 
-with_node(F) ->
+with_node(Repos,F) ->
     Prev = application:get_env(erm,work_verification),
-    application:set_env(erm,work_verification,#{profile=>check}),
+    application:set_env(erm,work_verification,#{profile=>check,fixture_repos=>Repos}),
     try
         {ok,Node} = erm_work_sup:start_link(),
         unlink(Node),
@@ -730,7 +740,7 @@ embedded(Repo) ->
     ?assertMatch(#{<<"state">>:= <<"stopped">>},W(["status"])),
     ?assertMatch({error,_},request(Repo,["worker","status","--profile","check"])),
     download(name(A),reply(A,<<"nobody attached">>)),
-    with_node(fun() ->
+    with_node([Repo],fun() ->
         until_ready(fun() -> state(Repo,A) =:= <<"checked">> end),
         Pid = list_to_integer(os:getpid()),
         #{<<"pid">>:=Pid,<<"observer">>:=true,<<"profile">>:= <<"check">>}=Snapshot = ready(Repo),
@@ -750,7 +760,7 @@ embedded(Repo) ->
         W(["stop"]),
         until_ready(fun() -> not erm_work_worker:owns_queue(Home) end)
     end),
-    with_node(fun() ->
+    with_node([Repo],fun() ->
         timer:sleep(1150),
         ?assertMatch(#{<<"state">>:= <<"stopped">>},W(["status"])),
         ?assertMatch({error,_},request(Repo,["watch","--once"])),
@@ -767,7 +777,7 @@ multiple(Repo) ->
     git(Other,["config","user.name","Fixture"]),
     git(Other,["config","user.email","fixture@example.invalid"]),
     A = session(Repo,"first"),
-    with_node(fun() ->
+    with_node([Repo,Other],fun() ->
         ready(Repo),
         {ok,_} = erm_work:request(["trust",Other]),
         Linked = maps:get(<<"path">>,A),
@@ -788,7 +798,7 @@ supervised(Repo) ->
     Home = erm_work_worker:home(Repo),
     download(name(A),reply(A,<<"restart scanner">>)),
     run(Repo,["scan"]),
-    with_node(fun() ->
+    with_node([Repo],fun() ->
         erm_work_os:lock(filename:join(Home,<<"verify-queue.lock">>),fun() ->
             ready(Repo),
             [Sup] = [P || {{repository,H},P,supervisor,_} <- supervisor:which_children(erm_work_sup),H=:=Home],
@@ -860,7 +870,7 @@ pool_supervised(Repo) ->
     Home=erm_work_worker:home(Repo),
     Prev=application:get_env(erm,work_verification),
     try
-        application:set_env(erm,work_verification,#{enabled=>true,profile=>check,
+        application:set_env(erm,work_verification,#{enabled=>true,profile=>check,fixture_repos=>[Repo],
                        pool=>#{reserve_gib=>1,worker_gib=>1}}),
         #{<<"max_workers">>:=2,<<"schedulers">>:=1}=run(Repo,
             ["worker","pool","--workers","2","--schedulers","1"]),

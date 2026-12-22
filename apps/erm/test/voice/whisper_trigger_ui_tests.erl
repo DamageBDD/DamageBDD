@@ -1,12 +1,35 @@
 -module(whisper_trigger_ui_tests).
 -include_lib("eunit/include/eunit.hrl").
 
-offline_settings_round_trip_test_() -> {timeout, 15, fun() ->
-    %% The test runner supplies an isolated XDG_CONFIG_HOME and a fresh VM.
+offline_settings_round_trip_test_() ->
+    {setup, fun setup/0, fun cleanup/1, {timeout, 15, fun round_trip/0}}.
+
+%% Rebar can run this test in the umbrella VM. Never read or update the
+%% developer's voice.config, which takes precedence over application defaults.
+setup() ->
+    Root = filename:join(os:getenv("TMPDIR", "/tmp"), "erm-voice-ui-" ++
+        binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8)))),
+    Config = os:getenv("XDG_CONFIG_HOME"),
+    Old = [{K, application:get_env(erm, K)} || K <- [whisper_trigger, dj_session, log_to_file, voice_notes]],
+    ok = file:make_dir(Root),
+    true = os:putenv("XDG_CONFIG_HOME", Root),
+    {Root, Config, Old}.
+
+cleanup({Root, Config, Old}) ->
+    lists:foreach(fun({K, undefined}) -> application:unset_env(erm, K);
+                     ({K, {ok, V}}) -> application:set_env(erm, K, V) end, Old),
+    case Config of
+        false -> os:unsetenv("XDG_CONFIG_HOME");
+        _ -> os:putenv("XDG_CONFIG_HOME", Config)
+    end,
+    ok = file:del_dir_r(Root).
+
+round_trip() ->
     %% Exercise the real GTKGS event protocol, form, resolver and preference file.
     application:set_env(erm, whisper_trigger, #{enabled => false,
         trigger_phrases => ["computer"], model => "/legacy/wake.bin"}),
     application:set_env(erm, dj_session, #{voice => #{whisper_model => "/legacy/dj.bin"}}),
+    application:set_env(erm, voice_notes, #{}),
     application:set_env(erm, log_to_file, false),
     {ok, Sup} = gtknode4_sup:start_link(#{mode => fake}),
     unlink(Sup),
@@ -63,8 +86,7 @@ offline_settings_round_trip_test_() -> {timeout, 15, fun() ->
     after
         whisper_trigger_ui:stop(),
         gen_server:stop(Sup)
-    end
-end}.
+    end.
 
 widgets(Ref) ->
     [{gtkgs:read(Ref, name), Ref} |

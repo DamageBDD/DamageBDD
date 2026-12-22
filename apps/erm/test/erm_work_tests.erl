@@ -144,6 +144,9 @@ scoped_options(C) ->
         ["verify", Id, "--module", "a,,b"], ["verify", Id, "--module", "a", "--module", "b"],
         ["verify", Id, "--profile", "check", "--module", "a"],
         ["verify", Id, "--module=a", "--profile=compile"],
+        ["verify", Id, "--full", "--module=a"], ["verify", Id, "--full", "--full"],
+        ["verify", Id, "--full", "--profile=check"], ["verify", Id, "--full=true"],
+        ["merge", Id, "--full"], ["retry", Id, "--full"],
         ["merge", Id, "--module=a"], ["retry", Id, "--module=a"],
         ["worker", "start", "--module=a"], ["watch", "--once", "--module=a"]
     ]),
@@ -216,7 +219,15 @@ failed_verification(C) ->
     checked(C),
     %% No network or build tool is required. The explicit source path is missing.
     denied(["verify", ?TASK, "--profile", "eunit"]),
-    #{<<"state">> := <<"review">>, <<"profile">> := null} = only_item(),
+    #{<<"state">> := <<"review">>, <<"profile">> := null,
+      <<"eunit_scope">> := <<"apps/damage">>, <<"detail">> := Log} = only_item(),
+    {ok,Scoped} = file:read_file(Log),
+    ?assertNotEqual(nomatch,binary:match(Scoped,<<"profile eunit  scope apps/damage">>)),
+    denied(["verify", ?TASK, "--full"]),
+    #{<<"state">> := <<"review">>, <<"profile">> := null,
+      <<"eunit_scope">> := <<"umbrella">>, <<"detail">> := FullLog} = only_item(),
+    {ok,Full} = file:read_file(FullLog),
+    ?assertNotEqual(nomatch,binary:match(Full,<<"profile eunit  scope umbrella">>)),
     denied(["accept", ?TASK]).
 
 queued(C) ->
@@ -253,6 +264,7 @@ offline_merge_failure(#{repo := Repo, base := Base} = C) ->
     {ok, #{<<"log_text">> := Text}} =
         erm_work:perform(Repo, <<"log">>, Failed#{<<"detail">> := ?EXAMPLE}),
     ?assertNotEqual(nomatch, binary:match(Text, Attempt)),
+    ?assertNotEqual(nomatch, binary:match(Text, <<"profile eunit  scope umbrella">>)),
     ?assertMatch({error, _}, erm_work:perform(Repo, <<"merge">>, Failed)),
     #{<<"state">> := <<"queued">>, <<"detail">> := SecondLog, <<"id">> := Parent,
       <<"candidate">> := Candidate, <<"path">> := Path} = Latest = only_item(),

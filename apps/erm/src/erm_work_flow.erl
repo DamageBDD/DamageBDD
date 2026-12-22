@@ -242,7 +242,7 @@ checkpoint(S=#{repo:=Repo},I=#{<<"branch">>:=Branch,<<"base">>:=Base,<<"scope">>
 ancestor(Repo,Base,Head) ->
     element(1,erm_work_git:run(Repo,["merge-base","--is-ancestor",Base,Head])) =:= 0.
 
-reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"onto">>,<<"integration">>,
+reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"eunit_scope">>,<<"onto">>,<<"integration">>,
     <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
     <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>,<<"codex_token">>,
     <<"codex_handoff">>,<<"report_profile">>,<<"verification_strategy">>,<<"verification_mode">>],null).
@@ -374,10 +374,15 @@ verify_modules(WithStore,Selector,Csv,Run) ->
 %% semantics; final integration always builds the clean combined commit.
 manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
         I=#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope,
-            <<"id">>:=Id,<<"path">>:=Path,<<"branch">>:=Branch},Profile) ->
+            <<"id">>:=Id,<<"path">>:=Path,<<"branch">>:=Branch},Profile,Opts) ->
     Policy=erm_work_pool:settings(Home),
     Strategy=maps:get(verification_strategy,Policy), Mode=maps:get(verification_mode,Policy),
-    Evidence=#{<<"verification_strategy">>=>Strategy,<<"verification_mode">>=>Mode,
+    TestScope=case {Profile,maps:get(<<"--full">>,Opts,false)} of
+        {<<"eunit">>,true} -> <<"umbrella">>;
+        {<<"eunit">>,false} -> Scope;
+        _ -> null
+    end,
+    Evidence=#{<<"eunit_scope">>=>TestScope,<<"verification_strategy">>=>Strategy,<<"verification_mode">>=>Mode,
                <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,<<"auto_log">>=>null},
     erm_work_pool:with_verification_mode(Mode,fun() ->
         case Strategy of
@@ -403,7 +408,9 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
         end
     end).
 
-verify(S,I,Commit,Profile) -> verify(S,I,Commit,Profile,#{}).
+verify(S,I,Commit,Profile) ->
+    Scope = case Profile of <<"eunit">> -> <<"umbrella">>; _ -> null end,
+    verify(S,I,Commit,Profile,#{<<"eunit_scope">>=>Scope}).
 verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,Profile,Evidence) ->
     Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
     Fields=case maps:get(<<"preview">>,Evidence,null) of
@@ -417,7 +424,7 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
         erm_work_os:checkpoint(),
         PassedCheck = case maps:get(<<"integration">>,I,null) of
             Commit -> erm_work_verify:run_clean(Repo,Commit,Profile,Log);
-            _ -> erm_work_verify:run(Repo,Commit,Profile,Log)
+            _ -> erm_work_verify:run_candidate(Repo,Commit,Profile,Log,maps:get(<<"eunit_scope">>,Evidence))
         end,
         erm_work_os:checkpoint(),
         require(PassedCheck,"Verification failed"),
@@ -633,10 +640,10 @@ action(Cmd,S,I,Opts,Data) ->
             element(2,change(S,I,<<"retry_verification">>,
                 #{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"auto_error">>=>null,
                   <<"auto_log">>=>null,<<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
-                  <<"report_profile">>=>null,<<"verification_strategy">>=>null,<<"verification_mode">>=>null,
+                  <<"report_profile">>=>null,<<"eunit_scope">>=>null,<<"verification_strategy">>=>null,<<"verification_mode">>=>null,
                   <<"verification_order">>=>length(maps:get(events,S))+1}));
         <<"verify">> ->
-            {_,Passed,Log} = manual_verify(S,I,Profile),
+            {_,Passed,Log} = manual_verify(S,I,Profile,Opts),
             Passed#{<<"log">>=>Log};
         <<"accept">> ->
             require(maps:get(<<"profile">>,I) =/= null, "Verification is missing"),

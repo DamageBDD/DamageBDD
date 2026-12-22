@@ -276,7 +276,7 @@ enqueue(S=#{inbox:=Rows},I,Row=#{<<"token">>:=Token,<<"digest">>:=H},Candidate,C
         #{<<"state">>=><<"verification_queued">>,<<"candidate">>=>Candidate,
           <<"codex_token">>=>CodexToken,<<"codex_handoff">>=>null,<<"report_profile">>=>null,
           <<"verification_order">>=>Seq,<<"patch">>=>H,<<"token">>=>Token,
-          <<"auto_job">>=>null,<<"auto_profile">>=>null,<<"auto_log">>=>null,
+          <<"auto_job">>=>null,<<"auto_profile">>=>null,<<"auto_log">>=>null,<<"eunit_scope">>=>null,
           <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,
           <<"auto_error">>=>null,<<"profile">>=>null}),
     {#{<<"id">>=>maps:get(<<"id">>,I),<<"patch">>=>H,<<"changed">>=>Changed,
