@@ -245,7 +245,7 @@ ancestor(Repo,Base,Head) ->
 reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"eunit_scope">>,<<"onto">>,<<"integration">>,
     <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
     <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>,<<"codex_token">>,
-    <<"codex_handoff">>,<<"report_profile">>,<<"verification_strategy">>,<<"verification_mode">>],null).
+    <<"codex_handoff">>,<<"report_profile">>,<<"verification_strategy">>,<<"verification_mode">>,<<"retry_main">>,<<"retry_from_main">>],null).
 
 export(S,I,Repair) ->
     {Updated,Action,Token,Dest,Count,Excluded} = snapshot(S,I,Repair),
@@ -641,15 +641,21 @@ action(Cmd,S,I,Opts,Data) ->
                 #{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"auto_error">>=>null,
                   <<"auto_log">>=>null,<<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
                   <<"report_profile">>=>null,<<"eunit_scope">>=>null,<<"verification_strategy">>=>null,<<"verification_mode">>=>null,
+                  <<"retry_from_main">>=>erm_work_auto:retry_baseline(I),
+                  <<"retry_main">>=>case erm_work_auto:retry_baseline(I) of
+                      Old when is_binary(Old), Old =/= map_get(main,S) -> maps:get(main,S);
+                      _ -> null
+                  end,
                   <<"verification_order">>=>length(maps:get(events,S))+1}));
         <<"verify">> ->
             {_,Passed,Log} = manual_verify(S,I,Profile,Opts),
             Passed#{<<"log">>=>Log};
         <<"accept">> ->
             require(maps:get(<<"profile">>,I) =/= null, "Verification is missing"),
-            case {maps:get(<<"verification_strategy">>,I,null),maps:get(<<"preview_main">>,I,null)} of
-                {<<"merge_first">>,Pinned} when is_binary(Pinned) ->
-                    require(Pinned =:= maps:get(main,S),"Main advanced. Retry merge-first verification before accepting.");
+            case maps:get(<<"preview_main">>,I,null) of
+                Pinned when is_binary(Pinned) ->
+                    require(Pinned =:= maps:get(main,S) andalso Pinned =:= oid(Repo,<<"refs/heads/main">>),
+                            "Main advanced. Retry verification before accepting.");
                 _ -> ok
             end,
             element(2,advance(S,I,false));

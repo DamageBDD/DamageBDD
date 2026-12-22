@@ -195,6 +195,7 @@ and inspect `erm work inbox` before downloading another copy.
 | `erm work review ITEM --preview` | Inspect the combined diff against its pinned main. A stale preview is refused. |
 | `erm work history ITEM` | Locate failures and verification logs. |
 | `erm work retry ITEM` | Queue the same candidate again after fixing a build issue or after main advances. |
+| `erm work retry-eligible --json` | Requeue all eligible stale, unaccepted candidates and list blocked items. |
 
 Replace ITEM with the full work item ID. Automatic checks run one at a time
 per repository, with intake still available during builds. Prepare the offline
@@ -207,8 +208,30 @@ preview. Git resolves whole-file choices. For concurrent edits to the same
 regular `.erl` file up to 4 MiB, a separate Erlang VM runs the ECAI semantic
 engine. Independent clauses such as wallet and billing can combine. An
 overlapping wallet clause, unsupported conflict or failed check needs review.
-If main advances during a successful run, ERM queues another pass. Use
-`erm work repair ITEM --onto-main` for a replacement snapshot on current main.
+When a supervised worker starts or observes a new main or ledger event, it
+requeues failed and previously checked/verified unaccepted candidates whose
+recorded verification baseline is a strict ancestor of current main. A
+candidate-first failure before its preview is built counts against the
+original base, not the untested preview target.
+Each queued retry pins the new target, clears obsolete approval evidence,
+retains the previous attempt in history, and uses **merge-first** regardless
+of the initial intake strategy: conflicts are resolved or reported before
+tests, and the combined candidate is tested using the worker's active
+profile (application-scoped for EUnit). A successful result on an obsolete
+main cannot be accepted, even with the worker stopped. The existing full
+umbrella EUnit integration gate still applies.
+
+The **Retry eligible** button and `erm work retry-eligible --json` perform
+the same durable queue reconciliation on demand, including while the worker
+is stopped; use `erm work worker start` to process the queue. The command is
+safe to repeat: same-baseline failures do not loop. Aborted, accepted,
+already merged, superseded and unattempted items are not restarted.
+Dirty/missing worktrees, explicit Codex follow-ups, missing commits and
+non-fast-forward main changes are skipped for manual review. No branch is
+rebased, no checkout is reset, and no automatic accept, merge or push occurs.
+If main advances during a successful run, ERM queues another merge-first
+pass; a failure on an older baseline becomes eligible at the next service
+poll. Use `erm work repair ITEM --onto-main` for a replacement snapshot.
 
 Automatic verification leaves main and managed worktrees untouched. Review
 each result, then use the explicit acceptance and integration commands below.

@@ -47,6 +47,12 @@ automation_test_() ->
         {"merge-first requeues if main advances during the attempt",fun merge_first_stale/1},
         {"merge-first manual check uses private preview",fun merge_first_manual/1},
         {"candidate-first still stops before preview on original failure",fun candidate_first_failure/1},
+        {"bulk baseline retry is selective, durable and merge-first",fun baseline_retry/1},
+        {"service startup reconciles stale failures automatically",fun baseline_service/1},
+        {"baseline retry detects conflicts before running any tests",fun baseline_conflict/1},
+        {"main rewind does not auto-retry",fun baseline_rewind/1},
+        {"failed in-flight older baseline is retryable",fun baseline_inflight/1},
+        {"candidate-first failure before preview retries the untested current main",fun baseline_unreached/1},
         {"failed attempt releases its lease while another verifier continues",fun pool_failure_isolated/1},
         {"forgetting a checkout revokes automatic intake", fun forgotten/1}
     ]].
@@ -1075,6 +1081,113 @@ candidate_first_failure(Repo) ->
                    <<"auto_error">>:=<<"Candidate verification failed">>},
         targets(Repo,A,<<"eunit">>,fun(_,C,_,_)->put(merge_first_calls,[C|get(merge_first_calls)]),false end)),
     ?assertEqual([Candidate],erase(merge_first_calls)),
+    untouched(A), {advanced,Main}.
+
+baseline_retry(Repo) ->
+    A=enqueue(Repo,<<"failed candidate">>),
+    B=enqueue(Repo,<<"passed candidate">>),
+    C=enqueue(Repo,<<"aborted candidate">>),
+    D=enqueue(Repo,<<"dirty candidate">>),
+    E=enqueue(Repo,<<"accepted candidate">>),
+    F=enqueue(Repo,<<"unattempted candidate">>),
+    #{<<"log">>:=OldLog}=targets(Repo,A,<<"eunit">>,fun(_,_,_,L)->
+        ok=file:write_file(L,<<"old failure">>),false end),
+    targets(Repo,B,<<"eunit">>,fun(_,_,_,_)->true end),
+    abort(Repo,C),
+    targets(Repo,D,<<"eunit">>,fun(_,_,_,_)->false end),
+    targets(Repo,E,<<"eunit">>,fun(_,_,_,_)->true end),
+    run(Repo,["accept",id(E)]),
+    Dirty=filename:join(maps:get(<<"path">>,D),<<"local-only">>),
+    ok=file:write_file(Dirty,<<"preserve">>),
+    ?assertMatch(#{<<"requeued">>:=[],<<"skipped">>:=[]},run(Repo,["retry-eligible"])),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"fixed upstream\n">>),
+    %% Even with the worker stopped, stale automatic evidence cannot accept.
+    ?assertMatch({error,_},request(Repo,["accept",id(B)])),
+    ?assertNot(lists:member(<<"accept">>,maps:get(<<"actions">>,run(Repo,["hint",id(B)])))),
+    #{<<"requeued">>:=Ids,<<"skipped">>:=[#{<<"id">>:=Blocked}]}=run(Repo,["retry-eligible"]),
+    ?assertEqual(lists:sort([id(A),id(B)]),lists:sort(Ids)),
+    ?assertEqual(id(D),Blocked),
+    #{<<"verification_order">>:=Order,<<"candidate">>:=Candidate,<<"retry_main">>:=Main,
+      <<"state">>:=<<"verification_queued">>,<<"profile">>:=null,<<"preview">>:=null}=item(Repo,A),
+    ?assertEqual(maps:get(<<"candidate">>,A),Candidate),
+    ?assertMatch(#{<<"requeued">>:=[]},run(Repo,["retry-eligible"])),
+    ?assertMatch(#{<<"verification_order">>:=Order},item(Repo,A)),
+    ?assertEqual(<<"review">>,state(Repo,C)),
+    ?assertEqual(<<"review">>,state(Repo,D)),
+    ?assertEqual(<<"accepted">>,state(Repo,E)),
+    ?assertEqual(<<"verification_queued">>,state(Repo,F)),
+    ?assertEqual({ok,<<"old failure">>},file:read_file(OldLog)),
+    ?assert(lists:any(fun(#{<<"action">>:=X})-> X =:= <<"auto_failed">> end,history(Repo,A))),
+    ?assertMatch(#{<<"state">>:=<<"verified">>,<<"preview_main">>:=Main,
+        <<"verification_strategy">>:=<<"merge_first">>,<<"eunit_scope">>:=<<"apps/erm">>},
+        targets(Repo,A,<<"eunit">>,fun(R,Commit,<<"eunit">>,_)->
+            ?assertNotEqual(Candidate,Commit),
+            ?assertEqual(Main,oid(R,<<Commit/binary,"^1">>)),
+            ?assertEqual(Candidate,oid(R,<<Commit/binary,"^2">>)),
+            true end)),
+    ?assertMatch(#{<<"requeued">>:=[]},run(Repo,["retry-eligible"])),
+    ?assertEqual({ok,<<"preserve">>},file:read_file(Dirty)),
+    ok=file:delete(Dirty), untouched(A), untouched(B), untouched(C), untouched(D),
+    {advanced,Main}.
+
+baseline_service(Repo) ->
+    A=enqueue(Repo,<<"startup candidate">>),
+    targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->false end),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"new baseline\n">>),
+    %% A passive desktop observer is deliberately not a ledger writer.
+    _=erm_work_auto:observe(Repo,#{}),
+    ?assertEqual(<<"review">>,state(Repo,A)),
+    {#{<<"verification">>:=[#{<<"retry_main">>:=Main}]},Cursor}=tick_worker(Repo,#{},<<"check">>),
+    ?assertMatch(#{<<"state">>:=<<"checked">>,<<"preview_main">>:=Main,
+                   <<"verification_strategy">>:=<<"merge_first">>},item(Repo,A)),
+    {#{<<"verification">>:=[]},_}=tick(Repo,Cursor,<<"check">>),
+    untouched(A), {advanced,Main}.
+
+baseline_conflict(Repo) ->
+    A=enqueue(Repo,<<"overlap">>),
+    targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->false end),
+    Main=advance_main(Repo,?EXAMPLE,<<"conflict\n">>),
+    ?assertMatch(#{<<"requeued">>:=[_]},run(Repo,["retry-eligible"])),
+    put(baseline_calls,0),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"preview_main">>:=Main,
+                   <<"auto_error">>:=<<"Cannot merge",_/binary>>},
+        targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->put(baseline_calls,1),true end)),
+    ?assertEqual(0,erase(baseline_calls)),
+    ?assertMatch(#{<<"requeued">>:=[]},run(Repo,["retry-eligible"])),
+    untouched(A), {advanced,Main}.
+
+baseline_rewind(Repo) ->
+    A=enqueue(Repo,<<"rewind">>),
+    Main0=oid(Repo,<<"HEAD">>),
+    _=advance_main(Repo,<<"apps/damage/example">>,<<"new main\n">>),
+    strategy(Repo,"merge_first"),
+    targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->false end),
+    git(Repo,["reset","--hard",Main0]),
+    ?assertMatch(#{<<"requeued">>:=[],<<"skipped">>:=[#{<<"reason">>:=<<"Main was rewritten",_/binary>>}]},
+        run(Repo,["retry-eligible"])),
+    ?assertEqual(<<"review">>,state(Repo,A)), untouched(A).
+
+baseline_inflight(Repo) ->
+    A=enqueue(Repo,<<"fail during drift">>),
+    _=targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->
+        _=advance_main(Repo,<<"apps/damage/example">>,<<"new main during tests\n">>),false end),
+    Main=oid(Repo,<<"HEAD">>),
+    ?assertMatch(#{<<"requeued">>:=[_]},run(Repo,["retry-eligible"])),
+    ?assertMatch(#{<<"state">>:=<<"verified">>,<<"preview_main">>:=Main},
+        targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->true end)),
+    untouched(A), {advanced,Main}.
+
+baseline_unreached(Repo) ->
+    A=enqueue(Repo,<<"old candidate-only failure">>),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"new main\n">>),
+    #{<<"candidate">>:=Candidate,<<"preview_main">>:=Main,<<"preview">>:=null,
+      <<"auto_error">>:=<<"Candidate verification failed">>}=targets(Repo,A,<<"eunit">>,
+        fun(_,_,_,_)->false end),
+    ?assertMatch(#{<<"requeued">>:=[_]},run(Repo,["retry-eligible"])),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"preview_main">>:=Main,
+        <<"auto_error">>:=<<"Merged preview failed">>},targets(Repo,A,<<"eunit">>,fun(_,Commit,_,_)->
+            ?assertNotEqual(Candidate,Commit), false end)),
+    ?assertMatch(#{<<"requeued">>:=[]},run(Repo,["retry-eligible"])),
     untouched(A), {advanced,Main}.
 
 pool_failure_isolated(Repo) ->

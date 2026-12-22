@@ -97,6 +97,7 @@ help() ->
       "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
       "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] [--preview]\n"
       "  retry [ITEM]    Requeue an existing candidate for automatic verification\n"
+      "  retry-eligible  Retry unaccepted candidates checked against an older main\n"
       "  resume ITEM [--patch FILE]    Finish preparation and queue an unattempted candidate\n"
       "  abort ITEM      Stop queued or running automatic verification for this item\n"
       "  repair [ITEM] [--onto-main]\n"
@@ -156,7 +157,7 @@ spec(Cmd) ->
         <<"verify">> -> {optional,["--profile","--module","--full"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
         _ ->
-            Groups = [{none,<<"status repos next doctor inbox learning security">>},
+            Groups = [{none,<<"status repos next doctor inbox learning security retry-eligible">>},
                       {required,<<"forget find claim">>},
                       {optional,<<"trust export checkpoint prepare review accept queue recover history retire path hint">>}],
             case [Kind || {Kind,Words} <- Groups, lists:member(Cmd,binary:split(Words,<<" ">>,[global]))] of
@@ -373,6 +374,7 @@ execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
             #{<<"attention">>=>erm_work_store:findings(S),<<"items">>=>Shown,
               <<"actions">>=>[<<Hint/binary," - ",Title/binary>> ||
                                 #{<<"hint">>:=Hint,<<"title">>:=Title} <- Shown]};
+        <<"retry-eligible">> -> element(2,erm_work_auto:retry_eligible(S));
         <<"inbox">> -> #{<<"inbox">>=>erm_work_store:inbox(S)};
         <<"security">> ->
             (maps:merge(#{<<"vulnerabilities">>=>[],<<"repairs">>=>[],<<"integration">>=>[]},

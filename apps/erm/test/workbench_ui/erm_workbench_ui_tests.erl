@@ -44,6 +44,8 @@ workbench() ->
         ?assertMatch(<<"ECAI snapshot unavailable", _/binary>>, Read(wb_ecai, label)),
         wait(fun()->Read(wb_pool,show) andalso Read(wb_pool_mode,enable) andalso
                     Read(wb_pool_workers,text)=:=<<"1">> end),
+        ?assertEqual(true,Read(wb_retry_eligible,enable)),
+        Click(wb_retry_eligible,<<"Requeued 0 stale candidate(s); 0 blocked.">>),
         ?assertEqual(<<"Fail fast">>,Read(wb_pool_mode,label)),
         ?assertEqual(<<"Candidate first">>,Read(wb_pool_strategy,label)),
         ?assertEqual(<<"30000">>,Read(wb_pool_timeout,text)),
@@ -303,9 +305,10 @@ with_verifier(Fun) ->
     {erm_work_verify, Original, Path} = code:get_object_code(erm_work_verify),
     File = filename:join(os:getenv("HOME"), "erm_work_verify.erl"),
     ok = file:write_file(File, <<
-        "-module(erm_work_verify).\n-export([run/4,run_clean/4]).\n"
+        "-module(erm_work_verify).\n-export([run/4,run_candidate/5,run_clean/4]).\n"
         "run_clean(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,clean).\n"
         "run(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,reuse).\n"
+        "run_candidate(Repo,Commit,Profile,Log,<<\"apps/erm\">>) -> run(Repo,Commit,Profile,Log).\n"
         "verify(Repo, Commit, <<\"eunit\">>, Log, Policy) ->\n"
         "    Repo = unicode:characters_to_binary(os:getenv(\"WB_TEST_DIR\")),\n"
         "    Commit = erm_work_git:oid(Repo, Commit),\n"
@@ -371,7 +374,7 @@ merge(Pid, Repo, Id, Base, Widgets) ->
                     %% The real ledger lock is held by this slow integration.
                     %% GTK selection, copying and drafting still respond.
                     [ ?assert(Read(N, enable)) || N <- [wb_rows, wb_query, wb_refresh, wb_find] ],
-                    [ ?assertNot(Read(N, enable)) || N <- [wb_merge, wb_confirm, wb_new, wb_pool_apply] ],
+                    [ ?assertNot(Read(N, enable)) || N <- [wb_merge, wb_confirm, wb_new, wb_pool_apply, wb_retry_eligible] ],
                     ?assertEqual(ok, gen_server:call(Pid, show, 1000)),
                     ?assertEqual(erm_work_git:oid(Repo, <<Commit/binary, "^1">>), Head()),
                     Job = maps:get(job, State()),

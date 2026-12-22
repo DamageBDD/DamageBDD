@@ -1,7 +1,7 @@
 %% Per-repository automatic intake. The branch and main remain under explicit
 %% work accept / queue / merge control. No verifier command comes from a reply.
 -module(erm_work_auto).
--export([with_verifier/2, abort/2]).
+-export([with_verifier/2, abort/2, retry_eligible/1, retry_baseline/1]).
 -export([scan/1, observe/2, recover/2, queue/1, announce/2, service_tick/3, one/3, one_id/4]).
 -import(erm_work_os,[require/2]).
 
@@ -43,9 +43,72 @@ queue(#{items:=Items}) ->
         State =:= <<"verification_queued">> orelse State =:= <<"auto_verifying">>]),
     [queue_entry(I) || {_,I} <- Ordered].
 
+%% Reconcile only unaccepted candidates with evidence pinned to an older
+%% main. The ledger transaction is the deduplication gate; merge preparation
+%% and tests happen later under the existing per-item verifier lease.
+retry_eligible(S=#{items:=Items,main:=Main}) ->
+    {Next,Queued,Skipped} = lists:foldl(fun(I,{Acc,Q,K}) ->
+        erm_work_os:checkpoint(),
+        case stale_evidence(I,Main) of
+            false -> {Acc,Q,K};
+            true ->
+                Id=maps:get(<<"id">>,I),
+                Check = try ensure_retryable(Acc,I), ok
+                        catch throw:{work_error,Why} -> {blocked,Why} end,
+                case Check of
+                  ok ->
+                    Fields=#{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,
+                        <<"auto_job">>=>null,<<"auto_error">>=>null,<<"auto_log">>=>null,
+                        <<"auto_profile">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
+                        <<"preview_log">>=>null,<<"eunit_scope">>=>null,<<"report_profile">>=>null,
+                        <<"verification_strategy">>=>null,<<"verification_mode">>=>null,
+                        <<"retry_from_main">>=>retry_baseline(I),
+                        <<"retry_main">>=>Main,<<"verification_order">>=>length(maps:get(events,Acc))+1},
+                    {New,_}=erm_work_store:change(Acc,I,<<"main_retry_queued">>,Fields),
+                    {New,[Id|Q],K};
+                  {blocked,Reason} ->
+                    {Acc,Q,[#{<<"id">>=>Id,<<"reason">>=>erm_work_info:display(Reason,1200)}|K]}
+                end
+        end
+    end,{S,[],[]},lists:reverse(Items)),
+    {Next,#{<<"main">>=>Main,<<"requeued">>=>lists:reverse(Queued),
+            <<"skipped">>=>lists:reverse(Skipped)}}.
+
+%% Candidate-first can fail before the preview is even constructed. In
+%% that case preview_main is the intended target, not the tested baseline.
+retry_baseline(#{<<"base">>:=Base,<<"preview_main">>:=Pinned,
+                 <<"verification_strategy">>:=<<"candidate_first">>,
+                 <<"auto_error">>:=<<"Candidate verification failed">>,<<"preview">>:=null})
+  when is_binary(Base), is_binary(Pinned) -> Base;
+retry_baseline(I) -> maps:get(<<"preview_main">>,I,null).
+
+stale_evidence(#{<<"state">>:=State,<<"candidate">>:=Candidate}=I,Main) when is_binary(Candidate) ->
+    Old=retry_baseline(I),
+    is_binary(Old) andalso Old =/= Main
+        andalso lists:member(State,[<<"review">>,<<"checked">>,<<"verified">>])
+        andalso maps:get(<<"integration">>,I,null) =:= null
+        andalso maps:get(<<"auto_error">>,I,null) =/= <<"Verification aborted">>;
+stale_evidence(_,_) -> false.
+
+ensure_retryable(#{repo:=Repo,main:=Main},
+        #{<<"candidate">>:=Candidate,<<"base">>:=Base,<<"branch">>:=Branch,<<"path">>:=Path}=I) ->
+    Old=retry_baseline(I),
+    Pinned=maps:get(<<"preview_main">>,I),
+    require(not is_map(maps:get(<<"codex_handoff">>,I,null)),
+            "An explicit Codex follow-up is bound. Retry individually if ready."),
+    require(Old =/= <<>> andalso erm_work_git:oid(Repo,Old) =:= Old andalso
+            forward(Repo,Old,Main) andalso forward(Repo,Pinned,Main),
+            "Main was rewritten or the old baseline is missing. Review manually."),
+    require(Candidate =/= <<>> andalso erm_work_git:oid(Repo,Candidate) =:= Candidate,"Missing candidate"),
+    require(not forward(Repo,Candidate,Main),"Candidate is already in main. Review history."),
+    erm_work_git:clean(Repo,Path,Branch,Base).
+
+forward(Repo,Old,New) ->
+    element(1,erm_work_git:run(Repo,["merge-base","--is-ancestor",Old,New])) =:= 0.
+
 queue_entry(I) ->
     Keys = [<<"id">>,<<"title">>,<<"state">>,<<"candidate">>,<<"patch">>,
-            <<"verification_order">>,<<"auto_profile">>,<<"verification_strategy">>,<<"verification_mode">>],
+            <<"verification_order">>,<<"auto_profile">>,<<"verification_strategy">>,<<"verification_mode">>,<<"retry_main">>],
     case maps:get(<<"state">>,I) of
         <<"auto_verifying">> -> maps:with([<<"auto_job">>,<<"auto_log">>|Keys],I);
         _ -> maps:with(Keys,I)
@@ -138,11 +201,19 @@ dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
     end,
     Running = Prior =/= [],
     {Q,Head,Mark,Results,Idle} = with(Repo,fun(S) ->
-        Events = maps:get(events,S),
+        %% Also reconcile on service startup and after a job completes
+        %% on an older baseline. Observer and drain modes never requeue.
+        ChangedBaseline = maps:get(head,Last,undefined) =/= maps:get(main,S)
+            orelse maps:get(mark,Last,undefined) =/= length(maps:get(events,S)),
+        Current = case Mode =:= service andalso ChangedBaseline of
+            true -> element(1,retry_eligible(S));
+            false -> S
+        end,
+        Events = maps:get(events,Current),
         Count = length(Events),
-        Queue = queue(S),
-        {Queue,maps:get(main,S),Count,completed(Events,maps:get(mark,Last,Count),Count),
-         idle_stamp(Queue,Running,S)}
+        Queue = queue(Current),
+        {Queue,maps:get(main,Current),Count,completed(Events,maps:get(mark,Last,Count),Count),
+         idle_stamp(Queue,Running,Current)}
     end),
     {Workers,Pool} = case {Mode,Service} of
         {service,{Sup,Profile,Owner}} ->
@@ -309,7 +380,7 @@ abort(#{home:=Home}=S,#{<<"id">>:=Id}=Selected) ->
     Fields = #{<<"state">>=><<"review">>,<<"auto_error">>=><<"Verification aborted">>,
         <<"auto_job">>=>null,<<"profile">>=>null,<<"candidate">>=>maps:get(<<"candidate">>,I),
         <<"patch">>=>maps:get(<<"patch">>,I),<<"preview">>=>null,<<"preview_main">>=>null,
-        <<"preview_log">>=>null,<<"auto_log">>=>Log},
+        <<"preview_log">>=>null,<<"retry_main">>=>null,<<"auto_log">>=>Log},
     {_,New} = erm_work_store:change(S,I,<<"auto_aborted">>,Fields),
     release(Home,I),
     New.
@@ -353,13 +424,17 @@ claim(S=#{home:=Home,main:=Main},Profile,Id) ->
                     Log=filename:join(Home,<<Key/binary,".log">>),
                     Marker=marker(Home,Key),
                     Policy=erm_work_pool:settings(Home),
+                    Strategy=case maps:get(<<"retry_main">>,I,null) of
+                        Target when is_binary(Target) -> <<"merge_first">>;
+                        _ -> maps:get(verification_strategy,Policy)
+                    end,
                     TestScope=case Profile of <<"eunit">> -> maps:get(<<"scope">>,I); _ -> null end,
                     {_,Job}=erm_work_store:change(S,I,<<"auto_start">>,
                         #{<<"state">>=><<"auto_verifying">>,<<"auto_job">>=>Key,
                           <<"eunit_scope">>=>TestScope,
                           <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"profile">>=>null,
                           <<"preview">>=>null,<<"preview_main">>=>Main,<<"preview_log">>=>null,
-                          <<"verification_strategy">>=>maps:get(verification_strategy,Policy),
+                          <<"verification_strategy">>=>Strategy,
                           <<"verification_mode">>=>maps:get(verification_mode,Policy)}),
                     ok=erm_work_os:atomic_write(Marker,<<>>),
                     {Job,Main,Marker}
@@ -379,6 +454,11 @@ verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log"
            <<"auto_profile">>:=Profile,<<"verification_strategy">>:=Strategy,
            <<"path">>:=Path,<<"branch">>:=Branch}=Job, Main, Run) ->
     erm_work_git:clean(Repo,Path,Branch,Base),
+    case maps:get(<<"retry_main">>,Job,null) of
+        Target when is_binary(Target) ->
+            require(forward(Repo,Target,Main),"Main was rewritten after retry was queued. Review manually.");
+        _ -> ok
+    end,
     case {Base =:= Main, Strategy} of
         {false, <<"merge_first">>} ->
             %% This is the only executable target for a drifted merge-first
@@ -417,7 +497,11 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
     #{<<"id">>:=Id,<<"candidate">>:=C,<<"auto_profile">>:=Profile,
       <<"auto_log">>:=Log,<<"branch">>:=Branch,<<"base">>:=Base,<<"path">>:=Path}=I,
     Outcome = case {Result,Now =:= Main} of
-        {{passed,_,_},false} -> stale;
+        {{passed,_,_},false} ->
+            case forward(Repo,Main,Now) of
+                true -> stale;
+                false -> {failed,<<"Main was rewritten during verification. Review manually.">>}
+            end;
         {{passed,_,_},true} ->
             try erm_work_git:clean(Repo,Path,Branch,Base), Result
             catch throw:{work_error,W} -> {failed,W} end;
@@ -430,6 +514,7 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
                 <<"preview">>=>Preview,<<"preview_log">>=>Second,<<"auto_error">>=>null}};
         stale ->
             {<<"auto_stale">>,#{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,
+               <<"retry_main">>=>Now,<<"retry_from_main">>=>Main,
                <<"auto_error">>=><<"Main advanced. Verification queued again.">>}};
         {failed,Why} -> {<<"auto_failed">>,failure(Why)};
         {preview_failed,Why,Preview,Second} ->
@@ -437,7 +522,7 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
     end,
     %% Persist the identity and log pointers with the final event. Retry and
     %% revision actions can reset these on the work item before the next poll.
-    Complete = maps:merge(#{<<"preview">>=>null,<<"preview_log">>=>null},Fields),
+    Complete = maps:merge(#{<<"preview">>=>null,<<"preview_log">>=>null,<<"retry_main">>=>null},Fields),
     Evidence = Complete#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,I),
         <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"preview_main">>=>Main,
         <<"eunit_scope">>=>maps:get(<<"eunit_scope">>,I,null),
