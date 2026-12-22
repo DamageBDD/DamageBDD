@@ -54,6 +54,7 @@ appearance("phone-settings") -> {"Power & screen", "preferences-desktop-display"
 appearance("phone-power") -> {"Power menu", "system-shutdown"};
 appearance("chat") -> {"ECAI Chat", "chat-message-new"};
 appearance("workbench") -> {"ERM Workbench", "applications-engineering"};
+appearance("robotics") -> {"ECAI Robotics Lab", "applications-science"};
 appearance("locate") -> {"ECAI Locate", "system-search"};
 appearance("lens") -> {"ERM Lens", "camera-video"};
 appearance("dj") -> {"ERM DJ", "audio-headphones"};
