@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export ERL_CRASH_DUMP="$work/crash"
+erlc -DTEST -Werror -o "$work" src/{erm_launcher,erm_launcher_settings}.erl
 erlc -Werror -o "$work" src/{erm_cli_apps,erm_appmenu,erm_launcher_catalog}.erl \
     test/launcher_catalog/erm_launcher_catalog_tests.erl
 erl -boot no_dot_erlang -noshell -pa "$work" -eval '
