@@ -10,6 +10,8 @@ sessions_test_() ->
     [{Title,{timeout,45,fun() -> fixture(Test) end}} || {Title,Test} <- [
         {"two concurrent chats stage distinct verification candidates",fun parallel/1},
         {"follow-ups reopen the same durable thread",fun resume/1},
+        {"workspace recovery preserves the thread and never replays a turn",fun recover_workspace/1},
+        {"workspace recovery quarantines changed inode and restores candidate",fun recover_candidate/1},
         {"explicit revision keeps the thread and prior verification evidence",fun revise/1},
         {"verifier release mismatch directs retry without inference",fun verifier_changed/1},
         {"a rejected first turn has no rollout to resume",fun rejected/1},
@@ -193,6 +195,74 @@ resume(Repo) ->
     ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=Thread}}],requests(<<"thread/resume">>)),
     ?assertEqual(2,length(requests(<<"turn/start">>))).
 
+recover_workspace(Repo) ->
+    I = #{<<"id">>:=Id} = new(Repo,"fixture-nochange"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<>>),
+    {#{<<"type">>:=<<"result">>,<<"thread_id">>:=Thread},_} = events(P),
+    %% A healthy live session cannot be recovered; nor can an active turn.
+    ?assertMatch({error,_},erm_codex_session:recover(Repo,Id,self())),
+    close(P),
+    B = erm_codex_store:bind(Repo,Id),
+    Original = erm_codex_store:summary(B),
+    C = #{dir:=Dir} = erm_work_codex:open(Repo,Id),
+    Marker = filename:join(filename:dirname(Dir),<<"identity">>),
+    ok = file:write_file(Marker,binary:copy(<<"0">>,64)),
+    ?assertEqual({error,<<"Codex workspace identity changed">>},erm_codex_session:open(Repo,Id,self())),
+    ?assertEqual(1,length(requests(<<"turn/start">>))),
+    {ok,Q} = erm_codex_session:recover(Repo,Id,self()),
+    put(?MODULE,[Q|get(?MODULE)]),
+    receive
+        {erm_codex,Q,#{<<"type">>:=<<"ready">>,<<"thread_id">>:=Thread,<<"history">>:=History}} ->
+            ?assertEqual(maps:get(<<"history">>,Original),History)
+    after ?WAIT -> error(recovery_ready_timeout) end,
+    ?assertEqual(Original,erm_codex_store:summary(B)),
+    ?assertEqual(ok,erm_work_codex:check(C)),
+    ?assertEqual(1,length(requests(<<"turn/start">>))),
+    ok = erm_codex_session:send(Q,<<"fixture-beta">>),
+    ?assertEqual(Thread,queued(Repo,I,Q,<<"beta">>)),
+    close(Q),
+    ?assertMatch([_],requests(<<"thread/start">>)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=Thread}}],requests(<<"thread/resume">>)).
+
+recover_candidate(Repo) ->
+    #{<<"id">>:=Id} = new(Repo,"recover candidate"),
+    C = #{dir:=Dir} = erm_work_codex:open(Repo,Id),
+    Path = filename:join(Dir,?FILEPATH),
+    ?assertThrow({work_error,_},erm_work_codex:recover(C)),
+    ok = file:write_file(Path,<<"candidate\n">>),
+    #{<<"status">>:=<<"verification_queued">>} = erm_work_codex:submit(C),
+    #{<<"candidate">>:=Candidate} = run(Repo,["hint",Id]),
+    %% Change the directory inode without rewriting its witness.
+    Previous = <<Dir/binary,"-previous">>,
+    ok = file:rename(Dir,Previous),
+    ok = erm_work_os:mkdir(Dir),
+    Scratch = <<"apps/erm/unsent">>,
+    ScratchPath = filename:join(Dir,Scratch),
+    ok = filelib:ensure_dir(ScratchPath),
+    ok = file:write_file(ScratchPath,<<"untrusted scratch\n">>),
+    ?assertThrow({work_error,<<"Codex workspace identity changed">>},erm_work_codex:open(Repo,Id)),
+    ?assertThrow({work_error,<<"Codex workspace identity changed">>},erm_work_codex:check(C)),
+    ?assertMatch(#{<<"status">>:=<<"held">>},erm_work_codex:submit(C)),
+    ok = erm_work_codex:recover(C),
+    ?assertEqual(ok,erm_work_codex:check(erm_work_codex:open(Repo,Id))),
+    ?assertEqual({ok,<<"candidate\n">>},file:read_file(Path)),
+    ?assertEqual({error,enoent},file:read_file(ScratchPath)),
+    ?assertMatch(#{<<"candidate">>:=Candidate},run(Repo,["hint",Id])),
+    Parent = filename:dirname(filename:dirname(Dir)),
+    [Quarantine] = filelib:wildcard(binary_to_list(filename:join(Parent,<<"quarantine-*">>))),
+    ?assertEqual({ok,<<"untrusted scratch\n">>},
+        file:read_file(filename:join([unicode:characters_to_binary(Quarantine),<<"workspace">>,Scratch]))),
+    ?assertThrow({work_error,_},erm_work_codex:recover(C)),
+    %% A symlink is not a recoverable identity mismatch.
+    Safe = <<Dir/binary,"-safe">>,
+    ok = file:rename(Dir,Safe),
+    ok = file:make_symlink(Repo,Dir),
+    ?assertThrow({work_error,_},erm_work_codex:recover(C)),
+    ok = file:delete(Dir),
+    ok = file:rename(Safe,Dir),
+    ?assertEqual(ok,erm_work_codex:check(C)).
+
 verifier_changed(Repo) ->
     I = #{<<"id">>:=Id} = new(Repo,"verifier restart"),
     {P,_} = open(Repo,I),
@@ -281,12 +351,15 @@ incomplete(Repo,Prompt) ->
     empty(Repo).
 
 cancel(Repo) ->
-    {P,_} = open(Repo,new(Repo,"cancel")),
+    I = #{<<"id">>:=Id} = new(Repo,"cancel"),
+    {P,_} = open(Repo,I),
     ok = erm_codex_session:send(P,<<"fixture-wait">>),
     receive {erm_codex,P,#{<<"type">>:=<<"delta">>}} -> ok
     after ?WAIT -> error(wait_timeout)
     end,
     ?assertMatch({error,_},erm_codex_session:send(P,<<"another turn">>)),
+    ?assertEqual({error,<<"Stop the active Codex turn before recovering this workspace.">>},
+                 erm_codex_session:recover(Repo,Id,self())),
     ok = erm_codex_session:interrupt(P),
     ?assertMatch({#{<<"type">>:=<<"error">>},_},events(P)),
     ?assertMatch([_],requests(<<"turn/interrupt">>)),

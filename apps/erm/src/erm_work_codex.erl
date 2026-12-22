@@ -2,7 +2,7 @@
 %% private copy of its filtered export. The repository never runs Git in it.
 -module(erm_work_codex).
 -include_lib("kernel/include/file.hrl").
--export([open/2, check/1, submit/1, reset/1, browse/3]).
+-export([open/2, check/1, submit/1, reset/1, recover/1, browse/3]).
 -import(erm_work_os,[require/2, mkdir/1, realpath/1, digest/1]).
 -import(erm_work_git,[git/2, checked/3, safe_path/2]).
 
@@ -26,6 +26,34 @@ open(Repo,Selector) ->
         end),
         C
     end).
+
+%% Explicit operator recovery only, under the session's per-export lease.
+%% Never bless a changed directory or silently discard its unsubmitted edits.
+recover(#{repo:=Repo,id:=Id,token:=Token,base:=Base,home:=Home,scope:=Scope}) ->
+    guard_files(fun() ->
+        {C,_,_} = trusted(Repo,fun(S) ->
+            I = erm_work_store:resolve(S,Id),
+            {Ctx,M} = context(S,I),
+            require(maps:with([token,base,home,scope],Ctx) =:=
+                    #{token=>Token,base=>Base,home=>Home,scope=>Scope},
+                    "The Codex export changed. Reopen the work item."),
+            {Ctx,I,M}
+        end),
+        Parent = root(C),
+        stage_lock(Parent,fun() ->
+            {Item,Manifest} = current(C,fun(_,I,M) -> {I,M} end),
+            require(identity_changed(C),"No workspace identity mismatch. Reconnect instead."),
+            install(C,Item,Manifest,recover_identity),
+            current(C,fun(_,_,_) -> ok end)
+        end),
+        ok
+    end).
+
+%% Match only the fingerprint error, not an unsafe path, permissions,
+%% corrupt marker, stale token or another filesystem error.
+identity_changed(C) ->
+    try identity(C), false
+    catch throw:{work_error,<<"Codex workspace identity changed">>} -> true end.
 
 %% Called before starting app-server and again before sending a turn.
 check(Ctx) ->
@@ -257,9 +285,14 @@ install(#{repo:=Repo}=Ctx,Item,Manifest,Replace) ->
         ok = erm_work_os:atomic_write(filename:join(Tmp,<<"identity">>),witness(Ctx,Scratch)),
         case Replace of
             false -> ok = file:rename(Tmp,Active);
-            true ->
-                identity(Ctx),
-                Old = filename:join(Parent,<<"interrupted-",(erm_work_os:key())/binary>>),
+            Mode when Mode =:= true; Mode =:= recover_identity ->
+                Prefix = case Mode of
+                    true -> identity(Ctx), <<"interrupted-">>;
+                    recover_identity ->
+                        require(identity_changed(Ctx),"Workspace changed again. Reconnect instead."),
+                        <<"quarantine-">>
+                end,
+                Old = filename:join(Parent,<<Prefix/binary,(erm_work_os:key())/binary>>),
                 ok = file:rename(Active,Old),
                 case file:rename(Tmp,Active) of
                     ok -> ok;

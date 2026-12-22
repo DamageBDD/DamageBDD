@@ -41,7 +41,7 @@ init({Repo, Id}) ->
               turn => undefined, steering => undefined, unsent_update => false,
               stream => undefined, draft => <<>>, timer => undefined, intent => undefined,
               changes => false, rows => [], report => none, pending => none,
-              restore => <<>>, cancel => undefined},
+              restore => <<>>, cancel => undefined, workspace_recovery => false},
         {ok, attach(S)}
     catch _:_ ->
         safe(fun() -> gtkgs:remove_stylesheet(Style) end),
@@ -59,7 +59,7 @@ handle_call({draft, _, _, _}, _, #{report := Report} = S) when Report =/= none -
 handle_call({draft, #{<<"repository">> := Repo, <<"id">> := Id, <<"state">> := State} = Row,
              Text, Stopped}, From,
             #{repo := Repo, id := Id, busy := false, stopping := false, steering := undefined,
-              pending := none, opening := Opening, session := Session} = S)
+              pending := none, opening := Opening, session := Session, workspace_recovery := false} = S)
         when Opening =/= idle; is_pid(Session) ->
     case not Stopped() andalso allowed(report, State) of
         true ->
@@ -95,8 +95,17 @@ handle_info({gtkgs, _, click, {copy, Ref}, _}, S) ->
     {noreply, S};
 handle_info({gtkgs, cd_changes, click, _, _}, #{changes := On} = S) ->
     {noreply, view(not On, S)};
-handle_info({gtkgs, cd_retry, click, _, _}, #{session := undefined, opening := idle} = S) ->
+handle_info({gtkgs, cd_retry, click, _, _}, #{session := undefined, opening := idle, workspace_recovery := false} = S) ->
     {noreply, attach(S)};
+handle_info({gtkgs, cd_recover, click, _, _},
+            #{workspace_recovery := offer, opening := idle, busy := false} = S) ->
+    {noreply, controls(note(<<"Recover from the trusted export? Unsubmitted edits will be quarantined. Chat history stays.">>,
+                            S#{workspace_recovery := confirm}))};
+handle_info({gtkgs, cd_recover, click, _, _},
+            #{workspace_recovery := confirm, opening := idle, busy := false} = S) ->
+    {noreply, attach(S,recover)};
+handle_info({gtkgs, cd_cancel_recovery, click, _, _}, #{workspace_recovery := confirm, opening := idle} = S) ->
+    {noreply, controls(note(<<"Recovery cancelled. Nothing changed.">>,S#{workspace_recovery := offer}))};
 handle_info({gtkgs, cd_discard_report, click, _, _}, #{busy := false, report := {_, Old}} = S) ->
     set(cd_composer, {text, Old}),
     {noreply, controls(note(<<"Report discarded. Nothing sent.">>, S#{report := none}))};
@@ -145,10 +154,16 @@ handle_info({attached, Worker, {ok, Pid}}, #{opening := {Worker, Ref}, stopping 
     {noreply, disconnected(<<"Opening stopped. Reconnect when ready.">>, S)};
 handle_info({attached, Worker, {ok, Pid}}, #{opening := {Worker, Ref}, early := Early} = S) ->
     demonitor(Ref, [flush]),
-    S1 = S#{session := Pid, monitor := monitor(process, Pid), early := [], opening := idle},
+    case maps:get(monitor,S) of undefined -> ok; OldMonitor -> demonitor(OldMonitor,[flush]) end,
+    S1 = S#{session := Pid, monitor := monitor(process, Pid), early := [], opening := idle,
+            workspace_recovery := false},
     Next = lists:foldl(fun({Sender, E}, A) when Sender =:= Pid -> event(E, A);
                           (_, A) -> A end, S1, lists:reverse(Early)),
-    {noreply, check_draft(Next)};
+    Ready = case maps:get(workspace_recovery,S) of
+        confirm -> note(<<"Workspace recovered. Chat history retained. No prompt sent.">>,Next);
+        _ -> Next
+    end,
+    {noreply, check_draft(Ready)};
 handle_info({attached, Worker, {error, Why}}, #{opening := {Worker, Ref}} = S) ->
     demonitor(Ref, [flush]), {noreply, disconnected(Why, S)};
 handle_info({'DOWN', M, process, _, _}, #{opening := {_, M}} = S) ->
@@ -183,19 +198,34 @@ terminate(_, #{session := Session, window := W, style := Style}) ->
 
 safe(Fun) -> try Fun() catch _:_ -> ok end.
 
-attach(#{repo := Repo, id := Id} = S) ->
+attach(S) -> attach(S,reconnect).
+
+attach(#{repo := Repo, id := Id} = S, Mode) ->
     Owner = self(),
     Pair = spawn_monitor(fun() ->
         process_flag(sensitive, true),
-        Owner ! {attached, self(), erm_codex_session:open(Repo, Id, Owner)}
+        Result = case Mode of
+            reconnect -> erm_codex_session:open(Repo,Id,Owner);
+            recover -> erm_codex_session:recover(Repo,Id,Owner)
+        end,
+        Owner ! {attached, self(), Result}
     end),
     set(cd_retry, {show, false}),
-    controls(note(<<"Opening local snapshot…"/utf8>>, S#{opening := Pair})).
+    Text = case Mode of
+        reconnect -> <<"Opening local snapshot…"/utf8>>;
+        recover -> <<"Recovering workspace from trusted Git snapshot…"/utf8>>
+    end,
+    controls(note(Text, S#{opening := Pair})).
 
 disconnected(Why, S) ->
-    set(cd_retry, {show, true}),
+    case maps:get(session,S) of P when is_pid(P) -> erm_codex_session:detach(P); _ -> ok end,
+    case maps:get(monitor,S) of undefined -> ok; M -> demonitor(M,[flush]) end,
     Next = cancel_draft(S),
-    finish(Why, Next#{session := undefined, monitor := undefined, opening := idle, early := [], state := undefined}).
+    finish(Why, Next#{session := undefined, monitor := undefined, opening := idle, early := [], state := undefined,
+                      workspace_recovery := workspace_error(Why)}).
+
+workspace_error(<<"Codex workspace identity changed">>) -> offer;
+workspace_error(_) -> false.
 
 %% A late reply after Stop, disconnect or a new request cannot replace the
 %% composer. Only a successful reply for the same request may change it.
@@ -249,7 +279,7 @@ steer(_, _, _, S) -> note(<<"Cannot read the update.">>, S).
 submit(Action, _, #{report := Report} = S) when Action =/= report, Report =/= none ->
     {{error, unavailable}, S};
 submit(Action, Text, #{session := Pid, busy := false, steering := undefined, pending := none,
-                       state := State, intent := Initial} = S)
+                       state := State, intent := Initial, workspace_recovery := false, opening := idle} = S)
         when is_pid(Pid), is_binary(Text) ->
     case {Action =:= report orelse allowed(Action, State), string:trim(Text)} of
         {false, _} -> {{error, unavailable}, S};
@@ -358,7 +388,11 @@ event(#{<<"type">> := <<"state">>, <<"state">> := State} = E, S) ->
 event(#{<<"type">> := Kind, <<"text">> := Text} = E, S)
         when Kind =:= <<"result">>; Kind =:= <<"error">> ->
     finish(Text, S#{state := maps:get(<<"state">>, E, maps:get(state, S)),
-                    recovery => maps:get(<<"recovery">>, E, null)});
+                    recovery => maps:get(<<"recovery">>, E, null),
+                    workspace_recovery := case Kind of
+                        <<"error">> -> workspace_error(Text);
+                        _ -> false
+                    end});
 event(_, S) -> S.
 
 %% Replaying history is display-only. It never resends a prompt or opens a command.
@@ -394,7 +428,15 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     Report = maps:get(report, S) =/= none,
     Pending = maps:get(pending, S) =/= none,
     Send = not Report andalso allowed(send, State), Revise = not Report andalso allowed(revise, State),
-    Idle = not Busy andalso not Pending andalso maps:get(steering, S) =:= undefined,
+    Workspace = maps:get(workspace_recovery,S),
+    Opening = maps:get(opening,S),
+    Idle = not Busy andalso not Pending andalso maps:get(steering, S) =:= undefined
+           andalso Opening =:= idle andalso Workspace =:= false,
+    CanRecover = not Busy andalso not Pending andalso Opening =:= idle andalso Workspace =/= false,
+    set(cd_retry,{show,Opening =:= idle andalso maps:get(session,S) =:= undefined andalso Workspace =:= false}),
+    set(cd_recover,[{show,CanRecover},{label,case Workspace of
+        confirm -> "Confirm recovery"; _ -> "Recover workspace" end}]),
+    set(cd_cancel_recovery,{show,CanRecover andalso Workspace =:= confirm}),
     Update = not Report andalso Busy andalso is_binary(maps:get(turn, S)),
     CanUpdate = Update andalso not Stopping andalso maps:get(steering, S) =:= undefined,
     CanWrite = CanUpdate orelse (Idle andalso (Send orelse Revise orelse Report)),
@@ -413,6 +455,9 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
         _ -> binary:replace(State, <<"_">>, <<" ">>, [global])
     end}),
     set(cd_hint, {label, case {Busy, Send, Revise} of
+        _ when Opening =/= idle, Workspace =/= false -> <<"Rebuilding the trusted local snapshot. No prompt is sent.">>;
+        _ when Workspace =:= confirm -> <<"Unsubmitted edits will be quarantined. Confirm to preserve the chat and rebuild the workspace.">>;
+        _ when Workspace =:= offer -> <<"Workspace identity changed. Recover the local snapshot before sending.">>;
         _ when Pending -> <<"Checking this report against the current candidate.">>;
         {true, _, _} when Update -> <<"Send an update to this turn or stop it.">>;
         {true, _, _} -> <<"Closing the last window stops this turn.">>;
@@ -514,6 +559,9 @@ build() ->
     Bar = frame(Card, horizontal, "chat-composer-controls"),
     label(Bar, cd_hint, "", "chat-hint"),
     button(Bar, cd_retry, "Reconnect", "chat-new", [{show, false}]),
+    button(Bar, cd_recover, "Recover workspace", "chat-primary", [{show,false},
+        {tooltip,"Quarantine the changed workspace and rebuild it from trusted Git data; keep conversation history"}]),
+    button(Bar, cd_cancel_recovery, "Cancel recovery", "chat-quiet", [{show,false}]),
     button(Bar, cd_stop, "Stop", "chat-quiet", [{show, false}]),
     button(Bar, cd_discard_report, "Discard report", "chat-quiet", [{show, false},
         {tooltip, "Restore your previous message without sending anything"}]),

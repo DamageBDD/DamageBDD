@@ -33,6 +33,12 @@ workbench() ->
         wait(fun() -> maps:get(job, sys:get_state(Pid)) =:= idle end),
         ?assertEqual(<<>>, Read(wb_repo, text)),
         ?assertEqual(false, Read(wb_copy, enable)),
+        %% Static controls are visible even when disabled. Contextual
+        %% confirmation controls must remain hidden until requested.
+        [?assertEqual({K, true}, {K, Read(K, show)}) ||
+            K <- [wb_copy, wb_refresh, wb_release]],
+        [?assertEqual({K, false}, {K, Read(K, show)}) ||
+            K <- [wb_confirm, wb_cancel, wb_abort]],
         Set(wb_repo, <<"relative">>),
         Click(wb_refresh, <<"Enter the absolute">>),
         Set(wb_repo, Repo),
@@ -321,19 +327,29 @@ with_verifier(Fun) ->
         "pause(N) -> erm_work_os:checkpoint(), receive wb_verifier_continue -> true after 20 -> pause(N - 1) end.\n">>, [exclusive]),
     {ok, erm_work_verify, Beam} = compile:noenv_file(File, [binary, warnings_as_errors]),
     {module, erm_work_verify} = code:load_binary(erm_work_verify, File, Beam),
-    try Fun()
+    %% This is the single test in a disposable escript VM. If the test
+    %% body fails, leave the double loaded until that VM exits rather than
+    %% masking its assertion with a cleanup failure while a job is active.
+    try Fun() of
+        Result ->
+            %% A completed UI operation does not guarantee that its
+            %% monitored worker has already left the old BEAM code.
+            wait(fun() -> code:soft_purge(erm_work_verify) end),
+            {module, erm_work_verify} = code:load_binary(erm_work_verify, Path, Original),
+            wait(fun() -> code:soft_purge(erm_work_verify) end),
+            Result
     after
-        true = code:soft_purge(erm_work_verify),
-        {module, erm_work_verify} = code:load_binary(erm_work_verify, Path, Original),
-        true = code:soft_purge(erm_work_verify),
-        ok = file:delete(File)
+        _ = file:delete(File)
     end.
 
 merge(Pid, Repo, Id, Base, Widgets) ->
     W = fun(K) -> maps:get(K, Widgets) end,
     Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
     Click = fun(K) ->
-        ?assertEqual(true, Read(K, show)),
+        %% Include the widget name in failures and require a genuine
+        %% available control, not just an injected click on a hidden one.
+        ?assertEqual({K, true}, {K, Read(K, show)}),
+        ?assertEqual({K, true}, {K, Read(K, enable)}),
         ok = gtkgs:inject(W(K), clicked, #{})
     end,
     State = fun() -> sys:get_state(Pid) end,
@@ -392,6 +408,39 @@ merge(Pid, Repo, Id, Base, Widgets) ->
                 _ -> ok
             end,
             Click(wb_abort),
+            case Button of
+                wb_confirm ->
+                    %% The explicitly deferred Refresh is a full status
+                    %% request, not the previously filtered Parallel view.
+                    %% It must retain the selected item and show the other
+                    %% (dirty) worktree as well, without changing the draft.
+                    wait(fun() ->
+                        case State() of
+                            #{job := idle, deferred_view := none,
+                              view := {_, status}, selected := Id} -> true;
+                            _ -> false
+                        end
+                    end),
+                    AllRows = maps:get(rows, State()),
+                    ?assertEqual(2, length(AllRows)),
+                    ?assertMatch([#{<<"state">> := Expected,
+                                    <<"status_label">> := <<"Verification aborted">>,
+                                    <<"profile">> := null}],
+                        [Row || Row <- AllRows, maps:get(<<"id">>, Row) =:= Id]),
+                    ?assertMatch([#{<<"intent">> := <<"Repair wallet $(touch injected)">>,
+                                    <<"state">> := <<"active">>}],
+                        [Row || Row <- AllRows, maps:get(<<"id">>, Row) =/= Id]),
+                    ?assertEqual(2, length(Read(wb_rows, items))),
+                    ?assertEqual(<<"My next feature">>, Read(wb_query, text)),
+                    %% Return to the filtered view for the remaining single-
+                    %% item assertions, then restore the unsent draft.
+                    ok = gtkgs:config(W(wb_query), {text, <<"Parallel">>}),
+                    Click(wb_find),
+                    Await(Expected),
+                    ?assertMatch({_, {find, <<"Parallel">>}}, maps:get(view, State())),
+                    ok = gtkgs:config(W(wb_query), {text, <<"My next feature">>});
+                _ -> ok
+            end,
             Await(Expected),
             ?assertMatch([#{<<"status_label">> := <<"Verification aborted">>, <<"profile">> := null}],
                          maps:get(rows, State())),
@@ -602,8 +651,26 @@ codex(WB, Repo, Widgets) ->
     %% Reopening a saved chat restores local history without another turn.
     Files = codex_requests(),
     {_,FirstId,_} = K1,
+    #{dir:=CodexDir} = erm_work_codex:open(Repo,FirstId),
+    Identity = filename:join(filename:dirname(CodexDir),<<"identity">>),
+    ok = file:write_file(Identity,binary:copy(<<"0">>,64)),
     {ok, Reopened} = erm_chat:open_codex(Repo,FirstId),
-    wait(fun() -> lists:member(<<"Fixture nochange">>,labels(Reopened)) end),
+    RecoveryWidgets = collect(maps:get(window,sys:get_state(Reopened)),#{}),
+    Recover = maps:get(cd_recover,RecoveryWidgets),
+    CancelRecovery = maps:get(cd_cancel_recovery,RecoveryWidgets),
+    wait(fun() -> gtkgs:read(Recover,show) end),
+    ?assertEqual(false,gtkgs:read(maps:get(cd_retry,RecoveryWidgets),show)),
+    ok = gtkgs:inject(Recover,clicked,#{}),
+    wait(fun() -> gtkgs:read(Recover,label) =:= <<"Confirm recovery">> end),
+    ok = gtkgs:inject(CancelRecovery,clicked,#{}),
+    wait(fun() -> gtkgs:read(Recover,label) =:= <<"Recover workspace">> end),
+    ?assertEqual({ok,binary:copy(<<"0">>,64)},file:read_file(Identity)),
+    ok = gtkgs:inject(Recover,clicked,#{}),
+    wait(fun() -> gtkgs:read(Recover,label) =:= <<"Confirm recovery">> end),
+    ok = gtkgs:inject(Recover,clicked,#{}),
+
+    wait(fun() -> lists:member(<<"Fixture nochange">>,labels(Reopened)) andalso
+                  not gtkgs:read(Recover,show) end),
     ?assertEqual(Files, codex_requests()),
     ok = erm_chat:stop(Reopened),
     codex_report(WB, K2, Widgets).

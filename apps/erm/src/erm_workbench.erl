@@ -1203,7 +1203,15 @@ widget(T, N, P, Options) -> {gtkgs_ref, _, _} = gtkgs:create(T, N, P, Options).
 row(P) -> widget(frame, undefined, P, [{orient, horizontal}, {spacing, 8}, {hexpand, true}]).
 entry(P, N, Hint, Options) ->
     widget(entry, N, P, [{placeholder, Hint}, {accessible_label, Hint}, {hexpand, true} | Options]).
-button(P, N, Label, Options) -> widget(button, N, P, [{label, Label} | Options]).
+button(P, N, Label, Options) ->
+    %% GTK renders ordinary child buttons visible by default, whereas the
+    %% protocol test backend defaults to hidden. Make the contract explicit
+    %% without overriding the conditional action buttons' show=false option.
+    Visibility = case proplists:is_defined(show, Options) orelse proplists:is_defined(map, Options) of
+        true -> [];
+        false -> [{show, true}]
+    end,
+    widget(button, N, P, [{label, Label} | Visibility ++ Options]).
 label(P, N, Label, Class) ->
     widget(label, N, P, [{label, Label}, {class, Class}, {align, fill}, {wrap, true},
                          {hexpand, true}, {max_width_chars, 112}]).
