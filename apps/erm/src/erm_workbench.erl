@@ -48,6 +48,7 @@ init([]) ->
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
               merge_progress => none, deferred_view => none,
+              release_status => undefined,
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
               selected => undefined, item => undefined, reviewed => undefined,
               confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>, pool_strategy => <<"candidate_first">>},
@@ -159,6 +160,11 @@ handle_info({gtkgs, wb_abort, click, _, _}, #{job := {_,_,_}, cancel := Flag} = 
     end;
 handle_info({gtkgs, wb_cancel, click, _, _}, #{job := idle} = S) ->
     {noreply, buttons(S#{confirm := none})};
+handle_info({gtkgs, wb_release, click, _, _}, #{job := idle, confirm := none} = S) ->
+    {noreply, confirm_release(S)};
+handle_info({gtkgs, wb_confirm, click, _, _},
+            #{job := idle, confirm := {release,Repo,Head}} = S) ->
+    {noreply, start_release(Repo,Head,S)};
 handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
     {noreply, action(Action, true, S)};
 handle_info({gtkgs, wb_pool_mode, click, _, _}, #{job := idle, confirm := none, pool_display := Display} = S)
@@ -303,7 +309,10 @@ saved(Path, S) ->
 %% redirect a reply based on the selected row, current query or active window.
 bind(Repo, #{target := Repo} = S) -> S;
 bind(Repo, S) ->
-    New = S#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>, pool_strategy := <<"candidate_first">>},
+    New = S#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>, pool_strategy := <<"candidate_first">>,
+             release_status := undefined},
+    set(wb_release, {enable,false}),
+    set(wb_release_status, {label,"Refresh a trusted checkout to view release status."}),
     set(wb_pool_strategy,[{label,strategy_label(<<"candidate_first">>)},{enable,false}]),
     set(wb_pool_mode,[{label,mode_label(<<"fail_fast">>)},{enable,false}]),
     set(wb_pool_apply,{enable,false}),
@@ -498,7 +507,7 @@ finish_job(S) ->
     set(wb_merge_progress, {show, false}),
     controls(true),
     set(wb_forget, {enable, saved(input(wb_repo), S)}),
-    S#{job := idle, cancel := undefined, merge_progress := none}.
+    buttons(S#{job := idle, cancel := undefined, merge_progress := none}).
 
 %% Reconcile the original operation first, then honor the most recent explicit
 %% read request. A cancellation may itself start a refresh worker; wait for it.
@@ -527,7 +536,7 @@ actions() -> [
     {wb_repair, <<"repair">>, "Repair", "Create a replacement snapshot for a corrected reply"},
     {wb_accept, <<"accept">>, "Accept", "Advance only the managed work branch to the reviewed commit"},
     {wb_queue, <<"queue">>, "Queue for merge", "Mark this item ready for a separate manual merge"},
-    {wb_merge, <<"merge">>, "Merge into main", "Confirm and run EUnit on the combined commit before updating local main"},
+    {wb_merge, <<"merge">>, "Merge into main", "Confirm and test the affected application on the combined commit; full regression is Release"},
     {wb_followup, <<"followup">>, "Follow-up", "Replace a conflicting item with a fresh snapshot from main"},
     {wb_recover, <<"recover">>, "Recover", "Reconcile the ledger and Git after an interruption"},
     {wb_learned, <<"learned">>, "Check learning", "Record a matching complete ECAI cycle, if available"},
@@ -546,6 +555,7 @@ buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     Writable = Normal andalso maps:get(merge_progress, S) =:= none,
     set(wb_retry_eligible, {enable, Writable andalso is_binary(maps:get(target,S))}),
+    set(wb_release, {enable, Writable andalso release_ready(S)}),
     set(wb_start_worker, {enable, Writable}),
     set(wb_stop_worker, {enable, Writable}),
     Ready = Writable andalso maps:get(pool_display,S,undefined) =/= undefined,
@@ -555,6 +565,60 @@ buttons(#{confirm := Confirmation} = S) ->
     [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
     [set(Name, {show, not Normal}) || Name <- [wb_question, wb_confirm, wb_cancel]],
     S.
+
+%% Repository-level release is deliberately independent of the selected work
+%% item: even a checkout with no work items can release its current main.
+release_ready(#{job := idle,target := Repo,release_status := #{<<"main">> := Head}} = S)
+        when is_binary(Repo), is_binary(Head) ->
+    input(wb_repo) =:= Repo andalso saved(Repo,S);
+release_ready(_) -> false.
+
+confirm_release(S=#{target := Repo,release_status := #{<<"main">> := Head}}) ->
+    case release_ready(S) of
+        true ->
+            set(wb_question, {label, iolist_to_binary(["Run clean full regression on main ",short(Head),
+                "? On success create a local verified tag. No push or deployment."])}),
+            set(wb_confirm, {label,"Confirm release"}),
+            buttons(S#{confirm := {release,Repo,Head}});
+        false -> S
+    end;
+confirm_release(S) -> S.
+
+start_release(Repo,Head,S=#{target := Repo,release_status := #{<<"main">> := Head}}) ->
+    case release_ready(S) of
+        true ->
+            set(wb_release_status, {label,iolist_to_binary(["Main ",short(Head)," - running full regression"])}),
+            perform(<<"release">>, Repo, fun() ->
+                erm_work:request(["--repo",Repo,"release",Head]) end, buttons(S#{confirm := none}));
+        false -> buttons(S#{confirm := none})
+    end;
+start_release(_,_,S) -> buttons(S#{confirm := none}).
+
+release_status(Data,S) ->
+    case maps:get(<<"release">>,Data,undefined) of
+        #{<<"main">>:=Head,<<"result">>:=Result}=Receipt ->
+            Status = case Result of
+                <<"released">> ->
+                    case maps:get(<<"last_attempt_result">>,Receipt,null) of
+                        <<"failed">> -> "verified tag exists; latest regression failed";
+                        <<"cancelled">> -> "verified tag exists; latest regression cancelled";
+                        _ -> "verified release"
+                    end;
+                <<"unreleased">> -> "not released";
+                <<"failed">> -> "regression failed";
+                <<"cancelled">> -> "release cancelled";
+                <<"running_or_interrupted">> -> "regression running or interrupted";
+                <<"tag_pending">> -> "regression passed; tag missing";
+                <<"tag_missing">> -> "verified tag missing";
+                _ -> "tag has no matching release receipt"
+            end,
+            Text = iolist_to_binary(["Main ",short(Head)," - ",Status]),
+            Tip = iolist_to_binary([Text,"\n",maps:get(<<"tag">>,Receipt,<<>>),"\n",
+                                    maps:get(<<"log">>,Receipt,<<>>)]),
+            set(wb_release_status,[{label,Text},{tooltip,Tip}]),
+            S#{release_status := Receipt};
+        _ -> S#{release_status := undefined}
+    end.
 
 action(Action, Confirmed, #{target := Repo, item := #{<<"repository">> := Repo, <<"id">> := Id} = Item,
                             selected := Id} = S) when is_binary(Repo) ->
@@ -575,7 +639,7 @@ action(_, _, S) -> S.
 
 confirmation(<<"merge">>, #{<<"title">> := Title, <<"candidate">> := Candidate, <<"main_head">> := Main}) ->
     {"Confirm merge", ["Merge “", line(Title), "” (",short(Candidate),") into local main at ",short(Main),
-                       "? ERM will run EUnit first. Nothing will be pushed."]};
+                       "? ERM will run affected-app EUnit. Full regression is deferred to Release. Nothing will be pushed."]};
 confirmation(<<"report">>, #{<<"state">> := <<"queued">>}) ->
     {"Start follow-up", "Supersede the queue entry and open its candidate in a new Codex chat? The accepted branch stays intact."};
 confirmation(<<"report">>, Item) ->
@@ -659,6 +723,7 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit using the configured verification strategy…";
         <<"merge">> -> "Merge running in background. Browse items or draft your next request.";
+        <<"release">> -> "Running clean full regression on pinned main in the background…";
         <<"report">> -> "Preparing an editable report from the local log…";
         <<"abort">> -> "Stopping this verification attempt…";
         retry_eligible -> "Checking stale candidates against updated main…";
@@ -783,7 +848,7 @@ render(Kind, #{<<"items">> := Items} = Data, S) when is_list(Items) ->
     message([count(Items, "work item", "work items"), "   ·   ",
              count(Findings, "finding", "findings"), "   ·   ",
              count(Patches, "inbox patch", "inbox patches"), Limit]),
-    S1 = rows(lists:sublist(Items, 100), S),
+    S1 = rows(lists:sublist(Items, 100), release_status(Data,S)),
     case {Kind, Items} of
         {find, []} -> set(wb_hint, {label, "Try another description or create a worktree for this request."});
         {_, []} -> set(wb_hint, {label, "Describe a task, check its scope and choose New ChatGPT session to start."});
@@ -840,7 +905,8 @@ action_result(Action, {refresh, Result, Data}, S) ->
 success(<<"abort">>) -> "Verification aborted. The candidate is available for review or retry.";
 success(<<"accept">>) -> "Accepted on the work branch. Queue for merge when ready.";
 success(<<"queue">>) -> "Queued. Check the target and confirm the merge separately.";
-success(<<"merge">>) -> "Merged into local main. Nothing was pushed.";
+success(<<"merge">>) -> "Merged into local main. Full regression pending Release. Nothing was pushed.";
+success(<<"release">>) -> "Full regression passed. Local verified release tag and receipt recorded.";
 success(<<"verify">>) -> "EUnit passed. Review the candidate before accepting.";
 success(<<"retry">>) -> "Verification requested. Check the worker status for progress.";
 success(<<"prepare">>) -> "Candidate prepared. Review the diff and run EUnit.";
@@ -1015,7 +1081,7 @@ line(_) -> <<>>.
 
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
-                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker, wb_retry_eligible,
+                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker, wb_retry_eligible, wb_release,
                                   wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy, wb_pool_timeout,
                                   wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
@@ -1065,6 +1131,10 @@ build(Repo) ->
         {tooltip,"Queue stale unaccepted candidates against current main without rewriting branches"}]),
     button(Actions, wb_watch, "Pause updates", [
         {tooltip, "Pause new scans in this window. A running check can finish."}]),
+    ReleaseRow = row(Root),
+    label(ReleaseRow, wb_release_status, "Refresh a trusted checkout to view release status.", "wb_note"),
+    button(ReleaseRow, wb_release, "Release", [{class,"wb_primary"},{enable,false},
+        {tooltip,"Run clean full umbrella regression; create a local verified tag and receipt only"}]),
     PoolBox = widget(frame, wb_pool, Root, [{orient, vertical},{spacing, 4},{show, false}]),
     Pool = row(PoolBox),
     widget(label, undefined, Pool, [{label, "Verifiers"}]),

@@ -280,10 +280,44 @@ test summary blocks the application check.
 
 The first line of the private log and the `eunit_scope` field in JSON identify
 the selected application or `umbrella`. A passing application check allows
-review and acceptance on the work branch. To run the whole umbrella before
-acceptance, use `erm work verify ITEM --full`. An EUnit merge always runs
-the whole suite on the clean combined commit. Both checks use the configured
-failure policy.
+review and acceptance on the work branch. The default EUnit merge rebuilds
+and tests the same stored application on the exact **combined** commit, using
+validated dependency cache but never candidate project BEAMs or test results.
+Integration uses fail-fast EUnit; `--profile compile` remains an explicit
+compile-only merge option. The full umbrella is reserved for **Release**.
+The legacy `verify --full` command now directs operators to Release.
+
+### Release main
+
+Release is a repository action, independent of the selected work item.
+Press **Release**, inspect the pinned main commit, then **Confirm release**.
+The monitored background worker runs clean offline umbrella EUnit with
+collect-all failure handling and a positive passing-test summary. No
+project or dependency build cache is reused. Cancel at a safe point with
+**Abort operation**. Automatic verifiers must finish before the release
+can acquire their exclusive verifier gate.
+
+When regression passes, ERM rechecks the exact clean main checkout, records
+a private receipt and creates a non-overwriting lightweight Git tag
+`erm-verified-<full-main-oid>`. It never pushes, deploys, packages, or
+publishes an NFT. Failure, cancellation, stale main, or an unavailable
+sandbox creates no new release tag. Previously verified tags remain intact.
+A new main commit is shown as not released until its own regression passes.
+The private receipt includes the commit, scope, clean policy, attempt ID and
+local log; a manually created tag alone is not evidence.
+
+CLI equivalent from a clean main checkout:
+
+```sh
+erm work release "$(git rev-parse refs/heads/main)"
+erm work release-status --json
+```
+
+Keep external Git operations out of the checkout during release. ERM
+serialises its own writers and uses a Git ref transaction that verifies main
+and atomically creates the tag. A crash
+between the passing receipt and tag leaves an untagged/pending release,
+while a matching passing receipt and tag are recoverable as verified.
 
 ### Run selected EUnit modules
 
@@ -415,9 +449,12 @@ available actions and any blocker. Hover over a button for details.
    candidate. Choose **Accept** to advance only its work branch. Choose
    **Queue for merge** to make it available for manual integration.
 5. Choose **Merge into main**. Check the task, candidate ID and main ID,
-   then choose **Confirm merge**. ERM tests the combined commit with EUnit,
-   checks both clean checkouts again and fast-forwards local main. Nothing
-   is pushed. **Cancel** dismisses the confirmation without changing branches.
+   then choose **Confirm merge**. ERM tests the affected application on the
+   combined commit, checks both clean checkouts again and fast-forwards local
+   main. Nothing is pushed. **Cancel** dismisses the confirmation without
+   changing branches.
+6. When ready, choose **Release** and confirm the exact main commit to run
+   clean full regression and record the local verified tag and receipt.
 
 Combined-commit checks run in a monitored background process, never on the
 GTK Workbench process. The progress strip identifies the work item, actual
@@ -640,7 +677,8 @@ dependencies. Project BEAMs, Rebar graphs, native objects, links and test
 results are excluded. The writer skips checkouts with native directories,
 Makefiles, config scripts, selected build hooks or changed source trees.
 Rebar still runs the requested build and tests. It may recompile inputs.
-Final integration always uses the source snapshot alone.
+Merge uses the validated dependency cache and a fresh project snapshot.
+Release always uses the source snapshot alone.
 
 The local user owns the trust boundary. Private packs live beside `sources`
 in the selected generation under `$XDG_STATE_HOME/erm/rebar-inputs`

@@ -105,11 +105,13 @@ help() ->
       "  deps --warm [--profile eunit|compile] [--fetch]\n"
       "    Compile prepared dependencies offline for one profile (default eunit).\n"
       "    Add --fetch to refresh trusted main sources before compiling.\n"
-      "  verify [ITEM] [--profile check|compile|eunit] [--full | --module MOD[,MOD...]]\n"
-      "    EUnit tests the work item's app. --full and EUnit merges test the umbrella.\n"
+      "  verify [ITEM] [--profile check|compile|eunit] [--module MOD[,MOD...]]\n"
+      "    EUnit verifies the affected app, including at merge. Full regression moved to release.\n"
       "    --module runs scoped EUnit only. It leaves acceptance and integration unchanged.\n"
       "  accept [ITEM] | queue [ITEM]\n"
       "  merge [ITEM] [--profile compile|eunit] | recover [ITEM] | retire [ITEM]\n"
+      "  release COMMIT    Clean full regression of pinned main, then local verified tag\n"
+      "  release-status    Show current main's release receipt\n"
       "  learning | learned [ITEM] [--receipt REF] | deployed [ITEM] --receipt REF\n"
       "  security | claim FINDING\n"
       "ITEM is an exact request, title, branch or ID. Builds default to offline EUnit.">>.
@@ -156,6 +158,8 @@ spec(Cmd) ->
         <<"abort">> -> {required,[],[]};
         <<"verify">> -> {optional,["--profile","--module","--full"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
+        <<"release">> -> {required,[],[]};
+        <<"release-status">> -> {none,[],[]};
         _ ->
             Groups = [{none,<<"status repos next doctor inbox learning security retry-eligible">>},
                       {required,<<"forget find claim">>},
@@ -185,9 +189,8 @@ parse_command(Cmd,Rest) ->
                     ((lists:member(Cmd,[<<"verify">>,<<"watch">>,<<"worker">>])) andalso Profile =:= <<"check">>),"Invalid verification profile"),
             require(not maps:is_key(<<"--module">>,Opts) orelse Profile =:= <<"eunit">>,
                     "--module requires the eunit profile"),
-            require(not maps:is_key(<<"--full">>,Opts) orelse
-                    (Profile =:= <<"eunit">> andalso not maps:is_key(<<"--module">>,Opts)),
-                    "--full requires EUnit without --module"),
+            require(not maps:is_key(<<"--full">>,Opts),
+                    "Full regression moved to: erm work release COMMIT"),
             {Cmd,Arg,Opts}
     end.
 
@@ -290,6 +293,8 @@ dispatch(Cmd,Arg,Opts) ->
                     end,
                     erm_work_build_cache:warm(Repo,maps:get(<<"--profile">>,Opts,<<"eunit">>))
             end;
+        <<"release">> -> erm_work_release:run(WithStore,Arg);
+        <<"release-status">> -> WithStore(fun erm_work_release:status/1);
         <<"verify">> when is_map_key(<<"--module">>,Opts) ->
             erm_work_flow:verify_modules(WithStore,Arg,maps:get(<<"--module">>,Opts));
         C when C =:= <<"verify">>; C =:= <<"merge">> ->
@@ -364,7 +369,8 @@ execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
             Shown = case C of <<"find">> -> erm_work_info:rank(Arg,Items,Data); _ -> Items end,
             #{<<"items">>=>erm_work_info:enrich_all(S,Shown),<<"findings">>=>erm_work_store:findings(S),
               <<"inbox">>=>erm_work_store:inbox(S),<<"verification">>=>erm_work_auto:queue(S),
-              <<"ecai">>=>erm_work_info:summary(Data,Main)};
+              <<"ecai">>=>erm_work_info:summary(Data,Main),
+              <<"release">>=>erm_work_release:status(S)};
         <<"next">> ->
             Active = [I || I=#{<<"state">>:=State} <- Items, not lists:member(State,
                       [<<"retired">>,<<"completed">>,<<"abandoned">>,<<"superseded">>])],

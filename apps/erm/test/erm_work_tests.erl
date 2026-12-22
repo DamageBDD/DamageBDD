@@ -225,9 +225,7 @@ failed_verification(C) ->
     ?assertNotEqual(nomatch,binary:match(Scoped,<<"profile eunit  scope apps/damage">>)),
     denied(["verify", ?TASK, "--full"]),
     #{<<"state">> := <<"review">>, <<"profile">> := null,
-      <<"eunit_scope">> := <<"umbrella">>, <<"detail">> := FullLog} = only_item(),
-    {ok,Full} = file:read_file(FullLog),
-    ?assertNotEqual(nomatch,binary:match(Full,<<"profile eunit  scope umbrella">>)),
+      <<"eunit_scope">> := <<"apps/damage">>, <<"detail">> := Log} = only_item(),
     denied(["accept", ?TASK]).
 
 queued(C) ->
@@ -264,7 +262,7 @@ offline_merge_failure(#{repo := Repo, base := Base} = C) ->
     {ok, #{<<"log_text">> := Text}} =
         erm_work:perform(Repo, <<"log">>, Failed#{<<"detail">> := ?EXAMPLE}),
     ?assertNotEqual(nomatch, binary:match(Text, Attempt)),
-    ?assertNotEqual(nomatch, binary:match(Text, <<"profile eunit  scope umbrella">>)),
+    ?assertNotEqual(nomatch, binary:match(Text, <<"profile eunit  scope apps/damage">>)),
     ?assertMatch({error, _}, erm_work:perform(Repo, <<"merge">>, Failed)),
     #{<<"state">> := <<"queued">>, <<"detail">> := SecondLog, <<"id">> := Parent,
       <<"candidate">> := Candidate, <<"path">> := Path} = Latest = only_item(),

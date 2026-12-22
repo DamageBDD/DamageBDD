@@ -3,7 +3,7 @@
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
          checked/3, private_dir/2, safe_path/2, merge_status/2,
-         archive/3, validate_delta/4, prepare/5, merge_candidate/5]).
+         archive/3, validate_delta/4, prepare/5, merge_candidate/5, release_tag/2]).
 
 -import(erm_work_os, [require/2, realpath/1]).
 
@@ -57,6 +57,41 @@ oid(Repo, Ref) ->
     case run(Repo, ["rev-parse", "--verify", "--end-of-options", iolist_to_binary([Ref, "^{commit}"])]) of
         {0, Out} -> string:trim(Out);
         _ -> <<>>
+    end.
+
+%% Publish a new release tag only while main is still the tested commit.
+%% Git verifies and locks main and creates the tag inside one ref transaction.
+%% The explicit commit acknowledgement proves publication before closing the
+%% port; never interpret a partial success or overwrite an existing tag.
+release_tag(Repo, Head) ->
+    require(full_oid(Head), "Expected a full release commit ID"),
+    Tag = <<"refs/tags/erm-verified-",Head/binary>>,
+    Transaction = ["start\noption no-deref\nverify refs/heads/main ",Head,
+        "\noption no-deref\ncreate ",Tag," ",Head,"\nprepare\ncommit\n"],
+    Port = open_port({spawn_executable,?GIT},
+        [binary,exit_status,use_stdio,stderr_to_stdout,hide,{cd,Repo},
+         {env,git_env([])},{args,?FIXED ++ ["update-ref","--stdin"]}]),
+    try
+        true = port_command(Port,Transaction),
+        release_ack(Port,<<>>,erlang:monotonic_time(millisecond)+120000)
+    after
+        try port_close(Port) catch error:badarg -> ok end
+    end.
+
+release_ack(Port, Acc, Deadline) ->
+    Timeout = max(0,Deadline-erlang:monotonic_time(millisecond)),
+    receive
+        {Port,{data,Data}} ->
+            Out = <<Acc/binary,Data/binary>>,
+            require(byte_size(Out) =< 16384,"Release tag transaction output limit"),
+            case Out of
+                <<"start: ok\nprepare: ok\ncommit: ok\n">> -> ok;
+                _ -> release_ack(Port,Out,Deadline)
+            end;
+        {Port,{exit_status,_}} ->
+            require(false,"Release tag transaction failed: main moved or the tag already exists")
+    after Timeout ->
+        require(false,"Release tag outcome unknown; refresh release status before retrying")
     end.
 
 %% The store pins refs/heads/main, even when opened from a linked worktree.
