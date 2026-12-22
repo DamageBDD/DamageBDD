@@ -111,9 +111,18 @@ application_rebar_test_() ->
             Test("ecai/test","independent_tests","ok"),
             Test("erm/src","other_fixture","error(unrelated_failure)"),
             Run = fun(Args) ->
-                erm_work_os:run(Rebar,Args,#{cwd=>Root,timeout=>18000,max=>1 bsl 20,
+                %% The fixture rewrites a test between invocations. Rebar may
+                %% otherwise reuse a same-second BEAM or the outer build dir.
+                %% Use a separate build root for every nested invocation,
+                %% without depending on filesystem timestamp granularity.
+                Build = join(Root, <<"rebar-fixture-", (erm_work_os:key())/binary>>),
+                ?assertNot(filelib:is_dir(Build)),
+                Result = erm_work_os:run(Rebar,Args,#{cwd=>Root,timeout=>18000,max=>1 bsl 20,
                     env=>[{"HOME",Root},{"REBAR_OFFLINE","1"},{"ERL_FLAGS","+S 2:2"},
-                          {"ERL_AFLAGS",false},{"ERL_ZFLAGS",false},{"EUNIT",false}]})
+                          {"REBAR_BASE_DIR",Build},
+                          {"ERL_AFLAGS",false},{"ERL_ZFLAGS",false},{"EUNIT",false}]}),
+                ?assert(filelib:is_dir(Build)),
+                Result
             end,
             Args = erm_work_verify:application_args(binary_to_list(Root),"ecai"),
             {0,Passed} = Run(Args),
