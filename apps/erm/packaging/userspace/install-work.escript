@@ -150,7 +150,7 @@ build(Tmp,Name,Source) ->
     end.
 
 names() ->
-    ["erm_work_local","erm_work","erm_work_deps","erm_work_build_cache","erm_work_flow","erm_work_git",
+    ["erm_work_local","erm_work","erm_work_deps","erm_work_build_cache","erm_work_flow","erm_work_release","erm_work_git",
      "erm_work_inbox","erm_work_info","erm_work_legacy","erm_work_os","erm_work_store",
      "erm_work_trust","erm_work_verify","erm_work_eunit_guard","erm_work_pool","erm_work_semantic","erm_work_watch","erm_work_auto",
      "erm_work_worker","erm_work_service","erm_work_poller","erm_work_control","erm_work_sup",

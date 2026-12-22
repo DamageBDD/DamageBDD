@@ -19,12 +19,14 @@
 -define(REPORTER_DIR, "/erm-verifier-reporter").
 -define(CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt").
 
-%% Final integration always builds from the source-only snapshot.
+%% Candidate/merge checks use only validated dependency cache; project builds
+%% always start from the pinned source snapshot. Release bypasses the cache.
 run(Repo, Commit, Profile, LogPath) ->
     run(Repo, Commit, Profile, LogPath, [], reuse).
 
 %% Only a work item's stored application can narrow a candidate or preview.
-%% Integration uses run_clean/4 and explicit module diagnostics use run_modules/4.
+%% Integration also uses the stored application; release alone uses run_clean/4.
+%% Explicit module diagnostics use run_modules/4.
 run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"apps/", App/binary>>) ->
     valid_app(App),
     run(Repo, Commit, <<"eunit">>, LogPath, [<<"application">>, App], reuse);
@@ -336,7 +338,7 @@ ca_mount([Path | Rest]) ->
 
 %% Linux accounts CPU across all threads of each process. A clean rebar3
 %% invocation compiles every dependency and runs the whole suite in one VM.
-%% Only the trusted final integration path may select the larger budget.
+%% Only the trusted clean release path may select the larger budget.
 cpu_budget(clean, <<"eunit">>, []) -> clean_eunit;
 cpu_budget(_, _, _) -> standard.
 
@@ -464,7 +466,7 @@ main(["build", Profile, Commit, Mode | Filter])
     end,
     ok = file:write_file("/build/.git/HEAD", [Commit, "\n"]),
     prepare_locate(Profile, Filter),
-    Tail = case Filter of [] -> undefined; _ -> <<>> end,
+    Tail = case Profile of "eunit" -> <<>>; _ -> undefined end,
     Env=guard_env(Profile,Mode,os:getenv("ERL_FLAGS","+S 4:4")),
     case run_child("/usr/bin/rebar3", Args, Tail, Env) of
         0 -> halt(0);
@@ -699,7 +701,7 @@ forward(Port, Tail) ->
             case eunit_passed(Tail) of
                 true -> 0;
                 false ->
-                    io:put_chars("\nScoped EUnit found no passing test summary. Check module names and output.\n"),
+                    io:put_chars("\nEUnit found no passing test summary. Check test selection and output.\n"),
                     1
             end;
         {Port, {exit_status, Status}} -> Status

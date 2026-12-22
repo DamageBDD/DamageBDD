@@ -371,17 +371,13 @@ verify_modules(WithStore,Selector,Csv,Run) ->
 
 %% Manual and automatic verification share the persisted failure policy and
 %% strategy. A manual candidate-first check keeps its historical single-target
-%% semantics; final integration always builds the clean combined commit.
+%% semantics; final integration tests the affected app on the exact combined commit.
 manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
         I=#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope,
-            <<"id">>:=Id,<<"path">>:=Path,<<"branch">>:=Branch},Profile,Opts) ->
+            <<"id">>:=Id,<<"path">>:=Path,<<"branch">>:=Branch},Profile) ->
     Policy=erm_work_pool:settings(Home),
     Strategy=maps:get(verification_strategy,Policy), Mode=maps:get(verification_mode,Policy),
-    TestScope=case {Profile,maps:get(<<"--full">>,Opts,false)} of
-        {<<"eunit">>,true} -> <<"umbrella">>;
-        {<<"eunit">>,false} -> Scope;
-        _ -> null
-    end,
+    TestScope=case Profile of <<"eunit">> -> Scope; _ -> null end,
     Evidence=#{<<"eunit_scope">>=>TestScope,<<"verification_strategy">>=>Strategy,<<"verification_mode">>=>Mode,
                <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,<<"auto_log">>=>null},
     erm_work_pool:with_verification_mode(Mode,fun() ->
@@ -409,8 +405,9 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
     end).
 
 verify(S,I,Commit,Profile) ->
-    Scope = case Profile of <<"eunit">> -> <<"umbrella">>; _ -> null end,
-    verify(S,I,Commit,Profile,#{<<"eunit_scope">>=>Scope}).
+    Scope = case Profile of <<"eunit">> -> maps:get(<<"scope">>,I); _ -> null end,
+    verify(S,I,Commit,Profile,#{<<"eunit_scope">>=>Scope,
+        <<"verification_strategy">>=><<"merge_first">>,<<"verification_mode">>=><<"fail_fast">>}).
 verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,Profile,Evidence) ->
     Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
     Fields=case maps:get(<<"preview">>,Evidence,null) of
@@ -422,10 +419,8 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
                           Fields#{<<"state">>=><<"verifying">>,<<"profile">>=>null,<<"auto_error">>=>null}),
     try
         erm_work_os:checkpoint(),
-        PassedCheck = case maps:get(<<"integration">>,I,null) of
-            Commit -> erm_work_verify:run_clean(Repo,Commit,Profile,Log);
-            _ -> erm_work_verify:run_candidate(Repo,Commit,Profile,Log,maps:get(<<"eunit_scope">>,Evidence))
-        end,
+        PassedCheck = erm_work_verify:run_candidate(Repo,Commit,Profile,Log,
+                          maps:get(<<"eunit_scope">>,Evidence)),
         erm_work_os:checkpoint(),
         require(PassedCheck,"Verification failed"),
         case maps:get(<<"preview_main">>,Evidence,null) of
@@ -509,7 +504,8 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
     erm_work_store:ref(S,I,<<"integration">>,Commit),
     {S1,I1} = change(S,I,<<"merge_candidate">>,#{<<"onto">>=>Main,<<"integration">>=>Commit}),
     erm_work_os:progress({merge, testing, Commit}),
-    {S2,Verified,Log} = verify(S1,I1,Commit,Profile),
+    {S2,Verified,Log} = erm_work_pool:with_verification_mode(<<"fail_fast">>,
+        fun() -> verify(S1,I1,Commit,Profile) end),
     erm_work_os:progress({merge, rechecking, Commit}),
     clean(Repo,Path,Branch,Candidate),
     {_,Done} = advance(S2,Verified,true),
@@ -648,7 +644,7 @@ action(Cmd,S,I,Opts,Data) ->
                   end,
                   <<"verification_order">>=>length(maps:get(events,S))+1}));
         <<"verify">> ->
-            {_,Passed,Log} = manual_verify(S,I,Profile,Opts),
+            {_,Passed,Log} = manual_verify(S,I,Profile),
             Passed#{<<"log">>=>Log};
         <<"accept">> ->
             require(maps:get(<<"profile">>,I) =/= null, "Verification is missing"),

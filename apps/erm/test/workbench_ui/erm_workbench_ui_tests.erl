@@ -362,7 +362,7 @@ merge(Pid, Repo, Id, Base, Widgets) ->
         true = register(wb_slow_verifier, self()),
         try
             Click(Button),
-            Policy = case Button of wb_verify -> reuse; wb_confirm -> clean end,
+            Policy = reuse,
             Commit = receive {verifying, Sha, Policy} -> Sha after 5000 -> error(verifier_not_started) end,
             ?assertEqual(true, Read(wb_abort, enable)),
             case Button of
@@ -374,7 +374,7 @@ merge(Pid, Repo, Id, Base, Widgets) ->
                     %% The real ledger lock is held by this slow integration.
                     %% GTK selection, copying and drafting still respond.
                     [ ?assert(Read(N, enable)) || N <- [wb_rows, wb_query, wb_refresh, wb_find] ],
-                    [ ?assertNot(Read(N, enable)) || N <- [wb_merge, wb_confirm, wb_new, wb_pool_apply, wb_retry_eligible] ],
+                    [ ?assertNot(Read(N, enable)) || N <- [wb_merge, wb_confirm, wb_new, wb_pool_apply, wb_retry_eligible, wb_release] ],
                     ?assertEqual(ok, gen_server:call(Pid, show, 1000)),
                     ?assertEqual(erm_work_git:oid(Repo, <<Commit/binary, "^1">>), Head()),
                     Job = maps:get(job, State()),
@@ -444,7 +444,7 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     true = register(wb_slow_verifier, self()),
     try
         Click(wb_confirm),
-        Checked = receive {verifying, Sha, clean} -> Sha after 5000 -> error(verifier_not_started) end,
+        Checked = receive {verifying, Sha, reuse} -> Sha after 5000 -> error(verifier_not_started) end,
         wait(fun() -> maps:get(phase, maps:get(merge_progress, State())) =:= testing end),
         ?assertEqual(NewMain, Head()),
         %% The UI remains responsive even when display updates are paused.
@@ -472,6 +472,35 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     ?assertEqual(Landed, Head()),
     ?assertEqual(false, Read(wb_confirm, show)),
     ?assertEqual(<<"My next feature">>, Read(wb_query, text)),
+    %% Merge never creates a release tag. Only an explicitly confirmed
+    %% repository-level release executes the clean umbrella verifier.
+    ReleaseRef = <<"refs/tags/erm-verified-",Landed/binary>>,
+    ?assertEqual(<<>>, erm_work_git:oid(Repo,ReleaseRef)),
+    ?assert(Read(wb_release, enable)),
+    Click(wb_release),
+    wait(fun() -> Read(wb_confirm, show) end),
+    ?assertEqual(<<"Confirm release">>, Read(wb_confirm,label)),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm, show) end),
+    ?assertEqual(<<>>, erm_work_git:oid(Repo,ReleaseRef)),
+    Click(wb_release),
+    wait(fun() -> Read(wb_confirm, show) end),
+    true = register(wb_slow_verifier,self()),
+    try
+        Click(wb_confirm),
+        receive {verifying,Landed,clean} -> ok after 5000 -> error(release_not_started) end,
+        ?assertEqual(<<>>,erm_work_git:oid(Repo,ReleaseRef)),
+        ?assertNot(Read(wb_release,enable)),
+        ?assertEqual(ok,gen_server:call(Pid,show,1000)),
+        {ReleasePid,_,_} = maps:get(job,State()),
+        ReleasePid ! wb_verifier_continue,
+        wait(fun() -> maps:get(job,State()) =:= idle andalso
+            binary:match(Read(wb_release_status,label),<<"verified release">>) =/= nomatch end)
+    after unregister(wb_slow_verifier) end,
+    ?assertEqual(Landed,erm_work_git:oid(Repo,ReleaseRef)),
+    ?assertEqual(Landed,Head()),
+    {ok, #{<<"result">>:=<<"released">>,<<"main">>:=Landed,<<"eunit_scope">>:=<<"umbrella">>}} =
+        erm_work:request(["--repo",Repo,"release-status"]),
     {ok, #{<<"events">> := Events}} = erm_work:request(["--repo", Repo, "history", Id]),
     Logs = [maps:get(<<"log">>, json:decode(D)) ||
             #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events],
