@@ -2,7 +2,9 @@
 -include_lib("eunit/include/eunit.hrl").
 
 catalog_test_() ->
-    {foreach, fun setup/0, fun cleanup/1, [fun registry/0, fun phone/0, fun xdg/0]}.
+    {foreach, fun setup/0, fun cleanup/1, [fun registry/0, fun phone/0, fun xdg/0,
+                                         fun({Root, _}) -> ?_test(progression(Root)) end,
+                                         fun shortcuts/0]}.
 
 setup() ->
     Root = filename:join(os:getenv("TMPDIR", "/tmp"),
@@ -20,6 +22,44 @@ cleanup({Root, Old}) ->
         ({K, V}) -> os:putenv(K, V)
     end, Old),
     ok = file:del_dir_r(Root).
+
+progression(Root) ->
+    S = erm_launcher_settings,
+    Dir = filename:join(Root, "config"),
+    ?assertEqual({auto, 0}, S:progress(Dir)),
+    ?assertEqual(#{view => icons, search => bottom}, S:load(Dir, desktop)),
+    ?assertEqual(simple, S:stage({auto, 4})),
+    ?assertEqual(guided, S:stage(S:advance({auto, 4}))),
+    ?assertEqual(guided, S:stage({auto, 19})),
+    ?assertEqual(expert, S:stage(S:advance({auto, 19}))),
+    ?assertEqual({auto, 20}, S:advance({auto, 20})),
+    Fixed = S:cycle({auto, 20}),
+    ?assertEqual({simple, 20}, S:advance(Fixed)),
+    ok = S:save_progress(Dir, Fixed),
+    ok = S:save(Dir, #{view => list, search => top}),
+    ?assertEqual(Fixed, S:progress(Dir)),
+    ?assertEqual({auto, 20}, S:cycle(S:cycle(S:cycle(Fixed)))),
+    ?assertEqual({launcher, list}, erm_launcher:layout(undefined, S:load(Dir, launcher))),
+    Path = filename:join(Dir, "phone-home.json"),
+    ok = file:write_file(Path, json:encode(#{mode => auto, opens => -1})),
+    ?assertEqual({auto, 0}, S:progress(Dir)).
+
+shortcuts() ->
+    [Chat | _] = erm_launcher_catalog:items(desktop, [{phone_chat, "Chat", fun() -> ok end}]),
+    Match = fun(Stage, Query, App) ->
+        erm_launcher:matches(Stage, Query, <<"chat">>, App)
+    end,
+    ?assert(Match(simple, <<"cha">>, Chat)),
+    ?assertNot(Match(simple, <<"/c">>, Chat)),
+    ?assert(Match(guided, <<"/">>, Chat)),
+    ?assert(Match(expert, <<"/c">>, Chat)),
+    ?assertNot(Match(expert, <<"/u">>, Chat)),
+    ?assertNot(Match(expert, <<"/c">>, Chat#{shortcut := false})),
+    Simple = erm_launcher:appearance(Chat, {simple, icons}),
+    Expert = erm_launcher:appearance(Chat, {expert, icons}),
+    ?assertEqual(<<"Chat">>, proplists:get_value(label, Simple)),
+    ?assertEqual(<<"/c  Chat">>, proplists:get_value(label, Expert)),
+    ?assert(proplists:get_value(min_height, Expert) < proplists:get_value(min_height, Simple)).
 
 registry() ->
     true = os:unsetenv("ERM_LAYOUT_PROFILE"),
