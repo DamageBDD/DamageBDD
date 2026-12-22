@@ -101,6 +101,26 @@ and saved thread remain available. Send a follow-up or choose **Revise**
 explicitly. ERM checks the account again on each send. Signing in or
 reopening the window never sends a message.
 
+## Recover a changed workspace
+
+If ERM reports **Codex workspace identity changed**, signing in again will
+not help. The private scratch directory no longer matches its recorded
+filesystem identity. In the Workbench Codex chat, select **Recover workspace**
+and then **Confirm recovery**. Cancel before confirming to leave it untouched.
+
+Recovery runs locally, under the export's session and staging locks. ERM
+rebuilds from the pinned export or current Codex candidate, quarantines the
+old directory as `quarantine-<id>` beside the active snapshot and validates
+the new identity. Unsubmitted scratch edits are not reapplied. The work item,
+Git candidate, verification evidence, local conversation journal and remote
+thread ID are retained. No account change, new thread, prompt replay or
+automatic submission is performed. The next explicitly sent prompt resumes
+the same thread; describe any quarantined edits you still need.
+
+Recovery is refused while a turn is running, for a healthy workspace, or
+for an unsafe path, invalid marker, revoked trust or superseded export.
+Do not delete or rewrite the identity marker to bypass the check.
+
 ## Read source when the shell fails
 
 New chats register two read-only tools through the experimental Codex App

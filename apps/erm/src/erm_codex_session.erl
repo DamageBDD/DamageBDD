@@ -3,7 +3,7 @@
 -module(erm_codex_session).
 -behaviour(gen_server).
 -export([open/3,start_link/1,send/2,send/3,steer/3,interrupt/1,detach/1,cli/3]).
--export([check_report/2,interrupt/2,refresh/1]).
+-export([check_report/2,interrupt/2,refresh/1,recover/3]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,format_status/1]).
 -import(erm_work_os,[require/2]).
 -define(TIMEOUT, 30000).
@@ -16,11 +16,17 @@
 -define(MAX_TURN_MS, 60*60*1000).
 
 open(Repo,Selector,Subscriber) when is_pid(Subscriber) ->
+    connect_session(Repo,Selector,Subscriber,attach).
+
+recover(Repo,Selector,Subscriber) when is_pid(Subscriber) ->
+    connect_session(Repo,Selector,Subscriber,recover_workspace).
+
+connect_session(Repo,Selector,Subscriber,Action) ->
     try
         B = erm_codex_store:bind(Repo,Selector),
         case erm_codex_sup:session(B) of
             {ok,Pid} ->
-                case call(Pid,{attach,Subscriber}) of ok -> {ok,Pid}; Error -> Error end;
+                case call(Pid,{Action,Subscriber}) of ok -> {ok,Pid}; Error -> Error end;
             Error -> Error
         end
     catch
@@ -64,6 +70,36 @@ handle_call({attach,Who},_,S) ->
         throw:{work_error,Why} -> attach_failure(reason(Why),S);
         _:_ -> attach_failure(<<"Cannot read the isolated snapshot or session journal.">>,S)
     end;
+handle_call({recover_workspace,Who},_,S=#{busy:=false,lease:=undefined,binding:=B}) ->
+    try
+        Lease = erm_codex_store:lease(B),
+        try
+            %% Read the existing journal first; do not replace or repair it.
+            D = erm_codex_store:load(B),
+            ok = erm_work_codex:recover(B),
+            C = erm_work_codex:open(maps:get(repo,B),maps:get(id,B)),
+            require(maps:get(token,C)=:=maps:get(token,B),"The export changed during recovery"),
+            {reply,ok,attach(Who,S#{ctx=>C,doc=>D,lease:=Lease})}
+        catch K:R:Stack ->
+            erm_codex_store:release(Lease), erlang:raise(K,R,Stack)
+        end
+    catch
+        throw:{work_error,Why} -> attach_failure(reason(Why),S);
+        _:_ -> attach_failure(<<"Cannot recover this workspace safely.">>,S)
+    end;
+handle_call({recover_workspace,Who},_,S=#{busy:=false,port:=undefined,ctx:=C,doc:=D}) ->
+    try
+        %% This process already holds the lease. Do not touch active turns,
+        %% history, thread binding or the accepted candidate.
+        D = erm_codex_store:load(C),
+        ok = erm_work_codex:recover(C),
+        {reply,ok,attach(Who,S)}
+    catch
+        throw:{work_error,Why} -> {reply,{error,reason(Why)},S};
+        _:_ -> {reply,{error,<<"Cannot recover this workspace safely.">>},S}
+    end;
+handle_call({recover_workspace,_},_,S) ->
+    {reply,{error,<<"Stop the active Codex turn before recovering this workspace.">>},S};
 handle_call({check_report,Row},_,S=#{busy:=false,ctx:=C}) ->
     try
         Item = erm_codex_store:item(C),
