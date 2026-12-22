@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ECAI Robotics Lab
+Comment=Offline educational robotics simulator
+Exec=erm robotics
+TryExec=erm
+Icon=applications-science
+Terminal=false
+Categories=Education;Science;
+Keywords=ECAI;ERM;Apitor;Robotics;Gherkin;Simulator;
