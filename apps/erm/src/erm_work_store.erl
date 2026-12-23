@@ -95,7 +95,7 @@ reserve(S,Intent,Scope,Security,Parent) ->
 
 reserve(S=#{repo:=Repo,main:=Base}, Intent, Scope, Security, Parent, Request) ->
     Id = erm_work_os:key(),
-    <<"apps/",App/binary>> = Scope,
+    [<<"apps/",App/binary>>|_] = erm_work_git:scope_paths(Scope),
     Dir = filename:join(erm_work_os:state(),<<"erm/worktrees">>),
     erm_work_os:mkdir(Dir),
     Root = erm_work_os:realpath(Dir),

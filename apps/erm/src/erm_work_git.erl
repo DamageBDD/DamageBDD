@@ -2,8 +2,8 @@
 -module(erm_work_git).
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
-         checked/3, private_dir/2, safe_path/2, merge_status/2,
-         archive/3, validate_delta/4, prepare/5, merge_candidate/5, release_tag/2]).
+         checked/3, private_dir/2, safe_path/2, scope_paths/1, merge_status/2,
+         archive/3, validate_delta/4, validate_delta/5, prepare/5, merge_candidate/5, release_tag/2]).
 
 -import(erm_work_os, [require/2, realpath/1]).
 
@@ -26,6 +26,7 @@ run(Repo, Args, Extra) ->
     %% Diagnostics cannot be concatenated with the bytes of a tracked file.
     Stderr = case Args of
         [Blob | _] when Blob =:= <<"cat-file">>; Blob =:= "cat-file" -> inherit;
+        ["merge-file"|_] -> inherit;
         _ -> merge
     end,
     erm_work_os:run(?GIT, ?FIXED ++ Args,
@@ -226,7 +227,18 @@ read_blob(_, Left, Bytes, Acc, _) ->
 
 %% Check the actual paths reported by the Git object database, including
 %% both ends of a rename. Never trust the patch's human-readable headers.
+scope_paths(Scope) ->
+    Parts = binary:split(Scope, <<",">>, [global]),
+    require(length(Parts) =< 8 andalso length(lists:usort(Parts)) =:= length(Parts)
+        andalso lists:all(fun(P) -> re:run(P, <<"^apps/[a-z][a-z0-9_]{0,127}\\z">>,
+            [{capture,none}]) =:= match end, Parts),
+        "Use up to eight distinct comma-separated apps/NAME scopes"),
+    Parts.
+
 safe_path(Path, Scope) ->
+    lists:any(fun(Root) -> safe_path_one(Path,Root) end, scope_paths(Scope)).
+
+safe_path_one(Path, Scope) ->
     Size = byte_size(Scope),
     case Path of
         <<Scope:Size/binary, "/", _/binary>> ->
@@ -262,7 +274,7 @@ private_dir(Parent, Fun) ->
 %% Write committed blobs only. A private, same-filesystem staging directory
 %% allows publication without overwriting any existing export or symlink.
 archive(Repo, Dest, #{<<"base">> := Base, <<"scope">> := Scope} = Manifest) ->
-    Listing = raw(Repo, ["ls-tree", "-rz", "--full-tree", Base, "--", Scope]),
+    Listing = raw(Repo, ["ls-tree", "-rz", "--full-tree", Base, "--"] ++ scope_paths(Scope)),
     require(Listing =/= <<>>, "No tracked source in that scope"),
     private_dir(filename:dirname(Dest), fun(Tmp) ->
         File = filename:join(Tmp, <<"export.tar.gz">>),

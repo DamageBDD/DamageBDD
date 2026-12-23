@@ -3,7 +3,7 @@
 -module(erm_work_inbox).
 -include_lib("kernel/include/file.hrl").
 -export([import_patch/3, associate/3, dismiss/3, prepare/2, downloads/3, summarizer/2, summarize/3]).
--export([codex/5, from_codex/2, codex_bound/2]).
+-export([codex/5, from_codex/2, codex_bound/2, replacement/3]).
 -import(erm_work_os, [require/2, digest/1]).
 
 -define(MAX_PATCH, 16 bsl 20).
@@ -140,6 +140,22 @@ prepare(S = #{inbox := Rows}, Item = #{<<"id">> := Id, <<"token">> := Token, <<"
             erm_work_store:change(S1, Item, <<"failed">>, #{<<"state">> => <<"repair">>}),
             throw(Error)
     end.
+
+%% Explicit operator replacement only. Stage against the original manifest
+%% without changing the ledger until the new session journal is durable.
+replacement(S=#{inbox:=Rows},I=#{<<"token">>:=Token},Path) ->
+    Name = filename:basename(Path),
+    Data = read_patch(Path),
+    require(headers(Data) =:= none andalso erm_work_watch:filename_token(Name) =:= none,
+            "Use a plain replacement diff without export headers or token filename"),
+    Hash = digest(Data),
+    require(not lists:any(fun(R) -> maps:get(<<"digest">>,R) =:= Hash end,Rows),
+            "Replacement already in inbox. Check work history."),
+    {Commit,_} = candidate(S,I#{<<"patch">>=>Hash},Data),
+    Row = #{<<"name">>=>erm_work_info:display(Name,100),<<"token">>=>Token,<<"digest">>=>Hash,
+            <<"data">>=>Data,<<"received">>=>erlang:system_time(second),<<"dismissed">>=>null,
+            <<"source">>=><<"repair">>},
+    {S#{inbox:=[Row|Rows]},maps:remove(<<"codex_handoff">>,I#{<<"candidate">>=>Commit,<<"patch">>=>Hash})}.
 
 candidate(S,Item,Data) ->
     candidate(S,Item,Data,undefined).
@@ -284,17 +300,25 @@ enqueue(S=#{inbox:=Rows},I,Row=#{<<"token">>:=Token,<<"digest">>:=H},Candidate,C
 
 %% The source flag is set by the local staging code only. Neither a reply
 %% filename nor any header can authorize replacing an existing candidate.
-from_codex(#{inbox:=Rows},#{<<"token">>:=Token,<<"patch">>:=Digest}) ->
+%% Guidance is also rendered for older and partially populated ledger rows.
+%% Missing identity is never evidence of a Codex submission.
+from_codex(#{inbox:=Rows},#{<<"token">>:=Token,<<"patch">>:=Digest})
+  when is_list(Rows), is_binary(Token), Token =/= <<>>, is_binary(Digest), Digest =/= <<>> ->
     lists:any(fun
         (#{<<"source">>:=<<"codex">>,<<"token">>:=T,<<"digest">>:=H}) ->
             Token =:= T andalso Digest =:= H;
         (_) -> false
-    end,Rows).
+    end,Rows);
+from_codex(_,_) -> false.
 
 codex_bound(#{inbox:=Rows},#{<<"token">>:=T,<<"codex_token">>:=T,<<"patch">>:=H,<<"candidate">>:=C,
         <<"codex_handoff">>:=#{<<"token">>:=T,<<"original_token">>:=Old,<<"patch">>:=H,<<"candidate">>:=C}})
-  when is_binary(T), is_binary(Old), T =/= Old, is_binary(C), is_binary(H) ->
-    lists:any(fun(R) -> maps:get(<<"token">>,R) =:= Old andalso maps:get(<<"digest">>,R) =:= H end,Rows);
+  when is_list(Rows), is_binary(T), T =/= <<>>, is_binary(Old), Old =/= <<>>, T =/= Old,
+       is_binary(C), C =/= <<>>, is_binary(H), H =/= <<>> ->
+    lists:any(fun
+        (#{<<"token">>:=Token,<<"digest">>:=Digest}) -> Token =:= Old andalso Digest =:= H;
+        (_) -> false
+    end,Rows);
 codex_bound(S,I) -> from_codex(S,I).
 
 codex(S=#{inbox:=Rows},I=#{<<"token">>:=Token,<<"base">>:=Base,<<"state">>:=State,

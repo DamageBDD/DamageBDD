@@ -8,6 +8,7 @@
 
 automation_test_() ->
     [{Label,{timeout,30,fun() -> fixture(Test) end}} || {Label,Test} <- [
+        {"scope expansion preserves journal and supersedes old export",fun expand_scope/1},
         {"parallel sessions with the same title and base", fun parallel/1},
         {"concurrent identical request IDs return one durable session",fun keyed_sessions/1},
         {"interrupted reservation recovers without a duplicate",fun keyed_recover/1},
@@ -145,6 +146,24 @@ session(Repo,Title) ->
     ?assertEqual(<<"before\n">>,maps:get("apps/erm/example",M)),
     ?assertNot(maps:is_key("apps/damage/example",M)),
     Item.
+
+expand_scope(Repo) ->
+    A = session(Repo,<<"scope migration">>),
+    Id = id(A),
+    Binding = erm_codex_store:bind(Repo,Id),
+    D = erm_codex_store:load(Binding),
+    Saved = erm_codex_store:save(Binding,D#{thread:=<<"existing-thread">>,
+        account:=<<"account">>,history:=[#{<<"text">>=><<"earlier turn">>}]}),
+    ?assertMatch({error,_},request(Repo,["scope",Id,"--scope","apps/damage"])),
+    New = run(Repo,["scope",Id,"--scope","apps/erm,apps/damage"]),
+    ?assertEqual(Id,id(New)),
+    ?assertEqual(<<"apps/erm,apps/damage">>,maps:get(<<"scope">>,New)),
+    Next = erm_codex_store:bind(Repo,Id),
+    ?assertNotEqual(maps:get(token,Binding),maps:get(token,Next)),
+    ?assertEqual(Saved#{token:=maps:get(token,Next)},erm_codex_store:load(Next)),
+    ?assertEqual(Saved,erm_codex_store:load(Binding)),
+    {ok,Rows} = erl_tar:extract(maps:get(<<"archive">>,New),[memory,compressed]),
+    ?assertEqual(<<"before\n">>,maps:get("apps/damage/example",maps:from_list(Rows))).
 
 id(#{<<"id">> := Id}) -> Id.
 name(#{<<"token">> := T}) -> <<"erm-",T/binary,".patch">>.
@@ -1038,6 +1057,13 @@ merge_first_conflict(Repo) ->
     ?assertMatch(#{<<"state">>:=<<"review">>,<<"profile">>:=null,<<"auto_error">>:=<<"Cannot merge",_/binary>>},
         targets(Repo,A,<<"eunit">>,fun(_,C,_,_)->put(merge_first_calls,[C]),true end)),
     ?assertEqual([],erase(merge_first_calls)),
+    Failed = item(Repo,A),
+    Log = maps:get(<<"auto_log">>,Failed),
+    {ok,Diagnostic} = file:read_file(Log),
+    ?assertNotEqual(nomatch,binary:match(Diagnostic,<<"Diagnostic only">>)),
+    ?assertNotEqual(nomatch,binary:match(Diagnostic,<<"Cannot merge">>)),
+    Context = erm_work_info:conflict_context(#{repo=>Repo},Failed),
+    ?assertNotEqual(nomatch,binary:match(Context,<<"incompatible main">>)),
     abort(Repo,B),
     ?assertMatch({error,_},request(Repo,["verify",id(B),"--profile","check"])),
     ?assertMatch(#{<<"state">>:=<<"review">>,<<"profile">>:=null,<<"auto_error">>:=<<"Cannot merge",_/binary>>},item(Repo,B)),

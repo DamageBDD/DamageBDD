@@ -1,6 +1,6 @@
 %% Native Workbench entry point shared by the release CLI and GTK worker.
 -module(erm_work).
--export([main/0, main/1, request/1, perform/3]).
+-export([main/0, main/1, request/1, perform/3, perform_scope/3]).
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
 
@@ -66,6 +66,12 @@ perform(Repo, Action, #{<<"id">> := Id} = Row) ->
         {ok,dispatch(Cmd,Id,Opts)}
     end).
 
+perform_scope(Repo,Row=#{<<"id">>:=Id},Scope) ->
+    attempt(fun() ->
+        {ok,dispatch(<<"scope">>,Id,#{<<"--repo">>=>Repo,<<"--scope">>=>Scope,
+            selection=>{<<"scope">>,Row}})}
+    end).
+
 attempt(Fun) ->
     try Fun()
     catch
@@ -86,6 +92,7 @@ help() ->
       "  status | doctor | next | find QUERY | hint [ITEM] | history [ITEM] | path [ITEM]\n"
       "  new REQUEST [--app NAME | --scope apps/NAME] [--security REF] [--export]\n"
       "  session REQUEST [--app NAME | --scope apps/NAME] [--request-id KEY]   Create/resume a ChatGPT snapshot\n"
+      "  scope ITEM --scope apps/NAME,apps/OTHER   Expand an inactive snapshot, retaining Codex history\n"
       "  codex ITEM [--message TEXT] [--revise] [--diagnostics]   Send a turn to Codex\n"
       "  codex ITEM --history    Read recorded messages without contacting Codex\n"
       "  scan    Match downloaded patches to work items and queue verification\n"
@@ -101,6 +108,7 @@ help() ->
       "  resume ITEM [--patch FILE]    Finish preparation and queue an unattempted candidate\n"
       "  abort ITEM      Stop queued or running automatic verification for this item\n"
       "  repair [ITEM] [--onto-main]\n"
+      "  repair ITEM --patch FILE --expect-candidate SHA   Replace in review, preserving Codex history\n"
       "  deps [--fetch]    Stage trusted main dependencies. Only --fetch can download.\n"
       "  deps --warm [--profile eunit|compile] [--fetch]\n"
       "    Compile prepared dependencies offline for one profile (default eunit).\n"
@@ -138,6 +146,7 @@ parse([Cmd|Rest]) -> parse_command(Cmd,Rest).
 spec(Cmd) ->
     case Cmd of
         <<"new">> -> {required,["--app","--scope","--security","--export","--request-id"],[]};
+        <<"scope">> -> {required,[],["--scope"]};
         <<"session">> -> {required,["--app","--scope","--security","--request-id"],[]};
         <<"codex">> -> {required,["--message","--revise","--diagnostics","--history"],[]};
         <<"scan">> -> {none,[],[]};
@@ -148,7 +157,7 @@ spec(Cmd) ->
         <<"dismiss">> -> {required,[],["--reason"]};
         <<"abandon">> -> {optional,[],["--reason"]};
         <<"rename">> -> {optional,[],["--title"]};
-        <<"repair">> -> {optional,["--onto-main"],[]};
+        <<"repair">> -> {optional,["--onto-main","--patch","--expect-candidate"],[]};
         <<"deps">> -> {none,["--fetch","--warm","--profile"],[]};
         <<"learned">> -> {optional,["--receipt"],[]};
         <<"deployed">> -> {optional,[],["--receipt"]};
@@ -191,6 +200,14 @@ parse_command(Cmd,Rest) ->
                     "--module requires the eunit profile"),
             require(not maps:is_key(<<"--full">>,Opts),
                     "Full regression moved to: erm work release COMMIT"),
+            case Cmd =:= <<"repair">> andalso (maps:is_key(<<"--patch">>,Opts) orelse
+                                              maps:is_key(<<"--expect-candidate">>,Opts)) of
+                true -> require(Arg =/= null andalso maps:is_key(<<"--patch">>,Opts) andalso
+                                maps:is_key(<<"--expect-candidate">>,Opts) andalso
+                                not maps:is_key(<<"--onto-main">>,Opts),
+                                "Use repair ITEM --patch FILE --expect-candidate SHA");
+                false -> ok
+            end,
             {Cmd,Arg,Opts}
     end.
 
@@ -297,7 +314,7 @@ dispatch(Cmd,Arg,Opts) ->
         <<"release-status">> -> WithStore(fun erm_work_release:status/1);
         <<"verify">> when is_map_key(<<"--module">>,Opts) ->
             erm_work_flow:verify_modules(WithStore,Arg,maps:get(<<"--module">>,Opts));
-        C when C =:= <<"verify">>; C =:= <<"merge">> ->
+        C when C =:= <<"verify">>; C =:= <<"merge">>; C =:= <<"scope">> ->
             erm_work_auto:with_verifier(WithStore,Execute);
         _ -> Execute()
     end.
@@ -308,7 +325,7 @@ pool_integer(Value) ->
 
 %% Read a bounded tail of the current ledger's private verifier log.
 %% Never take the path from a widget or a diagnostic.
-verification_log(#{home := Home}, #{<<"detail">> := Path}) ->
+verification_log(#{home := Home}, #{<<"detail">> := Path}=Item) ->
     require(filename:dirname(Path) =:= Home andalso
             re:run(filename:basename(Path), <<"^[a-f0-9]{32}\\.log(?:\\.preview\\.log)?\\z">>,
                    [{capture,none}]) =:= match, "No local verification log"),
@@ -326,7 +343,10 @@ verification_log(#{home := Home}, #{<<"detail">> := Path}) ->
                     {ok,B} -> #{<<"log_text">> => <<Prefix/binary,B/binary>>}
                 end
             after file:close(F) end;
-        _ -> require(false,"Verification log missing or not private")
+        {error,enoent} ->
+            #{<<"log_text">> => iolist_to_binary(["Verifier output was not created or is missing.\n",
+                erm_work_info:failure_summary(Item)])};
+        _ -> require(false,"Verification log not private or inaccessible")
     end.
 
 %% Re-read both the ledger item and the Git target while holding the
@@ -334,7 +354,7 @@ verification_log(#{home := Home}, #{<<"detail">> := Path}) ->
 execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
     Item = erm_work_store:resolve(S,Id),
     Fresh = erm_work_info:enrich(S,Item),
-    Identity = [<<"repository">>, <<"id">>, <<"token">>, <<"codex_token">>, <<"base">>, <<"patch">>, <<"candidate">>,
+    Identity = [<<"repository">>, <<"id">>, <<"token">>, <<"codex_token">>, <<"scope">>, <<"base">>, <<"patch">>, <<"candidate">>,
                 <<"verification_order">>],
     %% A queued attempt can have been picked up since the last refresh.
     %% Never apply an old click to a subsequent retry or a reclaimed job.
@@ -357,9 +377,15 @@ execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
                     catch throw:{work_error,_} -> <<"Private verification log unavailable.">> end;
                 _ -> maps:get(<<"auto_error">>,Fresh,<<"Verification failed.">>)
             end,
+            Context = erm_work_info:conflict_context(S,Fresh),
             Text = erm_work_info:report(Fresh,Raw),
+            %% The context is already bounded and redacted by conflict_context.
+            Report = case byte_size(Text)+byte_size(Context) =< 10240 of
+                true -> <<Text/binary,Context/binary>>;
+                false -> Text
+            end,
             erm_work_os:checkpoint(),
-            #{<<"report_text">>=>Text,<<"item">>=>erm_work_flow:report_target(S,Item,Fresh)};
+            #{<<"report_text">>=>Report,<<"item">>=>erm_work_flow:report_target(S,Item,Fresh)};
         _ -> erm_work_flow:action(Cmd,S,Item,Opts,Data)
     end;
 execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
@@ -403,6 +429,9 @@ execute(Cmd,Arg,Opts,S=#{items:=Items,main:=Main},Data) ->
         <<"import">> ->
             Base = maps:get(<<"--repo">>,Opts,cwd()),
             erm_work_inbox:import_patch(S,filename:absname(Arg,Base),maps:get(<<"--to">>,Opts,null));
+        <<"repair">> when is_map_key(<<"--patch">>,Opts) ->
+            Path = filename:absname(maps:get(<<"--patch">>,Opts),maps:get(<<"--repo">>,Opts,cwd())),
+            erm_work_flow:action(Cmd,S,erm_work_store:resolve(S,Arg),Opts#{<<"--patch">>:=Path},Data);
         <<"associate">> -> erm_work_inbox:associate(S,Arg,maps:get(<<"--to">>,Opts));
         _ -> erm_work_flow:action(Cmd,S,erm_work_store:resolve(S,Arg),Opts,Data)
     end.

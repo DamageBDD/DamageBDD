@@ -8,7 +8,8 @@
 resolve(Repo, Dir, Path, #{<<"1">> := {Mode, Base}, <<"2">> := {Mode, Main},
                           <<"3">> := {Mode, Incoming}} = Stages)
   when map_size(Stages) =:= 3, (Mode =:= <<"100644">> orelse Mode =:= <<"100755">>) ->
-    require(filename:extension(Path) =:= <<".erl">>,
+    Ext = filename:extension(Path),
+    require(lists:member(Ext,[<<".erl">>,<<".md">>,<<".txt">>]),
             ["Cannot merge concurrent non-Erlang changes to ",Path]),
     Tmp = filename:join(Dir, erm_work_os:key()),
     ok = file:make_dir(Tmp),
@@ -21,7 +22,10 @@ resolve(Repo, Dir, Path, #{<<"1">> := {Mode, Base}, <<"2">> := {Mode, Main},
             require(byte_size(Data) =:= Size, "Git blob size changed"),
             ok = file:write_file(filename:join(Tmp,Name), Data, [exclusive])
         end, Sources),
-        run(Tmp, Path),
+        case Ext of
+            <<".erl">> -> run(Tmp, Path);
+            _ -> merge_text(Tmp,Path)
+        end,
         Result = filename:join(Tmp,"result"),
         require(filelib:is_regular(Result) andalso filelib:file_size(Result) =< ?MAX,
                 ["Cannot merge invalid or oversized result for ",Path]),
@@ -29,6 +33,18 @@ resolve(Repo, Dir, Path, #{<<"1">> := {Mode, Base}, <<"2">> := {Mode, Main},
     after file:del_dir_r(Tmp) end;
 resolve(_, _, Path, _) ->
     require(false, ["Cannot merge addition, deletion, rename or mode conflict on ",Path]).
+
+%% Only plain UTF-8 documentation; never invoke repository merge drivers.
+merge_text(Tmp,Path) ->
+    lists:foreach(fun(N) ->
+        {ok,B} = file:read_file(filename:join(Tmp,N)),
+        require(binary:match(B,<<0>>) =:= nomatch andalso
+                is_binary(unicode:characters_to_binary(B)),
+                ["Cannot merge non-text changes to ",Path])
+    end,["base","current","incoming"]),
+    {Code,Out} = erm_work_git:run(Tmp,["merge-file","-p","--","current","base","incoming"]),
+    require(Code =:= 0, ["Cannot merge overlapping text changes to ",Path]),
+    ok = file:write_file(filename:join(Tmp,"result"),Out,[exclusive]).
 
 run(Tmp, Path) ->
     lists:foreach(fun(Module) -> beam(Tmp, Module) end,

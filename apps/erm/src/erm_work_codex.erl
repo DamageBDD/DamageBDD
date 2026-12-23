@@ -324,7 +324,7 @@ source(#{repo:=Repo,scope:=Scope,base:=Base},#{<<"files">>:=Allowed},Candidate) 
     Files.
 
 listing(Repo,Commit,Scope) ->
-    Raw = erm_work_git:raw(Repo,["ls-tree","-rz","--full-tree",Commit,"--",Scope]),
+    Raw = erm_work_git:raw(Repo,["ls-tree","-rz","--full-tree",Commit,"--"] ++ erm_work_git:scope_paths(Scope)),
     maps:from_list([begin
         [Meta,N] = binary:split(Row,<<"\t">>),
         [Mode,_,Oid] = binary:split(Meta,<<" ">>,[global]),

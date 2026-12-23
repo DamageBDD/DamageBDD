@@ -29,9 +29,9 @@ create(S=#{repo:=Repo,main:=Base},Text,Scope,Data,Security,Parent,Request) ->
     end.
 
 validated_intent(Repo,Base,Text,Scope) ->
-    require(re:run(Scope, <<"^apps/[a-z][a-z0-9_]*\\z">>, [{capture,none}]) =:= match,
-            "Use a single apps/NAME scope"),
-    require(git(Repo,["ls-tree","-d",Base,"--",Scope]) =/= <<>>,["Missing on main ",Scope]),
+    lists:foreach(fun(P) ->
+        require(git(Repo,["ls-tree","-d",Base,"--",P]) =/= <<>>,["Missing at pinned base ",P])
+    end,erm_work_git:scope_paths(Scope)),
     Intent = erm_work_info:display(Text,1200),
     require(Intent =/= <<>>, "Describe the work first"),
     Intent.
@@ -284,7 +284,11 @@ report_target(S=#{main:=Main},I=#{<<"state">>:=<<"queued">>,<<"base">>:=Base,<<"
     {Bound,New} = handoff(Next#{main:=Main},Child,I,
         #{<<"title">>=>erm_work_info:display(<<"Follow-up: ",(maps:get(<<"title">>,I))/binary>>,80),
           <<"report_profile">>=>maps:get(<<"report_profile">>,I,null),
-          <<"auto_error">>=><<"Merge verification failed">>,<<"auto_log">>=>maps:get(<<"detail">>,Fresh)}),
+          <<"auto_error">>=>case maps:get(<<"auto_error">>,Fresh,null) of
+              V when is_binary(V) -> V;
+              _ -> <<"Merge verification failed">>
+          end,<<"preview_main">>=>maps:get(<<"preview_main">>,Fresh,null),
+          <<"auto_log">>=>maps:get(<<"detail">>,Fresh)}),
     Linked = event(Bound,Id,<<"replaced_by">>,#{<<"replacement">>=>maps:get(<<"id">>,New)}),
     {Done,_} = change(Linked,I,<<"superseded">>,#{<<"state">>=><<"superseded">>}),
     erm_work_info:enrich(Done,New);
@@ -300,6 +304,10 @@ report_target(S,#{<<"state">>:=<<"review">>}=I,Fresh) ->
 %% Keep the original inbox record intact. A new token isolates the chat
 %% from any earlier window that happened to open the browser export.
 handoff(S,Target,Source,Extra) ->
+    {Updated,Fields} = stage_handoff(S,Target,Source,Extra),
+    change(Updated,Target,<<"codex_handoff">>,Fields).
+
+stage_handoff(S,Target,Source,Extra) ->
     #{<<"token">>:=Old,<<"candidate">>:=Candidate,<<"patch">>:=Patch} = Source,
     Original = case maps:get(<<"codex_handoff">>,Source,null) of
         #{<<"original_token">>:=T} -> T;
@@ -322,8 +330,67 @@ handoff(S,Target,Source,Extra) ->
     end,
     Binding = #{<<"token">>=>Token,<<"original_token">>=>Original,
                 <<"patch">>=>Patch,<<"candidate">>=>Candidate},
-    change(Updated,Target,<<"codex_handoff">>,Extra#{<<"state">>=><<"review">>,<<"token">>=>Token,
-        <<"codex_token">>=>Token,<<"codex_handoff">>=>Binding,<<"candidate">>=>Candidate,<<"patch">>=>Patch}).
+    {Updated,Extra#{<<"state">>=><<"review">>,<<"token">>=>Token,
+        <<"codex_token">>=>Token,<<"codex_handoff">>=>Binding,<<"candidate">>=>Candidate,<<"patch">>=>Patch}}.
+
+%% Keep the original snapshot, candidate ref and journal. Publish the new
+%% inbox row and explicit handoff together under the ledger and chat locks.
+repair_patch(S=#{repo:=Repo,home:=Home},I,Path,Expected) ->
+    #{<<"id">>:=Id,<<"token">>:=Old,<<"base">>:=Base,<<"scope">>:=Scope} = I,
+    require(is_binary(Expected) andalso maps:get(<<"candidate">>,I,null) =:= Expected andalso
+            maps:get(<<"integration">>,I,null) =:= null andalso
+            maps:get(<<"auto_job">>,I,null) =:= null andalso
+            erm_work_git:merge_status(S,I) =:= unmerged,
+            "Candidate changed or already integrated. Inspect work history."),
+    Binding = #{repo=>Repo,home=>Home,id=>Id,token=>Old,base=>Base,scope=>Scope},
+    erm_codex_store:migrate(Binding,fun(SaveHistory) ->
+        {Staged,Source} = erm_work_inbox:replacement(S,I,filename:absname(Path,Repo)),
+        {Updated,Fields} = stage_handoff(Staged,I,Source,reset()),
+        ok = SaveHistory(maps:get(<<"token">>,Fields)),
+        Prior = maps:with([<<"token">>,<<"patch">>,<<"candidate">>,<<"auto_log">>,<<"preview_log">>],I),
+        Audited = event(Updated,Id,<<"repair_patch">>,#{<<"previous">>=>Prior}),
+        %% Older Workbench clients also use "prepared" as a boundary when
+        %% looking for a previous verification failure.
+        {Next,New} = change(Audited,I,<<"prepared">>,Fields),
+        erm_work_info:enrich(Next,New)
+    end).
+
+%% Expansion only: preserve the exact proposal and its pinned base, rather
+%% than rebasing it or silently authorizing previously excluded files.
+expand_scope(S=#{repo:=Repo,home:=Home}, I, Scope) ->
+    #{<<"scope">>:=Old,<<"base">>:=Base,<<"token">>:=OldToken,
+      <<"id">>:=Id,<<"candidate">>:=Candidate,<<"state">>:=State} = I,
+    OldRoots = erm_work_git:scope_paths(Old),
+    Roots = erm_work_git:scope_paths(Scope),
+    require(OldRoots -- Roots =:= [] andalso Roots -- OldRoots =/= [],
+            "Scope expansion must retain every existing application and add at least one"),
+    _ = validated_intent(Repo,Base,maps:get(<<"intent">>,I),Scope),
+    require(is_binary(OldToken),"Create a snapshot first"),
+    require(State =:= <<"exported">> orelse erm_work_inbox:codex_bound(S,I),
+            "Open a Codex candidate using Report to Codex before expanding its scope"),
+    Binding = #{repo=>Repo,home=>Home,id=>Id,token=>OldToken,base=>Base,scope=>Old},
+    erm_codex_store:migrate(Binding,fun(SaveHistory) ->
+        {Updated,_,Token,Dest,_,_} = snapshot(S,I#{<<"scope">>:=Scope},false),
+        [#{<<"manifest">>:=Bytes}|_] = maps:get(exports,Updated),
+        Manifest = json:decode(Bytes),
+        Fields = case Candidate of
+            null -> (reset())#{<<"state">>=><<"exported">>};
+            _ ->
+                Patch = maps:get(<<"patch">>,I),
+                _ = erm_work_git:validate_delta(Repo,Base,Candidate,Scope,maps:get(<<"files">>,Manifest)),
+                Original = case maps:get(<<"codex_handoff">>,I,null) of
+                    #{<<"original_token">>:=T} -> T;
+                    _ -> OldToken
+                end,
+                (reset())#{<<"state">>=><<"review">>,<<"candidate">>=>Candidate,<<"patch">>=>Patch,
+                    <<"codex_token">>=>Token,<<"codex_handoff">>=>#{<<"token">>=>Token,
+                        <<"original_token">>=>Original,<<"patch">>=>Patch,<<"candidate">>=>Candidate}}
+        end,
+        ok = SaveHistory(Token),
+        {Next,New} = change(Updated,I,<<"scope_expanded">>,Fields#{<<"scope">>=>Scope,
+            <<"token">>=>Token}),
+        erm_work_info:enrich(Next,New#{<<"archive">>=>Dest})
+    end).
 
 reviewable() -> [<<"review">>,<<"checked">>,<<"verified">>].
 
@@ -392,7 +459,10 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
                         try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
                                 <<"ECAI verification preview for ",Id/binary>>)
                         catch throw:{work_error,Why}=Error ->
+                            Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
+                            erm_work_info:ensure_failure_log(Log,iolist_to_binary(Why)),
                             change(S,I,<<"merge_preview_failed">>,Evidence#{<<"state">>=><<"review">>,
+                                <<"auto_log">>=>Log,<<"preview_log">>=>Log,
                                 <<"profile">>=>null,<<"report_profile">>=>Profile,
                                 <<"preview_main">>=>Main,<<"auto_error">>=>erm_work_info:display(Why,1200)}),
                             throw(Error)
@@ -439,8 +509,13 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
             throw(Cancelled);
         Class:Reason:Stack ->
             Failed = case Before of <<"queued">> -> <<"queued">>; _ -> <<"review">> end,
+            Failure = case Reason of
+                {work_error,Detail} -> erm_work_info:display(Detail,1200);
+                _ -> <<"Verifier stopped before completing. Check the local diagnostic log.">>
+            end,
+            erm_work_info:ensure_failure_log(Log,Failure),
             change(S1,Pending,<<"verify_failed">>,#{<<"state">>=>Failed,<<"profile">>=>null,
-                <<"report_profile">>=>Profile}),
+                <<"auto_log">>=>Log,<<"auto_error">>=>Failure,<<"report_profile">>=>Profile}),
             case Reason of
                 {work_error,Msg} -> require(false,[Msg," (log ",Log,")"]);
                 _ -> erlang:raise(Class,Reason,Stack)
@@ -482,7 +557,7 @@ advance(S=#{repo:=Repo},I,Main) ->
 advanced(S,I,true) -> erm_work_store:finish(S,I);
 advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
 
-integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
+integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile) ->
     require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
     #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
       <<"scope">>:=Scope,<<"title">>:=Title} = I,
@@ -497,7 +572,12 @@ integrate(S=#{repo:=Repo,main:=Main},I,Profile) ->
         %% the reason against this exact pair without advancing either ref.
         Block = #{<<"main">>=>Main, <<"candidate">>=>Candidate,
                   <<"reason">>=>erm_work_info:display(Why, 300)},
-        erm_work_store:save(event(S,Id,<<"merge_blocked">>,Block)),
+        ConflictLog = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
+        Reason = erm_work_info:display(Why,1200),
+        erm_work_info:ensure_failure_log(ConflictLog,Reason),
+        {Next,Updated} = change(S,I,<<"merge_diagnostic">>,#{<<"auto_error">>=>Reason,<<"auto_log">>=>ConflictLog,
+            <<"preview_log">>=>ConflictLog,<<"preview_main">>=>Main,<<"report_profile">>=>Profile}),
+        erm_work_store:save(event(Next,maps:get(<<"id">>,Updated),<<"merge_blocked">>,Block)),
         throw(Error)
     end,
     erm_work_os:checkpoint(),
@@ -574,8 +654,10 @@ action(Cmd,S,I,Opts,Data) ->
     Follow = maps:get(<<"--onto-main">>,Opts,false),
     States = case Cmd of
         <<"abandon">> -> Open;
+        <<"scope">> -> [<<"exported">>|Reviewable];
         <<"export">> -> [<<"active">>,<<"exported">>];
         <<"checkpoint">> -> Early;
+        <<"repair">> when is_map_key(<<"--patch">>,Opts) -> [<<"review">>];
         <<"repair">> when Follow -> Open;
         <<"repair">> -> Early;
         <<"prepare">> -> [<<"received">>,<<"repair">>];
@@ -596,6 +678,7 @@ action(Cmd,S,I,Opts,Data) ->
     Repo = maps:get(repo,S),
     Profile = maps:get(<<"--profile">>,Opts,<<"eunit">>),
     case Cmd of
+        <<"scope">> -> expand_scope(S,I,maps:get(<<"--scope">>,Opts));
         <<"hint">> -> erm_work_info:enrich(S,I);
         <<"history">> -> #{<<"events">>=>[E || E=#{<<"item">>:=K} <- maps:get(events,S), K =:= Id]};
         <<"path">> -> #{<<"path">>=>Path};
@@ -607,6 +690,8 @@ action(Cmd,S,I,Opts,Data) ->
             S1 = event(S,Id,<<"reason">>,#{<<"text">>=>maps:get(<<"--reason">>,Opts)}),
             element(2,change(S1,I,<<"abandoned">>,#{<<"state">>=><<"abandoned">>}));
         <<"checkpoint">> -> element(2,checkpoint(S,I));
+        <<"repair">> when is_map_key(<<"--patch">>,Opts) ->
+            repair_patch(S,I,maps:get(<<"--patch">>,Opts),maps:get(<<"--expect-candidate">>,Opts));
         <<"repair">> when Follow ->
             {Next,Child} = create(S,<<"Follow-up for ",(maps:get(<<"intent">>,I))/binary>>,
                                   maps:get(<<"scope">>,I),Data,maps:get(<<"security">>,I),Id),

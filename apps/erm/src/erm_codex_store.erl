@@ -2,18 +2,21 @@
 %% work on unrelated exports concurrently. No credentials or raw RPC frames.
 -module(erm_codex_store).
 -include_lib("kernel/include/file.hrl").
--export([bind/2,item/1,lease/1,release/1,load/1,save/2,append/2,summary/1]).
+-export([bind/2,item/1,lease/1,release/1,load/1,save/2,append/2,summary/1,migrate/2]).
 -import(erm_work_os,[require/2]).
 -define(MAX, 8 bsl 20).
+
+require_token(Token) ->
+    require(is_binary(Token) andalso
+            re:run(Token,<<"^[0-9a-f]{32}\\z">>,[{capture,none}])=:=match,
+            "Create a session or export this item first").
 
 bind(Repo,Selector) ->
     erm_work_store:with(erm_work_trust:validate(Repo),true,fun(S) ->
         I = erm_work_store:resolve(S,Selector),
         Id = maps:get(<<"id">>,I),
         Token = maps:get(<<"token">>,I,null),
-        require(is_binary(Token) andalso
-            re:run(Token,<<"^[0-9a-f]{32}\\z">>,[{capture,none}])=:=match,
-            "Create a session or export this item first"),
+        require_token(Token),
         #{repo=>Repo,home=>maps:get(home,S),id=>Id,token=>Token,
           scope=>maps:get(<<"scope">>,I),base=>maps:get(<<"base">>,I)}
     end).
@@ -72,7 +75,8 @@ load(#{id:=Id,token:=T,base:=Base}=B) ->
                 #{version:=1,id:=Id,token:=T,base:=Base,thread:=Thread,history:=Hist,
                   active:=Active}=D = binary_to_term(Bytes,[safe]),
                 true = (Thread=:=null orelse is_binary(Thread)) andalso
-                    is_list(Hist) andalso is_boolean(Active),
+                    is_list(Hist) andalso is_boolean(Active) andalso
+                    is_boolean(maps:get(source_tools,D,false)),
                 D
             catch _:_ -> throw({work_error,<<"Invalid Codex history. Inspect it before retrying.">>}) end;
         _ -> throw({work_error,<<"Unsafe or oversized Codex history file">>})
@@ -83,6 +87,27 @@ save(B,D) ->
     require(byte_size(Bin)=< ?MAX,"Codex history too large"),
     ok = erm_work_os:atomic_write(path(B),[<<"ERMC",1>>,crypto:hash(sha256,Bin),Bin]),
     D.
+
+%% The old journal and workspace remain intact. Hold its session lease
+%% until the replacement ledger binding is committed.
+migrate(B=#{token:=OldToken},Publish) ->
+    require_token(OldToken),
+    case erm_work_os:try_lock(<<(path(B))/binary,".lock">>,fun() ->
+        D = load(B),
+        require(not maps:get(active,D),"Resolve the interrupted Codex turn before changing the export"),
+        %% Acquire before building the archive. A busy session must not
+        %% leave an unroutable replacement snapshot on disk.
+        Publish(fun(NewToken) ->
+            require_token(NewToken),
+            Next = B#{token:=NewToken},
+            require(file:read_link_info(path(Next)) =:= {error,enoent},"Replacement journal already exists"),
+            _ = save(Next,D#{token:=NewToken}),
+            ok
+        end)
+    end) of
+        {ok,Result} -> Result;
+        busy -> require(false,"Close the Codex chat before changing the export. Its history will be retained")
+    end.
 
 append(#{history:=Rows}=D,E) ->
     %% Only final messages and state transitions are persisted. Keep recent

@@ -475,14 +475,19 @@ verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log"
 verify_preview(Repo,Main,#{<<"candidate">>:=Candidate,<<"scope">>:=Scope,
         <<"id">>:=Id,<<"auto_profile">>:=Profile}=Job, Log, Run) ->
     erm_work_os:checkpoint(),
-    Preview = erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
-                <<"ECAI verification preview for ",Id/binary>>),
-    erm_work_os:checkpoint(),
-    erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
-    try
-        require(Run(Repo,Preview,Profile,Log),"Merged preview failed"),
-        {passed,Preview,Log}
-    catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Log}
+    try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
+                <<"ECAI verification preview for ",Id/binary>>) of
+        Preview ->
+            erm_work_os:checkpoint(),
+            erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
+            try
+                require(Run(Repo,Preview,Profile,Log),"Merged preview failed"),
+                {passed,Preview,Log}
+            catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Log}
+            end
+    catch throw:{work_error,MergeWhy} ->
+        erm_work_info:ensure_failure_log(Log,iolist_to_binary(MergeWhy)),
+        {preview_failed,MergeWhy,null,Log}
     end.
 
 finish(S,#{<<"id">>:=Id}=Job,Main,Result) ->
@@ -528,6 +533,17 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
         <<"eunit_scope">>=>maps:get(<<"eunit_scope">>,I,null),
         <<"verification_strategy">>=>maps:get(<<"verification_strategy">>,I,null),
         <<"verification_mode">>=>maps:get(<<"verification_mode">>,I,null)},
+    %% A merge-first conflict can precede creation of the verifier log.
+    %% Persist a diagnostic-only log without replacing any verifier output.
+    case maps:get(<<"auto_error">>,Evidence,null) of
+        Why0 when is_binary(Why0) ->
+            erm_work_info:ensure_failure_log(Log,Why0),
+            case maps:get(<<"preview_log">>,Evidence,null) of
+                P when is_binary(P) -> erm_work_info:ensure_failure_log(P,Why0);
+                _ -> ok
+            end;
+        _ -> ok
+    end,
     {_,New} = erm_work_store:change(S,I,Action,Evidence),
     result(Id,New).
 

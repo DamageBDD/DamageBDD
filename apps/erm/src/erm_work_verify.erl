@@ -27,9 +27,9 @@ run(Repo, Commit, Profile, LogPath) ->
 %% Only a work item's stored application can narrow a candidate or preview.
 %% Integration also uses the stored application; release alone uses run_clean/4.
 %% Explicit module diagnostics use run_modules/4.
-run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"apps/", App/binary>>) ->
-    valid_app(App),
-    run(Repo, Commit, <<"eunit">>, LogPath, [<<"application">>, App], reuse);
+run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"apps/", _/binary>> = Scope) ->
+    Apps = [A || <<"apps/",A/binary>> <- erm_work_git:scope_paths(Scope)],
+    run(Repo, Commit, <<"eunit">>, LogPath, [<<"application">>, iolist_to_binary(lists:join(",",Apps))], reuse);
 run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"umbrella">>) ->
     run(Repo, Commit, <<"eunit">>, LogPath);
 run_candidate(_, _, <<"eunit">>, _, _) ->
@@ -79,7 +79,8 @@ run(Repo, Commit, Profile, LogPath, Filter, Policy) ->
                 Scope = case Filter of
                     [] when Profile =:= <<"eunit">> -> "  scope umbrella";
                     [] -> [];
-                    [<<"application">>, App] -> ["  scope apps/", App];
+                    [<<"application">>, App] ->
+                        ["  scope apps/", binary:replace(App,<<",">>,<<",apps/">>,[global])];
                     [Csv] -> ["  scoped modules ", Csv, "  (diagnostic only)"]
                 end,
                 erm_work_os:checkpoint(),
@@ -508,7 +509,7 @@ prepare_locate(Profile, Filter) ->
 locate_build(App, "eunit", Filter) ->
     Needed = case Filter of
         [] -> true;
-        ["application", Name] -> Name =:= "ecai";
+        ["application", Name] -> lists:member("ecai",string:split(Name,",",all));
         [Csv] -> lists:any(fun(Name) -> lists:prefix("ecai_locate", Name) end,
                            string:split(Csv, ",", all))
     end,
@@ -532,17 +533,14 @@ rebar_args(_, _) -> invalid_modules().
 %% Rebar's --application includes inline tests and each source module's
 %% companion _tests, but omits independent suites under test/. Discover
 %% those in the read-only snapshot inside the sandbox, before any hooks run.
-application_args(Root, App) ->
-    valid_app(App),
-    Dir = filename:join([Root, "apps", App]),
-    Src = filename:join(Dir, "src"),
-    case filelib:is_regular(filename:join(Src, App ++ ".app.src")) of
-        false -> throw({work_error, <<"Missing scoped OTP application">>});
-        true -> ok
+application_args(Root, CsvApps) ->
+    Apps = string:split(CsvApps,",",all),
+    case length(Apps) =< 8 andalso length(lists:usort(Apps)) =:= length(Apps) of
+        true -> ok;
+        false -> throw({work_error, <<"Invalid EUnit application scope">>})
     end,
-    Paired = [M ++ "_tests" || M <- erl_modules(Src)],
-    Extra = ordsets:subtract(erl_modules(filename:join(Dir, "test")), lists:sort(Paired)),
-    Args = ["eunit", "--application=" ++ App],
+    Extra = lists:usort(lists:append([application_extra(Root,A) || A <- Apps])),
+    Args = ["eunit", "--application=" ++ CsvApps],
     case Extra of
         [] -> Args;
         _ ->
@@ -552,6 +550,17 @@ application_args(Root, App) ->
                 false -> throw({work_error, <<"Invalid or oversized application test selection">>})
             end
     end.
+
+application_extra(Root, App) ->
+    valid_app(App),
+    Dir = filename:join([Root, "apps", App]),
+    Src = filename:join(Dir, "src"),
+    case filelib:is_regular(filename:join(Src, App ++ ".app.src")) of
+        false -> throw({work_error, <<"Missing scoped OTP application">>});
+        true -> ok
+    end,
+    Paired = [M ++ "_tests" || M <- erl_modules(Src)],
+    ordsets:subtract(erl_modules(filename:join(Dir, "test")), lists:sort(Paired)).
 
 erl_modules(Dir) ->
     lists:usort(filelib:fold_files(Dir, "^[^.].*\\.erl$", true,
