@@ -1,6 +1,6 @@
 -module(erm_work_line_diff_tests).
 -include_lib("eunit/include/eunit.hrl").
--import(erm_work_line_diff,[changes/2,render/2]).
+-import(erm_work_line_diff,[changes/2,render/2,chunk_preview/4]).
 
 numbered_test() ->
     Old = <<"same\nbefore\nkeep\nlast\n">>,
@@ -14,6 +14,48 @@ numbered_test() ->
                    "    3     4   keep\n"
                    "    4       - last\n">>, render(Old,New)),
     ?assertEqual(<<"No changes.">>, render(Old, Old)).
+
+file_numbers_test() ->
+    Left = <<"same\r\nbefore\r\nkeep\n">>,
+    Right = <<"same\r\nafter\r\nextra\nkeep\n">>,
+    %% The first occurrence of Left starts inside a line. Only the second
+    %% has a valid boundary. Count LF, independent of UTF-8 and CRLF.
+    Main = <<16#03BB/utf8,Left/binary,Left/binary,"end">>,
+    Candidate = <<"start\n",Right/binary>>,
+    ?assertEqual({file,complete,<<"  Old   New   Change\n"
+                                 "    4     2   same [CRLF]\n"
+                                 "    5       - before [CRLF]\n"
+                                 "          3 + after [CRLF]\n"
+                                 "          4 + extra\n"
+                                 "    6     5   keep\n">>},
+                 chunk_preview(Main,Candidate,Left,Right)),
+    ?assertEqual({file,complete,render(Left,Right)},chunk_preview(Left,Right,Left,Right)).
+
+relative_numbers_test() ->
+    %% Never guess a source line or mix file and chunk numbering.
+    lists:foreach(fun({Main,Candidate,Left,Right}) ->
+        ?assertEqual({chunk,complete,render(Left,Right)},chunk_preview(Main,Candidate,Left,Right))
+    end,[
+        {<<"x\nx\nx\n">>,<<"y\n">>,<<"x\nx\n">>,<<"y\n">>},
+        {<<"x\n">>,<<"y\na\ny\n">>,<<"x\n">>,<<"y\n">>},
+        {<<"x\n">>,<<"yy\n">>,<<"x\n">>,<<"y\n">>},
+        {<<"x\n">>,<<"y\n">>,<<"x">>,<<"y\n">>},
+        {<<"x\n">>,<<"y\n">>,<<"x\n">>,<<"other\n">>},
+        {<<>>,<<"y\n">>,<<>>,<<"y\n">>},
+        {<<"x\n">>,<<"y\n">>,<<"x\n">>,<<>>},
+        {<<(binary:copy(<<"\n">>,4 bsl 20))/binary,"x\n">>,<<"y\n">>,<<"x\n">>,<<"y\n">>}
+    ]).
+
+wide_file_numbers_test() ->
+    Main = <<(binary:copy(<<"\n">>,99999))/binary,"old">>,
+    ?assertEqual({file,complete,<<"   Old    New   Change\n"
+                                 "100000        - old\n"
+                                 "                \\ No newline at end of file\n"
+                                 "            2 + new\n">>},
+                 chunk_preview(Main,<<"one\nnew\n">>,<<"old">>,<<"new\n">>)),
+    Long = binary:copy(<<"x">>,300000),
+    ?assertMatch({file,limited,_},chunk_preview(Main,Long,<<"old">>,Long)),
+    ?assertMatch({chunk,limited,_},chunk_preview(Main,<<>>,<<"old">>,Long)).
 
 boundaries_test() ->
     ?assertEqual({ok,[{0,0,<<"\n">>}]},changes(<<>>,<<"\n">>)),
