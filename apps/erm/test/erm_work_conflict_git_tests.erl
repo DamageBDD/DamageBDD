@@ -9,6 +9,73 @@
 
 review_test_() -> {timeout, 60, fun review/0}.
 
+keep_main_file_test_() -> {timeout,30,fun() ->
+    Path = <<"apps/erm/src/launcher [1].erl">>,
+    Old = <<"original\r\n">>,
+    Left = <<"preserve ",16#20AC/utf8,"\r\nlast line">>,
+    Changes = [{Path,{8#755,Old},{8#755,Left},absent},
+               {?DOC,<<"old\n">>,<<"old\n">>,<<"menu\n">>},
+               {?SOURCE,absent,absent,<<"new file\n">>},
+               {?SCRIPT,<<"obsolete\n">>,<<"obsolete\n">>,absent}],
+    branches(Changes,fun(Repo,Base,Main,Candidate) ->
+        ?assertThrow({work_error,_},erm_work_git:merge_candidate(Repo,Main,Candidate,?SCOPE,<<"auto">>)),
+        {Pin,[#{<<"path">> := Path, <<"kind">> := <<"modify_delete">>, <<"mode">> := <<"100755">>,
+                <<"base">> := Old, <<"candidate">> := <<>>, <<"main">> := Left, <<"proposed">> := Left}]} =
+            conflict_plan(Repo,Base,Main,Candidate,?SCOPE),
+        Apply = fun(Head,Key,Edits) ->
+            resolve_conflicts(Repo,Base,Head,Candidate,?SCOPE,Key,Edits,<<"keep main">>)
+        end,
+        Files = #{Path=>Left},
+        ?assertThrow({work_error,_},Apply(Main,Pin,#{})),
+        ?assertThrow({work_error,_},Apply(Main,Pin,#{Path=>Old})),
+        ?assertThrow({work_error,_},Apply(Main,Pin,#{Path=><<Left/binary,"\n">>})),
+        ?assertThrow({work_error,_},Apply(Base,Pin,Files)),
+        ?assertThrow({work_error,_},Apply(Main,<<"stale">>,Files)),
+        Preview = Apply(Main,Pin,Files),
+        ?assertEqual(Main,oid(Repo,<<Preview/binary,"^1">>)),
+        ?assertEqual(Candidate,oid(Repo,<<Preview/binary,"^2">>)),
+        %% The only change relative to the candidate must be restoring
+        %% the exact object and executable bit from main.
+        ?assertEqual(<<Path/binary,0>>,git(Repo,["diff","-z","--name-only",Candidate,Preview,"--"])),
+        Tree = fun(C) -> git(Repo,["ls-tree","-z",C,"--",<<":(literal)",Path/binary>>]) end,
+        ?assertMatch(<<"100755 blob ",_/binary>>,Tree(Main)),
+        ?assertEqual(Tree(Main),Tree(Preview))
+    end)
+end}.
+
+keep_main_with_other_conflict_test_() -> {timeout,30,fun() ->
+    Left = <<"changed on main\n">>,
+    branches([{?SOURCE,<<"original\n">>,Left,absent},
+              {?DOC,<<"base\n">>,<<"main\n">>,<<"menu\n">>}],fun(Repo,Base,Main,Candidate) ->
+        {Pin,[#{<<"path">> := ?DOC, <<"proposed">> := Draft},
+              #{<<"path">> := ?SOURCE, <<"kind">> := <<"modify_delete">>}]} =
+            conflict_plan(Repo,Base,Main,Candidate,?SCOPE),
+        Apply = fun(Edits) -> resolve_conflicts(Repo,Base,Main,Candidate,?SCOPE,Pin,Edits,<<"review">>) end,
+        ?assertThrow({work_error,_},Apply(#{?SOURCE=>Left})),
+        ?assertThrow({work_error,_},Apply(#{?SOURCE=>Left,?DOC=>Draft})),
+        Preview = Apply(#{?SOURCE=>Left,?DOC=><<"main and menu\n">>}),
+        ?assertEqual([?DOC],erm_work_git:validate_delta(Repo,Main,Preview,?SCOPE)),
+        ?assertEqual(<<"main and menu\n">>,erm_work_git:raw(Repo,["cat-file","blob",<<Preview/binary,":",?DOC/binary>>]))
+    end)
+end}.
+
+unsupported_deletions_test_() ->
+    More = {?DOC,<<"before\n">>,<<"before\n">>,<<"after\n">>},
+    Del = {?SOURCE,<<"old\n">>,<<"main\n">>,absent},
+    [{Name,{timeout,15,fun() ->
+        branches(Changes,fun(Repo,Base,Main,Candidate) ->
+            ?assertThrow({work_error,_},conflict_plan(Repo,Base,Main,Candidate,?SCOPE))
+        end)
+    end}} || {Name,Changes} <- [
+        {"nothing remains",[Del]},
+        {"deleted on main",[{?SOURCE,<<"old\n">>,absent,<<"candidate\n">>},More]},
+        {"mode changed",[{?SOURCE,<<"old\n">>,{8#755,<<"main\n">>},absent},More]},
+        {"renamed on candidate",[Del,{?SCRIPT,absent,absent,<<"old\n">>},More]},
+        {"replaced by directory",[Del,{<<?SOURCE/binary,"/child">>,absent,absent,<<"nested\n">>},More]},
+        {"sensitive path",[{<<"apps/erm/.codex/config.toml">>,<<"old\n">>,<<"main\n">>,absent},More]},
+        {"binary file",[{?SOURCE,<<"old\n">>,<<0,1>>,absent},More]}
+    ]].
+
 %% An unchanged candidate header cannot make a concurrent -define edit
 %% disappear. A clean suggestion still needs one explicit file review.
 attribute_context_test_() -> {timeout,30,fun() ->
@@ -98,13 +165,7 @@ branches(Changes, Test) ->
         Commit = fun(N) ->
             lists:foreach(fun(Entry) ->
                 Path = filename:join(Repo, element(1, Entry)),
-                ok = filelib:ensure_dir(Path),
-                {Mode, Bytes} = case element(N, Entry) of
-                    {_,_}=Pair -> Pair;
-                    Content -> {8#644,Content}
-                end,
-                ok = file:write_file(Path, Bytes),
-                ok = file:change_mode(Path, Mode)
+                fixture_file(Path,element(N,Entry))
             end, Changes),
             git(Repo, ["add","apps"]),
             git(Repo, ["commit","-qm","fixture"]),
@@ -124,3 +185,11 @@ branches(Changes, Test) ->
         ?assertEqual(Main, oid(Repo, <<"HEAD">>)),
         ?assertEqual(Candidate, oid(Repo, <<"candidate">>))
     end).
+
+fixture_file(Path,absent) ->
+    case filelib:is_regular(Path) of true -> ok = file:delete(Path); false -> ok end;
+fixture_file(Path,{Mode,Bytes}) ->
+    ok = filelib:ensure_dir(Path),
+    ok = file:write_file(Path,Bytes),
+    ok = file:change_mode(Path,Mode);
+fixture_file(Path,Bytes) -> fixture_file(Path,{8#644,Bytes}).

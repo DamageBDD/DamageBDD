@@ -65,6 +65,26 @@ handle_call(show, _, S) -> reveal(), {reply, ok, S};
 handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
+%% A queued click must never approve the next file or a reopened prompt.
+handle_info({gtkgs, wb_keep_main_file, click, Stamp, _},
+            #{job := idle, confirm := none, conflict := #{keep_stamp := Stamp}} = S)
+        when is_reference(Stamp) ->
+    {noreply, ask_keep_main(S)};
+handle_info({gtkgs, wb_keep_main_file, click, _, _}, S) -> {noreply, S};
+handle_info({gtkgs, Name, click, Data, _}, #{confirm := {keep_main_file, _} = Prompt} = S)
+        when Name =:= wb_confirm; Name =:= wb_cancel ->
+    case Data =:= Prompt andalso maps:get(job,S) =:= idle of
+        false -> {noreply, S};
+        true ->
+            set(wb_confirm, {data, undefined}),
+            set(wb_cancel, {data, undefined}),
+            Ready = buttons(S#{confirm := none}),
+            case Name of
+                wb_cancel -> {noreply, conflict_page(Ready)};
+                wb_confirm -> {noreply, approve_keep_main(Ready)}
+            end
+    end;
+handle_info({gtkgs, _, click, {keep_main_file, _}, _}, S) -> {noreply, S};
 handle_info({gtkgs, wb_window, Event, _, _}, S) when Event =:= hidden; Event =:= destroy ->
     {stop, normal, S};
 handle_info({'DOWN', M, process, _, _}, #{monitor := M} = S) ->
@@ -1176,6 +1196,20 @@ conflict_click(wb_conflict_discard, #{conflict := #{files := Files, drafts := D}
             ask_confirmation(close_editor, S)
     end;
 conflict_click(_, #{conflict := #{read_error := true}} = S) -> S;
+%% The only legal result for a deletion is the pinned main blob. Hidden
+%% editor, chunk and generic review actions cannot approve or replace it.
+conflict_click(Name, #{conflict := #{files := Files, index := I, done := Done}} = S)
+        when map_get(<<"kind">>,element(I,Files)) =:= <<"modify_delete">> ->
+    case Name of
+        wb_show_diff -> keep_main_diff(S);
+        wb_conflict_base -> conflict_source(<<"base">>, S);
+        wb_conflict_main -> conflict_source(<<"main">>, S);
+        N when N =:= wb_conflict_previous; N =:= wb_conflict_next; N =:= wb_next_open ->
+            read_conflict(Name,S);
+        wb_conflict_verify when map_size(Done) =:= tuple_size(Files) ->
+            read_conflict(Name,S);
+        _ -> S
+    end;
 conflict_click(wb_conflict_base, S) -> conflict_source(<<"base">>, S);
 conflict_click(wb_conflict_main, S) -> conflict_source(<<"main">>, S);
 conflict_click(wb_conflict_candidate, S) -> conflict_source(<<"candidate">>, S);
@@ -1328,7 +1362,14 @@ conflict_edit(Name, Bytes, #{conflict := #{index := I, files := Files, drafts :=
                 {true,false} -> "File reviewed. Use Previous file or Next file to check the remaining drafts.";
                 {true,true} -> "All files reviewed. Choose Verify resolution to run EUnit on the combined result."
             end),
-            conflict_progress(S#{conflict := Updated#{done := Marked,mode := summary}});
+            Reviewed = conflict_progress(S#{conflict := Updated#{done := Marked,mode := summary}}),
+            %% Another file required a text decision after a confirmed keep.
+            %% Only now can the user verify the entire combined result.
+            case map_size(Marked) =:= tuple_size(Files) andalso
+                 lists:any(fun is_modify_delete/1,tuple_to_list(Files)) of
+                true -> confirm_resolution(Reviewed);
+                false -> Reviewed
+            end;
         wb_conflict_verify when map_size(Done) =:= tuple_size(Files) ->
             confirm_resolution(S#{conflict := Updated});
         wb_conflict_verify ->
@@ -1390,7 +1431,102 @@ conflict_page(#{conflict := #{index := I, files := Files, drafts := Drafts, sour
     S1 = conflict_progress(conflict_source(Source, S0)),
     set(wb_conflict_path, {label, iolist_to_binary([integer_to_binary(I), "/",
         integer_to_binary(tuple_size(Files)), "    ", line(Path), "    ", Mode])}),
-    S1.
+    keep_main_controls(S1).
+
+is_modify_delete(File) -> maps:get(<<"kind">>, File, none) =:= <<"modify_delete">>.
+
+keep_main_controls(#{conflict := C} = S) ->
+    File = current_file(C),
+    Keep = is_modify_delete(File),
+    Readable = not maps:get(read_error,C,false),
+    Stamp = make_ref(),
+    set(wb_keep_main_file,[{show,Keep},{enable,Keep andalso Readable},{data,Stamp}]),
+    set(wb_conflict_mark,[{show,not Keep},{enable,not Keep andalso Readable}]),
+    [set(K,{show,not Keep}) || K <- [wb_edit_resolution,wb_conflict_candidate,wb_conflict_find]],
+    case Keep andalso Readable of
+        false -> S#{conflict := maps:without([keep_stamp,keep_diff],C)};
+        true ->
+            #{<<"path">> := Path, <<"reason">> := Reason} = File,
+            Approved = maps:is_key(Path,maps:get(done,C)),
+            set(wb_conflict_reason,{label,Reason}),
+            set(wb_keep_main_file,{label,case Approved of
+                true -> "Undo keep main";
+                false -> "Keep main file"
+            end}),
+            set(wb_resolution,{editable,false}),
+            set(wb_undo,{show,false}),
+            set(wb_conflict_state,{label,"Main file (read only)"}),
+            set(wb_change_title,{label,"Keep main file and preserve remaining changes"}),
+            set(wb_change_summary,{label,
+                "Keep the contents and permissions from main. Only this deletion is skipped in the merged preview."}),
+            set(wb_chunk_info,{label,case Approved of
+                true -> "Keeping main in this draft. Review any other conflicts before verification.";
+                false -> "Show diff to inspect what changed on main. Confirming the last file starts EUnit."
+            end}),
+            S#{conflict := C#{keep_stamp => Stamp,keep_diff => false}}
+    end.
+
+%% The candidate has no file here. Compare base to main, alongside the
+%% complete read-only result. Never turn display text into resolution bytes.
+keep_main_diff(#{conflict := #{keep_diff := true} = C} = S) ->
+    set(wb_conflict_panes,{show,false}),
+    set(wb_summary_panel,{show,true}),
+    set(wb_show_diff,{label,"Show diff"}),
+    S#{conflict := maps:remove(keep_diff,C)};
+keep_main_diff(#{conflict := C} = S) ->
+    #{<<"base">> := Base, <<"main">> := Main} = current_file(C),
+    {_,Diff} = erm_work_line_diff:preview(Base,Main),
+    Next = load_conflict_text(wb_conflict_source,Diff,S#{conflict := C#{keep_diff => true}}),
+    set(wb_conflict_ref,{label,"Base to main (numbered changes)"}),
+    set(wb_conflict_left,{scroll_y,0}),
+    set(wb_show_diff,{label,"Hide diff"}),
+    set(wb_summary_panel,{show,false}),
+    set(wb_conflict_panes,{show,true}),
+    Next.
+
+ask_keep_main(#{conflict := #{read_error := true}} = S) -> S;
+ask_keep_main(#{item := Item, conflict := #{done := Done,files := Files} = C} = S) ->
+    #{<<"path">> := Path} = current_file(C),
+    case maps:is_key(Path,Done) of
+        true -> conflict_page(S#{conflict := C#{done := maps:remove(Path,Done)}});
+        false ->
+            {Label,Next} = case map_size(Done)+1 =:= tuple_size(Files) of
+                true -> {"Keep and verify","Run scoped EUnit on the combined preview now?"};
+                false -> {"Keep and continue","Continue to the next unresolved file before running EUnit?"}
+            end,
+            Prompt = {keep_main_file,make_ref()},
+            set(wb_question,{label,unicode:characters_to_binary([
+                "Keep ",line(Path)," from main ",short(maps:get(<<"main_head">>,Item)),
+                " and skip its deletion in ",short(maps:get(<<"candidate">>,Item)),
+                "? All other changes and Codex history stay intact. ",Next])}),
+            set(wb_confirm,[{label,Label},{data,Prompt}]),
+            set(wb_cancel,{data,Prompt}),
+            buttons(S#{confirm := Prompt})
+    end.
+
+approve_keep_main(#{conflict := #{done := Done,files := Files,drafts := Drafts} = C} = S) ->
+    #{<<"path">> := Path,<<"main">> := Main} = current_file(C),
+    case maps:get(Path,Drafts) =:= Main andalso gtkgs:read(wb_resolution,text) =:= Main
+            andalso not maps:get(read_error,C,false) of
+        false ->
+            message("Could not confirm the exact main file. Reopen conflict review."), S;
+        true ->
+            Marked = Done#{Path => true},
+            Updated = C#{done := Marked},
+            case [J || J <- lists:seq(1,tuple_size(Files)),
+                       not is_map_key(map_get(<<"path">>,element(J,Files)),Marked)] of
+                [] ->
+                    %% Use the normal pinned resolution transaction and its
+                    %% scoped verifier, including cancellation and retry.
+                    case conflict_page(S#{conflict := Updated}) of
+                        #{conflict := #{read_error := true}} = Failed -> Failed;
+                        Ready -> confirm_resolution(Ready#{confirm := resolution})
+                    end;
+                [Next|_] ->
+                    message("Keeping main in the draft. Review the remaining conflicts before verification."),
+                    conflict_page(S#{conflict := Updated#{index := Next,chunk := 1,mode := summary,undo := none}})
+            end
+    end.
 
 %% A transport error or a changed encoding must never be approved as an edit.
 load_conflict_text(Widget, Text, #{conflict := C} = S) ->
@@ -2094,6 +2230,8 @@ conflict_panel(Parent) ->
     Bar = widget(frame,undefined,Panel,[{orient,horizontal},{spacing,8},{hexpand,true},{class,"wb_group"}]),
     button(Bar, wb_conflict_discard, "Close editor", [{tooltip, "Discard unsaved edits and return to the work item"}]),
     label(Bar, wb_conflict_progress, "", "wb_note"),
+    button(Bar, wb_keep_main_file, "Keep main file", [{show,false},{class,"wb_primary"},
+        {tooltip,"Keep this exact main file and preserve the remaining candidate changes. Confirm before verification."}]),
     button(Bar, wb_conflict_mark, "Mark reviewed", []),
     button(Bar, wb_conflict_verify, "Verify resolution", [{enable, false}, {class, "wb_primary"}]).
 

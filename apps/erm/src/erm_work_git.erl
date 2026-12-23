@@ -413,11 +413,19 @@ resolve_conflicts(Repo, Base, Main, Candidate, Scope, Pin, Edits, Message) ->
             check_resolution(Data),
             review_size(Total + byte_size(Data))
         end, 0, Expected),
-        lists:foreach(fun(#{<<"path">> := Path, <<"mode">> := Mode}) ->
+        lists:foreach(fun(#{<<"path">> := Path, <<"mode">> := Mode} = Row) ->
             erm_work_os:checkpoint(),
-            File = filename:join(Dir, erm_work_os:key()),
-            ok = file:write_file(File, maps:get(Path, Edits), [exclusive]),
-            Hash = git(Repo, ["hash-object","-w","--no-filters","--",File]),
+            Data = maps:get(Path, Edits),
+            Hash = case Row of
+                #{<<"kind">> := <<"modify_delete">>, <<"main">> := MainText, <<"main_blob">> := Blob} ->
+                    %% Both the blob and mode come from the rebuilt index.
+                    require(Data =:= MainText, ["Expected the exact main version of ",Path]),
+                    Blob;
+                _ ->
+                    File = filename:join(Dir, erm_work_os:key()),
+                    ok = file:write_file(File, Data, [exclusive]),
+                    git(Repo, ["hash-object","-w","--no-filters","--",File])
+            end,
             stage_blob(Repo, Index, Path, Mode, Hash)
         end, Rows),
         Commit = merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths),
@@ -469,25 +477,76 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
             erm_work_os:checkpoint(),
             require(not lists:member(<<".codex">>, filename:split(string:casefold(Path))),
                     "Cannot review hidden Codex configuration."),
-            try erm_work_semantic:resolve(Repo, Dir, Path, Entries) of
-                {Mode, Hash} ->
+            case review_entry(Repo, Dir, Path, Entries) of
+                {automatic, Mode, Hash} ->
                     stage_blob(Repo, Index, Path, Mode, Hash),
-                    {Acc, [{Path,Mode,Hash}|Proof], Total}
-            catch
-                throw:{work_error, Why} = Err ->
-                    case reviewable(Path, Why) of false -> throw(Err); true -> ok end,
-                    {Entry, Size} = suggestion(Repo, Dir, Path, Entries, Why),
+                    {Acc, [{Path,Mode,Hash}|Proof], Total};
+                {manual, Entry, Size} ->
                     Digest = erm_work_os:digest(maps:get(<<"proposed">>, Entry)),
                     {[Entry|Acc], [{Path,manual,Digest}|Proof], review_size(Total + Size)}
             end
         end, {[],[],0}, Groups),
         require(Rows =/= [], "No manual conflicts found. Run normal verification."),
+        check_deletions(Repo, Base, Candidate, Rows, Paths),
         require(oid(Repo, <<"refs/heads/main">>) =:= Main,
                 "Main advanced. Reopen conflict review."),
         Stamp = {common(Repo), Base, Main, Candidate, Scope, Groups, Decisions},
         Pin = erm_work_os:digest(term_to_binary(Stamp, [deterministic])),
         Fun(Pin, lists:reverse(Rows), Dir, Index, Paths)
     end).
+
+%% A stage 1 + 2 pair is only a proposal to keep main. Never infer approval
+%% from missing stage 3, or allow a free-form edit of a deleted file.
+review_entry(Repo, _, Path, #{<<"1">> := {Mode,B}, <<"2">> := {Mode,M}} = Entries)
+        when map_size(Entries) =:= 2, B =/= M,
+             (Mode =:= <<"100644">> orelse Mode =:= <<"100755">>) ->
+    Base = review_blob(Repo,Path,B),
+    Main = review_blob(Repo,Path,M),
+    check_resolution(Main),
+    {manual, #{<<"kind">> => <<"modify_delete">>, <<"path">> => Path, <<"mode">> => Mode,
+       <<"reason">> => <<"Main modified this file and the candidate deleted it.">>,
+       <<"main_blob">> => M, <<"base">> => Base, <<"main">> => Main,
+       <<"candidate">> => <<>>, <<"proposed">> => Main},
+     byte_size(Base) + 2 * byte_size(Main)};
+review_entry(Repo, Dir, Path, Entries) ->
+    try erm_work_semantic:resolve(Repo, Dir, Path, Entries) of
+        {Mode, Hash} -> {automatic, Mode, Hash}
+    catch
+        throw:{work_error, Why} = Err ->
+            case reviewable(Path, Why) of false -> throw(Err); true -> ok end,
+            {Entry, Size} = suggestion(Repo, Dir, Path, Entries, Why),
+            {manual, Entry, Size}
+    end.
+
+%% read-tree also reports a rename source as a deletion. Check the whole
+%% candidate delta once, without a pathspec that could hide its destination.
+check_deletions(Repo, Base, Candidate, Rows, Paths) ->
+    case [P || #{<<"kind">> := <<"modify_delete">>, <<"path">> := P} <- Rows] of
+        [] -> ok;
+        Keeps ->
+            require(Paths -- Keeps =/= [], "Keeping main would leave no candidate changes."),
+            %% Do not silently skip rename detection due to diff.renameLimit.
+            %% The same bounded Git runner applies as for other merge operations.
+            Raw = raw(Repo, ["diff-tree","-r","--no-commit-id","--no-ext-diff","--no-textconv",
+                             "--find-renames=50%","-l0","--diff-filter=D","--name-only","-z",
+                             Base,Candidate,"--"]),
+            Deleted = binary:split(Raw, <<0>>, [global,trim]),
+            lists:foreach(fun(P) ->
+                require(lists:member(P,Deleted), ["Cannot keep a renamed file at ",P]),
+                require(not lists:any(fun(Q) ->
+                    binary:match(Q, <<P/binary,"/">>) =:= {0,byte_size(P)+1} orelse
+                    binary:match(P, <<Q/binary,"/">>) =:= {0,byte_size(Q)+1}
+                end, Paths), ["Cannot keep a file/directory collision at ",P])
+            end, Keeps)
+    end.
+
+review_blob(Repo, Path, Oid) ->
+    Size = binary_to_integer(git(Repo, ["cat-file","-s",Oid])),
+    require(Size =< ?MAX_REVIEW_FILE, ["Conflict file exceeds 4 MiB: ",Path]),
+    Data = raw(Repo, ["cat-file","blob",Oid]),
+    require(byte_size(Data) =:= Size, "Git blob size changed"),
+    review_text(Data),
+    Data.
 
 %% Never turn an unavailable merger, parser crash, size limit or Git error
 %% into permission to edit a path manually.
@@ -502,11 +561,7 @@ suggestion(Repo, Dir, Path,
         when map_size(Entries) =:= 3, (Mode =:= <<"100644">> orelse Mode =:= <<"100755">>) ->
     private_dir(Dir, fun(Tmp) ->
         [Base,Main,Candidate] = [begin
-            Size = binary_to_integer(git(Repo, ["cat-file","-s",Oid])),
-            require(Size =< ?MAX_REVIEW_FILE, ["Conflict file exceeds 4 MiB: ",Path]),
-            Data = raw(Repo, ["cat-file","blob",Oid]),
-            require(byte_size(Data) =:= Size, "Git blob size changed"),
-            review_text(Data),
+            Data = review_blob(Repo,Path,Oid),
             ok = file:write_file(filename:join(Tmp, Name), Data, [exclusive]),
             Data
         end || {Name,Oid} <- [{"base",B},{"main",M},{"candidate",C}]],

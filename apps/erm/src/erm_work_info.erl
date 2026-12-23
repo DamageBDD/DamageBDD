@@ -440,6 +440,9 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
     end,
     Reason = string:trim(Why, trailing, ". "),
     Advice = case Why of
+        <<"Cannot merge addition, deletion, rename or mode conflict on ",_/binary>> ->
+            <<"Choose Resolve conflicts. If main changed a file the candidate deleted, "
+              "use Keep main file to preserve the other changes.">>;
         <<"Cannot merge ",_/binary>> -> <<"Choose Resolve conflicts to review all overlaps in this item.">>;
         _ -> <<"View the log, draft a report to Codex or retry checks.">>
     end,
