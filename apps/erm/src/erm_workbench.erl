@@ -51,6 +51,7 @@ init([]) ->
               release_status => undefined,
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
               selected => undefined, item => undefined, reviewed => undefined,
+              previewed => undefined, conflict => none,
               confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>, pool_strategy => <<"candidate_first">>},
         erlang:send_after(?SCAN_MS, self(), poll_downloads),
         {ok, submit(repos, ["repos"], S)}
@@ -67,6 +68,12 @@ handle_info({gtkgs, wb_window, Event, _, _}, S) when Event =:= hidden; Event =:=
     {stop, normal, S};
 handle_info({'DOWN', M, process, _, _}, #{monitor := M} = S) ->
     {stop, normal, S};
+%% An open editor owns one immutable selection. A late click in the hidden
+%% browser or an in-flight poll must neither replace the text nor retarget it.
+handle_info({gtkgs, Name, click, _, _}, #{conflict := C, job := idle} = S) when is_map(C) ->
+    {noreply, conflict_click(Name, S)};
+handle_info({gtkgs, Name, _, _, _}, #{conflict := C} = S) when is_map(C), Name =/= wb_abort ->
+    {noreply, S};
 handle_info({gtkgs, wb_repo, change, _, _}, #{job := idle} = S) ->
     message("Select a saved checkout or choose Trust & open."),
     set(wb_recent, {selected_index, -1}),
@@ -213,6 +220,9 @@ handle_info({work_progress, Pid, {merge, Phase, Commit}},
 handle_info({work_done, Pid, Result}, #{job := {Pid, Ref, Kind}} = S) ->
     demonitor(Ref, [flush]),
     {noreply, deferred_view(render(Kind, Result, finish_job(S)))};
+handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}, conflict := C} = S) when is_map(C) ->
+    message("Verification stopped unexpectedly. Review the work item before retrying. Drafts are still open."),
+    {noreply, finish_job(S#{pending := true})};
 handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}} = S) ->
     S1 = finish_job(S),
     message("Operation stopped unexpectedly. Outcome unknown; refresh before retrying."),
@@ -344,6 +354,7 @@ watch_note(S, Text) ->
     end,
     set(wb_watch_note, {label, Note}).
 
+poll(#{conflict := C} = S) when is_map(C) -> S;
 poll(#{job := idle, poll := idle, target := Repo, cursor := Cursor, watching := true,
        pending := Pending, view := {_, Mode} = View} = S) when is_binary(Repo) ->
     case input(wb_repo) =:= Repo andalso saved(Repo, S) of
@@ -370,6 +381,7 @@ poll(#{job := idle, poll := idle, target := Repo, cursor := Cursor, watching := 
     end;
 poll(S) -> S.
 
+polled(_, _, _, #{conflict := C} = S) when is_map(C) -> S#{pending := true};
 polled(Repo, _, _, #{target := Other} = S) when Repo =/= Other -> S;
 polled(_, _, _, #{watching := false} = S) ->
     watch_note(S, <<>>), S#{pending := true};
@@ -542,6 +554,9 @@ actions() -> [
     {wb_prepare, <<"prepare">>, "Prepare patch", "Build a candidate without touching your checkout"},
     {wb_review, <<"review">>, "Review diff", "Read the exact candidate changes against their base"},
     {wb_preview, <<"preview">>, "Merged preview", "Inspect the worker's combined changes against current main"},
+    {wb_conflicts, <<"conflicts">>, "Resolve conflicts", "Review every conflicting file against base, main and the candidate. Keep the current chat."},
+    {wb_discard_resolution, <<"discard_resolution">>, "Discard resolution", "Clear this approval and verification while keeping the candidate and chat"},
+    {wb_chat_history, <<"chat_history">>, "Codex history", "Read saved messages locally without starting a turn"},
     {wb_log, <<"log">>, "View log", "Read the latest verification log locally"},
     {wb_report, <<"report">>, "Report to Codex", "Open an editable failure report. Review it before sending"},
     {wb_abort_checks, <<"abort">>, "Abort checks", "Stop only this verification attempt and keep the candidate for review"},
@@ -558,13 +573,24 @@ actions() -> [
 ].
 
 allowed(_, #{item := undefined}) -> false;
-allowed(Action, #{item := Item, reviewed := Reviewed}) ->
+allowed(Action, #{item := Item, reviewed := Reviewed, previewed := Previewed}) ->
     lists:member(Action, maps:get(<<"actions">>, Item, [])) andalso
-        (Action =/= <<"accept">> orelse Reviewed =:= review_key(Item)).
+        case {Action, is_map(maps:get(<<"resolution">>, Item, null))} of
+            {A, true} when A =:= <<"accept">>; A =:= <<"merge">> ->
+                Reviewed =:= review_key(Item) andalso Previewed =:= Reviewed;
+            {<<"accept">>, false} -> Reviewed =:= review_key(Item);
+            _ -> true
+        end.
 
 review_key(Item) ->
-    maps:with([<<"repository">>, <<"id">>, <<"base">>, <<"scope">>, <<"token">>, <<"candidate">>, <<"patch">>], Item).
+    maps:with([<<"repository">>, <<"id">>, <<"base">>, <<"scope">>, <<"token">>, <<"candidate">>,
+               <<"patch">>, <<"codex_token">>, <<"main_head">>, <<"preview">>, <<"preview_main">>,
+               <<"resolution">>], Item).
 
+buttons(#{conflict := C, confirm := Question} = S) when is_map(C) ->
+    set(wb_conflict_panel, {enable, Question =:= none}),
+    confirmation_bar(Question =/= none),
+    S;
 buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     Writable = Normal andalso maps:get(merge_progress, S) =:= none,
@@ -577,8 +603,11 @@ buttons(#{confirm := Confirmation} = S) ->
     set(wb_pool_mode, {enable, Ready}),
     set(wb_pool_strategy, {enable, Ready}),
     [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
-    [set(Name, {show, not Normal}) || Name <- [wb_question, wb_confirm, wb_cancel]],
+    confirmation_bar(not Normal),
     S.
+
+confirmation_bar(Visible) ->
+    [set(Name, {show, Visible}) || Name <- [wb_question, wb_confirm, wb_cancel, wb_confirmation]].
 
 %% Repository-level release is deliberately independent of the selected work
 %% item: even a checkout with no work items can release its current main.
@@ -664,6 +693,8 @@ action(_, _, S) -> S.
 confirmation(<<"merge">>, #{<<"title">> := Title, <<"candidate">> := Candidate, <<"main_head">> := Main}) ->
     {"Confirm merge", ["Merge “", line(Title), "” (",short(Candidate),") into local main at ",short(Main),
                        "? ERM will run affected-app EUnit. Full regression is deferred to Release. Nothing will be pushed."]};
+confirmation(<<"discard_resolution">>, _) ->
+    {"Discard resolution", "Clear the approved resolution and verification? The original candidate and Codex history stay intact."};
 confirmation(<<"report">>, #{<<"state">> := <<"queued">>}) ->
     {"Start follow-up", "Supersede the queue entry and open its candidate in a new Codex chat? The accepted branch stays intact."};
 confirmation(<<"report">>, Item) ->
@@ -746,6 +777,9 @@ retry_eligible(S) -> S.
 perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit using the configured verification strategy…";
+        <<"conflicts">> -> "Checking all overlapping files against the selected main and candidate…";
+        <<"resolution">> -> "Verifying the reviewed merge with EUnit…";
+        <<"chat_history">> -> "Reading the local Codex history…";
         <<"merge">> -> "Merge running in background. Browse items or draft your next request.";
         <<"release">> -> "Running clean full regression on pinned main in the background…";
         <<"report">> -> "Preparing an editable report from the local log…";
@@ -759,9 +793,12 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     %% original search, even while paused and even after a failed transaction.
     spawn_job({action, Repo, Action}, fun() ->
         case Fun() of
+            {ok, #{<<"conflicts">> := _} = Plan} ->
+                erm_work_os:checkpoint(), {conflicts, Plan};
             {ok, #{<<"report_text">> := Text, <<"item">> := Bound}} ->
                 erm_work_os:checkpoint(), {report, Bound, Text};
-            {ok, R} when is_map_key(<<"diff">>,R); is_map_key(<<"events">>,R); is_map_key(<<"log_text">>,R) ->
+            {ok, R} when is_map_key(<<"diff">>,R); is_map_key(<<"events">>,R);
+                         is_map_key(<<"log_text">>,R); is_map_key(<<"chat_history">>,R) ->
                 erm_work_os:checkpoint(), {view, R};
             Result ->
                 Args = case {Action, Result, Mode} of
@@ -792,6 +829,9 @@ render(Kind,{draft_result,Path,Key,Item},S) ->
     Result=render(Kind,Item,S),
     ack_draft(Path,Key),
     Result;
+render({action, _, <<"resolution">>}, {aborted, _}, S) ->
+    message("Verification stopped. Drafts kept. Close the editor to refresh the item."),
+    S#{pending := true};
 render(cancelled, {aborted, _}, S) ->
     message("Refresh aborted. Refresh again to check the latest state."), clear(S#{pending := true});
 render(Kind, {aborted, _}, S) when Kind =:= status; Kind =:= find; Kind =:= repos ->
@@ -881,6 +921,15 @@ render(Kind, #{<<"items">> := Items} = Data, S) when is_list(Items) ->
     S1;
 render(_, _, S) -> message("Unexpected response. Check erm work status."), S.
 
+action_result(<<"conflicts">>, {conflicts, Plan}, S) ->
+    open_conflicts(Plan, close_view(S));
+action_result(<<"resolution">>, {refresh, {error, Why}, Data}, S) ->
+    message(Why),
+    retain_conflicts(Data, S);
+action_result(<<"resolution">>, {refresh_stopped, {error, Why}}, S) ->
+    message(Why), S#{pending := true};
+action_result(<<"resolution">>, Reply, S) ->
+    action_result(verified_resolution, Reply, close_conflicts(S));
 action_result(Action, {refresh_stopped, Result}, S) ->
     Outcome = case Result of {ok,_} -> success(Action); {error,Why} -> Why end,
     message([Outcome," Refresh stopped. Refresh again to see the current state."]),
@@ -897,8 +946,14 @@ action_result(Action, {view, #{<<"diff">> := Diff, <<"review_commit">> := Commit
             Item = maps:get(item, S),
             true = Commit =:= maps:get(<<"candidate">>, Item),
             show_view(Title, Diff, buttons(S#{reviewed := review_key(Item)}));
-        <<"preview">> -> show_view(<<"Merged preview ", (short(Commit))/binary>>, Diff, S)
+        <<"preview">> ->
+            Item = maps:get(item, S),
+            true = Commit =:= maps:get(<<"preview">>, Item),
+            show_view(<<"Merged preview ", (short(Commit))/binary>>, Diff,
+                      buttons(S#{previewed := review_key(Item)}))
     end;
+action_result(<<"chat_history">>, {view, #{<<"chat_history">> := Text}}, S) ->
+    show_view(<<"Codex history (local, read only)">>, Text, S);
 action_result(_, {view, #{<<"log_text">> := Text}}, S) -> show_view(<<"Verification log">>, erm_work_info:clean_log(Text), S);
 action_result(_, {view, #{<<"events">> := Events}}, S) ->
     Lines = [[integer_to_binary(N), "  ", A, "\n", D, "\n\n"] ||
@@ -926,6 +981,8 @@ action_result(Action, {refresh, Result, Data}, S) ->
     end,
     Updated.
 
+success(verified_resolution) -> "Resolved preview passed EUnit. Open Review diff and Merged preview before advancing the item.";
+success(<<"discard_resolution">>) -> "Resolution discarded. Candidate and chat preserved.";
 success(<<"scope">>) -> "Scope expanded. Reopen Codex chat to resume the same history; verify again before accepting.";
 success(<<"abort">>) -> "Verification aborted. The candidate is available for review or retry.";
 success(<<"accept">>) -> "Accepted on the work branch. Queue for merge when ready.";
@@ -941,6 +998,197 @@ success(pool) -> "Verifier pool settings saved. Running jobs keep their allocati
 success(worker) -> "Verification worker running.";
 success(stop_worker) -> "New checks paused for this repository. Use Abort checks to stop an active verification.";
 success(_) -> "Snapshot ready. Open ERM Chat or attach the archive to ChatGPT.".
+
+%% Drafts exist only in this sensitive process and the two visible editors.
+%% No branch, candidate or chat is changed while working through the files.
+open_conflicts(#{<<"pin">> := Pin, <<"conflicts">> := [_|_] = Files}, #{item := Item} = S) ->
+    Drafts = maps:from_list([{P, T} || #{<<"path">> := P, <<"proposed">> := T} <- Files]),
+    C = #{pin => Pin, files => list_to_tuple(Files), index => 1, source => <<"main">>,
+          drafts => Drafts, done => #{}},
+    set(wb_browser, {show,false}),
+    set(wb_conflict_item, {label, unicode:characters_to_binary([
+        line(maps:get(<<"title">>,Item)), "    ·    main ", short(maps:get(<<"main_head">>,Item)),
+        "    ·    candidate ", short(maps:get(<<"candidate">>,Item))])}),
+    message("Compare each file, edit the resolution and mark it reviewed. Drafts stay here until verification."),
+    Next = conflict_page(S#{conflict := C, confirm := none}),
+    set(wb_conflict_panel, {show,true}),
+    Next.
+
+close_conflicts(S) ->
+    set(wb_conflict_panel, {show,false}),
+    set(wb_resolution, {text,<<>>}),
+    set(wb_conflict_source, {text,<<>>}),
+    set(wb_browser, {show,true}),
+    buttons(S#{conflict := none, confirm := none, pending := true}).
+
+%% A failed EUnit attempt can update the ledger timestamp. Only allow the
+%% same item and the same pair of commits to reuse this editor. The backend
+%% checks the plan and chat pins again before making any verification write.
+retain_conflicts(#{<<"items">> := Rows}, #{item := Old, selected := Id, conflict := #{drafts := Drafts}} = S) ->
+    Keys = [<<"repository">>, <<"id">>, <<"token">>, <<"codex_token">>, <<"scope">>,
+            <<"base">>, <<"main_head">>, <<"candidate">>, <<"patch">>],
+    Hash = erm_work_os:digest(term_to_binary(Drafts,[deterministic])),
+    case [R || R = #{<<"id">> := I, <<"resolution">> := #{<<"verified">> := false, <<"edits">> := H}} <- Rows,
+               I =:= Id, H =:= Hash,
+               maps:with(Keys, R) =:= maps:with(Keys, Old)] of
+        [Fresh] -> S#{item := Fresh, pending := true};
+        _ -> S#{pending := true}
+    end;
+retain_conflicts(_, S) -> S#{pending := true}.
+
+conflict_click(wb_cancel, S) -> buttons(S#{confirm := none});
+conflict_click(wb_confirm, #{confirm := close_editor} = S) -> leave_editor(S);
+conflict_click(wb_confirm, #{confirm := resolution} = S) ->
+    read_conflict(wb_conflict_verify, S);
+conflict_click(_, #{confirm := Q} = S) when Q =/= none -> S;
+conflict_click(wb_conflict_discard, #{conflict := #{files := Files, drafts := D} = C} = S) ->
+    Drafts = D#{maps:get(<<"path">>,current_file(C)) := gtkgs:read(wb_resolution,text)},
+    case lists:all(fun(#{<<"path">> := P, <<"proposed">> := T}) -> maps:get(P, Drafts) =:= T end,
+                   tuple_to_list(Files)) of
+        true -> leave_editor(S);
+        false ->
+            set(wb_question, {label,"Close editor? Unsaved edits will be lost. The candidate and saved resolutions stay intact."}),
+            set(wb_confirm, {label,"Close editor"}),
+            buttons(S#{confirm := close_editor})
+    end;
+conflict_click(_, #{conflict := #{read_error := true}} = S) -> S;
+conflict_click(wb_conflict_base, S) -> conflict_source(<<"base">>, S);
+conflict_click(wb_conflict_main, S) -> conflict_source(<<"main">>, S);
+conflict_click(wb_conflict_candidate, S) -> conflict_source(<<"candidate">>, S);
+conflict_click(Name, S) -> read_conflict(Name, S).
+
+leave_editor(#{view := {_, Mode}} = S) ->
+    Kind = case Mode of {find,_} -> find; status -> status end,
+    request(Kind, close_conflicts(S)).
+
+read_conflict(Name, S) ->
+    %% Read exactly what is on screen. An unsuccessful GTK read must not
+    %% become an empty file, and leading spaces and final LF are significant.
+    case gtkgs:read(wb_resolution, text) of
+        Bytes when is_binary(Bytes) ->
+            try conflict_edit(Name, Bytes, S)
+            catch throw:{work_error, Why} -> message(Why), buttons(S#{confirm := none}) end;
+        _ -> message("Could not read the editor. No edits were submitted."), S
+    end.
+
+current_file(#{files := Files, index := I}) -> element(I, Files).
+
+conflict_edit(wb_conflict_find, Bytes, S) ->
+    find_marker(Bytes), S;
+conflict_edit(Name, Bytes, #{conflict := #{index := I, files := Files, drafts := D, done := Done} = C} = S) ->
+    Path = maps:get(<<"path">>, current_file(C)),
+    Drafts = D#{Path := Bytes},
+    Reviewed = case Bytes =:= maps:get(Path,D) of
+        true -> Done;
+        false -> maps:remove(Path,Done)
+    end,
+    Updated = C#{drafts := Drafts, done := Reviewed},
+    case Name of
+        wb_conflict_previous when I > 1 ->
+            conflict_page(S#{conflict := Updated#{index := I-1}});
+        wb_conflict_next when I < tuple_size(Files) ->
+            conflict_page(S#{conflict := Updated#{index := I+1}});
+        wb_conflict_mark ->
+            Marked = case maps:is_key(Path,Reviewed) of
+                true -> maps:remove(Path,Reviewed);
+                false ->
+                    erm_work_git:check_resolution(Bytes),
+                    Reviewed#{Path => true}
+            end,
+            message(case {maps:is_key(Path,Marked),map_size(Marked) =:= tuple_size(Files)} of
+                {false,_} -> "Edit the resolution, then mark this file reviewed again.";
+                {true,false} -> "File reviewed. Use Previous file or Next file to check the remaining drafts.";
+                {true,true} -> "All files reviewed. Choose Verify resolution to run EUnit on the combined result."
+            end),
+            conflict_progress(S#{conflict := Updated#{done := Marked}});
+        wb_conflict_verify when map_size(Reviewed) =:= tuple_size(Files) ->
+            confirm_resolution(S#{conflict := Updated});
+        wb_conflict_verify ->
+            message("Review every file before verification."),
+            conflict_progress(buttons(S#{conflict := Updated, confirm := none}));
+        _ -> S
+    end.
+
+confirm_resolution(#{confirm := none, item := Item, conflict := #{files := Files}} = S) ->
+    set(wb_question, {label, unicode:characters_to_binary([
+        "Verify ", count(tuple_to_list(Files), "reviewed file", "reviewed files"),
+        " against main ", short(maps:get(<<"main_head">>,Item)),
+        " with EUnit? The candidate and Codex history will stay intact."])}),
+    set(wb_confirm, {label, "Verify resolution"}),
+    buttons(S#{confirm := resolution});
+confirm_resolution(#{confirm := resolution, item := Item, target := Repo, selected := Id,
+                     conflict := #{pin := Pin, drafts := Edits}} = S) ->
+    Ready = buttons(S#{confirm := none}),
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) andalso
+         maps:get(<<"id">>,Item) =:= Id andalso maps:get(<<"repository">>,Item) =:= Repo andalso
+         allowed(<<"conflicts">>,S) of
+        false -> message("Work item changed. Close the editor and refresh before verifying."), Ready;
+        true ->
+            set(wb_conflict_panel, {enable,false}),
+            perform(<<"resolution">>, Repo,
+                    fun() -> erm_work:resolve_conflicts(Repo,Item,Pin,Edits) end, Ready)
+    end.
+
+conflict_page(#{conflict := #{index := I, files := Files, drafts := Drafts, source := Source} = C} = S) ->
+    #{<<"path">> := Path, <<"reason">> := Reason, <<"mode">> := Mode} = current_file(C),
+    set(wb_conflict_previous, {enable, I > 1}),
+    set(wb_conflict_next, {enable, I < tuple_size(Files)}),
+    set(wb_conflict_reason, {label,line(Reason)}),
+    Text = maps:get(Path, Drafts),
+    S0 = load_conflict_text(wb_resolution, Text, S),
+    set(wb_conflict_right, {scroll_y,0}),
+    S1 = conflict_progress(conflict_source(Source, S0)),
+    set(wb_conflict_path, {label, iolist_to_binary([integer_to_binary(I), "/",
+        integer_to_binary(tuple_size(Files)), "    ", line(Path), "    ", Mode])}),
+    S1.
+
+%% A transport error or a changed encoding must never be approved as an edit.
+load_conflict_text(Widget, Text, #{conflict := C} = S) ->
+    case gtkgs:config(Widget, {text,Text}) =:= ok andalso gtkgs:read(Widget,text) =:= Text of
+        true -> S;
+        false ->
+            message("Could not display the exact file contents. Close this editor and reopen the review."),
+            set(wb_conflict_mark,{enable,false}),
+            set(wb_conflict_verify,{enable,false}),
+            S#{conflict := C#{read_error => true}}
+    end.
+
+conflict_source(Key, #{item := Item, conflict := C} = S) ->
+    Commit = case Key of <<"main">> -> <<"main_head">>; _ -> Key end,
+    Next = load_conflict_text(wb_conflict_source, maps:get(Key,current_file(C)), S#{conflict := C#{source := Key}}),
+    set(wb_conflict_left, {scroll_y,0}),
+    set(wb_conflict_ref, {label, iolist_to_binary([Key, "  ", short(maps:get(Commit,Item)), "  (read only)"])}),
+    Next.
+
+conflict_progress(#{conflict := #{read_error := true}} = S) ->
+    set(wb_resolution,{editable,false}), S;
+conflict_progress(#{conflict := #{done := Done, files := Files} = C} = S) ->
+    Locked = maps:is_key(maps:get(<<"path">>,current_file(C)),Done),
+    set(wb_conflict_progress, {label,iolist_to_binary([integer_to_binary(map_size(Done)), " of ",
+        integer_to_binary(tuple_size(Files)), " reviewed"])}),
+    set(wb_conflict_mark, [{enable,true},{label,case Locked of true -> "Edit again"; false -> "Mark reviewed" end}]),
+    set(wb_conflict_state, {label,case Locked of true -> "Reviewed"; false -> "Editable draft" end}),
+    set(wb_conflict_verify, {enable,map_size(Done) =:= tuple_size(Files)}),
+    set(wb_resolution, {editable,not Locked}),
+    S.
+
+find_marker(Text) ->
+    case erm_work_git:first_marker(Text) of
+        nomatch -> message("No conflict markers found. Check the result before marking it reviewed.");
+        {match,[{N,_}]} ->
+            Line = newlines(binary:part(Text,0,N)),
+            case {gtkgs:read(wb_conflict_right,scroll_max), gtkgs:read(wb_conflict_right,viewport_height)} of
+                {Max,H} when is_number(Max), is_number(H) ->
+                    Y = Line * (Max+H) / (newlines(Text)+1) - H/4,
+                    set(wb_conflict_right,{scroll_y,max(0,Y)});
+                _ -> ok
+            end,
+            message(["First remaining marker on line ",integer_to_binary(Line+1),"."])
+    end.
+
+%% Bound temporary match lists even for a newline-heavy source file.
+newlines(<<Chunk:16384/binary, Rest/binary>>) -> newlines(Rest) + length(binary:matches(Chunk,<<"\n">>));
+newlines(Rest) -> length(binary:matches(Rest,<<"\n">>)).
 
 %% Only the visible page is sent to GTK. Keep newlines and tabs, render as
 %% plain text, and retain every page of large diffs for inspection.
@@ -1035,7 +1283,7 @@ rows(Rows, S) ->
             set(wb_hint, {label, "Select a work item for guidance."}),
             set(wb_command, {label, <<>>}),
             buttons(close_view(S1#{path := undefined, command := <<>>, extra := <<>>, prompt := undefined,
-                                   item := undefined, reviewed := undefined, confirm := none}));
+                                   item := undefined, reviewed := undefined, previewed := undefined, confirm := none}));
         [_ | _] ->
             I = index_of(maps:get(selected, S1), [maps:get(<<"id">>, R) || R <- Rows], 0),
             set(wb_rows, [{items, Labels}, {selected_index, I}]),
@@ -1052,7 +1300,14 @@ row_label(_) -> <<"Unavailable item">>.
 select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path), is_binary(Scope) ->
     S1 = case maps:get(item, S) of
         Row -> S;
-        _ -> close_view(S#{confirm := none, reviewed := undefined})
+        Old when is_map(Old), is_map(map_get(<<"resolution">>, Row)) ->
+            %% Keep both reviews across accept and queue only for this exact preview.
+            Closed = close_view(S#{confirm := none}),
+            case review_key(Old) =:= review_key(Row) of
+                true -> Closed;
+                false -> Closed#{reviewed := undefined, previewed := undefined}
+            end;
+        _ -> close_view(S#{confirm := none, reviewed := undefined, previewed := undefined})
     end,
     Hint = line(maps:get(<<"hint">>, Row, <<>>)),
     Extra = line(maps:get(<<"detail">>, Row, <<>>)),
@@ -1119,17 +1374,18 @@ build(Repo) ->
     W = widget(window, wb_window, gtkgs:server(), [
         {title, "ERM Workbench"}, {width, 1040}, {height, 840}, {min_width, 760}, {min_height, 560},
         {class, "erm_workbench"}, {wm_class, "erm_workbench"}, {wm_instance, "erm_workbench"}]),
-    Root = widget(frame, undefined, W, [{orient, vertical}, {margin, 14}, {spacing, 6}, {expand, true}]),
-    Header = row(Root),
+    Body = widget(frame, undefined, W, [{orient, vertical}, {margin, 14}, {spacing, 6}, {expand, true}]),
+    Header = row(Body),
     widget(label, undefined, Header, [{label, "Workbench"}, {class, "wb_title"}]),
     label(Header, wb_note, "Loading trusted repositories…", "wb_note"),
     %% Give cancellation and progress their own row; a long title/status
     %% cannot push the cancel button outside the workbench viewport.
-    Operation = row(Root),
+    Operation = row(Body),
     button(Operation, wb_abort, "Abort operation", [{show, false},
         {tooltip, "Stop the current operation at a safe point. Completed Git changes are kept."}]),
     widget(label, wb_merge_progress, Operation, [{label, ""}, {class, "wb_note"},
         {show, false}, {wrap, true}, {hexpand, true}, {max_width_chars, 112}]),
+    Root = widget(frame, wb_browser, Body, [{orient, vertical}, {spacing, 6}, {expand, true}, {show, true}]),
     label(Root, undefined, "Trusted repositories", "wb_section"),
     widget(listbox, wb_recent, Root, [{items, []}, {min_height, 68}, {show, false},
                                       {accessible_label, "Trusted repositories"}]),
@@ -1196,11 +1452,14 @@ build(Repo) ->
                                                   {tooltip, "Copy to the clipboard without running"}]),
     label(Root, wb_hint, "Select a work item for guidance.", "wb_note"),
     Steps = row(Root),
-    [button(Steps, Name, Text, [{show, false}, {tooltip, Tip} | primary(Name)]) ||
+    [button(case Name of
+                wb_conflicts -> Next;
+                wb_discard_resolution -> Next;
+                wb_chat_history -> Details;
+                _ -> Steps
+            end,
+            Name, Text, [{show, false}, {tooltip, Tip} | primary(Name)]) ||
         {Name, _, Text, Tip} <- actions()],
-    label(Steps, wb_question, "", "wb_note"),
-    button(Steps, wb_cancel, "Cancel", [{show, false}]),
-    button(Steps, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
     label(Root, wb_command, "", "wb_path"),
     View = widget(frame, wb_view_bar, Root, [{orient, horizontal}, {spacing, 8}, {show, false}]),
     label(View, wb_view_title, "", "wb_section"),
@@ -1216,10 +1475,50 @@ build(Repo) ->
     label(Footer, wb_ecai, "", "wb_ecai"),
     widget(listbox, wb_attention, Root, [{items, []}, {expand, true}, {min_height, 80},
                                         {accessible_label, "Findings and patch inbox"}]),
+    conflict_panel(Body),
+    Confirmation = widget(frame, wb_confirmation, Body, [{orient, horizontal}, {spacing, 8}, {show, false}]),
+    label(Confirmation, wb_question, "", "wb_note"),
+    button(Confirmation, wb_cancel, "Cancel", [{show, false}]),
+    button(Confirmation, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
     W.
 
+conflict_panel(Parent) ->
+    Panel = widget(frame, wb_conflict_panel, Parent, [{orient, vertical}, {spacing, 8},
+                                                      {expand, true}, {show, false}]),
+    label(Panel, wb_conflict_item, "", "wb_section"),
+    Nav = row(Panel),
+    label(Nav, wb_conflict_path, "", "wb_path"),
+    button(Nav, wb_conflict_previous, "Previous file", []),
+    button(Nav, wb_conflict_next, "Next file", []),
+    label(Panel, wb_conflict_reason, "", "wb_note"),
+    Panes = widget(frame, undefined, Panel, [{orient, horizontal}, {homogeneous, true},
+                                             {expand, true}, {spacing, 12}]),
+    Left = widget(frame, undefined, Panes, [{orient, vertical}, {spacing, 6}, {expand, true}]),
+    Tabs = row(Left),
+    button(Tabs, wb_conflict_base, "Base", []),
+    button(Tabs, wb_conflict_main, "Main", []),
+    button(Tabs, wb_conflict_candidate, "Candidate", []),
+    label(Left, wb_conflict_ref, "", "wb_section"),
+    conflict_editor(Left, wb_conflict_left, wb_conflict_source, false, "Read-only source"),
+    Right = widget(frame, undefined, Panes, [{orient, vertical}, {spacing, 6}, {expand, true}]),
+    Tools = row(Right),
+    label(Tools, undefined, "Resolution", "wb_section"),
+    button(Tools, wb_conflict_find, "Find marker", [{tooltip, "Show the first remaining conflict marker"}]),
+    label(Right, wb_conflict_state, "", "wb_section"),
+    conflict_editor(Right, wb_conflict_right, wb_resolution, true, "Resolved file"),
+    Bar = row(Panel),
+    button(Bar, wb_conflict_discard, "Close editor", [{tooltip, "Discard unsaved edits and return to the work item"}]),
+    label(Bar, wb_conflict_progress, "", "wb_note"),
+    button(Bar, wb_conflict_mark, "Mark reviewed", []),
+    button(Bar, wb_conflict_verify, "Verify resolution", [{enable, false}, {class, "wb_primary"}]).
+
+conflict_editor(Parent, Scroll, Name, Editable, Description) ->
+    Pane = widget(scrolled, Scroll, Parent, [{expand, true}, {hscroll, automatic}, {vscroll, automatic}]),
+    widget(editor, Name, Pane, [{expand, true}, {editable, Editable}, {wrap, false},
+                                {class, "wb_diff"}, {accessible_label, Description}]).
+
 primary(N) ->
-    case lists:member(N, [wb_export,wb_prepare,wb_report,wb_accept,wb_queue,wb_merge,wb_recover]) of
+    case lists:member(N, [wb_export,wb_prepare,wb_report,wb_conflicts,wb_accept,wb_queue,wb_merge,wb_recover]) of
         true -> [{class, "wb_primary"}];
         false -> []
     end.

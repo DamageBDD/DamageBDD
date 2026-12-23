@@ -1,6 +1,6 @@
 %% Native Workbench entry point shared by the release CLI and GTK worker.
 -module(erm_work).
--export([main/0, main/1, request/1, perform/3, perform_scope/3]).
+-export([main/0, main/1, request/1, perform/3, perform_scope/3, resolve_conflicts/4]).
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
 
@@ -58,12 +58,21 @@ perform(Repo, Action, #{<<"id">> := Id} = Row) ->
             _ ->
                 require(lists:member(Action, [<<"export">>, <<"prepare">>, <<"review">>,
                     <<"history">>, <<"log">>, <<"report">>, <<"abort">>, <<"retry">>, <<"verify">>, <<"accept">>,
-                    <<"queue">>, <<"merge">>, <<"repair">>, <<"recover">>, <<"learned">>]),
+                    <<"queue">>, <<"merge">>, <<"repair">>, <<"recover">>, <<"learned">>,
+                    <<"conflicts">>, <<"discard_resolution">>, <<"chat_history">>]),
                     "Unknown Workbench action"),
                 {Action,#{}}
         end,
         Opts = Flags#{<<"--repo">> => Repo, selection => {Action, Row}},
         {ok,dispatch(Cmd,Id,Opts)}
+    end).
+
+%% Reviewed source stays in memory. Never encode it as command arguments,
+%% log output, a downloaded patch, or an instruction to the Codex thread.
+resolve_conflicts(Repo, Row=#{<<"id">>:=Id}, Pin, Edits) ->
+    attempt(fun() ->
+        {ok,dispatch(<<"resolve_conflicts">>,Id,#{<<"--repo">>=>Repo,
+            selection=>{<<"conflicts">>,Row}, resolution=>{Pin,Edits}})}
     end).
 
 perform_scope(Repo,Row=#{<<"id">>:=Id},Scope) ->
@@ -314,7 +323,8 @@ dispatch(Cmd,Arg,Opts) ->
         <<"release-status">> -> WithStore(fun erm_work_release:status/1);
         <<"verify">> when is_map_key(<<"--module">>,Opts) ->
             erm_work_flow:verify_modules(WithStore,Arg,maps:get(<<"--module">>,Opts));
-        C when C =:= <<"verify">>; C =:= <<"merge">>; C =:= <<"scope">> ->
+        C when C =:= <<"verify">>; C =:= <<"merge">>; C =:= <<"scope">>;
+               C =:= <<"resolve_conflicts">>; C =:= <<"discard_resolution">> ->
             erm_work_auto:with_verifier(WithStore,Execute);
         _ -> Execute()
     end.
@@ -369,6 +379,7 @@ execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
             "Action blocked. Check the refreshed status and next step."),
     erm_work_os:checkpoint(),
     case Action of
+        <<"chat_history">> -> #{<<"chat_history">>=>erm_codex_store:transcript(S,Item)};
         <<"log">> -> verification_log(S,Fresh);
         <<"report">> ->
             Raw = case maps:get(<<"detail">>,Fresh,null) of

@@ -456,6 +456,52 @@ available actions and any blocker. Hover over a button for details.
 6. When ready, choose **Release** and confirm the exact main commit to run
    clean full regression and record the local verified tag and receipt.
 
+### Resolve conflicts on the same work item
+
+If main has advanced and a preview or merge stops on overlapping edits,
+close the item's Codex window and choose **Resolve conflicts**. A conflict
+can stop preview construction before EUnit has started. This action uses
+the committed inputs directly, even if the old log is unavailable. It works
+before acceptance and on an already queued merge.
+
+1. Compare **Base**, **Main** and **Candidate** on the left. Edit the
+   proposed result on the right. An automatic text suggestion can look
+   clean even when ECAI requires review. Check both sides before approving.
+2. Use **Find marker** to locate the first unresolved block. Keep the
+   intended changes, remove all conflict markers and choose **Mark reviewed**.
+   Navigate between files with **Previous file** and **Next file**.
+   **Edit again** unlocks a reviewed result. Closing the editor discards
+   unsaved edits after confirmation.
+3. Once every file is reviewed, choose **Verify resolution** and confirm.
+   ERM rebuilds the merge in a private Git index and runs scoped EUnit on the
+   combined commit, regardless of the normal candidate-first setting.
+   No working checkout advances. If checks fail, correct the result and
+   verify again. Submitted edits can be reopened against the same inputs.
+4. Inspect **Review diff** and **Merged preview**. The first shows the
+   original candidate. The second shows exactly what main would gain.
+   Choose **Accept**, then **Queue for merge** if the item was in review.
+   For queued work, go directly to **Merge into main** and confirm.
+   ERM retests the same two-parent commit before it advances local main.
+
+The item ID, work branch, candidate, export token and Codex journal stay
+bound to the original item. **Codex history** displays saved messages after
+acceptance or merge without starting another turn. Conflict review uses
+Erlang/OTP and Git directly. It needs no shell scripts, Python or jq.
+
+An edited selection, changed chat during review, busy session or moved
+main prevents stale submission. Refresh and reopen the editor. **Discard
+resolution** clears the saved selection and its verification result while
+keeping the original candidate, chat and audit events. Ordinary verification
+can then run again. No resolution is automatically carried to a new main.
+
+Manual review supports regular UTF-8 files with matching Git modes in
+all three inputs, including executable test scripts. ERM keeps the mode
+and automatically resolved files, and refuses binary data, sensitive paths,
+structural conflicts and extra edits. The limit is 4 MiB per file and
+32 MiB for the combined review. Unsupported changes require separate repair.
+
+### Background merge checks
+
 Combined-commit checks run in a monitored background process, never on the
 GTK Workbench process. The progress strip identifies the work item, actual
 phase, tested commit (once prepared), and elapsed time, independently of
@@ -518,7 +564,7 @@ if the action completed while you pressed Abort.
 | --- | --- |
 | Verification failed | Choose **View log**. Fix missing build inputs and retry, or select **Report to Codex**. **Repair** creates a replacement snapshot and expires earlier replies after confirmation. |
 | Verification aborted | Choose **Verify EUnit** or **Retry checks** for a candidate. For a queued merge, choose **Merge into main** and confirm again. |
-| Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. For a conflict, inspect **History** and **Review diff**. **Follow-up** creates a new snapshot on current main after confirmation and keeps the old branch. |
+| Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. Use **Resolve conflicts** to stay on the current item and keep its chat. **Follow-up** starts a separate item on current main. |
 | Merge verification failed | Inspect **View log**. Once the cause is fixed, retry **Merge into main** and confirm again. |
 | Recovery needed | Choose **Recover** to check Git against the interrupted transaction. |
 | Merged · ECAI learning pending | No further merge is needed. **Check learning** records a matching completed ECAI cycle while this commit is still the main tip. If main has moved, use the receipt workflow. |
@@ -572,7 +618,7 @@ Unset the variable for fully offline operation. Security items skip inference.
 | No headers | Inspect the downloaded file. Use `erm work inbox` then `erm work associate reply.patch --to ITEM`. Use the full digest for duplicate filenames. |
 | Wrong or stale headers | Keep the reply in the inbox. Request a corrected patch. `erm work dismiss DIGEST --reason 'older reply'` records the decision and keeps the bytes. |
 | Bad patch | `erm work history` shows diagnostics and private log paths. `erm work repair` exports a fresh archive with replacement instructions. Review and share only relevant diagnostics separately. |
-| Main conflict | `erm work repair ITEM --onto-main` creates a linked successor on current main, supersedes the old item after export and retains its branch. |
+| Main conflict | Choose **Resolve conflicts** in Workbench to review and verify on the existing item. Use `erm work repair ITEM --onto-main` only when you want a new linked successor. |
 | Manual changes | Commit the intended changes in the managed branch. `erm work checkpoint` adopts a linear series of in-scope commits, invalidates earlier replies and preserves the old base. Then export again. |
 | Interrupted operation | Inspect `erm work doctor`, then `erm work recover ITEM`. It checks observed Git state, reconstructs a clean removed checkout or restores a pending learning record. The ERM worker reclaims interrupted automatic checks. Rerun an interrupted manual check. |
 | Missing mounted drive or stale registration | Restore the mount and inspect `git worktree list --porcelain`. ERM refuses to prune missing registered paths. |

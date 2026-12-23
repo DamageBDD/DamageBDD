@@ -242,7 +242,7 @@ checkpoint(S=#{repo:=Repo},I=#{<<"branch">>:=Branch,<<"base">>:=Base,<<"scope">>
 ancestor(Repo,Base,Head) ->
     element(1,erm_work_git:run(Repo,["merge-base","--is-ancestor",Base,Head])) =:= 0.
 
-reset() -> maps:from_keys([<<"patch">>,<<"candidate">>,<<"profile">>,<<"eunit_scope">>,<<"onto">>,<<"integration">>,
+reset() -> maps:from_keys([<<"resolution">>,<<"patch">>,<<"candidate">>,<<"profile">>,<<"eunit_scope">>,<<"onto">>,<<"integration">>,
     <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
     <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>,<<"codex_token">>,
     <<"codex_handoff">>,<<"report_profile">>,<<"verification_strategy">>,<<"verification_mode">>,<<"retry_main">>,<<"retry_from_main">>],null).
@@ -330,7 +330,7 @@ stage_handoff(S,Target,Source,Extra) ->
     end,
     Binding = #{<<"token">>=>Token,<<"original_token">>=>Original,
                 <<"patch">>=>Patch,<<"candidate">>=>Candidate},
-    {Updated,Extra#{<<"state">>=><<"review">>,<<"token">>=>Token,
+    {Updated,Extra#{<<"state">>=><<"review">>,<<"token">>=>Token,<<"resolution">>=>null,
         <<"codex_token">>=>Token,<<"codex_handoff">>=>Binding,<<"candidate">>=>Candidate,<<"patch">>=>Patch}}.
 
 %% Keep the original snapshot, candidate ref and journal. Publish the new
@@ -445,7 +445,7 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
     Policy=erm_work_pool:settings(Home),
     Strategy=maps:get(verification_strategy,Policy), Mode=maps:get(verification_mode,Policy),
     TestScope=case Profile of <<"eunit">> -> Scope; _ -> null end,
-    Evidence=#{<<"eunit_scope">>=>TestScope,<<"verification_strategy">>=>Strategy,<<"verification_mode">>=>Mode,
+    Evidence=#{<<"resolution">>=>null,<<"eunit_scope">>=>TestScope,<<"verification_strategy">>=>Strategy,<<"verification_mode">>=>Mode,
                <<"preview">>=>null,<<"preview_main">>=>null,<<"preview_log">>=>null,<<"auto_log">>=>null},
     erm_work_pool:with_verification_mode(Mode,fun() ->
         case Strategy of
@@ -472,6 +472,21 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
                 erm_work_store:ref(S,I,<<"preview">>,Target),
                 verify(S,I,Target,Profile,Evidence#{<<"preview">>=>Target,<<"preview_main">>=>Main})
         end
+    end).
+
+%% An explicit resolution always verifies the merged tree, even when the
+%% normal automatic worker is configured to try the original candidate first.
+verify_resolution(S=#{home:=Home,main:=Main},I,Pin,Edits) ->
+    erm_work_resolution:submit(S,I,Pin,Edits,fun(Target,Receipt) ->
+        Mode = maps:get(verification_mode,erm_work_pool:settings(Home)),
+        Evidence = #{<<"resolution">>=>Receipt,<<"preview">>=>Target,<<"preview_main">>=>Main,
+                     <<"verification_strategy">>=><<"merge_first">>,<<"verification_mode">>=>Mode,
+                     <<"eunit_scope">>=>maps:get(<<"scope">>,I),<<"integration">>=>null,<<"onto">>=>null,
+                     <<"report_profile">>=>null},
+        {_,Passed,Log} = erm_work_pool:with_verification_mode(Mode,fun() ->
+            verify(S,I,Target,<<"eunit">>,Evidence)
+        end),
+        Passed#{<<"log">>=>Log}
     end).
 
 verify(S,I,Commit,Profile) ->
@@ -526,7 +541,13 @@ verify(S=#{repo:=Repo,home:=Home},I=#{<<"id">>:=Id,<<"state">>:=Before},Commit,P
         {_,<<"check">>} -> <<"checked">>;
         _ -> <<"verified">>
     end,
-    {S2,Passed} = change(S1,Pending,<<"passed">>,#{<<"state">>=>State,<<"profile">>=>Profile}),
+    Result = #{<<"state">>=>State,<<"profile">>=>Profile},
+    Approved = case Evidence of
+        #{<<"resolution">>:=#{<<"commit">>:=Commit}=Receipt} when Profile =:= <<"eunit">> ->
+            Result#{<<"resolution">>=>Receipt#{<<"verified">>:=true}};
+        _ -> Result
+    end,
+    {S2,Passed} = change(S1,Pending,<<"passed">>,Approved),
     {S2,Passed,Log}.
 
 heads(#{repo:=Repo},#{<<"onto">>:=Old,<<"integration">>:=New},true) ->
@@ -557,16 +578,21 @@ advance(S=#{repo:=Repo},I,Main) ->
 advanced(S,I,true) -> erm_work_store:finish(S,I);
 advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
 
-integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile) ->
+integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed) ->
     require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
+    require(Reviewed =:= null orelse Profile =:= <<"eunit">>,"Reviewed resolutions require EUnit."),
     #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
       <<"scope">>:=Scope,<<"title">>:=Title} = I,
     erm_work_os:progress({merge, preparing, Candidate}),
     clean(Repo,Repo,<<"main">>,Main),
     clean(Repo,Path,Branch,Candidate),
     erm_work_os:checkpoint(),
-    Commit = try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
-        <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>)
+    Commit = try
+        case Reviewed of
+            null -> erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
+                <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>);
+            _ -> Reviewed
+        end
     catch throw:{work_error,Why} = Error ->
         %% Conflicts precede verification, so there may be no log. Retain
         %% the reason against this exact pair without advancing either ref.
@@ -591,6 +617,8 @@ integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile) ->
     {_,Done} = advance(S2,Verified,true),
     Done#{<<"log">>=>Log}.
 
+reconcile(S,#{<<"resolution">>:=#{<<"queued">>:=true}}=I,<<"verifying">>) ->
+    change(S,I,<<"verification_interrupted">>,#{<<"state">>=><<"queued">>,<<"profile">>=>null});
 reconcile(S,I,<<"verifying">>) ->
     Next = case maps:get(<<"integration">>,I) of null -> <<"review">>; _ -> <<"queued">> end,
     change(S,I,<<"verification_interrupted">>,#{<<"state">>=>Next,<<"profile">>=>null});
@@ -663,6 +691,8 @@ action(Cmd,S,I,Opts,Data) ->
         <<"prepare">> -> [<<"received">>,<<"repair">>];
         <<"review">> -> Reviewable ++ [<<"verification_queued">>,<<"auto_verifying">>,<<"accepted">>,<<"queued">>];
         <<"verify">> -> Reviewable;
+        Manual when Manual =:= <<"conflicts">>; Manual =:= <<"resolve_conflicts">>; Manual =:= <<"discard_resolution">> ->
+            [<<"queued">>|Reviewable];
         <<"retry">> -> Reviewable;
         <<"abort">> -> [<<"verification_queued">>,<<"auto_verifying">>];
         <<"accept">> -> [<<"checked">>,<<"verified">>];
@@ -678,6 +708,11 @@ action(Cmd,S,I,Opts,Data) ->
     Repo = maps:get(repo,S),
     Profile = maps:get(<<"--profile">>,Opts,<<"eunit">>),
     case Cmd of
+        <<"conflicts">> -> erm_work_resolution:plan(S,I);
+        <<"resolve_conflicts">> ->
+            {Pin,Edits} = maps:get(resolution,Opts),
+            verify_resolution(S,I,Pin,Edits);
+        <<"discard_resolution">> -> erm_work_resolution:discard(S,I);
         <<"scope">> -> expand_scope(S,I,maps:get(<<"--scope">>,Opts));
         <<"hint">> -> erm_work_info:enrich(S,I);
         <<"history">> -> #{<<"events">>=>[E || E=#{<<"item">>:=K} <- maps:get(events,S), K =:= Id]};
@@ -719,7 +754,7 @@ action(Cmd,S,I,Opts,Data) ->
             require(is_binary(Candidate) andalso oid(Repo,Candidate) =:= Candidate,"Missing candidate"),
             clean(Repo,Path,maps:get(<<"branch">>,I),maps:get(<<"base">>,I)),
             element(2,change(S,I,<<"retry_verification">>,
-                #{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"auto_error">>=>null,
+                #{<<"state">>=><<"verification_queued">>,<<"resolution">>=>null,<<"profile">>=>null,<<"auto_error">>=>null,
                   <<"auto_log">>=>null,<<"preview_log">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
                   <<"report_profile">>=>null,<<"eunit_scope">>=>null,<<"verification_strategy">>=>null,<<"verification_mode">>=>null,
                   <<"retry_from_main">>=>erm_work_auto:retry_baseline(I),
@@ -739,9 +774,9 @@ action(Cmd,S,I,Opts,Data) ->
                             "Main advanced. Retry verification before accepting.");
                 _ -> ok
             end,
-            element(2,advance(S,I,false));
+            erm_work_resolution:with_preview(S,I,fun(_) -> element(2,advance(S,I,false)) end);
         <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
-        <<"merge">> -> integrate(S,I,Profile);
+        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C) end);
         <<"recover">> when State =:= <<"auto_verifying">> ->
             erm_work_auto:recover(S,I);
         <<"recover">> -> element(2,restore(S,I));

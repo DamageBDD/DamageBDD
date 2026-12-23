@@ -57,7 +57,7 @@ retry_eligible(S=#{items:=Items,main:=Main}) ->
                         catch throw:{work_error,Why} -> {blocked,Why} end,
                 case Check of
                   ok ->
-                    Fields=#{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,
+                    Fields=#{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,<<"resolution">>=>null,
                         <<"auto_job">>=>null,<<"auto_error">>=>null,<<"auto_log">>=>null,
                         <<"auto_profile">>=>null,<<"preview">>=>null,<<"preview_main">>=>null,
                         <<"preview_log">>=>null,<<"eunit_scope">>=>null,<<"report_profile">>=>null,

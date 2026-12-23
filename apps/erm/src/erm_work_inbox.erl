@@ -289,7 +289,7 @@ enqueue(S=#{inbox:=Rows},I,Row=#{<<"token">>:=Token,<<"digest">>:=H},Candidate,C
     Seq = length(maps:get(events,S)) + 1,
     CodexToken = case maps:get(<<"source">>,Row,null) of <<"codex">> -> Token; _ -> null end,
     {Next,_} = erm_work_store:change(Bound,I,<<"verification_queued">>,
-        #{<<"state">>=><<"verification_queued">>,<<"candidate">>=>Candidate,
+        #{<<"state">>=><<"verification_queued">>,<<"candidate">>=>Candidate,<<"resolution">>=>null,
           <<"codex_token">>=>CodexToken,<<"codex_handoff">>=>null,<<"report_profile">>=>null,
           <<"verification_order">>=>Seq,<<"patch">>=>H,<<"token">>=>Token,
           <<"auto_job">>=>null,<<"auto_profile">>=>null,<<"auto_log">>=>null,<<"eunit_scope">>=>null,
