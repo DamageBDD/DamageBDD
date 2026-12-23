@@ -45,6 +45,7 @@ init([]) ->
         W = build(Repo),
         reveal(),
         S = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
+              cards => #{}, clicks => #{},
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
               merge_progress => none, deferred_view => none,
@@ -68,6 +69,31 @@ handle_info({gtkgs, wb_window, Event, _, _}, S) when Event =:= hidden; Event =:=
     {stop, normal, S};
 handle_info({'DOWN', M, process, _, _}, #{monitor := M} = S) ->
     {stop, normal, S};
+%% The same controls serve item actions, releases, scope and editor approvals.
+%% Check the exact prompt instance before routing to either dispatcher.
+handle_info({gtkgs, Name, click, Stamp, _}, S) when Name =:= wb_confirm; Name =:= wb_cancel ->
+    case S of
+        #{job := idle, confirm := Q, confirmation_stamp := Stamp, conflict := C} when Q =/= none ->
+            case is_map(C) of
+                true -> {noreply, conflict_click(Name, S)};
+                false -> dispatch(Name, S)
+            end;
+        _ -> {noreply, S}
+    end;
+handle_info({gtkgs, wb_abort, click, Ref, _}, #{job := {_, Ref, _}} = S) ->
+    dispatch(wb_abort, S);
+handle_info({gtkgs, wb_abort, click, _, _}, S) ->
+    {noreply, S};
+%% A queued second click belongs to the old draft, even if the same button
+%% is still visible after moving to the next unresolved block.
+handle_info({gtkgs, Name, click, Stamp, _}, #{conflict := C, job := idle} = S)
+        when is_map(C), (Name =:= wb_auto_chunk orelse Name =:= wb_auto_file orelse
+                         Name =:= wb_keep_main orelse Name =:= wb_use_candidate orelse
+                         Name =:= wb_undo orelse Name =:= wb_conflict_mark) ->
+    case C of
+        #{draft_stamp := Stamp} when is_reference(Stamp) -> {noreply, conflict_click(Name, S)};
+        _ -> {noreply, S}
+    end;
 %% An open editor owns one immutable selection. A late click in the hidden
 %% browser or an in-flight poll must neither replace the text nor retarget it.
 handle_info({gtkgs, Name, click, _, _}, #{conflict := C, job := idle} = S) when is_map(C) ->
@@ -84,24 +110,21 @@ handle_info({gtkgs, wb_recent, select, _, [I | _]}, #{job := idle, repos := Repo
     #{<<"path">> := Path} = lists:nth(I + 1, Repos),
     set(wb_repo, {text, Path}),
     {noreply, request(status, S#{selected := undefined})};
-handle_info({gtkgs, wb_trust, click, _, _}, S) -> {noreply, request(trust, S)};
-handle_info({gtkgs, wb_forget, click, _, _}, S) -> {noreply, request(forget, S)};
 handle_info({gtkgs, wb_repo, keypress, _, ['Return' | _]}, S) ->
-    {noreply, request(status, S)};
+    dispatch(wb_refresh, S);
 handle_info({gtkgs, wb_query, keypress, _, ['Return' | _]}, S) ->
-    {noreply, request(find, S)};
-handle_info({gtkgs, wb_refresh, click, _, _}, S) -> {noreply, request(status, S)};
-handle_info({gtkgs, wb_find, click, _, _}, S) -> {noreply, request(find, S)};
-handle_info({gtkgs, wb_new, click, _, _}, S) -> {noreply, request(new, S)};
-handle_info({gtkgs, wb_session, click, _, _}, S) -> {noreply, request(session, S)};
-handle_info({gtkgs, wb_codex, click, _, _}, S) -> {noreply, open_codex(S)};
-handle_info({gtkgs, wb_watch, click, _, _}, #{watching := On} = S) ->
-    set(wb_watch, {label, case On of true -> "Resume updates"; false -> "Pause updates" end}),
-    %% Only pause display updates. The next tick
-    %% must reconcile an item that completed while the view was paused.
-    S1 = S#{watching := not On, pending := true},
-    watch_note(S1, <<"Watching downloads">>),
-    {noreply, S1};
+    dispatch(wb_find, S);
+%% During a merge only the read-only Details action may browse other cards.
+%% Never retarget the running worker, or accept a click from a destroyed card.
+handle_info({gtkgs, Ref, click, {work_item, Id, Name}, _},
+            #{job := Job, confirm := none, cards := Cards, merge_progress := Merge} = S)
+        when Job =:= idle; Name =:= wb_select, is_map(Merge) ->
+    case maps:find(Id, Cards) of
+        {ok, #{Name := Ref, item := Item}} -> dispatch({Name, Item}, S);
+        _ -> {noreply, S}
+    end;
+handle_info({gtkgs, Name, click, _, _}, S) when is_atom(Name) ->
+    dispatch(Name, S);
 handle_info(poll_downloads, S) ->
     erlang:send_after(?SCAN_MS, self(), poll_downloads),
     {noreply, poll(update_merge_progress(S))};
@@ -110,106 +133,6 @@ handle_info({poll_done, Pid, Result}, #{poll := {Pid, Ref, Repo, View}} = S) ->
     {noreply, polled(Repo, View, Result, S#{poll := idle})};
 handle_info({'DOWN', Ref, process, _, _}, #{poll := {_, Ref, Repo, _}} = S) ->
     {noreply, polled(Repo, undefined, failed, S#{poll := idle})};
-handle_info({gtkgs, wb_rows, select, _, [I | _]}, #{job := idle, rows := Rows} = S)
-        when is_integer(I), I >= 0, I < length(Rows) ->
-    {noreply, select(lists:nth(I + 1, Rows), S)};
-%% Browsing the already-loaded items is read-only and does not contend for
-%% the ledger lock held by the merge worker. Never change its pinned item.
-handle_info({gtkgs, wb_rows, select, _, [I | _]}, #{merge_progress := Merge, rows := Rows} = S)
-        when is_map(Merge), is_integer(I), I >= 0, I < length(Rows) ->
-    {noreply, select(lists:nth(I + 1, Rows), S)};
-handle_info({gtkgs, wb_copy, click, _, _}, #{path := Path} = S) when is_binary(Path) ->
-    case gtkgs:config(wb_window, {clipboard_text, Path}) of
-        ok -> message("Worktree path copied.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_copy_extra, click, _, _}, #{extra := Extra} = S) when Extra =/= <<>> ->
-    case gtkgs:config(wb_window, {clipboard_text, Extra}) of
-        ok -> message("Path copied.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_copy_prompt, click, _, _}, #{prompt := {Token, Base}} = S) ->
-    %% Both fields come from the active ledger item, never from a downloaded patch.
-    Text = <<"Read REQUEST.md and ERM-WORKITEM.json in the attached snapshot. "
-             "Implement the request within the exported scope. Return only the patch "
-             "as an attachment named erm-", Token/binary, ".patch. Use a plain Git diff "
-             "with these two exact headers once before the first diff --git line.\n\n"
-             "X-ERM-Export: ", Token/binary, "\nX-ERM-Base: ", Base/binary, "\n">>,
-    case gtkgs:config(wb_window, {clipboard_text, Text}) of
-        ok -> message("Prompt copied. Attach the matching archive in ChatGPT.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_copy_command, click, _, _}, #{command := Cmd} = S) when Cmd =/= <<>> ->
-    case gtkgs:config(wb_window, {clipboard_text, Cmd}) of
-        ok -> message("Command copied. Review before running.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_close_view, click, _, _}, S) -> {noreply, close_view(S)};
-handle_info({gtkgs, wb_previous, click, _, _}, S) -> {noreply, page(-1, S)};
-handle_info({gtkgs, wb_next, click, _, _}, S) -> {noreply, page(1, S)};
-handle_info({gtkgs, wb_abort, click, _, _}, #{job := {_,_,_}, cancel := Flag} = S) ->
-    case maps:get(merge_progress, S) of
-        #{phase := Phase} when Phase =:= applying; Phase =:= refreshing -> {noreply, S};
-        #{stopping := true} -> {noreply, S};
-        Merge when is_map(Merge) ->
-            atomics:put(Flag, 1, 1),
-            set(wb_abort, {enable, false}),
-            {noreply, update_merge_progress(S#{merge_progress := Merge#{stopping := true}})};
-        none ->
-            atomics:put(Flag, 1, 1),
-            set(wb_abort, {enable, false}),
-            message("Stopping at the next safe point. Completed steps will be kept…"),
-            {noreply, S}
-    end;
-handle_info({gtkgs, wb_cancel, click, _, _}, #{job := idle} = S) ->
-    {noreply, buttons(S#{confirm := none})};
-handle_info({gtkgs, wb_release, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, confirm_release(S)};
-handle_info({gtkgs, wb_confirm, click, _, _},
-            #{job := idle, confirm := {release,Repo,Head}} = S) ->
-    {noreply, start_release(Repo,Head,S)};
-handle_info({gtkgs, wb_confirm, click, _, _},
-            #{job := idle, confirm := {scope,Item,Scope}, item := Item,
-              selected := Id, target := Repo} = S) ->
-    Ready = buttons(S#{confirm := none}),
-    case input(wb_repo) =:= Repo andalso saved(Repo,S) andalso
-         maps:get(<<"id">>,Item) =:= Id andalso maps:get(<<"repository">>,Item) =:= Repo andalso
-         string:trim(input(wb_scope)) =:= Scope andalso allowed(<<"scope">>,S) of
-        true -> {noreply,perform(<<"scope">>,Repo,
-                         fun() -> erm_work:perform_scope(Repo,Item,Scope) end,Ready)};
-        false ->
-            message("Selection or scope changed. Review the scope and confirm again."),
-            {noreply,Ready}
-    end;
-handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
-    {noreply, action(Action, true, S)};
-handle_info({gtkgs, wb_pool_mode, click, _, _}, #{job := idle, confirm := none, pool_display := Display} = S)
-        when Display =/= undefined ->
-    Mode=case maps:get(pool_mode,S) of <<"fail_fast">> -> <<"collect_all">>; _ -> <<"fail_fast">> end,
-    set(wb_pool_mode,{label,mode_label(Mode)}),
-    {noreply,S#{pool_mode:=Mode}};
-handle_info({gtkgs, wb_pool_strategy, click, _, _}, #{job := idle, confirm := none, pool_display := Display} = S)
-        when Display =/= undefined ->
-    Strategy=case maps:get(pool_strategy,S) of <<"candidate_first">> -> <<"merge_first">>; _ -> <<"candidate_first">> end,
-    set(wb_pool_strategy,{label,strategy_label(Strategy)}),
-    {noreply,S#{pool_strategy:=Strategy}};
-handle_info({gtkgs, wb_pool_apply, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, configure_pool(S)};
-handle_info({gtkgs, wb_start_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, worker(worker, "start", S)};
-handle_info({gtkgs, wb_retry_eligible, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, retry_eligible(S)};
-handle_info({gtkgs, wb_stop_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, worker(stop_worker, "stop", S)};
-handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none} = S) ->
-    case lists:keyfind(Name, 1, actions()) of
-        {_, Action, _, _} -> {noreply, action(Action, false, S)};
-        false -> {noreply, S}
-    end;
 handle_info({work_progress, Pid, {merge, Phase, Commit}},
             #{job := {Pid, _, {action, _, <<"merge">>}}, merge_progress := Merge} = S)
         when is_map(Merge) ->
@@ -228,6 +151,146 @@ handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}} = S) ->
     message("Operation stopped unexpectedly. Outcome unknown; refresh before retrying."),
     {noreply, deferred_view(clear(S1#{pending := true}))};
 handle_info(_, S) -> {noreply, S}.
+
+%% Accept the first click immediately. Keep independent deadlines across
+%% redraws, including jobs that finish before the second click arrives.
+dispatch(Button, #{clicks := Clicks} = S) ->
+    Now = erlang:monotonic_time(millisecond),
+    Key = click_key(Button, S),
+    case maps:get(Key, Clicks, Now) > Now of
+        true -> {noreply, S};
+        false ->
+            Active = maps:filter(fun(_, Until) -> Until > Now end, Clicks),
+            click(Button, S#{clicks := Active#{Key => Now + 350}})
+    end.
+
+click_key({Name, Item}, _) -> {Name, review_key(Item)};
+click_key(Name, #{confirmation_stamp := Stamp}) when Name =:= wb_confirm; Name =:= wb_cancel ->
+    {Name, Stamp};
+click_key(wb_watch, _) -> wb_watch;
+click_key(wb_close_view, #{viewer := {Title, _, _}}) -> {wb_close_view, Title};
+click_key(wb_abort, #{job := Job}) -> {wb_abort, Job};
+click_key(Name, _) when Name =:= wb_new; Name =:= wb_session; Name =:= wb_find ->
+    {Name, input(wb_repo), input(wb_query), input(wb_scope)};
+click_key(Name, _) when Name =:= wb_refresh; Name =:= wb_trust; Name =:= wb_forget ->
+    {Name, input(wb_repo)};
+click_key(Name, #{target := Repo, selected := Id}) -> {Name, Repo, Id}.
+
+click(wb_trust, S) -> {noreply, request(trust, S)};
+click(wb_forget, S) -> {noreply, request(forget, S)};
+click(wb_refresh, S) -> {noreply, request(status, S)};
+click(wb_find, S) -> {noreply, request(find, S)};
+click(wb_new, S) -> {noreply, request(new, S)};
+click(wb_session, S) -> {noreply, request(session, S)};
+click(wb_watch, #{watching := On} = S) ->
+    set(wb_watch, {label, case On of true -> "Resume updates"; false -> "Pause updates" end}),
+    %% Only pause display updates. The next tick
+    %% must reconcile an item that completed while the view was paused.
+    S1 = S#{watching := not On, pending := true},
+    watch_note(S1, <<"Watching downloads">>),
+    {noreply, S1};
+click(wb_copy, #{path := Path} = S) when is_binary(Path) ->
+    case gtkgs:config(wb_window, {clipboard_text, Path}) of
+        ok -> message("Worktree path copied.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_copy_extra, #{extra := Extra} = S) when Extra =/= <<>> ->
+    case gtkgs:config(wb_window, {clipboard_text, Extra}) of
+        ok -> message("Path copied.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_copy_prompt, #{prompt := {Token, Base}} = S) ->
+    %% Both fields come from the active ledger item, never from a downloaded patch.
+    Text = <<"Read REQUEST.md and ERM-WORKITEM.json in the attached snapshot. "
+             "Implement the request within the exported scope. Return only the patch "
+             "as an attachment named erm-", Token/binary, ".patch. Use a plain Git diff "
+             "with these two exact headers once before the first diff --git line.\n\n"
+             "X-ERM-Export: ", Token/binary, "\nX-ERM-Base: ", Base/binary, "\n">>,
+    case gtkgs:config(wb_window, {clipboard_text, Text}) of
+        ok -> message("Prompt copied. Attach the matching archive in ChatGPT.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_copy_command, #{command := Cmd} = S) when Cmd =/= <<>> ->
+    case gtkgs:config(wb_window, {clipboard_text, Cmd}) of
+        ok -> message("Command copied. Review before running.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_close_view, S) -> {noreply, close_view(S)};
+click(wb_previous, S) -> {noreply, page(-1, S)};
+click(wb_next, S) -> {noreply, page(1, S)};
+click(wb_abort, #{job := {_,_,_}, cancel := Flag} = S) ->
+    case maps:get(merge_progress, S) of
+        #{phase := Phase} when Phase =:= applying; Phase =:= refreshing -> {noreply, S};
+        #{stopping := true} -> {noreply, S};
+        Merge when is_map(Merge) ->
+            atomics:put(Flag, 1, 1),
+            set(wb_abort, {enable, false}),
+            {noreply, update_merge_progress(S#{merge_progress := Merge#{stopping := true}})};
+        none ->
+            atomics:put(Flag, 1, 1),
+            set(wb_abort, {enable, false}),
+            message("Stopping at the next safe point. Completed steps will be kept…"),
+            {noreply, S}
+    end;
+click(wb_cancel, #{job := idle, confirm := {Action, Item}, clicks := Clicks} = S) ->
+    {Name, _, _, _} = lists:keyfind(Action, 2, actions()),
+    {noreply, buttons(S#{confirm := none, clicks := maps:remove(click_key({Name, Item}, S), Clicks)})};
+click(wb_cancel, #{job := idle} = S) ->
+    {noreply, buttons(S#{confirm := none})};
+click(wb_release, #{job := idle, confirm := none} = S) ->
+    {noreply, confirm_release(S)};
+click(wb_confirm,
+            #{job := idle, confirm := {release,Repo,Head}} = S) ->
+    {noreply, start_release(Repo,Head,S)};
+click(wb_confirm,
+            #{job := idle, confirm := {scope,Item,Scope}, item := Item,
+              selected := Id, target := Repo} = S) ->
+    Ready = buttons(S#{confirm := none}),
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) andalso
+         maps:get(<<"id">>,Item) =:= Id andalso maps:get(<<"repository">>,Item) =:= Repo andalso
+         string:trim(input(wb_scope)) =:= Scope andalso allowed(<<"scope">>,S) of
+        true -> {noreply,perform(<<"scope">>,Repo,
+                         fun() -> erm_work:perform_scope(Repo,Item,Scope) end,Ready)};
+        false ->
+            message("Selection or scope changed. Review the scope and confirm again."),
+            {noreply,Ready}
+    end;
+click(wb_confirm, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
+    {noreply, action(Action, true, S)};
+click(wb_pool_mode, #{job := idle, confirm := none, pool_display := Display} = S)
+        when Display =/= undefined ->
+    Mode=case maps:get(pool_mode,S) of <<"fail_fast">> -> <<"collect_all">>; _ -> <<"fail_fast">> end,
+    set(wb_pool_mode,{label,mode_label(Mode)}),
+    {noreply,S#{pool_mode:=Mode}};
+click(wb_pool_strategy, #{job := idle, confirm := none, pool_display := Display} = S)
+        when Display =/= undefined ->
+    Strategy=case maps:get(pool_strategy,S) of <<"candidate_first">> -> <<"merge_first">>; _ -> <<"candidate_first">> end,
+    set(wb_pool_strategy,{label,strategy_label(Strategy)}),
+    {noreply,S#{pool_strategy:=Strategy}};
+click(wb_pool_apply, #{job := idle, confirm := none} = S) ->
+    {noreply, configure_pool(S)};
+click(wb_start_worker, #{job := idle, confirm := none} = S) ->
+    {noreply, worker(worker, "start", S)};
+click(wb_retry_eligible, #{job := idle, confirm := none} = S) ->
+    {noreply, retry_eligible(S)};
+click(wb_stop_worker, #{job := idle, confirm := none} = S) ->
+    {noreply, worker(stop_worker, "stop", S)};
+click({wb_select, Item}, S) -> {noreply, select(Item, S)};
+click({wb_codex, Item}, S) -> {noreply, open_codex(select(Item, S))};
+click({Name, Item}, S) ->
+    case lists:keyfind(Name, 1, actions()) of
+        {_, Action, _, _} ->
+            case allowed(Action, S#{item := Item}) of
+                true -> {noreply, action(Action, false, select(Item, S))};
+                false -> {noreply, S}
+            end;
+        false -> {noreply, S}
+    end;
+click(_, S) -> {noreply, S}.
 
 %% A bounded job may finish even if the window closes. Never cancel a
 %% worktree transaction because the user closed a window.
@@ -471,20 +534,13 @@ spawn_job(Kind, Fun, S) ->
             [set(N, {enable, true}) || N <- [wb_rows, wb_query, wb_scope, wb_refresh, wb_find]],
             set(wb_abort, {label, "Cancel merge checks"}),
             set(wb_merge_progress, {show, true}),
-            Rows = maps:get(rows, S),
-            Labels = [case maps:get(<<"id">>, Row) of
-                Id -> <<(line(Title))/binary, "  ·  Merge in progress"/utf8>>;
-                _ -> row_label(Row)
-            end || Row <- Rows],
-            set(wb_rows, [{items, Labels},
-                          {selected_index, index_of(Id, [maps:get(<<"id">>, R) || R <- Rows], -1)}]),
+            merge_cards(Id, false, maps:get(cards, S)),
             update_merge_progress(S#{merge_progress := #{repo => Repo, id => Id, title => Title,
                 started => erlang:monotonic_time(second), phase => waiting, commit => undefined,
                 stopping => false, last_text => undefined}});
         _ ->
             set(wb_abort, {label, "Abort operation"}), S
     end,
-    set(wb_abort, [{show, true}, {enable, true}]),
     {Pid, Ref} = spawn_monitor(fun() ->
         process_flag(sensitive, true),
         Notify = fun(Phase) -> Owner ! {work_progress, self(), Phase} end,
@@ -498,6 +554,7 @@ spawn_job(Kind, Fun, S) ->
         end,
         Owner ! {work_done, self(), Result}
     end),
+    set(wb_abort, [{data, Ref}, {show, true}, {enable, true}]),
     S1#{job := {Pid, Ref, Kind}, cancel := Flag}.
 
 %% No filesystem, Git, verifier or lock calls in this heartbeat. Phase
@@ -527,7 +584,26 @@ update_merge_progress(#{merge_progress := M} = S) ->
             S#{merge_progress := M#{last_text := Text}}
     end.
 
+merge_cards(Id, Enabled, Cards) ->
+    maps:foreach(fun(Key, #{title := Title, item := Item} = Card) ->
+        case Key =:= Id of
+            true ->
+                Row = case Enabled of
+                    true -> Item;
+                    false -> Item#{<<"status_label">> => <<"Merge in progress">>}
+                end,
+                set(Title, {label, row_label(Row)});
+            false -> ok
+        end,
+        maps:foreach(fun(_, Ref) -> set(Ref, {enable, Enabled}) end,
+                     maps:without([title, item, root, wb_select], Card))
+    end, Cards).
+
 finish_job(S) ->
+    case maps:get(merge_progress, S) of
+        #{id := Id} -> merge_cards(Id, true, maps:get(cards, S));
+        none -> ok
+    end,
     set(wb_abort, [{show, false}, {label, "Abort operation"}]),
     set(wb_merge_progress, {show, false}),
     controls(true),
@@ -602,9 +678,38 @@ buttons(#{confirm := Confirmation} = S) ->
     set(wb_pool_apply, {enable, Ready}),
     set(wb_pool_mode, {enable, Ready}),
     set(wb_pool_strategy, {enable, Ready}),
-    [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
+    set(wb_rows, {enable, Normal}),
+    Cards = maps:get(cards, S),
+    Previous = maps:get(highlighted, S, undefined),
+    Current = maps:get(selected, S),
+    case Previous =/= Current andalso maps:is_key(Previous, Cards) of
+        true -> highlight(maps:get(Previous, Cards), false, S);
+        false -> ok
+    end,
+    case maps:find(Current, Cards) of
+        {ok, Card} -> highlight(Card, true, S);
+        error -> ok
+    end,
     confirmation_bar(not Normal),
-    S.
+    S#{highlighted => Current}.
+
+highlight(#{wb_select := Select, item := Item} = Card, Current, S) ->
+    set(Select, {label, case Current of true -> "✓ Selected"; false -> "Details" end}),
+    case maps:find(wb_accept, Card) of
+        {ok, Accept} -> set(Accept, {show, Current andalso allowed(<<"accept">>, S)});
+        error -> ok
+    end,
+    case maps:find(wb_merge, Card) of
+        {ok, Merge} when is_map(map_get(<<"resolution">>, Item)) ->
+            set(Merge, {show, Current andalso allowed(<<"merge">>, S)});
+        _ -> ok
+    end.
+
+ask_confirmation(Question, S) ->
+    Stamp = make_ref(),
+    set(wb_confirm, {data, Stamp}),
+    set(wb_cancel, {data, Stamp}),
+    buttons(S#{confirm := Question, confirmation_stamp => Stamp}).
 
 confirmation_bar(Visible) ->
     [set(Name, {show, Visible}) || Name <- [wb_question, wb_confirm, wb_cancel, wb_confirmation]].
@@ -622,7 +727,7 @@ confirm_release(S=#{target := Repo,release_status := #{<<"main">> := Head}}) ->
             set(wb_question, {label, iolist_to_binary(["Run clean full regression on main ",short(Head),
                 "? On success create a local verified tag. No push or deployment."])}),
             set(wb_confirm, {label,"Confirm release"}),
-            buttons(S#{confirm := {release,Repo,Head}});
+            ask_confirmation({release,Repo,Head}, S);
         false -> S
     end;
 confirm_release(S) -> S.
@@ -671,7 +776,7 @@ action(<<"scope">>,false,#{item:=Item,target:=Repo}=S) when is_map(Item),is_bina
             set(wb_question,{label,iolist_to_binary(["Expand ",maps:get(<<"scope">>,Item)," to ",Scope,
                 "? Close Codex chat first. Existing chat history and candidate are kept; verification resets."])}),
             set(wb_confirm,{label,"Confirm scope"}),
-            buttons(S#{confirm:={scope,Item,Scope}})
+            ask_confirmation({scope,Item,Scope}, S)
     end;
 action(Action, Confirmed, #{target := Repo, item := #{<<"repository">> := Repo, <<"id">> := Id} = Item,
                             selected := Id} = S) when is_binary(Repo) ->
@@ -680,9 +785,14 @@ action(Action, Confirmed, #{target := Repo, item := #{<<"repository">> := Repo, 
         true ->
             case {Confirmed, confirmation(Action, Item)} of
                 {false, {Label, Question}} ->
-                    set(wb_question, {label, unicode:characters_to_binary(Question)}),
+                    Title = line(maps:get(<<"title">>, Item, <<>>)),
+                    Prompt = case Action of
+                        <<"merge">> -> Question;
+                        _ -> [Title, "  ·  ", Question]
+                    end,
+                    set(wb_question, {label, unicode:characters_to_binary(Prompt)}),
                     set(wb_confirm, {label, Label}),
-                    buttons(S#{confirm := {Action, Item}});
+                    ask_confirmation({Action, Item}, S);
                 _ ->
                     Fun = fun() -> erm_work:perform(Repo, Action, Item) end,
                     perform(Action, Repo, Fun, buttons(S#{confirm := none}))
@@ -1051,7 +1161,7 @@ conflict_click(wb_conflict_discard, #{conflict := #{files := Files, drafts := D}
         false ->
             set(wb_question, {label,"Close editor? Unsaved edits will be lost. The candidate and saved resolutions stay intact."}),
             set(wb_confirm, {label,"Close editor"}),
-            buttons(S#{confirm := close_editor})
+            ask_confirmation(close_editor, S)
     end;
 conflict_click(_, #{conflict := #{read_error := true}} = S) -> S;
 conflict_click(wb_conflict_base, S) -> conflict_source(<<"base">>, S);
@@ -1107,8 +1217,8 @@ conflict_edit(Name, Bytes, #{conflict := #{index := I, files := Files, drafts :=
         wb_chunk_next when Mode =/= edit -> conflict_progress(S#{conflict := Updated#{chunk := Chunk+1}});
         wb_auto_chunk when Editable, Mode =/= edit -> resolve_draft(chunk, Bytes, S);
         wb_auto_file when Editable, Mode =/= edit -> resolve_draft(file, Bytes, S);
-        wb_keep_main when Editable, Mode =:= diff -> resolve_draft(main, Bytes, S);
-        wb_use_candidate when Editable, Mode =:= diff -> resolve_draft(candidate, Bytes, S);
+        wb_keep_main when Editable, Mode =:= diff, map_get(can_choose,C) -> resolve_draft(main, Bytes, S);
+        wb_use_candidate when Editable, Mode =:= diff, map_get(can_choose,C) -> resolve_draft(candidate, Bytes, S);
         wb_undo when Editable, Mode =/= edit ->
             case maps:get(undo,C) of
                 none -> S;
@@ -1157,7 +1267,7 @@ confirm_resolution(#{confirm := none, item := Item, conflict := #{files := Files
         " against main ", short(maps:get(<<"main_head">>,Item)),
         " with EUnit? The candidate and Codex history will stay intact."])}),
     set(wb_confirm, {label, "Verify resolution"}),
-    buttons(S#{confirm := resolution});
+    ask_confirmation(resolution, S);
 confirm_resolution(#{confirm := resolution, item := Item, target := Repo, selected := Id,
                      conflict := #{pin := Pin, drafts := Edits}} = S) ->
     Ready = buttons(S#{confirm := none}),
@@ -1230,9 +1340,13 @@ conflict_progress(#{conflict := #{done := Done, files := Files, mode := Mode} = 
     end}),
     set(wb_diff_panel,{show,Comparing}),
     set(wb_undo,[{show,Mode =/= edit},{enable,not Locked andalso maps:get(undo,C) =/= none}]),
+    Stamp = make_ref(),
+    [set(N, {data, Stamp}) || N <- [wb_auto_chunk, wb_auto_file, wb_keep_main,
+                                    wb_use_candidate, wb_undo, wb_conflict_mark]],
+    Updated = S#{conflict := C#{draft_stamp => Stamp, can_choose => false}},
     case Mode of
-        edit -> S;
-        _ -> conflict_summary(S,Locked)
+        edit -> Updated;
+        _ -> conflict_summary(Updated,Locked)
     end.
 
 %% Summary and numbered comparison are separate from the editable bytes.
@@ -1278,13 +1392,20 @@ conflict_summary(#{conflict := #{drafts := Drafts, mode := Mode, chunk := Pos} =
                 "   ·   Draft line ",integer_to_binary(Line),
                 "   ·   ",integer_to_binary(Ready)," ready to auto-resolve"])}),
             Auto = maps:get(auto,Selected),
-            set(wb_chunk_choices,{label,chunk_reason(Auto)}),
+            Advice = case {Ready,Mode,CanChoose} of
+                {0,summary,_} -> "No safe automatic edits in this file. Show the diff to choose a side or edit the resolution to combine both.";
+                {_,diff,false} -> "Open the editor to check the full source before choosing a resolution.";
+                {0,diff,true} -> "Choose a side for this chunk or edit the resolution to keep parts of both.";
+                {0,file_diff,_} -> "Switch to Selected chunk to choose a side, or edit the resolution.";
+                _ -> chunk_reason(Auto)
+            end,
+            set(wb_chunk_choices,{label,Advice}),
             set(wb_auto_chunk,{enable,not Locked andalso Auto =/= none}),
             Ready > 0
     end,
     case N of 0 -> set(wb_auto_chunk,{enable,false}); _ -> ok end,
     set(wb_auto_file,{enable,not Locked andalso CanAuto}),
-    S#{conflict := C#{chunk := Index}}.
+    S#{conflict := C#{chunk := Index, can_choose := CanChoose}}.
 
 %% Keep the two explicit side choices next to the exact chunk they affect.
 %% Never offer a one-sided replacement from a truncated or whole-file view.
@@ -1414,33 +1535,116 @@ clear(S) ->
     rows([], S).
 
 rows(Rows, S) ->
-    Labels = [row_label(R) || R <- Rows],
-    S1 = S#{rows := Rows},
+    S1 = render_cards(Rows, S),
     case Rows of
         [] ->
-            set(wb_rows, [{items, []}, {selected_index, -1}]),
             set(wb_detail, {label, "Select a work item to see its scope and worktree."}),
             set(wb_copy, {enable, false}),
             set(wb_copy_prompt, {show, false}),
-            set(wb_codex, {show, false}),
             set(wb_copy_extra, {show, false}),
             set(wb_copy_command, {enable, false}),
             set(wb_status, {label, "Next step"}),
             set(wb_hint, {label, "Select a work item for guidance."}),
             set(wb_command, {label, <<>>}),
             buttons(close_view(S1#{path := undefined, command := <<>>, extra := <<>>, prompt := undefined,
-                                   item := undefined, reviewed := undefined, previewed := undefined, confirm := none}));
+                                   selected := undefined, item := undefined, reviewed := undefined,
+                                   previewed := undefined, confirm := none}));
         [_ | _] ->
             I = index_of(maps:get(selected, S1), [maps:get(<<"id">>, R) || R <- Rows], 0),
-            set(wb_rows, [{items, Labels}, {selected_index, I}]),
             select(lists:nth(I + 1, Rows), S1)
     end.
 
+render_cards(Rows, #{rows := Rows} = S) -> S;
+render_cards(Rows, #{cards := Old} = S) ->
+    maps:foreach(fun(_, #{root := Root}) -> ok = gtkgs:destroy(Root) end, Old),
+    Cards = maps:from_list([{maps:get(<<"id">>, Item), card(Item)} || Item <- Rows]),
+    S#{rows := Rows, cards := Cards}.
+
+card(#{<<"id">> := Id} = Item) ->
+    Root = widget(frame, undefined, wb_rows, [{orient, vertical}, {spacing, 4},
+                                              {hexpand, true}, {class, "wb_card"}]),
+    Header = row(Root),
+    Title = label(Header, undefined, row_label(Item), "wb_section"),
+    Select = item_button(Header, Id, wb_select, "Details", "Show guidance, paths and command"),
+    Verbs = maps:get(<<"actions">>, Item, []),
+    Steps = [{Name, Text, Tip} || {Name, Verb, Text, Tip} <- actions(), lists:member(Verb, Verbs)],
+    Buttons = case codex_item(Item) andalso maps:get(<<"merge_status">>, Item, unknown) =:= <<"unmerged">> of
+        true ->
+            Chat = case maps:get(<<"state">>, Item) of
+                <<"exported">> -> "Open in ERM Chat";
+                _ -> "Resume Codex chat"
+            end,
+            [{wb_codex, Chat, "Open this thread without sending a request"} | Steps];
+        false -> Steps
+    end,
+    item_buttons(Root, Id, Buttons, #{root => Root, item => Item, title => Title, wb_select => Select}).
+
+item_buttons(_, _, [], Card) -> Card;
+item_buttons(Root, Id, Buttons, Card) ->
+    {Group, Rest} = lists:split(min(4, length(Buttons)), Buttons),
+    Line = row(Root),
+    Next = lists:foldl(fun({Name, Text, Tip}, Acc) ->
+        Ref = item_button(Line, Id, Name, Text, Tip),
+        %% A resolved merge is also gated on reviewing the exact preview.
+        case Name =:= wb_merge andalso is_map(maps:get(<<"resolution">>, maps:get(item, Acc), null)) of
+            true -> set(Ref, {show, false});
+            false -> ok
+        end,
+        Acc#{Name => Ref}
+    end, Card, Group),
+    item_buttons(Root, Id, Rest, Next).
+
+item_button(Parent, Id, Name, Text, Tip) ->
+    Style = case Name of
+        wb_codex -> [{class, "wb_primary"}];
+        _ -> primary(Name)
+    end,
+    button(Parent, undefined, item_icon(Name) ++ Text,
+           [{data, {work_item, Id, Name}}, {tooltip, Tip},
+            {accessible_label, Text}, {show, Name =/= wb_accept} | Style]).
+
+%% Keep decorative symbols out of the action registry and accessible names.
+item_icon(wb_export) -> "↑  ";
+item_icon(wb_prepare) -> "↓  ";
+item_icon(wb_review) -> "±  ";
+item_icon(wb_preview) -> "⊕  ";
+item_icon(wb_log) -> "≡  ";
+item_icon(wb_report) -> "✎  ";
+item_icon(wb_abort_checks) -> "■  ";
+item_icon(wb_verify) -> "▶  ";
+item_icon(wb_retry) -> "↻  ";
+item_icon(wb_repair) -> "⚒  ";
+item_icon(wb_accept) -> "✓  ";
+item_icon(wb_queue) -> "＋  ";
+item_icon(wb_merge) -> "↳  ";
+item_icon(wb_followup) -> "→  ";
+item_icon(wb_recover) -> "↺  ";
+item_icon(wb_learned) -> "✓  ";
+item_icon(wb_history) -> "◷  ";
+item_icon(_) -> "".
+
+status_icon(<<"Merged", _/binary>>) -> <<"✓"/utf8>>;
+status_icon(<<"EUnit passed">>) -> <<"✓"/utf8>>;
+status_icon(<<"Accepted on work branch">>) -> <<"✓"/utf8>>;
+status_icon(<<"Awaiting patch">>) -> <<"◷"/utf8>>;
+status_icon(<<"Checkout needs attention">>) -> <<"⚠"/utf8>>;
+status_icon(<<"Patch needs repair">>) -> <<"⚠"/utf8>>;
+status_icon(<<"Snapshot missing">>) -> <<"⚠"/utf8>>;
+status_icon(<<"Verification failed", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Merge blocked", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Merge verification failed", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Recovery", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Verification aborted", _/binary>>) -> <<"■"/utf8>>;
+status_icon(<<"Verifying", _/binary>>) -> <<"◷"/utf8>>;
+status_icon(<<"Queued", _/binary>>) -> <<"◷"/utf8>>;
+status_icon(<<"Merge in progress">>) -> <<"◷"/utf8>>;
+status_icon(_) -> <<"◆"/utf8>>.
+
 row_label(#{<<"title">> := T, <<"status_label">> := Status}) ->
-    <<(line(T))/binary, "  ·  "/utf8, (line(Status))/binary>>;
+    <<(status_icon(Status))/binary, "  ", (line(T))/binary, "  ·  "/utf8, (line(Status))/binary>>;
 row_label(#{<<"title">> := Title, <<"state">> := State}) when is_binary(Title), is_binary(State) ->
     Label = binary:replace(line(State), <<"_">>, <<" ">>, [global]),
-    <<(line(Title))/binary, "  ·  "/utf8, Label/binary>>;
+    row_label(#{<<"title">> => Title, <<"status_label">> => Label});
 row_label(_) -> <<"Unavailable item">>.
 
 select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path), is_binary(Scope) ->
@@ -1474,12 +1678,6 @@ select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path
     set(wb_copy_extra, [{label, ExtraLabel}, {show, Extra =/= <<>> andalso Extra =/= Path}]),
     Prompt = prompt_identity(Row, filename:extension(Extra)),
     set(wb_copy_prompt, {show, Prompt =/= undefined}),
-    ChatLabel = case maps:get(<<"state">>, Row) of
-        <<"exported">> -> "Open in ERM Chat";
-        _ -> "Resume Codex chat"
-    end,
-    set(wb_codex, [{label, ChatLabel}, {show, codex_item(Row) andalso
-        maps:get(<<"merge_status">>, Row, unknown) =:= <<"unmerged">>}]),
     set(wb_hint, [{label, string:slice(Detail, 0, 420)}, {tooltip, Detail}]),
     set(wb_command, {label, line(Cmd)}),
     set(wb_copy_command, {enable, Cmd =/= <<>>}),
@@ -1489,8 +1687,14 @@ select(_, S) ->
     set(wb_detail, {label, "No worktree recorded."}),
     set(wb_copy, {enable, false}),
     set(wb_copy_prompt, {show, false}),
-    set(wb_codex, {show, false}),
-    buttons(close_view(S#{path := undefined, prompt := undefined, item := undefined, confirm := none})).
+    set(wb_copy_extra, {show, false}),
+    set(wb_copy_command, {enable, false}),
+    set(wb_command, {label, <<>>}),
+    set(wb_status, {label, "Unavailable item"}),
+    set(wb_hint, {label, "No guidance available."}),
+    buttons(close_view(S#{path := undefined, prompt := undefined, command := <<>>, extra := <<>>,
+                          selected := undefined, reviewed := undefined, previewed := undefined,
+                          item := undefined, confirm := none})).
 
 prompt_identity(#{<<"state">> := <<"exported">>, <<"token">> := Token, <<"base">> := Base},
                 <<".gz">>) when is_binary(Token), is_binary(Base) ->
@@ -1507,9 +1711,9 @@ line(_) -> <<>>.
 
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
-                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker, wb_retry_eligible, wb_release,
+                                  wb_scope, wb_new, wb_session, wb_find, wb_start_worker, wb_stop_worker, wb_retry_eligible, wb_release,
                                   wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy, wb_pool_timeout,
-                                  wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
+                                  wb_confirm, wb_cancel]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) ->
     Text = line(unicode:characters_to_binary(T)),
@@ -1538,11 +1742,11 @@ build(Repo) ->
     RepoRow = row(Root),
     entry(RepoRow, wb_repo, "Absolute path to your trusted repository", [{text, Repo}, {change_events, true}]),
     button(RepoRow, wb_trust, "Trust & open", [{tooltip, "Remember this trusted Git checkout on this computer"}]),
-    button(RepoRow, wb_refresh, "Refresh", []),
+    button(RepoRow, wb_refresh, "↻ Refresh", []),
     button(RepoRow, wb_forget, "Forget", [{enable, false}, {tooltip, "Remove the saved path and preserve all work"}]),
     Search = row(Root),
     entry(Search, wb_query, "Describe your work. Press Enter to find it.", []),
-    button(Search, wb_find, "Find", []),
+    button(Search, wb_find, "⌕ Find", []),
     widget(label, undefined, Search, [{label, "Scope"}]),
     entry(Search, wb_scope, "Application scope (comma-separated)", [{text, "apps/erm"}, {hexpand, false}, {width_chars, 12}]),
     Actions = row(Root),
@@ -1583,11 +1787,11 @@ build(Repo) ->
     button(Policy, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
     label(PoolBox, wb_pool_note, "Loading verifier settings…", "wb_note"),
     label(Root, undefined, "Work items", "wb_section"),
-    widget(listbox, wb_rows, Root, [{items, []}, {expand, true}, {min_height, 120}, {accessible_label, "Work items"}]),
+    List = widget(scrolled, wb_list, Root, [{expand, true}, {min_height, 180},
+                                            {hscroll, automatic}, {vscroll, automatic}]),
+    widget(frame, wb_rows, List, [{orient, vertical}, {spacing, 5}, {hexpand, true}]),
     Details = row(Root),
     label(Details, wb_detail, "Select a work item to see its scope and worktree.", "wb_path"),
-    button(Details, wb_codex, "Open in ERM Chat", [{show, false}, {class, "wb_primary"},
-        {tooltip, "View the Codex thread for this work item. Sending a request is a separate action."}]),
     button(Details, wb_copy_prompt, "Copy ChatGPT prompt", [{show, false},
         {tooltip, "Copy instructions that identify this snapshot and its expected reply"}]),
     button(Details, wb_copy, "Copy path", [{enable, false}]),
@@ -1597,15 +1801,6 @@ build(Repo) ->
     button(Next, wb_copy_command, "Copy command", [{enable, false},
                                                   {tooltip, "Copy to the clipboard without running"}]),
     label(Root, wb_hint, "Select a work item for guidance.", "wb_note"),
-    Steps = row(Root),
-    [button(case Name of
-                wb_conflicts -> Next;
-                wb_discard_resolution -> Next;
-                wb_chat_history -> Details;
-                _ -> Steps
-            end,
-            Name, Text, [{show, false}, {tooltip, Tip} | primary(Name)]) ||
-        {Name, _, Text, Tip} <- actions()],
     label(Root, wb_command, "", "wb_path"),
     View = widget(frame, wb_view_bar, Root, [{orient, horizontal}, {spacing, 8}, {show, false}]),
     label(View, wb_view_title, "", "wb_section"),
@@ -1717,6 +1912,7 @@ css() -> <<".erm_workbench { background: {{bg}}; color: {{text}}; font-family: {
 ".erm_workbench .wb_path { font-family: monospace; font-size: {{13px}}; }"
 ".erm_workbench .wb_diff, .erm_workbench .wb_diff text { background: {{input}}; color: {{text}};"
 " font-family: monospace; font-size: {{13px}}; padding: 6px; }"
+".erm_workbench .wb_card { background: {{surface}}; padding: 6px 8px; border-radius: 8px; }"
 ".erm_workbench list { background: {{surface}}; border-radius: 8px; }"
 ".erm_workbench row { padding: 5px 8px; border-bottom: 1px solid {{border}}; }"
 ".erm_workbench row:selected { background: {{tint}}; }"
@@ -1728,4 +1924,6 @@ css() -> <<".erm_workbench { background: {{bg}}; color: {{text}}; font-family: {
 ".erm_workbench button.wb_primary { background: {{accent}}; border-color: {{accent}}; }"
 ".erm_workbench button.wb_primary:hover { background: {{accent_hover}}; }"
 ".erm_workbench .wb_primary label { color: {{on_accent}}; font-weight: 600; }"
+".erm_workbench button.wb_primary:disabled { background: {{button}}; border-color: {{border}}; }"
+".erm_workbench button.wb_primary:disabled label { color: {{text}}; }"
 ".erm_workbench button:disabled { opacity: 0.5; }">>.
