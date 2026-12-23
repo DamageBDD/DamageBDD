@@ -25,6 +25,18 @@ button_changes_test() ->
     ?assertEqual(<<"Removes the “Show changes” button. Removes the actions function."/utf8>>,
                  describe(<<"wb.erl">>, C, <<>>)).
 
+card_captions_test() ->
+    A = <<"build() ->\n    button(Row, wb_codex, \"Open in ERM Chat\", []),\n"
+          "    button(Row, wb_refresh, \"Refresh\", []),\n"
+          "    button(Row, wb_find, \"Find\", []).\n">>,
+    B = <<"build() ->\n    button(Row, wb_refresh, \"↻ Refresh\", []),\n"
+          "    button(Row, wb_find, \"⌕ Find\", []),\n"
+          "    [{wb_codex, Chat, \"Open this thread\"} | Steps].\n"/utf8>>,
+    ?assertEqual(<<"Updates the build function.">>, describe(<<"work.erl">>, A, B)),
+    WithoutFind = binary:replace(B, <<"    button(Row, wb_find, \"⌕ Find\", []),\n"/utf8>>, <<>>),
+    ?assertEqual(<<"Removes the “Find” button. Updates the build function."/utf8>>,
+                 describe(<<"work.erl">>, A, WithoutFind)).
+
 section_changes_test() ->
     A = <<"# Guide\nIntro\n\n## Résumé\nSecret line"/utf8>>,
     B = <<"# Guide\nIntro\n\n## Résumé\nReplacement"/utf8>>,

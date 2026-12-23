@@ -1,14 +1,13 @@
 %% Pure, bounded line comparison for the local Workbench editor. LF belongs
 %% to its line, so an edit never invents a newline or normalises CRLF.
 -module(erm_work_line_diff).
--export([changes/2, render/2, preview/2]).
+-export([changes/2, render/2, preview/2, chunk_preview/4]).
 
 -define(MAX_LINES, 65535).
 -define(MAX_BYTES, (4 bsl 20)).
 -define(MAX_DISTANCE, 512).
 -define(MAX_COMPARE, (32 bsl 20)).
 -define(MAX_DISPLAY, (256 bsl 10)).
--define(HEADER, <<"  Old   New   Change\n">>).
 -define(TRUNCATED, <<"... Diff truncated. Open the editor to inspect the full file.\n">>).
 
 %% Zero-based, half-open ranges in Old. Only the exact comparison is
@@ -27,22 +26,75 @@ changes(Old, New) ->
 -spec render(binary(),binary()) -> binary().
 render(Old, New) -> element(2,preview(Old,New)).
 
+%% Use the two pinned sources, never the evolving draft, for file numbers.
+%% Both columns fall back together if either origin cannot be proven.
+-spec chunk_preview(binary(),binary(),binary(),binary()) ->
+    {file | chunk, complete | limited, binary()}.
+chunk_preview(Main,Candidate,Left,Right) ->
+    case {origin(Main,Left),origin(Candidate,Right)} of
+        {X,Y} when is_integer(X), is_integer(Y) ->
+            {Status,Text} = preview(Left,Right,X,Y),
+            {file,Status,Text};
+        _ ->
+            {Status,Text} = preview(Left,Right),
+            {chunk,Status,Text}
+    end.
+
+origin(File,File) when is_binary(File), File =/= <<>>, byte_size(File) =< ?MAX_BYTES -> 0;
+origin(File,Block) when is_binary(File), byte_size(File) =< ?MAX_BYTES,
+                        byte_size(Block) > 0, byte_size(Block) =< byte_size(File) ->
+    case binary:last(Block) of
+        $\n ->
+            %% Include a line boundary in the search. Look for a second
+            %% match one byte later so overlapping repetitions count too.
+            Source = <<"\n",File/binary>>,
+            Key = binary:compile_pattern(<<"\n",Block/binary>>),
+            case binary:match(Source,Key) of
+                nomatch -> unknown;
+                {At,_} ->
+                    case binary:match(Source,Key,[{scope,{At+1,byte_size(File)-At}}]) of
+                        nomatch -> count_lf(binary:part(File,0,At),0);
+                        _ -> unknown
+                    end
+            end;
+        _ ->
+            %% Only the final line may lack its terminator.
+            At = byte_size(File)-byte_size(Block),
+            case (At =:= 0 orelse binary:at(File,At-1) =:= $\n) andalso
+                 binary:part(File,At,byte_size(Block)) =:= Block of
+                true -> count_lf(binary:part(File,0,At),0);
+                false -> unknown
+            end
+    end;
+origin(_,_) -> unknown.
+
+%% Count in constant space even for a newline-heavy source.
+count_lf(<<$\n,Rest/binary>>,N) -> count_lf(Rest,N+1);
+count_lf(<<_,Rest/binary>>,N) -> count_lf(Rest,N);
+count_lf(<<>>,N) -> N.
+
 %% A choice between alternatives must be based on a complete display.
 %% Source text may itself contain the truncation notice.
 -spec preview(binary(),binary()) -> {complete | limited, binary()}.
-preview(Same, Same) -> {complete,<<"No changes.">>};
-preview(Old, New) ->
+preview(Old, New) -> preview(Old, New, 0, 0).
+
+preview(Same, Same, _, _) -> {complete,<<"No changes.">>};
+preview(Old, New, X, Y) ->
     try
         {Kind,A,B,Spans} = compare(Old, New),
+        Last = max(X+tuple_size(A),Y+tuple_size(B)),
+        W = max(5,byte_size(integer_to_binary(Last))),
+        Header = [column(<<"Old">>,W),$\s,column(<<"New">>,W),<<"   Change\n">>],
         Head = case Kind of
-            exact -> ?HEADER;
-            coarse -> [<<"Large change. Showing the entire changed region as one replacement.\n">>, ?HEADER]
+            exact -> Header;
+            coarse -> [<<"Large change. Showing the entire changed region as one replacement.\n">>, Header]
         end,
-        Output = hunks(Spans,A,B,0,0,emit(Head,{?MAX_DISPLAY-byte_size(?TRUNCATED),[]})),
+        Initial = {?MAX_DISPLAY-byte_size(?TRUNCATED),[],{X,Y,W}},
+        Output = hunks(Spans,A,B,0,0,emit(Head,Initial)),
         finish(complete,Output)
     catch
         throw:too_large -> {limited,<<"File too large for a numbered diff. Open the editor to compare the files.">>};
-        throw:{truncated,Acc} -> finish(limited,{0,[?TRUNCATED|Acc]})
+        throw:{truncated,Acc} -> finish(limited,{0,[?TRUNCATED|Acc],none})
     end.
 
 compare(Old,New) when byte_size(Old) =< ?MAX_BYTES, byte_size(New) =< ?MAX_BYTES ->
@@ -118,44 +170,44 @@ hunks([{I,End,J,Stop}|More],A,B,X,Y,Acc) ->
     Added = rows(B,J,Stop,0,J+1,$+,Removed),
     hunks(More,A,B,End,Stop,Added).
 
-context(A,X,Y,N,Before,After,Acc) when N > Before+After ->
+context(A,X,Y,N,Before,After,{_,_,{_,_,W}}=Acc) when N > Before+After ->
     Head = rows(A,X,X+Before,X+1,Y+1,$\s,Acc),
-    Gap = emit([<<"              ... ">>,integer_to_binary(N-Before-After),
+    Gap = emit([indent(W),<<"... ">>,integer_to_binary(N-Before-After),
                 <<" unchanged ...\n">>],Head),
     Skip = N-After,
     rows(A,X+Skip,X+N,X+Skip+1,Y+Skip+1,$\s,Gap);
 context(A,X,Y,N,_,_,Acc) -> rows(A,X,X+N,X+1,Y+1,$\s,Acc).
 
 rows(_,End,End,_,_,_,Acc) -> Acc;
-rows(T,I,End,X,Y,Op,Acc) ->
-    Row = [number(X),$\s,number(Y),$\s,Op,$\s,body(element(I+1,T))],
+rows(T,I,End,X,Y,Op,{_,_,{Old,New,W}}=Acc) ->
+    Row = [number(X,Old,W),$\s,number(Y,New,W),$\s,Op,$\s,body(element(I+1,T),W)],
     rows(T,I+1,End,next(X),next(Y),Op,emit(Row,Acc)).
 
 next(0) -> 0;
 next(N) -> N+1.
 
-number(0) -> <<"     ">>;
-number(N) ->
-    Digits = integer_to_binary(N),
-    [binary:part(<<"     ">>,0,5-byte_size(Digits)),Digits].
+number(0,_,W) -> binary:copy(<<" ">>,W);
+number(N,Offset,W) -> column(integer_to_binary(N+Offset),W).
+column(Text,W) -> [binary:copy(<<" ">>,W-byte_size(Text)),Text].
+indent(W) -> binary:copy(<<" ">>,W*2+4).
 
-body(Line) ->
+body(Line,W) ->
     Size = byte_size(Line),
     case Line of
         <<Text:(Size-2)/binary,"\r\n">> -> [Text,<<" [CRLF]\n">>];
         <<_:(Size-1)/binary,"\n">> -> Line;
-        _ -> [Line,<<"\n              \\ No newline at end of file\n">>]
+        _ -> [Line,$\n,indent(W),<<"\\ No newline at end of file\n">>]
     end.
 
 %% Stop at a complete row. Never split a UTF-8 sequence or present a
 %% partial line as if it were the actual replacement.
-emit(Row,{Remaining,Acc}) ->
+emit(Row,{Remaining,Acc,Format}) ->
     case Remaining-iolist_size(Row) of
-        N when N >= 0 -> {N,[Row|Acc]};
+        N when N >= 0 -> {N,[Row|Acc],Format};
         _ -> throw({truncated,Acc})
     end.
 
-finish(Status,{_,Acc}) ->
+finish(Status,{_,Acc,_}) ->
     case unicode:characters_to_binary(lists:reverse(Acc)) of
         Text when is_binary(Text) -> {Status,Text};
         _ -> {limited,<<"Cannot display non-UTF-8 text.">>}

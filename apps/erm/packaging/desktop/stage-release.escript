@@ -206,6 +206,7 @@ verify_workbench(Ebin, Preloaded) ->
                 ["erm_workbench", "erm_work_ecai", "erm_work", "erm_work_os",
                  "erm_work_git", "erm_work_store", "erm_work_legacy", "erm_work_flow", "erm_work_release",
                  "erm_work_resolution", "erm_work_chunks", "erm_work_line_diff",
+                 "erm_work_chunk_review", "erm_work_chunk_brief", "erm_work_diff_color",
                  "erm_work_change_summary", "erm_work_patch_view",
                  "erm_work_inbox", "erm_work_info", "erm_work_trust", "erm_work_deps",
                  "erm_work_verify", "erm_work_eunit_guard", "erm_work_pool", "erm_work_semantic", "erm_work_auto", "erm_work_watch",

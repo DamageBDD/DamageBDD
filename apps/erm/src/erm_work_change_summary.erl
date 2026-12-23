@@ -39,7 +39,12 @@ source(Before, After) ->
     Attr = fun(<<"-",_/binary>>, _) -> true; (_, _) -> false end,
     OldAttrs = maps:filter(Attr, Old),
     NewAttrs = maps:filter(Attr, New),
-    changes(buttons(Before), buttons(After), button) ++
+    %% A button can move from a fixed row into a per-item menu, where its
+    %% caption is chosen at runtime. Do not report that control as removed.
+    Buttons = buttons(Before),
+    AfterButtons = buttons(After),
+    Retained = maps:with(dynamic_buttons(After), Buttons),
+    changes(Buttons, maps:merge(Retained,AfterButtons), button) ++
         changes(OldAttrs, NewAttrs, declaration) ++
         changes(maps:without(maps:keys(OldAttrs), Old), maps:without(maps:keys(NewAttrs), New), function).
 
@@ -49,7 +54,20 @@ buttons(Bin) ->
                 "[ \\t]*(?:<<\"[a-z0-9_]+\">>,[ \\t]*)?\"([^\"\\r\\n]{1,80})\",">>,
     case re:run(Bin, Pattern, [multiline, global, {capture, [1,2], binary}]) of
         nomatch -> #{};
-        {match, Hits} -> maps:from_list([{Id, Name} || [Id, Name] <- Hits, printable(Name)])
+        {match, Hits} -> maps:from_list([{Id, Name} || [Id, Label] <- Hits,
+                                       Name <- [caption(Label)], printable(Name)])
+    end.
+
+%% Ignore a leading decorative symbol when comparing readable captions.
+caption(<<Symbol/utf8, " ", Text/binary>>) when Symbol =:= 16#21BB; Symbol =:= 16#2315 ->
+    string:trim(Text,leading," ");
+caption(Text) -> Text.
+
+dynamic_buttons(Bin) ->
+    Pattern = <<"^[ \\t]*\\[?\\{(wb_[a-z0-9_]+),[ \\t]*[A-Z][A-Za-z0-9_]*,[ \\t]*\"">>,
+    case re:run(Bin,Pattern,[multiline,global,{capture,[1],binary}]) of
+        nomatch -> [];
+        {match,Hits} -> [Id || [Id] <- Hits]
     end.
 
 %% Index text from one column-zero declaration or heading to the next.

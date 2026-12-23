@@ -26,7 +26,7 @@ inspect(#{<<"base">> := Base, <<"main">> := Main, <<"candidate">> := Candidate,
                 %% delimiter. Do not guess whether that newline belongs.
                 ensure(lists:all(fun(T) -> T =:= <<>> orelse binary:last(T) =:= $\n end, Inputs)
                        orelse not lists:any(fun(#{block := B}) -> ends_with(Original, B) end, Chunks)),
-                {ok, [C#{auto => suggest(Path,C)} || C <- Chunks]}
+                {ok, [C#{auto => suggest(Path,C,Candidate)} || C <- Chunks]}
         end
     catch throw:manual -> manual end;
 inspect(_, _) -> manual.
@@ -81,15 +81,96 @@ marker(T, Offset) ->
             end
     end.
 
-suggest(_, #{main := T,candidate := T}) -> {same,T};
-suggest(_, #{main := B,base := B,candidate := T}) -> {candidate,T};
-suggest(_, #{candidate := B,base := B,main := T}) -> {main,T};
-suggest(Path, #{base := B,main := M,candidate := C}) when byte_size(B)+byte_size(M)+byte_size(C) =< 65536 ->
+suggest(_, #{main := T,candidate := T},_) -> {same,T};
+suggest(_, #{main := B,base := B,candidate := T},_) -> {candidate,T};
+suggest(_, #{candidate := B,base := B,main := T},_) -> {main,T};
+suggest(Path, #{base := B,main := M,candidate := C},Source) when byte_size(B)+byte_size(M)+byte_size(C) =< 65536 ->
     case separate(B,M,C) of
-        none -> exports(filename:extension(Path),B,M,C);
+        none -> structural(filename:extension(Path),B,M,C,Source);
         Result -> Result
     end;
-suggest(_, _) -> none.
+suggest(_, _, _) -> none.
+
+structural(<<".erl">>, <<"handle_info({gtkgs, ",_/binary>>=B, M, <<"click(",_/binary>>=C, Source) ->
+    try clicks(B,M,C,Source) catch throw:manual -> none end;
+structural(<<".erl">>, <<" ",_/binary>>=B, M, C, _) ->
+    try fields(B,M,C) catch throw:manual -> none end;
+structural(Ext,B,M,C,_) -> exports(Ext,B,M,C).
+
+%% A single unchanged GTK handler was moved to click/2. Move the complete
+%% clauses main inserted immediately above it using the same direct rename.
+%% Only anonymous data/args may disappear. All guards and bodies stay intact.
+clicks(B,M,C,Source) ->
+    ensure(byte_size(M) =< 8192 andalso byte_size(Source) =< 524288 andalso ends_with(M,B)),
+    Eol = case ends_with(B,<<"\r\n">>) of true -> <<"\r\n">>; false -> <<"\n">> end,
+    Head = binary:part(B,0,byte_size(B)-byte_size(Eol)),
+    {Name,New} = click_head(Head),
+    ensure(ends_with(New,<<" ->">>) andalso C =:= <<New/binary,Eol/binary>>),
+    Added = binary:part(M,0,byte_size(M)-byte_size(B)),
+    Lines = binary:split(Added,Eol,[global]),
+    ensure(length(Lines) =< 65 andalso binary:match(Added,[<<"\"\"\"">>,<<"%">>]) =:= nomatch),
+    Converted = click_clauses(Lines,[Name],Source),
+    {clicks,iolist_to_binary(lists:join(Eol,Converted ++ [C]))}.
+
+click_head(Line) ->
+    Pattern = <<"\\Ahandle_info\\(\\{gtkgs, (wb_[a-z0-9_]+), click, _, _\\}, "
+                "(#\\{job := idle, confirm := none(?:, [a-z][a-z0-9_]* := [A-Z][A-Za-z0-9_]*)*\\} = S\\)(?: ->)?)\\z">>,
+    case re:run(Line,Pattern,[{capture,[1,2],binary}]) of
+        {match,[Name,Args]} -> {Name,<<"click(",Name/binary,", ",Args/binary>>};
+        _ -> throw(manual)
+    end.
+
+click_clauses([<<>>],_,_) -> [];
+click_clauses([Head|Rest],Seen,Source) ->
+    {Name,New} = click_head(Head),
+    ensure(not lists:member(Name,Seen)),
+    ensure(re:run(Source,<<"\\bclick\\s*\\(\\s*",Name/binary,"\\s*,">>,[{capture,none}]) =:= nomatch),
+    {Body,Next} = lists:splitwith(fun(<<"    ",_/binary>>) -> true; (_) -> false end,Rest),
+    ensure(Body =/= []),
+    [Reply|Prior] = lists:reverse(Body),
+    ensure(re:run(Reply,<<"^    \\{noreply,[^;\\r\\n]+\\};$">>,[{capture,none}]) =:= match),
+    ensure(lists:all(fun(L) -> not ends_with(L,<<";">>) andalso not ends_with(L,<<".">>) end,Prior)),
+    ensure(ends_with(New,<<" ->">>) orelse
+           re:run(hd(Body),<<"^ +when .+ ->$">>,[{capture,none}]) =:= match),
+    [New|Body] ++ click_clauses(Next,[Name|Seen],Source);
+click_clauses(_,_,_) -> throw(manual).
+
+%% A continued map update with independent new literal resets. Keep exact
+%% punctuation and order. Never guess about expressions, removals, changed
+%% values, duplicate keys or two insertions occupying the same gap.
+fields(B,M,C) ->
+    {Indent,Base,Tail} = reset_fields(B),
+    Additions = fun(T) ->
+        case reset_fields(T) of
+            {Indent,Items,Tail} ->
+                ensure([X || X <- Items, lists:member(X,Base)] =:= Base),
+                Items;
+            _ -> throw(manual)
+        end
+    end,
+    Main = Additions(M),
+    Candidate = Additions(C),
+    ToLines = fun(Items) -> iolist_to_binary([[X,$\n] || X <- Items]) end,
+    case separate_lines(ToLines(Base),ToLines(Main),ToLines(Candidate)) of
+        {lines,Result} ->
+            Entries = binary:split(Result,<<"\n">>,[global,trim]),
+            Keys = [hd(binary:split(E,<<" ">>)) || E <- Entries],
+            ensure(length(Keys) =:= length(lists:usort(Keys))),
+            {fields,iolist_to_binary([Indent,lists:join(", ",Entries),Tail])};
+        none -> none
+    end.
+
+reset_fields(Text) ->
+    ensure(byte_size(Text) =< 2048),
+    case re:run(Text,<<"\\A( +)([a-z0-9_ :=,]+)(\\}\\)*[;.,]?\\r?\\n)\\z">>,[{capture,all_but_first,binary}]) of
+        {match,[Indent,Body,Tail]} ->
+            Entries = binary:split(Body,<<", ">>,[global]),
+            Valid = fun(X) -> re:run(X,<<"\\A[a-z][a-z0-9_]* := (?:undefined|none|false|null)\\z">>,
+                                    [{capture,none}]) =:= match end,
+            ensure(length(Entries) =< 64 andalso lists:all(Valid,Entries)),
+            {Indent,Entries,Tail};
+        _ -> throw(manual)
+    end.
 
 %% Merge complete line ranges only. Identical edits coalesce. Insertions
 %% sharing an anchor with another edit are deliberately left for review.
@@ -98,8 +179,28 @@ separate(B,M,C) ->
     %% in different ways. Bound the total comparison cost per block too.
     case unique(B) andalso unique(M) andalso unique(C) of
         true -> separate_lines(B,M,C);
-        false -> none
+        false -> aligned(B,M,C)
     end.
+
+%% Repeated blank lines or terminators are harmless when they stay in exactly
+%% the same positions and every changed line has only one possible position.
+aligned(B,M,C) ->
+    [Base,Main,Candidate] = [binary:split(X,<<"\n">>,[global]) || X <- [B,M,C]],
+    try
+        ensure(length(Base) =< 513 andalso length(Base) =:= length(Main)
+               andalso length(Base) =:= length(Candidate)),
+        Rows = lists:zip3(Base,Main,Candidate),
+        Stable = lists:usort([S || {S,S,S} <- Rows]),
+        Vary = lists:append([lists:usort([X,Y,Z]) || {X,Y,Z} <- Rows, X =/= Y orelse X =/= Z]),
+        ensure(length(Stable)+length(Vary) =:= length(lists:usort(Stable++Vary))),
+        Text = [case Row of
+            {L,L,R} -> R;
+            {L,R,L} -> R;
+            {_,R,R} -> R;
+            _ -> throw(manual)
+        end || Row <- Rows],
+        {lines,iolist_to_binary(lists:join(<<"\n">>,Text))}
+    catch throw:manual -> none end.
 
 unique(Text) ->
     Lines = binary:split(Text,<<"\n">>,[global]),
@@ -164,7 +265,11 @@ export_list(_) -> none.
 resolve(Row, Text, Which, Index) ->
     case inspect(Row,Text) of
         {ok,Chunks} when Index >= 1, Index =< length(Chunks) ->
-            Selected = case Which of file -> Chunks; _ -> [lists:nth(Index,Chunks)] end,
+            Selected = case Which of
+                file -> Chunks;
+                {file,Skip} -> [C || C = #{start := S} <- Chunks,not is_map_key(S,Skip)];
+                _ -> [lists:nth(Index,Chunks)]
+            end,
             Edits = [{S,S+byte_size(B),Result} || #{start := S,block := B}=C <- Selected,
                        {_,Result} <- [choice(Which,C)]],
             Result = iolist_to_binary(replace(Text,Edits,0)),
@@ -177,6 +282,7 @@ resolve(Row, Text, Which, Index) ->
 choice(main, C) -> {main,maps:get(main,C)};
 choice(candidate, C) -> {candidate,maps:get(candidate,C)};
 choice(file, C) -> maps:get(auto,C);
+choice({file,_}, C) -> maps:get(auto,C);
 choice(chunk, C) -> maps:get(auto,C).
 
 replace(Text,[],At) -> part(Text,At,byte_size(Text));
