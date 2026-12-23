@@ -74,6 +74,16 @@
 -define(STATE_VERSION, 2).
 -define(DEFAULT_LATEST_WINDOW, 100).
 
+%% The isolated catalog suite supplies a deterministic metadata source.
+%% Its BEAM path also gives the scan cache a real, stable file identity.
+-ifdef(PLAYLIST_METADATA_FIXTURE).
+-define(FFPROBE, code:which(?PLAYLIST_METADATA_FIXTURE)).
+-define(METADATA_TOOL, ?PLAYLIST_METADATA_FIXTURE).
+-else.
+-define(FFPROBE, os:find_executable("ffprobe")).
+-define(METADATA_TOOL, media_scan).
+-endif.
+
 -record(st, {
     order = [] :: [integer()],
     cur = undefined :: undefined | integer(),
@@ -367,7 +377,7 @@ code_change(_V, S, _Extra) ->
 %% playlist owner, so playback position and GTK status reads remain responsive.
 ensure_scan(From, _Force, S = #st{scan = Scan}) when is_map(Scan) ->
     Waiters = [From | maps:get(waiters, Scan)],
-    Basis = {scan_source_dirs(S), probe_identity(os:find_executable("ffprobe"))},
+    Basis = {scan_source_dirs(S), probe_identity(?FFPROBE)},
     case Basis =:= {maps:get(dirs, Scan), maps:get(probe, Scan)} of
         true -> {noreply, S#st{scan = Scan#{waiters => Waiters}}};
         false ->
@@ -381,7 +391,7 @@ ensure_scan(From, _Force, S = #st{scan = Scan}) when is_map(Scan) ->
 ensure_scan(From, Force, S) ->
     Dirs = scan_source_dirs(S),
     Fresh = S#st.scan_last =/= undefined andalso S#st.scan_dirs =:= Dirs andalso
-        S#st.scan_probe =:= probe_identity(os:find_executable("ffprobe")) andalso
+        S#st.scan_probe =:= probe_identity(?FFPROBE) andalso
         erlang:monotonic_time(millisecond) - S#st.scan_last < scan_interval(),
     case not Force andalso Fresh of
         true -> {reply, {ok, length(S#st.order)}, S};
@@ -398,7 +408,7 @@ start_scan(S0) ->
     S = cancel_scan_timer(S0),
     Parent = self(), Ref = make_ref(), Dirs = scan_source_dirs(S),
     Existing = tracks_by_path(), Cache = S#st.scan_cache,
-    Probe = os:find_executable("ffprobe"),
+    Probe = ?FFPROBE,
     Status = #{phase => scanning, source_dirs => Dirs, missing_dirs => [],
                discovered => 0, processed => 0, probe_failures => 0,
                ffprobe_available => Probe =/= false, last_error => undefined},
@@ -925,7 +935,7 @@ refresh_track_file_fields(T = #track{path = Path}) ->
     end.
 
 probe_metadata(Path) ->
-    case probe_metadata_result(Path, os:find_executable("ffprobe")) of
+    case probe_metadata_result(Path, ?FFPROBE) of
         {ok, Tags} -> Tags;
         {error, _} -> #{}
     end.
@@ -938,7 +948,7 @@ probe_metadata_result(Path, _Ffprobe) ->
             "-show_entries",
             "format_tags=title,artist,album,genre,bpm,TBPM,tempo:stream_tags=title,artist,album,genre,bpm,TBPM,tempo",
             "-of","default=noprint_wrappers=1","-i",to_text(Path)],
-    case media_scan:probe(Args, 65536) of
+    case ?METADATA_TOOL:probe(Args, 65536) of
         {ok, Output} ->
             case unicode:characters_to_list(Output) of
                 Text when is_list(Text) -> {ok, parse_ffprobe_tags(Text)};

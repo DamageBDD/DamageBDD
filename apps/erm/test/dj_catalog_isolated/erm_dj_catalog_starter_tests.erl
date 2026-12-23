@@ -2,7 +2,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -ifndef(erm_isolated).
-isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.escript").
 -else.
 -define(C,erm_dj_catalog).
 -define(F,erm_dj_catalog_fixture).

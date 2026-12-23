@@ -114,7 +114,7 @@ The Lens checks cover button icons, responsive sizing and keyboard focus.
 Run the suites from the repository root with built JSX dependencies available.
 
 ```sh
-ERL_LIBS=_build/default/lib sh apps/erm/test/dj_catalog_isolated/run.sh
+ERL_LIBS=_build/default/lib escript apps/erm/test/dj_catalog_isolated/run.escript
 ERL_LIBS=_build/default/lib sh apps/erm/test/dj_listening/run.sh
 sh apps/erm/test/dj_controls_native/run.sh
 sh apps/erm/test/lens_layout/run.sh

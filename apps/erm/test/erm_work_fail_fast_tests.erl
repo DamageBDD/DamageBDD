@@ -31,6 +31,59 @@ reporter_test_() -> {timeout,30,fun() ->
     end)
 end}.
 
+isolated_diagnostics_test_() -> {timeout,45,fun() ->
+    fixture(fun(Root,BeamDir) ->
+        %% The focused Workbench runner doesn't precompile the generic
+        %% test helper. Stage it explicitly for the disposable EUnit VM.
+        Source=filename:join(filename:dirname(filename:absname(?FILE)),"erm_isolated_runner.erl"),
+        %% A fail-fast listener can halt before EUnit prints captured compiler
+        %% output. Carry the actual diagnostics in the exception as well.
+        Options=[{outdir,BeamDir},warnings_as_errors,return_errors,return_warnings],
+        case compile:noenv_file(Source,Options) of
+            {ok,erm_isolated_runner,[]} -> ok;
+            {error,Errors,Warnings} -> error({isolated_runner_compile_failed,Errors,Warnings})
+        end,
+        {erm_work_info,Info,_}=code:get_object_code(erm_work_info),
+        ok=file:write_file(filename:join(BeamDir,"erm_work_info.beam"),Info),
+        write(Root,"probe.escript",
+            <<"#!/usr/bin/env escript\nmain([]) ->\n"
+              "  false=os:getenv(\"EUNIT\"),\n"
+              "  ok=io:setopts(standard_io,[binary,{encoding,latin1}]),\n"
+              "  Fill=binary:copy(<<\"padding\\n\">>,4096),\n"
+              "  io:put_chars([\"earlier-chatter\\n\",Fill]),\n"
+              "  case os:getenv(\"ERM_ISOLATED_MODULE\") of\n"
+              "    \"isolated_success\" -> io:put_chars(\"silent-on-success\\n\");\n"
+              "    \"isolated_startup\" ->\n"
+              "      ok=file:write(standard_io,[binary:copy(<<255>>,20000),<<27,\"[31mstartup-cause\\n\">>]),halt(2);\n"
+              "    \"isolated_assertion\" ->\n"
+              "      io:put_chars(\"  playback_test...*fai\"),\n"
+              "      io:put_chars(\"led*\\n**error:{assertEqual,[{line,123}]}\\n  output:<<>>\\n\"),\n"
+              "      io:put_chars([Fill,\"later-chatter\\n\"]),halt(1)\n"
+              "  end.\n">>),
+        Run=fun(Name,Mode) ->
+            child(Root,BeamDir,Mode,"erm_isolated_runner:suite(\"probe.erl\","++Name++",\"probe.escript\")")
+        end,
+        {91,Failure}=Run("isolated_assertion",fail_fast),
+        {At,_}=binary:match(Failure,<<"ERM ISOLATED FAILURE: isolated_assertion (exit 1)">>),
+        {Guard,_}=binary:match(Failure,<<"ERM FAIL FAST:">>),
+        ?assert(At<Guard),
+        ?assertNotEqual(nomatch,binary:match(Failure,<<"playback_test...*failed*">>)),
+        ?assertNotEqual(nomatch,binary:match(Failure,<<"{line,123}">>)),
+        ?assertNotEqual(nomatch,binary:match(Failure,<<"isolated_suite_failed">>)),
+        ?assertEqual(nomatch,binary:match(Failure,<<"earlier-chatter">>)),
+        ?assertEqual(nomatch,binary:match(Failure,<<"later-chatter">>)),
+        ?assertEqual(nomatch,binary:match(Failure,<<"padding">>)),
+        {1,Startup}=Run("isolated_startup",collect_all),
+        ?assertNotEqual(nomatch,binary:match(Startup,<<"startup-cause">>)),
+        ?assertEqual(nomatch,binary:match(Startup,<<27,"[31m">>)),
+        ?assertEqual(nomatch,binary:match(Startup,<<"earlier-chatter">>)),
+        ?assert(byte_size(Startup)<20000),
+        {0,Passed}=Run("isolated_success",fail_fast),
+        ?assertEqual(nomatch,binary:match(Passed,<<"silent-on-success">>)),
+        ?assertEqual(nomatch,binary:match(Passed,<<"ERM ISOLATED FAILURE">>))
+    end)
+end}.
+
 %% Exercise the real Rebar provider as well as OTP's EUnit entry point.
 %% The dependency-free fixture performs no network access.
 rebar_provider_test_() ->

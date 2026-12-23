@@ -142,7 +142,7 @@ To automate the backup, set `starter_car_path => "/absolute/path/ektoplazm-start
 From the DamageBDD project root with the umbrella dependencies built:
 
 ```sh
-ERL_LIBS=_build/default/lib sh apps/erm/test/dj_catalog_isolated/run.sh
+ERL_LIBS=_build/default/lib escript apps/erm/test/dj_catalog_isolated/run.escript
 ERL_LIBS=_build/default/lib sh apps/erm/test/dj_core/run.sh
 ERL_LIBS=_build/default/lib sh apps/erm/test/dj_listening/run.sh
 ```

@@ -404,13 +404,10 @@ verify_modules(WithStore,Selector,Csv,Run) ->
     Names = erm_work_verify:module_names(Csv),
     erm_work_auto:with_verifier(WithStore,fun() ->
         {Repo,Id,Evidence} = WithStore(fun(#{repo:=Root,home:=Home}=S) ->
-            #{<<"id">>:=Key,<<"state">>:=State,<<"candidate">>:=Candidate} =
-                erm_work_store:resolve(S,Selector),
-            require(lists:member(State,reviewable()),["Cannot use that action while ",State]),
-            require(is_binary(Candidate) andalso oid(Root,Candidate) =:= Candidate,"Missing candidate"),
+            #{<<"id">>:=Key} = Item = erm_work_store:resolve(S,Selector),
+            Target = diagnostic_target(Root,Item),
             Log = filename:join(Home,<<"scoped-",(erm_work_os:key())/binary,".log">>),
-            Details = #{<<"commit">>=>Candidate,<<"profile">>=><<"eunit">>,
-                        <<"modules">>=>Names,<<"log">>=>Log},
+            Details = Target#{<<"profile">>=><<"eunit">>,<<"modules">>=>Names,<<"log">>=>Log},
             erm_work_store:save(event(S,Key,<<"scoped_verification_started">>,Details)),
             {Root,Key,Details}
         end),
@@ -425,16 +422,37 @@ verify_modules(WithStore,Selector,Csv,Run) ->
         end,
         %% Reload under the short ledger lock so concurrent edits survive.
         WithStore(fun(S) ->
-            #{<<"state">>:=State,<<"candidate">>:=Current} = erm_work_store:resolve(S,Id),
-            Result = case Current =:= Commit of
+            #{<<"state">>:=State} = Item = erm_work_store:resolve(S,Id),
+            Same = try diagnostic_target(Repo,Item) =:= maps:with([<<"commit">>,<<"target">>],Evidence)
+                   catch throw:{work_error,_} -> false end,
+            Result = case Same of
                 true -> Outcome;
-                false -> #{<<"result">>=><<"stale">>,<<"reason">>=><<"Candidate changed during this run.">>}
+                false -> #{<<"result">>=><<"stale">>,<<"reason">>=><<"Diagnostic target changed during this run.">>}
             end,
             Record = maps:merge(Evidence,Result),
             erm_work_store:save(event(S,Id,<<"scoped_verification_finished">>,Record)),
             #{<<"id">>=>Id,<<"state">>=>State,<<"scoped_verification">>=>Record}
         end)
     end).
+
+%% A failed merge is still queued. Reproduce that exact combined object,
+%% even if main has since advanced. Never substitute the candidate or a
+%% fresh merge, and never upgrade verification evidence from a module run.
+diagnostic_target(Repo,#{<<"state">>:=<<"queued">>,<<"id">>:=Id,<<"integration">>:=Merge,
+                         <<"onto">>:=Onto,<<"candidate">>:=Candidate})
+        when is_binary(Merge), is_binary(Onto), is_binary(Candidate) ->
+    Ref = <<"refs/erm/integration/",Id/binary,"/",Merge/binary>>,
+    require(oid(Repo,Ref) =:= Merge andalso
+            git(Repo,["rev-list","--parents","-1",Merge]) =:=
+                <<Merge/binary," ",Onto/binary," ",Candidate/binary>>,
+            "The recorded integration or its parents changed. Inspect work history."),
+    #{<<"commit">>=>Merge,<<"target">>=><<"integration">>};
+diagnostic_target(_,#{<<"state">>:=<<"queued">>}) ->
+    require(false,"No recorded integration. Use Merge into main to run the queued checks.");
+diagnostic_target(Repo,#{<<"state">>:=State,<<"candidate">>:=Candidate}) ->
+    require(lists:member(State,reviewable()),["Cannot use that action while ",State]),
+    require(is_binary(Candidate) andalso oid(Repo,Candidate) =:= Candidate,"Missing candidate"),
+    #{<<"commit">>=>Candidate,<<"target">>=><<"candidate">>}.
 
 %% Manual and automatic verification share the persisted failure policy and
 %% strategy. A manual candidate-first check keeps its historical single-target
