@@ -66,6 +66,22 @@ fail_fast_report_test() ->
     ?assertEqual(nomatch,binary:match(Report,<<"do-not-report">>)),
     ?assert(byte_size(Report) =< 10240).
 
+isolated_failure_report_test() ->
+    Raw = iolist_to_binary(["Earlier unrelated test chatter\n",
+          "ERM ISOLATED FAILURE: erm_dj_catalog_playback_tests (exit 1)\n",
+          "  playback_test...*failed*\n**error:{assertEqual,[{line,123}]}\n",
+          "password=must-not-escape\n",
+          lists:duplicate(1400,"  stack frame\n"),
+          "ERM FAIL FAST: test {erm_isolated_runner,collect,3}\n",
+          "Reason: {isolated_suite_failed,1}\nRebar exit status 91.\n"]),
+    Report = erm_work_info:report(#{},Raw),
+    lists:foreach(fun(Text) -> ?assertNotEqual(nomatch,binary:match(Report,Text)) end,
+        [<<"erm_dj_catalog_playback_tests">>,<<"playback_test...*failed*">>,
+         <<"{line,123}">>,<<"[redacted]">>,<<"isolated_suite_failed">>,<<"Rebar exit status 91">>]),
+    ?assertEqual(nomatch,binary:match(Report,<<"must-not-escape">>)),
+    ?assertEqual(nomatch,binary:match(Report,<<"Earlier unrelated">>)),
+    ?assert(byte_size(Report) =< 10240).
+
 scope_validation_test() ->
     Scope = <<"apps/erm,apps/ecai">>,
     ?assert(erm_work_git:safe_path(<<"apps/erm/src/a.erl">>,Scope)),

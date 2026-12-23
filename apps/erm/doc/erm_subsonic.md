@@ -277,7 +277,7 @@ With dependencies built in the full repository and an OTP development runtime:
 
 ```sh
 apps/erm/test/subsonic_isolated/run.sh
-ERL_LIBS=_build/default/lib sh apps/erm/test/dj_catalog_isolated/run.sh
+ERL_LIBS=_build/default/lib escript apps/erm/test/dj_catalog_isolated/run.escript
 ```
 
 The Subsonic runner compiles the production API with warnings treated as errors,

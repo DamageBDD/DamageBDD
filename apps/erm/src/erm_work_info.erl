@@ -633,9 +633,9 @@ redact(Text) ->
 %% EUnit can emit hundreds of ordinary ERROR REPORT messages. Prefer
 %% assertion context and the failure totals over generic log severity.
 excerpts(Text) ->
-    %% The guard emits one structured failure followed by a multiline stack.
-    %% Six lines after "undefined" can miss the relevant function and line.
-    case re:run(Text, <<"^ERM FAIL FAST:">>, [multiline,{capture,first,index}]) of
+    %% The isolated runner prints the inner assertion before the guard
+    %% reports its wrapper's stack. Preserve both after redaction.
+    case re:run(Text, <<"^ERM (?:ISOLATED FAILURE|FAIL FAST):">>, [multiline,{capture,first,index}]) of
         {match,[{Start,_}]} -> binary:part(Text,Start,byte_size(Text)-Start);
         nomatch -> matching_lines(Text)
     end.

@@ -2,8 +2,9 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -ifndef(erm_isolated).
-isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.sh").
+isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.escript").
 -else.
+-export([probe/2]).
 -define(F,erm_dj_catalog_fixture).
 
 catalog_to_autonomous_playback_test() ->
@@ -278,22 +279,39 @@ progressive_morning_request_queues_only_both_styles_test() ->
         lists:foreach(fun(Id)->?assertEqual(0,?F:count({fetch,Id})) end,SingleStyle)
     end).
 
+%% Run on the real playlist scan worker. Hold just the requested track
+%% until the listener has started remote playback. No host tool or timer
+%% determines when a local match becomes available.
+probe(Args,65536) ->
+    Path=lists:last(Args),
+    case ets:take(dj_playback_fixture,{probe,Path}) of
+        [] -> {ok,<<>>};
+        [{_,Owner,Tag}] ->
+            Mon=monitor(process,Owner),
+            Owner!{Tag,probing,self()},
+            try
+                receive
+                    {Tag,release} -> {ok,<<"TAG:artist=Local only\nTAG:title=Local only\n">>};
+                    {'DOWN',Mon,process,Owner,_} -> {error,cancelled}
+                after 4000 -> {error,timeout}
+                end
+            after demonitor(Mon,[flush]) end
+    end.
+
 cold_next_uses_catalog_while_local_scan_runs_test() ->
     with_catalog(fun(Root) ->
         Music=filename:join(Root,"music"), ok=file:make_dir(Music),
-        ok=file:write_file(filename:join(Music,"local.flac"), <<"fixture">>),
-        Probe=filename:join(Root,"ffprobe"), Ready=filename:join(Root,"probe-started"),
-        Release=filename:join(Root,"release-probe"),
-        ok=file:write_file(Probe,["#!/bin/sh\ntouch '",Ready,"'\n",
-            "while [ ! -f '",Release,"' ]; do sleep 0.02; done\n",
-            "echo 'TAG:artist=Local only'\necho 'TAG:title=Local only'\n"]),
-        ok=file:change_mode(Probe,8#700),
-        OldPath=os:getenv("PATH"), true=os:putenv("PATH",Root++":"++OldPath),
+        Track=filename:join(Music,"local.flac"),
+        ok=file:write_file(Track, <<"fixture">>),
         application:set_env(erm,media_dirs,[Music]),
         Owner=self(), Tag=make_ref(),
+        true=ets:insert(dj_playback_fixture,{{probe,Track},Owner,Tag}),
         spawn(fun()->Owner!{Tag,erm_music_index:refresh()} end),
+        Probe=receive
+            {Tag,probing,Pid}->Pid;
+            {Tag,Unexpected}->error({scan_did_not_probe,Unexpected})
+        after 3000->error(probe_start_timeout) end,
         try
-            until(fun()->filelib:is_file(Ready) end),
             spawn(fun()->Owner!{Tag,local,erm_dj_match:recommend(#{artist=><<"Local only">>},[],1)} end),
             {ok, _}=erm_dj_session:start_link(#{observe_player=>false}),
             ok=erm_dj_session:next(),
@@ -304,7 +322,7 @@ cold_next_uses_catalog_while_local_scan_runs_test() ->
             ?assertEqual(scanning,maps:get(phase,playlist:scan_status())),
             receive {Tag,local,R}->error({premature_local_result,R}) after 0->ok end
         after
-            ok=file:write_file(Release,<<>>), true=os:putenv("PATH",OldPath)
+            Probe!{Tag,release}
         end,
         receive {Tag,{ok,_}}->ok after 3000->error(local_index_timeout) end,
         receive {Tag,local,{ok,[#{source:=playlist}]}}->ok after 3000->error(missing_local_result) end,

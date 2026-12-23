@@ -282,6 +282,37 @@ offline_merge_failure(#{repo := Repo, base := Base} = C) ->
     ?assertEqual(<<>>, git(Repo, ["status", "--porcelain"])),
     #{<<"outbox">> := []} = work(["learning"]).
 
+queued_diagnostic_test_() ->
+    {setup,fun setup/0,fun cleanup/1,fun(C) -> {timeout,30,?_test(queued_diagnostic(C))} end}.
+
+queued_diagnostic(#{repo:=Repo}=C) ->
+    #{<<"id">>:=Id,<<"candidate">>:=Candidate} = queued(C),
+    Args = ["verify",Id,"--module","a_tests"],
+    denied(Args),
+    denied(["merge",Id,"--profile","eunit"]),
+    Store = fun(F) -> erm_work_store:with(Repo,false,F) end,
+    Read = fun() -> Store(fun(S) -> erm_work_store:resolve(S,Id) end) end,
+    Before = #{<<"state">>:=<<"queued">>,<<"integration">>:=Merge,<<"profile">>:=null} = Read(),
+    ?assertNotEqual(Candidate,Merge),
+    %% Exercise the real dispatcher and offline verifier, then simulate a
+    %% passing module check without granting authority to merge.
+    denied(Args),
+    #{<<"events">>:=Events} = work(["history",Id]),
+    #{<<"action">>:=<<"scoped_verification_finished">>,<<"detail">>:=D} = lists:last(Events),
+    ?assertMatch(#{<<"target">>:=<<"integration">>,<<"commit">>:=Merge,
+                   <<"result">>:=<<"unavailable">>},json:decode(D)),
+    Verify = fun(F) -> erm_work_flow:verify_modules(Store,Id,<<"a_tests">>,F) end,
+    ?assertMatch(#{<<"state">>:=<<"queued">>,<<"scoped_verification">>:=
+                   #{<<"result">>:=<<"passed">>,<<"commit">>:=Merge}},
+                 Verify(fun(_,Sha,_,_) -> Sha =:= Merge end)),
+    ?assertEqual(Before,Read()),
+    denied(["verify",Id,"--profile","eunit"]),
+    Ref = <<"refs/erm/integration/",Id/binary,"/",Merge/binary>>,
+    ?assertMatch(#{<<"scoped_verification">>:=#{<<"result">>:=<<"stale">>}},
+                 Verify(fun(_,_,_,_) -> git(Repo,["update-ref","-d",Ref,Merge]), true end)),
+    denied(Args),
+    ?assertEqual(Before,Read()).
+
 selection_guards(#{repo := Repo} = C) ->
     #{<<"path">> := Linked} = checked(C),
     work(["trust", Repo]),
