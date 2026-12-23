@@ -9,6 +9,28 @@
 
 review_test_() -> {timeout, 60, fun review/0}.
 
+%% An unchanged candidate header cannot make a concurrent -define edit
+%% disappear. A clean suggestion still needs one explicit file review.
+attribute_context_test_() -> {timeout,30,fun() ->
+    Old = <<"-module(dashboard).\n-define(LIMIT, 5).\n-export([value/0]).\n"
+            "value() ->\n    ?LIMIT + 1.\n">>,
+    Left = binary:replace(Old,<<"LIMIT, 5">>,<<"LIMIT, 7">>),
+    Right = binary:replace(Old,<<"LIMIT + 1">>,<<"LIMIT + 2">>),
+    Combined = binary:replace(Left,<<"LIMIT + 1">>,<<"LIMIT + 2">>),
+    branches([{?SOURCE,Old,Left,Right}], fun(Repo,Base,Main,Candidate) ->
+        {Pin,[#{<<"proposed">> := Combined,<<"reason">> := Why}=File]} =
+            conflict_plan(Repo,Base,Main,Candidate,?SCOPE),
+        ?assertNotEqual(nomatch,binary:match(Why,<<"attribute_context_changed">>)),
+        ?assertEqual({ok,[]},erm_work_chunks:inspect(File,Combined)),
+        ?assertEqual(<<"Updates the value function.">>,
+                     erm_work_change_summary:describe(?SOURCE,Left,Combined)),
+        ?assertNotEqual(nomatch,binary:match(erm_work_line_diff:render(Left,Combined),
+                                             <<"    5       -     ?LIMIT + 1.">>)),
+        Preview = resolve_conflicts(Repo,Base,Main,Candidate,?SCOPE,Pin,#{?SOURCE=>Combined},<<"review">>),
+        ?assertEqual(Combined,erm_work_git:raw(Repo,["cat-file","blob",<<Preview/binary,":",?SOURCE/binary>>]))
+    end)
+end}.
+
 review() ->
     %% A line merge looks clean but both edits change the same function.
     Source = <<"-module(dashboard).\nprice(Value) ->\n    A = 1,\n    B = 2,\n"

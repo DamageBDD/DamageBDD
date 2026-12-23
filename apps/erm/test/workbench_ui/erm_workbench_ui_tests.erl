@@ -840,13 +840,18 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
     ?assertEqual(Sent, codex_requests()),
     ok = erm_chat:stop(Pid).
 
-%% Resolve a real overlapping edit in a Codex work item. Both conflicts must
+%% Resolve real overlapping edits in a Codex work item. All conflicts must
 %% be reviewed, including an executable which the semantic merger rejects.
 resolve_conflicts(WB, Repo, Widgets) ->
     Git = fun(Args) -> erm_work_git:git(Repo, Args) end,
     Run = fun(Args) -> {ok, Result} = erm_work:request(["--repo", Repo | Args]), Result end,
     Doc = <<"apps/erm/doc/erm_codex.md">>,
     Script = <<"apps/erm/test/codex_isolated/fake-codex.escript">>,
+    More = <<"apps/erm/test/other.escript">>,
+    Original = <<"main(_) ->\n    A = 1,\n    B = 2,\n    C = 3,\n    D = 4,\n    E = 5,\n    F = 6,\n    A+B+C+D+E+F.\n">>,
+    OnMain = fun(B) -> binary:replace(binary:replace(B,<<"1,">>,<<"10,">>),<<"5,">>,<<"50,">>) end,
+    Proposed = fun(B) -> binary:replace(binary:replace(B,<<"2,">>,<<"20,">>),<<"6,">>,<<"60,">>) end,
+    Combined = Proposed(OnMain(Original)),
     Write = fun(Root, Name, Bytes) ->
         File = filename:join(Root, Name),
         ok = filelib:ensure_dir(File),
@@ -854,8 +859,9 @@ resolve_conflicts(WB, Repo, Widgets) ->
     end,
     Write(Repo, Doc, <<"original\n">>),
     Write(Repo, Script, <<"main(_) -> original.\n">>),
+    Write(Repo, More, Original),
     ok = file:change_mode(filename:join(Repo, Script), 8#755),
-    Git(["add", "--", Doc, Script]),
+    Git(["add", "--", Doc, Script, More]),
     Git(["commit", "-qm", "conflict fixture"]),
     Query = <<"overlaptest">>,
     #{<<"id">> := Id, <<"token">> := Token, <<"base">> := Base, <<"path">> := Worktree} =
@@ -869,9 +875,11 @@ resolve_conflicts(WB, Repo, Widgets) ->
     Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),
     Write(Workspace, Doc, <<"proposed\n">>),
     Write(Workspace, Script, <<"main(_) -> proposed.\n">>),
+    Write(Workspace, More, Proposed(Original)),
     #{<<"status">> := <<"verification_queued">>} = erm_work_codex:submit(Context),
     Write(Repo, Doc, <<"current\n">>),
     Write(Repo, Script, <<"main(_) -> current.\n">>),
+    Write(Repo, More, OnMain(Original)),
     Git(["commit", "-qam", "concurrent edits"]),
     Main = Git(["rev-parse", "HEAD"]),
     _ = erm_work_pool:configure(Repo, 1, 4, undefined, <<"merge_first">>),
@@ -896,7 +904,31 @@ resolve_conflicts(WB, Repo, Widgets) ->
     Click(wb_find),
     Await(<<"review">>),
     Click(wb_conflicts),
-    wait(fun() -> Read(wb_conflict_panel, show) andalso Read(wb_resolution, editable) end),
+    wait(fun() -> Read(wb_conflict_panel, show) andalso Read(wb_summary_panel, show) end),
+    ?assertNot(Read(wb_conflict_panes, show)),
+    ?assertNot(Read(wb_diff_panel, show)),
+    ?assertNot(Read(wb_auto_chunk, enable)),
+    ?assertNot(Read(wb_auto_file, enable)),
+    ?assertNot(Read(wb_use_candidate, show)),
+    OldDoc = Read(wb_resolution, text),
+    Click(wb_show_diff),
+    wait(fun() -> Read(wb_diff_panel, show) andalso Read(wb_use_candidate, show) end),
+    ?assertMatch(<<"  Old   New   Change\n",_/binary>>, Read(wb_numbered_diff, text)),
+    ?assertNot(Read(wb_numbered_diff, editable)),
+    ?assertNotEqual(nomatch,binary:match(Read(wb_numbered_diff,text),<<"    1       - current\n">>)),
+    Click(wb_diff_scope),
+    wait(fun() -> not Read(wb_use_candidate,show) andalso
+                  binary:match(Read(wb_numbered_diff,text),<<"<<<<<<< main">>) =/= nomatch end),
+    Click(wb_diff_scope),
+    wait(fun() -> Read(wb_use_candidate,show) end),
+    Click(wb_use_candidate),
+    wait(fun() -> Read(wb_resolution,text) =:= <<"proposed\n">> andalso Read(wb_undo,enable) end),
+    ?assertNot(Read(wb_conflict_verify,enable)),
+    Click(wb_undo),
+    wait(fun() -> Read(wb_resolution,text) =:= OldDoc andalso not Read(wb_undo,enable) end),
+    Click(wb_edit_resolution),
+    wait(fun() -> Read(wb_conflict_panes,show) andalso Read(wb_resolution, editable) end),
+    ?assertNot(Read(wb_diff_panel, show)),
     ?assertNotEqual(nomatch, binary:match(Read(wb_conflict_path, label), Doc)),
     ?assertNot(Read(wb_conflict_source, editable)),
     ?assertEqual(<<"current\n">>, Read(wb_conflict_source, text)),
@@ -927,7 +959,37 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ?assertEqual(DraftDoc, Read(wb_resolution, text)),
     Click(wb_conflict_next),
     wait(fun() -> binary:match(Read(wb_conflict_path, label), Script) =/= nomatch end),
+    ?assert(Read(wb_summary_panel,show)),
+    Click(wb_edit_resolution),
+    wait(fun() -> Read(wb_resolution,editable) end),
     Mark(FinalScript),
+    Click(wb_conflict_next),
+    wait(fun() -> binary:match(Read(wb_conflict_path, label), More) =/= nomatch end),
+    ?assertMatch(<<"Chunk 1 of 2",_/binary>>,Read(wb_chunk_info,label)),
+    Initial = Read(wb_resolution,text),
+    Click(wb_chunk_next),
+    wait(fun() -> binary:match(Read(wb_chunk_info,label),<<"Chunk 2 of 2">>) =/= nomatch end),
+    Click(wb_auto_chunk),
+    wait(fun() -> binary:match(Read(wb_chunk_info,label),<<"Chunk 1 of 1">>) =/= nomatch end),
+    Single = Read(wb_resolution,text),
+    ?assertMatch(<<"main(_) ->\n<<<<<<< main\n",_/binary>>,Single),
+    ?assertNotEqual(nomatch,binary:match(Single,<<"E = 50,\n    F = 60,">>)),
+    Click(wb_undo),
+    wait(fun() -> Read(wb_resolution,text) =:= Initial andalso Read(wb_auto_file,enable) end),
+    Click(wb_auto_file),
+    wait(fun() -> Read(wb_resolution,text) =:= Combined andalso not Read(wb_chunk_nav,show) end),
+    ?assertEqual(<<"Updates the main function.">>, Read(wb_change_summary,label)),
+    ?assertNot(Read(wb_conflict_verify,enable)),
+    Click(wb_show_diff),
+    wait(fun() -> binary:match(Read(wb_numbered_diff,text),<<"    3       -     B = 2,">>) =/= nomatch end),
+    ?assertNotEqual(nomatch,binary:match(Read(wb_numbered_diff,text),<<"          3 +     B = 20,">>)),
+    Click(wb_show_diff),
+    wait(fun() -> not Read(wb_diff_panel,show) end),
+    Click(wb_conflict_mark),
+    wait(fun() -> Read(wb_conflict_verify,enable) end),
+    ?assertNot(Read(wb_undo,enable)),
+    Click(wb_conflict_previous),
+    wait(fun() -> Read(wb_resolution,text) =:= FinalScript end),
     Click(wb_conflict_previous),
     wait(fun() -> Read(wb_resolution, text) =:= DraftDoc end),
     Click(wb_conflict_verify),
@@ -960,6 +1022,8 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ?assert(Read(wb_conflict_panel, enable)),
     ?assertEqual(DraftDoc, Read(wb_resolution, text)),
     Click(wb_conflict_mark),
+    wait(fun() -> not Read(wb_conflict_verify, enable) end),
+    Click(wb_edit_resolution),
     wait(fun() -> Read(wb_resolution, editable) end),
     ?assertNot(Read(wb_conflict_verify, enable)),
     Mark(FinalDoc),
@@ -992,6 +1056,7 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ?assertEqual(<<Main/binary," ",Candidate/binary>>, Git(["show","-s","--format=%P",Merged])),
     ?assertEqual({ok, FinalDoc}, file:read_file(filename:join(Repo, Doc))),
     ?assertEqual({ok, FinalScript}, file:read_file(filename:join(Repo, Script))),
+    ?assertEqual({ok, Combined}, file:read_file(filename:join(Repo, More))),
     ?assertMatch(<<"100755 blob ",_/binary>>, Git(["ls-tree","HEAD","--",Script])),
     #{<<"events">> := Events} = Run(["history", Id]),
     ?assertEqual([{ok, Failed}, {ok, Preview}, {ok, Merged}],
@@ -1004,9 +1069,19 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ?assertEqual(Before, History()),
     ?assertEqual(Requests, codex_requests()).
 
-labels(Pid) when is_pid(Pid) -> labels(maps:get(window,sys:get_state(Pid)));
-labels(Ref) ->
-    [gtkgs:read(Ref,text)|lists:append([labels(C) || C <- gtkgs:read(Ref,children)])].
+%% The chat can replace a streaming bubble while the test walks its children.
+%% Retry the whole snapshot on a stale reference, never assert on partial text.
+labels(Pid) -> labels(Pid,3).
+labels(Pid,Left) ->
+    try label_tree(maps:get(window,sys:get_state(Pid)))
+    catch throw:stale_bubble when Left > 0 -> labels(Pid,Left-1) end.
+
+label_tree(Ref) ->
+    case {gtkgs:read(Ref,text),gtkgs:read(Ref,children)} of
+        {{error,{object_not_found,_}},_} -> throw(stale_bubble);
+        {_,{error,{object_not_found,_}}} -> throw(stale_bubble);
+        {Text,Children} -> [Text|lists:append([label_tree(C) || C <- Children])]
+    end.
 
 collect(Ref, Acc) ->
     Next = case gtkgs:read(Ref, name) of undefined -> Acc; K -> Acc#{K => Ref} end,
