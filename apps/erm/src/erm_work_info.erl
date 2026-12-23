@@ -288,7 +288,22 @@ actions(Merge, Verb, #{<<"state">> := State} = Item, Main) ->
         {unmerged, V} when V =/= doctor, V =/= status -> transitions(State, V, Item);
         _ -> []
     end,
-    Reads ++ Writes ++ [history].
+    Saved = maps:get(<<"resolution">>,Item,null),
+    CanReview = Merge =:= unmerged andalso not lists:member(Verb,[recover,doctor,status]) andalso
+        lists:member(State,[<<"review">>,<<"checked">>,<<"verified">>,<<"queued">>]) andalso
+        is_binary(maps:get(<<"candidate">>,Item,null)) andalso is_binary(maps:get(<<"token">>,Item,null))
+        andalso maps:get(<<"auto_job">>,Item,null) =:= null,
+    Resolve = [conflicts || CanReview, maps:get(<<"base">>,Item,null) =/= Main] ++
+              [discard_resolution || CanReview, is_map(Saved)],
+    Allowed = case Saved of
+        #{<<"verified">>:=true,<<"main">>:=Main,<<"commit">>:=Preview} -> Writes -- [retry];
+        R when is_map(R) -> Writes -- [accept,merge,verify,retry];
+        _ -> Writes
+    end,
+    Token = maps:get(<<"token">>,Item,null),
+    Chat = [chat_history || is_binary(Token), Token =:= maps:get(<<"codex_token">>,Item,null),
+            State =:= <<"accepted">> orelse State =:= <<"queued">> orelse Merge =:= merged],
+    Reads ++ Resolve ++ Allowed ++ Chat ++ [history].
 
 transitions(<<"active">>, export, _) -> [export];
 transitions(<<"exported">>, export, _) -> [export];
@@ -393,6 +408,21 @@ action(_, _, <<"verification_queued">>) ->
     {<<"Patch matched. Start the worker if inactive, or abort checks to return to review.">>, watch, <<>>};
 action(_, #{<<"auto_log">> := Log}, <<"auto_verifying">>) ->
     {<<"Verification in progress. Abort checks stops this attempt and keeps the candidate.">>, history, Log};
+action(#{main:=Main},#{<<"resolution">>:=#{<<"main">>:=Old}},State)
+        when Old =/= Main, (State =:= <<"review">> orelse State =:= <<"verified">> orelse State =:= <<"queued">>) ->
+    {<<"Main changed. Reopen Resolve conflicts or discard the saved resolution and run fresh checks.">>,history,<<>>};
+action(_,#{<<"resolution">>:=#{<<"verified">>:=false}}=I,State)
+        when State =:= <<"review">> orelse State =:= <<"queued">> ->
+    {<<"Resolution has no passing EUnit result. Reopen Resolve conflicts to revise the saved result.">>,
+     history,maps:get(<<"auto_log">>,I,null)};
+action(_,#{<<"resolution">>:=#{<<"verified">>:=true}},<<"verified">>) ->
+    {<<"Resolved preview passed EUnit. Open Review diff and Merged preview before choosing Accept.">>,preview,<<>>};
+action(Store,#{<<"resolution">>:=#{<<"verified">>:=true},<<"auto_error">>:=null},<<"queued">>) ->
+    case integration(Store) of
+        {_,merge,P} ->
+            {<<"Review diff and Merged preview unlock Merge into main. EUnit runs again on the same commit.">>,merge,P};
+        Block -> Block
+    end;
 action(_, #{<<"auto_error">> := <<"Verification aborted">>} = I, <<"review">>) ->
     {<<"Checks stopped. Review the candidate, run EUnit or retry automatic checks.">>,
      review, maps:get(<<"auto_log">>,I,<<>>)};
@@ -409,8 +439,11 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
         _ -> maps:get(<<"auto_log">>,I,<<>>)
     end,
     Reason = string:trim(Why, trailing, ". "),
-    {<<"Verification stopped. ", Reason/binary,
-       ". View the log, draft a report to Codex or retry checks.">>, history, Log};
+    Advice = case Why of
+        <<"Cannot merge ",_/binary>> -> <<"Choose Resolve conflicts to review all overlaps in this item.">>;
+        _ -> <<"View the log, draft a report to Codex or retry checks.">>
+    end,
+    {<<"Verification stopped. ",Reason/binary,". ",Advice/binary>>,history,Log};
 action(_, _, <<"received">>) -> {<<"Prepare the patch in an isolated Git index, then review the diff.">>, prepare, <<>>};
 action(_, _, <<"repair">>) -> {<<"Check history for the patch error. Run repair for a corrected export.">>, history, <<>>};
 action(_, _, <<"checked">>) -> {<<"Only the structural check passed. Choose Verify EUnit before accepting.">>, verify, <<>>};
@@ -425,15 +458,14 @@ action(_, _, <<"accepted">>) -> {<<"Queue for merge to prepare integration with 
 action(#{events := Events, main := Main} = Store, #{<<"id">> := Id, <<"candidate">> := Candidate}=Item, S)
   when S =:= <<"review">>; S =:= <<"queued">> ->
     Relevant = [<<"verify_failed">>, <<"passed">>, <<"verification">>, <<"prepared">>,
-                <<"verification_interrupted">>, <<"merge_blocked">>, <<"scope_expanded">>],
+                <<"verification_interrupted">>, <<"merge_blocked">>, <<"scope_expanded">>, <<"resolution_discarded">>],
     History = [{Seq, Act, Detail} || #{<<"item">> := I, <<"action">> := Act, <<"seq">> := Seq,
                     <<"detail">> := Detail} <- Events, I =:= Id, lists:member(Act, Relevant)],
     case lists:reverse(lists:keysort(1, History)) of
         [{_, <<"merge_blocked">>, Details} | _] when S =:= <<"queued">> ->
             case {integration(Store), json:decode(Details)} of
                 {{_,merge,_}, #{<<"main">> := Main, <<"candidate">> := Candidate, <<"reason">> := Reason}} ->
-                    {<<Reason/binary, " Review the diff. Retry the merge after fixing the problem, "
-                       "or choose Follow-up to start from current main.">>, merge_blocked,
+                    {<<Reason/binary, " Choose Resolve conflicts to review the merge in this item.">>, merge_blocked,
                        maps:get(<<"auto_log">>,Item,<<>>)};
                 {Next, _} -> Next
             end;

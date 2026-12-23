@@ -149,6 +149,7 @@ workbench() ->
                      after gen_server:stop(WorkSup) end,
         with_verifier(fun() -> merge(Pid2, Repo, Id, Base, Second) end),
         codex(Pid2, Repo, Second),
+        with_verifier(fun() -> resolve_conflicts(Pid2, Repo, Second) end),
         ok = gtkgs:inject(maps:get(wb_forget, Second), clicked, #{}),
         wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> end),
         ?assertEqual([Other], gtkgs:read(maps:get(wb_recent, Second), items)),
@@ -324,7 +325,8 @@ with_verifier(Fun) ->
         "        Pid -> Pid ! {verifying, Commit, Policy}, pause(500)\n"
         "    end.\n"
         "pause(0) -> error(abort_timeout);\n"
-        "pause(N) -> erm_work_os:checkpoint(), receive wb_verifier_continue -> true after 20 -> pause(N - 1) end.\n">>, [exclusive]),
+        "pause(N) -> erm_work_os:checkpoint(), receive wb_verifier_continue -> true;\n"
+        "    wb_verifier_fail -> false after 20 -> pause(N - 1) end.\n">>, [exclusive]),
     {ok, erm_work_verify, Beam} = compile:noenv_file(File, [binary, warnings_as_errors]),
     {module, erm_work_verify} = code:load_binary(erm_work_verify, File, Beam),
     %% This is the single test in a disposable escript VM. If the test
@@ -837,6 +839,170 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
     ?assertEqual(Report, Read(cd_composer, text)),
     ?assertEqual(Sent, codex_requests()),
     ok = erm_chat:stop(Pid).
+
+%% Resolve a real overlapping edit in a Codex work item. Both conflicts must
+%% be reviewed, including an executable which the semantic merger rejects.
+resolve_conflicts(WB, Repo, Widgets) ->
+    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,
+    Run = fun(Args) -> {ok, Result} = erm_work:request(["--repo", Repo | Args]), Result end,
+    Doc = <<"apps/erm/doc/erm_codex.md">>,
+    Script = <<"apps/erm/test/codex_isolated/fake-codex.escript">>,
+    Write = fun(Root, Name, Bytes) ->
+        File = filename:join(Root, Name),
+        ok = filelib:ensure_dir(File),
+        ok = file:write_file(File, Bytes)
+    end,
+    Write(Repo, Doc, <<"original\n">>),
+    Write(Repo, Script, <<"main(_) -> original.\n">>),
+    ok = file:change_mode(filename:join(Repo, Script), 8#755),
+    Git(["add", "--", Doc, Script]),
+    Git(["commit", "-qm", "conflict fixture"]),
+    Query = <<"overlaptest">>,
+    #{<<"id">> := Id, <<"token">> := Token, <<"base">> := Base, <<"path">> := Worktree} =
+        Run(["session", Query, "--scope", "apps/erm"]),
+    #{<<"status">> := <<"unchanged">>, <<"thread_id">> := Thread} =
+        Run(["codex", Id, "--message", "fixture-nochange", "--json"]),
+    ?assert(is_binary(Thread)),
+    History = fun() -> Run(["codex", Id, "--history"]) end,
+    Before = #{<<"thread_id">> := Thread, <<"history">> := [_ | _]} = History(),
+    Requests = codex_requests(),
+    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),
+    Write(Workspace, Doc, <<"proposed\n">>),
+    Write(Workspace, Script, <<"main(_) -> proposed.\n">>),
+    #{<<"status">> := <<"verification_queued">>} = erm_work_codex:submit(Context),
+    Write(Repo, Doc, <<"current\n">>),
+    Write(Repo, Script, <<"main(_) -> current.\n">>),
+    Git(["commit", "-qam", "concurrent edits"]),
+    Main = Git(["rev-parse", "HEAD"]),
+    _ = erm_work_pool:configure(Repo, 1, 4, undefined, <<"merge_first">>),
+    #{<<"results">> := [#{<<"id">> := Id, <<"state">> := <<"review">>,
+                         <<"candidate">> := Candidate, <<"preview">> := null,
+                         <<"auto_error">> := <<"Cannot merge ",_/binary>>}]} =
+        erm_work_auto:once(Repo, <<"eunit">>),
+    W = fun(K) -> maps:get(K, Widgets) end,
+    Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
+    Click = fun(K) ->
+        ?assertEqual({K,true,true}, {K,Read(K,show),Read(K,enable)}),
+        ok = gtkgs:inject(W(K), clicked, #{})
+    end,
+    Await = fun(Status) -> wait(fun() ->
+        case sys:get_state(WB) of
+            #{job := idle, selected := Id, item := #{<<"id">> := Id, <<"state">> := Status,
+              <<"candidate">> := Candidate, <<"token">> := Token}} -> true;
+            _ -> false
+        end
+    end) end,
+    ok = gtkgs:config(W(wb_query), {text, Query}),
+    Click(wb_find),
+    Await(<<"review">>),
+    Click(wb_conflicts),
+    wait(fun() -> Read(wb_conflict_panel, show) andalso Read(wb_resolution, editable) end),
+    ?assertNotEqual(nomatch, binary:match(Read(wb_conflict_path, label), Doc)),
+    ?assertNot(Read(wb_conflict_source, editable)),
+    ?assertEqual(<<"current\n">>, Read(wb_conflict_source, text)),
+    Click(wb_conflict_base),
+    wait(fun() -> Read(wb_conflict_source, text) =:= <<"original\n">> end),
+    Click(wb_conflict_candidate),
+    wait(fun() -> Read(wb_conflict_source, text) =:= <<"proposed\n">> end),
+    ?assertNotEqual(nomatch, binary:match(Read(wb_resolution, text), <<"<<<<<<<">>)),
+    Click(wb_conflict_find),
+    wait(fun() -> Read(wb_note, label) =:= <<"First remaining marker on line 1.">> end),
+    Click(wb_conflict_mark),
+    wait(fun() -> binary:match(Read(wb_note, label), <<"Remove conflict markers">>) =/= nomatch end),
+    ?assertNot(Read(wb_conflict_verify, enable)),
+    DraftDoc = <<"  current + proposed\n">>,
+    FinalDoc = <<"  current + proposed ",16#03BB/utf8,"\n">>,
+    FinalScript = <<"main(_) -> {current, proposed}.\n">>,
+    Mark = fun(Bytes) ->
+        ok = gtkgs:config(W(wb_resolution), {text, Bytes}),
+        Click(wb_conflict_mark),
+        wait(fun() -> not Read(wb_resolution, editable) end)
+    end,
+    Mark(DraftDoc),
+    ?assertNot(Read(wb_conflict_verify, enable)),
+    Click(wb_conflict_discard),
+    wait(fun() -> Read(wb_confirm, show) andalso Read(wb_confirm, label) =:= <<"Close editor">> end),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm, show) end),
+    ?assertEqual(DraftDoc, Read(wb_resolution, text)),
+    Click(wb_conflict_next),
+    wait(fun() -> binary:match(Read(wb_conflict_path, label), Script) =/= nomatch end),
+    Mark(FinalScript),
+    Click(wb_conflict_previous),
+    wait(fun() -> Read(wb_resolution, text) =:= DraftDoc end),
+    Click(wb_conflict_verify),
+    wait(fun() -> Read(wb_confirm, show) end),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm, show) end),
+    ?assertEqual(DraftDoc, Read(wb_resolution, text)),
+    ?assertMatch(#{<<"state">> := <<"review">>, <<"preview">> := null}, Run(["hint", Id])),
+    %% Fail the exact reviewed preview once. No new session or reconstruction
+    %% of the previous edits should be needed to correct the draft.
+    true = register(wb_slow_verifier, self()),
+    Failed = try
+        Click(wb_conflict_verify),
+        wait(fun() -> Read(wb_confirm, show) end),
+        Click(wb_confirm),
+        Commit = receive {verifying, Sha, reuse} -> Sha after 5000 -> error(verifier_not_started) end,
+        ?assertNotEqual(Candidate, Commit),
+        ?assertEqual(ok, gen_server:call(WB, show, 1000)),
+        {Verifier, _, _} = maps:get(job, sys:get_state(WB)),
+        Verifier ! wb_verifier_fail,
+        Await(<<"review">>),
+        ?assertMatch(#{<<"preview">> := Commit, <<"profile">> := null,
+                       <<"resolution">> := #{<<"verified">> := false}}, Run(["hint", Id])),
+        Commit
+    after unregister(wb_slow_verifier) end,
+    ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
+    ?assertEqual(Base, erm_work_git:oid(Worktree, <<"HEAD">>)),
+    ?assertEqual(Before, History()),
+    ?assert(Read(wb_conflict_panel, show)),
+    ?assert(Read(wb_conflict_panel, enable)),
+    ?assertEqual(DraftDoc, Read(wb_resolution, text)),
+    Click(wb_conflict_mark),
+    wait(fun() -> Read(wb_resolution, editable) end),
+    ?assertNot(Read(wb_conflict_verify, enable)),
+    Mark(FinalDoc),
+    Click(wb_conflict_verify),
+    wait(fun() -> Read(wb_confirm, show) end),
+    Click(wb_confirm),
+    Await(<<"verified">>),
+    ?assertNot(Read(wb_conflict_panel, show)),
+    ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
+    ?assertEqual(Base, erm_work_git:oid(Worktree, <<"HEAD">>)),
+    ?assertEqual(Before, History()),
+    #{<<"preview">> := Preview, <<"preview_main">> := Main, <<"profile">> := <<"eunit">>,
+      <<"eunit_scope">> := <<"apps/erm">>} = Run(["hint", Id]),
+    ?assertNotEqual(Failed, Preview),
+    inspect(WB, Widgets, wb_review, <<"+proposed">>),
+    ?assertNot(Read(wb_accept, show)),
+    inspect(WB, Widgets, wb_preview, <<"+  current + proposed">>),
+    Click(wb_accept),
+    Await(<<"accepted">>),
+    ?assertEqual(Candidate, erm_work_git:oid(Worktree, <<"HEAD">>)),
+    Click(wb_queue),
+    Await(<<"queued">>),
+    Click(wb_merge),
+    wait(fun() -> Read(wb_confirm, show) end),
+    Click(wb_confirm),
+    Await(<<"pending_learning">>),
+    ?assertNot(Read(wb_conflicts, show)),
+    Merged = Git(["rev-parse", "HEAD"]),
+    ?assertEqual(Preview, Merged),
+    ?assertEqual(<<Main/binary," ",Candidate/binary>>, Git(["show","-s","--format=%P",Merged])),
+    ?assertEqual({ok, FinalDoc}, file:read_file(filename:join(Repo, Doc))),
+    ?assertEqual({ok, FinalScript}, file:read_file(filename:join(Repo, Script))),
+    ?assertMatch(<<"100755 blob ",_/binary>>, Git(["ls-tree","HEAD","--",Script])),
+    #{<<"events">> := Events} = Run(["history", Id]),
+    ?assertEqual([{ok, Failed}, {ok, Preview}, {ok, Merged}],
+        [file:read_file(maps:get(<<"log">>, json:decode(D))) ||
+            #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events]),
+    %% The archived thread stays readable without launching a new turn.
+    ?assertNot(Read(wb_codex, show)),
+    inspect(WB, Widgets, wb_chat_history, <<"Fixture nochange">>),
+    wait(fun() -> Read(wb_diff, text) =:= <<>> end),
+    ?assertEqual(Before, History()),
+    ?assertEqual(Requests, codex_requests()).
 
 labels(Pid) when is_pid(Pid) -> labels(maps:get(window,sys:get_state(Pid)));
 labels(Ref) ->

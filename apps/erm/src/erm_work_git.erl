@@ -3,12 +3,15 @@
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
          checked/3, private_dir/2, safe_path/2, scope_paths/1, merge_status/2,
+         conflict_plan/5, resolve_conflicts/8, check_resolution/1, first_marker/1,
          archive/3, validate_delta/4, validate_delta/5, prepare/5, merge_candidate/5, release_tag/2]).
 
 -import(erm_work_os, [require/2, realpath/1]).
 
 -define(GIT, "/usr/bin/git").
 -define(FIXED, ["--no-pager", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]).
+-define(MAX_REVIEW_FILE, (4 bsl 20)).
+-define(MAX_REVIEW, (32 bsl 20)).
 
 run(Repo, Args) ->
     run(Repo, Args, []).
@@ -384,31 +387,164 @@ prepare(Repo, Home, #{<<"base">> := Base, <<"scope">> := Scope, <<"files">> := F
 %% read-tree resolves only whole-object choices. Never run Git's text merge
 %% drivers first, since they can silently combine incompatible function edits.
 merge_candidate(Repo, Main, Candidate, Scope, Message) ->
+    merge_index(Repo, Main, Candidate, Scope, automatic, fun(Dir, Index, Groups, Paths) ->
+        lists:foreach(fun({Path, Entries}) ->
+            erm_work_os:checkpoint(),
+            {Mode, Hash} = erm_work_semantic:resolve(Repo, Dir, Path, Entries),
+            stage_blob(Repo, Index, Path, Mode, Hash)
+        end, Groups),
+        merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths)
+    end).
+
+%% Workbench plans and applies in separate private indexes. Only the latter
+%% creates a preview commit. Neither operation updates any ref or checkout.
+conflict_plan(Repo, Base, Main, Candidate, Scope) ->
+    review_index(Repo, Base, Main, Candidate, Scope,
+        fun(Pin, Rows, _, _, _) -> {Pin, Rows} end).
+
+resolve_conflicts(Repo, Base, Main, Candidate, Scope, Pin, Edits, Message) ->
+    review_index(Repo, Base, Main, Candidate, Scope, fun(Current, Rows, Dir, Index, Paths) ->
+        require(Current =:= Pin, "Merge inputs changed. Reopen conflict review."),
+        Expected = [P || #{<<"path">> := P} <- Rows],
+        require(is_map(Edits) andalso lists:sort(maps:keys(Edits)) =:= Expected,
+                "Review every conflict and only edit files from this plan."),
+        lists:foldl(fun(Path, Total) ->
+            Data = maps:get(Path, Edits),
+            check_resolution(Data),
+            review_size(Total + byte_size(Data))
+        end, 0, Expected),
+        lists:foreach(fun(#{<<"path">> := Path, <<"mode">> := Mode}) ->
+            erm_work_os:checkpoint(),
+            File = filename:join(Dir, erm_work_os:key()),
+            ok = file:write_file(File, maps:get(Path, Edits), [exclusive]),
+            Hash = git(Repo, ["hash-object","-w","--no-filters","--",File]),
+            stage_blob(Repo, Index, Path, Mode, Hash)
+        end, Rows),
+        Commit = merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths),
+        require(oid(Repo, <<"refs/heads/main">>) =:= Main,
+                "Main advanced. Reopen conflict review."),
+        Commit
+    end).
+
+merge_index(Repo, Main, Candidate, Scope, Expected, Fun) ->
     require(oid(Repo, Main) =:= Main andalso Main =/= <<>> andalso
             oid(Repo, Candidate) =:= Candidate andalso Candidate =/= <<>>,
             "Cannot merge without both pinned commit IDs"),
     Bases = binary:split(git(Repo, ["merge-base", "--all", Main, Candidate]), <<"\n">>, [global]),
     require(length(Bases) =:= 1, "Cannot merge multiple common ancestors automatically"),
     [Ancestor] = Bases,
+    require(Expected =:= automatic orelse Expected =:= Ancestor,
+            "The work item base is no longer the merge base."),
     Paths = validate_delta(Repo, Ancestor, Candidate, Scope),
-    Tree = private_dir(common(Repo), fun(Dir) ->
+    private_dir(common(Repo), fun(Dir) ->
         Index = [{"GIT_INDEX_FILE", unicode:characters_to_list(filename:join(Dir, <<"index">>))}],
         checked(Repo, ["read-tree", "-i", "-m", "--aggressive", Ancestor, Main, Candidate], Index),
         Raw = checked(Repo, ["ls-files", "--unmerged", "--full-name", "-z"], Index),
         Groups = lists:foldl(fun stage/2, #{}, binary:split(Raw, <<0>>, [global, trim])),
         require(map_size(Groups) =< 64, "Cannot merge more than 64 overlapping files at once"),
-        lists:foreach(fun({Path, Entries}) ->
-            erm_work_os:checkpoint(),
-            require(lists:member(Path, Paths), "Cannot merge a file/directory collision"),
-            {Mode, Hash} = erm_work_semantic:resolve(Repo, Dir, Path, Entries),
-            checked(Repo, ["update-index", "--add", "--cacheinfo", Mode, Hash, Path], Index)
-        end, lists:sort(maps:to_list(Groups))),
-        string:trim(checked(Repo, ["write-tree"], Index))
-    end),
+        require(maps:keys(Groups) -- Paths =:= [], "Cannot merge a file/directory collision"),
+        Fun(Dir, Index, lists:sort(maps:to_list(Groups)), Paths)
+    end).
+
+stage_blob(Repo, Index, Path, Mode, Hash) ->
+    checked(Repo, ["update-index", "--add", "--cacheinfo", Mode, Hash, Path], Index).
+
+merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths) ->
+    Tree = string:trim(checked(Repo, ["write-tree"], Index)),
     Changed = validate_delta(Repo, Main, Tree, Scope),
     erm_work_os:checkpoint(),
     require(Changed -- Paths =:= [], "Cannot merge changes outside the original proposal"),
     git(Repo, ["commit-tree", Tree, "-p", Main, "-p", Candidate, "-m", Message]).
+
+%% A successful automatic resolution remains authoritative. Bind every Git
+%% stage and automatic result to this review, even when the editor only shows
+%% one file. Never trust paths, modes or object IDs returned by the UI.
+review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
+    require(full_oid(Main) andalso same_format(Base, Main) andalso same_format(Candidate, Main)
+            andalso oid(Repo, <<"refs/heads/main">>) =:= Main
+            andalso git(Repo, ["rev-list","--parents","-1",Candidate]) =:= <<Candidate/binary," ",Base/binary>>,
+            "Expected current main and the original single-parent candidate."),
+    merge_index(Repo, Main, Candidate, Scope, Base, fun(Dir, Index, Groups, Paths) ->
+        {Rows, Decisions, _} = lists:foldl(fun({Path, Entries}, {Acc, Proof, Total}) ->
+            erm_work_os:checkpoint(),
+            require(not lists:member(<<".codex">>, filename:split(string:casefold(Path))),
+                    "Cannot review hidden Codex configuration."),
+            try erm_work_semantic:resolve(Repo, Dir, Path, Entries) of
+                {Mode, Hash} ->
+                    stage_blob(Repo, Index, Path, Mode, Hash),
+                    {Acc, [{Path,Mode,Hash}|Proof], Total}
+            catch
+                throw:{work_error, Why} = Err ->
+                    case reviewable(Path, Why) of false -> throw(Err); true -> ok end,
+                    {Entry, Size} = suggestion(Repo, Dir, Path, Entries, Why),
+                    Digest = erm_work_os:digest(maps:get(<<"proposed">>, Entry)),
+                    {[Entry|Acc], [{Path,manual,Digest}|Proof], review_size(Total + Size)}
+            end
+        end, {[],[],0}, Groups),
+        require(Rows =/= [], "No manual conflicts found. Run normal verification."),
+        require(oid(Repo, <<"refs/heads/main">>) =:= Main,
+                "Main advanced. Reopen conflict review."),
+        Stamp = {common(Repo), Base, Main, Candidate, Scope, Groups, Decisions},
+        Pin = erm_work_os:digest(term_to_binary(Stamp, [deterministic])),
+        Fun(Pin, lists:reverse(Rows), Dir, Index, Paths)
+    end).
+
+%% Never turn an unavailable merger, parser crash, size limit or Git error
+%% into permission to edit a path manually.
+reviewable(Path, Why) ->
+    Prefix = <<"Cannot merge ",Path/binary,". ECAI review required. ">>,
+    Why =:= <<"Cannot merge overlapping text changes to ",Path/binary>> orelse
+    Why =:= <<"Cannot merge concurrent non-Erlang changes to ",Path/binary>> orelse
+    binary:match(Why, Prefix) =:= {0, byte_size(Prefix)}.
+
+suggestion(Repo, Dir, Path,
+           #{<<"1">> := {Mode,B}, <<"2">> := {Mode,M}, <<"3">> := {Mode,C}} = Entries, Why)
+        when map_size(Entries) =:= 3, (Mode =:= <<"100644">> orelse Mode =:= <<"100755">>) ->
+    private_dir(Dir, fun(Tmp) ->
+        [Base,Main,Candidate] = [begin
+            Size = binary_to_integer(git(Repo, ["cat-file","-s",Oid])),
+            require(Size =< ?MAX_REVIEW_FILE, ["Conflict file exceeds 4 MiB: ",Path]),
+            Data = raw(Repo, ["cat-file","blob",Oid]),
+            require(byte_size(Data) =:= Size, "Git blob size changed"),
+            review_text(Data),
+            ok = file:write_file(filename:join(Tmp, Name), Data, [exclusive]),
+            Data
+        end || {Name,Oid} <- [{"base",B},{"main",M},{"candidate",C}]],
+        %% This only suggests text. Even a clean textual merge requires
+        %% explicit review when the semantic merger declined the file.
+        {Code, Proposed} = run(Tmp, ["merge-file","--diff3","-p","--","main","base","candidate"]),
+        require(Code =:= 0 orelse (Code > 0 andalso Code =< 127 andalso
+                binary:match(Proposed, <<"<<<<<<< main">>) =/= nomatch),
+                ["Cannot prepare three-way text for ",Path]),
+        review_text(Proposed),
+        {#{<<"path">>=>Path, <<"reason">>=>Why, <<"mode">>=>Mode,
+           <<"base">>=>Base, <<"main">>=>Main, <<"candidate">>=>Candidate, <<"proposed">>=>Proposed},
+         byte_size(Base) + byte_size(Main) + byte_size(Candidate) + byte_size(Proposed)}
+    end);
+suggestion(_, _, Path, _, _) ->
+    require(false, ["Expected three regular files with matching modes for ",Path]).
+
+review_size(N) ->
+    require(N =< ?MAX_REVIEW, "Conflict review exceeds 32 MiB."),
+    N.
+
+review_text(Text) ->
+    require(is_binary(Text) andalso byte_size(Text) =< ?MAX_REVIEW_FILE andalso
+            is_binary(unicode:characters_to_binary(Text)) andalso
+            re:run(Text, <<"[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----">>,
+                   [caseless,{capture,none}]) =:= nomatch,
+            "Conflict review requires UTF-8 text up to 4 MiB without binary data or private keys.").
+
+check_resolution(Text) ->
+    review_text(Text),
+    require(Text =/= <<>>, "An empty resolution cannot be verified."),
+    require(first_marker(Text) =:= nomatch,
+            "Remove conflict markers before marking the file reviewed.").
+
+%% Byte offsets, including any indentation, for the editor's Find marker.
+first_marker(Text) ->
+    re:run(Text, <<"^[ \\t]*(?:<{7,}|>{7,}|={7,}|\\|{7,})(?:[ \\t]|\\r?$)">>,
+           [multiline,{capture,first,index}]).
 
 stage(Row, Acc) ->
     [Metadata, Name] = binary:split(Row, <<"\t">>),

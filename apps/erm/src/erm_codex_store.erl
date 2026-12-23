@@ -2,7 +2,8 @@
 %% work on unrelated exports concurrently. No credentials or raw RPC frames.
 -module(erm_codex_store).
 -include_lib("kernel/include/file.hrl").
--export([bind/2,item/1,lease/1,release/1,load/1,save/2,append/2,summary/1,migrate/2]).
+-export([bind/2,item/1,lease/1,release/1,load/1,save/2,append/2,summary/1,migrate/2,with_idle/2]).
+-export([binding/2,transcript/2]).
 -import(erm_work_os,[require/2]).
 -define(MAX, 8 bsl 20).
 
@@ -14,12 +15,27 @@ require_token(Token) ->
 bind(Repo,Selector) ->
     erm_work_store:with(erm_work_trust:validate(Repo),true,fun(S) ->
         I = erm_work_store:resolve(S,Selector),
-        Id = maps:get(<<"id">>,I),
-        Token = maps:get(<<"token">>,I,null),
-        require_token(Token),
-        #{repo=>Repo,home=>maps:get(home,S),id=>Id,token=>Token,
-          scope=>maps:get(<<"scope">>,I),base=>maps:get(<<"base">>,I)}
+        binding(S,I)
     end).
+
+%% Under the ledger lock use its validated item, without re-entering bind/2.
+binding(#{repo:=Repo,home:=Home},I) ->
+    Token = maps:get(<<"token">>,I,null),
+    require_token(Token),
+    #{repo=>Repo,home=>Home,id=>maps:get(<<"id">>,I),token=>Token,
+      scope=>maps:get(<<"scope">>,I),base=>maps:get(<<"base">>,I)}.
+
+%% Local, read-only viewer for an accepted or integrated item. No account
+%% metadata, session startup, prompts, model calls or journal writes.
+transcript(S,I) ->
+    #{<<"history">>:=History} = summary(binding(S,I)),
+    Lines = [[Kind,"\n",Text,"\n\n"] || #{<<"type">>:=Kind,<<"text">>:=Text} <- History,
+             is_binary(Text), lists:member(Kind,[<<"user">>,<<"assistant">>,<<"steer">>,
+                                                <<"result">>,<<"error">>,<<"diff">>])],
+    case Lines of
+        [] -> <<"No saved Codex messages for this item.">>;
+        _ -> iolist_to_binary(Lines)
+    end.
 
 item(#{repo:=Repo,home:=H,id:=Id,token:=T,base:=Base,scope:=Scope}) ->
     erm_work_store:with(erm_work_trust:validate(Repo),true,fun(S) ->
@@ -87,6 +103,21 @@ save(B,D) ->
     require(byte_size(Bin)=< ?MAX,"Codex history too large"),
     ok = erm_work_os:atomic_write(path(B),[<<"ERMC",1>>,crypto:hash(sha256,Bin),Bin]),
     D.
+
+%% Called under the ledger lock. Never wait for an open chat which may
+%% itself be waiting for the ledger. Do not create or rewrite its journal.
+with_idle(B=#{token:=T},Fun) ->
+    require_token(T),
+    case erm_work_os:try_lock(<<(path(B))/binary,".lock">>,fun() ->
+        Original = load(B),
+        require(not maps:get(active,Original),"Recover the interrupted Codex turn before resolving conflicts."),
+        Result = Fun(erm_work_os:digest(term_to_binary(Original,[deterministic]))),
+        require(load(B) =:= Original,"Codex history changed. Inspect the work item before continuing."),
+        Result
+    end) of
+        {ok,Result} -> Result;
+        busy -> require(false,"Close this item's Codex chat first. Its history will be retained.")
+    end.
 
 %% The old journal and workspace remain intact. Hold its session lease
 %% until the replacement ledger binding is committed.

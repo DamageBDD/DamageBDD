@@ -14,6 +14,8 @@ commands_test_() ->
         fun(C) -> ?_test(scoped_verification(C)) end,
         fun(C) -> ?_test(scoped_options(C)) end,
         fun(C) -> ?_test(conflicting_merge(C)) end,
+        fun(C) -> {timeout,45,?_test(conflict_identity(C))} end,
+        fun(C) -> {timeout,45,?_test(queued_resolution(C))} end,
         fun(C) -> ?_test(offline_merge_failure(C)) end,
         fun(C) -> ?_test(selection_guards(C)) end,
         fun(C) -> ?_test(merge_guards(C)) end,
@@ -246,6 +248,78 @@ conflicting_merge(#{repo := Repo} = C) ->
     ?assert(lists:member(<<"followup">>, Actions)),
     ?assertNotEqual(nomatch, binary:match(Hint, <<"Cannot merge">>)),
     #{<<"parent">> := Id, <<"base">> := Head} = work(["repair", ?TASK, "--onto-main"]).
+
+%% A stale window cannot retarget its edits to a different chat or pair of
+%% commits. Planning and invalid submissions leave no ledger evidence.
+conflict_identity(#{repo:=Repo}=C) ->
+    work(["trust",Repo]),
+    #{<<"id">>:=Id,<<"path">>:=WT} = checked(C),
+    ok = file:write_file(?EXAMPLE, <<"main\n">>),
+    git(Repo,["commit","-qam","main change"]),
+    Row = only_item(),
+    Plan = fun() -> erm_work:perform(Repo,<<"conflicts">>,Row) end,
+    History = fun() -> work(["history",Id]) end,
+    Before = History(),
+    B = erm_codex_store:bind(Repo,Id),
+    D = (erm_codex_store:load(B))#{thread:=<<"prior-thread">>,history:=[#{<<"text">>=><<"first">>}]},
+    D = erm_codex_store:save(B,D),
+    {ok,#{<<"pin">>:=Pin,<<"conflicts">>:=[#{<<"path">>:=?EXAMPLE}]}} = Plan(),
+    Edits = #{?EXAMPLE=><<"merged\n">>},
+    Apply = fun() -> erm_work:resolve_conflicts(Repo,Row,Pin,Edits) end,
+    L = erm_codex_store:lease(B),
+    try
+        ?assertMatch({error,<<"Close this item's Codex chat",_/binary>>},Plan()),
+        ?assertMatch({error,<<"Close this item's Codex chat",_/binary>>},Apply())
+    after erm_codex_store:release(L) end,
+    erm_codex_store:save(B,D#{active:=true}),
+    ?assertMatch({error,<<"Recover the interrupted Codex turn",_/binary>>},Apply()),
+    New = erm_codex_store:save(B,erm_codex_store:append(D,#{<<"text">>=><<"second">>})),
+    ?assertMatch({error,<<"The work item or Codex history changed",_/binary>>},Apply()),
+    ?assertEqual(New,erm_codex_store:load(B)),
+    {ok,#{<<"pin">>:=Pin2}} = Plan(),
+    ?assertNotEqual(Pin,Pin2),
+    ?assertMatch({error,_},erm_work:resolve_conflicts(Repo,Row,Pin2,#{})),
+    Scratch = filename:join(WT,<<"scratch">>),
+    ok = file:write_file(Scratch,<<"private">>),
+    ?assertMatch({error,_},erm_work:resolve_conflicts(Repo,Row,Pin2,Edits)),
+    ?assertEqual({ok,<<"private">>},file:read_file(Scratch)),
+    ok = file:delete(Scratch),
+    git(Repo,["commit","--allow-empty","-qm","advance main"]),
+    ?assertMatch({error,_},erm_work:resolve_conflicts(Repo,Row,Pin2,Edits)),
+    ?assertMatch({error,_},erm_work:resolve_conflicts(Repo,only_item(),Pin2,Edits)),
+    ?assertEqual(New,erm_codex_store:load(B)),
+    ?assertEqual(Before,History()).
+
+%% A conflict can surface after acceptance. Missing dependencies deliberately
+%% fail real EUnit startup. Retain the edit, never treat it as a passing check.
+queued_resolution(#{repo:=Repo}=C) ->
+    work(["trust",Repo]),
+    #{<<"id">>:=Id,<<"candidate">>:=Candidate,<<"path">>:=WT,<<"token">>:=Token} = queued(C),
+    ok = file:write_file(?EXAMPLE,<<"current\n">>),
+    git(Repo,["commit","-qam","concurrent change"]),
+    Head = oid(Repo,<<"HEAD">>),
+    denied(["merge",Id]),
+    Row = only_item(),
+    Plan = fun(Item) -> erm_work:perform(Repo,<<"conflicts">>,Item) end,
+    {ok,#{<<"pin">>:=Pin}} = Plan(Row),
+    Draft = <<"current and proposed\n">>,
+    ?assertMatch({error,_},erm_work:resolve_conflicts(Repo,Row,Pin,#{?EXAMPLE=>Draft})),
+    Failed = #{<<"state">>:=<<"queued">>,<<"profile">>:=null,<<"candidate">>:=Candidate,
+               <<"resolution">>:=#{<<"verified">>:=false,<<"commit">>:=Preview},
+               <<"actions">>:=Actions} = only_item(),
+    ?assertNot(lists:member(<<"merge">>,Actions)),
+    ?assertEqual(Preview,maps:get(<<"preview">>,Failed)),
+    ?assertEqual(Head,oid(Repo,<<Preview/binary,"^1">>)),
+    ?assertEqual(Candidate,oid(Repo,<<Preview/binary,"^2">>)),
+    ?assertMatch({ok,#{<<"conflicts">>:=[#{<<"proposed">>:=Draft}]}},Plan(Failed)),
+    ?assertNotEqual(nomatch,binary:match(denied(["merge",Id]),<<"unverified">>)),
+    ?assertMatch({error,_},erm_work:perform(Repo,<<"discard_resolution">>,Row)),
+    ?assertMatch({ok,#{<<"state">>:=<<"queued">>,<<"resolution">>:=null,
+                     <<"token">>:=Token,<<"preview">>:=null,<<"candidate">>:=Candidate}},
+        erm_work:perform(Repo,<<"discard_resolution">>,Failed)),
+    ?assertEqual(Head,oid(Repo,<<"HEAD">>)),
+    ?assertEqual(Candidate,oid(WT,<<"HEAD">>)),
+    ?assertEqual({ok,<<"current\n">>},file:read_file(?EXAMPLE)).
 
 offline_merge_failure(#{repo := Repo, base := Base} = C) ->
     queued(C),
