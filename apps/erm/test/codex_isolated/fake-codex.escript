@@ -120,9 +120,11 @@ handle(#{<<"id">>:=<<"files">>,<<"result">>:=#{<<"success">>:=true,
 handle(#{<<"id">>:=<<"excluded">>,<<"result">>:=#{<<"success">>:=false}},S) ->
     ask(<<"hidden-search">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>,find=><<"e">>},S);
 handle(#{<<"id">>:=<<"hidden-search">>,<<"result">>:=#{<<"success">>:=false}},S) ->
+    ask(<<"excluded-before">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>,find=><<"before">>},S);
+handle(#{<<"id">>:=<<"excluded-before">>,<<"result">>:=#{<<"success">>:=false}},S) ->
     ask(<<"search">>,<<"erm_read_file">>,#{path=><<"apps/erm/example">>,find=><<"e">>},S);
 handle(#{<<"id">>:=<<"search">>,<<"result">>:=#{<<"success">>:=true,
-         <<"contentItems">>:=[#{<<"text">>:=Body}]}},S) ->
+         <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=Body}]}},S) ->
     #{<<"matches">>:=[#{<<"offset">>:=1,<<"preview">>:=<<"efore\n">>},
                        #{<<"offset">>:=5,<<"preview">>:=<<"e\n">>}],
       <<"next_offset">>:=null} = json:decode(Body),

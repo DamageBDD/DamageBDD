@@ -78,8 +78,13 @@ retry_eligible(S=#{items:=Items,main:=Main}) ->
 %% that case preview_main is the intended target, not the tested baseline.
 retry_baseline(#{<<"base">>:=Base,<<"preview_main">>:=Pinned,
                  <<"verification_strategy">>:=<<"candidate_first">>,
-                 <<"auto_error">>:=<<"Candidate verification failed">>,<<"preview">>:=null})
-  when is_binary(Base), is_binary(Pinned) -> Base;
+                 <<"auto_error">>:=Reason,<<"preview">>:=null})
+  when is_binary(Base), is_binary(Pinned) ->
+    case Reason of
+        <<"Candidate verification failed">> -> Base;
+        <<"Candidate verification failed. ",_/binary>> -> Base;
+        _ -> Pinned
+    end;
 retry_baseline(I) -> maps:get(<<"preview_main">>,I,null).
 
 stale_evidence(#{<<"state">>:=State,<<"candidate">>:=Candidate}=I,Main) when is_binary(Candidate) ->
@@ -443,7 +448,7 @@ claim(S=#{home:=Home,main:=Main},Profile,Id) ->
 
 run(Repo,#{<<"eunit_scope">>:=Scope}=Job,Main) ->
     Mode=maps:get(<<"verification_mode">>,Job),
-    Run=fun(R,C,P,L) -> erm_work_verify:run_candidate(R,C,P,L,Scope) end,
+    Run=fun(R,C,P,L) -> erm_work_verify:run_candidate_result(R,C,P,L,Scope) end,
     erm_work_pool:with_verification_mode(Mode,fun() ->
         verify_candidate(Repo,Job,Main,Run)
     end).
@@ -465,7 +470,7 @@ verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log"
             %% attempt. Use the primary log so the live observer can follow it.
             verify_preview(Repo,Main,Job,Log,Run);
         {Same, _} ->
-            require(Run(Repo,Candidate,Profile,Log),"Candidate verification failed"),
+            verified(Run(Repo,Candidate,Profile,Log),<<"Candidate verification failed">>),
             case Same of
                 true -> {passed,Candidate,null};
                 false -> verify_preview(Repo,Main,Job,<<Log/binary,".preview.log">>,Run)
@@ -481,7 +486,7 @@ verify_preview(Repo,Main,#{<<"candidate">>:=Candidate,<<"scope">>:=Scope,
             erm_work_os:checkpoint(),
             erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
             try
-                require(Run(Repo,Preview,Profile,Log),"Merged preview failed"),
+                verified(Run(Repo,Preview,Profile,Log),<<"Merged preview failed">>),
                 {passed,Preview,Log}
             catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Log}
             end
@@ -489,6 +494,13 @@ verify_preview(Repo,Main,#{<<"candidate">>:=Candidate,<<"scope">>:=Scope,
         erm_work_info:ensure_failure_log(Log,iolist_to_binary(MergeWhy)),
         {preview_failed,MergeWhy,null,Log}
     end.
+
+%% Keep the stage for boolean callbacks and append only the verifier's
+%% bounded exit summary for commands that failed with a numeric status.
+verified(true,_) -> ok;
+verified(false,Stage) -> throw({work_error,Stage});
+verified({failed,Reason},Stage) when is_binary(Reason) ->
+    throw({work_error,<<Stage/binary,". ",Reason/binary>>}).
 
 finish(S,#{<<"id">>:=Id}=Job,Main,Result) ->
     I = erm_work_store:resolve(S,Id),

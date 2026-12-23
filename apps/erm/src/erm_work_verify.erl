@@ -2,8 +2,9 @@
 -module(erm_work_verify).
 -export([run/4, run_candidate/5, run_clean/4, run_modules/4, module_names/1, main/1, ensure_ebins/1,
          dependency_digest/1]).
+-export([run_result/4, run_candidate_result/5, exit_result/2]).
 -ifdef(TEST).
--export([stage_cached/4, sandbox/4]).
+-export([unavailable/2, stage_cached/4, sandbox/4]).
 -export([rebar_args/2, application_args/2, eunit_passed/1, locate_build/3]).
 -export([diagnostic/3, cpu_budget/3, limits/3, log_exit/3, guard_env/3, guard_mount/4]).
 -export([ca_mount/1, sandbox_accounts/2]).
@@ -22,20 +23,28 @@
 %% Candidate/merge checks use only validated dependency cache; project builds
 %% always start from the pinned source snapshot. Release bypasses the cache.
 run(Repo, Commit, Profile, LogPath) ->
+    run_result(Repo, Commit, Profile, LogPath) =:= true.
+
+run_result(Repo, Commit, Profile, LogPath) ->
     run(Repo, Commit, Profile, LogPath, [], reuse).
+
+%% Manual checks still expect a boolean. The automatic worker also needs
+%% the exit reason, with exactly the same application selection.
+run_candidate(Repo, Commit, Profile, LogPath, Scope) ->
+    run_candidate_result(Repo, Commit, Profile, LogPath, Scope) =:= true.
 
 %% Only a work item's stored application can narrow a candidate or preview.
 %% Integration also uses the stored application; release alone uses run_clean/4.
 %% Explicit module diagnostics use run_modules/4.
-run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"apps/", _/binary>> = Scope) ->
+run_candidate_result(Repo, Commit, <<"eunit">>, LogPath, <<"apps/", _/binary>> = Scope) ->
     Apps = [A || <<"apps/",A/binary>> <- erm_work_git:scope_paths(Scope)],
     run(Repo, Commit, <<"eunit">>, LogPath, [<<"application">>, iolist_to_binary(lists:join(",",Apps))], reuse);
-run_candidate(Repo, Commit, <<"eunit">>, LogPath, <<"umbrella">>) ->
-    run(Repo, Commit, <<"eunit">>, LogPath);
-run_candidate(_, _, <<"eunit">>, _, _) ->
+run_candidate_result(Repo, Commit, <<"eunit">>, LogPath, <<"umbrella">>) ->
+    run_result(Repo, Commit, <<"eunit">>, LogPath);
+run_candidate_result(_, _, <<"eunit">>, _, _) ->
     throw({work_error, <<"Invalid EUnit application scope">>});
-run_candidate(Repo, Commit, Profile, LogPath, _) ->
-    run(Repo, Commit, Profile, LogPath).
+run_candidate_result(Repo, Commit, Profile, LogPath, _) ->
+    run_result(Repo, Commit, Profile, LogPath).
 
 valid_app(App) ->
     case re:run(App, <<"^[a-z][a-z0-9_]{0,254}\\z">>, [{capture,none}]) of
@@ -44,11 +53,12 @@ valid_app(App) ->
     end.
 
 run_clean(Repo, Commit, Profile, LogPath) ->
-    run(Repo, Commit, Profile, LogPath, [], clean).
+    run(Repo, Commit, Profile, LogPath, [], clean) =:= true.
 
+%% Only a manual diagnostic can supply a selector.
 run_modules(Repo, Commit, Csv, LogPath) ->
     _ = module_names(Csv),
-    run(Repo, Commit, <<"eunit">>, LogPath, [Csv], reuse).
+    run(Repo, Commit, <<"eunit">>, LogPath, [Csv], reuse) =:= true.
 
 %% This module also runs as a standalone BEAM inside Bubblewrap. Do not
 %% depend on the rest of the release or create atoms from user input here.
@@ -102,13 +112,24 @@ run(Repo, Commit, Profile, LogPath, Filter, Policy) ->
                 file:close(Log)
             end;
         {error, Reason} ->
-            throw({work_error, iolist_to_binary(["Cannot create verification log ", LogPath,
-                                                 " (", file:format_error(Reason), ")"])})
+            %% The local job record already holds the private path. Only the
+            %% failure reason belongs in the summary shared with Codex.
+            throw({work_error, iolist_to_binary(["Cannot create verification log (",
+                                                 file:format_error(Reason), ")"])})
     end.
 
 unavailable(Log, Reason) ->
-    ok = file:write(Log, ["\nVerification unavailable: ", Reason, "\n"]),
-    throw({work_error, iolist_to_binary(Reason)}).
+    %% The log itself may have caused the failure. A second write must
+    %% never replace the original work_error with a badmatch.
+    Summary = try file:write(Log, ["\nVerification unavailable: ", Reason, "\n"]) of
+        ok -> Reason;
+        {error, Why} ->
+            ["Cannot write verification log (", file:format_error(Why), "). ", Reason]
+    catch
+        error:_ -> ["Cannot write verification log. ", Reason];
+        exit:_ -> ["Cannot write verification log. ", Reason]
+    end,
+    throw({work_error, iolist_to_binary(Summary)}).
 
 verify(Repo, Commit, Profile, Log, Filter, Policy, Mode) ->
     Info = erm_work_git:git(Repo, ["rev-list", "--parents", "-1", Commit]),
@@ -124,8 +145,20 @@ verify(Repo, Commit, Profile, Log, Filter, Policy, Mode) ->
             ok = file:write(Log, "Structural check only. No compilation or tests.\n"),
             true;
         0 -> build(Repo, Commit, Profile, Log, Filter, Policy, Mode);
-        _ -> false
+        _ -> exit_result(structural, Status)
     end.
+
+%% Only fixed labels and the process status belong in the shareable summary.
+%% A failed EUnit command can stop during compilation, before tests begin.
+-spec exit_result(structural | binary(), non_neg_integer()) -> true | {failed,binary()}.
+exit_result(Step, 0) when Step =:= structural; Step =:= <<"compile">>; Step =:= <<"eunit">> -> true;
+exit_result(Step, Status) when is_integer(Status), Status > 0 ->
+    Label = case Step of
+        structural -> <<"Structural diff check">>;
+        <<"compile">> -> <<"Sandboxed compile command">>;
+        <<"eunit">> -> <<"Sandboxed EUnit command">>
+    end,
+    {failed, <<Label/binary," exited with status ",(integer_to_binary(Status))/binary,".">>}.
 
 diagnostic(Log, Out) ->
     diagnostic(Log, Out, 0).
@@ -181,10 +214,11 @@ build(Repo, Commit, Profile, Log, Filter, Policy, Mode) ->
             false -> ok = file:write(Log, "No system CA bundle found for offline HTTP tests.\n")
         end,
         Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log, standard),
-        require(Probe, "Cannot establish isolated Bubblewrap sandbox"),
+        require(Probe =:= 0, "Cannot establish isolated Bubblewrap sandbox"),
         snapshot(Repo, Commit, Input),
-        execute(Beam, Args ++ ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit, Mode | Filter],
-                900000, Log, cpu_budget(Policy, Profile, Filter))
+        Command = ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit, Mode | Filter],
+        Status = execute(Beam, Args ++ Command, 900000, Log, cpu_budget(Policy, Profile, Filter)),
+        exit_result(Profile, Status)
     after
         file:del_dir_r(Temp)
     end.
@@ -376,7 +410,8 @@ execute(Beam, Args, Timeout, Log, Budget) ->
     try
         {Status, _} = erm_work_os:run(Exe, Argv, #{cwd => filename:dirname(Beam), env => Env,
                                   timeout => Timeout, max => 8 bsl 20, on_data => Write, interrupt => stdin}),
-        log_exit(Log, Status, erlang:monotonic_time(millisecond) - Started)
+        _ = log_exit(Log, Status, erlang:monotonic_time(millisecond) - Started),
+        Status
     after
         case erase(Key) of
             {N,Tail} when N > ?MAX_DIAGNOSTIC ->

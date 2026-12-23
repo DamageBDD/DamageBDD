@@ -63,10 +63,15 @@ the Codex credentials file.
 5. Use **Preview diff** to see the latest provisional changes. Review the
    actual queued candidate in Workbench before acceptance. The ERM desktop
    node processes the queue even after you close Workbench.
-6. After verification, choose **Revise** to deliberately replace a Codex
-   candidate, or **Revise with failure** to include the latest short failure
-   summary. Full build logs are never attached automatically. A changed
-   candidate needs fresh verification. The earlier evidence stays in history.
+6. After verification, choose **Revise** to replace a Codex candidate.
+   Choose **Revise with failure** to include a short failure summary.
+   If a command exits with a nonzero status, the summary identifies the
+   candidate or merged preview, the command and its exit status. EUnit can
+   stop during compilation before any tests run. Check the private log in
+   Workbench history when available. If the merge stopped before a log was
+   created, check the failure reason in the work item's history. ERM never
+   attaches full build logs automatically. A changed candidate needs fresh
+   verification. Earlier evidence stays in history.
 7. For an editable excerpt, select **Report to Codex** in Workbench. Check
    the draft for private data, edit it and select **Send report to Codex**.
    Pressing Enter in this draft inserts a line break. **Discard report**
@@ -135,14 +140,16 @@ The probe sends no source text and does not change permissions.
 
 - `erm_list_files` returns a page of exported names. Use `filter` to match
   a literal substring in a path.
-- `erm_read_file` reads an exact listed path as UTF-8 text up to 4 MiB per
-  file. For a large file, pass `find` with a case-sensitive literal of 1 to
-  1024 UTF-8 bytes. Search returns up to 32 non-overlapping matches per page,
-  each with a byte offset and a preview of up to 192 bytes. Omit `find` and
-  pass a match's `offset` to read from there. Older threads may need a new
-  session to expose the optional search argument.
-  Both tools accept the previous page's `next_offset` as `offset`.
-  A null offset ends the result.
+- `erm_read_file` reads an exact listed path as UTF-8 text, up to 4 MiB per
+  file. To search within that file, pass a case-sensitive literal of 1 to
+  1024 UTF-8 bytes as `find`. Each page returns up to 32 non-overlapping
+  matches with byte offsets and previews of up to 192 bytes each.
+
+For either tool, pass the previous page's `next_offset` as `offset`.
+A null `next_offset` means there are no more results. Keep the same `find`
+value when paging through matches. To read the source at a match, omit
+`find` and pass the match's byte offset as `offset`. Resumed threads keep
+their original tool definitions, so older threads may lack `find`.
 
 Both tools read pinned Git objects from the filtered export, including the
 prior Codex candidate when revising it. Edits made during the current turn
@@ -232,8 +239,10 @@ systemctl --user restart erm-user.service
 ```
 
 - Only regular files listed by the pinned export are materialized. ERM
-  reconstructs them from Git objects. There is no managed working tree,
-  `.git` directory or repository credential in the agent workspace by design.
+  reconstructs them from Git objects. ERM excludes project-local `.codex`
+  entries from the Codex workspace, file list and searches. Those entries
+  remain in the base tree when ERM builds a candidate. The agent workspace
+  contains no managed working tree, `.git` directory or repository credentials.
 - Local execution uses a restricted Codex profile. The export is the only
   writable workspace. Minimal platform reads are allowed. Tool networking,
   extra approvals and enabled MCP servers are refused. The Codex client

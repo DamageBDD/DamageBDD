@@ -1,4 +1,8 @@
 -module(erm_work_verify_tests).
+%% eunit.hrl also defines TEST when testing production BEAMs.
+-ifdef(TEST).
+-define(VERIFIER_TEST_EXPORTS, true).
+-endif.
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
 -import(filename,[join/2]).
@@ -22,6 +26,35 @@ commit(Repo) ->
                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]),
     git(Repo, ["rev-parse", "HEAD"]).
 
+private_log_path_test() ->
+    %% A regular file cannot be the parent directory of a new log.
+    Path = join(?FILE, "private-job.log"),
+    Commit = binary:copy(<<"a">>,40),
+    try erm_work_verify:run_result(<<".">>,Commit,<<"eunit">>,Path) of
+        _ -> error(expected_log_failure)
+    catch
+        throw:{work_error,Message} ->
+            ?assertMatch(<<"Cannot create verification log (",_/binary>>,Message),
+            ?assertEqual(nomatch,binary:match(Message,<<"private-job.log">>))
+    end.
+
+-ifdef(VERIFIER_TEST_EXPORTS).
+unavailable_log_test() ->
+    Reason = <<"Missing offline build tool">>,
+    {ok,ReadOnly} = ram_file:open(<<>>,[read,binary]),
+    try
+        Expected = iolist_to_binary(["Cannot write verification log (",
+                                     file:format_error(ebadf),"). ",Reason]),
+        ?assertThrow({work_error,Expected},erm_work_verify:unavailable(ReadOnly,Reason))
+    after file:close(ReadOnly) end,
+    {ok,Writable} = ram_file:open(<<>>,[read,write,binary]),
+    try
+        ?assertThrow({work_error,Reason},erm_work_verify:unavailable(Writable,Reason)),
+        ?assertEqual({ok,<<"\nVerification unavailable: ",Reason/binary,"\n">>},
+                     ram_file:get_file(Writable))
+    after file:close(Writable) end.
+-endif.
+
 exact_object_and_log_test() ->
     with_repo(fun(Repo, Head) ->
         Log = join(Repo, "evidence"),
@@ -30,6 +63,8 @@ exact_object_and_log_test() ->
         ok = file:write_file(join(Repo, "sample"), <<"private edit\n">>),
         ?assert(erm_work_verify:run(Repo, Head, <<"check">>, Log)),
         ?assertNot(erm_work_verify:run(Repo, Bad, <<"check">>, join(Repo, "bad"))),
+        ?assertMatch({failed,<<"Structural diff check exited with status ",_/binary>>},
+                     erm_work_verify:run_result(Repo, Bad, <<"eunit">>, join(Repo, "bad-eunit"))),
         ?assertEqual({ok, <<"private edit\n">>}, file:read_file(join(Repo, "sample"))),
         {ok, #file_info{mode = Mode}} = file:read_file_info(Log),
         ?assertEqual(8#600, Mode band 8#777),
@@ -52,7 +87,70 @@ merge_delta_test() ->
         ?assertNot(erm_work_verify:run(Repo, Merge, <<"check">>, join(Repo, "merge")))
     end).
 
--ifdef(TEST).
+exit_result_test() ->
+    lists:foreach(fun(Step) ->
+        ?assertEqual(true,erm_work_verify:exit_result(Step,0))
+    end,[structural,<<"compile">>,<<"eunit">>]),
+    ?assertEqual({failed,<<"Structural diff check exited with status 2.">>},
+                 erm_work_verify:exit_result(structural,2)),
+    ?assertEqual({failed,<<"Sandboxed compile command exited with status 1.">>},
+                 erm_work_verify:exit_result(<<"compile">>,1)),
+    ?assertEqual({failed,<<"Sandboxed EUnit command exited with status 124.">>},
+                 erm_work_verify:exit_result(<<"eunit">>,124)).
+
+%% Exercise the public entry points against the same bad object. Structural
+%% failures must stop before the sandbox starts and retain the stored scope.
+scoped_failure_test() ->
+    with_repo(fun(Repo, _) ->
+        ok = file:write_file(join(Repo,"sample"),<<"trailing whitespace  \n">>),
+        Bad = commit(Repo),
+        Scope = <<"apps/erm,apps/ecai">>,
+        Log = join(Repo,"scoped"),
+        ?assertMatch({failed,<<"Structural diff check exited with status ",_/binary>>},
+                     erm_work_verify:run_candidate_result(Repo,Bad,<<"eunit">>,Log,Scope)),
+        {ok,Bytes} = file:read_file(Log),
+        ?assertNotEqual(nomatch,binary:match(Bytes,<<"scope apps/erm,apps/ecai">>)),
+        ?assertEqual(false,erm_work_verify:run_candidate(Repo,Bad,<<"eunit">>,join(Repo,"manual"),Scope)),
+        ?assertEqual(false,erm_work_verify:run_clean(Repo,Bad,<<"eunit">>,join(Repo,"release"))),
+        ?assertEqual(false,erm_work_verify:run_modules(Repo,Bad,<<"sample_tests">>,join(Repo,"modules"))),
+        ?assertThrow({work_error,_},
+                     erm_work_verify:run_candidate_result(Repo,Bad,<<"eunit">>,join(Repo,"invalid"),<<"apps/../x">>))
+    end).
+
+-ifdef(VERIFIER_TEST_EXPORTS).
+%% Use two real commits off one base. Only the sandbox callback is replaced.
+failure_stage_test_() ->
+    {timeout,30,fun() -> with_repo(fun(Repo,Base) ->
+        git(Repo,["config","user.name","Test"]),
+        git(Repo,["config","user.email","test@example.invalid"]),
+        git(Repo,["checkout","-qb","candidate"]),
+        write(Repo,"apps/erm/example",<<"candidate\n">>),
+        Candidate = commit(Repo),
+        git(Repo,["checkout","-q","main"]),
+        write(Repo,"sample",<<"advanced\n">>),
+        Main = commit(Repo),
+        W = join(Repo,"managed"),
+        git(Repo,["worktree","add","-qb","managed",W,Base]),
+        Log = join(Repo,"preview.log"),
+        Job = #{<<"base">>=>Base,<<"candidate">>=>Candidate,<<"auto_log">>=>Log,
+                <<"id">>=>erm_work_os:key(),<<"auto_profile">>=><<"eunit">>,
+                <<"branch">>=><<"managed">>,<<"path">>=>W,<<"scope">>=><<"apps/erm">>,
+                <<"preview_main">>=>Main,<<"preview">>=>null,
+                <<"verification_strategy">>=><<"candidate_first">>},
+        Run = fun(_,_,Profile,_) -> erm_work_verify:exit_result(Profile,91) end,
+        Failure = <<"Candidate verification failed. Sandboxed EUnit command exited with status 91.">>,
+        ?assertThrow({work_error,Failure},erm_work_auto:verify_candidate(Repo,Job,Main,Run)),
+        ?assertEqual(Base,erm_work_auto:retry_baseline(Job#{<<"auto_error">>=>Failure})),
+        ?assertEqual(Main,erm_work_auto:retry_baseline(Job#{<<"auto_error">>=><<"Verification aborted">>})),
+        First = Job#{<<"verification_strategy">>:=<<"merge_first">>},
+        {preview_failed,Why,Preview,Log} = erm_work_auto:verify_candidate(Repo,First,Main,Run),
+        ?assertEqual(<<"Merged preview failed. Sandboxed EUnit command exited with status 91.">>,Why),
+        ?assertEqual(Main,erm_work_auto:retry_baseline(First#{<<"auto_error">>=>Why})),
+        ?assertEqual(Main,git(Repo,["rev-parse",<<Preview/binary,"^1">>])),
+        ?assertEqual(Candidate,git(Repo,["rev-parse",<<Preview/binary,"^2">>])),
+        ?assertEqual(Main,git(Repo,["rev-parse","HEAD"]))
+    end) end}.
+
 module_selector_test() ->
     Names = <<"one_tests,two_tests">>,
     ?assertEqual([<<"one_tests">>, <<"two_tests">>], erm_work_verify:module_names(Names)),

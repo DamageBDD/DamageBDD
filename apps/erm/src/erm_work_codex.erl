@@ -2,12 +2,13 @@
 %% private copy of its filtered export. The repository never runs Git in it.
 -module(erm_work_codex).
 -include_lib("kernel/include/file.hrl").
--export([open/2, check/1, submit/1, reset/1, recover/1, browse/3]).
+-export([open/2, check/1, submit/1, reset/1, recover/1, browse/3, read_page/3]).
 -import(erm_work_os,[require/2, mkdir/1, realpath/1, digest/1]).
 -import(erm_work_git,[git/2, checked/3, safe_path/2]).
 
 -define(MAX_PATCH, (16 bsl 20)).
 -define(PAGE, (16 bsl 10)).
+-define(MAX_SOURCE, (4 bsl 20)).
 
 open(Repo,Selector) ->
     guard_files(fun() ->
@@ -89,40 +90,52 @@ browse_page(<<"erm_list_files">>,Args,Offset,Files,_) ->
 browse_page(<<"erm_read_file">>,#{<<"path">>:=Path}=Args,Offset,Files,Repo) ->
     require(is_binary(Path) andalso maps:is_key(Path,Files) andalso
             maps:without([<<"path">>,<<"offset">>,<<"find">>],Args) =:= #{},"Unknown snapshot file"),
-    Find = maps:get(<<"find">>,Args,undefined),
-    require(Find =:= undefined orelse
-            (is_binary(Find) andalso byte_size(Find) > 0 andalso byte_size(Find) =< 1024
-             andalso is_binary(unicode:characters_to_binary(Find))),"Invalid search text"),
     {_,Oid} = maps:get(Path,Files),
     Size = binary_to_integer(git(Repo,["cat-file","-s",Oid])),
-    require(Offset =< Size andalso Size =< 4 bsl 20,"Invalid offset or file over 4 MiB"),
+    require(Offset =< Size andalso Size =< ?MAX_SOURCE,"Invalid offset or file over 4 MiB"),
     Bytes = erm_work_git:raw(Repo,["cat-file","blob",Oid]),
-    require(byte_size(Bytes) =:= Size andalso binary:match(Bytes,<<0>>) =:= nomatch
-            andalso is_binary(unicode:characters_to_binary(Bytes)),"Expected UTF-8 text"),
-    no_private_key(Bytes),
-    require(Offset =:= Size orelse (binary:at(Bytes,Offset) band 16#C0) =/= 16#80,
-            "Use a UTF-8 byte boundary"),
-    case Find of
-        undefined -> text_page(Bytes,Offset);
-        _ -> search_page(Bytes,binary:compile_pattern(Find),Offset,32,[])
-    end;
+    require(byte_size(Bytes) =:= Size,"Unexpected snapshot file size"),
+    read_page(Bytes,Offset,maps:find(<<"find">>,Args));
 browse_page(_,_,_,_,_) -> require(false,"Invalid snapshot request").
 
-%% Stop after one page and a single lookahead, even for very common literals.
-search_page(Bytes,Pattern,Offset,Left,Acc) ->
+%% Search and ordinary reads share the same text and cursor checks. Validate
+%% the entire blob before returning even a short preview from its beginning.
+-spec read_page(binary(), non_neg_integer(), error | {ok,binary()}) -> map().
+read_page(Bytes,Offset,Find) ->
+    require(is_binary(Bytes) andalso byte_size(Bytes) =< ?MAX_SOURCE,
+            "Expected a source file up to 4 MiB"),
+    Size = byte_size(Bytes),
+    require(is_integer(Offset) andalso Offset >= 0 andalso Offset =< Size,"Invalid offset"),
+    require(binary:match(Bytes,<<0>>) =:= nomatch andalso
+            is_binary(unicode:characters_to_binary(Bytes)),"Expected UTF-8 text"),
+    no_private_key(Bytes),
+    require(Offset =:= Size orelse (binary:at(Bytes,Offset) band 16#C0) =/= 16#80,
+            "Use the returned byte offset"),
+    case Find of
+        error ->
+            Text = excerpt(Bytes,Offset,?PAGE),
+            End = Offset + byte_size(Text),
+            #{text=>Text,next_offset=>case End of Size -> null; _ -> End end};
+        {ok,Needle} ->
+            require(is_binary(Needle) andalso byte_size(Needle) > 0 andalso
+                    byte_size(Needle) =< 1024 andalso
+                    is_binary(unicode:characters_to_binary(Needle)),"Invalid search text"),
+            search(Bytes,binary:compile_pattern(Needle),Offset,32,[]);
+        _ -> require(false,"Invalid search option")
+    end.
+
+%% Scan one hit at a time. A common single byte can match millions of times.
+%% Look ahead once so a full last page still ends with a null cursor.
+search(Bytes,_,Offset,_,Acc) when Offset =:= byte_size(Bytes) ->
+    #{matches=>lists:reverse(Acc),next_offset=>null};
+search(Bytes,Pattern,Offset,Left,Acc) ->
     case binary:match(Bytes,Pattern,[{scope,{Offset,byte_size(Bytes)-Offset}}]) of
         nomatch -> #{matches=>lists:reverse(Acc),next_offset=>null};
         {Pos,_} when Left =:= 0 -> #{matches=>lists:reverse(Acc),next_offset=>Pos};
         {Pos,Len} ->
             Hit = #{offset=>Pos,preview=>excerpt(Bytes,Pos,192)},
-            search_page(Bytes,Pattern,Pos+Len,Left-1,[Hit|Acc])
+            search(Bytes,Pattern,Pos+Len,Left-1,[Hit|Acc])
     end.
-
-text_page(Bytes,Offset) ->
-    Text = excerpt(Bytes,Offset,?PAGE),
-    End = Offset + byte_size(Text),
-    Next = case End =:= byte_size(Bytes) of true -> null; false -> End end,
-    #{text=>Text,next_offset=>Next}.
 
 excerpt(Bytes,Offset,Limit) ->
     Slice = binary:part(Bytes,Offset,min(Limit,byte_size(Bytes)-Offset)),
@@ -306,16 +319,26 @@ install(#{repo:=Repo}=Ctx,Item,Manifest,Replace) ->
 %% A reset includes only original exported paths and newly added candidate files.
 source(#{repo:=Repo,scope:=Scope,base:=Base},#{<<"files">>:=Allowed},Candidate) ->
     Full = listing(Repo,Base,Scope),
-    Original = maps:with(maps:keys(Allowed),Full),
-    require(map_size(Allowed)>0 andalso maps:map(fun(_,{_,Oid}) -> Oid end,Original) =:= Allowed,
+    Exported = maps:with(maps:keys(Allowed),Full),
+    require(map_size(Allowed)>0 andalso maps:map(fun(_,{_,Oid}) -> Oid end,Exported) =:= Allowed,
             "Exported Git blobs do not match the pinned tree"),
+    %% The general export may contain project-local Codex configuration.
+    %% Leave it in the base tree but out of both scratch and tool results.
+    Original = maps:filter(fun(N,_) -> not codex_config(N) end,Exported),
+    require(map_size(Original)>0,"No source files outside .codex in this export"),
     Files = case Candidate of
         null -> Original;
         _ ->
             require(git(Repo,["rev-list","--parents","-1",Candidate]) =:=
                     <<Candidate/binary," ",Base/binary>>,"Unexpected Codex candidate ancestry"),
-            maps:filter(fun(N,_) -> maps:is_key(N,Allowed) orelse not maps:is_key(N,Full) end,
-                        listing(Repo,Candidate,Scope))
+            Current = listing(Repo,Candidate,Scope),
+            %% A hidden file cannot be edited or deleted through the workspace.
+            %% Refuse to silently revert a separate change on a repaired candidate.
+            Hidden = maps:without(maps:keys(Original),Exported),
+            require(maps:with(maps:keys(Hidden),Current) =:= Hidden,
+                    "Candidate changed a hidden .codex entry"),
+            maps:filter(fun(N,_) -> maps:is_key(N,Original) orelse not maps:is_key(N,Full) end,
+                        Current)
     end,
     maps:foreach(fun(N,{Mode,_}) ->
         require(permitted(N,Scope) andalso lists:member(Mode,[<<"100644">>,<<"100755">>]),
@@ -332,7 +355,9 @@ listing(Repo,Commit,Scope) ->
     end || Row <- binary:split(Raw,<<0>>,[global,trim])]).
 
 permitted(Name,Scope) ->
-    safe_path(Name,Scope) andalso not lists:member(<<".codex">>,filename:split(Name)).
+    safe_path(Name,Scope) andalso not codex_config(Name).
+
+codex_config(Name) -> lists:member(<<".codex">>,filename:split(Name)).
 
 no_private_key(B) ->
     require(re:run(B,<<"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----">>,[{capture,none}]) =:= nomatch,

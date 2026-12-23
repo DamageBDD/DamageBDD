@@ -35,7 +35,69 @@ sessions_test_() ->
         {"other thread and turn events stay out of a chat",fun foreign/1}
     ]].
 
-fixture(Test) ->
+search_pages_test_() ->
+    {timeout,45,fun() ->
+        fixture(fun search_pages/1,binary:copy(<<16#E9/utf8,$.>>,33),
+                [<<"apps/erm/nested/.codex/config.toml">>])
+    end}.
+
+search_pages(Repo) ->
+    #{<<"id">>:=Id} = new(Repo,"search pages"),
+    C = erm_work_codex:open(Repo,Id),
+    Config = <<"apps/erm/nested/.codex/config.toml">>,
+    ?assertEqual({error,enoent},file:read_link_info(filename:join(maps:get(dir,C),Config))),
+    ?assertEqual(#{paths=>[?FILEPATH],next_offset=>null},
+                 erm_work_codex:browse(C,<<"erm_list_files">>,#{})),
+    lists:foreach(fun(Path) ->
+        Args = #{<<"path">>=>Path},
+        ?assertThrow({work_error,_},erm_work_codex:browse(C,<<"erm_read_file">>,Args)),
+        ?assertThrow({work_error,_},erm_work_codex:browse(C,<<"erm_read_file">>,Args#{<<"find">>=><<".">>}))
+    end,[Config,<<"apps/erm/.env">>,<<"apps/damage/another">>]),
+    Read = fun(Find,Offset) ->
+        erm_work_codex:browse(C,<<"erm_read_file">>,
+            #{<<"path">>=>?FILEPATH,<<"find">>=>Find,<<"offset">>=>Offset})
+    end,
+    #{matches:=Hits,next_offset:=98} = Read(<<".">>,0),
+    ?assertEqual(lists:seq(2,95,3),[N || #{offset:=N} <- Hits]),
+    ?assertEqual(#{matches=>[#{offset=>98,preview=><<".">>}],next_offset=>null},Read(<<".">>,98)),
+    ?assertEqual(#{matches=>[],next_offset=>null},Read(<<".*">>,0)),
+    ?assertEqual(#{matches=>[],next_offset=>null},Read(<<".">>,99)),
+    ?assertThrow({work_error,_},Read(<<".">>,100)),
+    ?assertThrow({work_error,_},Read(<<>>,0)),
+    ?assertThrow({work_error,_},Read(binary:copy(<<"x">>,1025),0)),
+    ?assertThrow({work_error,_},Read(<<".">>,1)),
+    ?assertMatch(#{<<"status">>:=<<"unchanged">>},erm_work_codex:submit(C)),
+    OriginalConfig = oid(Repo,<<"HEAD:",Config/binary>>),
+    ok = file:write_file(filename:join(maps:get(dir,C),?FILEPATH),<<"normal edit\n">>),
+    ?assertMatch(#{<<"status">>:=<<"verification_queued">>},erm_work_codex:submit(C)),
+    #{<<"candidate">>:=Candidate} = run(Repo,["hint",Id]),
+    ?assertEqual(OriginalConfig,oid(Repo,<<Candidate/binary,":",Config/binary>>)),
+    ?assertEqual(#{paths=>[?FILEPATH],next_offset=>null},
+        erm_work_codex:browse(C,<<"erm_list_files">>,#{})),
+    ?assertThrow({work_error,_},erm_work_codex:browse(C,<<"erm_read_file">>,#{<<"path">>=>Config})),
+    ?assertEqual(#{text=><<"normal edit\n">>,next_offset=>null},
+        erm_work_codex:browse(C,<<"erm_read_file">>,#{<<"path">>=>?FILEPATH})).
+
+read_page_boundaries_test() ->
+    Page = fun erm_work_codex:read_page/3,
+    ?assertMatch(#{matches:=[],next_offset:=null},Page(<<>>,0,{ok,<<"x">>})),
+    ?assertMatch(#{text:=<<>>,next_offset:=null},Page(<<>>,0,error)),
+    ?assertThrow({work_error,_},Page(<<"ok",0>>,0,error)),
+    ?assertThrow({work_error,_},Page(<<"ok",255>>,0,error)),
+    ?assertThrow({work_error,_},Page(<<"ok">>,0,{ok,<<255>>})),
+    ?assertThrow({work_error,_},Page(<<"ok">>,0,{ok,binary:copy(<<"a">>,1025)})),
+    ?assertThrow({work_error,_},Page(binary:copy(<<"a">>,(4 bsl 20)+1),0,error)),
+    ?assertThrow({work_error,_},Page(<<"ok">>,3,error)),
+    ?assertThrow({work_error,_},Page(<<"ok">>,-1,error)),
+    ?assertThrow({work_error,_},Page(<<"ok">>,1,wrong)),
+    Marker = <<"-----BEGIN ","PRIVATE KEY-----">>,
+    ?assertThrow({work_error,_},Page(<<(binary:copy(<<"x">>,17000))/binary,Marker/binary>>,0,error)),
+    #{matches:=Full,next_offset:=null} = Page(binary:copy(<<"z">>,32),0,{ok,<<"z">>}),
+    ?assertEqual(32,length(Full)).
+
+fixture(Test) -> fixture(Test,<<"before\n">>,[]).
+
+fixture(Test,Content,ExtraPaths) ->
     Root = <<"/tmp/erm session ",(erm_work_os:key())/binary>>,
     Repo = filename:join(Root,<<"main checkout">>),
     Profile = filename:join(Root,<<"profile">>),
@@ -63,8 +125,8 @@ fixture(Test) ->
         lists:foreach(fun(Name) ->
             Path = filename:join(Repo,Name),
             ok = filelib:ensure_dir(Path),
-            ok = file:write_file(Path,<<"before\n">>)
-        end,[?FILEPATH,<<"apps/erm/.env">>,<<"apps/damage/another">>]),
+            ok = file:write_file(Path,Content)
+        end,[?FILEPATH,<<"apps/erm/.env">>,<<"apps/damage/another">>|ExtraPaths]),
         git(Repo,["add","-f","apps"]),
         git(Repo,["commit","-qm","baseline"]),
         Base = oid(Repo,<<"HEAD">>),
@@ -476,6 +538,8 @@ browse(Repo) ->
         Bytes = term_to_binary({H,Events}),
         ?assertEqual(nomatch,binary:match(Bytes,<<"private-failure-marker">>)),
         ?assertEqual(nomatch,binary:match(Bytes,<<"before\n">>)),
+        ?assertEqual(nomatch,binary:match(Bytes,<<"efore\n">>)),
+        ?assertEqual(nomatch,binary:match(Bytes,<<"efore\\n">>)),
         close(P)
     end,[first,resume]),
     [#{<<"params">>:=#{<<"dynamicTools">>:=Tools}}] = requests(<<"thread/start">>),
@@ -608,3 +672,30 @@ foreign(Repo) ->
     {#{<<"type">>:=<<"result">>},Events} = events(P),
     ?assertEqual(<<"Fixture foreign">>,iolist_to_binary(texts(<<"delta">>,Events))),
     empty(Repo).
+
+repair_hidden_test_() ->
+    {timeout,45,fun() ->
+        fixture(fun repair_hidden/1,<<"before\n">>,[<<"apps/erm/nested/.codex/config.toml">>])
+    end}.
+
+repair_hidden(Repo) ->
+    I = #{<<"id">>:=Id} = new(Repo,"repair submission"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    _ = queued(Repo,I,P,<<"alpha">>),
+    #{<<"state">>:=<<"review">>,<<"candidate">>:=Candidate} = run(Repo,["abort",Id]),
+    File = filename:join(filename:dirname(Repo),<<"replacement.patch">>),
+    Diff = <<"diff --git a/apps/erm/example b/apps/erm/example\n"
+             "--- a/apps/erm/example\n+++ b/apps/erm/example\n@@ -1 +1 @@\n-before\n+fixed\n"
+             "diff --git a/apps/erm/nested/.codex/config.toml b/apps/erm/nested/.codex/config.toml\n"
+             "--- a/apps/erm/nested/.codex/config.toml\n+++ b/apps/erm/nested/.codex/config.toml\n@@ -1 +1 @@\n-before\n+hidden edit\n">>,
+    ok = file:write_file(File,Diff),
+    Args = ["repair",Id,"--patch",File,"--expect-candidate",Candidate],
+    close(P),
+    History = run(Repo,["codex",Id,"--history"]),
+    #{<<"state">>:=<<"review">>,<<"candidate">>:=Fixed} = run(Repo,Args),
+    ?assertEqual(<<"hidden edit\n">>,erm_work_git:raw(Repo,["cat-file","blob",<<Fixed/binary,":apps/erm/nested/.codex/config.toml">>])),
+    ?assertThrow({work_error,<<"Candidate changed a hidden .codex entry">>},
+                 erm_work_codex:open(Repo,Id)),
+    ?assertMatch(#{<<"candidate">>:=Fixed},run(Repo,["hint",Id])),
+    ?assertEqual(History,run(Repo,["codex",Id,"--history"])).
