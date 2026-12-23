@@ -172,10 +172,12 @@ unmatched_request_preserves_the_playing_mix_for_next_test() ->
     with_catalog(fun(_) ->
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
         ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
-        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        until_observed({initial_mix,playing},fun erm_dj_session:status/0,
+            fun(S)->maps:get(phase,S)=:=playing end),
         #{current:=#{id:=First},queue:=[#{id:=Second}|_]=Queue,context:=Mix}=erm_dj_session:status(),
         ok=erm_dj_session:request(<<"play morning from ektoplazm">>),
-        until(fun()->maps:get(phase,erm_dj_session:status())=:=error end),
+        until_observed({unmatched_request,error},fun erm_dj_session:status/0,
+            fun(S)->maps:get(phase,S)=:=error end),
         #{current:=#{id:=First},last_error:={no_matching_tracks,#{request:=#{tags:=[<<"morning">>]}}}}=
             erm_dj_session:status(),
         ?assertEqual(1,ets:lookup_element(dj_playback_fixture,count,2)),
@@ -187,13 +189,19 @@ unmatched_request_preserves_the_playing_mix_for_next_test() ->
         ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),
             <<"Next to continue your mix">>)),
         ok=erm_dj_session:next(),
-        until(fun()->case erm_dj_session:status() of
-            #{phase:=playing,current:=#{id:=Second},context:=Mix}->true; _->false end end),
+        until_observed({transport_next,Second,Mix},fun erm_dj_session:status/0,
+            fun(S)->case S of
+                #{phase:=playing,current:=#{id:=Second},context:=Mix}->true;
+                _->false
+            end end),
         %% Typed Next consumes the same queue as the transport.
         [_,#{id:=Third}|_]=Queue,
         ok=erm_dj_session:request(<<"next">>),
-        until(fun()->case erm_dj_session:status() of
-            #{phase:=playing,current:=#{id:=Third}}->true; _->false end end)
+        until_observed({typed_next,Third},fun erm_dj_session:status/0,
+            fun(S)->case S of
+                #{phase:=playing,current:=#{id:=Third}}->true;
+                _->false
+            end end)
     end).
 
 first_failed_request_waits_for_explicit_next_before_playing_from_source_test() ->
@@ -605,7 +613,8 @@ with_catalog(CatalogOpts,Fun) ->
         {ok,_}=erm_dj_catalog:start_link(maps:merge(Opts#{provider_module=>?F,media_module=>?F,
             ipfs_module=>?F,starter_root=>false,min_free_bytes=>1 bsl 20,
             page_interval_ms=>2},CatalogOpts)),
-        until(fun()->length(erm_dj:catalog_tracks())=:=3 end),
+        until_observed({catalog_ready,expected_track_count,3},
+            fun()->length(erm_dj:catalog_tracks()) end,fun(N)->N=:=3 end),
         Fun(Root)
     after
         lists:foreach(fun(M)->case whereis(M) of undefined->ok; P->gen_server:stop(P) end end,
@@ -621,5 +630,20 @@ until(F,Deadline) ->
         case erlang:monotonic_time(millisecond)<Deadline of
             true->timer:sleep(10),until(F,Deadline);false->error(wait_timed_out)
         end
+    end.
+
+%% Capture the exact observation used by the predicate. Do not query
+%% another process after the deadline, or extend/mask the original timeout.
+until_observed(Stage,Observe,Ready) ->
+    until_observed(Stage,Observe,Ready,erlang:monotonic_time(millisecond)+3000).
+until_observed(Stage,Observe,Ready,Deadline) ->
+    Observed=Observe(),
+    case Ready(Observed) of
+        true->ok;
+        false->
+            case erlang:monotonic_time(millisecond)<Deadline of
+                true->timer:sleep(10),until_observed(Stage,Observe,Ready,Deadline);
+                false->error({wait_timed_out,Stage,Observed})
+            end
     end.
 -endif.
