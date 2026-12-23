@@ -19,11 +19,12 @@ workbench() ->
         ok = erm_workbench:show(),
         Window = maps:get(window, sys:get_state(Pid)),
         Widgets = collect(Window, #{}),
-        W = fun(K) -> maps:get(K, Widgets) end,
-        Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
+        W = fun(K) -> work_widget(Pid, Widgets, K) end,
+        Read = fun(K, Prop) -> work_read(W(K), Prop) end,
         Set = fun(K, T) -> ok = gtkgs:config(W(K), {text, T}) end,
         Click = fun(K, Prefix) ->
             %% Wait for the specific action, not the pre-click idle state.
+            ready(Pid, K),
             ok = gtkgs:inject(W(K), clicked, #{}),
             wait(fun() ->
                 binary:match(Read(wb_note, label), Prefix) =:= {0, byte_size(Prefix)}
@@ -45,11 +46,13 @@ workbench() ->
         Click(wb_new, <<"Describe">>),
         Set(wb_query, <<"Repair wallet $(touch injected)">>),
         Click(wb_find, <<"0 work items">>),
-        ?assertEqual([], Read(wb_rows, items)),
+        ?assertEqual([], Read(wb_rows, children)),
         ?assertNot(filelib:is_dir(filename:join(Repo, <<".git/worktrees">>))),
         Click(wb_new, <<"Worktree created">>),
-        ?assertMatch([_], Read(wb_rows, items)),
+        ?assertMatch([_], Read(wb_rows, children)),
         ?assertEqual(true, Read(wb_export, show)),
+        ?assertEqual(<<"↑  Create snapshot"/utf8>>, Read(wb_export, label)),
+        ?assertMatch(#{accessible_label := <<"Create snapshot">>}, Read(wb_export, options)),
         ?assertEqual(false, Read(wb_merge, show)),
         ?assertEqual(true, Read(wb_copy, enable)),
         ?assertMatch(<<"Prepare an archive", _/binary>>, Read(wb_hint, label)),
@@ -72,10 +75,10 @@ workbench() ->
         Click(wb_copy, <<"Worktree path copied.">>),
         Set(wb_query, <<"wallet">>),
         Click(wb_find, <<"1 work item">>),
-        ?assertMatch([_], Read(wb_rows, items)),
+        ?assertMatch([_], Read(wb_rows, children)),
         Set(wb_query, <<"unrelated">>),
         Click(wb_find, <<"0 work items">>),
-        ?assertEqual([], Read(wb_rows, items)),
+        ?assertEqual([], Read(wb_rows, children)),
         ?assertEqual(false, Read(wb_copy, enable)),
         ?assertEqual(false, Read(wb_copy_command, enable)),
         ?assertEqual(<<>>, Read(wb_command, label)),
@@ -86,7 +89,7 @@ workbench() ->
                       maps:get(job, sys:get_state(Pid)) =:= idle end),
         ok = gtkgs:inject(W(wb_recent), selection_changed, #{index => 1}),
         wait(fun() -> Read(wb_repo, text) =:= Repo andalso
-                      Read(wb_rows, items) =/= [] andalso
+                      Read(wb_rows, children) =/= [] andalso
                       maps:get(job, sys:get_state(Pid)) =:= idle end),
         ok = gtkgs:inject(Window, hidden, #{}),
         wait(fun() -> whereis(erm_workbench) =:= undefined end),
@@ -95,7 +98,7 @@ workbench() ->
         wait(fun() -> maps:get(job, sys:get_state(Pid2)) =:= idle end),
         Second = collect(maps:get(window, sys:get_state(Pid2)), #{}),
         ?assertEqual(Repo, gtkgs:read(maps:get(wb_repo, Second), text)),
-        ?assertMatch([_], gtkgs:read(maps:get(wb_rows, Second), items)),
+        ?assertMatch([_], gtkgs:read(maps:get(wb_rows, Second), children)),
         ?assertMatch(<<"Preserve uncommitted", _/binary>>, gtkgs:read(maps:get(wb_hint, Second), label)),
         {ok, WorkSup} = erm_work_sup:start_link(),
         unlink(WorkSup),
@@ -104,9 +107,10 @@ workbench() ->
         with_verifier(fun() -> merge(Pid2, Repo, Id, Base, Second) end),
         codex(Pid2, Repo, Second),
         ok = gtkgs:inject(maps:get(wb_forget, Second), clicked, #{}),
-        wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> end),
+        wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> andalso
+                      maps:get(job, sys:get_state(Pid2)) =:= idle end),
         ?assertEqual([Other], gtkgs:read(maps:get(wb_recent, Second), items)),
-        ?assertEqual([], gtkgs:read(maps:get(wb_rows, Second), items)),
+        ?assertEqual([], gtkgs:read(maps:get(wb_rows, Second), children)),
         ?assertEqual({ok, <<"changes">>}, file:read_file(Draft))
     after
         erm_workbench:close(), gen_server:stop(Sup)
@@ -114,10 +118,11 @@ workbench() ->
 
 session(Pid, Repo, Downloads, Widgets) ->
     State = fun() -> sys:get_state(Pid) end,
-    W = fun(K) -> maps:get(K, Widgets) end,
-    Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
+    W = fun(K) -> work_widget(Pid, Widgets, K) end,
+    Read = fun(K, Prop) -> work_read(W(K), Prop) end,
     Click = fun(K) -> ok = gtkgs:inject(W(K), clicked, #{}) end,
     ?assertEqual(true, maps:get(watching, State())),
+    Click(wb_watch),
     Click(wb_watch),
     wait(fun() -> maps:get(watching, State()) =:= false andalso maps:get(poll, State()) =:= idle end),
     PausedCursor = maps:get(cursor, State()),
@@ -160,6 +165,7 @@ session(Pid, Repo, Downloads, Widgets) ->
     end),
     ?assertEqual(PausedCursor, maps:get(cursor, State())),
     [#{<<"state">> := <<"exported">>}] = maps:get(rows, State()),
+    ready(Pid, wb_watch),
     Click(wb_watch),
     wait(fun() -> maps:get(watching, State()) end),
     wait(fun() ->
@@ -175,9 +181,11 @@ session(Pid, Repo, Downloads, Widgets) ->
     ?assertEqual(<<"Copy log path">>, Read(wb_copy_extra, label)),
     ?assertEqual(Base, erm_work_git:oid(Repo, <<"refs/heads/main">>)),
     ?assert(filelib:is_file(Patch)),
+    ready(Pid, wb_watch),
     Click(wb_watch),
     wait(fun() -> not maps:get(watching, State()) andalso maps:get(poll, State()) =:= idle end),
-    [Label] = Read(wb_rows, items),
+    Label = Read(title, label),
+    ?assertMatch(<<16#26A0/utf8, _/binary>>, Label),
     ?assertNotEqual(nomatch, binary:match(Label, <<"Verification failed">>)),
     ?assertEqual(false, Read(wb_merge, show)),
     ?assertEqual(false, Read(wb_accept, show)),
@@ -230,7 +238,7 @@ session(Pid, Repo, Downloads, Widgets) ->
     {Id, Base}.
 
 inspect(Pid, Widgets, Button, Expected) ->
-    W = fun(K) -> maps:get(K, Widgets) end,
+    W = fun(K) -> work_widget(Pid, Widgets, K) end,
     ?assertEqual(true, gtkgs:read(W(Button), show)),
     ok = gtkgs:inject(W(Button), clicked, #{}),
     wait(fun() -> gtkgs:read(W(wb_viewer), show) andalso maps:get(job, sys:get_state(Pid)) =:= idle end),
@@ -267,9 +275,10 @@ with_verifier(Fun) ->
     end.
 
 merge(Pid, Repo, Id, Base, Widgets) ->
-    W = fun(K) -> maps:get(K, Widgets) end,
-    Read = fun(K, Prop) -> gtkgs:read(W(K), Prop) end,
+    W = fun(K) -> work_widget(Pid, Widgets, K) end,
+    Read = fun(K, Prop) -> work_read(W(K), Prop) end,
     Click = fun(K) ->
+        ready(Pid, K),
         ?assertEqual(true, Read(K, show)),
         ok = gtkgs:inject(W(K), clicked, #{})
     end,
@@ -332,11 +341,15 @@ merge(Pid, Repo, Id, Base, Widgets) ->
         wait(fun() -> Read(wb_confirm, show) end)
     end,
     Confirm(),
+    OldConfirmation = Read(wb_confirm, data),
     Click(wb_cancel),
     wait(fun() -> not Read(wb_confirm, show) end),
     ?assertEqual(Base, Head()),
     %% An external change between the two clicks must invalidate approval.
     Confirm(),
+    ?assertNotEqual(OldConfirmation, Read(wb_confirm, data)),
+    Pid ! {gtkgs, wb_confirm, click, OldConfirmation, []},
+    ?assertMatch(#{job := idle, confirm := {<<"merge">>, _}}, State()),
     ok = file:write_file(filename:join(Repo, <<"unrelated">>), <<"preserved\n">>),
     erm_work_git:git(Repo, ["add", "unrelated"]),
     erm_work_git:git(Repo, ["commit", "-qm", "advance main"]),
@@ -351,6 +364,7 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     ?assertEqual(Candidate, erm_work_git:oid(Path, <<"HEAD">>)),
     ?assertEqual(false, Read(wb_confirm, show)),
     Confirm(),
+    OldMerge = W(wb_merge),
     Click(wb_confirm),
     Await(<<"pending_learning">>),
     Landed = Head(),
@@ -358,12 +372,12 @@ merge(Pid, Repo, Id, Base, Widgets) ->
                  erm_work_git:git(Repo, ["show", "-s", "--format=%P", Landed])),
     ?assertEqual({ok, <<"preserved\n">>}, file:read_file(filename:join(Repo, <<"unrelated">>))),
     ?assertEqual({ok, <<"example\n">>}, file:read_file(filename:join(Repo, <<"apps/erm/example.erl">>))),
-    [Label] = Read(wb_rows, items),
+    Label = Read(title, label),
     ?assertNotEqual(nomatch, binary:match(Label, <<"Merged">>)),
     ?assertEqual(false, Read(wb_merge, show)),
     ?assertEqual(false, Read(wb_confirm, show)),
     ?assertNotEqual(nomatch, binary:match(Read(wb_hint, label), binary:part(Landed, 0, 12))),
-    ok = gtkgs:inject(W(wb_merge), clicked, #{}),
+    Pid ! {gtkgs, OldMerge, click, {work_item, Id, wb_merge}, []},
     ok = gtkgs:inject(W(wb_confirm), clicked, #{}),
     Await(<<"pending_learning">>),
     ?assertEqual(Landed, Head()),
@@ -378,10 +392,10 @@ merge(Pid, Repo, Id, Base, Widgets) ->
 %% The GTKGS controller drives the real session, staging and verification
 %% modules. The only Codex binary in this fixture is a local protocol double.
 codex(WB, Repo, Widgets) ->
-    W = fun(N) -> maps:get(N, Widgets) end,
+    W = fun(N) -> work_widget(WB, Widgets, N) end,
     Click = fun(N) -> ok = gtkgs:inject(W(N), clicked, #{}) end,
     State = fun() -> sys:get_state(WB) end,
-    ?assertEqual(false, gtkgs:read(W(wb_codex), show)),
+    ?assertEqual(false, work_read(W(wb_codex), show)),
     ?assertNot(maps:get(watching, State())),
     Session = fun(Text) ->
         ok = gtkgs:config(W(wb_query), {text, Text}),
@@ -471,7 +485,10 @@ codex_requests() ->
 
 codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
     State = fun() -> sys:get_state(WB) end,
-    Click = fun(Name) -> ok = gtkgs:inject(maps:get(Name, Widgets), clicked, #{}) end,
+    Click = fun(Name) ->
+        ready(WB, Name),
+        ok = gtkgs:inject(work_widget(WB, Widgets, Name), clicked, #{})
+    end,
     Chat = fun() -> maps:get(Key, maps:get(chats, State()), undefined) end,
     {ok, #{<<"thread_id">> := Thread}} = erm_work:request(["--repo", Repo, "codex", Id, "--history"]),
     ?assert(is_binary(Thread)),
@@ -486,10 +503,15 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
             maps:get(<<"id">>, Row) =:= Id andalso maps:get(<<"state">>, Row) =:= <<"review">>
         end, Rows)
     end),
-    [Index] = [I || {I, #{<<"id">> := RowId}} <- lists:enumerate(0, maps:get(rows, State())), RowId =:= Id],
-    ok = gtkgs:inject(maps:get(wb_rows, Widgets), selection_changed, #{index => Index}),
-    wait(fun() -> maps:get(selected, State()) =:= Id andalso gtkgs:read(maps:get(wb_report, Widgets), show) end),
-    Click(wb_report),
+    #{cards := Cards} = State(),
+    [Other | _] = [K || K <- maps:keys(Cards), K =/= Id],
+    ok = gtkgs:inject(maps:get(wb_select, maps:get(Other, Cards)), clicked, #{}),
+    wait(fun() -> maps:get(selected, State()) =:= Other end),
+    %% A row action must target its own item even when another is selected.
+    ReportButton = maps:get(wb_report, maps:get(Id, Cards)),
+    ?assertEqual({work_item, Id, wb_report}, gtkgs:read(ReportButton, data)),
+    ok = gtkgs:inject(ReportButton, clicked, #{}),
+    wait(fun() -> maps:get(selected, State()) =:= Id end),
     wait(fun() ->
         case State() of
             #{job := idle, chats := #{Key := P}} -> is_process_alive(P);
@@ -581,6 +603,27 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
 labels(Pid) when is_pid(Pid) -> labels(maps:get(window,sys:get_state(Pid)));
 labels(Ref) ->
     [gtkgs:read(Ref,text)|lists:append([labels(C) || C <- gtkgs:read(Ref,children)])].
+
+work_widget(Pid, Widgets, Name) ->
+    case maps:find(Name, Widgets) of
+        {ok, Ref} -> Ref;
+        error ->
+            #{cards := Cards, selected := Id} = sys:get_state(Pid),
+            maps:get(Name, maps:get(Id, Cards, #{}), undefined)
+    end.
+
+work_read(undefined, show) -> false;
+work_read(Ref, Prop) -> gtkgs:read(Ref, Prop).
+
+%% Separate deliberate retries from the double-click test.
+ready(Pid, Name) ->
+    wait(fun() ->
+        Now = erlang:monotonic_time(millisecond),
+        not lists:any(fun({Key, Until}) ->
+            Button = case is_tuple(Key) of true -> element(1, Key); false -> Key end,
+            Button =:= Name andalso Until > Now
+        end, maps:to_list(maps:get(clicks, sys:get_state(Pid))))
+    end).
 
 collect(Ref, Acc) ->
     Next = case gtkgs:read(Ref, name) of undefined -> Acc; K -> Acc#{K => Ref} end,

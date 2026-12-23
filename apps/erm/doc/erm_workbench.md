@@ -355,9 +355,15 @@ trusting it again. ERM will not silently open a different saved repository.
 
 ## From prompt to local merge in the desktop
 
-Open the trusted checkout that has `main` checked out. The work list shows
-the latest status beside each title. Select an item to see its next step,
-available actions and any blocker. Hover over a button for details.
+Open the trusted checkout that has `main` checked out. Each work item shows
+its title, a status icon, the status in words and the available actions.
+Choose an action directly on its row, or choose **Details** to see the next
+step, paths, command and any blocker. Hover over an action for more detail.
+**Accept** appears only after you review the current candidate.
+
+The first click takes effect immediately. Workbench ignores repeated clicks
+on the same action for the same item for 350 ms. When a confirmation appears,
+check the item title and choose whether to proceed or cancel.
 
 1. Enter the prompt and scope, then choose **New ChatGPT session**.
    For an existing worktree, select it and choose **Create snapshot**.

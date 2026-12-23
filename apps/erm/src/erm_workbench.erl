@@ -44,6 +44,7 @@ init([]) ->
         W = build(Repo),
         reveal(),
         S = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
+              cards => #{}, clicks => #{},
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
               path => undefined, command => <<>>, extra => <<>>, prompt => undefined,
@@ -74,24 +75,23 @@ handle_info({gtkgs, wb_recent, select, _, [I | _]}, #{job := idle, repos := Repo
     #{<<"path">> := Path} = lists:nth(I + 1, Repos),
     set(wb_repo, {text, Path}),
     {noreply, request(status, S#{selected := undefined})};
-handle_info({gtkgs, wb_trust, click, _, _}, S) -> {noreply, request(trust, S)};
-handle_info({gtkgs, wb_forget, click, _, _}, S) -> {noreply, request(forget, S)};
 handle_info({gtkgs, wb_repo, keypress, _, ['Return' | _]}, S) ->
-    {noreply, request(status, S)};
+    dispatch(wb_refresh, S);
 handle_info({gtkgs, wb_query, keypress, _, ['Return' | _]}, S) ->
-    {noreply, request(find, S)};
-handle_info({gtkgs, wb_refresh, click, _, _}, S) -> {noreply, request(status, S)};
-handle_info({gtkgs, wb_find, click, _, _}, S) -> {noreply, request(find, S)};
-handle_info({gtkgs, wb_new, click, _, _}, S) -> {noreply, request(new, S)};
-handle_info({gtkgs, wb_session, click, _, _}, S) -> {noreply, request(session, S)};
-handle_info({gtkgs, wb_codex, click, _, _}, S) -> {noreply, open_codex(S)};
-handle_info({gtkgs, wb_watch, click, _, _}, #{watching := On} = S) ->
-    set(wb_watch, {label, case On of true -> "Resume updates"; false -> "Pause updates" end}),
-    %% Only pause display updates. The next tick
-    %% must reconcile an item that completed while the view was paused.
-    S1 = S#{watching := not On, pending := true},
-    watch_note(S1, <<"Watching downloads">>),
-    {noreply, S1};
+    dispatch(wb_find, S);
+handle_info({gtkgs, Ref, click, {work_item, Id, Name}, _},
+            #{job := idle, confirm := none, cards := Cards} = S) ->
+    case maps:find(Id, Cards) of
+        {ok, #{Name := Ref, item := Item}} -> dispatch({Name, Item}, S);
+        _ -> {noreply, S}
+    end;
+handle_info({gtkgs, Name, click, Stamp, _}, S) when Name =:= wb_confirm; Name =:= wb_cancel ->
+    case S of
+        #{job := idle, confirm := {_, _}, confirmation_stamp := Stamp} -> dispatch(Name, S);
+        _ -> {noreply, S}
+    end;
+handle_info({gtkgs, Name, click, _, _}, S) when is_atom(Name) ->
+    dispatch(Name, S);
 handle_info(poll_downloads, S) ->
     erlang:send_after(?SCAN_MS, self(), poll_downloads),
     {noreply, poll(S)};
@@ -100,60 +100,6 @@ handle_info({poll_done, Pid, Result}, #{poll := {Pid, Ref, Repo, View}} = S) ->
     {noreply, polled(Repo, View, Result, S#{poll := idle})};
 handle_info({'DOWN', Ref, process, _, _}, #{poll := {_, Ref, Repo, _}} = S) ->
     {noreply, polled(Repo, undefined, failed, S#{poll := idle})};
-handle_info({gtkgs, wb_rows, select, _, [I | _]}, #{job := idle, rows := Rows} = S)
-        when is_integer(I), I >= 0, I < length(Rows) ->
-    {noreply, select(lists:nth(I + 1, Rows), S)};
-handle_info({gtkgs, wb_copy, click, _, _}, #{path := Path} = S) when is_binary(Path) ->
-    case gtkgs:config(wb_window, {clipboard_text, Path}) of
-        ok -> message("Worktree path copied.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_copy_extra, click, _, _}, #{extra := Extra} = S) when Extra =/= <<>> ->
-    case gtkgs:config(wb_window, {clipboard_text, Extra}) of
-        ok -> message("Path copied.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_copy_prompt, click, _, _}, #{prompt := {Token, Base}} = S) ->
-    %% Both fields come from the active ledger item, never from a downloaded patch.
-    Text = <<"Read REQUEST.md and ERM-WORKITEM.json in the attached snapshot. "
-             "Implement the request within the exported scope. Return only the patch "
-             "as an attachment named erm-", Token/binary, ".patch. Use a plain Git diff "
-             "with these two exact headers once before the first diff --git line.\n\n"
-             "X-ERM-Export: ", Token/binary, "\nX-ERM-Base: ", Base/binary, "\n">>,
-    case gtkgs:config(wb_window, {clipboard_text, Text}) of
-        ok -> message("Prompt copied. Attach the matching archive in ChatGPT.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_copy_command, click, _, _}, #{command := Cmd} = S) when Cmd =/= <<>> ->
-    case gtkgs:config(wb_window, {clipboard_text, Cmd}) of
-        ok -> message("Command copied. Review before running.");
-        _ -> message("Clipboard unavailable.")
-    end,
-    {noreply, S};
-handle_info({gtkgs, wb_close_view, click, _, _}, S) -> {noreply, close_view(S)};
-handle_info({gtkgs, wb_previous, click, _, _}, S) -> {noreply, page(-1, S)};
-handle_info({gtkgs, wb_next, click, _, _}, S) -> {noreply, page(1, S)};
-handle_info({gtkgs, wb_abort, click, _, _}, #{job := {_,_,_}, cancel := Flag} = S) ->
-    atomics:put(Flag, 1, 1),
-    set(wb_abort, {enable, false}),
-    message("Stopping at the next safe point. Completed steps will be kept…"),
-    {noreply, S};
-handle_info({gtkgs, wb_cancel, click, _, _}, #{job := idle} = S) ->
-    {noreply, buttons(S#{confirm := none})};
-handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
-    {noreply, action(Action, true, S)};
-handle_info({gtkgs, wb_start_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, worker(worker, "start", S)};
-handle_info({gtkgs, wb_stop_worker, click, _, _}, #{job := idle, confirm := none} = S) ->
-    {noreply, worker(stop_worker, "stop", S)};
-handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none} = S) ->
-    case lists:keyfind(Name, 1, actions()) of
-        {_, Action, _, _} -> {noreply, action(Action, false, S)};
-        false -> {noreply, S}
-    end;
 handle_info({work_done, Pid, Result}, #{job := {Pid, Ref, Kind}} = S) ->
     demonitor(Ref, [flush]),
     set(wb_abort, {show, false}),
@@ -166,6 +112,103 @@ handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}} = S) ->
     message("Workbench stopped. Refresh before retrying."),
     {noreply, clear(S#{job := idle, cancel := undefined, pending := true})};
 handle_info(_, S) -> {noreply, S}.
+
+%% Accept the first click immediately. Keep independent deadlines across
+%% redraws, including jobs that finish before the second click arrives.
+dispatch(Button, #{clicks := Clicks} = S) ->
+    Now = erlang:monotonic_time(millisecond),
+    Key = click_key(Button, S),
+    case maps:get(Key, Clicks, Now) > Now of
+        true -> {noreply, S};
+        false ->
+            Active = maps:filter(fun(_, Until) -> Until > Now end, Clicks),
+            click(Button, S#{clicks := Active#{Key => Now + 350}})
+    end.
+
+click_key({Name, Item}, _) -> {Name, review_key(Item)};
+click_key(Name, #{confirmation_stamp := Stamp}) when Name =:= wb_confirm; Name =:= wb_cancel ->
+    {Name, Stamp};
+click_key(wb_watch, _) -> wb_watch;
+click_key(wb_close_view, #{viewer := {Title, _, _}}) -> {wb_close_view, Title};
+click_key(wb_abort, #{job := Job}) -> {wb_abort, Job};
+click_key(Name, _) when Name =:= wb_new; Name =:= wb_session; Name =:= wb_find ->
+    {Name, input(wb_repo), input(wb_query), input(wb_scope)};
+click_key(Name, _) when Name =:= wb_refresh; Name =:= wb_trust; Name =:= wb_forget ->
+    {Name, input(wb_repo)};
+click_key(Name, #{target := Repo, selected := Id}) -> {Name, Repo, Id}.
+
+click(wb_trust, S) -> {noreply, request(trust, S)};
+click(wb_forget, S) -> {noreply, request(forget, S)};
+click(wb_refresh, S) -> {noreply, request(status, S)};
+click(wb_find, S) -> {noreply, request(find, S)};
+click(wb_new, S) -> {noreply, request(new, S)};
+click(wb_session, S) -> {noreply, request(session, S)};
+click(wb_watch, #{watching := On} = S) ->
+    set(wb_watch, {label, case On of true -> "Resume updates"; false -> "Pause updates" end}),
+    %% Only pause display updates. The next tick
+    %% must reconcile an item that completed while the view was paused.
+    S1 = S#{watching := not On, pending := true},
+    watch_note(S1, <<"Watching downloads">>),
+    {noreply, S1};
+click(wb_copy, #{path := Path} = S) when is_binary(Path) ->
+    case gtkgs:config(wb_window, {clipboard_text, Path}) of
+        ok -> message("Worktree path copied.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_copy_extra, #{extra := Extra} = S) when Extra =/= <<>> ->
+    case gtkgs:config(wb_window, {clipboard_text, Extra}) of
+        ok -> message("Path copied.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_copy_prompt, #{prompt := {Token, Base}} = S) ->
+    %% Both fields come from the active ledger item, never from a downloaded patch.
+    Text = <<"Read REQUEST.md and ERM-WORKITEM.json in the attached snapshot. "
+             "Implement the request within the exported scope. Return only the patch "
+             "as an attachment named erm-", Token/binary, ".patch. Use a plain Git diff "
+             "with these two exact headers once before the first diff --git line.\n\n"
+             "X-ERM-Export: ", Token/binary, "\nX-ERM-Base: ", Base/binary, "\n">>,
+    case gtkgs:config(wb_window, {clipboard_text, Text}) of
+        ok -> message("Prompt copied. Attach the matching archive in ChatGPT.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_copy_command, #{command := Cmd} = S) when Cmd =/= <<>> ->
+    case gtkgs:config(wb_window, {clipboard_text, Cmd}) of
+        ok -> message("Command copied. Review before running.");
+        _ -> message("Clipboard unavailable.")
+    end,
+    {noreply, S};
+click(wb_close_view, S) -> {noreply, close_view(S)};
+click(wb_previous, S) -> {noreply, page(-1, S)};
+click(wb_next, S) -> {noreply, page(1, S)};
+click(wb_abort, #{job := {_,_,_}, cancel := Flag} = S) ->
+    atomics:put(Flag, 1, 1),
+    set(wb_abort, {enable, false}),
+    message("Stopping at the next safe point. Completed steps will be kept…"),
+    {noreply, S};
+click(wb_cancel, #{job := idle, confirm := {Action, Item}, clicks := Clicks} = S) ->
+    {Name, _, _, _} = lists:keyfind(Action, 2, actions()),
+    {noreply, buttons(S#{confirm := none, clicks := maps:remove(click_key({Name, Item}, S), Clicks)})};
+click(wb_confirm, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
+    {noreply, action(Action, true, S)};
+click(wb_start_worker, #{job := idle, confirm := none} = S) ->
+    {noreply, worker(worker, "start", S)};
+click(wb_stop_worker, #{job := idle, confirm := none} = S) ->
+    {noreply, worker(stop_worker, "stop", S)};
+click({wb_select, Item}, S) -> {noreply, select(Item, S)};
+click({wb_codex, Item}, S) -> {noreply, open_codex(select(Item, S))};
+click({Name, Item}, S) ->
+    case lists:keyfind(Name, 1, actions()) of
+        {_, Action, _, _} ->
+            case allowed(Action, S#{item := Item}) of
+                true -> {noreply, action(Action, false, select(Item, S))};
+                false -> {noreply, S}
+            end;
+        false -> {noreply, S}
+    end;
+click(_, S) -> {noreply, S}.
 
 %% A bounded job may finish even if the window closes. Never cancel a
 %% worktree transaction because the user closed a window.
@@ -383,9 +426,27 @@ buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     set(wb_start_worker, {enable, Normal}),
     set(wb_stop_worker, {enable, Normal}),
-    [set(Name, {show, Normal andalso allowed(Action, S)}) || {Name, Action, _, _} <- actions()],
+    set(wb_rows, {enable, Normal}),
+    Cards = maps:get(cards, S),
+    Previous = maps:get(highlighted, S, undefined),
+    Current = maps:get(selected, S),
+    case Previous =/= Current andalso maps:is_key(Previous, Cards) of
+        true -> highlight(maps:get(Previous, Cards), false, S);
+        false -> ok
+    end,
+    case maps:find(Current, Cards) of
+        {ok, Card} -> highlight(Card, true, S);
+        error -> ok
+    end,
     [set(Name, {show, not Normal}) || Name <- [wb_question, wb_confirm, wb_cancel]],
-    S.
+    S#{highlighted => Current}.
+
+highlight(#{wb_select := Select} = Card, Current, S) ->
+    set(Select, {label, case Current of true -> "✓ Selected"; false -> "Details" end}),
+    case maps:find(wb_accept, Card) of
+        {ok, Accept} -> set(Accept, {show, Current andalso allowed(<<"accept">>, S)});
+        error -> ok
+    end.
 
 action(Action, Confirmed, #{target := Repo, item := #{<<"repository">> := Repo, <<"id">> := Id} = Item,
                             selected := Id} = S) when is_binary(Repo) ->
@@ -394,9 +455,16 @@ action(Action, Confirmed, #{target := Repo, item := #{<<"repository">> := Repo, 
         true ->
             case {Confirmed, confirmation(Action, Item)} of
                 {false, {Label, Question}} ->
-                    set(wb_question, {label, unicode:characters_to_binary(Question)}),
-                    set(wb_confirm, {label, Label}),
-                    buttons(S#{confirm := {Action, Item}});
+                    Title = line(maps:get(<<"title">>, Item, <<>>)),
+                    Prompt = case Action of
+                        <<"merge">> -> Question;
+                        _ -> [Title, "  ·  ", Question]
+                    end,
+                    Stamp = make_ref(),
+                    set(wb_question, {label, unicode:characters_to_binary(Prompt)}),
+                    set(wb_confirm, [{label, Label}, {data, Stamp}]),
+                    set(wb_cancel, {data, Stamp}),
+                    buttons(S#{confirm := {Action, Item}, confirmation_stamp => Stamp});
                 _ ->
                     Fun = fun() -> erm_work:perform(Repo, Action, Item) end,
                     perform(Action, Repo, Fun, buttons(S#{confirm := none}))
@@ -522,7 +590,7 @@ render(Kind, #{<<"repos">> := Repos} = Data, S) ->
                     {show, Repos =/= []}]),
     S1 = S#{repos := Repos, selected := undefined},
     case {Kind, Path, saved(Path, S1)} of
-        {forget, _, _} -> message("Forgot checkout. All files and work items are preserved."), S1;
+        {forget, _, _} -> message("Forgot checkout. All files and work items are preserved."), clear(S1);
         {_, <<>>, _} -> message("Enter the absolute path of a checkout you trust."), S1;
         {_, _, false} -> message("Inspect this checkout, then choose Trust & open."), S1;
         _ -> request(status, S1)
@@ -691,33 +759,108 @@ clear(S) ->
     rows([], S).
 
 rows(Rows, S) ->
-    Labels = [row_label(R) || R <- Rows],
-    S1 = S#{rows := Rows},
+    S1 = render_cards(Rows, S),
     case Rows of
         [] ->
-            set(wb_rows, [{items, []}, {selected_index, -1}]),
             set(wb_detail, {label, "Select a work item to see its scope and worktree."}),
             set(wb_copy, {enable, false}),
             set(wb_copy_prompt, {show, false}),
-            set(wb_codex, {show, false}),
             set(wb_copy_extra, {show, false}),
             set(wb_copy_command, {enable, false}),
             set(wb_status, {label, "Next step"}),
             set(wb_hint, {label, "Select a work item for guidance."}),
             set(wb_command, {label, <<>>}),
             buttons(close_view(S1#{path := undefined, command := <<>>, extra := <<>>, prompt := undefined,
-                                   item := undefined, reviewed := undefined, confirm := none}));
+                                   selected := undefined, item := undefined, reviewed := undefined, confirm := none}));
         [_ | _] ->
             I = index_of(maps:get(selected, S1), [maps:get(<<"id">>, R) || R <- Rows], 0),
-            set(wb_rows, [{items, Labels}, {selected_index, I}]),
             select(lists:nth(I + 1, Rows), S1)
     end.
 
+render_cards(Rows, #{rows := Rows} = S) -> S;
+render_cards(Rows, #{cards := Old} = S) ->
+    maps:foreach(fun(_, #{root := Root}) -> ok = gtkgs:destroy(Root) end, Old),
+    Cards = maps:from_list([{maps:get(<<"id">>, Item), card(Item)} || Item <- Rows]),
+    S#{rows := Rows, cards := Cards}.
+
+card(#{<<"id">> := Id} = Item) ->
+    Root = widget(frame, undefined, wb_rows, [{orient, vertical}, {spacing, 4},
+                                              {hexpand, true}, {class, "wb_card"}]),
+    Header = row(Root),
+    Title = label(Header, undefined, row_label(Item), "wb_section"),
+    Select = item_button(Header, Id, wb_select, "Details", "Show guidance, paths and command"),
+    Verbs = maps:get(<<"actions">>, Item, []),
+    Steps = [{Name, Text, Tip} || {Name, Verb, Text, Tip} <- actions(), lists:member(Verb, Verbs)],
+    Buttons = case codex_item(Item) andalso maps:get(<<"merge_status">>, Item, unknown) =:= <<"unmerged">> of
+        true ->
+            Chat = case maps:get(<<"state">>, Item) of
+                <<"exported">> -> "Open in ERM Chat";
+                _ -> "Resume Codex chat"
+            end,
+            [{wb_codex, Chat, "Open this thread without sending a request"} | Steps];
+        false -> Steps
+    end,
+    item_buttons(Root, Id, Buttons, #{root => Root, item => Item, title => Title, wb_select => Select}).
+
+item_buttons(_, _, [], Card) -> Card;
+item_buttons(Root, Id, Buttons, Card) ->
+    {Group, Rest} = lists:split(min(4, length(Buttons)), Buttons),
+    Line = row(Root),
+    Next = lists:foldl(fun({Name, Text, Tip}, Acc) ->
+        Acc#{Name => item_button(Line, Id, Name, Text, Tip)}
+    end, Card, Group),
+    item_buttons(Root, Id, Rest, Next).
+
+item_button(Parent, Id, Name, Text, Tip) ->
+    Style = case Name of
+        wb_codex -> [{class, "wb_primary"}];
+        _ -> primary(Name)
+    end,
+    button(Parent, undefined, item_icon(Name) ++ Text,
+           [{data, {work_item, Id, Name}}, {tooltip, Tip},
+            {accessible_label, Text}, {show, Name =/= wb_accept} | Style]).
+
+%% Keep decorative symbols out of the action registry and accessible names.
+item_icon(wb_export) -> "↑  ";
+item_icon(wb_prepare) -> "↓  ";
+item_icon(wb_review) -> "±  ";
+item_icon(wb_preview) -> "⊕  ";
+item_icon(wb_log) -> "≡  ";
+item_icon(wb_report) -> "✎  ";
+item_icon(wb_abort_checks) -> "■  ";
+item_icon(wb_verify) -> "▶  ";
+item_icon(wb_retry) -> "↻  ";
+item_icon(wb_repair) -> "⚒  ";
+item_icon(wb_accept) -> "✓  ";
+item_icon(wb_queue) -> "＋  ";
+item_icon(wb_merge) -> "↳  ";
+item_icon(wb_followup) -> "→  ";
+item_icon(wb_recover) -> "↺  ";
+item_icon(wb_learned) -> "✓  ";
+item_icon(wb_history) -> "◷  ";
+item_icon(_) -> "".
+
+status_icon(<<"Merged", _/binary>>) -> <<"✓"/utf8>>;
+status_icon(<<"EUnit passed">>) -> <<"✓"/utf8>>;
+status_icon(<<"Accepted on work branch">>) -> <<"✓"/utf8>>;
+status_icon(<<"Awaiting patch">>) -> <<"◷"/utf8>>;
+status_icon(<<"Checkout needs attention">>) -> <<"⚠"/utf8>>;
+status_icon(<<"Patch needs repair">>) -> <<"⚠"/utf8>>;
+status_icon(<<"Snapshot missing">>) -> <<"⚠"/utf8>>;
+status_icon(<<"Verification failed", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Merge blocked", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Merge verification failed", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Recovery", _/binary>>) -> <<"⚠"/utf8>>;
+status_icon(<<"Verification aborted", _/binary>>) -> <<"■"/utf8>>;
+status_icon(<<"Verifying", _/binary>>) -> <<"◷"/utf8>>;
+status_icon(<<"Queued", _/binary>>) -> <<"◷"/utf8>>;
+status_icon(_) -> <<"◆"/utf8>>.
+
 row_label(#{<<"title">> := T, <<"status_label">> := Status}) ->
-    <<(line(T))/binary, "  ·  "/utf8, (line(Status))/binary>>;
+    <<(status_icon(Status))/binary, "  ", (line(T))/binary, "  ·  "/utf8, (line(Status))/binary>>;
 row_label(#{<<"title">> := Title, <<"state">> := State}) when is_binary(Title), is_binary(State) ->
     Label = binary:replace(line(State), <<"_">>, <<" ">>, [global]),
-    <<(line(Title))/binary, "  ·  "/utf8, Label/binary>>;
+    row_label(#{<<"title">> => Title, <<"status_label">> => Label});
 row_label(_) -> <<"Unavailable item">>.
 
 select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path), is_binary(Scope) ->
@@ -744,12 +887,6 @@ select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path
     set(wb_copy_extra, [{label, ExtraLabel}, {show, Extra =/= <<>> andalso Extra =/= Path}]),
     Prompt = prompt_identity(Row, filename:extension(Extra)),
     set(wb_copy_prompt, {show, Prompt =/= undefined}),
-    ChatLabel = case maps:get(<<"state">>, Row) of
-        <<"exported">> -> "Open in ERM Chat";
-        _ -> "Resume Codex chat"
-    end,
-    set(wb_codex, [{label, ChatLabel}, {show, codex_item(Row) andalso
-        maps:get(<<"merge_status">>, Row, unknown) =:= <<"unmerged">>}]),
     set(wb_hint, [{label, string:slice(Detail, 0, 420)}, {tooltip, Detail}]),
     set(wb_command, {label, line(Cmd)}),
     set(wb_copy_command, {enable, Cmd =/= <<>>}),
@@ -759,8 +896,13 @@ select(_, S) ->
     set(wb_detail, {label, "No worktree recorded."}),
     set(wb_copy, {enable, false}),
     set(wb_copy_prompt, {show, false}),
-    set(wb_codex, {show, false}),
-    buttons(close_view(S#{path := undefined, prompt := undefined, item := undefined, confirm := none})).
+    set(wb_copy_extra, {show, false}),
+    set(wb_copy_command, {enable, false}),
+    set(wb_command, {label, <<>>}),
+    set(wb_status, {label, "Unavailable item"}),
+    set(wb_hint, {label, "No guidance available."}),
+    buttons(close_view(S#{path := undefined, prompt := undefined, command := <<>>, extra := <<>>,
+                          selected := undefined, reviewed := undefined, item := undefined, confirm := none})).
 
 prompt_identity(#{<<"state">> := <<"exported">>, <<"token">> := Token, <<"base">> := Base},
                 <<".gz">>) when is_binary(Token), is_binary(Base) ->
@@ -777,8 +919,8 @@ line(_) -> <<>>.
 
 controls(On) ->
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
-                                  wb_scope, wb_new, wb_session, wb_find, wb_codex, wb_start_worker, wb_stop_worker,
-                                  wb_confirm, wb_cancel | [K || {K,_,_,_} <- actions()]]].
+                                  wb_scope, wb_new, wb_session, wb_find, wb_start_worker, wb_stop_worker,
+                                  wb_confirm, wb_cancel]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
 message(T) ->
     Text = line(unicode:characters_to_binary(T)),
@@ -801,11 +943,11 @@ build(Repo) ->
     RepoRow = row(Root),
     entry(RepoRow, wb_repo, "Absolute path to your trusted repository", [{text, Repo}, {change_events, true}]),
     button(RepoRow, wb_trust, "Trust & open", [{tooltip, "Remember this trusted Git checkout on this computer"}]),
-    button(RepoRow, wb_refresh, "Refresh", []),
+    button(RepoRow, wb_refresh, "↻ Refresh", []),
     button(RepoRow, wb_forget, "Forget", [{enable, false}, {tooltip, "Remove the saved path and preserve all work"}]),
     Search = row(Root),
     entry(Search, wb_query, "Describe your work. Press Enter to find it.", []),
-    button(Search, wb_find, "Find", []),
+    button(Search, wb_find, "⌕ Find", []),
     widget(label, undefined, Search, [{label, "Scope"}]),
     entry(Search, wb_scope, "New work scope", [{text, "apps/erm"}, {hexpand, false}, {width_chars, 12}]),
     Actions = row(Root),
@@ -820,11 +962,11 @@ build(Repo) ->
     button(Actions, wb_watch, "Pause updates", [
         {tooltip, "Pause new scans in this window. A running check can finish."}]),
     label(Root, undefined, "Work items", "wb_section"),
-    widget(listbox, wb_rows, Root, [{items, []}, {expand, true}, {min_height, 120}, {accessible_label, "Work items"}]),
+    List = widget(scrolled, wb_list, Root, [{expand, true}, {min_height, 180},
+                                            {hscroll, automatic}, {vscroll, automatic}]),
+    widget(frame, wb_rows, List, [{orient, vertical}, {spacing, 5}, {hexpand, true}]),
     Details = row(Root),
     label(Details, wb_detail, "Select a work item to see its scope and worktree.", "wb_path"),
-    button(Details, wb_codex, "Open in ERM Chat", [{show, false}, {class, "wb_primary"},
-        {tooltip, "View the Codex thread for this work item. Sending a request is a separate action."}]),
     button(Details, wb_copy_prompt, "Copy ChatGPT prompt", [{show, false},
         {tooltip, "Copy instructions that identify this snapshot and its expected reply"}]),
     button(Details, wb_copy, "Copy path", [{enable, false}]),
@@ -835,8 +977,6 @@ build(Repo) ->
                                                   {tooltip, "Copy to the clipboard without running"}]),
     label(Root, wb_hint, "Select a work item for guidance.", "wb_note"),
     Steps = row(Root),
-    [button(Steps, Name, Text, [{show, false}, {tooltip, Tip} | primary(Name)]) ||
-        {Name, _, Text, Tip} <- actions()],
     label(Steps, wb_question, "", "wb_note"),
     button(Steps, wb_cancel, "Cancel", [{show, false}]),
     button(Steps, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
@@ -880,6 +1020,7 @@ css() -> <<".erm_workbench { background: {{bg}}; color: {{text}}; font-family: {
 ".erm_workbench .wb_path { font-family: monospace; font-size: {{13px}}; }"
 ".erm_workbench .wb_diff, .erm_workbench .wb_diff text { background: {{input}}; color: {{text}};"
 " font-family: monospace; font-size: {{13px}}; padding: 6px; }"
+".erm_workbench .wb_card { background: {{surface}}; padding: 6px 8px; border-radius: 8px; }"
 ".erm_workbench list { background: {{surface}}; border-radius: 8px; }"
 ".erm_workbench row { padding: 5px 8px; border-bottom: 1px solid {{border}}; }"
 ".erm_workbench row:selected { background: {{tint}}; }"
