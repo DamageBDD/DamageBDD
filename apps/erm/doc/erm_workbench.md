@@ -464,20 +464,35 @@ can stop preview construction before EUnit has started. This action uses
 the committed inputs directly, even if the old log is unavailable. It works
 before acceptance and on an already queued merge.
 
-1. Compare **Base**, **Main** and **Candidate** on the left. Edit the
-   proposed result on the right. An automatic text suggestion can look
-   clean even when ECAI requires review. Check both sides before approving.
-2. Use **Find marker** to locate the first unresolved block. Keep the
-   intended changes, remove all conflict markers and choose **Mark reviewed**.
-   Navigate between files with **Previous file** and **Next file**.
-   **Edit again** unlocks a reviewed result. Closing the editor discards
-   unsaved edits after confirmation.
-3. Once every file is reviewed, choose **Verify resolution** and confirm.
+1. Start with the summary. While a file has unresolved chunks it describes
+   the candidate relative to the base. When the draft is complete it describes
+   what main would gain. Names of buttons, declarations, functions and document
+   sections are local hints. Where names are unavailable the summary gives a
+   line range or a byte offset. A change to Erlang declarations can trigger
+   `attribute_context_changed` even when the text already combines cleanly.
+   In that case go straight to reviewing the result.
+2. Choose **Auto-resolve file** to combine the independent changes in this
+   file. To review them one by one, use **Previous chunk**, **Next chunk**
+   and **Auto-resolve chunk**. Overlapping edits stay open. **Undo** restores
+   the draft before the last button choice until you edit the text or switch
+   files. No action here accepts a file or changes a branch.
+3. **Show diff** compares main with the candidate for the selected chunk.
+   **Whole file** compares main with the actual draft, including any remaining
+   markers. The two columns give old and new line numbers within the selected
+   comparison. **Hide diff** returns to the summary. **Keep main chunk** and
+   **Use candidate chunk** replace just the displayed block. If you need parts
+   of both, choose **Edit resolution**, compare **Base**, **Main** and
+   **Candidate**, and edit the draft on the right. **Find marker** locates the
+   first unresolved block. **Back to summary** refreshes the description.
+4. Choose **Mark reviewed** for each complete file. Use **Previous file**
+   and **Next file** to move between drafts. **Edit again** unlocks a
+   reviewed file. Closing the editor discards unsaved edits after confirmation.
+5. Once every file is reviewed, choose **Verify resolution** and confirm.
    ERM rebuilds the merge in a private Git index and runs scoped EUnit on the
    combined commit, regardless of the normal candidate-first setting.
    No working checkout advances. If checks fail, correct the result and
    verify again. Submitted edits can be reopened against the same inputs.
-4. Inspect **Review diff** and **Merged preview**. The first shows the
+6. Inspect **Review diff** and **Merged preview**. The first shows the
    original candidate. The second shows exactly what main would gain.
    Choose **Accept**, then **Queue for merge** if the item was in review.
    For queued work, go directly to **Merge into main** and confirm.
@@ -487,6 +502,15 @@ The item ID, work branch, candidate, export token and Codex journal stay
 bound to the original item. **Codex history** displays saved messages after
 acceptance or merge without starting another turn. Conflict review uses
 Erlang/OTP and Git directly. It needs no shell scripts, Python or jq.
+
+Automatic suggestions use the intact three-way blocks from Git. They can
+keep identical edits, take the changed side when the other matches the base,
+combine separate line changes and combine simple additive Erlang exports.
+Competing changes, ambiguous line alignment and edited markers may require
+manual review. The draft comparison limits output to 256 KiB and flags large
+or incomplete views. Open the editor to inspect full text. Candidate and
+merged Git diffs also show old and new line numbers where the patch format
+permits it. These display changes never alter the submitted bytes.
 
 An edited selection, changed chat during review, busy session or moved
 main prevents stale submission. Refresh and reopen the editor. **Discard

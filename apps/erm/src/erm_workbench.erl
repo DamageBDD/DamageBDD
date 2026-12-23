@@ -945,11 +945,11 @@ action_result(Action, {view, #{<<"diff">> := Diff, <<"review_commit">> := Commit
             Title = <<"Candidate ", (short(Commit))/binary>>,
             Item = maps:get(item, S),
             true = Commit =:= maps:get(<<"candidate">>, Item),
-            show_view(Title, Diff, buttons(S#{reviewed := review_key(Item)}));
+            show_view(Title, erm_work_patch_view:number(Diff), buttons(S#{reviewed := review_key(Item)}));
         <<"preview">> ->
             Item = maps:get(item, S),
             true = Commit =:= maps:get(<<"preview">>, Item),
-            show_view(<<"Merged preview ", (short(Commit))/binary>>, Diff,
+            show_view(<<"Merged preview ", (short(Commit))/binary>>, erm_work_patch_view:number(Diff),
                       buttons(S#{previewed := review_key(Item)}))
     end;
 action_result(<<"chat_history">>, {view, #{<<"chat_history">> := Text}}, S) ->
@@ -1004,12 +1004,12 @@ success(_) -> "Snapshot ready. Open ERM Chat or attach the archive to ChatGPT.".
 open_conflicts(#{<<"pin">> := Pin, <<"conflicts">> := [_|_] = Files}, #{item := Item} = S) ->
     Drafts = maps:from_list([{P, T} || #{<<"path">> := P, <<"proposed">> := T} <- Files]),
     C = #{pin => Pin, files => list_to_tuple(Files), index => 1, source => <<"main">>,
-          drafts => Drafts, done => #{}},
+          drafts => Drafts, done => #{}, mode => summary, chunk => 1, undo => none},
     set(wb_browser, {show,false}),
     set(wb_conflict_item, {label, unicode:characters_to_binary([
         line(maps:get(<<"title">>,Item)), "    ·    main ", short(maps:get(<<"main_head">>,Item)),
         "    ·    candidate ", short(maps:get(<<"candidate">>,Item))])}),
-    message("Compare each file, edit the resolution and mark it reviewed. Drafts stay here until verification."),
+    message("Review the summary. Auto-resolve only changes the draft. Verify when every file is reviewed."),
     Next = conflict_page(S#{conflict := C, confirm := none}),
     set(wb_conflict_panel, {show,true}),
     Next.
@@ -1018,6 +1018,8 @@ close_conflicts(S) ->
     set(wb_conflict_panel, {show,false}),
     set(wb_resolution, {text,<<>>}),
     set(wb_conflict_source, {text,<<>>}),
+    set(wb_numbered_diff, {text,<<>>}),
+    [set(K,{label,<<>>}) || K <- [wb_change_summary,wb_chunk_info,wb_chunk_choices]],
     set(wb_browser, {show,true}),
     buttons(S#{conflict := none, confirm := none, pending := true}).
 
@@ -1073,41 +1075,81 @@ read_conflict(Name, S) ->
 
 current_file(#{files := Files, index := I}) -> element(I, Files).
 
-conflict_edit(wb_conflict_find, Bytes, S) ->
+conflict_edit(wb_conflict_find, Bytes, #{conflict := #{mode := edit}} = S) ->
     find_marker(Bytes), S;
-conflict_edit(Name, Bytes, #{conflict := #{index := I, files := Files, drafts := D, done := Done} = C} = S) ->
+conflict_edit(Name, Bytes, #{conflict := #{index := I, files := Files, drafts := D, done := Done,
+                                          mode := Mode, chunk := Chunk} = C} = S) ->
     Path = maps:get(<<"path">>, current_file(C)),
+    Same = Bytes =:= maps:get(Path,D),
+    erm_work_os:require(Same orelse (Mode =:= edit andalso not maps:is_key(Path,Done)),
+                        "Draft changed unexpectedly. Reopen the conflict review."),
     Drafts = D#{Path := Bytes},
-    Reviewed = case Bytes =:= maps:get(Path,D) of
-        true -> Done;
-        false -> maps:remove(Path,Done)
+    Updated = case Same of
+        true -> C;
+        false -> C#{drafts := Drafts, undo := none, chunk := 1}
     end,
-    Updated = C#{drafts := Drafts, done := Reviewed},
+    Editable = not maps:is_key(Path,Done),
     case Name of
         wb_conflict_previous when I > 1 ->
-            conflict_page(S#{conflict := Updated#{index := I-1}});
+            conflict_page(S#{conflict := Updated#{index := I-1,chunk := 1,mode := summary,undo := none}});
         wb_conflict_next when I < tuple_size(Files) ->
-            conflict_page(S#{conflict := Updated#{index := I+1}});
+            conflict_page(S#{conflict := Updated#{index := I+1,chunk := 1,mode := summary,undo := none}});
+        wb_show_diff ->
+            Mode1 = case Mode of diff -> summary; file_diff -> summary; _ -> diff end,
+            conflict_progress(S#{conflict := Updated#{mode := Mode1}});
+        wb_diff_scope when Mode =:= diff; Mode =:= file_diff ->
+            Mode1 = case Mode of diff -> file_diff; file_diff -> diff end,
+            conflict_progress(S#{conflict := Updated#{mode := Mode1}});
+        wb_edit_resolution ->
+            Mode1 = case Mode of edit -> summary; _ -> edit end,
+            conflict_progress(S#{conflict := Updated#{mode := Mode1}});
+        wb_chunk_prev when Mode =/= edit -> conflict_progress(S#{conflict := Updated#{chunk := Chunk-1}});
+        wb_chunk_next when Mode =/= edit -> conflict_progress(S#{conflict := Updated#{chunk := Chunk+1}});
+        wb_auto_chunk when Editable, Mode =/= edit -> resolve_draft(chunk, Bytes, S);
+        wb_auto_file when Editable, Mode =/= edit -> resolve_draft(file, Bytes, S);
+        wb_keep_main when Editable, Mode =:= diff -> resolve_draft(main, Bytes, S);
+        wb_use_candidate when Editable, Mode =:= diff -> resolve_draft(candidate, Bytes, S);
+        wb_undo when Editable, Mode =/= edit ->
+            case maps:get(undo,C) of
+                none -> S;
+                {Old,Pos} ->
+                    message("Restored the previous draft."),
+                    update_draft(Old, C#{undo := none, chunk := Pos}, S)
+            end;
         wb_conflict_mark ->
-            Marked = case maps:is_key(Path,Reviewed) of
-                true -> maps:remove(Path,Reviewed);
+            Marked = case maps:is_key(Path,Done) of
+                true -> maps:remove(Path,Done);
                 false ->
                     erm_work_git:check_resolution(Bytes),
-                    Reviewed#{Path => true}
+                    Done#{Path => true}
             end,
             message(case {maps:is_key(Path,Marked),map_size(Marked) =:= tuple_size(Files)} of
                 {false,_} -> "Edit the resolution, then mark this file reviewed again.";
                 {true,false} -> "File reviewed. Use Previous file or Next file to check the remaining drafts.";
                 {true,true} -> "All files reviewed. Choose Verify resolution to run EUnit on the combined result."
             end),
-            conflict_progress(S#{conflict := Updated#{done := Marked}});
-        wb_conflict_verify when map_size(Reviewed) =:= tuple_size(Files) ->
+            conflict_progress(S#{conflict := Updated#{done := Marked,mode := summary}});
+        wb_conflict_verify when map_size(Done) =:= tuple_size(Files) ->
             confirm_resolution(S#{conflict := Updated});
         wb_conflict_verify ->
             message("Review every file before verification."),
             conflict_progress(buttons(S#{conflict := Updated, confirm := none}));
         _ -> S
     end.
+
+resolve_draft(Choice, Bytes, #{conflict := #{chunk := Pos} = C} = S) ->
+    case erm_work_chunks:resolve(current_file(C),Bytes,Choice,Pos) of
+        {_,0} -> message("No independent change here. Check the diff or edit the resolution."), S;
+        {New,N} ->
+            message(["Resolved ",integer_to_binary(N),case N of 1 -> " chunk"; _ -> " chunks" end,
+                     " in this draft. Review the result or undo the change."]),
+            update_draft(New, C#{undo := {Bytes,Pos}}, S)
+    end.
+
+update_draft(Text, #{drafts := D} = C, S) ->
+    Path = maps:get(<<"path">>, current_file(C)),
+    Next = S#{conflict := C#{drafts := D#{Path := Text}}},
+    conflict_progress(load_conflict_text(wb_resolution,Text,Next)).
 
 confirm_resolution(#{confirm := none, item := Item, conflict := #{files := Files}} = S) ->
     set(wb_question, {label, unicode:characters_to_binary([
@@ -1133,7 +1175,7 @@ conflict_page(#{conflict := #{index := I, files := Files, drafts := Drafts, sour
     #{<<"path">> := Path, <<"reason">> := Reason, <<"mode">> := Mode} = current_file(C),
     set(wb_conflict_previous, {enable, I > 1}),
     set(wb_conflict_next, {enable, I < tuple_size(Files)}),
-    set(wb_conflict_reason, {label,line(Reason)}),
+    set(wb_conflict_reason, [{label,conflict_reason(Reason)},{tooltip,line(Reason)}]),
     Text = maps:get(Path, Drafts),
     S0 = load_conflict_text(wb_resolution, Text, S),
     set(wb_conflict_right, {scroll_y,0}),
@@ -1160,17 +1202,121 @@ conflict_source(Key, #{item := Item, conflict := C} = S) ->
     set(wb_conflict_ref, {label, iolist_to_binary([Key, "  ", short(maps:get(Commit,Item)), "  (read only)"])}),
     Next.
 
+conflict_reason(Why) ->
+    case binary:match(Why,<<"attribute_context_changed">>) of
+        nomatch -> "Main and the candidate both changed this file. Hover for the original diagnostic.";
+        _ -> "Erlang declarations changed. Check that the combined file keeps the required declarations."
+    end.
+
 conflict_progress(#{conflict := #{read_error := true}} = S) ->
+    [set(K,{enable,false}) || K <- [wb_auto_chunk,wb_auto_file,wb_keep_main,wb_use_candidate,wb_undo]],
     set(wb_resolution,{editable,false}), S;
-conflict_progress(#{conflict := #{done := Done, files := Files} = C} = S) ->
+conflict_progress(#{conflict := #{done := Done, files := Files, mode := Mode} = C} = S) ->
     Locked = maps:is_key(maps:get(<<"path">>,current_file(C)),Done),
     set(wb_conflict_progress, {label,iolist_to_binary([integer_to_binary(map_size(Done)), " of ",
         integer_to_binary(tuple_size(Files)), " reviewed"])}),
     set(wb_conflict_mark, [{enable,true},{label,case Locked of true -> "Edit again"; false -> "Mark reviewed" end}]),
     set(wb_conflict_state, {label,case Locked of true -> "Reviewed"; false -> "Editable draft" end}),
     set(wb_conflict_verify, {enable,map_size(Done) =:= tuple_size(Files)}),
-    set(wb_resolution, {editable,not Locked}),
-    S.
+    set(wb_resolution, {editable,Mode =:= edit andalso not Locked}),
+    set(wb_conflict_panes,{show,Mode =:= edit}),
+    set(wb_summary_panel,{show,Mode =/= edit}),
+    Comparing = Mode =:= diff orelse Mode =:= file_diff,
+    set(wb_show_diff,{label,case Comparing of true -> "Hide diff"; false -> "Show diff" end}),
+    set(wb_edit_resolution,{label,case Mode of
+        edit -> "Back to summary";
+        _ when Locked -> "View source";
+        _ -> "Edit resolution"
+    end}),
+    set(wb_diff_panel,{show,Comparing}),
+    set(wb_undo,[{show,Mode =/= edit},{enable,not Locked andalso maps:get(undo,C) =/= none}]),
+    case Mode of
+        edit -> S;
+        _ -> conflict_summary(S,Locked)
+    end.
+
+%% Summary and numbered comparison are separate from the editable bytes.
+%% Recompute from the exact draft whenever the user leaves the editor.
+conflict_summary(#{conflict := #{drafts := Drafts, mode := Mode, chunk := Pos} = C} = S,Locked) ->
+    #{<<"path">> := Path, <<"base">> := Base, <<"main">> := Main,
+      <<"candidate">> := Candidate} = File = current_file(C),
+    Text = maps:get(Path,Drafts),
+    Analysis = erm_work_chunks:inspect(File,Text),
+    {Title,Description,Chunks} = case Analysis of
+        {ok,[]} ->
+            {"What changes on main", erm_work_change_summary:describe(Path,Main,Text), []};
+        _ ->
+            {"Candidate changes since the base", erm_work_change_summary:describe(Path,Base,Candidate),
+             case Analysis of {ok,Blocks} -> Blocks; manual -> [] end}
+    end,
+    set(wb_change_title,{label,Title}),
+    set(wb_change_summary,{label,Description}),
+    N = length(Chunks),
+    Index = max(1,min(Pos,N)),
+    Selected = case Chunks of [] -> none; _ -> lists:nth(Index,Chunks) end,
+    CanChoose = comparison(Mode,Selected,Main,Text) andalso not Locked,
+    set(wb_chunk_nav,{show,N > 0}),
+    set(wb_chunk_prev,{enable,Index > 1}),
+    set(wb_chunk_next,{enable,Index < N}),
+    set(wb_keep_main,[{show,CanChoose},{enable,CanChoose}]),
+    set(wb_use_candidate,[{show,CanChoose},{enable,CanChoose}]),
+    set(wb_chunk_choices,{show,N > 0}),
+    CanAuto = case Chunks of
+        [] ->
+            set(wb_chunk_info,{label,case Analysis of
+                manual -> "The markers or source need manual review. Open the editor to finish this draft.";
+                _ when Locked -> "Reviewed. This draft is locked until you choose Edit again.";
+                _ when Text =:= <<>> -> "Empty draft. Open the editor to supply a resolution.";
+                _ -> "No unresolved chunks. Check the summary or open the diff, then mark this file reviewed."
+            end}),
+            false;
+        _ ->
+            Ready = length([ok || #{auto := A} <- Chunks, A =/= none]),
+            Line = newlines(binary:part(Text,0,maps:get(start,Selected))) + 1,
+            set(wb_chunk_info,{label,unicode:characters_to_binary([
+                "Chunk ",integer_to_binary(Index)," of ",integer_to_binary(N),
+                "   ·   Draft line ",integer_to_binary(Line),
+                "   ·   ",integer_to_binary(Ready)," ready to auto-resolve"])}),
+            Auto = maps:get(auto,Selected),
+            set(wb_chunk_choices,{label,chunk_reason(Auto)}),
+            set(wb_auto_chunk,{enable,not Locked andalso Auto =/= none}),
+            Ready > 0
+    end,
+    case N of 0 -> set(wb_auto_chunk,{enable,false}); _ -> ok end,
+    set(wb_auto_file,{enable,not Locked andalso CanAuto}),
+    S#{conflict := C#{chunk := Index}}.
+
+%% Keep the two explicit side choices next to the exact chunk they affect.
+%% Never offer a one-sided replacement from a truncated or whole-file view.
+comparison(summary,_,_,_) ->
+    set(wb_numbered_diff,{text,<<>>}),
+    false;
+comparison(Mode,Selected,Main,Text) ->
+    {Title,Old,New,Focused} = case {Mode,Selected} of
+        {diff,#{main := Left,candidate := Right}} ->
+            {"Main → candidate    ·    Lines within this chunk",Left,Right,true};
+        _ ->
+            {"Main → draft    ·    File line numbers",Main,Text,false}
+    end,
+    set(wb_diff_scope,[{show,Selected =/= none},
+        {label,case Focused of true -> "Whole file"; false -> "Selected chunk" end}]),
+    set(wb_diff_title,{label,Title}),
+    {Status,Diff} = erm_work_line_diff:preview(Old,New),
+    Displayed = gtkgs:config(wb_numbered_diff,{text,Diff}) =:= ok andalso
+                gtkgs:read(wb_numbered_diff,text) =:= Diff,
+    case Displayed of
+        true -> ok;
+        false -> set(wb_numbered_diff,{text,"Could not display this diff. Open the editor to compare."})
+    end,
+    set(wb_diff_scroll,{scroll_y,0}),
+    Focused andalso Displayed andalso Status =:= complete.
+
+chunk_reason(none) -> "Both versions need a decision. Show the diff to choose a side for this chunk, or combine them in the editor.";
+chunk_reason({lines,_}) -> "The edits affect separate lines. Both changes can be kept.";
+chunk_reason({exports,_}) -> "Both sides add exports. Keep the original list and add each new entry once.";
+chunk_reason({same,_}) -> "Both sides made the same change. Keep one copy.";
+chunk_reason({main,_}) -> "Only main changed this chunk. Keep the main version.";
+chunk_reason({candidate,_}) -> "Only the candidate changed this chunk. Keep the candidate version.".
 
 find_marker(Text) ->
     case erm_work_git:first_marker(Text) of
@@ -1491,7 +1637,29 @@ conflict_panel(Parent) ->
     button(Nav, wb_conflict_previous, "Previous file", []),
     button(Nav, wb_conflict_next, "Next file", []),
     label(Panel, wb_conflict_reason, "", "wb_note"),
-    Panes = widget(frame, undefined, Panel, [{orient, horizontal}, {homogeneous, true},
+    Controls = row(Panel),
+    button(Controls, wb_show_diff, "Show diff", []),
+    button(Controls, wb_edit_resolution, "Edit resolution", []),
+    button(Controls, wb_undo, "Undo", [{tooltip,"Restore the draft before the last resolution on this page"}]),
+    Summary = widget(frame, wb_summary_panel, Panel, [{orient,vertical},{spacing,8}]),
+    label(Summary, wb_change_title, "", "wb_section"),
+    label(Summary, wb_change_summary, "", "wb_summary"),
+    label(Summary, wb_chunk_info, "", "wb_note"),
+    label(Summary, wb_chunk_choices, "", "wb_section"),
+    Actions = widget(frame, wb_chunk_nav, Summary, [{orient,horizontal},{spacing,8}]),
+    button(Actions, wb_chunk_prev, "Previous chunk", []),
+    button(Actions, wb_chunk_next, "Next chunk", []),
+    button(Actions, wb_auto_chunk, "Auto-resolve chunk", [{tooltip,"Apply the suggestion to the selected chunk only"}]),
+    button(Actions, wb_auto_file, "Auto-resolve file", [{class,"wb_primary"},
+           {tooltip,"Combine independent edits in this file. Leave ambiguous chunks for a decision."}]),
+    Comparison = widget(frame, wb_diff_panel, Panel, [{orient,vertical},{spacing,6},{expand,true},{show,false}]),
+    Compare = row(Comparison),
+    label(Compare, wb_diff_title, "", "wb_section"),
+    button(Compare, wb_diff_scope, "Whole file", []),
+    button(Compare, wb_keep_main, "Keep main chunk", []),
+    button(Compare, wb_use_candidate, "Use candidate chunk", []),
+    conflict_editor(Comparison, wb_diff_scroll, wb_numbered_diff, false, "Numbered changes from main to draft"),
+    Panes = widget(frame, wb_conflict_panes, Panel, [{orient, horizontal}, {homogeneous, true}, {show,false},
                                              {expand, true}, {spacing, 12}]),
     Left = widget(frame, undefined, Panes, [{orient, vertical}, {spacing, 6}, {expand, true}]),
     Tabs = row(Left),
@@ -1544,6 +1712,7 @@ css() -> <<".erm_workbench { background: {{bg}}; color: {{text}}; font-family: {
 ".erm_workbench label { color: {{text}}; font-size: {{14px}}; }"
 ".erm_workbench .wb_title { font-size: {{23px}}; font-weight: 700; }"
 ".erm_workbench .wb_section { color: {{muted}}; font-weight: 600; }"
+".erm_workbench .wb_summary { background: {{surface}}; border-radius: 8px; padding: 12px; font-weight: 600; }"
 ".erm_workbench .wb_note { color: {{accent_text}}; }"
 ".erm_workbench .wb_path { font-family: monospace; font-size: {{13px}}; }"
 ".erm_workbench .wb_diff, .erm_workbench .wb_diff text { background: {{input}}; color: {{text}};"
