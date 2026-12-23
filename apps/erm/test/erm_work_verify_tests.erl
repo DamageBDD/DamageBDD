@@ -85,6 +85,10 @@ application_selector_test() ->
         write(Root,"apps/ecai/test/another_tests.erl",<<>>),
         ?assertEqual(["eunit","--application=ecai","--module=another_tests,independent_tests"],
                      Args("ecai")),
+        write(Root,"apps/erm/src/erm.app.src",<<>>),
+        ?assertEqual(["eunit","--application=ecai,erm","--module=another_tests,independent_tests,other_tests"],
+                     Args("ecai,erm")),
+        ?assertThrow({work_error,_},Args("erm,erm")),
         write(Root,"apps/ecai/test/other,unsafe.erl",<<>>),
         ?assertThrow({work_error,_}, Args("ecai"))
     end).

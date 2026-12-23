@@ -469,7 +469,7 @@ connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D) ->
 %% Do not override the named profile or execute the probe on the host.
 probe(P,Dir,Scope) ->
     Command = [<<"/bin/sh">>,<<"-c">>,<<"ls -A -- \"$1\" >/dev/null && printf erm-ok">>,
-               <<"erm-probe">>,Scope],
+               <<"erm-probe">>,hd(erm_work_git:scope_paths(Scope))],
     Params = #{<<"command">>=>Command,<<"cwd">>=>Dir,<<"timeoutMs">>=>4000,
                <<"outputBytesCap">>=>1024,<<"permissionProfile">>=><<"erm-snapshot">>},
     case erm_codex_port:request(P,<<"command/exec">>,Params,5500) of

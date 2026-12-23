@@ -2,7 +2,7 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -ifdef(ERM_WORKBENCH_UI_ISOLATED).
-workbench_test_() -> {timeout, 65, fun workbench/0}.
+workbench_test_() -> {timeout, 90, fun workbench/0}.
 workbench() ->
     Repo = unicode:characters_to_binary(os:getenv("WB_TEST_DIR")),
     Downloads = filename:join(os:getenv("HOME"), "Downloads"),
@@ -673,7 +673,58 @@ codex(WB, Repo, Widgets) ->
                   not gtkgs:read(Recover,show) end),
     ?assertEqual(Files, codex_requests()),
     ok = erm_chat:stop(Reopened),
-    codex_report(WB, K2, Widgets).
+    codex_report(WB, K2, Widgets),
+    scope_ui(WB,Repo,FirstId,Widgets).
+
+scope_ui(WB,Repo,Id,Widgets) ->
+    State = fun() -> sys:get_state(WB) end,
+    W = fun(N) -> maps:get(N,Widgets) end,
+    Read = fun(N,P) -> gtkgs:read(W(N),P) end,
+    Click = fun(N) -> ok = gtkgs:inject(W(N),clicked,#{}) end,
+    {ok,Before} = erm_work:request(["--repo",Repo,"codex",Id,"--history"]),
+    Old = erm_codex_store:bind(Repo,Id),
+    Requests = codex_requests(),
+    ok = gtkgs:config(W(wb_query),{text,<<"fixture-nochange">>}),
+    Click(wb_find),
+    wait(fun() ->
+        case State() of
+            #{job:=idle,view:={_,{find,<<"fixture-nochange">>}},rows:=Rows} ->
+                lists:any(fun(R)->maps:get(<<"id">>,R) =:= Id end,Rows);
+            _ -> false
+        end
+    end),
+    [Index] = [I || {I,#{<<"id">>:=K}} <- lists:enumerate(0,maps:get(rows,State())), K =:= Id],
+    ok = gtkgs:inject(W(wb_rows),selection_changed,#{index=>Index}),
+    wait(fun()->maps:get(selected,State()) =:= Id andalso Read(wb_scope_expand,show) end),
+    ok = gtkgs:config(W(wb_scope),{text,<<"apps/erm,apps/ecai">>}),
+    Click(wb_scope_expand),
+    wait(fun()-> Read(wb_confirm,show) andalso Read(wb_confirm,label) =:= <<"Confirm scope">> end),
+    Click(wb_cancel),
+    wait(fun()->not Read(wb_confirm,show) end),
+    ?assertEqual(Old,erm_codex_store:bind(Repo,Id)),
+    Click(wb_scope_expand),
+    wait(fun()->Read(wb_confirm,show) end),
+    ok = gtkgs:config(W(wb_scope),{text,<<"apps/erm">>}),
+    Click(wb_confirm),
+    wait(fun()->not Read(wb_confirm,show) end),
+    ?assertEqual(Old,erm_codex_store:bind(Repo,Id)),
+    ok = gtkgs:config(W(wb_scope),{text,<<"apps/erm,apps/ecai">>}),
+    Click(wb_scope_expand),
+    wait(fun()->Read(wb_confirm,show) end),
+    Click(wb_confirm),
+    wait(fun()->maps:get(job,State()) =:= idle andalso
+        case maps:get(item,State()) of
+            #{<<"id">>:=Id,<<"scope">>:=<<"apps/erm,apps/ecai">>} -> true;
+            _ -> false
+        end end),
+    New = erm_codex_store:bind(Repo,Id),
+    ?assertNotEqual(maps:get(token,Old),maps:get(token,New)),
+    ?assertEqual({ok,Before},erm_work:request(["--repo",Repo,"codex",Id,"--history"])),
+    {ok,Chat} = erm_chat:open_codex(Repo,Id),
+    wait(fun()->lists:member(<<"Fixture nochange">>,labels(Chat)) end),
+    ?assertEqual(Requests,codex_requests()),
+    ok = erm_chat:stop(Chat).
+
 
 codex_requests() ->
     filelib:wildcard(filename:join(os:getenv("CODEX_HOME"), "requests-*.jsonl")).

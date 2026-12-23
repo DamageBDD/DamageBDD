@@ -277,3 +277,68 @@ sh apps/erm/test/chat_isolated/run.sh
 Protocol references include [Codex App Server](https://learn.chatgpt.com/docs/app-server),
 [authentication](https://learn.chatgpt.com/docs/auth) and
 [permission profiles](https://learn.chatgpt.com/docs/permissions).
+
+### Expand an existing scope without replacing its conversation
+
+For an exported work item or a Codex-bound candidate in review, checked or
+verified state, close the associated ERM Chat window and select the item in
+Workbench. Enter the complete comma-separated application list in **Scope**
+(for example `apps/erm,apps/ecai`), select **Expand scope**, and confirm.
+Alternatively, from the trusted checkout:
+
+```sh
+erm work scope "$ITEM" --scope apps/erm,apps/ecai
+```
+
+Only expansion is supported: every original application must remain, and
+every added application must exist in the pinned base. ERM preserves the
+candidate, item ID, thread ID, account binding and local transcript; it issues
+a new export token and resets verification/acceptance evidence. Old replies
+cannot be applied to the new export. The old journal and workspace remain
+available locally for recovery. An active or interrupted session must be
+closed or recovered first. No prompt is sent automatically. Reopen ERM Chat
+and resume the existing thread; if the server will not resume at the new
+workspace path, ERM refuses rather than creating a replacement thread.
+
+All applications in the expanded scope are writable and selected for scoped
+EUnit. This does not grant access to the live checkout or its private Git
+directory. For a candidate imported from an external patch, first use
+**Report to Codex** to establish the candidate's Codex binding.
+
+### Missing verification logs and conflicts
+
+A merge-first failure can happen before any test process starts. New attempts
+record a private diagnostic-only log when no verifier output exists. An old
+missing log falls back to the durable ledger reason; an existing unsafe log
+is not opened. The report distinguishes merge reconciliation from verifier
+failure and can include bounded, redacted tracked versions of the conflicting
+file (base, main at the attempt, candidate). Review the draft before sending.
+
+Concurrent UTF-8 Markdown and plain-text changes are merged using Git's
+three-way line merge only when it returns a clean result. Overlapping edits,
+binary content, unknown file types, mode and structural conflicts still
+require review. Erlang source continues to use ECAI semantic merging. Retry
+does not force a merge, and a successful text reconciliation still requires
+normal verification.
+
+### Repair a failed candidate and keep its Codex conversation
+
+Close the item's chat window after any current turn finishes. Review the
+replacement as a full diff against the original base. Give it a neutral
+filename and omit routing headers. Copy the failed candidate's full object
+ID from the reviewed work item. With the updated CLI installed, run
+
+```sh
+erm work repair "$ITEM" --patch "$PATCH" --expect-candidate "$FAILED_CANDIDATE"
+erm work review "$ITEM"
+erm work verify "$ITEM" --profile eunit
+```
+
+The patch form of repair requires an unmerged item in review. It explicitly
+binds the replacement for future Codex revisions while recording its local
+origin. It preserves the original candidate ref, base, scope, worktree, ID,
+account, transcript and thread. A new export token invalidates stale replies
+and open workspaces. No prompt is sent. A busy chat, an interrupted turn,
+a dirty worktree or a different candidate stops the repair. Use the normal
+accept, queue and merge steps only after reviewing the verified candidate.
+The older export-only repair and follow-up commands have different semantics.

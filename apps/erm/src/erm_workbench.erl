@@ -165,6 +165,19 @@ handle_info({gtkgs, wb_release, click, _, _}, #{job := idle, confirm := none} = 
 handle_info({gtkgs, wb_confirm, click, _, _},
             #{job := idle, confirm := {release,Repo,Head}} = S) ->
     {noreply, start_release(Repo,Head,S)};
+handle_info({gtkgs, wb_confirm, click, _, _},
+            #{job := idle, confirm := {scope,Item,Scope}, item := Item,
+              selected := Id, target := Repo} = S) ->
+    Ready = buttons(S#{confirm := none}),
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) andalso
+         maps:get(<<"id">>,Item) =:= Id andalso maps:get(<<"repository">>,Item) =:= Repo andalso
+         string:trim(input(wb_scope)) =:= Scope andalso allowed(<<"scope">>,S) of
+        true -> {noreply,perform(<<"scope">>,Repo,
+                         fun() -> erm_work:perform_scope(Repo,Item,Scope) end,Ready)};
+        false ->
+            message("Selection or scope changed. Review the scope and confirm again."),
+            {noreply,Ready}
+    end;
 handle_info({gtkgs, wb_confirm, click, _, _}, #{job := idle, confirm := {Action, Item}, item := Item} = S) ->
     {noreply, action(Action, true, S)};
 handle_info({gtkgs, wb_pool_mode, click, _, _}, #{job := idle, confirm := none, pool_display := Display} = S)
@@ -524,6 +537,7 @@ deferred_view(S) -> S.
 %% Static widget names and verbs keep patch text, prompts and copied
 %% commands out of the dispatcher. Never reuse a button for a different verb.
 actions() -> [
+    {wb_scope_expand, <<"scope">>, "Expand scope", "Enter comma-separated application scopes above, then confirm"},
     {wb_export, <<"export">>, "Create snapshot", "Export this worktree for ERM Chat or ChatGPT"},
     {wb_prepare, <<"prepare">>, "Prepare patch", "Build a candidate without touching your checkout"},
     {wb_review, <<"review">>, "Review diff", "Read the exact candidate changes against their base"},
@@ -549,7 +563,7 @@ allowed(Action, #{item := Item, reviewed := Reviewed}) ->
         (Action =/= <<"accept">> orelse Reviewed =:= review_key(Item)).
 
 review_key(Item) ->
-    maps:with([<<"repository">>, <<"id">>, <<"base">>, <<"token">>, <<"candidate">>, <<"patch">>], Item).
+    maps:with([<<"repository">>, <<"id">>, <<"base">>, <<"scope">>, <<"token">>, <<"candidate">>, <<"patch">>], Item).
 
 buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
@@ -620,6 +634,16 @@ release_status(Data,S) ->
         _ -> S#{release_status := undefined}
     end.
 
+action(<<"scope">>,false,#{item:=Item,target:=Repo}=S) when is_map(Item),is_binary(Repo) ->
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) andalso allowed(<<"scope">>,S) of
+        false -> S;
+        true ->
+            Scope = string:trim(input(wb_scope)),
+            set(wb_question,{label,iolist_to_binary(["Expand ",maps:get(<<"scope">>,Item)," to ",Scope,
+                "? Close Codex chat first. Existing chat history and candidate are kept; verification resets."])}),
+            set(wb_confirm,{label,"Confirm scope"}),
+            buttons(S#{confirm:={scope,Item,Scope}})
+    end;
 action(Action, Confirmed, #{target := Repo, item := #{<<"repository">> := Repo, <<"id">> := Id} = Item,
                             selected := Id} = S) when is_binary(Repo) ->
     case input(wb_repo) =:= Repo andalso saved(Repo, S) andalso allowed(Action, S) of
@@ -902,6 +926,7 @@ action_result(Action, {refresh, Result, Data}, S) ->
     end,
     Updated.
 
+success(<<"scope">>) -> "Scope expanded. Reopen Codex chat to resume the same history; verify again before accepting.";
 success(<<"abort">>) -> "Verification aborted. The candidate is available for review or retry.";
 success(<<"accept">>) -> "Accepted on the work branch. Queue for merge when ready.";
 success(<<"queue">>) -> "Queued. Check the target and confirm the merge separately.";
@@ -1117,7 +1142,7 @@ build(Repo) ->
     entry(Search, wb_query, "Describe your work. Press Enter to find it.", []),
     button(Search, wb_find, "Find", []),
     widget(label, undefined, Search, [{label, "Scope"}]),
-    entry(Search, wb_scope, "New work scope", [{text, "apps/erm"}, {hexpand, false}, {width_chars, 12}]),
+    entry(Search, wb_scope, "Application scope (comma-separated)", [{text, "apps/erm"}, {hexpand, false}, {width_chars, 12}]),
     Actions = row(Root),
     button(Actions, wb_session, "New ChatGPT session", [{class, "wb_primary"},
         {tooltip, "Prepare a private snapshot for Codex or ChatGPT. No files are sent."}]),
