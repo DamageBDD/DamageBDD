@@ -255,7 +255,7 @@ run(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
            <<"auto_profile">>:=Profile,<<"scope">>:=Scope,<<"id">>:=Id,
            <<"path">>:=Path,<<"branch">>:=Branch}=Job, Main) ->
     erm_work_git:clean(Repo,Path,Branch,Base),
-    require(erm_work_verify:run(Repo,Candidate,Profile,Log),"Candidate verification failed"),
+    verify(Repo,Candidate,Profile,Log,<<"Candidate verification failed">>),
     case Base =:= Main of
         true -> {passed,Candidate,null};
         false ->
@@ -266,10 +266,16 @@ run(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
             erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
             Second = <<Log/binary,".preview.log">>,
             try
-                require(erm_work_verify:run(Repo,Preview,Profile,Second),"Merged preview failed"),
+                verify(Repo,Preview,Profile,Second,<<"Merged preview failed">>),
                 {passed,Preview,Second}
             catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Second}
             end
+    end.
+
+verify(Repo,Commit,Profile,Log,Stage) ->
+    case erm_work_verify:run_result(Repo,Commit,Profile,Log) of
+        true -> ok;
+        {failed,Reason} -> throw({work_error,<<Stage/binary,". ",Reason/binary>>})
     end.
 
 finish(S=#{main:=Now,repo:=Repo},Job,Main,Result) ->

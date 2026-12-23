@@ -27,7 +27,42 @@ sessions_test_() ->
         {"other thread and turn events stay out of a chat",fun foreign/1}
     ]].
 
-fixture(Test) ->
+search_pages_test_() ->
+    {timeout,45,fun() ->
+        fixture(fun search_pages/1,binary:copy(<<16#E9/utf8,$.>>,33),
+                [<<"apps/erm/nested/.codex/config.toml">>])
+    end}.
+
+search_pages(Repo) ->
+    #{<<"id">>:=Id} = new(Repo,"search pages"),
+    C = erm_work_codex:open(Repo,Id),
+    Config = <<"apps/erm/nested/.codex/config.toml">>,
+    ?assertEqual({error,enoent},file:read_link_info(filename:join(maps:get(dir,C),Config))),
+    ?assertEqual(#{paths=>[?FILEPATH],next_offset=>null},
+                 erm_work_codex:browse(C,<<"erm_list_files">>,#{})),
+    lists:foreach(fun(Path) ->
+        Args = #{<<"path">>=>Path},
+        ?assertThrow({work_error,_},erm_work_codex:browse(C,<<"erm_read_file">>,Args)),
+        ?assertThrow({work_error,_},erm_work_codex:browse(C,<<"erm_read_file">>,Args#{<<"find">>=><<".">>}))
+    end,[Config,<<"apps/erm/.env">>,<<"apps/damage/another">>]),
+    Read = fun(Find,Offset) ->
+        erm_work_codex:browse(C,<<"erm_read_file">>,
+            #{<<"path">>=>?FILEPATH,<<"find">>=>Find,<<"offset">>=>Offset})
+    end,
+    #{matches:=Hits,next_offset:=98} = Read(<<".">>,0),
+    ?assertEqual(lists:seq(2,95,3),[N || #{offset:=N} <- Hits]),
+    ?assertEqual(#{matches=>[#{offset=>98,preview=><<".">>}],next_offset=>null},Read(<<".">>,98)),
+    ?assertEqual(#{matches=>[],next_offset=>null},Read(<<".*">>,0)),
+    ?assertEqual(#{matches=>[],next_offset=>null},Read(<<".">>,99)),
+    ?assertThrow({work_error,_},Read(<<".">>,100)),
+    ?assertThrow({work_error,_},Read(<<>>,0)),
+    ?assertThrow({work_error,_},Read(binary:copy(<<"x">>,1025),0)),
+    ?assertThrow({work_error,_},Read(<<".">>,1)),
+    ?assertMatch(#{<<"status">>:=<<"unchanged">>},erm_work_codex:submit(C)).
+
+fixture(Test) -> fixture(Test,<<"before\n">>,[]).
+
+fixture(Test,Content,ExtraPaths) ->
     Root = <<"/tmp/erm session ",(erm_work_os:key())/binary>>,
     Repo = filename:join(Root,<<"main checkout">>),
     Profile = filename:join(Root,<<"profile">>),
@@ -55,8 +90,8 @@ fixture(Test) ->
         lists:foreach(fun(Name) ->
             Path = filename:join(Repo,Name),
             ok = filelib:ensure_dir(Path),
-            ok = file:write_file(Path,<<"before\n">>)
-        end,[?FILEPATH,<<"apps/erm/.env">>,<<"apps/damage/another">>]),
+            ok = file:write_file(Path,Content)
+        end,[?FILEPATH,<<"apps/erm/.env">>,<<"apps/damage/another">>|ExtraPaths]),
         git(Repo,["add","-f","apps"]),
         git(Repo,["commit","-qm","baseline"]),
         Base = oid(Repo,<<"HEAD">>),
@@ -301,10 +336,13 @@ browse(Repo) ->
         Bytes = term_to_binary({H,Events}),
         ?assertEqual(nomatch,binary:match(Bytes,<<"private-failure-marker">>)),
         ?assertEqual(nomatch,binary:match(Bytes,<<"before\n">>)),
+        ?assertEqual(nomatch,binary:match(Bytes,<<"efore\n">>)),
+        ?assertEqual(nomatch,binary:match(Bytes,<<"efore\\n">>)),
         close(P)
     end,[first,resume]),
     [#{<<"params">>:=#{<<"dynamicTools">>:=Tools}}] = requests(<<"thread/start">>),
     ?assertEqual([<<"erm_list_files">>,<<"erm_read_file">>],[maps:get(<<"name">>,D) || D <- Tools]),
+    ?assertMatch([_,#{<<"inputSchema">>:=#{<<"properties">>:=#{<<"find">>:=_}}}],Tools),
     ?assertMatch([#{<<"params">>:=#{<<"capabilities">>:=#{<<"experimentalApi">>:=true}}},_],
                  requests(<<"initialize">>)),
     ?assertEqual(2,length(requests(<<"command/exec">>))),

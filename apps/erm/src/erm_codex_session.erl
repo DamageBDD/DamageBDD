@@ -355,8 +355,11 @@ tools() ->
     [tool(<<"erm_list_files">>,<<"List filtered snapshot paths. Optional substring filter.">>,
           #{filter=>#{type=><<"string">>},offset=>Offset},[]),
      tool(<<"erm_read_file">>,<<"Read a pinned UTF-8 source file by exact listed path. "
-                               "Use next_offset for the next byte page.">>,
-          #{path=>#{type=><<"string">>},offset=>Offset},[<<"path">>])].
+                               "Optional find returns literal matches with byte offsets and previews. "
+                               "Omit find to read at a match offset. Use next_offset to continue.">>,
+          #{path=>#{type=><<"string">>},offset=>Offset,
+            find=>#{type=><<"string">>,description=><<"Case-sensitive literal, up to 1024 UTF-8 bytes.">>}},
+          [<<"path">>])].
 
 tool(Name,Desc,Props,Required) ->
     #{type=><<"function">>,name=>Name,description=>Desc,deferLoading=>false,

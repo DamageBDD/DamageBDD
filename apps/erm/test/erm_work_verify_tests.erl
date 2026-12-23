@@ -1,4 +1,8 @@
 -module(erm_work_verify_tests).
+%% eunit.hrl also defines TEST when testing production BEAMs.
+-ifdef(TEST).
+-define(VERIFIER_TEST_EXPORTS, true).
+-endif.
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("kernel/include/file.hrl").
 -import(filename,[join/2]).
@@ -22,6 +26,35 @@ commit(Repo) ->
                "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]),
     git(Repo, ["rev-parse", "HEAD"]).
 
+private_log_path_test() ->
+    %% A regular file cannot be the parent directory of a new log.
+    Path = join(?FILE, "private-job.log"),
+    Commit = binary:copy(<<"a">>,40),
+    try erm_work_verify:run_result(<<".">>,Commit,<<"eunit">>,Path) of
+        _ -> error(expected_log_failure)
+    catch
+        throw:{work_error,Message} ->
+            ?assertMatch(<<"Cannot create verification log (",_/binary>>,Message),
+            ?assertEqual(nomatch,binary:match(Message,<<"private-job.log">>))
+    end.
+
+-ifdef(VERIFIER_TEST_EXPORTS).
+unavailable_log_test() ->
+    Reason = <<"Missing offline build tool">>,
+    {ok,ReadOnly} = ram_file:open(<<>>,[read,binary]),
+    try
+        Expected = iolist_to_binary(["Cannot write verification log (",
+                                     file:format_error(ebadf),"). ",Reason]),
+        ?assertThrow({work_error,Expected},erm_work_verify:unavailable(ReadOnly,Reason))
+    after file:close(ReadOnly) end,
+    {ok,Writable} = ram_file:open(<<>>,[read,write,binary]),
+    try
+        ?assertThrow({work_error,Reason},erm_work_verify:unavailable(Writable,Reason)),
+        ?assertEqual({ok,<<"\nVerification unavailable: ",Reason/binary,"\n">>},
+                     ram_file:get_file(Writable))
+    after file:close(Writable) end.
+-endif.
+
 exact_object_and_log_test() ->
     with_repo(fun(Repo, Head) ->
         Log = join(Repo, "evidence"),
@@ -30,6 +63,8 @@ exact_object_and_log_test() ->
         ok = file:write_file(join(Repo, "sample"), <<"private edit\n">>),
         ?assert(erm_work_verify:run(Repo, Head, <<"check">>, Log)),
         ?assertNot(erm_work_verify:run(Repo, Bad, <<"check">>, join(Repo, "bad"))),
+        ?assertMatch({failed,<<"Structural diff check exited with status ",_/binary>>},
+                     erm_work_verify:run_result(Repo, Bad, <<"eunit">>, join(Repo, "bad-eunit"))),
         ?assertEqual({ok, <<"private edit\n">>}, file:read_file(join(Repo, "sample"))),
         {ok, #file_info{mode = Mode}} = file:read_file_info(Log),
         ?assertEqual(8#600, Mode band 8#777),
@@ -53,6 +88,17 @@ merge_delta_test() ->
     end).
 
 -ifdef(TEST).
+exit_result_test() ->
+    lists:foreach(fun(Step) ->
+        ?assertEqual(true,erm_work_verify:exit_result(Step,0))
+    end,[structural,<<"compile">>,<<"eunit">>]),
+    ?assertEqual({failed,<<"Structural diff check exited with status 2.">>},
+                 erm_work_verify:exit_result(structural,2)),
+    ?assertEqual({failed,<<"Sandboxed compile command exited with status 1.">>},
+                 erm_work_verify:exit_result(<<"compile">>,1)),
+    ?assertEqual({failed,<<"Sandboxed EUnit command exited with status 124.">>},
+                 erm_work_verify:exit_result(<<"eunit">>,124)).
+
 module_selector_test() ->
     Names = <<"one_tests,two_tests">>,
     ?assertEqual([<<"one_tests">>, <<"two_tests">>], erm_work_verify:module_names(Names)),

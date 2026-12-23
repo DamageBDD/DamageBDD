@@ -107,8 +107,14 @@ handle(#{<<"id">>:=<<"wrong-turn">>,<<"error">>:=_},S) ->
 handle(#{<<"id">>:=<<"files">>,<<"result">>:=#{<<"success">>:=true,
          <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=List}]}},S) ->
     #{<<"paths">>:=[<<"apps/erm/example">>]} = json:decode(List),
-    ask(<<"excluded">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>},S);
+    ask(<<"excluded">>,<<"erm_read_file">>,#{path=><<"apps/erm/.env">>,find=><<"before">>},S);
 handle(#{<<"id">>:=<<"excluded">>,<<"result">>:=#{<<"success">>:=false}},S) ->
+    ask(<<"search">>,<<"erm_read_file">>,#{path=><<"apps/erm/example">>,find=><<"e">>},S);
+handle(#{<<"id">>:=<<"search">>,<<"result">>:=#{<<"success">>:=true,
+         <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=Hits}]}},S) ->
+    #{<<"matches">>:=[#{<<"offset">>:=1,<<"preview">>:=<<"efore\n">>},
+                      #{<<"offset">>:=5,<<"preview">>:=<<"e\n">>}],
+      <<"next_offset">>:=null} = json:decode(Hits),
     ask(<<"source">>,<<"erm_read_file">>,#{path=><<"apps/erm/example">>},S);
 handle(#{<<"id">>:=<<"source">>,<<"result">>:=#{<<"success">>:=true,
          <<"contentItems">>:=[#{<<"type">>:=<<"inputText">>,<<"text">>:=Body}]}},S) ->

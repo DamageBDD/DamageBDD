@@ -65,8 +65,12 @@ the Codex credentials file.
    node processes the queue even after you close Workbench.
 6. After verification, choose **Revise** to deliberately replace a Codex
    candidate, or **Revise with failure** to include the latest short failure
-   summary. Full build logs are never attached automatically. A changed
-   candidate needs fresh verification. The earlier evidence stays in history.
+   summary. For nonzero exits the summary identifies the candidate or merged
+   preview, the failed command and its exit status. The EUnit command can
+   stop during compilation, before any tests run. Check the private log in
+   Workbench history for details. Full build logs are never attached
+   automatically. A changed candidate needs fresh verification. The earlier
+   evidence stays in history.
 
 Opening a conversation reads local history. A new message resumes its saved
 thread. Re-exporting starts a separate conversation and invalidates the old
@@ -91,6 +95,12 @@ The probe sends no source text and does not change permissions.
 - `erm_read_file` reads an exact listed path as UTF-8 text up to 4 MiB per
   file. Both tools accept the previous page's `next_offset` as `offset`.
   A null offset ends the result.
+- In new threads, pass `find` to `erm_read_file` for a case-sensitive literal
+  search within one file. Use 1 to 1024 UTF-8 bytes. Each page returns up
+  to 32 non-overlapping matches with byte offsets and short previews.
+  Keep `find` when paging through matches. Omit it and pass a match's
+  `offset` to read the source starting there. Resumed threads keep the
+  tool definitions registered when they were created.
 
 Both tools read pinned Git objects from the filtered export, including the
 prior Codex candidate when revising it. Edits made during the current turn
@@ -165,7 +175,9 @@ automatic push, installation, deployment or learning run occurs.
 ## Boundaries and recovery
 
 - Only regular files listed by the pinned export are materialized. ERM
-  reconstructs them from Git objects. There is no managed working tree,
+  reconstructs them from Git objects. Project-local `.codex` entries are
+  omitted from the Codex workspace, file list and searches. They remain
+  in the base tree when ERM builds a candidate. There is no managed working tree,
   `.git` directory or repository credential in the agent workspace by design.
 - Local execution uses a restricted Codex profile. The export is the only
   writable workspace. Minimal platform reads are allowed. Tool networking,
