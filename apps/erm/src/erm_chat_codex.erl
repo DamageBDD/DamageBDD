@@ -479,7 +479,7 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
         _ when Report -> <<"Review and edit the excerpt before sending.">>;
         {_, true, _} when Enter -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
         {_, true, _} -> <<"Click Send to Codex to start a new turn.">>;
-        {_, _, true} when Recovering -> <<"Restart the verifier and retry this candidate in Workbench.">>;
+        {_, _, true} when Recovering -> maps:get(recovery, S);
         {_, _, true} -> <<"Revision queues a replacement candidate for verification.">>;
         _ when State =:= <<"verification_queued">> -> <<"Queued for verification. Check the worker in Workbench.">>;
         _ when State =:= <<"auto_verifying">> -> <<"Checking this candidate before the next edit.">>;

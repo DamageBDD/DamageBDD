@@ -231,6 +231,19 @@ automatic push, installation, deployment or learning run occurs.
 
 ## Boundaries and recovery
 
+When **Merge blocked** appears during preview, check **History**. For
+overlapping edits, close the idle chat and choose **Resolve conflicts**
+on the same work item. For
+`attribute_context_changed`, compare the Erlang declarations and the
+combined draft even if there are no conflict markers. Choose **Mark
+reviewed** for each file and **Verify resolution** to test the combined
+preview. This keeps the candidate and conversation.
+
+While a `Cannot merge` error is in review, ERM Chat hides **Revise with
+failure**. The CLI returns guidance for `--revise --diagnostics` and for
+`--revise` without a message. Neither starts a turn. You can still write
+an explicit revision or edit and send a report.
+
 If Workbench reports **Workbench verifier changed during startup**, the running
 verifier and the installed module disagree. The build stopped before
 compilation. ERM Chat shows recovery instructions even when reopened
