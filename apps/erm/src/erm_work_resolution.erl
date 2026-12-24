@@ -1,7 +1,7 @@
 %% An explicit, local review of one immutable merge. Never rebase the work
 %% branch, migrate the Codex journal or install a repository merge driver.
 -module(erm_work_resolution).
--export([plan/2, submit/5, with_preview/3, discard/2]).
+-export([plan/2, preview/4, submit/5, with_preview/3, discard/2]).
 -import(erm_work_os,[require/2,digest/1]).
 -import(erm_work_git,[git/2,oid/2]).
 
@@ -14,8 +14,8 @@ identity(I) ->
 
 %% Do not hold a lock while a person edits. A second selection check in
 %% erm_work and this digest protect against changes while the editor is open.
-pin(I,Chat,Git) ->
-    Stamp = digest([identity(I),Chat,Git]),
+pin(I,Chat,Git,Automatic) ->
+    Stamp = digest([identity(I),Chat,Git,term_to_binary(lists:sort(maps:keys(Automatic)))]),
     <<Stamp/binary,Git/binary>>.
 
 check_item(S=#{repo:=Repo,main:=Main},I) ->
@@ -34,8 +34,45 @@ plan(S=#{repo:=Repo,main:=Main},I) ->
     erm_codex_store:with_idle(binding(S,I),fun(Chat) ->
         #{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope} = I,
         {Git,Rows} = erm_work_git:conflict_plan(Repo,Base,Main,Candidate,Scope),
-        #{<<"pin">>=>pin(I,Chat,Git),<<"conflicts">>=>previous(Repo,I,Git,Rows)}
+        {Automatic,Pending} = split(I,Git,Rows),
+        #{<<"pin">>=>pin(I,Chat,Git,Automatic),<<"automatic">>=>Automatic,
+          <<"conflicts">>=>previous(Repo,I,Git,Pending)}
     end).
+
+%% Keep a saved human draft editable, including after a failed EUnit run.
+%% A failed automatic preview has no local choices to recover.
+split(I,Git,Rows) ->
+    case maps:get(<<"resolution">>,I,null) of
+        #{<<"automatic">>:=true} -> split_fresh(Rows);
+        #{<<"plan">>:=Git,<<"automatic_paths">>:=Paths} ->
+            %% On a mixed retry keep the original human decisions editable.
+            %% An automatic path must still pass today's clean checks.
+            split_fresh([Row#{<<"clean">>=>maps:get(<<"clean">>,Row,false)
+                andalso lists:member(maps:get(<<"path">>,Row),Paths)} || Row <- Rows]);
+        R when is_map(R) ->
+            require(Rows =/= [], "Discard the saved resolution before checking a new clean preview."),
+            {#{},Rows};
+        _ -> split_fresh(Rows)
+    end.
+
+split_fresh(Rows) ->
+    {Ready,Pending} = lists:partition(fun(Row) -> maps:get(<<"clean">>,Row,false) end, Rows),
+    {maps:from_list([{P,T} || #{<<"path">>:=P,<<"proposed">>:=T} <- Ready]),Pending}.
+
+%% The worker already owns the attempt. Use its immutable inputs and
+%% verifier slot, without dispatching a second job or editing any branch.
+preview(Repo,Main,#{<<"id">>:=Id,<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope}=I,Profile) ->
+    Message = <<"ECAI verification preview for ",Id/binary>>,
+    case Profile =:= <<"eunit">> andalso is_binary(maps:get(<<"token">>,I,null))
+         andalso maps:get(<<"resolution">>,I,null) =:= null of
+        true ->
+            {Target,Git,Edits} = erm_work_git:verification_preview(Repo,Base,Main,Candidate,Scope,Message),
+            case map_size(Edits) of
+                0 -> {Target,null};
+                _ -> {Target,(receipt(Repo,I,Main,Target,Git,Edits))#{<<"automatic">>=>true}}
+            end;
+        false -> {erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,Message),null}
+    end.
 
 %% Let the user correct a failed attempt or inspect an approved result after
 %% reopening Workbench. Even a saved result must be reviewed again on edit.
@@ -56,22 +93,36 @@ submit(S=#{repo:=Repo,main:=Main},I,Pin,Edits,Verify) ->
     erm_codex_store:with_idle(binding(S,I),fun(Chat) ->
         require(is_binary(Pin) andalso byte_size(Pin) =:= 128,"Invalid conflict review."),
         <<_:64/binary,Git/binary>> = Pin,
-        require(pin(I,Chat,Git) =:= Pin,
-                "The work item or Codex history changed. Reopen conflict review."),
         #{<<"id">>:=Id,<<"title">>:=Title,<<"base">>:=Base,<<"candidate">>:=Candidate,
-          <<"scope">>:=Scope,<<"state">>:=State} = I,
+          <<"scope">>:=Scope} = I,
         Message = <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>,
-        Target = erm_work_git:resolve_conflicts(Repo,Base,Main,Candidate,Scope,Git,Edits,Message),
+        Validate = fun(Rows) ->
+            {Ready,Pending} = split(I,Git,Rows),
+            require(pin(I,Chat,Git,Ready) =:= Pin,
+                    "The work item or Codex history changed. Reopen conflict review."),
+            require(is_map(Edits) andalso maps:with(maps:keys(Ready),Edits) =:= Ready,
+                    "Clean proposals changed. Reopen conflict review."),
+            case Pending of
+                [] -> #{<<"automatic">>=>true};
+                _ when map_size(Ready) > 0 -> #{<<"automatic_paths">>=>lists:sort(maps:keys(Ready))};
+                _ -> #{}
+            end
+        end,
+        {Target,Source} = erm_work_git:resolve_conflicts(Repo,Base,Main,Candidate,Scope,Git,Edits,Message,Validate),
         erm_work_os:checkpoint(),
-        Tree = git(Repo,["rev-parse",<<Target/binary,"^{tree}">>]),
-        Receipt = #{<<"plan">>=>Git,<<"input">>=>identity(I),<<"main">>=>Main,
-                    <<"candidate">>=>Candidate,<<"commit">>=>Target,<<"tree">>=>Tree,
-                    <<"edits">>=>digest(term_to_binary(Edits,[deterministic])),
-                    <<"paths">>=>lists:sort(maps:keys(Edits)),<<"verified">>=>false,
-                    <<"queued">>=>State =:= <<"queued">>},
+        R = receipt(Repo,I,Main,Target,Git,Edits),
+        Receipt = maps:merge(R,Source),
         erm_work_store:ref(S,I,<<"preview">>,Target),
         Verify(Target,Receipt)
     end).
+
+receipt(Repo,#{<<"candidate">>:=Candidate,<<"state">>:=State}=I,Main,Target,Git,Edits) ->
+    Tree = git(Repo,["rev-parse",<<Target/binary,"^{tree}">>]),
+    #{<<"plan">>=>Git,<<"input">>=>identity(I),<<"main">>=>Main,
+      <<"candidate">>=>Candidate,<<"commit">>=>Target,<<"tree">>=>Tree,
+      <<"edits">>=>digest(term_to_binary(Edits,[deterministic])),
+      <<"paths">>=>lists:sort(maps:keys(Edits)),<<"verified">>=>false,
+      <<"queued">>=>State =:= <<"queued">>}.
 
 %% Reuse only the exact reviewed two-parent commit. The ordinary integration
 %% path still runs EUnit a second time and rechecks the heads before advancing.

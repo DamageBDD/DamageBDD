@@ -3,7 +3,7 @@
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
          checked/3, private_dir/2, safe_path/2, scope_paths/1, merge_status/2,
-         conflict_plan/5, resolve_conflicts/8, check_resolution/1, first_marker/1,
+         conflict_plan/5, verification_preview/6, resolve_conflicts/8, resolve_conflicts/9, check_resolution/1, first_marker/1,
          archive/3, validate_delta/4, validate_delta/5, prepare/5, merge_candidate/5, release_tag/2]).
 
 -import(erm_work_os, [require/2, realpath/1]).
@@ -402,37 +402,61 @@ conflict_plan(Repo, Base, Main, Candidate, Scope) ->
     review_index(Repo, Base, Main, Candidate, Scope,
         fun(Pin, Rows, _, _, _) -> {Pin, Rows} end).
 
+%% EUnit can test a complete, clean proposal. Integration still uses
+%% merge_candidate/5 or the exact verified preview pinned by a receipt.
+verification_preview(Repo, Base, Main, Candidate, Scope, Message) ->
+    review_index(Repo, Base, Main, Candidate, Scope, fun(Pin, Rows, Dir, Index, Paths) ->
+        Edits = maps:from_list([clean_proposal(Row) || Row <- Rows]),
+        Commit = commit_review(Repo, Main, Candidate, Scope, Message, Rows, Edits, Dir, Index, Paths),
+        {Commit, Pin, Edits}
+    end).
+
+clean_proposal(#{<<"clean">> := true, <<"path">> := Path, <<"proposed">> := Text}) ->
+    {Path, Text};
+clean_proposal(#{<<"kind">> := <<"modify_delete">>, <<"path">> := Path}) ->
+    throw({work_error, <<"Cannot merge addition, deletion, rename or mode conflict on ",Path/binary>>});
+clean_proposal(#{<<"reason">> := Why}) -> throw({work_error, Why}).
+
 resolve_conflicts(Repo, Base, Main, Candidate, Scope, Pin, Edits, Message) ->
+    {Commit,ok} = resolve_conflicts(Repo, Base, Main, Candidate, Scope, Pin, Edits, Message, fun(_) -> ok end),
+    Commit.
+
+resolve_conflicts(Repo, Base, Main, Candidate, Scope, Pin, Edits, Message, Validate) ->
     review_index(Repo, Base, Main, Candidate, Scope, fun(Current, Rows, Dir, Index, Paths) ->
         require(Current =:= Pin, "Merge inputs changed. Reopen conflict review."),
-        Expected = [P || #{<<"path">> := P} <- Rows],
-        require(is_map(Edits) andalso lists:sort(maps:keys(Edits)) =:= Expected,
-                "Review every conflict and only edit files from this plan."),
-        lists:foldl(fun(Path, Total) ->
-            Data = maps:get(Path, Edits),
-            check_resolution(Data),
-            review_size(Total + byte_size(Data))
-        end, 0, Expected),
-        lists:foreach(fun(#{<<"path">> := Path, <<"mode">> := Mode} = Row) ->
-            erm_work_os:checkpoint(),
-            Data = maps:get(Path, Edits),
-            Hash = case Row of
-                #{<<"kind">> := <<"modify_delete">>, <<"main">> := MainText, <<"main_blob">> := Blob} ->
-                    %% Both the blob and mode come from the rebuilt index.
-                    require(Data =:= MainText, ["Expected the exact main version of ",Path]),
-                    Blob;
-                _ ->
-                    File = filename:join(Dir, erm_work_os:key()),
-                    ok = file:write_file(File, Data, [exclusive]),
-                    git(Repo, ["hash-object","-w","--no-filters","--",File])
-            end,
-            stage_blob(Repo, Index, Path, Mode, Hash)
-        end, Rows),
-        Commit = merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths),
-        require(oid(Repo, <<"refs/heads/main">>) =:= Main,
-                "Main advanced. Reopen conflict review."),
-        Commit
+        Result = Validate(Rows),
+        Commit = commit_review(Repo, Main, Candidate, Scope, Message, Rows, Edits, Dir, Index, Paths),
+        {Commit,Result}
     end).
+
+commit_review(Repo, Main, Candidate, Scope, Message, Rows, Edits, Dir, Index, Paths) ->
+    Expected = [P || #{<<"path">> := P} <- Rows],
+    require(is_map(Edits) andalso lists:sort(maps:keys(Edits)) =:= Expected,
+            "Review every conflict and only edit files from this plan."),
+    lists:foldl(fun(Path, Total) ->
+        Data = maps:get(Path, Edits),
+        check_resolution(Data),
+        review_size(Total + byte_size(Data))
+    end, 0, Expected),
+    lists:foreach(fun(#{<<"path">> := Path, <<"mode">> := Mode} = Row) ->
+        erm_work_os:checkpoint(),
+        Data = maps:get(Path, Edits),
+        Hash = case Row of
+            #{<<"kind">> := <<"modify_delete">>, <<"main">> := MainText, <<"main_blob">> := Blob} ->
+                %% Both the blob and mode come from the rebuilt index.
+                require(Data =:= MainText, ["Expected the exact main version of ",Path]),
+                Blob;
+            _ ->
+                File = filename:join(Dir, erm_work_os:key()),
+                ok = file:write_file(File, Data, [exclusive]),
+                git(Repo, ["hash-object","-w","--no-filters","--",File])
+        end,
+        stage_blob(Repo, Index, Path, Mode, Hash)
+    end, Rows),
+    Commit = merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths),
+    require(oid(Repo, <<"refs/heads/main">>) =:= Main,
+            "Main advanced. Reopen conflict review."),
+    Commit.
 
 merge_index(Repo, Main, Candidate, Scope, Expected, Fun) ->
     require(oid(Repo, Main) =:= Main andalso Main =/= <<>> andalso
@@ -486,7 +510,6 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
                     {[Entry|Acc], [{Path,manual,Digest}|Proof], review_size(Total + Size)}
             end
         end, {[],[],0}, Groups),
-        require(Rows =/= [], "No manual conflicts found. Run normal verification."),
         check_deletions(Repo, Base, Candidate, Rows, Paths),
         require(oid(Repo, <<"refs/heads/main">>) =:= Main,
                 "Main advanced. Reopen conflict review."),
@@ -565,14 +588,18 @@ suggestion(Repo, Dir, Path,
             ok = file:write_file(filename:join(Tmp, Name), Data, [exclusive]),
             Data
         end || {Name,Oid} <- [{"base",B},{"main",M},{"candidate",C}]],
-        %% This only suggests text. Even a clean textual merge requires
-        %% explicit review when the semantic merger declined the file.
+        %% Only a successful three-way merge of the original blobs can
+        %% supply an automatic draft. Never infer this from editor text.
         {Code, Proposed} = run(Tmp, ["merge-file","--diff3","-p","--","main","base","candidate"]),
         require(Code =:= 0 orelse (Code > 0 andalso Code =< 127 andalso
                 binary:match(Proposed, <<"<<<<<<< main">>) =/= nomatch),
                 ["Cannot prepare three-way text for ",Path]),
         review_text(Proposed),
-        {#{<<"path">>=>Path, <<"reason">>=>Why, <<"mode">>=>Mode,
+        Clean = Code =:= 0 andalso Proposed =/= <<>> andalso
+            (Why =:= <<"Cannot merge concurrent non-Erlang changes to ",Path/binary>> orelse
+             Why =:= <<"Cannot merge ",Path/binary,". ECAI review required. attribute_context_changed">>) andalso
+            lists:all(fun(T) -> first_marker(T) =:= nomatch end, [Base,Main,Candidate,Proposed]),
+        {#{<<"clean">>=>Clean, <<"path">>=>Path, <<"reason">>=>Why, <<"mode">>=>Mode,
            <<"base">>=>Base, <<"main">>=>Main, <<"candidate">>=>Candidate, <<"proposed">>=>Proposed},
          byte_size(Base) + byte_size(Main) + byte_size(Candidate) + byte_size(Proposed)}
     end);

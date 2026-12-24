@@ -2,8 +2,35 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -ifdef(ERM_WORKBENCH_UI_ISOLATED).
+-export([conflict_checks/0]).
+
 workbench_test_() -> {timeout, 90, fun workbench/0}.
-workbench() ->
+conflict_checks() ->
+    with_window(fun(Pid, Repo, _Downloads, _Window, Widgets) ->
+        W = widget_lookup(Pid, Widgets),
+        ok = gtkgs:config(W(wb_repo), {text, Repo}),
+        press(Pid, W, wb_trust),
+        wait(fun() -> case sys:get_state(Pid) of
+            #{target := Repo, job := idle} -> true;
+            _ -> false
+        end end),
+        conflict_suite(Pid, Repo, Widgets),
+        %% Finish any pending refresh before removing the temporary checkout.
+        press(Pid, W, wb_forget),
+        wait(fun() -> case sys:get_state(Pid) of
+            #{target := undefined, job := idle, poll := idle} -> true;
+            _ -> false
+        end end)
+    end).
+
+conflict_suite(Pid, Repo, Widgets) ->
+    with_verifier(fun() ->
+        queued_preview(Repo),
+        clean_previews(Pid, Repo, Widgets),
+        resolve_conflicts(Pid, Repo, Widgets)
+    end).
+
+with_window(Fun) ->
     Repo = unicode:characters_to_binary(os:getenv("WB_TEST_DIR")),
     Downloads = filename:join(os:getenv("HOME"), "Downloads"),
     ok = file:make_dir(Downloads),
@@ -19,6 +46,15 @@ workbench() ->
         ok = erm_workbench:show(),
         Window = maps:get(window, sys:get_state(Pid)),
         Widgets = collect(Window, #{}),
+        wait(fun() -> maps:get(job, sys:get_state(Pid)) =:= idle end),
+        default_workflow(Pid, Widgets),
+        Fun(Pid, Repo, Downloads, Window, Widgets)
+    after
+        erm_workbench:close(), gen_server:stop(Sup)
+    end.
+
+workbench() ->
+    with_window(fun(Pid, Repo, Downloads, Window, Widgets) ->
         W = widget_lookup(Pid, Widgets),
         Read = reader(W),
         Set = fun(K, T) -> ok = gtkgs:config(W(K), {text, T}) end,
@@ -30,8 +66,6 @@ workbench() ->
                     andalso maps:get(job, sys:get_state(Pid)) =:= idle
             end)
         end,
-        wait(fun() -> maps:get(job, sys:get_state(Pid)) =:= idle end),
-        default_workflow(Pid, Widgets),
         ?assertEqual(<<>>, Read(wb_repo, text)),
         ?assertEqual(false, Read(wb_copy, enable)),
         %% Static controls are visible even when disabled. Contextual
@@ -165,7 +199,7 @@ workbench() ->
                      after gen_server:stop(WorkSup) end,
         with_verifier(fun() -> merge(Pid2, Repo, Id, Base, Second) end),
         codex(Pid2, Repo, Second),
-        with_verifier(fun() -> resolve_conflicts(Pid2, Repo, Second) end),
+        conflict_suite(Pid2, Repo, Second),
         ok = gtkgs:inject(maps:get(wb_forget, Second), clicked, #{}),
         wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> andalso
                       maps:get(job, sys:get_state(Pid2)) =:= idle end),
@@ -173,9 +207,7 @@ workbench() ->
         ?assertEqual([], gtkgs:read(maps:get(wb_rows, Second), children)),
         ?assertEqual([], gtkgs:read(maps:get(wb_action_host, Second), children)),
         ?assertEqual({ok, <<"changes">>}, file:read_file(Draft))
-    after
-        erm_workbench:close(), gen_server:stop(Sup)
-    end.
+    end).
 
 default_workflow(Pid, Widgets) ->
     W = widget_lookup(Pid, Widgets),
@@ -546,7 +578,8 @@ with_verifier(Fun) ->
     {erm_work_verify, Original, Path} = code:get_object_code(erm_work_verify),
     File = filename:join(os:getenv("HOME"), "erm_work_verify.erl"),
     ok = file:write_file(File, <<
-        "-module(erm_work_verify).\n-export([run/4,run_candidate/5,run_clean/4]).\n"
+        "-module(erm_work_verify).\n-export([run/4,run_candidate/5,run_candidate_result/5,run_clean/4]).\n"
+        "run_candidate_result(R,C,P,L,S) -> run_candidate(R,C,P,L,S).\n"
         "run_clean(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,clean).\n"
         "run(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,reuse).\n"
         "run_candidate(Repo,Commit,Profile,Log,<<\"apps/erm\">>) -> run(Repo,Commit,Profile,Log).\n"
@@ -1134,6 +1167,109 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
     ?assertEqual(Sent, codex_requests()),
     ok = erm_chat:stop(Pid).
 
+%% A declaration on main and a disjoint function edit used to stop at
+%% attribute_context_changed. The queued worker must run without a UI click.
+queued_preview(Repo) ->
+    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,
+    Run = fun(Args) -> {ok, Result} = erm_work:request(["--repo", Repo | Args]), Result end,
+    Path = <<"apps/erm/preview.erl">>,
+    Source = <<"-module(preview).\n-define(VERSION, 1).\n-export([value/0]).\n\nvalue() -> old.\n">>,
+    File = filename:join(Repo, Path),
+    ok = file:write_file(File, Source),
+    Git(["add", "--", Path]),
+    Git(["commit", "-qm", "declaration fixture"]),
+    #{<<"id">> := Id} = Run(["session", "clean worker preview", "--scope", "apps/erm"]),
+    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),
+    Change = fun(B) -> binary:replace(B, <<"old">>, <<"new">>) end,
+    ok = file:write_file(filename:join(Workspace, Path), Change(Source)),
+    #{<<"status">> := <<"verification_queued">>} = erm_work_codex:submit(Context),
+    Updated = binary:replace(Source, <<"VERSION, 1">>, <<"VERSION, 2">>),
+    ok = file:write_file(File, Updated),
+    Git(["commit", "-qam", "change declaration"]),
+    Main = Git(["rev-parse", "HEAD"]),
+    _ = erm_work_pool:configure(Repo, 1, 4, undefined, <<"merge_first">>),
+    #{<<"results">> := [#{<<"id">> := Id, <<"state">> := <<"verified">>,
+                           <<"preview">> := Preview, <<"preview_log">> := Log}]} =
+        erm_work_auto:once(Repo, <<"eunit">>),
+    ?assertEqual({ok, Preview}, file:read_file(Log)),
+    ?assertEqual(Change(Updated), erm_work_git:raw(Repo, ["cat-file","blob",<<Preview/binary,":",Path/binary>>])),
+    ?assertMatch(#{<<"resolution">> := #{<<"automatic">> := true, <<"verified">> := true,
+                                      <<"commit">> := Preview}}, Run(["hint", Id])),
+    ?assertEqual(Main, Git(["rev-parse", "HEAD"])).
+
+%% Check both a disjoint change and a clean three-way text proposal.
+%% One click must test the combined commit without changing either branch.
+clean_previews(WB, Repo, Widgets) ->
+    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,
+    Run = fun(Args) -> {ok, Result} = erm_work:request(["--repo", Repo | Args]), Result end,
+    W = widget_lookup(WB, Widgets),
+    Read = reader(W),
+    Script = <<"apps/erm/clean.escript">>,
+    Original = <<"% base\nmain(_) ->\n    old.\n">>,
+    ok = file:write_file(filename:join(Repo, Script), Original),
+    Git(["add", "--", Script]),
+    Git(["commit", "-qm", "clean preview fixture"]),
+    lists:foreach(fun({Query, Path, MainText, Prefix}) ->
+        #{<<"id">> := Id, <<"base">> := Base, <<"path">> := Worktree} =
+            Run(["session", Query, "--scope", "apps/erm"]),
+        Patch = filename:join(os:getenv("HOME"), "preview.patch"),
+        ok = file:write_file(Patch, ["diff --git a/", Script, " b/", Script,
+            "\n--- a/", Script, "\n+++ b/", Script,
+            "\n@@ -1,3 +1,3 @@\n % base\n main(_) ->\n-    old.\n+    ", Query, ".\n"]),
+        Run(["import", Patch, "--to", Id]),
+        #{<<"state">> := <<"review">>, <<"candidate">> := Candidate} = Run(["prepare", Id]),
+        ok = file:write_file(filename:join(Repo, Path), MainText),
+        Git(["add", "--", Path]),
+        Git(["commit", "-qm", "advance main"]),
+        Main = Git(["rev-parse", "HEAD"]),
+        ok = gtkgs:config(W(wb_query), {text, Query}),
+        press(WB, W, wb_find),
+        wait(fun() -> case sys:get_state(WB) of
+            #{job := idle, selected := Id, item := #{<<"main_head">> := Main}} -> true;
+            _ -> false
+        end end),
+        ?assert(Read(wb_conflicts, show) andalso Read(wb_conflicts, enable)),
+        %% A verifier failure on a clean plan has no human draft to discard.
+        %% Rechecking the item must work without an automatic retry loop.
+        case Path =:= Script of
+            true -> ok;
+            false ->
+                true = register(wb_slow_verifier, self()),
+                try
+                    press(WB, W, wb_conflicts),
+                    receive {verifying, _, reuse} -> ok after 5000 -> error(clean_verifier_not_started) end,
+                    {Verifier, _, _} = maps:get(job, sys:get_state(WB)),
+                    Verifier ! wb_verifier_fail,
+                    wait(fun() -> case sys:get_state(WB) of
+                        #{job := idle, conflict := none, item := #{<<"state">> := <<"review">>,
+                          <<"resolution">> := #{<<"automatic">> := true, <<"verified">> := false}}} -> true;
+                        _ -> false
+                    end end)
+                after unregister(wb_slow_verifier) end
+        end,
+        press(WB, W, wb_conflicts),
+        wait(fun() -> case sys:get_state(WB) of
+            #{job := idle, selected := Id, item := #{<<"state">> := <<"verified">>}} -> true;
+            _ -> false
+        end end),
+        ?assertNot(Read(wb_conflict_panel, show)),
+        ?assertNot(Read(wb_confirm, show)),
+        ?assertNot(Read(wb_conflicts, show)),
+        ?assertNot(Read(wb_accept, show)),
+        ?assertEqual(case Path =:= Script of true -> 1; false -> 2 end,
+                     length([ok || #{<<"action">> := <<"verification">>} <-
+                                       maps:get(<<"events">>, Run(["history", Id]))])),
+        #{<<"profile">> := <<"eunit">>, <<"eunit_scope">> := <<"apps/erm">>,
+          <<"preview">> := Preview, <<"preview_log">> := Log} = Run(["hint", Id]),
+        ?assertEqual({ok, Preview}, file:read_file(Log)),
+        ?assertEqual(<<Main/binary," ",Candidate/binary>>, Git(["show","-s","--format=%P",Preview])),
+        ?assertEqual(<<Prefix/binary,"\nmain(_) ->\n    ",Query/binary,".">>,
+                     Git(["show", <<Preview/binary,":",Script/binary>>])),
+        ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
+        ?assertEqual(Base, erm_work_git:oid(Worktree, <<"HEAD">>))
+    end, [{<<"disjointcheck">>, <<"apps/erm/unrelated.md">>, <<"new\n">>, <<"% base">>},
+          {<<"textcheck">>, Script, binary:replace(Original, <<"base">>, <<"main">>), <<"% main">>}]).
+
 %% Resolve real overlapping edits in a Codex work item. All conflicts must
 %% be reviewed, including an executable which the semantic merger rejects.
 resolve_conflicts(WB, Repo, Widgets) ->
@@ -1154,8 +1290,10 @@ resolve_conflicts(WB, Repo, Widgets) ->
     Write(Repo, Doc, <<"original\n">>),
     Write(Repo, Script, <<"main(_) -> original.\n">>),
     Write(Repo, More, Original),
+    Clean = <<"apps/erm/test/clean.escript">>,
+    Write(Repo, Clean, <<"% base\nmain(_) ->\n    old.\n">>),
     ok = file:change_mode(filename:join(Repo, Script), 8#755),
-    Git(["add", "--", Doc, Script, More]),
+    Git(["add", "--", Doc, Script, More, Clean]),
     Git(["commit", "-qm", "conflict fixture"]),
     Query = <<"overlaptest">>,
     #{<<"id">> := Id, <<"token">> := Token, <<"base">> := Base, <<"path">> := Worktree} =
@@ -1170,10 +1308,12 @@ resolve_conflicts(WB, Repo, Widgets) ->
     Write(Workspace, Doc, <<"proposed\n">>),
     Write(Workspace, Script, <<"main(_) -> proposed.\n">>),
     Write(Workspace, More, Proposed(Original)),
+    Write(Workspace, Clean, <<"% base\nmain(_) ->\n    new.\n">>),
     #{<<"status">> := <<"verification_queued">>} = erm_work_codex:submit(Context),
     Write(Repo, Doc, <<"current\n">>),
     Write(Repo, Script, <<"main(_) -> current.\n">>),
     Write(Repo, More, OnMain(Original)),
+    Write(Repo, Clean, <<"% main\nmain(_) ->\n    old.\n">>),
     Git(["commit", "-qam", "concurrent edits"]),
     Main = Git(["rev-parse", "HEAD"]),
     _ = erm_work_pool:configure(Repo, 1, 4, undefined, <<"merge_first">>),
@@ -1433,6 +1573,12 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ?assert(Read(wb_conflict_panel, show)),
     ?assert(Read(wb_conflict_panel, enable)),
     ?assertEqual(DraftDoc, Read(wb_resolution, text)),
+    %% A failed mixed preview keeps its clean fourth file out of review.
+    #{item := RetryItem} = sys:get_state(WB),
+    {ok, #{<<"conflicts">> := RetryRows, <<"automatic">> := #{Clean := AutoText}}} =
+        erm_work:perform(Repo, <<"conflicts">>, RetryItem),
+    ?assertEqual(3, length(RetryRows)),
+    ?assertEqual(<<"% main\nmain(_) ->\n    new.\n">>, AutoText),
     Click(wb_conflict_mark),
     wait(fun() -> not Read(wb_conflict_verify, enable) end),
     Click(wb_edit_resolution),
@@ -1469,6 +1615,7 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ?assertEqual({ok, FinalDoc}, file:read_file(filename:join(Repo, Doc))),
     ?assertEqual({ok, FinalScript}, file:read_file(filename:join(Repo, Script))),
     ?assertEqual({ok, Combined}, file:read_file(filename:join(Repo, More))),
+    ?assertEqual({ok, AutoText}, file:read_file(filename:join(Repo, Clean))),
     ?assertMatch(<<"100755 blob ",_/binary>>, Git(["ls-tree","HEAD","--",Script])),
     #{<<"events">> := Events} = Run(["history", Id]),
     ?assertEqual([{ok, Failed}, {ok, Preview}, {ok, Merged}],

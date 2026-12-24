@@ -740,7 +740,7 @@ actions() -> [
     {wb_prepare, <<"prepare">>, "Prepare patch", "Build a candidate without touching your checkout"},
     {wb_review, <<"review">>, "Review diff", "Read the exact candidate changes against their base"},
     {wb_preview, <<"preview">>, "Merged preview", "Inspect the worker's combined changes against current main"},
-    {wb_conflicts, <<"conflicts">>, "Resolve conflicts", "Review every conflicting file against base, main and the candidate. Keep the current chat."},
+    {wb_conflicts, <<"conflicts">>, "Resolve conflicts", "Check overlaps. Clean results resume scoped EUnit. Only unresolved files open in the editor."},
     {wb_discard_resolution, <<"discard_resolution">>, "Discard resolution", "Clear this approval and verification while keeping the candidate and chat"},
     {wb_chat_history, <<"chat_history">>, "Codex history", "Read saved messages locally without starting a turn"},
     {wb_log, <<"log">>, "View log", "Read the latest verification log locally"},
@@ -1011,6 +1011,7 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit using the configured verification strategy…";
         <<"conflicts">> -> "Checking all overlapping files against the selected main and candidate…";
+        clean_preview -> "No unresolved files. Running scoped EUnit on the combined preview…";
         <<"resolution">> -> "Verifying the reviewed merge with EUnit…";
         <<"chat_history">> -> "Reading the local Codex history…";
         <<"merge">> -> "Merge running in background. Browse items or draft your next request.";
@@ -1155,8 +1156,25 @@ render(Kind, #{<<"items">> := Items} = Data, S) when is_list(Items) ->
     S1;
 render(_, _, S) -> message("Unexpected response. Check erm work status."), S.
 
-action_result(<<"conflicts">>, {conflicts, Plan}, S) ->
-    open_conflicts(Plan, close_view(S));
+%% Only a fresh plan from the checked backend can start this transition.
+%% Polls, editor redraws and changes to a draft never schedule verification.
+action_result(<<"conflicts">>, {conflicts, #{<<"pin">> := Pin, <<"conflicts">> := [],
+                                            <<"automatic">> := Edits}},
+              #{target := Repo, item := Item, conflict := none} = S) ->
+    perform(clean_preview, Repo,
+            fun() -> erm_work:resolve_conflicts(Repo, Item, Pin, Edits) end, close_view(S));
+action_result(<<"conflicts">>, {conflicts, #{<<"conflicts">> := [_|_]} = Plan}, S) ->
+    %% A confirmed discard can leave the shared GTK panel disabled.
+    %% Reset controls and navigate only the files needing a decision.
+    #{conflict := #{drafts := Manual} = C} = Next = buttons(open_conflicts(Plan, close_view(S))),
+    case maps:get(<<"automatic">>, Plan, #{}) of
+        Ready when map_size(Ready) > 0 ->
+            message("Clean files are included in the preview. Review only the remaining decisions."),
+            Next#{conflict := C#{drafts := maps:merge(Ready, Manual)}};
+        _ -> Next
+    end;
+action_result(<<"conflicts">>, {conflicts, _}, S) ->
+    message("Missing merge inputs. Refresh the work item before checking again."), S;
 action_result(<<"resolution">>, {refresh, {error, Why}, Data}, S) ->
     message(Why),
     retain_conflicts(Data, S);
@@ -1215,6 +1233,7 @@ action_result(Action, {refresh, Result, Data}, S) ->
     end,
     Updated.
 
+success(clean_preview) -> "Clean preview passed scoped EUnit. Review the candidate and merged preview before advancing.";
 success(verified_resolution) -> "Resolved preview passed EUnit. Open Review diff and Merged preview before advancing the item.";
 success(<<"discard_resolution">>) -> "Resolution discarded. Candidate and chat preserved.";
 success(<<"scope">>) -> "Scope expanded. Reopen Codex chat to resume the same history; verify again before accepting.";

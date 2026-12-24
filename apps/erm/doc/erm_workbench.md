@@ -614,6 +614,20 @@ can stop preview construction before EUnit has started. This action uses
 the committed inputs directly, even if the old log is unavailable. It works
 before acceptance and on an already queued merge.
 
+A clean plan resumes scoped EUnit automatically. New EUnit jobs check the
+combined preview during the existing attempt. For an item already marked
+**Merge blocked**, choose **Resolve conflicts** once to recheck current main.
+When only some files need a decision, the editor lists just those files.
+ERM checks the other files against the exact proposals again on submission.
+
+A successful three-way text merge can supply a preview for a non-Erlang
+file or an Erlang declaration change reported as `attribute_context_changed`.
+Overlapping function edits reported by ECAI, unresolved markers, deletions
+that require a choice and saved manual resolutions still need attention.
+Editing a draft or refreshing the window never starts a verification job.
+Check **Review diff** and **Merged preview** before advancing a combined
+resolution. Acceptance and merge remain explicit.
+
 If main edited a file that the candidate deleted, open **Show diff** to
 compare the base with main. **Keep main file** asks you to confirm the
 path and both commits. Cancel leaves the decision open. The preview uses
@@ -634,7 +648,7 @@ The candidate itself still shows the deletion in **Review diff**.
    sections are local hints. Where names are unavailable the summary gives a
    line range or a byte offset. A change to Erlang declarations can trigger
    `attribute_context_changed` even when the text already combines cleanly.
-   In that case go straight to reviewing the result.
+   For a clean proposal, review the combined result after EUnit runs.
 2. Each row summarizes both sides of one change. Use its numbered button
    to jump there, or **Skip to next** to leave it open. The last chunk
    wraps to the first. The number after # identifies the same occurrence
