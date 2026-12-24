@@ -44,7 +44,9 @@ init([]) ->
         Repo = os:getenv("ERM_WORK_REPO", ""),
         W = build(Repo),
         reveal(),
+        self() ! measure_window,
         S = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
+              layout => stacked,
               cards => #{}, clicks => #{},
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
@@ -65,6 +67,14 @@ handle_call(show, _, S) -> reveal(), {reply, ok, S};
 handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
+%% GTK4 exposes the allocation through reads even without configure events.
+handle_info(measure_window, S) ->
+    Width = gtkgs:read(wb_window, allocated_width),
+    Next = adapt_layout(Width, S),
+    erlang:send_after(400, self(), measure_window),
+    {noreply, Next};
+handle_info({gtkgs, wb_window, configure, _, [Width, _]}, S) ->
+    {noreply, adapt_layout(Width, S)};
 %% A queued click must never approve the next file or a reopened prompt.
 handle_info({gtkgs, wb_keep_main_file, click, Stamp, _},
             #{job := idle, confirm := none, conflict := #{keep_stamp := Stamp}} = S)
@@ -1906,9 +1916,8 @@ card(#{<<"id">> := Id} = Item) ->
 
 item_buttons(_, _, [], Card) -> Card;
 item_buttons(Root, Id, Buttons, Card) ->
-    {Group, Rest} = lists:split(min(4, length(Buttons)), Buttons),
-    Line = row(Root),
-    Next = lists:foldl(fun({Name, Text, Tip}, Acc) ->
+    Line = flow(Root),
+    lists:foldl(fun({Name, Text, Tip}, Acc) ->
         Ref = item_button(Line, Id, Name, Text, Tip),
         %% A resolved merge is also gated on reviewing the exact preview.
         case Name =:= wb_merge andalso is_map(maps:get(<<"resolution">>, maps:get(item, Acc), null)) of
@@ -1916,8 +1925,7 @@ item_buttons(Root, Id, Buttons, Card) ->
             false -> ok
         end,
         Acc#{Name => Ref}
-    end, Card, Group),
-    item_buttons(Root, Id, Rest, Next).
+    end, Card, Buttons).
 
 item_button(Parent, Id, Name, Text, Tip) ->
     Style = case Name of
@@ -2045,9 +2053,34 @@ message(T) ->
     set(wb_note, [{label, string:slice(Text, 0, 220)}, {tooltip, Text}]).
 set(N, Options) -> ok = gtkgs:config(N, Options).
 
+adapt_layout(Width, S) when is_integer(Width), Width > 1 ->
+    Mode = if Width >= 1360 -> wide;
+              Width >= 1100 -> medium;
+              true -> stacked
+           end,
+    case maps:get(layout, S, stacked) of
+        Mode -> S;
+        _ ->
+            split(wb_columns, Mode =:= wide),
+            split(wb_settings, Mode =:= medium),
+            S#{layout => Mode}
+    end;
+adapt_layout(_, S) -> S.
+
+split(Name, SideBySide) ->
+    Direction = case SideBySide of true -> horizontal; false -> vertical end,
+    set(Name, [{orient, Direction}, {homogeneous, SideBySide}]).
+
+column(Parent, Name) ->
+    widget(frame, Name, Parent, [{orient, vertical}, {spacing, 6}, {hexpand, true}]).
+
+flow(Parent) ->
+    widget(flow, undefined, Parent, [{spacing, 4}, {min_children, 1},
+                                     {max_children, 6}, {hexpand, true}]).
+
 build(Repo) ->
     W = widget(window, wb_window, gtkgs:server(), [
-        {title, "ERM Workbench"}, {width, 1040}, {height, 840}, {min_width, 760}, {min_height, 560},
+        {title, "ERM Workbench"}, {width, 1160}, {height, 840}, {min_width, 760}, {min_height, 560},
         {class, "erm_workbench"}, {wm_class, "erm_workbench"}, {wm_instance, "erm_workbench"}]),
     Body = widget(frame, undefined, W, [{orient, vertical}, {margin, 14}, {spacing, 6}, {expand, true}]),
     Header = row(Body),
@@ -2060,57 +2093,69 @@ build(Repo) ->
         {tooltip, "Stop the current operation at a safe point. Completed Git changes are kept."}]),
     widget(label, wb_merge_progress, Operation, [{label, ""}, {class, "wb_note"},
         {show, false}, {wrap, true}, {hexpand, true}, {max_width_chars, 112}]),
-    Root = widget(frame, wb_browser, Body, [{orient, vertical}, {spacing, 6}, {expand, true}, {show, true}]),
-    label(Root, undefined, "Trusted repositories", "wb_section"),
-    widget(listbox, wb_recent, Root, [{items, []}, {min_height, 68}, {show, false},
+    Browser = widget(scrolled, wb_browser, Body, [{expand, true}, {show, true},
+                                                 {hscroll, automatic}, {vscroll, automatic}]),
+    Columns = column(Browser, wb_columns),
+    Settings = column(Columns, wb_settings),
+    Repository = column(Settings, undefined),
+    label(Repository, undefined, "Trusted repositories", "wb_section"),
+    widget(listbox, wb_recent, Repository, [{items, []}, {min_height, 68}, {show, false},
                                       {accessible_label, "Trusted repositories"}]),
-    RepoRow = row(Root),
+    RepoRow = row(Repository),
     entry(RepoRow, wb_repo, "Absolute path to your trusted repository", [{text, Repo}, {change_events, true}]),
     button(RepoRow, wb_trust, "Trust & open", [{tooltip, "Remember this trusted Git checkout on this computer"}]),
     button(RepoRow, wb_refresh, "↻ Refresh", []),
     button(RepoRow, wb_forget, "Forget", [{enable, false}, {tooltip, "Remove the saved path and preserve all work"}]),
-    Search = row(Root),
+    Search = row(Repository),
     entry(Search, wb_query, "Describe your work. Press Enter to find it.", []),
     button(Search, wb_find, "⌕ Find", []),
     widget(label, undefined, Search, [{label, "Scope"}]),
     entry(Search, wb_scope, "Application scope (comma-separated)", [{text, "apps/erm"}, {hexpand, false}, {width_chars, 12}]),
-    Actions = row(Root),
+    Actions = row(Repository),
     button(Actions, wb_session, "New ChatGPT session", [{class, "wb_primary"},
         {tooltip, "Prepare a private snapshot for Codex or ChatGPT. No files are sent."}]),
     button(Actions, wb_new, "Create worktree", [{tooltip, "Create a local branch and worktree"}]),
-    label(Actions, wb_watch_note, "Open a trusted checkout to match downloads", "wb_note"),
-    button(Actions, wb_start_worker, "Start worker", [{show, false},
+    label(Repository, wb_watch_note, "Open a trusted checkout to match downloads", "wb_note"),
+    Services = column(Settings, undefined),
+    Workers = row(Services),
+    button(Workers, wb_start_worker, "Start worker", [{show, false},
         {tooltip, "Enable automatic intake and verification for this repository on the ERM node"}]),
-    button(Actions, wb_stop_worker, "Stop worker", [{show, false},
+    button(Workers, wb_stop_worker, "Stop worker", [{show, false},
         {tooltip, "Disable automatic intake for this repository until restarted. Use Abort checks to stop the active job."}]),
-    button(Actions, wb_retry_eligible, "Retry eligible", [{enable,false},
+    button(Workers, wb_retry_eligible, "Retry eligible", [{enable,false},
         {tooltip,"Queue stale unaccepted candidates against current main without rewriting branches"}]),
-    button(Actions, wb_watch, "Pause updates", [
+    button(Workers, wb_watch, "Pause updates", [
         {tooltip, "Pause new scans in this window. A running check can finish."}]),
-    ReleaseRow = row(Root),
+    ReleaseRow = row(Services),
     label(ReleaseRow, wb_release_status, "Refresh a trusted checkout to view release status.", "wb_note"),
     button(ReleaseRow, wb_release, "Release", [{class,"wb_primary"},{enable,false},
         {tooltip,"Run clean full umbrella regression; create a local verified tag and receipt only"}]),
-    PoolBox = widget(frame, wb_pool, Root, [{class,"wb_group"},{orient, vertical},{spacing, 4},{show, false}]),
-    Pool = row(PoolBox),
+    PoolBox = widget(frame, wb_pool, Services, [{class,"wb_group"},{orient, vertical},{spacing, 4},{show, false}]),
+    PoolFields = flow(PoolBox),
+    Pool = row(PoolFields),
     widget(label, undefined, Pool, [{label, "Verifiers"}]),
     entry(Pool, wb_pool_workers, "Maximum concurrent verifiers (1–16)",
           [{text,"1"},{hexpand,false},{width_chars,4}]),
-    widget(label, undefined, Pool, [{label, "Schedulers/job"}]),
-    entry(Pool, wb_pool_schedulers, "BEAM schedulers per job (1–32)",
+    Schedulers = row(PoolFields),
+    widget(label, undefined, Schedulers, [{label, "Schedulers/job"}]),
+    entry(Schedulers, wb_pool_schedulers, "BEAM schedulers per job (1–32)",
           [{text,"4"},{hexpand,false},{width_chars,4}]),
-    widget(label, undefined, Pool, [{label, "Ledger wait (ms)"}]),
-    entry(Pool, wb_pool_timeout, "Maximum wait for ledger lock (100–300000 ms)",
+    Timeout = row(PoolFields),
+    widget(label, undefined, Timeout, [{label, "Ledger wait (ms)"}]),
+    entry(Timeout, wb_pool_timeout, "Maximum wait for ledger lock (100–300000 ms)",
           [{text,"30000"},{hexpand,false},{width_chars,7}]),
-    Policy = row(PoolBox),
+    Policies = flow(PoolBox),
+    Policy = row(Policies),
     widget(label, undefined, Policy, [{label, "Failure handling"}]),
     button(Policy, wb_pool_mode, "Fail fast", [{enable,false},{tooltip,
         "Click to switch between Fail fast and Collect all failures; then Apply. Applies to new verification attempts."}]),
-    widget(label, undefined, Policy, [{label, "Verification order"}]),
-    button(Policy, wb_pool_strategy, "Candidate first", [{enable,false},{tooltip,
+    Order = row(Policies),
+    widget(label, undefined, Order, [{label, "Verification order"}]),
+    button(Order, wb_pool_strategy, "Candidate first", [{enable,false},{tooltip,
         "Merge first checks the reconciled preview directly if main advanced; candidate first checks the original first. Apply saves the selection."}]),
-    button(Policy, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
+    button(Policies, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
     label(PoolBox, wb_pool_note, "Loading verifier settings…", "wb_note"),
+    Root = column(Columns, wb_workspace),
     label(Root, undefined, "Work items", "wb_section"),
     List = widget(scrolled, wb_list, Root, [{expand, true}, {min_height, 180},
                                             {hscroll, automatic}, {vscroll, automatic}]),

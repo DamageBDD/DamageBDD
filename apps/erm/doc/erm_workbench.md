@@ -5,6 +5,15 @@ ERM records the original request, creates a branch from the current **committed
 local main**, and exports a manifest with a unique reply token. Workbench
 never pushes a branch, rebases it or deletes stale work automatically.
 
+## Window layout
+
+Below 1100 pixels wide, repository controls, verifier settings and work
+items stack vertically. At 1100 pixels the two control groups sit side
+by side above the work items. At 1360 pixels the work items and viewer
+move beside the controls. Resize without losing edits or selection.
+Scroll the browser in short windows. The operation and confirmation
+controls stay outside that scrolling area.
+
 ## First use
 
 Use a trusted local Linux checkout, Git 2.38+ with a configured identity and
