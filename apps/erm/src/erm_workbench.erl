@@ -1236,6 +1236,9 @@ success(_) -> "Snapshot ready. Open ERM Chat or attach the archive to ChatGPT.".
 
 %% Drafts exist only in this sensitive process and the two visible editors.
 %% No branch, candidate or chat is changed while working through the files.
+open_conflicts(#{<<"conflicts">> := []}, S) ->
+    message("No manual conflicts found. Run normal verification."),
+    S;
 open_conflicts(#{<<"pin">> := Pin, <<"conflicts">> := [_|_] = Files}, #{item := Item} = S) ->
     Drafts = maps:from_list([{P, T} || #{<<"path">> := P, <<"proposed">> := T} <- Files]),
     C = #{pin => Pin, files => list_to_tuple(Files), index => 1, source => <<"main">>,
@@ -1245,7 +1248,9 @@ open_conflicts(#{<<"pin">> := Pin, <<"conflicts">> := [_|_] = Files}, #{item := 
         line(maps:get(<<"title">>,Item)), "    ·    main ", short(maps:get(<<"main_head">>,Item)),
         "    ·    candidate ", short(maps:get(<<"candidate">>,Item))])}),
     message("Review the summary. Auto-resolve only changes the draft. Verify when every file is reviewed."),
-    Next = conflict_page(S#{conflict := C, confirm := none}),
+    %% A confirmed discard hides a disabled panel. Restore its controls
+    %% from the new review state before showing the same GTK widgets.
+    Next = buttons(conflict_page(S#{conflict := C, confirm := none})),
     set(wb_conflict_panel, {show,true}),
     Next.
 

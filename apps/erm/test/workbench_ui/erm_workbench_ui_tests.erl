@@ -1197,6 +1197,36 @@ resolve_conflicts(WB, Repo, Widgets) ->
     ok = gtkgs:config(W(wb_query), {text, Query}),
     Click(wb_find),
     Await(<<"review">>),
+    %% Closing a marker-free draft still needs consent if it was edited.
+    %% GTK keeps the parent's sensitivity across hide/show, even when the
+    %% individual buttons report enabled. Reopen in the same window.
+    OpenEditor = fun() ->
+        Click(wb_conflicts),
+        wait(fun() -> Read(wb_conflict_panel, show) end),
+        ?assert(Read(wb_conflict_panel, enable)),
+        ?assert(Read(wb_conflict_discard, enable)),
+        ?assertNot(Read(wb_conflict_verify, enable))
+    end,
+    BackAtItem = fun() ->
+        wait(fun() -> Read(wb_browser, show) andalso not Read(wb_conflict_panel, show) end),
+        Await(<<"review">>),
+        ?assertMatch(#{conflict := none, confirm := none}, sys:get_state(WB))
+    end,
+    OpenEditor(),
+    Click(wb_edit_resolution),
+    wait(fun() -> Read(wb_resolution, editable) end),
+    ok = gtkgs:config(W(wb_resolution), {text, <<"local draft\n">>}),
+    Click(wb_edit_resolution),
+    wait(fun() -> binary:match(Read(wb_chunk_info, label), <<"No unresolved chunks">>) =/= nomatch end),
+    Click(wb_conflict_discard),
+    wait(fun() -> Read(wb_confirm, show) end),
+    ?assertNot(Read(wb_conflict_panel, enable)),
+    Click(wb_confirm),
+    BackAtItem(),
+    OpenEditor(),
+    Click(wb_conflict_discard),
+    BackAtItem(),
+    ?assertEqual(Before, History()),
     Click(wb_conflicts),
     wait(fun() -> Read(wb_conflict_panel, show) andalso Read(wb_summary_panel, show) end),
     ?assertNot(Read(wb_conflict_panes, show)),
