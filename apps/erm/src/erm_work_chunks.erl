@@ -26,7 +26,7 @@ inspect(#{<<"base">> := Base, <<"main">> := Main, <<"candidate">> := Candidate,
                 %% delimiter. Do not guess whether that newline belongs.
                 ensure(lists:all(fun(T) -> T =:= <<>> orelse binary:last(T) =:= $\n end, Inputs)
                        orelse not lists:any(fun(#{block := B}) -> ends_with(Original, B) end, Chunks)),
-                {ok, [C#{auto => suggest(Path,C,Candidate)} || C <- Chunks]}
+                {ok, [C#{auto => suggest(Path,C,Candidate,Draft)} || C <- Chunks]}
         end
     catch throw:manual -> manual end;
 inspect(_, _) -> manual.
@@ -81,15 +81,101 @@ marker(T, Offset) ->
             end
     end.
 
-suggest(_, #{main := T,candidate := T},_) -> {same,T};
-suggest(_, #{main := B,base := B,candidate := T},_) -> {candidate,T};
-suggest(_, #{candidate := B,base := B,main := T},_) -> {main,T};
-suggest(Path, #{base := B,main := M,candidate := C},Source) when byte_size(B)+byte_size(M)+byte_size(C) =< 65536 ->
+suggest(_, #{main := T,candidate := T},_,_) -> {same,T};
+suggest(_, #{main := B,base := B,candidate := T},_,_) -> {candidate,T};
+suggest(_, #{candidate := B,base := B,main := T},_,_) -> {main,T};
+suggest(Path, #{base := B,main := M,candidate := C}=Block,Source,Draft)
+  when byte_size(B)+byte_size(M)+byte_size(C) =< 65536 ->
+    case {filename:basename(Path),M,C} of
+        {<<"erm_panel.erl">>,<<"click(",_/binary>>,<<"click(",_/binary>>} ->
+            try panel_clicks(Block,Draft) catch throw:manual -> none end;
+        _ -> line_suggestion(Path,B,M,C,Source)
+    end;
+suggest(_, _, _, _) -> none.
+
+line_suggestion(Path,B,M,C,Source) ->
     case separate(B,M,C) of
         none -> structural(filename:extension(Path),B,M,C,Source);
         Result -> Result
-    end;
-suggest(_, _, _) -> none.
+    end.
+
+%% Panel actions dispatch on a literal atom or tuple tag. Keep complete
+%% clauses as bytes, without scanning downloaded atoms into the VM.
+panel_clicks(#{base := B,main := M,candidate := C,start := At,block := Block},Draft) ->
+    ensure(byte_size(Draft) =< 524288),
+    Eol = case ends_with(M,<<"\r\n">>) of true -> <<"\r\n">>; false -> <<"\n">> end,
+    [Base,Main,Candidate] = [panel_parts(X,Eol) || X <- [B,M,C]],
+    Merged = merge_panel(Base,Main,Candidate),
+    Keys = [K || {K,_} <- Merged],
+    ensure(length(Keys) =:= length(lists:usort(Keys))),
+    ensure(not lists:member(<<"_">>,Keys) orelse lists:keymember(<<"_">>,1,Base)),
+    %% Include earlier manual choices and neighbouring unresolved blocks.
+    Outside = [part(Draft,0,At),part(Draft,At+byte_size(Block),byte_size(Draft))],
+    Pattern = <<"^[ \\t]*click\\s*\\(\\s*\\{?\\s*([a-z][a-zA-Z0-9_@]*|_)\\s*,">>,
+    lists:foreach(fun(Text) ->
+        case re:run(Text,Pattern,[multiline,global,{capture,[1],binary}]) of
+            nomatch -> ok;
+            {match,Names} -> ensure(not lists:any(fun([N]) -> lists:member(N,Keys) end,Names))
+        end
+    end,Outside),
+    {panel_clicks,iolist_to_binary([Text || {_,Text} <- Merged])}.
+
+panel_parts(<<>>,_) -> [];
+panel_parts(<<"click(",_/binary>>=Text,Eol) ->
+    ensure(ends_with(Text,Eol) andalso binary:match(Text,<<"\"\"\"">>) =:= nomatch),
+    Lines = binary:split(Text,Eol,[global,trim]),
+    ensure(length(Lines) =< 128 andalso lists:all(fun(L) ->
+        binary:match(L,[<<"\r">>,<<"\n">>]) =:= nomatch
+    end,Lines) andalso
+           iolist_to_binary([[L,Eol] || L <- Lines]) =:= Text),
+    panel_clauses(Lines,Eol);
+panel_parts(_,_) -> throw(manual).
+
+panel_clauses([],_) -> [];
+panel_clauses([Head|Rest],Eol) ->
+    {Body,Next} = lists:splitwith(fun(<<" ",_/binary>>) -> true; (_) -> false end,Rest),
+    Lines = [Head|Body],
+    Text = iolist_to_binary([[L,Eol] || L <- Lines]),
+    Pattern = <<"\\Aclick\\( *(?:\\{([a-z][a-zA-Z0-9_@]*) *,[^\\n;()]+\\}|([a-z][a-zA-Z0-9_@]*)) *,"
+                "\\s*(?:#\\{[^();]*\\}\\s*=\\s*)?S\\)\\s*(?:when [^;\\n]+)?->\\s*[^;\\s]">>,
+    case re:run(Text,Pattern,[{capture,[1,2],binary}]) of
+        {match,[Tuple,Atom]} ->
+            Key = <<Tuple/binary,Atom/binary>>,
+            Last = lists:last(Lines),
+            ensure(ends_with(Last,<<";">>) andalso
+                   re:run(Text,<<"\\n +(?:click\\s*\\(|-)|\\.\\r?\\n">>,[{capture,none}]) =:= nomatch),
+            %% A diff may end on an inner case branch's semicolon.
+            Opens = keyword_count(Text,<<"\\b(?:case|if|receive|try|begin|fun)\\b">>),
+            ensure(Opens =:= keyword_count(Text,<<"\\bend\\b">>)),
+            [{Key,Text}|panel_clauses(Next,Eol)];
+        nomatch ->
+            ensure(Next =:= [] andalso Body =:= [] andalso
+                   re:run(Head,<<"\\Aclick\\( *_, *S\\) *-> *S\\.\\z">>,[{capture,none}]) =:= match),
+            [{<<"_">>,Text}]
+    end.
+
+keyword_count(Text,Pattern) ->
+    case re:run(Text,Pattern,[global,{capture,first,index}]) of
+        nomatch -> 0;
+        {match,Matches} -> length(Matches)
+    end.
+
+%% Original actions must remain in order. At each insertion point keep
+%% main's additions first. A shared tag or a moved clause is ambiguous.
+merge_panel([],M,C) -> M ++ C;
+merge_panel([{Key,B}|Rest],M,C) ->
+    Before = fun({K,_}) -> K =/= Key end,
+    case {lists:splitwith(Before,M),lists:splitwith(Before,C)} of
+        {{Left,[{Key,L}|Ms]},{Right,[{Key,R}|Cs]}} ->
+            Choice = case {L,R} of
+                {B,_} -> R;
+                {_,B} -> L;
+                {Same,Same} -> Same;
+                _ -> throw(manual)
+            end,
+            Left ++ Right ++ [{Key,Choice}|merge_panel(Rest,Ms,Cs)];
+        _ -> throw(manual)
+    end.
 
 structural(<<".erl">>, <<"handle_info({gtkgs, ",_/binary>>=B, M, <<"click(",_/binary>>=C, Source) ->
     try clicks(B,M,C,Source) catch throw:manual -> none end;

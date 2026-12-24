@@ -235,6 +235,7 @@ training()->
         ?assert(maps:get(active_voice,maps:get(profiles,training_view()))=/=<<"configured">>),
         ?assertEqual(0,maps:get(accepted,training_view())),
         screenshot(Window,"voice-saved"),
+        wait_enabled(verify),
         click(Window,580,528),wait_phase(listening),
         erm_phrase_lab_tests:complete_capture(#{embedding=>[0.53,0.848]}),
         wait_heading(<<"Voice verified">>),
@@ -255,6 +256,7 @@ training()->
         click(Window,180,112),
         wait(fun()->maps:get(active_voice,maps:get(profiles,training_view()))=:=<<"configured">> end),
         ?assertEqual(3,maps:get(accepted,training_view())),
+        wait_enabled(verify),
         click(Window,580,528),wait_phase(listening),
         click(Window,890,580),wait_phase(idle),
         ?assertEqual(cancelled,maps:get(last,erm_phrase_lab:status())),
@@ -372,13 +374,17 @@ contains_private(M) when is_map(M)->
 contains_private(L) when is_list(L)->lists:any(fun contains_private/1,L);
 contains_private(_)->false.
 wait_playback(P)->wait(fun()->maps:get(phase,maps:get(playback,erm_phrase_lab:status()))=:=P end,500).
-%% Fixed coordinates for the dedicated debug panel are exercised through XTEST.
-debug_click(Window,Action)->
+%% Profile changes can publish the new corpus before native capture acknowledges
+%% the profile. A pointer click on a disabled button is lost.
+wait_enabled(Action)->
     wait(fun()->
         #{training_ui:=#{controls:=Controls}}=sys:get_state(erm_voice_widget),
         maps:get(Action,maps:get(controls,training_view()),false) andalso
             gtkgs:read(maps:get(Action,Controls),enable)
-    end,500),
+    end,500).
+%% Fixed coordinates for the dedicated debug panel are exercised through XTEST.
+debug_click(Window,Action)->
+    wait_enabled(Action),
     {X,Y}=case Action of toggle_autoplay->{1238,130};replay->{1238,180};
         stop_playback->{1460,180};clear_trace->{1457,130} end,
     click(Window,X,Y).

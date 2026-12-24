@@ -129,6 +129,54 @@ retry_click_test() ->
                  "    {noreply, retry_eligible(S)};\r\n",C/binary>>,
     ?assertEqual({Expected,1},resolve(F,T,file,1)).
 
+panel_clicks_test() ->
+    Main = <<"click({jump,Id},#{popup:=P}=S) when is_map(P) ->\n"
+             "    dispatch([\"jumpto\",Id],S);\n">>,
+    New = <<"click(menu, S) -> toggle(menu, S);\n">>,
+    Fallback = <<"click(_, S) -> S.\n">>,
+    Prefix = <<"-module(erm_panel).\n-export([click/2]).\nclick(close,S) -> close(S);\n">>,
+    Path = <<"apps/erm/src/erm_panel.erl">>,
+    lists:foreach(fun({B,Tail}) ->
+        {F,T} = row(<<Main/binary,B/binary>>,B,<<New/binary,B/binary>>),
+        Text = <<Prefix/binary,T/binary,Tail/binary>>,
+        File = F#{<<"path">> := Path, <<"proposed">> := Text},
+        Action = <<Main/binary,New/binary,B/binary>>,
+        Expected = <<Prefix/binary,Action/binary,Tail/binary>>,
+        ?assertMatch({ok,[#{auto := {panel_clicks,Action}}]},inspect(File,Text)),
+        ?assertEqual({Expected,1},resolve(File,Text,chunk,1)),
+        ?assertEqual({Expected,1},resolve(File,Text,file,1)),
+        CR = fun(X) -> binary:replace(X,<<"\n">>,<<"\r\n">>,[global]) end,
+        ?assertEqual({CR(Expected),1},resolve(maps:map(fun(_,X) -> CR(X) end,File),CR(Text),file,1)),
+        Duplicate = <<New/binary,Text/binary>>,
+        ?assertEqual({Duplicate,0},resolve(File,Duplicate,file,1)),
+        R = erm_work_chunk_review:open(File,Text),
+        Held = erm_work_chunk_review:flag(R,1,Path),
+        ?assertEqual(unchanged,erm_work_chunk_review:apply_choice(File,Text,file,1,Held)),
+        {Expected,1,1,Staged} = erm_work_chunk_review:apply_choice(File,Text,chunk,1,R),
+        ?assertMatch(#{rows := [], decisions := [{_,chunk}]},Staged),
+        ?assertEqual(R,erm_work_chunk_review:restore(R,Staged))
+    end,[{<<>>,Fallback},{Fallback,<<>>}]).
+
+panel_click_review_test() ->
+    B = <<"click(menu,S) -> old(S);\n">>,
+    M = <<"click(menu,S) -> focus(S);\n">>,
+    C = <<"click(menu,S) -> toggle(S);\n">>,
+    Extra = <<"click({recent,I,Id},S) -> jump(I,Id,S);\n">>,
+    Panel = fun(F) -> F#{<<"path">> := <<"erm_panel.erl">>} end,
+    {Good,T} = row(M,B,<<Extra/binary,B/binary>>),
+    ?assertEqual({<<Extra/binary,M/binary>>,1},resolve(Panel(Good),T,file,1)),
+    lists:foreach(fun({Base,Left,Right}) ->
+        {F,Text} = row(Left,Base,Right),
+        ?assertMatch({ok,[#{auto := none}]},inspect(Panel(F),Text)),
+        ?assertEqual({Text,0},resolve(Panel(F),Text,file,1))
+    end,[{B,M,C}, {B,M,Extra}, {<<>>,M,C},
+         {<<>>,Extra,<<"click({recent,Id},S) -> open(Id,S);\n">>},
+         {<<>>,M,<<"click(_,S) -> S.\n">>},
+         {<<>>,M,<<"click(Action,S) -> run(Action,S);\n">>},
+         {<<>>,M,<<"click(other,S) ->\n">>},
+         {<<>>,M,<<"click(other,S) ->\n    case focused(S) of\n        none -> S;\n">>},
+         {<<>>,M,<<"click(other,S) -> ok;\nother(S) -> S.\n">>}]).
+
 selection_resets_test() ->
     Indent = binary:copy(<<" ">>,35),
     B = <<Indent/binary,"item := undefined, reviewed := undefined, confirm := none}));\n">>,
