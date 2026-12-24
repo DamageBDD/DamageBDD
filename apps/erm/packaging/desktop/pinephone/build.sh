@@ -30,7 +30,8 @@ find . -type f ! -path ./MANIFEST.sha256 -print0 | LC_ALL=C sort -z | xargs -0 s
 read -r erts vsn extra < releases/start_erl.data || :
 [[ $erts =~ ^[0-9]+([.][0-9]+)*$ && $vsn =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ && -z $extra ]] ||
     die 'Invalid release version.'
-[[ $(od -An -j18 -N2 -tu2 "erts-$erts/bin/beam.smp" | tr -d ' ') == 183 ]] ||
+header=$(od -An -tx1 -N20 "erts-$erts/bin/beam.smp" | tr -d '[:space:]')
+[[ ${header:0:14} == 7f454c46020101 && ${header:36:4} == b700 ]] ||
     die 'Expected an AArch64 release.'
 [[ $(erl -boot no_dot_erlang -noshell -eval 'io:format("~s",[hd(string:split(erlang:system_info(version),"."))]),halt().') == "${erts%%.*}" ]] ||
     die 'Build using the same major Erlang version as the phone release.'

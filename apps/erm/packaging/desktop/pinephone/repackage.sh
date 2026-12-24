@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Re-run only the display manager packaging stage for a trusted local phone archive.
-# The runtime and renderer come from the archived revision; use this checkout's build.sh.
+# The runtime and renderer sources come from the archived revision.
 set -euo pipefail
 umask 077
 die() { printf 'ERM PinePhone DM: %s\n' "$*" >&2; exit 1; }
@@ -19,9 +19,18 @@ cp --reflink=auto -- "$archive" "$tmp/phone.tar"
 (cd "$tmp" && printf '%s  phone.tar\n' "$2" | sha256sum --check --quiet -)
 node=damage-pinephone-node.pkg.tar.zst
 pkg=erm-pinephone-dm.pkg.tar.zst
-tar --no-same-owner -xf "$tmp/phone.tar" -C "$dist" \
-    SHA256SUMS.pinephone pinephone.json PINEPHONE.md "$node" erm-phone-aarch64.run
+members=(pinephone.json PINEPHONE.md "$node" erm-phone-aarch64.run)
+tar -tf "$tmp/phone.tar" > "$tmp/members"
+if grep -Fxq "$pkg" "$tmp/members"; then
+    members+=("$pkg")
+fi
+tar --no-same-owner -xf "$tmp/phone.tar" -C "$dist" SHA256SUMS.pinephone "${members[@]}"
+for file in SHA256SUMS.pinephone "${members[@]}"; do
+    [[ -s $dist/$file && -f $dist/$file && ! -L $dist/$file ]] || die "Invalid archive member $file."
+done
 (cd "$dist" && sha256sum --check --strict SHA256SUMS.pinephone) >&2
+mv "$dist/SHA256SUMS.pinephone" "$tmp/original.sums"
+rm -f -- "$dist/$pkg"
 revision=$(awk -F'"' '$2 == "git_sha" {print $4}' "$dist/pinephone.json")
 [[ $revision =~ ^[0-9a-f]{40}$ ]] || die 'Invalid source revision in pinephone.json.'
 git cat-file -e "$revision^{commit}" || die 'The runtime revision is missing from this clone.'
@@ -32,11 +41,12 @@ read -r platform image <<< "$info"
 printf 'Reusing runtime %s and local image %s\n' "$revision" "$image" >&2
 
 # Never mix unrelated changes from a newer checkout into the signed-off runtime.
-git archive "$revision" -- apps/erm/{c_src,src,packaging/desktop,packaging/greetd,packaging/sysconfig} |
+git archive "$revision" -- apps/erm/{c_src,src,priv/menu.css,packaging/desktop,packaging/greetd,packaging/sysconfig} \
+    packaging/pinephone/ui/{erm_pinephone.erl,pinephone.layout.config} |
     tar --no-same-owner -xf - -C "$tmp/source"
 builder=apps/erm/packaging/desktop/pinephone/build.sh
 install -m644 "$kit/build.sh" "$tmp/source/$builder"
-tar -cf - -C "$tmp/source" apps -C "$dist" erm-phone-aarch64.run |
+tar -cf - -C "$tmp/source" apps packaging -C "$dist" erm-phone-aarch64.run |
     docker run --rm -i --pull=never --platform linux/arm64 --network=none \
         --user damage --cap-drop=ALL --security-opt=no-new-privileges:true \
         --entrypoint /bin/bash "$image" -euc '
@@ -58,15 +68,12 @@ done
 version=$(sed -n 's/^pkgver = //p' "$tmp/$node.info")
 [[ -n $version && $version == "$(sed -n 's/^pkgver = //p' "$tmp/$pkg.info")" ]] ||
     die 'DM and node package versions differ.'
-tar --zstd -tf "$dist/$pkg" > "$tmp/files"
-for path in .INSTALL usr/bin/erm-dm etc/greetd/erm.toml opt/erm-user/bin/phone-autostart; do
-    grep -Fxq "$path" "$tmp/files" || die "Missing DM package member $path."
-done
-grep -Eq '^opt/erm-user/lib/erm-[^/]+/ebin/erm_virtual_keyboard\.beam$' "$tmp/files" ||
-    die 'Missing virtual keyboard.'
 (cd "$dist" && sha256sum "$pkg" > SHA256SUMS.dm)
+bash "$kit/device.sh" verify "$dist/$pkg" "$(cut -d' ' -f1 "$dist/SHA256SUMS.dm")" >&2
 printf 'phone=%s\nimage=%s\narchive_sha256=%s\nbuilder_sha256=%s\n' \
     "$revision" "$image" "$2" "$(sha256sum < "$tmp/source/$builder" | cut -d' ' -f1)" > "$dist/build-commits.txt"
+(cd "$dist" && sha256sum pinephone.json PINEPHONE.md "$node" erm-phone-aarch64.run \
+    "$pkg" build-commits.txt > SHA256SUMS.pinephone)
 mkdir -p "$repo/_build/pinephone-local"
 out=$(mktemp -d "$repo/_build/pinephone-local/dm.XXXXXXXX")
 mv "$dist/"* "$out/"
