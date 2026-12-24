@@ -402,7 +402,7 @@ action(#{exports := Exports, inbox := Inbox}, #{<<"token">> := Token, <<"id">> :
     case [P || #{<<"archive">> := P, <<"token">> := T, <<"item">> := I} <- Exports,
                T =:= Token, I =:= Id, filelib:is_regular(P)] of
         [Archive] -> reply(Inbox, Archive);
-        _ -> {<<"The source archive is missing. Export again and use the new snapshot for your patch.">>, export, <<>>}
+        _ -> {<<"Export again because the source archive is missing. Use the new snapshot for your patch.">>, export, <<>>}
     end;
 action(_, _, <<"verification_queued">>) ->
     {<<"Patch matched. Start the worker if inactive, or abort checks to return to review.">>, watch, <<>>};

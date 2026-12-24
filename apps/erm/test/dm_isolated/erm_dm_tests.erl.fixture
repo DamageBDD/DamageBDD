@@ -34,6 +34,27 @@ lifecycle_test_() ->
         {"port cleanup rejects a reused PID identity", fun stale_process_identity/0}
     ]}.
 
+display_socket_test() ->
+    Path = path("X-test"),
+    ?assert(erm_dm_xorg:display_available(Path)),
+    ok = file:write_file(Path, <<"preserve">>),
+    ?assertNot(erm_dm_xorg:display_available(Path)),
+    ok = file:delete(Path),
+    case socket:open(local, stream, default) of
+        {error, eperm} -> ok; %% Some isolated runners prohibit AF_UNIX.
+        {ok, Listener} ->
+            try
+                ok = socket:bind(Listener, #{family => local, path => Path}),
+                ok = socket:listen(Listener),
+                ?assertNot(erm_dm_xorg:display_available(Path))
+            after socket:close(Listener)
+            end,
+            %% Simulate a crash. Xorg must get a chance to take its PID
+            %% lock before the abandoned socket is replaced.
+            ?assert(erm_dm_xorg:display_available(Path)),
+            ok = file:delete(Path)
+    end.
+
 ready_login() ->
     with_case("ready", fun() ->
         {ok, Sup} = erm_dm_sup:start_link(session_host),

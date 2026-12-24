@@ -41,7 +41,7 @@ greeter_login(User) ->
     case companion_active() of
         false -> new_login;
         true ->
-            {Greeter, Peers} = read_seat(greeter),
+            {Greeter, Peers} = greeter_seat(),
             case [P || P <- Peers, prop(P, "Name") =:= User,
                        (desktop(P) orelse graphical(P))] of
                 [] -> new_login;
@@ -52,6 +52,18 @@ greeter_login(User) ->
                 _ -> fail(desktop_already_open)
             end
     end.
+
+%% A session can disappear between show-seat and show-session. Retry the
+%% entire snapshot once, so a failed lookup alone never authorizes login.
+greeter_seat() ->
+    try read_seat(greeter)
+    catch throw:{switch_error, logind_unavailable} -> read_seat(greeter)
+    end.
+
+%% logind keeps closing scopes around while remaining children drain.
+%% A missing locker proof alone never means an online desktop has ended.
+ended(P) ->
+    prop(P, "Active") =:= <<"no">> andalso prop(P, "State") =:= <<"closing">>.
 
 desktop_seat() ->
     require(companion_active(), switching_unavailable),
@@ -72,7 +84,10 @@ read_seat(Role) ->
                                  logind_unavailable), " \n\t"),
     SelfId = id(Self),
     require(lists:member(SelfId, Ids) andalso lists:all(fun valid_id/1, Ids), logind_unavailable),
-    Peers = [session(binary_to_list(I)) || I <- Ids, I =/= SelfId],
+    Others = [session(binary_to_list(I)) || I <- Ids, I =/= SelfId],
+    %% A closing scope may already have lost its VT. Keep the stricter
+    %% occupancy checks for switches, which can activate a VT without PAM.
+    Peers = [P || P <- Others, Role =/= greeter orelse not ended(P)],
     require(lists:all(fun(P) -> prop(P, "Seat") =:= <<"seat0">> andalso vt(P) =/= <<>> end,
                       Peers), logind_unavailable),
     {Self, Peers}.
