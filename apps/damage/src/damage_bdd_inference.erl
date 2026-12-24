@@ -24,6 +24,7 @@ generate(Prompt, Remaining, Route) when is_binary(Prompt), is_integer(Remaining)
 complete(#{provider := openai, status := <<"completed">>}) -> true;
 complete(#{provider := openai}) -> false;
 complete(#{done_reason := <<"length">>}) -> false;
+complete(#{done_reason := <<"MAX_TOKENS">>}) -> false;
 complete(#{stop_reason := <<"max_tokens">>}) -> false;
 complete(_) -> true.
 metadata(Meta) -> maps:with([provider, model, model_digest, node_id, role, cache_hit,

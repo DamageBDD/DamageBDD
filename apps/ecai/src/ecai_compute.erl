@@ -149,7 +149,8 @@ account_models(S) ->
         [C] ->
             Model = maps:get(<<"model">>, C),
             Provider = case maps:get(<<"provider">>, C) of
-                <<"openai">> -> openai; <<"anthropic">> -> anthropic; <<"ollama">> -> ollama
+                <<"openai">> -> openai; <<"anthropic">> -> anthropic;
+                <<"gemini">> -> gemini; <<"ollama">> -> ollama
             end,
             Base = #{name => Model, backend_model => Model, provider => Provider,
                 profile => passthrough, digest => <<>>, size => 0,

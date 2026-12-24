@@ -42,6 +42,14 @@ claude_remote_consent_test() ->
     ?assertMatch({ok, [#{provider := anthropic}]}, ecai_llm_settings:validate(
         (config(C))#{<<"remote_roles">> => [<<"patch">>]}, [])),
     ?assertEqual({error, endpoint_not_allowed}, validate(C#{<<"transport">> => <<"tcp">>})).
+gemini_remote_consent_test() ->
+    C = (connection())#{<<"provider">> => <<"gemini">>, <<"host">> => <<"generativelanguage.googleapis.com">>,
+        <<"port">> => 443, <<"transport">> => <<"tls">>, <<"enabled">> => true,
+        <<"auth_type">> => <<"environment">>, <<"credential_ref">> => <<"GEMINI_API_KEY">>},
+    ?assertEqual({error, remote_role_not_allowed}, validate(C)),
+    ?assertMatch({ok, [#{provider := gemini}]}, ecai_llm_settings:validate(
+        (config(C))#{<<"remote_roles">> => [<<"patch">>]}, [])),
+    ?assertEqual({error, endpoint_not_allowed}, validate(C#{<<"transport">> => <<"tcp">>})).
 new_disabled_model_discovery_test() ->
     ?assertMatch({ok, [_]}, validate((connection())#{<<"default_model">> => <<>>})),
     ?assertMatch({error, _}, validate((connection())#{<<"default_model">> => <<>>, <<"enabled">> => true})).

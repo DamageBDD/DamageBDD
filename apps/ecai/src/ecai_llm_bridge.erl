@@ -104,7 +104,7 @@ inference_options(Config, Destination) ->
             remote ->
                 case
                     maps:get(allow_remote_llm, Config, false) =:= true andalso
-                        lists:member(Provider, [ollama, openai])
+                        lists:member(Provider, [ollama, openai, anthropic, gemini])
                 of
                     true -> tls;
                     false -> ecai_private_policy:fail(remote_llm_forbidden)

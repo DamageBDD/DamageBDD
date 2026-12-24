@@ -15,14 +15,15 @@ public_error({ollama_http_status, 429, #{retry_after_seconds := Seconds}}) ->
     maps:merge(#{code => ollama_http_status, http_status => 429}, retry_hint(Seconds));
 public_error({Tag, Status, _Body}) when
     (Tag =:= ollama_http_status orelse Tag =:= openai_http_status orelse
-     Tag =:= anthropic_http_status), is_integer(Status) ->
+     Tag =:= anthropic_http_status orelse Tag =:= gemini_http_status), is_integer(Status) ->
     #{code => Tag, http_status => Status};
 public_error({Tag, Status}) when
     (Tag =:= ollama_http_status orelse Tag =:= openai_http_status orelse
-     Tag =:= anthropic_http_status), is_integer(Status) ->
+     Tag =:= anthropic_http_status orelse Tag =:= gemini_http_status), is_integer(Status) ->
     #{code => Tag, http_status => Status};
 public_error({Tag, Reason}) when Tag =:= ollama_request_failed;
-    Tag =:= openai_request_failed; Tag =:= anthropic_request_failed ->
+    Tag =:= openai_request_failed; Tag =:= anthropic_request_failed;
+    Tag =:= gemini_request_failed ->
     (transport_error(Reason))#{code => Tag};
 public_error({default_model_unavailable, _}) -> #{code => default_model_unavailable};
 public_error({model_digest_mismatch, _}) -> #{code => model_digest_mismatch};

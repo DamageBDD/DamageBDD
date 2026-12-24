@@ -7,7 +7,7 @@ export function initLlmSettings({request, canManage}) {
   if (!root) return {refresh() {}, reset() {}, accessChanged() {}, setVisible() {}, poll() {}};
   const roles = [["learning", "Learning"], ["audit", "Audit"], ["patch", "Repair"],
     ["synthesis", "Synthesis"], ["chat", "Chat"], ["bdd", "BDD authoring & AI profiles"]];
-  const providers = {ollama: "Ollama", openai: "OpenAI", anthropic: "Claude / Anthropic"};
+  const providers = {ollama: "Ollama", openai: "OpenAI", anthropic: "Claude / Anthropic", gemini: "Google Gemini"};
   const fields = {id: "llmId", provider: "llmProvider", host: "llmHost", port: "llmPort",
     transport: "llmTransport", default_model: "llmModel", models: "llmModels", enabled: "llmEnabled",
     auth_type: "llmAuthType", credential_ref: "llmCredentialRef", max_inflight: "llmInflight",
@@ -226,13 +226,15 @@ export function initLlmSettings({request, canManage}) {
     } catch (e) {if (ticket === epoch) text("llmProbeResult", `Connection test failed: ${errorMessage(e)}`);}
     finally {if (ticket === epoch) {busy = false; controls();}}
   }
+  const defaultHost = p => p === "ollama" ? "127.0.0.1" : p === "openai" ? "api.openai.com" : p === "gemini" ? "generativelanguage.googleapis.com" : "api.anthropic.com";
+  const defaultEnv = p => p === "anthropic" ? "ANTHROPIC_API_KEY" : p === "openai" ? "OPENAI_API_KEY" : p === "gemini" ? "GEMINI_API_KEY" : "OLLAMA_API_KEY";
   function defaults(provider, id) {
     const local = provider === "ollama";
-    return {id, provider, enabled: false, host: local ? "127.0.0.1" : provider === "openai" ? "api.openai.com" : "api.anthropic.com",
+    return {id, provider, enabled: false, host: defaultHost(provider),
       port: local ? 11434 : 443, transport: local ? "tcp" : "tls", default_model: "", models: "all", roles: [],
       weight: 1, max_inflight: 1, timeout_ms: 180000, connect_timeout_ms: 5000, max_output_tokens: 4096,
       temperature: null, auth_type: local ? "none" : "environment",
-      credential_ref: local ? "" : provider === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY"};
+      credential_ref: local ? "" : defaultEnv(provider)};
   }
   for (const [key, id] of Object.entries(fields)) $(id).addEventListener("input", () => {
     const c = current(); if (!c || !granted || busy) return;
@@ -244,7 +246,7 @@ export function initLlmSettings({request, canManage}) {
       c[key] = key === "enabled" ? $(id).checked : numeric.has(key) ? (value === "" ? null : Number(value))
         : key === "models" ? (value.trim() === "all" ? "all" : value.split(",").map(v => v.trim()).filter(Boolean)) : value.trim();
       if (key === "auth_type") {
-        c.credential_ref = c.auth_type === "vault" ? (data?.config.connections.find(n => n.id === c.id && n.auth_type === "vault")?.credential_ref || "") : c.auth_type === "environment" ? (c.provider === "anthropic" ? "ANTHROPIC_API_KEY" : c.provider === "openai" ? "OPENAI_API_KEY" : "OLLAMA_API_KEY") : "";
+        c.credential_ref = c.auth_type === "vault" ? (data?.config.connections.find(n => n.id === c.id && n.auth_type === "vault")?.credential_ref || "") : c.auth_type === "environment" ? defaultEnv(c.provider) : "";
         fillEditor();
       }
       if (["id", "default_model", "enabled"].includes(key)) {renderConnections(); if (key === "id") renderRoles();}

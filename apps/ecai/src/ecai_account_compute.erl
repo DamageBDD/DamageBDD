@@ -178,13 +178,16 @@ connector(C) ->
 
 provider(<<"openai">>) -> openai;
 provider(<<"anthropic">>) -> anthropic;
+provider(<<"gemini">>) -> gemini;
 provider(<<"ollama">>) -> ollama;
 provider(_) -> throw(unsupported_compute_provider).
 default_host(openai) -> <<"api.openai.com">>;
 default_host(anthropic) -> <<"api.anthropic.com">>;
+default_host(gemini) -> <<"generativelanguage.googleapis.com">>;
 default_host(ollama) -> <<"ollama.com">>.
 endpoint(openai, <<"api.openai.com">>, 443, <<"tls">>) -> true;
 endpoint(anthropic, <<"api.anthropic.com">>, 443, <<"tls">>) -> true;
+endpoint(gemini, <<"generativelanguage.googleapis.com">>, 443, <<"tls">>) -> true;
 endpoint(ollama, <<"ollama.com">>, 443, <<"tls">>) -> true;
 endpoint(ollama, Host, Port, Transport) ->
     Allowed = application:get_env(ecai, account_compute_ollama_endpoints, []),
@@ -390,9 +393,12 @@ summarize_probe(_, _, _, _, _) -> {error, connection_test_failed}.
 probe_error({Tag, Status, _}) when Tag =:= openai_http_status; Tag =:= ollama_http_status ->
     probe_http_error(Status);
 probe_error({anthropic_http_status, Status}) -> probe_http_error(Status);
+probe_error({gemini_http_status, Status}) -> probe_http_error(Status);
 probe_error({Tag, Reason}) when Tag =:= openai_request_failed; Tag =:= ollama_request_failed;
-                                      Tag =:= anthropic_request_failed -> transport_error(Reason);
+                                      Tag =:= anthropic_request_failed;
+                                      Tag =:= gemini_request_failed -> transport_error(Reason);
 probe_error(anthropic_model_list_incomplete) -> connection_catalog_incomplete;
+probe_error(gemini_model_list_incomplete) -> connection_catalog_incomplete;
 probe_error(_) -> connection_test_failed.
 probe_http_error(Status) when Status =:= 401; Status =:= 403 -> connection_auth_failed;
 probe_http_error(429) -> provider_rate_limited;

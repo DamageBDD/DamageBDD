@@ -1129,7 +1129,7 @@
           <div class="api-explorer"><section class="surface api-list-panel"><label for="apiFilter" class="sr-only">Filter endpoints</label><input id="apiFilter" class="api-filter" type="search" placeholder="⌕  Filter endpoints"><div id="apiRoutes" class="api-route-list" aria-label="API endpoints"></div></section><section class="surface panel-pad api-request-panel"><div class="panel-heading"><div><div class="eyebrow">REQUEST</div><h2 id="apiRequestTitle">Choose an endpoint</h2></div><span class="status-tag" id="apiMethodTag">REST</span></div><p id="apiRequestDescription" class="context-hint">Select a route on the left to inspect its parameters.</p><form id="apiRequestForm" class="stack-form"><div id="apiPathParams"></div><div id="apiQueryParams"></div><div id="apiRequestBodyWrapper" hidden><label for="apiRequestBody">JSON body</label><textarea id="apiRequestBody" class="code-input" rows="9" spellcheck="false"></textarea></div><div class="inline-actions"><button type="submit" id="apiRequestSubmit" class="button button-primary" disabled>Send request ↗</button><button type="button" id="apiCopyResponse" class="button button-outline" disabled>Copy response</button></div></form><div class="form-meta"><span id="apiResponseMeta" role="status">No request sent.</span></div><pre id="apiResponse" class="code-display">Select an endpoint to get started.</pre></section></div>
         </section>
         <section class="view llm-settings" data-panel="ai-providers" aria-labelledby="llmSettingsTitle" hidden>
-          <div class="page-intro"><div class="eyebrow">SETTINGS · NODE-WIDE INFERENCE</div><h1 id="llmSettingsTitle">AI providers &amp; roles</h1><p>Connect Ollama, OpenAI and Claude. Assign workloads to the existing ECAI inference pool without changing execution or review permissions.</p></div>
+          <div class="page-intro"><div class="eyebrow">SETTINGS · NODE-WIDE INFERENCE</div><h1 id="llmSettingsTitle">AI providers &amp; roles</h1><p>Connect Ollama, OpenAI, Claude and Gemini. Assign workloads to the existing ECAI inference pool without changing execution or review permissions.</p></div>
           <div id="llmNotice" class="llm-notice" role="status" aria-live="polite">Sign in with a server-authorized node administrator account.</div>
           <div class="llm-summary">
             <article class="surface llm-stat"><span>Configuration</span><strong id="llmRevision">—</strong><small id="llmSource">Not loaded</small></article>
@@ -1145,7 +1145,7 @@
               <legend class="sr-only">Node inference configuration</legend>
               <div class="llm-workspace">
                 <section class="surface panel-pad"><div class="panel-heading"><div><div class="eyebrow">CONNECTIONS</div><h2>Provider registry</h2></div></div>
-                  <div class="llm-add"><label for="llmAddProvider" class="sr-only">New provider</label><select id="llmAddProvider"><option value="ollama">Ollama</option><option value="openai">OpenAI</option><option value="anthropic">Claude / Anthropic</option></select><button type="button" id="llmAdd" class="button button-outline">Add</button></div>
+                  <div class="llm-add"><label for="llmAddProvider" class="sr-only">New provider</label><select id="llmAddProvider"><option value="ollama">Ollama</option><option value="openai">OpenAI</option><option value="anthropic">Claude / Anthropic</option><option value="gemini">Google Gemini</option></select><button type="button" id="llmAdd" class="button button-outline">Add</button></div>
                   <button type="button" id="llmImportDeployment" class="button button-outline" disabled>Import missing deployment nodes (disabled)</button>
                   <div id="llmConnectionList" class="llm-connection-list" aria-label="Configured connections"></div>
                   <p class="context-hint">A connection is one endpoint and model policy. Several connections can use the same provider.</p>
@@ -1156,7 +1156,7 @@
                   <div id="llmEditor" hidden>
                     <div class="llm-field-grid">
                       <label>Connection ID<input id="llmId" maxlength="128" pattern="[A-Za-z0-9_.:\-]+" required></label>
-                      <label>Provider<select id="llmProvider"><option value="ollama">Ollama</option><option value="openai">OpenAI Responses</option><option value="anthropic">Claude / Anthropic Messages</option></select></label>
+                      <label>Provider<select id="llmProvider"><option value="ollama">Ollama</option><option value="openai">OpenAI Responses</option><option value="anthropic">Claude / Anthropic Messages</option><option value="gemini">Google Gemini</option></select></label>
                       <label>Host<input id="llmHost" maxlength="253" required spellcheck="false"></label>
                       <label>Port<input id="llmPort" type="number" min="1" max="65535" required></label>
                       <label>Transport<select id="llmTransport"><option value="tcp">HTTP · approved local / LAN</option><option value="tls">HTTPS · TLS</option></select></label>

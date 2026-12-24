@@ -19,10 +19,10 @@ resolve(Id) ->
 parse_node(L) when is_list(L) -> parse_node(maps:from_list(L));
 parse_node(N) when is_map(N) ->
     Id = ecai_eval_util:text(ecai_eval_util:bin(maps:get(id, N)), 128),
-    PB = ecai_eval_util:enum(ecai_eval_util:bin(maps:get(provider, N, ollama)), [<<"ollama">>, <<"openai">>, <<"anthropic">>]),
-    Provider = case PB of <<"ollama">> -> ollama; <<"openai">> -> openai; <<"anthropic">> -> anthropic end,
+    PB = ecai_eval_util:enum(ecai_eval_util:bin(maps:get(provider, N, ollama)), [<<"ollama">>, <<"openai">>, <<"anthropic">>, <<"gemini">>]),
+    Provider = case PB of <<"ollama">> -> ollama; <<"openai">> -> openai; <<"anthropic">> -> anthropic; <<"gemini">> -> gemini end,
     Model = ecai_eval_util:text(ecai_eval_util:bin(maps:get(default_model, N, maps:get(model, N, <<>>))), 256),
-    Host = maps:get(host, N, case Provider of ollama -> "localhost"; openai -> "api.openai.com"; anthropic -> "api.anthropic.com" end),
+    Host = maps:get(host, N, case Provider of ollama -> "localhost"; openai -> "api.openai.com"; anthropic -> "api.anthropic.com"; gemini -> "generativelanguage.googleapis.com" end),
     HB = ecai_eval_util:bin(Host),
     Remote = not lists:member(HB, [<<"localhost">>, <<"127.0.0.1">>, <<"::1">>]),
     Port = maps:get(port, N, case Provider of ollama -> 11434; _ -> 443 end),
@@ -35,9 +35,10 @@ parse_node(N) when is_map(N) ->
     Revision = ecai_eval_util:bin(maps:get(model_revision, N, <<"unverified-model-alias">>)),
     Base = #{<<"id">> => Id, <<"provider">> => PB, <<"model">> => Model,
              <<"model_revision">> => Revision, <<"remote">> => Remote},
+    DefaultBasePath = case Provider of gemini -> "/v1beta"; _ -> "/v1" end,
     Fingerprint = ecai_eval_util:hash(Base#{<<"host">> => HB, <<"port">> => Port,
         <<"transport">> => ecai_eval_util:bin(Transport),
-        <<"base_path">> => ecai_eval_util:bin(maps:get(base_path, N, "/v1")),
+        <<"base_path">> => ecai_eval_util:bin(maps:get(base_path, N, DefaultBasePath)),
         <<"temperature">> => maps:get(temperature, N, case Provider of ollama -> 0; _ -> null end),
         <<"reasoning_effort">> => ecai_eval_util:bin(maps:get(reasoning_effort, N, unspecified))}),
     SafeOpts = maps:with([auth, tls_opts, proxy, base_path, temperature, reasoning_effort,
@@ -59,6 +60,7 @@ call(Target, Messages, Config, NodePolicy) ->
                 {ok, Text, Meta} when is_binary(Text) ->
                     ecai_eval_util:require(byte_size(Text) =< maps:get(<<"max_response_bytes">>, NodePolicy), response_too_large),
                     ecai_eval_util:require(maps:get(done_reason, Meta, undefined) =/= <<"length">>, output_truncated),
+                    ecai_eval_util:require(maps:get(done_reason, Meta, undefined) =/= <<"MAX_TOKENS">>, output_truncated),
                     case maps:get(provider, Meta, undefined) of
                         openai -> ecai_eval_util:require(maps:get(status, Meta, undefined) =:= <<"completed">>, provider_incomplete);
                         _ -> ok

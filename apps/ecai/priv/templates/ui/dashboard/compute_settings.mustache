@@ -16,14 +16,14 @@
     </fieldset>
     <div class="account-compute-price"><strong id="accountComputePrice">Sign in to view the node tariff</strong><small id="accountComputeAvailability"></small></div>
     <div class="account-compute-section-heading"><h3>Your providers</h3><button id="accountComputeAdd" class="button button-primary" type="button" disabled>Add provider</button></div>
-    <div id="accountComputeEmpty" class="account-compute-empty"><strong>Connect your first provider</strong><p>Add OpenAI, Claude or Ollama. Fetch its current models, choose one and save it as your default.</p></div>
+    <div id="accountComputeEmpty" class="account-compute-empty"><strong>Connect your first provider</strong><p>Add OpenAI, Claude, Gemini or Ollama. Fetch its current models, choose one and save it as your default.</p></div>
     <div id="accountComputeConnections" class="account-compute-providers" aria-label="Saved account providers"></div>
     <section id="accountComputeEditor" class="account-compute-editor" aria-labelledby="accountComputeEditorTitle" hidden>
       <h3 id="accountComputeEditorTitle">Connect a provider</h3>
       <form id="accountComputeForm" autocomplete="off">
         <fieldset id="accountComputeFields" disabled>
           <div class="account-compute-grid">
-            <label>Provider<select id="accountComputeProvider"><option value="openai">OpenAI</option><option value="anthropic">Claude / Anthropic</option><option value="ollama">Ollama</option></select></label>
+            <label>Provider<select id="accountComputeProvider"><option value="openai">OpenAI</option><option value="anthropic">Claude / Anthropic</option><option value="gemini">Google Gemini</option><option value="ollama">Ollama</option></select></label>
             <label class="account-compute-wide">API key<input id="accountComputeApiKey" type="password" maxlength="8192" autocomplete="new-password" spellcheck="false" placeholder="Paste a key, or leave blank to keep the saved key"></label>
           </div>
           <p id="accountComputeKeyStatus" class="account-compute-key-status" role="status">No API key saved</p>

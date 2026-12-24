@@ -860,6 +860,10 @@ provider_node_defaults(anthropic) ->
     #{host => "api.anthropic.com", port => 443, transport => tls, proxy => direct,
       base_path => "/v1", auth => #{type => bearer_env, env => "ANTHROPIC_API_KEY"},
       max_output_tokens => 4096, max_response_bytes => 8388608, response_decode => json_binary};
+provider_node_defaults(gemini) ->
+    #{host => "generativelanguage.googleapis.com", port => 443, transport => tls, proxy => direct,
+      base_path => "/v1beta", auth => #{type => bearer_env, env => "GEMINI_API_KEY"},
+      max_output_tokens => 4096, max_response_bytes => 8388608, response_decode => json_binary};
 provider_node_defaults(openai) ->
     #{
         host => "api.openai.com",
@@ -889,6 +893,7 @@ node_default_model(Node, Provider, Models) ->
 provider_default_model(ollama) ->
     to_binary(application:get_env(ecai, code_ollama_model, "qwen3-coder:30b"));
 provider_default_model(anthropic) -> <<>>;
+provider_default_model(gemini) -> <<>>;
 provider_default_model(openai) ->
     to_binary(application:get_env(ecai, code_openai_model, "gpt-5.6-sol")).
 
@@ -930,6 +935,8 @@ node_auth(Node, _Provider, _Default) when is_map_key(api_key_secret, Node) ->
     };
 node_auth(_Node, anthropic, undefined) ->
     #{type => bearer_env, env => "ANTHROPIC_API_KEY"};
+node_auth(_Node, gemini, undefined) ->
+    #{type => bearer_env, env => "GEMINI_API_KEY"};
 node_auth(_Node, openai, undefined) ->
     #{type => bearer_env, env => "OPENAI_API_KEY"};
 node_auth(_Node, _Provider, Default) ->
@@ -1061,6 +1068,7 @@ inference_digest_matches(Node, Model, Digest) ->
     case {maps:get(provider, Node, ollama), Digest} of
         {openai, _} -> true;
         {anthropic, _} -> true;
+        {gemini, _} -> true;
         {ollama, <<>>} -> true;
         {ollama, _} -> model_digest(Node, Model) =:= Digest
     end.
@@ -1836,6 +1844,8 @@ definitely_not_sent({ollama_request_failed, Reason}) ->
     pre_send_transport_error(Reason);
 definitely_not_sent({anthropic_request_failed, Reason}) ->
     pre_send_transport_error(Reason);
+definitely_not_sent({gemini_request_failed, Reason}) ->
+    pre_send_transport_error(Reason);
 definitely_not_sent({openai_request_failed, Reason}) ->
     pre_send_transport_error(Reason);
 definitely_not_sent({missing_auth_environment_variable, _}) ->
@@ -1865,6 +1875,11 @@ definitely_not_sent(anthropic_api_key_required) -> true;
 definitely_not_sent(invalid_anthropic_request) -> true;
 definitely_not_sent(invalid_anthropic_temperature) -> true;
 definitely_not_sent(anthropic_tools_not_supported) -> true;
+definitely_not_sent(gemini_api_key_required) -> true;
+definitely_not_sent(invalid_gemini_model) -> true;
+definitely_not_sent(invalid_gemini_request) -> true;
+definitely_not_sent(invalid_gemini_temperature) -> true;
+definitely_not_sent(gemini_tools_not_supported) -> true;
 definitely_not_sent(empty_bearer_token) ->
     true;
 definitely_not_sent(_) ->
@@ -1892,6 +1907,7 @@ receipt_error_tag(_) ->
     inference_error.
 
 default_billing_sensitive(anthropic, _Host) -> true;
+default_billing_sensitive(gemini, _Host) -> true;
 default_billing_sensitive(openai, _Host) ->
     true;
 default_billing_sensitive(ollama, Host) ->
@@ -1912,6 +1928,9 @@ sha256_hex(Bin) when is_binary(Bin) ->
 normalize_provider(anthropic) -> anthropic;
 normalize_provider(<<"anthropic">>) -> anthropic;
 normalize_provider("anthropic") -> anthropic;
+normalize_provider(gemini) -> gemini;
+normalize_provider(<<"gemini">>) -> gemini;
+normalize_provider("gemini") -> gemini;
 normalize_provider(ollama) -> ollama;
 normalize_provider(openai) -> openai;
 normalize_provider(<<"ollama">>) -> ollama;

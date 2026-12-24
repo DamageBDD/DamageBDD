@@ -19,6 +19,8 @@
 -ifdef(TEST).
 -export([decode_json/1, ollama_generation_options/1, anthropic_payload/3,
          decode_anthropic_response/3, anthropic_headers/1, anthropic_native_options/1,
+         gemini_payload/3, decode_gemini_response/3, gemini_headers/1,
+         gemini_native_options/1, normalize_gemini_model_id/1,
          bounded_native_request/2, ollama_rate_limit/1]).
 -endif.
 
@@ -96,6 +98,7 @@ evaluation_chat_with_meta(Messages, Opts0) when is_list(Messages), is_map(Opts0)
             end;
         openai -> openai_request(Messages, false, Opts);
         anthropic -> anthropic_request(Messages, false, Opts);
+        gemini -> gemini_request(Messages, false, Opts);
         _ -> {error, evaluation_provider_not_supported}
     end.
 
@@ -113,6 +116,7 @@ probe(Opts0) when is_map(Opts0) ->
         ollama -> ollama_probe(Opts);
         openai -> openai_probe(Opts);
         anthropic -> anthropic_probe(Opts);
+        gemini -> gemini_probe(Opts);
         Provider -> {error, {unsupported_inference_provider, Provider}}
     end.
 
@@ -123,6 +127,7 @@ request(Prompt0, JsonMode, Opts0) ->
         ollama -> ollama_request(Prompt, JsonMode, Opts);
         openai -> openai_request(Prompt, JsonMode, Opts);
         anthropic -> anthropic_request(Prompt, JsonMode, Opts);
+        gemini -> gemini_request(Prompt, JsonMode, Opts);
         Provider -> {error, {unsupported_inference_provider, Provider}}
     end.
 
@@ -136,6 +141,11 @@ native_request(Kind, Request0, Opts0) ->
                 ok -> anthropic_native_request(Kind, Request0, Opts);
                 {error, _} = Error -> Error
             end;
+        gemini ->
+            case gemini_native_options(Request0) of
+                ok -> gemini_native_request(Kind, Request0, Opts);
+                {error, _} = Error -> Error
+            end;
         Provider -> {error, {unsupported_inference_provider, Provider}}
     end.
 
@@ -146,6 +156,7 @@ provider_defaults(Opts0) ->
             ollama -> defaults();
             openai -> openai_defaults();
             anthropic -> anthropic_defaults();
+            gemini -> gemini_defaults();
             _ -> #{}
         end,
     maps:merge(Base, Opts0#{provider => Provider}).
@@ -174,9 +185,20 @@ anthropic_defaults() ->
       max_output_tokens => 4096, max_response_bytes => 8388608,
       response_decode => json_binary}.
 
+gemini_defaults() ->
+    #{provider => gemini, host => "generativelanguage.googleapis.com", port => 443,
+      transport => tls, proxy => direct, base_path => "/v1beta",
+      timeout => ?DEFAULT_TIMEOUT, connect_timeout => ?DEFAULT_CONNECT_TIMEOUT,
+      auth => #{type => bearer_env, env => "GEMINI_API_KEY"},
+      max_output_tokens => 4096, max_response_bytes => 8388608,
+      response_decode => json_binary}.
+
 normalize_provider(anthropic) -> anthropic;
 normalize_provider(<<"anthropic">>) -> anthropic;
 normalize_provider("anthropic") -> anthropic;
+normalize_provider(gemini) -> gemini;
+normalize_provider(<<"gemini">>) -> gemini;
+normalize_provider("gemini") -> gemini;
 normalize_provider(ollama) -> ollama;
 normalize_provider(openai) -> openai;
 normalize_provider(<<"ollama">>) -> ollama;
@@ -630,6 +652,7 @@ auth_headers(Opts) ->
     end.
 
 default_auth(anthropic) -> #{type => bearer_env, env => "ANTHROPIC_API_KEY"};
+default_auth(gemini) -> #{type => bearer_env, env => "GEMINI_API_KEY"};
 default_auth(openai) -> #{type => bearer_env, env => "OPENAI_API_KEY"};
 default_auth(_) -> none.
 
@@ -1280,6 +1303,271 @@ anthropic_native_request(generate, Request, Opts0) ->
         Prompt when is_binary(Prompt) ->
             Opts = maybe_native_system(Opts0, mget(<<"system">>, Request, <<>>)),
             case anthropic_request(Prompt, false, Opts) of
+                {ok, Text, Meta} ->
+                    {ok, synthetic_generate_response(Text, Meta, maps:get(model, Opts)), Meta};
+                Error -> Error
+            end;
+        _ -> {error, invalid_native_generate_prompt}
+    end.
+
+%% Native Google Gemini adapter (/v1beta/models/<id>:generateContent).
+%% Uses x-goog-api-key header via the shared env/file/node-vault resolver.
+gemini_headers(Opts) ->
+    case resolve_auth(maps:get(auth, Opts, default_auth(gemini))) of
+        {ok, [{<<"authorization">>, <<"Bearer ", Key/binary>>}]} ->
+            {ok, [{<<"x-goog-api-key">>, Key},
+                  {<<"accept">>, <<"application/json">>}]};
+        {ok, _} -> {error, gemini_api_key_required};
+        {error, _} = Error -> Error
+    end.
+
+normalize_gemini_model_id(Model0) ->
+    Bin = to_binary(Model0),
+    Stripped = case Bin of
+        <<"models/", Rest/binary>> -> Rest;
+        _ -> Bin
+    end,
+    case valid_catalog_id(Stripped) andalso
+         binary:match(Stripped, [<<"/">>, <<"..">>, <<"?">>, <<"#">>, <<"\\">>]) =:= nomatch of
+        true -> {ok, Stripped};
+        false -> error
+    end.
+
+gemini_probe(Opts) ->
+    case gemini_headers(Opts) of
+        {ok, Headers} ->
+            Deadline = erlang:monotonic_time(millisecond) + catalog_timeout(Opts),
+            gemini_catalog_page(Opts, catalog_headers(Headers), Deadline,
+                undefined, #{}, #{}, 0, 0, 0);
+        Error -> Error
+    end.
+
+gemini_catalog_page(Opts, Headers, Deadline, PageToken, Seen, Models, Pages, Count, Bytes) ->
+    Remaining = Deadline - erlang:monotonic_time(millisecond),
+    case {Remaining > 0, Pages < ?CATALOG_MAX_PAGES} of
+        {false, _} -> {error, {gemini_request_failed, timeout}};
+        {_, false} -> {error, gemini_model_list_incomplete};
+        {true, true} ->
+            Query = case PageToken of
+                undefined -> "";
+                _ -> "&" ++ uri_string:compose_query([{"pageToken", unicode:characters_to_list(PageToken)}])
+            end,
+            case damage_gun:get(maps:get(host, Opts), maps:get(port, Opts),
+                    api_path(Opts, "/models?pageSize=1000" ++ Query), Headers,
+                    catalog_request_opts(Opts, Remaining)) of
+                {ok, #{status := 200, json := Json} = Response} ->
+                    PageBytes = catalog_response_bytes(Response),
+                    case {erlang:monotonic_time(millisecond) < Deadline,
+                          PageBytes =< ?CATALOG_MAX_PAGE_BYTES andalso
+                          Bytes + PageBytes =< ?CATALOG_MAX_TOTAL_BYTES} of
+                        {false, _} -> {error, {gemini_request_failed, timeout}};
+                        {_, false} -> {error, gemini_model_list_incomplete};
+                        {true, true} ->
+                            gemini_catalog_result(Json, Opts, Headers, Deadline,
+                                Seen, Models, Pages + 1, Count, Bytes + PageBytes)
+                    end;
+                {ok, #{status := Status}} -> {error, {gemini_http_status, Status}};
+                {error, Reason} -> {error, {gemini_request_failed, Reason}};
+                _ -> {error, invalid_model_catalog}
+            end
+    end.
+
+gemini_catalog_result(Json, Opts, Headers, Deadline, Seen, Models, Pages, Count, Bytes) ->
+    case mget(<<"models">>, Json, undefined) of
+        Entries when is_list(Entries), Count + length(Entries) =< ?CATALOG_MAX_MODELS ->
+            case gemini_page_models(Entries, []) of
+                {ok, Pairs} ->
+                    Combined = maps:merge(Models, maps:from_list(Pairs)),
+                    case mget(<<"nextPageToken">>, Json, undefined) of
+                        Next when Next =:= undefined; Next =:= null; Next =:= <<>> ->
+                            {ok, #{provider => gemini, models => Combined}};
+                        Next when is_binary(Next), byte_size(Next) =< 512 ->
+                            case Entries =/= [] andalso not maps:is_key(Next, Seen) of
+                                true ->
+                                    gemini_catalog_page(Opts, Headers, Deadline, Next,
+                                        Seen#{Next => true}, Combined, Pages,
+                                        Count + length(Entries), Bytes);
+                                false ->
+                                    {error, gemini_model_list_incomplete}
+                            end;
+                        _ ->
+                            {error, invalid_model_catalog}
+                    end;
+                error ->
+                    {error, invalid_model_catalog}
+            end;
+        Entries when is_list(Entries) ->
+            {error, gemini_model_list_incomplete};
+        _ ->
+            {error, invalid_model_catalog}
+    end.
+
+gemini_page_models([], Acc) ->
+    {ok, lists:reverse(Acc)};
+gemini_page_models([M | Rest], Acc) when is_map(M) ->
+    case normalize_gemini_model_id(mget(<<"name">>, M, undefined)) of
+        {ok, Id} ->
+            Methods = mget(<<"supportedGenerationMethods">>, M, [<<"generateContent">>]),
+            SupportsGen = is_list(Methods) andalso lists:member(<<"generateContent">>, Methods),
+            case SupportsGen of
+                true ->
+                    Info = #{provider => gemini,
+                             digest => <<>>,
+                             display_name => mget(<<"displayName">>, M, undefined)},
+                    gemini_page_models(Rest, [{Id, Info} | Acc]);
+                false ->
+                    gemini_page_models(Rest, Acc)
+            end;
+        error ->
+            error
+    end;
+gemini_page_models(_, _) ->
+    error.
+
+gemini_request(Prompt, JsonMode, Opts) ->
+    case {gemini_headers(Opts), normalize_gemini_model_id(maps:get(model, Opts, <<>>)),
+          gemini_payload(Prompt, JsonMode, Opts)} of
+        {{error, _} = Error, _, _} -> Error;
+        {_, error, _} -> {error, invalid_gemini_model};
+        {_, _, {error, _} = Error} -> Error;
+        {{ok, Headers}, {ok, ModelId}, {ok, Payload}} ->
+            Started = erlang:monotonic_time(millisecond),
+            Suffix = "/models/" ++ binary_to_list(ModelId) ++ ":generateContent",
+            case damage_gun:post(maps:get(host, Opts), maps:get(port, Opts),
+                    api_path(Opts, Suffix),
+                    [{<<"content-type">>, <<"application/json">>} | Headers],
+                    jsx:encode(Payload), request_opts(Opts, maps:get(timeout, Opts))) of
+                {ok, #{status := Status, json := Json}} when Status >= 200, Status < 300 ->
+                    case decode_gemini_response(Json, elapsed_ms(Started), Opts#{model => ModelId}) of
+                        {ok, Text, Meta} -> finish_decoded_response(JsonMode, Text, Meta);
+                        Error -> Error
+                    end;
+                {ok, #{status := Status}} -> {error, {gemini_http_status, Status}};
+                {error, Reason} -> {error, {gemini_request_failed, Reason}}
+            end
+    end.
+
+gemini_payload(Prompt, JsonMode, Opts) ->
+    try
+        {Contents, Systems} = gemini_messages(Prompt),
+        {ok, _} = normalize_gemini_model_id(maps:get(model, Opts, <<>>)),
+        Max = maps:get(max_output_tokens, Opts, 4096),
+        true = is_integer(Max) andalso Max > 0,
+        System0 = to_binary(maps:get(system, Opts, <<>>)),
+        Hint = case JsonMode of
+            true -> <<"Return only one valid JSON object. No markdown or commentary.">>;
+            false -> <<>>
+        end,
+        System = iolist_to_binary(lists:join(<<"\n\n">>,
+            [S || S <- [System0 | Systems] ++ [Hint], S =/= <<>>])),
+        Gen0 = #{<<"maxOutputTokens">> => Max},
+        Gen1 = case JsonMode of
+            true -> Gen0#{<<"responseMimeType">> => <<"application/json">>};
+            false -> Gen0
+        end,
+        Gen2 = case maps:get(temperature, Opts, undefined) of
+            undefined -> Gen1;
+            T when is_number(T), T >= 0, T =< 2 -> Gen1#{<<"temperature">> => T};
+            _ -> throw(invalid_gemini_temperature)
+        end,
+        Base = #{<<"contents">> => Contents, <<"generationConfig">> => Gen2},
+        WithSystem = case System of
+            <<>> -> Base;
+            _ -> Base#{<<"systemInstruction">> => #{<<"parts">> => [#{<<"text">> => System}]}}
+        end,
+        {ok, WithSystem}
+    catch
+        throw:Why -> {error, Why};
+        _:_ -> {error, invalid_gemini_request}
+    end.
+
+gemini_messages(Prompt) when is_binary(Prompt) ->
+    {[#{<<"role">> => <<"user">>, <<"parts">> => [#{<<"text">> => Prompt}]}], []};
+gemini_messages(Messages) when is_list(Messages), Messages =/= [] ->
+    {Conversation, Systems} = lists:foldl(fun(M, {Cs, Ss}) ->
+        true = is_map(M),
+        true = maps:get(<<"tool_calls">>, M, []) =:= [],
+        true = maps:get(<<"images">>, M, []) =:= [],
+        Content = maps:get(<<"content">>, M),
+        true = is_binary(Content),
+        case maps:get(<<"role">>, M) of
+            <<"system">> -> {Cs, [Content | Ss]};
+            <<"developer">> -> {Cs, [Content | Ss]};
+            <<"user">> ->
+                {[#{<<"role">> => <<"user">>, <<"parts">> => [#{<<"text">> => Content}]} | Cs], Ss};
+            R when R =:= <<"assistant">>; R =:= <<"model">> ->
+                {[#{<<"role">> => <<"model">>, <<"parts">> => [#{<<"text">> => Content}]} | Cs], Ss};
+            _ -> throw(gemini_tools_not_supported)
+        end
+    end, {[], []}, Messages),
+    true = Conversation =/= [],
+    {lists:reverse(Conversation), lists:reverse(Systems)}.
+
+decode_gemini_response(#{<<"candidates">> := [#{<<"finishReason">> := <<"MAX_TOKENS">>} | _]}, _, _) ->
+    {error, gemini_truncated};
+decode_gemini_response(#{<<"candidates">> := [Candidate | _]} = Json, WallMs, Opts)
+  when is_map(Candidate) ->
+    Finish = mget(<<"finishReason">>, Candidate, <<"STOP">>),
+    Content = mget(<<"content">>, Candidate, #{}),
+    Parts = mget(<<"parts">>, Content, []),
+    case Finish =:= <<"STOP">> andalso is_list(Parts) andalso Parts =/= [] andalso
+         lists:all(fun
+             (#{<<"text">> := T} = P) when is_binary(T) ->
+                 not maps:is_key(<<"functionCall">>, P) andalso not maps:is_key(<<"executableCode">>, P);
+             (_) -> false
+         end, Parts) of
+        true ->
+            Visible = [maps:get(<<"text">>, P) || P <- Parts,
+                       maps:get(<<"thought">>, P, false) =/= true],
+            Text = iolist_to_binary(Visible),
+            Usage = mget(<<"usageMetadata">>, Json, #{}),
+            Model = case mget(<<"modelVersion">>, Json, to_binary(maps:get(model, Opts, <<>>))) of
+                <<>> -> to_binary(maps:get(model, Opts, <<>>));
+                M -> to_binary(M)
+            end,
+            Meta = #{provider => gemini,
+                     model => Model,
+                     response_id => mget(<<"responseId">>, Json, undefined),
+                     done_reason => Finish,
+                     input_tokens => mget(<<"promptTokenCount">>, Usage, undefined),
+                     output_tokens => mget(<<"candidatesTokenCount">>, Usage, undefined),
+                     total_tokens => mget(<<"totalTokenCount">>, Usage, undefined),
+                     wall_duration_ms => WallMs},
+            case Text of
+                <<>> -> {error, gemini_empty_output};
+                _ -> {ok, Text, Meta}
+            end;
+        false ->
+            {error, gemini_unsupported_content}
+    end;
+decode_gemini_response(_, _, _) ->
+    {error, gemini_invalid_response}.
+
+gemini_native_options(Request) ->
+    Unsupported = [<<"tools">>, <<"images">>, <<"options">>, <<"format">>,
+                   <<"context">>, <<"suffix">>, <<"raw">>, <<"think">>],
+    case [K || K <- Unsupported,
+               not lists:member(mget(K, Request, undefined), [undefined, null, false, [], #{}, <<>>])] of
+        [] -> ok;
+        [K | _] -> {error, {unsupported_native_option, gemini, K}}
+    end.
+
+gemini_native_request(chat, Request, Opts0) ->
+    case mget(<<"tools">>, Request, []) of
+        [] ->
+            Opts = maybe_native_system(Opts0, mget(<<"system">>, Request, <<>>)),
+            case gemini_request(mget(<<"messages">>, Request, []), false, Opts) of
+                {ok, Text, Meta} ->
+                    {ok, synthetic_chat_response(Text, Meta, maps:get(model, Opts)), Meta};
+                Error -> Error
+            end;
+        _ -> {error, gemini_tools_not_supported}
+    end;
+gemini_native_request(generate, Request, Opts0) ->
+    case mget(<<"prompt">>, Request, undefined) of
+        Prompt when is_binary(Prompt) ->
+            Opts = maybe_native_system(Opts0, mget(<<"system">>, Request, <<>>)),
+            case gemini_request(Prompt, false, Opts) of
                 {ok, Text, Meta} ->
                     {ok, synthetic_generate_response(Text, Meta, maps:get(model, Opts)), Meta};
                 Error -> Error

@@ -312,6 +312,7 @@ validate_auth(C, Base) ->
 
 endpoint_allowed(openai, <<"api.openai.com">>, 443, tls, _) -> true;
 endpoint_allowed(anthropic, <<"api.anthropic.com">>, 443, tls, _) -> true;
+endpoint_allowed(gemini, <<"generativelanguage.googleapis.com">>, 443, tls, _) -> true;
 endpoint_allowed(ollama, Host, Port, Transport, Base) ->
     %% Loopback inference is available by default ONLY on the Ollama port.
     %% Additional LAN ports/hosts must be declared by the deployment operator.
@@ -328,7 +329,7 @@ endpoint_allowed(ollama, Host, Port, Transport, Base) ->
         bin(maps:get(host, N, <<>>)) =:= Host andalso maps:get(port, N, 11434) =:= Port andalso
         maps:get(transport, N, tcp) =:= Transport
     end, Declared);
-endpoint_allowed(P, Host, Port, Transport, Base) when P =:= openai; P =:= anthropic ->
+endpoint_allowed(P, Host, Port, Transport, Base) when P =:= openai; P =:= anthropic; P =:= gemini ->
     case ecai_ollama_pool:validate_nodes(Base) of
         {ok, Ns} -> lists:any(fun(N) ->
             maps:get(provider, N) =:= P andalso bin(maps:get(host, N)) =:= Host andalso
@@ -341,7 +342,7 @@ is_local(ollama, H) -> lists:member(H, [<<"127.0.0.1">>, <<"::1">>, <<"localhost
 is_local(_, _) -> false.
 
 allowed_envs(Base) ->
-    Builtin = [<<"OPENAI_API_KEY">>, <<"ANTHROPIC_API_KEY">>, <<"OLLAMA_API_KEY">>],
+    Builtin = [<<"OPENAI_API_KEY">>, <<"ANTHROPIC_API_KEY">>, <<"GEMINI_API_KEY">>, <<"OLLAMA_API_KEY">>],
     Extra = [bin(E) || E <- application:get_env(ecai, llm_settings_allowed_envs, [])],
     Inherited = [bin(E) || N0 <- Base, N <- [as_map(N0)],
         E <- [maps:get(api_key_env, N, auth_env(maps:get(auth, N, none)))], E =/= undefined],
@@ -386,7 +387,8 @@ optional_option(K, null, N) -> maps:remove(K, N);
 optional_option(K, V, N) -> N#{K => V}.
 inherited_auth(N, P) ->
     Default = case P of openai -> #{type => bearer_env, env => "OPENAI_API_KEY"};
-        anthropic -> #{type => bearer_env, env => "ANTHROPIC_API_KEY"}; _ -> none end,
+        anthropic -> #{type => bearer_env, env => "ANTHROPIC_API_KEY"};
+        gemini -> #{type => bearer_env, env => "GEMINI_API_KEY"}; _ -> none end,
     case N of
         #{auth := A} -> A;
         #{api_key_env := E} -> #{type => bearer_env, env => E};
@@ -568,6 +570,7 @@ role(<<"bdd">>) -> bdd.
 provider(<<"ollama">>) -> ollama;
 provider(<<"openai">>) -> openai;
 provider(<<"anthropic">>) -> anthropic;
+provider(<<"gemini">>) -> gemini;
 provider(_) -> throw(invalid_provider).
 transport(<<"tcp">>) -> tcp;
 transport(<<"tls">>) -> tls;

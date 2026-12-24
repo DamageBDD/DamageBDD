@@ -25,6 +25,7 @@ invoke(_, _) -> {error, invalid_profile}.
 complete(#{provider := openai, status := <<"completed">>}) -> true;
 complete(#{provider := openai}) -> false;
 complete(#{done_reason := <<"length">>}) -> false;
+complete(#{done_reason := <<"MAX_TOKENS">>}) -> false;
 complete(_) -> true.
 
 normalize_result(Text, Meta) when is_binary(Text), byte_size(Text) > 0, is_map(Meta) ->

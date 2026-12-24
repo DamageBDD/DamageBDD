@@ -4,10 +4,11 @@
   const $ = id => document.getElementById(id);
   const endpoint = '/ecai/compute/connectors';
   const fields = ['id', 'provider', 'model', 'enabled', 'host', 'port', 'transport', 'max_output_tokens'];
-  const names = {openai: 'OpenAI', anthropic: 'Claude / Anthropic', ollama: 'Ollama'};
+  const names = {openai: 'OpenAI', anthropic: 'Claude / Anthropic', gemini: 'Google Gemini', ollama: 'Ollama'};
   const defaults = {
     openai: {host: 'api.openai.com', port: 443, transport: 'tls'},
     anthropic: {host: 'api.anthropic.com', port: 443, transport: 'tls'},
+    gemini: {host: 'generativelanguage.googleapis.com', port: 443, transport: 'tls'},
     ollama: {host: 'ollama.com', port: 443, transport: 'tls'}
   };
   let request, toast, openLogin, currentToken, ready = false, snapshot = null;

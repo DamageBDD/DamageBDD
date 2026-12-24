@@ -966,6 +966,9 @@ requested_provider(Value) -> inference_provider(Value).
 inference_provider(anthropic) -> anthropic;
 inference_provider(<<"anthropic">>) -> anthropic;
 inference_provider("anthropic") -> anthropic;
+inference_provider(gemini) -> gemini;
+inference_provider(<<"gemini">>) -> gemini;
+inference_provider("gemini") -> gemini;
 inference_provider(openai) -> openai;
 inference_provider(ollama) -> ollama;
 inference_provider(<<"openai">>) -> openai;
