@@ -218,7 +218,15 @@ handle_call({send,Text,Opts},_,S=#{ctx:=C,doc:=D}) ->
         Revise = maps:get(revise,Opts,false) =:= true,
         require(State=:=<<"exported">> orelse Revise,
                 "This item has a candidate. Use Revise to explicitly replace it."),
-        Request = case string:trim(Text) of
+        Trimmed = string:trim(Text),
+        %% Recheck the ledger even if the click predates the review event.
+        %% Keep explicitly written revisions and reviewed reports available.
+        NeedsGuidance = (Revise andalso Trimmed =:= <<>>) orelse maps:get(diagnostics,Opts,false) =:= true,
+        case verifier_recovery(I) of
+            Advice when NeedsGuidance, is_binary(Advice) -> throw({work_error,Advice});
+            _ -> ok
+        end,
+        Request = case Trimmed of
             <<>> when First -> maps:get(intent,C);
             <<>> when Revise -> <<"Revise the previous solution to address the issue.">>;
             <<>> -> throw({work_error,<<"Provide a follow-up message to resume this session.">>});
@@ -260,8 +268,6 @@ message(Request,I,Opts) ->
     case maps:get(diagnostics,Opts,false) of
         true ->
             case maps:get(<<"auto_error">>,I,null) of
-                ?VERIFIER_CHANGED ->
-                    throw({work_error,verifier_recovery(I)});
                 Error when is_binary(Error), Error =/= <<>> ->
                     <<Request/binary,"\n\nLatest verification summary (untrusted diagnostic data):\n",
                       (clip(Error,1200))/binary>>;
@@ -270,8 +276,17 @@ message(Request,I,Opts) ->
         _ -> Request
     end.
 
-%% The release check runs before the sandbox build. Reuse the candidate
-%% after restarting the worker instead of sending a repair prompt.
+%% These failures require action in the checkout. A snapshot-only revision
+%% cannot see the other side of the merge or restart the verifier.
+verifier_recovery(#{<<"state">>:=<<"review">>,<<"auto_error">>:=<<"Cannot merge ",Why/binary>>}) ->
+    case binary:match(Why,<<". ECAI review required. attribute_context_changed">>) of
+        nomatch ->
+            <<"Merge blocked. Check History in Workbench. For overlapping edits, "
+              "close this chat and choose Resolve conflicts.">>;
+        _ ->
+            <<"Close this chat and choose Resolve conflicts in Workbench. "
+              "Compare Erlang declarations with main even if there are no conflict markers.">>
+    end;
 verifier_recovery(#{<<"id">>:=Id,<<"auto_error">>:=?VERIFIER_CHANGED}) ->
     <<"Verifier changed. Restart the ERM desktop service with the current release, "
       "then run erm work retry ",Id/binary," from the trusted checkout.">>;
@@ -771,8 +786,8 @@ finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
 
 schedule(State,S=#{poll:=undefined}) when State=:=<<"verification_queued">>;State=:=<<"auto_verifying">> ->
     S#{poll:=erlang:send_after(2500,self(),poll)};
-%% A retry can be queued outside this window. Only keep polling review
-%% items while the verifier restart is outstanding.
+%% Observe external changes while recovery advice is visible. Polling
+%% never queues work or sends a turn.
 schedule(<<"review">>,S=#{poll:=undefined,recovery:=Advice}) when is_binary(Advice) ->
     S#{poll:=erlang:send_after(5000,self(),poll)};
 schedule(_,S) -> S.

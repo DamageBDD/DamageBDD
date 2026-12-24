@@ -242,6 +242,9 @@ status_label(_, V, #{<<"state">> := <<"queued">>}) when V =:= doctor; V =:= stat
 status_label(_, V, _) when V =:= doctor; V =:= status -> <<"Checkout needs attention">>;
 status_label(_, _, #{<<"state">> := S, <<"auto_error">> := <<"Verification aborted">>})
   when S =:= <<"review">>; S =:= <<"queued">> -> <<"Verification aborted">>;
+status_label(unmerged, history, #{<<"state">> := <<"review">>,
+                                  <<"auto_error">> := <<"Cannot merge ",_/binary>>}) ->
+    <<"Merge blocked">>;
 status_label(_, export, #{<<"state">> := <<"exported">>}) -> <<"Snapshot missing">>;
 status_label(_, Verb, #{<<"state">> := State} = Item) ->
     case State of
