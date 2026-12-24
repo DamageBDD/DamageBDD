@@ -16,9 +16,46 @@ render(JobId, ImageSpec, Opts) when is_map(ImageSpec), is_map(Opts) ->
     Height = int_value(ecai_content_util:mget(<<"height">>, ImageSpec, 627), 627),
     Seed = seed(JobId, Prompt),
     case Backend of
+        native_poster -> render_native_poster(JobId, ImageSpec, Width, Height, Seed, Opts);
         a1111 -> render_a1111(JobId, Prompt, Negative, Width, Height, Seed, Opts);
         openai_compatible -> render_openai(JobId, Prompt, Width, Height, Seed, Opts);
         Other -> {error, {unsupported_image_backend, Other}}
+    end.
+
+%% Native renderer is an external executable: no shell or GPU allocation.
+render_native_poster(JobId, Spec, W, H, Seed, Opts) ->
+    case maps:get(executable, Opts, application:get_env(ecai, studio_renderer, undefined)) of
+        undefined -> {error, studio_renderer_not_configured};
+        Exe ->
+            case ecai_content_store:artifact_path(JobId, <<"poster-render.tmp.png">>) of
+                {ok, Path0} ->
+                    Path = binary_to_list(ecai_content_util:to_binary(Path0)),
+                    Args = [Path, integer_to_list(W), integer_to_list(H), integer_to_list(Seed)] ++
+                        [binary_to_list(ecai_content_util:to_binary(ecai_content_util:mget(K, Spec, D))) ||
+                            {K,D} <- [{<<"style">>, <<"geometric">>}, {<<"headline">>, <<"ECAI">>},
+                                      {<<"subtitle">>, <<>>}, {<<"brand">>, <<"ECAI | Intelligence belongs to you.">>}]],
+                    try
+                        Port = open_port({spawn_executable, Exe}, [exit_status, binary, use_stdio, stderr_to_stdout, {args, Args}]),
+                        case studio_wait(Port, erlang:monotonic_time(millisecond)+30000) of
+                            ok -> case file:read_file(Path) of
+                                {ok, Bytes} -> persist_image(JobId, base64:encode(Bytes), Seed, W, H, native_poster);
+                                Error -> Error
+                            end;
+                            Error -> Error
+                        end
+                    catch Class:Reason -> {error, {studio_renderer, Class, Reason}}
+                    after file:delete(Path) end;
+                Error -> Error
+            end
+    end.
+
+studio_wait(Port, Deadline) ->
+    receive
+        {Port, {data, _}} -> studio_wait(Port, Deadline);
+        {Port, {exit_status, 0}} -> ok;
+        {Port, {exit_status, Status}} -> {error, {studio_exit, Status}}
+    after max(0, Deadline-erlang:monotonic_time(millisecond)) ->
+        catch port_close(Port), {error, studio_timeout}
     end.
 
 seed(JobId, Prompt) ->
