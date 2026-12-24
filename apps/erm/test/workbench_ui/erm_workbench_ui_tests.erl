@@ -1209,6 +1209,164 @@ resolve_conflicts(WB, Repo, Widgets) ->
     inspect(WB, Widgets, wb_chat_history, <<"Fixture nochange">>),
     wait(fun() -> Read(wb_diff, text) =:= <<>> end),
     ?assertEqual(Before, History()),
+    ?assertEqual(Requests, codex_requests()),
+    keep_main_file(WB, Repo, Widgets, W, Read, Click, false),
+    keep_main_file(WB, Repo, Widgets, W, Read, Click, true).
+
+%% Main changed the launcher, while the proposal deleted it and added a menu.
+%% Confirming the file decision must verify the combined preview exactly once.
+keep_main_file(WB, Repo, Widgets, W, Read, Click, Mixed) ->
+    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,
+    Run = fun(Args) -> {ok, Result} = erm_work:request(["--repo", Repo | Args]), Result end,
+    Launcher = <<"apps/erm/src/erm_launcher.erl">>,
+    Menu = <<"apps/erm/src/erm_panel_apps.erl">>,
+    Panel = <<"apps/erm/src/erm_panel.erl">>,
+    PanelCode = fun(Body) ->
+        <<"-module(erm_panel).\n-export([click/2]).\nclick(menu, S) -> ",Body/binary,
+          ";\nclick(_, S) -> S.\n">>
+    end,
+    WritePanel = fun(Root,Body) ->
+        case Mixed of
+            true -> ok = file:write_file(filename:join(Root, Panel),PanelCode(Body));
+            false -> ok
+        end
+    end,
+    File = filename:join(Repo, Launcher),
+    ok = filelib:ensure_dir(File),
+    ok = file:write_file(File, <<"-module(erm_launcher).\n">>),
+    WritePanel(Repo,<<"{old, S}">>),
+    Git(["add", "--", "apps/erm/src"]),
+    Git(["commit", "-qm", "launcher baseline"]),
+    Query = case Mixed of true -> <<"mixeddeletetest">>; false -> <<"keepmaintest">> end,
+    #{<<"id">> := Id, <<"token">> := Token, <<"base">> := Base, <<"path">> := Worktree} =
+        Run(["session", Query, "--scope", "apps/erm"]),
+    #{<<"status">> := <<"unchanged">>, <<"thread_id">> := Thread} =
+        Run(["codex", Id, "--message", "fixture-nochange", "--json"]),
+    History = fun() -> Run(["codex", Id, "--history"]) end,
+    Before = #{<<"thread_id">> := Thread, <<"history">> := [_ | _]} = History(),
+    Requests = codex_requests(),
+    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),
+    ok = file:delete(filename:join(Workspace, Launcher)),
+    ok = file:write_file(filename:join(Workspace, Menu), <<"-module(erm_panel_apps).\n">>),
+    WritePanel(Workspace,<<"{menu, S}">>),
+    #{<<"status">> := <<"verification_queued">>} = erm_work_codex:submit(Context),
+    Current = <<"-module(erm_launcher).\n-export([show/0]).\nshow() -> desktop.\n">>,
+    ok = file:write_file(File, Current),
+    WritePanel(Repo,<<"{focus, S}">>),
+    Git(["commit", "-qam", "update launcher"]),
+    Main = Git(["rev-parse", "HEAD"]),
+    #{<<"results">> := [#{<<"id">> := Id, <<"state">> := <<"review">>,
+                         <<"candidate">> := Candidate, <<"preview">> := null,
+                         <<"auto_error">> := <<"Cannot merge ",_/binary>>}]} =
+        erm_work_auto:once(Repo, <<"eunit">>),
+    Await = fun(Status) -> wait(fun() ->
+        case sys:get_state(WB) of
+            #{job := idle, selected := Id, item := #{<<"id">> := Id, <<"state">> := Status,
+              <<"candidate">> := Candidate, <<"token">> := Token}} -> true;
+            _ -> false
+        end
+    end) end,
+    ok = gtkgs:config(W(wb_query), {text, Query}),
+    Click(wb_find),
+    Await(<<"review">>),
+    Click(wb_conflicts),
+    wait(fun() -> Read(wb_conflict_panel, show) andalso Read(wb_keep_main_file, show) end),
+    ?assertNot(Read(wb_conflict_mark, show) andalso Read(wb_conflict_mark, enable)),
+    ?assertNot(Read(wb_conflict_verify, enable)),
+    ?assertNot(Read(wb_resolution, editable)),
+    Click(wb_show_diff),
+    wait(fun() -> Read(wb_conflict_panes,show) end),
+    ?assertNotEqual(nomatch,binary:match(Read(wb_conflict_source,text),<<"+ show() -> desktop.">>)),
+    ?assertEqual(Current,Read(wb_resolution,text)),
+    ?assertNot(Read(wb_resolution,editable)),
+    Click(wb_show_diff),
+    wait(fun() -> not Read(wb_conflict_panes,show) end),
+    Click(wb_keep_main_file),
+    wait(fun() -> Read(wb_confirm, show) end),
+    ?assertNotEqual(nomatch, binary:match(Read(wb_question, label), Launcher)),
+    FirstPrompt = Read(wb_confirm,data),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm, show) end),
+    ?assertMatch(#{<<"state">> := <<"review">>, <<"preview">> := null,
+                   <<"candidate">> := Candidate, <<"token">> := Token}, Run(["hint", Id])),
+    ?assertNot(Read(wb_conflict_verify, enable)),
+    Click(wb_keep_main_file),
+    wait(fun() -> Read(wb_confirm, show) end),
+    ?assertNotEqual(FirstPrompt, Read(wb_confirm,data)),
+    WB ! {gtkgs,wb_confirm,click,FirstPrompt,[]},
+    ?assertMatch(#{confirm := {keep_main_file,_},job := idle},sys:get_state(WB)),
+    Click(wb_confirm),
+    Combined = PanelCode(<<"{menu, focus, S}">>),
+    case Mixed of
+        false -> ok;
+        true ->
+            %% The launcher decision cannot approve click/2 or start EUnit early.
+            wait(fun() -> binary:match(Read(wb_conflict_path,label),Panel) =/= nomatch
+                          andalso not Read(wb_keep_main_file,show) end),
+            ?assertNot(Read(wb_conflict_verify,enable)),
+            ?assertMatch(#{<<"state">> := <<"review">>,<<"preview">> := null},Run(["hint", Id])),
+            ?assertEqual(Before,History()),
+            Click(wb_conflict_previous),
+            wait(fun() -> Read(wb_keep_main_file,label) =:= <<"Undo keep main">> end),
+            Click(wb_keep_main_file),
+            wait(fun() -> Read(wb_keep_main_file,label) =:= <<"Keep main file">> end),
+            ?assertNot(Read(wb_conflict_verify,enable)),
+            Click(wb_keep_main_file),
+            wait(fun() -> Read(wb_confirm,show) end),
+            Click(wb_confirm),
+            wait(fun() -> not Read(wb_keep_main_file,show) andalso Read(wb_edit_resolution,show) end),
+            Click(wb_edit_resolution),
+            wait(fun() -> Read(wb_resolution,editable) end),
+            ok = gtkgs:config(W(wb_resolution),{text,Combined}),
+            Click(wb_conflict_mark),
+            wait(fun() -> Read(wb_confirm,show) end),
+            Click(wb_confirm)
+    end,
+    Await(<<"verified">>),
+    ?assertNot(Read(wb_conflict_panel, show)),
+    #{<<"preview">> := Preview, <<"preview_main">> := Main, <<"profile">> := <<"eunit">>,
+      <<"resolution">> := #{<<"verified">> := true}, <<"eunit_scope">> := <<"apps/erm">>} =
+        Run(["hint", Id]),
+    ?assertEqual(<<Main/binary," ",Candidate/binary>>, Git(["show","-s","--format=%P",Preview])),
+    ?assertEqual(<<>>, Git(["ls-tree", Candidate, "--", Launcher])),
+    ?assertEqual(Git(["ls-tree", Main, "--", Launcher]), Git(["ls-tree", Preview, "--", Launcher])),
+    Changed = Git(["diff", "--name-only", Main, Preview, "--"]),
+    case Mixed of
+        false -> ?assertEqual(Menu, Changed);
+        true ->
+            ?assertEqual(<<Panel/binary,"\n",Menu/binary>>, Changed),
+            ?assertEqual(Combined,erm_work_git:raw(Repo,["cat-file","blob",<<Preview/binary,":",Panel/binary>>]))
+    end,
+    ?assertEqual(Git(["ls-tree", Candidate, "--", Menu]), Git(["ls-tree", Preview, "--", Menu])),
+    ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
+    ?assertEqual(Base, erm_work_git:oid(Worktree, <<"HEAD">>)),
+    #{<<"events">> := Events} = Run(["history", Id]),
+    ?assertEqual([{ok, Preview}],
+        [file:read_file(maps:get(<<"log">>, json:decode(D))) ||
+            #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events]),
+    ?assertNot(Read(wb_accept,show)),
+    case Mixed of
+        false -> ok;
+        true ->
+            %% Only explicit review and merge can publish the tested result.
+            inspect(WB, Widgets, wb_review, <<"erm_launcher.erl">>),
+            ?assertNot(Read(wb_accept,show)),
+            inspect(WB, Widgets, wb_preview, <<"{menu, focus, S}">>),
+            Click(wb_accept),
+            Await(<<"accepted">>),
+            Click(wb_queue),
+            Await(<<"queued">>),
+            ?assertEqual(Main,Git(["rev-parse","HEAD"])),
+            Click(wb_merge),
+            wait(fun() -> Read(wb_confirm,show) end),
+            Click(wb_confirm),
+            Await(<<"pending_learning">>),
+            ?assertEqual(Preview,Git(["rev-parse","HEAD"])),
+            ?assertEqual({ok,Current},file:read_file(File)),
+            ?assertEqual({ok,Combined},file:read_file(filename:join(Repo,Panel))),
+            inspect(WB, Widgets, wb_chat_history, <<"Fixture nochange">>)
+    end,
+    ?assertEqual(Before, History()),
     ?assertEqual(Requests, codex_requests()).
 
 %% The chat can replace a streaming bubble while the test walks its children.

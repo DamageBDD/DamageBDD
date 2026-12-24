@@ -470,6 +470,20 @@ can stop preview construction before EUnit has started. This action uses
 the committed inputs directly, even if the old log is unavailable. It works
 before acceptance and on an already queued merge.
 
+If main edited a file that the candidate deleted, open **Show diff** to
+compare the base with main. **Keep main file** asks you to confirm the
+path and both commits. Cancel leaves the decision open. The preview uses
+the exact file and mode from main and keeps the other proposed changes.
+The candidate itself still shows the deletion in **Review diff**.
+
+* **Keep and verify** starts scoped EUnit on the combined preview.
+* **Keep and continue** moves to another unresolved file. Review it
+  separately. Marking the last text file reviewed prompts for verification.
+  Use **Undo keep main** to withdraw a file decision before submitting.
+* After EUnit passes, check **Review diff** and **Merged preview**. Accept,
+  queue and merge remain separate steps. The same item, candidate and
+  Codex thread are used throughout.
+
 1. Start with the summary. While a file has unresolved chunks it describes
    the candidate relative to the base. When the draft is complete it describes
    what main would gain. Names of buttons, declarations, functions and document
@@ -546,10 +560,11 @@ resolution** clears the saved selection and its verification result while
 keeping the original candidate, chat and audit events. Ordinary verification
 can then run again. No resolution is automatically carried to a new main.
 
-Manual review supports regular UTF-8 files with matching Git modes in
-all three inputs, including executable test scripts. ERM keeps the mode
-and automatically resolved files, and refuses binary data, sensitive paths,
-structural conflicts and extra edits. The limit is 4 MiB per file and
+Manual review supports regular UTF-8 files with matching Git modes.
+Keeping a file requires a change on main, a deletion in the candidate
+and other changes to verify. ERM rejects detected renames, deletions on
+main, file and directory collisions, mode conflicts, sensitive paths,
+binary data and extra edits. The limit is 4 MiB per file and
 32 MiB for the combined review. Unsupported changes require separate repair.
 
 ### Background merge checks
