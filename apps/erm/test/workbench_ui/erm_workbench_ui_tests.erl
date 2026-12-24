@@ -40,6 +40,18 @@ workbench() ->
         [?assertEqual({K, false}, {K, Read(K, show)}) ||
             K <- [wb_confirm, wb_cancel, wb_abort]],
         Set(wb_repo, <<"relative">>),
+        ?assertEqual(scrolled, Read(wb_browser, type)),
+        lists:foreach(fun({Width, Mode, Columns, Settings}) ->
+            Pid ! {gtkgs, wb_window, configure, undefined, [Width, 640]},
+            ?assertEqual(Mode, maps:get(layout, sys:get_state(Pid))),
+            ?assertEqual(Columns, maps:get(homogeneous, Read(wb_columns, options))),
+            ?assertEqual(Settings, maps:get(homogeneous, Read(wb_settings, options))),
+            ?assertEqual(<<"relative">>, Read(wb_repo, text))
+        end, [{1100, medium, false, true},
+              {1360, wide, true, false},
+              {0, wide, true, false},
+              {1359, medium, false, true},
+              {1099, stacked, false, false}]),
         Click(wb_refresh, <<"Enter the absolute">>),
         Set(wb_repo, Repo),
         Click(wb_refresh, <<"Inspect this checkout">>),
