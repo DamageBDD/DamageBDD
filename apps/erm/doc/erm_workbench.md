@@ -31,6 +31,64 @@ stacked or short windows. **Show setup** and **Hide setup** override this
 for the current window. Drafts and open reviews survive resizing, even
 with updates paused. Abort and confirmation stay outside the scroll area.
 
+## Ask ECAI for Workbench help
+
+Select **ECAI support** in the Workbench header. The separate window shows
+a local next step for the selected item and stays available during verification,
+conflict review and merge confirmation. Select the button again to bring your
+draft back to the front. Closing Workbench closes its support window.
+
+- Choose a suggested question or type your own. **Add status** copies the
+  displayed stage, next step and learner summary into the draft. Review and
+  edit before pressing **Send** or Enter. Shift+Enter inserts a line break.
+  Changing the selection updates the local card and leaves the draft alone.
+- **Direct** is the default. ECAI uses this conversation without index lookup.
+  Choose **Indexed** to consult permitted knowledge indexes and related account
+  history. Use **New chat** to start a separate conversation. ECAI saves sent
+  messages in the account under **Workbench support**. Compute charges may apply.
+- **Stop waiting** ends the local wait. The server may still finish. Use
+  **Check reply** to check saved history before considering a new send.
+  Support cannot run commands, approve changes, send requests to Codex,
+  start the learner or record learning receipts.
+
+The local card works without signing in. Opening it makes no ECAI request.
+It reads the same [private snapshot](erm_work_ecai.md) as Workbench. A fresh
+snapshot for the selected main commit can show counts for that generation.
+After merging, **Check learning** is suggested only when the completed cycle
+also matches the item's integration commit. Choose **Refresh** in Workbench
+after a new snapshot is published, especially if updates are paused.
+No work item title, source, path, commit ID, log or Codex transcript is
+automatically attached. Keep secrets out of your own messages.
+
+### Configure the guide
+
+An open primary [ECAI Chat](erm_chat.md) window supplies its current connection
+when support starts. Otherwise support uses the usual ECAI Chat settings,
+including `ECAI_API_URL` and `ECAI_API_TOKEN`. Use **Sign in** for a native
+login. As with other chat windows, disconnecting affects that window only.
+
+The guide uses the default ECAI personality with fixed Workbench instructions
+appended to each question. These instructions are visible in saved account
+history. For an existing owned personality or dedicated knowledge indexes,
+set the optional ERM application settings below before opening support.
+Use the actual reference from the account and index IDs available on the
+server. ECAI checks access. Set `workbench_support_indexes` to `none` for
+Direct only. Omitting it inherits the chat client's index selection.
+
+```erlang
+application:set_env(erm, workbench_support_personality, OwnedRef).
+application:set_env(erm, workbench_support_indexes, [WorkbenchIndexId]).
+```
+
+Rebuild and restart the desktop with the updated ERM application. The existing
+ECAI conversation service must support Direct chat. Run these checks from the
+repository root with OTP 27 or newer. They use a test transport and local Git.
+
+```sh
+bash apps/erm/test/chat_isolated/run.sh
+escript apps/erm/test/workbench_ui/run.escript support
+```
+
 ## First use
 
 Use a trusted local Linux checkout, Git 2.38+ with a configured identity and

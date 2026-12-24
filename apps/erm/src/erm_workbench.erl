@@ -102,6 +102,23 @@ handle_info({gtkgs, Name, click, Data, _}, #{confirm := {keep_main_file, _} = Pr
 handle_info({gtkgs, _, click, {keep_main_file, _}, _}, S) -> {noreply, S};
 handle_info({gtkgs, wb_window, Event, _, _}, S) when Event =:= hidden; Event =:= destroy ->
     {stop, normal, S};
+%% Support has a separate GTK owner and never takes the foreground job slot.
+%% Keep it reachable while a conflict, confirmation or verification is open.
+handle_info({gtkgs, wb_support, click, _, _}, S) ->
+    {noreply, open_support(S)};
+handle_info({'DOWN', M, process, _, Result}, #{support := {opening, M}} = S) ->
+    case Result of
+        {support_started, Pid} when is_pid(Pid) ->
+            Mon = monitor(process, Pid),
+            {noreply, support_tick(S#{support := {Pid, Mon}})};
+        _ ->
+            message("Could not open ECAI support. Check the chat settings and GTK installation."),
+            {noreply, maps:remove(support, S)}
+    end;
+handle_info({'DOWN', M, process, Pid, _}, #{support := {Pid, M}} = S) ->
+    {noreply, maps:without([support, support_context], S)};
+handle_info({support_tick, Mon}, #{support := {_, Mon}} = S) ->
+    {noreply, support_tick(S)};
 handle_info({'DOWN', M, process, _, _}, #{monitor := M} = S) ->
     {stop, normal, S};
 %% The cancel button is outside both the scrolling workflow and card views.
@@ -1128,7 +1145,8 @@ render(Kind, #{<<"items">> := Items} = Data, S) when is_list(Items) ->
     message([count(Items, "work item", "work items"), "   ·   ",
              count(Findings, "finding", "findings"), "   ·   ",
              count(Patches, "inbox patch", "inbox patches"), Limit]),
-    S1 = rows(lists:sublist(Items, 100), release_status(Data,S)),
+    WithLearning = S#{ecai => maps:get(<<"ecai">>, Data, #{})},
+    S1 = rows(lists:sublist(Items, 100), release_status(Data,WithLearning)),
     case {Kind, Items} of
         {find, []} -> set(wb_hint, {label, "Try another description or create a worktree for this request."});
         {_, []} -> set(wb_hint, {label, "Describe a task, check its scope and choose New ChatGPT session to start."});
@@ -1924,6 +1942,39 @@ is_inbox_finding(_) -> false.
 count([_], Single, _) -> ["1 ", Single];
 count(Items, _, Plural) -> [integer_to_list(length(Items)), " ", Plural].
 
+open_support(#{support := {opening, _}} = S) -> S;
+open_support(#{support := {Pid, _}} = S) ->
+    case is_process_alive(Pid) of
+        true -> Pid ! {support_focus, self()}, support_update(S);
+        false -> open_support(maps:without([support, support_context], S))
+    end;
+open_support(S) ->
+    Owner = self(),
+    {_, Mon} = spawn_monitor(fun() ->
+        process_flag(sensitive, true),
+        Result = try erm_chat:open_support(Owner) of
+            {ok, Pid} -> {support_started, Pid};
+            _ -> unavailable
+        catch _:_ -> unavailable end,
+        exit(Result)
+    end),
+    S#{support => {opening, Mon}}.
+
+%% Reuse the already validated Workbench observation. Do no disk or network
+%% work here. Only a changed, allow-listed view crosses into the chat window.
+support_tick(#{support := {_, Mon}} = S) ->
+    erlang:send_after(1000, self(), {support_tick, Mon}),
+    support_update(S).
+
+support_update(#{support := {Pid, _}} = S) ->
+    Context = erm_work_support:context(S),
+    case maps:get(support_context, S, undefined) of
+        Context -> S;
+        _ ->
+            Pid ! {support_context, self(), Context},
+            S#{support_context => Context}
+    end.
+
 ecai_status(#{<<"connected">> := true, <<"current">> := true, <<"unavailable">> := [],
               <<"repairs">> := R, <<"integration">> := I, <<"vulnerabilities">> := V}) ->
     unicode:characters_to_binary(io_lib:format(
@@ -1936,7 +1987,7 @@ ecai_status(_) -> "ECAI snapshot unavailable. Local work is searchable.".
 clear(S) ->
     set(wb_ecai, {label, ""}),
     set(wb_attention, {items, []}),
-    rows([], S).
+    rows([], maps:remove(ecai, S)).
 
 rows(Rows, S) ->
     S1 = render_cards(Rows, S),
@@ -2204,6 +2255,8 @@ build(Repo) ->
     Body = widget(frame, undefined, W, [{orient, vertical}, {margin, 14}, {spacing, 6}, {expand, true}]),
     Header = row(Body),
     widget(label, undefined, Header, [{label, "Workbench"}, {class, "wb_title"}]),
+    button(Header, wb_support, "ECAI support", [
+        {tooltip, "Get help with Workbench, verification and ECAI learning"}]),
     label(Header, wb_note, "Loading trusted repositories…", "wb_note"),
     erm_work_feedback_ui:build(Header, Body),
     button(Header, wb_workflow, "Workflow", [{tooltip, "Switch between cards and the workflow overview"}]),
