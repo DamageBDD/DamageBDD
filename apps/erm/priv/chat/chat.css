@@ -72,3 +72,27 @@ window.erm-chat-login { background: #242424; color: #ececec; font-family: "Inter
 .erm-chat-login button { background: transparent; border-radius: 9px; padding: 9px 12px; color: #ececec; }
 .erm-chat-login .chat-primary { background: #b2d7ca; color: #15221d; font-weight: 600; }
 .erm-chat-login .chat-login-buttons { padding-top: 6px; }
+
+/* Workbench guide shares the chat composer, transcript and account controls. */
+.erm-chat.support .chat-header { padding: 12px 20px; border-bottom: 1px solid #343434; }
+.erm-chat.support .support-brand { color: #9edbc9; font-weight: 750; letter-spacing: 1px; }
+.erm-chat.support .support-title { font-size: 17px; font-weight: 650; margin-left: 5px; }
+.erm-chat.support .support-context { background: #242f2d; border: 1px solid #354842; border-radius: 14px; margin: 16px 22px 0; padding: 12px 16px 16px; }
+.erm-chat.support .support-stage { font-size: 15px; font-weight: 650; color: #c5eee3; }
+.erm-chat.support .support-private { font-size: 11px; color: #a4bfb7; }
+.erm-chat.support .support-add { color: #bbebdd; background: #324c45; padding: 5px 10px; font-weight: 600; font-size: 12px; }
+.erm-chat.support .support-add:hover { background: #426359; }
+.erm-chat.support .support-next { font-size: 14px; color: #e0ebe8; }
+.erm-chat.support .support-learning { font-size: 12px; color: #adc8c0; margin-top: 4px; }
+.erm-chat.support .chat-transcript { padding: 12px 22px; }
+.erm-chat.support .support-welcome { margin: 14px 14px 6px; }
+.erm-chat.support .support-heading { font-size: 24px; font-weight: 650; }
+.erm-chat.support .support-intro { color: #bdbdbd; margin-bottom: 8px; }
+.erm-chat.support .chat-suggestion { margin: 0; padding: 11px 16px; font-size: 14px; }
+.erm-chat.support .chat-suggestion:hover { background: #353535; border-color: #628e81; }
+.erm-chat.support .chat-composer-wrap { padding: 12px 22px 16px; }
+.erm-chat.support .chat-send { background: #b2e3d5; color: #142921; }
+.erm-chat.support .chat-send:hover { background: #cdf4e9; }
+.erm-chat.support .chat-status { color: #b9b9b9; font-size: 12px; }
+.erm-chat.support .chat-message { margin: 6px 6px 10px; padding: 10px 14px; }
+.erm-chat.support .chat-message.user { margin-left: 42px; }

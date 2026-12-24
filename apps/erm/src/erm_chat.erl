@@ -7,12 +7,12 @@
 -export([start/0, start/1, start_link/0, start_link/1, child_spec/1,
          show/0, hide/0, stop/0, status/0, new/0, open/1, send/1,
          new_window/0, open_in_new_window/0, status/1, stop/1, open/2, send/2,
-         refresh/0, stop_waiting/0, configure/1, open_codex/2, install_stylesheet/1]).
+         refresh/0, stop_waiting/0, configure/1, open_support/1, open_codex/2, install_stylesheet/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3, format_status/1]).
 
 -record(state, {config, api = erm_chat_api, window, widgets = #{}, gtk_monitor,
-                instance, direct = false,
+                instance, direct = false, support = undefined,
                 chats = #{}, order = [], active, jobs = #{}, sidebar_epoch = 0,
                 view_epoch = 0, personalities = [], projects = [],
                 sidebar = true, connection = false, selectors = false,
@@ -50,7 +50,24 @@ child_spec(Options) ->
 show() -> case whereis(?MODULE) of undefined -> start(); _ -> call(show) end.
 new_window() -> case whereis(?MODULE) of undefined -> start(); _ -> call(new_window) end.
 open_in_new_window() -> call(open_in_new_window).
-%% Workbench threads have their own transport, lifecycle and GTK owner.
+%% Reuse the signed-in connection like New window. No credential, primary
+%% conversation ID, project, or chat history is returned to Workbench.
+open_support(Owner) when is_pid(Owner) ->
+    case whereis(?MODULE) of
+        undefined -> support_window(Owner, #{});
+        _ -> call({support, Owner})
+    end.
+
+support_window(Owner, Options) ->
+    %% An installation can pin its Workbench knowledge indexes separately.
+    Scoped = case application:get_env(erm, workbench_support_indexes) of
+        undefined -> Options;
+        {ok, Indexes} -> Options#{indexes => Indexes}
+    end,
+    start(Scoped#{new_window => true, support_owner => Owner,
+                  direct => true, project_id => undefined}).
+
+%% Codex threads have their own transport, lifecycle and GTK owner.
 %% They never reuse an ECAI account token or submit to /ecai/conversations.
 open_codex(Repo, Id) when is_binary(Repo), is_binary(Id) ->
     case ensure_backend() of
@@ -105,7 +122,12 @@ init_ui(Config, Api, Options, Instance) ->
     try
         {Window, Widgets} = build_ui(Config, Options, Instance),
         Monitor = erlang:monitor(process, gtkgs:server()),
-        S0 = #state{config = Config, api = Api, window = Window,
+        Support = case Options of
+            #{support_owner := Owner} when is_pid(Owner) ->
+                #{owner => Owner, monitor => monitor(process, Owner)};
+            _ -> undefined
+        end,
+        S0 = #state{config = Config, api = Api, window = Window, support = Support,
                     instance = Instance, direct = maps:get(direct, Options, maps:get(indexes, Config) =:= none),
                     widgets = Widgets, gtk_monitor = Monitor},
         S1 = new_chat(S0),
@@ -123,6 +145,10 @@ start_window(Action, S) ->
     start((S#state.config)#{new_window => true, initial_chat => Id,
                            direct => S#state.direct, api_module => S#state.api}).
 
+handle_call({support, Owner}, _, S) when is_pid(Owner) ->
+    {reply, support_window(Owner, (S#state.config)#{api_module => S#state.api}), S};
+handle_call({open, _}, _, #state{support = Support} = S) when is_map(Support) ->
+    {reply, {error, support_window}, S};
 handle_call(show, _From, S) ->
     ui(S#state.window, [{show, true}, {focus, true}]),
     S1 = S#state{visible = true},
@@ -151,6 +177,19 @@ handle_call({configure, Options}, _From, S) ->
 handle_call(_, _, S) -> {reply, {error, unsupported_call}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
+handle_info({support_context, Owner, #{stage := Stage, next := Next, learning := Learning} = Context},
+            #state{support = #{owner := Owner} = Support} = S) ->
+    ui(w(stage, S), {text, Stage}),
+    ui(w(next, S), {text, Next}),
+    ui(w(learning, S), {text, <<"ECAI learning · "/utf8, Learning/binary>>}),
+    Ready = S#state{support = Support#{context => Context}},
+    update_send_control(Ready),
+    {noreply, Ready};
+handle_info({support_focus, Owner}, #state{support = #{owner := Owner}} = S) ->
+    ui(S#state.window, [{show, true}, {focus, true}]),
+    {noreply, S};
+handle_info({'DOWN', Ref, process, _, _}, #state{support = #{monitor := Ref}} = S) ->
+    {stop, normal, S};
 handle_info({bootstrap, Id}, S) ->
     Ready = bootstrap(S),
     case is_binary(Id) andalso maps:get(token, S#state.config) =/= <<>> of
@@ -247,6 +286,10 @@ job(Kind, Context, Function, Arguments, S) ->
     J = #{kind => Kind, context => Context, pid => Pid, monitor => Monitor},
     {Ref, S#state{jobs = maps:put(Ref, J, S#state.jobs)}}.
 
+%% Opening help is local. No history listing or inference on startup.
+bootstrap(#state{support = Support} = S) when is_map(Support) ->
+    update_auth_control(S),
+    notice(support_notice(S), S);
 bootstrap(S) ->
     update_auth_control(S),
     case maps:get(token, S#state.config, <<>>) of
@@ -260,10 +303,15 @@ bootstrap(S) ->
             notice(<<"Connecting to ECAI…"/utf8>>, S3)
     end.
 
+draft_meta(Title, #state{support = undefined}) ->
+    #{<<"title">> => Title, <<"personality_ref">> => <<"default">>, <<"project_id">> => null};
+draft_meta(_, _) ->
+    #{<<"title">> => <<"Workbench support">>, <<"project_id">> => null,
+      <<"personality_ref">> => application:get_env(erm, workbench_support_personality, <<"default">>)}.
+
 new_chat(S) ->
     Id = {draft, make_ref()},
-    Chat = #{conversation => #{<<"title">> => <<"New chat">>,
-              <<"personality_ref">> => <<"default">>, <<"project_id">> => null},
+    Chat = #{conversation => draft_meta(<<"New chat">>, S),
              messages => [], draft => <<>>, pending => none, loaded => true},
     %% Empty, untouched welcome pages need not accumulate in the sidebar.
     S0 = discard_empty_drafts(S),
@@ -311,9 +359,22 @@ index_scope(#state{direct = true}) -> none;
 index_scope(#state{config = #{indexes := none}}) -> all;
 index_scope(S) -> maps:get(indexes, S#state.config).
 
-submit_ready(Text, C, S) ->
+submit_ready(Original, C, S) ->
+    Text = case S#state.support of
+        undefined -> Original;
+        _ -> erm_work_support:encode(Original)
+    end,
+    case byte_size(Text) =< 16384 of
+        true -> send_ready(Text, Original, C, S);
+        false -> {{error, invalid_message},
+                  notice(<<"Shorten the question to leave room for the Workbench guide.">>, S)}
+    end.
+
+%% Keep the exact submitted bytes for sequence reconciliation, but recover
+%% only the editable user text if a send is rejected or interrupted.
+send_ready(Text, Original, C, S) ->
     Id = S#state.active,
-    Pending = #{text => Text, baseline => max_seq(maps:get(messages, C, [])),
+    Pending = #{text => Text, original => Original, baseline => max_seq(maps:get(messages, C, [])),
                 state => waiting, indexes => index_scope(S)},
     C1 = C#{draft => <<>>, pending => Pending},
     S0 = put_chat(Id, C1, S),
@@ -340,6 +401,7 @@ set_pending_ref(Id, Ref, S) ->
 result(#{kind := login}, {ok, #{<<"access_token">> := Token}}, S) ->
     %% Re-authenticate under a new identity and discard the old account cache.
     case reconfigure(#{token => Token}, close_login(S)) of
+        {ok, #state{support = Support} = Next} when is_map(Support) -> Next;
         {ok, Next} -> notice(<<"Signed in. Loading ECAI conversations…"/utf8>>, Next);
         {error, E} -> open_login(error_text(E), S)
     end;
@@ -444,7 +506,7 @@ request_error(create, Id, E, S) ->
     case maps:find(Id, S#state.chats) of
         {ok, #{pending := P} = C} when is_map(P) ->
             S1 = render_if_active(Id, put_chat(Id,
-                C#{pending => none, draft => maps:get(text, P)}, S)),
+                C#{pending => none, draft => maps:get(original, P)}, S)),
             notice(error_text(E), refresh_sidebar(S1));
         _ -> S
     end;
@@ -458,7 +520,7 @@ request_error(send, Id, E, S) ->
                     Uncertain = maps:get(uncertain, E, true),
                     C1 = case Uncertain of
                         true -> C#{pending => maps:remove(ref, P#{state => uncertain, error => error_text(E)})};
-                        false -> C#{pending => none, draft => maps:get(text, P)}
+                        false -> C#{pending => none, draft => maps:get(original, P)}
                     end,
                     S1 = render_if_active(Id, put_chat(Id, C1, S)),
                     S2 = notice(error_text(E), S1),
@@ -483,12 +545,11 @@ request_error(load, {Id, Epoch}, #{status := 404} = E, S) ->
         {ok, #{load_epoch := Epoch}} ->
             S0 = preserve_draft(Id, S), C = maps:get(Id, S0#state.chats),
             Draft = case maps:get(pending, C, none) of
-                #{text := Text} -> Text;
+                #{original := Text} -> Text;
                 _ -> maps:get(draft, C, <<>>)
             end,
             LocalId = {draft, make_ref()},
-            Meta = #{<<"title">> => <<"Recovered draft">>,
-                     <<"personality_ref">> => <<"default">>, <<"project_id">> => null},
+            Meta = draft_meta(<<"Recovered draft">>, S0),
             Recovered = #{conversation => Meta, messages => [], draft => Draft,
                           pending => none, loaded => true},
             Active = case S0#state.active of Id -> LocalId; Other -> Other end,
@@ -528,7 +589,7 @@ stop_current(S) ->
             end,
             S0 = cancel_job(Ref, S),
             C1 = case Kind of
-                create -> C#{pending => none, draft => maps:get(text, P)};
+                create -> C#{pending => none, draft => maps:get(original, P)};
                 _ -> C#{pending => maps:remove(ref, P#{state => uncertain})}
             end,
             S1 = render_active(put_chat(Id, C1, S0)),
@@ -549,6 +610,7 @@ load_chat(Id, S) ->
 refresh_all(S) ->
     S1 = refresh_sidebar(S),
     case S#state.active of Id when is_binary(Id) -> load_chat(Id, S1); _ -> S1 end.
+refresh_sidebar(#state{support = Support} = S) when is_map(Support) -> S;
 refresh_sidebar(S) ->
     Epoch = S#state.sidebar_epoch + 1,
     {_, S1} = job(list, Epoch, list, [], S#state{sidebar_epoch = Epoch}), S1.
@@ -572,6 +634,18 @@ action(workbench, S) ->
         end
     end),
     S;
+action(new, #state{support = Support} = S) when is_map(Support) ->
+    case maps:get(pending, active_chat(S), none) of
+        none ->
+            %% No sidebar here. Preserve unsent text and release the old cache.
+            Draft = read_text(w(composer, S)),
+            restore_question(Draft, new_chat(S#state{chats = #{}, order = []}));
+        _ -> notice(<<"Resolve the outstanding reply first.">>, S)
+    end;
+action(add_status, #state{support = #{context := Context}} = S) ->
+    append_question(erm_work_support:summary(Context), S);
+action({support_question, Question}, #state{support = Support} = S) when is_map(Support) ->
+    append_question(Question, S);
 action(new, S) -> new_chat(save_draft(S));
 action(Action, S) when Action =:= new_window; Action =:= open_in_new_window ->
     case start_window(Action, S) of
@@ -579,6 +653,9 @@ action(Action, S) when Action =:= new_window; Action =:= open_in_new_window ->
         {error, unsaved_conversation} -> notice(<<"Send a message to save this conversation first.">>, S);
         _ -> notice(<<"Unable to open another chat window.">>, S)
     end;
+action({direct, false}, #state{support = Support, config = #{indexes := none}} = S)
+  when is_map(Support) ->
+    notice(<<"Knowledge lookup is disabled for support.">>, S);
 action({direct, Direct}, S) ->
     Next = S#state{direct = Direct},
     update_mode(Next),
@@ -586,6 +663,8 @@ action({direct, Direct}, S) ->
         {true, #{state := uncertain}} ->
             <<"Direct selected. Check reply or use Try in new chat to review the prompt before resending.">>;
         {true, _} -> <<"Direct sends new messages and conversation history to the model without index lookup.">>;
+        {false, _} when is_map(S#state.support) ->
+            <<"Indexed can use your permitted knowledge indexes and related account history.">>;
         {false, _} -> <<"New messages will use your configured knowledge indexes.">>
     end, Next);
 action({open, Id}, S) -> open_chat(Id, save_draft(S));
@@ -597,8 +676,12 @@ action(submit, S) -> {_, S1} = submit(read_text(w(composer, S)), S), S1;
 action(stop_waiting, S) -> stop_current(S);
 action(recover_draft, S) ->
     case maps:get(pending, active_chat(S), none) of
-        #{text := Text} ->
-            S1 = new_chat(S),
+        #{original := Text} ->
+            Base = case S#state.support of
+                undefined -> S;
+                _ -> S#state{chats = #{}, order = []}
+            end,
+            S1 = new_chat(Base),
             ui(w(composer, S1), [{text, Text}, {focus, true}]),
             notice(<<"Prompt copied into a new, unsent chat. Review it before sending.">>, save_draft(S1));
         _ -> S
@@ -642,6 +725,7 @@ action(pin, S) ->
 action(delete, S) -> delete_current(S);
 action({copy, Text}, S) ->
     ui(S#state.window, {clipboard_text, Text}), notice(<<"Copied to clipboard">>, S);
+action({review, _}, #state{support = Support} = S) when is_map(Support) -> S;
 action({review, Spec}, S) ->
     case erm_chat_terminal:review(Spec) of
         ok -> notice(<<"Review the command in the new terminal. Type RUN there only if you trust it.">>, S);
@@ -650,6 +734,24 @@ action({review, Spec}, S) ->
 action({prompt, Text}, S) ->
     ui(w(composer, S), [{text, Text}, {focus, true}]), save_draft(S);
 action(_, S) -> S.
+
+append_question(Text, S) ->
+    case maps:get(pending, active_chat(S), none) of
+        none ->
+            Draft = read_text(w(composer, S)),
+            Next = case {string:trim(Draft), binary:match(Draft, Text)} of
+                {<<>>, _} -> Text;
+                {_, nomatch} -> <<Draft/binary, "\n\n", Text/binary>>;
+                _ -> Draft
+            end,
+            notice(<<"Review this draft before sending. ECAI saves sent messages.">>,
+                   restore_question(Next, S));
+        _ -> S
+    end.
+
+restore_question(Draft, S) ->
+    ui(w(composer, S), [{text, Draft}, {focus, true}]),
+    save_draft(S).
 
 shortcut(new_chat, S) -> action(new, S);
 shortcut(focus_composer, S) -> ui(w(composer, S), {focus, true}), S;
@@ -663,7 +765,8 @@ shortcut_escape(S) ->
     case maps:get(pending, active_chat(S), none) of
         #{state := waiting} -> stop_current(S);
         _ ->
-            ui(w(connection, S), {show, false}), ui(w(selectors, S), {show, false}),
+            ui(w(connection, S), {show, false}),
+            case S#state.support of undefined -> ui(w(selectors, S), {show, false}); _ -> ok end,
             S#state{connection = false, selectors = false, delete_confirm = undefined}
     end.
 
@@ -730,10 +833,16 @@ reconfigure(Options, S) ->
                         true -> maps:get(indexes, Config) =:= none;
                         false -> S#state.direct
                     end,
+                    %% Preserve an unsigned support draft through interactive sign-in.
+                    Draft = case {S#state.support, maps:get(token, S#state.config)} of
+                        {Support, <<>>} when is_map(Support) -> read_text(w(composer, S));
+                        _ -> <<>>
+                    end,
                     S0 = new_chat(close_login(S#state{config = Config, direct = Direct, chats = #{}, order = [],
                          personalities = [], projects = [], connection = false,
                          sidebar_epoch = S#state.sidebar_epoch + 1})),
-                    {ok, bootstrap(S0)}
+                    Ready = bootstrap(S0),
+                    {ok, case Draft of <<>> -> Ready; _ -> restore_question(Draft, Ready) end}
                     end
             end
     end.
@@ -844,7 +953,7 @@ unauthenticated(Message, S0) ->
     %% Revoke local access immediately. Never retain the previous account's
     %% messages across a failed token validation or account switch.
     Draft = case maps:get(S0#state.active, S0#state.chats, undefined) of
-        #{pending := #{text := PendingText}} -> PendingText;
+        #{pending := #{original := PendingText}} -> PendingText;
         #{draft := Existing} -> Existing;
         _ -> <<>>
     end,
@@ -865,13 +974,65 @@ update_auth_control(S) ->
 
 %% Native layout. All dynamic server IDs remain data, never atoms.
 build_ui(Config, Options, Instance) ->
-    Server = gtkgs:server(),
-    Window = create(window, erm_chat_window, Server,
-        [{title, <<"ECAI · ERM Chat"/utf8>>}, {width, maps:get(width, Options, 1180)},
-         {height, maps:get(height, Options, 820)}, {min_width, 640}, {min_height, 480}, {wm_class, "erm_chat"},
-         {wm_instance, "erm_chat"}, {window_role, "chat"}, {class, <<"erm-chat ", Instance/binary>>},
+    IsSupport = is_pid(maps:get(support_owner, Options, undefined)),
+    {Caption, Width, Height, Min, Class} = case IsSupport of
+        true -> {<<"ECAI · Workbench support"/utf8>>, 660, 750, 500, <<"erm-chat support ">>};
+        false -> {<<"ECAI · ERM Chat"/utf8>>, 1180, 820, 640, <<"erm-chat ">>}
+    end,
+    Window = create(window, erm_chat_window, gtkgs:server(),
+        [{title, Caption}, {width, maps:get(width, Options, Width)},
+         {height, maps:get(height, Options, Height)}, {min_width, Min}, {min_height, 480}, {wm_class, "erm_chat"},
+         {wm_instance, "erm_chat"}, {window_role, "chat"}, {class, <<Class/binary, Instance/binary>>},
          {chat_shortcuts, true}, {data, {action, shortcuts}}]),
     Root = frame(Window, horizontal, "chat-root", [{expand, true}]),
+    {Main, HeaderWidgets} = case IsSupport of
+        true -> support_header(Root, Config);
+        false -> chat_header(Root, Config)
+    end,
+    Connection = frame(Main, vertical, "chat-panel", [{spacing, 8}, {show, false}]),
+    _ = label(Connection, <<"Connect to ECAI">>, "chat-panel-title", []),
+    _ = label(Connection, <<"Server URL">>, "chat-muted", []),
+    Endpoint = create(entry, erm_chat_endpoint, Connection,
+        [{text, maps:get(base_url, Config)}, {hexpand, true}]),
+    _ = label(Connection, <<"API token">>, "chat-muted", []),
+    Token = create(entry, erm_chat_token, Connection, [{secret, true},
+        {placeholder, "Bearer token — held in memory for this session"}, {hexpand, true}]),
+    _ = button(Connection, <<"Connect">>, connect, "chat-primary"),
+    SelectorWidgets = case IsSupport of true -> #{}; false -> chat_selectors(Main) end,
+    Transcript = create(scrolled, erm_chat_transcript, Main,
+        [{expand, true}, {hscroll, never}, {vscroll, automatic}, {follow_bottom, true},
+         {class, "chat-transcript"}]),
+    ComposerWrap = frame(Main, vertical, "chat-composer-wrap", [{hexpand, true}]),
+    ComposerCard = frame(ComposerWrap, vertical, "chat-composer-card", [{hexpand, true}]),
+    EditorHeight = case IsSupport of true -> 82; false -> 100 end,
+    EditorScroll = create(scrolled, erm_chat_editor_scroll, ComposerCard,
+        [{height, EditorHeight}, {hscroll, never}, {vscroll, automatic}, {hexpand, true}]),
+    Composer = create(editor, erm_chat_composer, EditorScroll,
+        [{wrap, true}, {editable, true}, {submit_on_enter, true}, {hexpand, true},
+         {class, "chat-composer"}, {data, {action, submit}}]),
+    Controls = frame(ComposerCard, horizontal, "chat-composer-controls", [{spacing, 10}]),
+    Modes = frame(Controls, horizontal, "chat-modes", [{spacing, 2}]),
+    Indexed = button(Modes, <<"Indexed">>, {direct, false}, "chat-mode"),
+    Direct = button(Modes, <<"Direct">>, {direct, true}, "chat-mode"),
+    ui(Indexed, {tooltip, "Search knowledge indexes before answering"}),
+    ui(Direct, {tooltip, "Chat with the model directly, without a knowledge index"}),
+    _ = label(Controls, <<"Enter to send · Shift+Enter for a new line"/utf8>>,
+              "chat-hint", [{hexpand, true}, {wrap, true}]),
+    Check = button(Controls, <<"Check reply">>, refresh, "chat-quiet"),
+    Recover = button(Controls, <<"Try in new chat">>, recover_draft, "chat-quiet"),
+    Stop = button(Controls, <<"Stop waiting">>, stop_waiting, "chat-quiet"),
+    Send = button(Controls, <<"Send  ↑"/utf8>>, submit, "chat-send"),
+    Status = label(ComposerWrap, <<"Ready">>, "chat-status", [{wrap, true}, {hexpand, true}]),
+    %% Configure hidden panels/controls before the first native layout; showing
+    %% the window first can permanently inflate its initial requested height.
+    ui(Stop, {show, false}), ui(Check, {show, false}), ui(Recover, {show, false}),
+    ui(Window, {show, true}), ui(Composer, {focus, true}),
+    Shared = #{connection => Connection, indexed => Indexed, direct => Direct,
+        endpoint => Endpoint, token => Token, transcript => Transcript, composer => Composer,
+        stop => Stop, check => Check, recover => Recover, send => Send, status => Status},
+    {Window, maps:merge(Shared, maps:merge(HeaderWidgets, SelectorWidgets))}.
+
+chat_header(Root, Config) ->
     Sidebar = frame(Root, vertical, "chat-sidebar", [{width, 252}, {vexpand, true}]),
     _ = label(Sidebar, <<"E C A I">>, "chat-brand", []),
     _ = button(Sidebar, <<"＋  New chat"/utf8>>, new, "chat-new"),
@@ -898,15 +1059,10 @@ build_ui(Config, Options, Instance) ->
     ui(Popout, [{tooltip, "Open in new window"}, {show, false}]),
     Pin = button(Header, <<"Pin">>, pin, "chat-quiet"),
     _ = button(Header, <<"Delete">>, delete, "chat-quiet"),
-    Connection = frame(Main, vertical, "chat-panel", [{spacing, 8}, {show, false}]),
-    _ = label(Connection, <<"Connect to ECAI">>, "chat-panel-title", []),
-    _ = label(Connection, <<"Server URL">>, "chat-muted", []),
-    Endpoint = create(entry, erm_chat_endpoint, Connection,
-        [{text, maps:get(base_url, Config)}, {hexpand, true}]),
-    _ = label(Connection, <<"API token">>, "chat-muted", []),
-    Token = create(entry, erm_chat_token, Connection, [{secret, true},
-        {placeholder, "Bearer token — held in memory for this session"}, {hexpand, true}]),
-    _ = button(Connection, <<"Connect">>, connect, "chat-primary"),
+    {Main, #{sidebar => Sidebar, history => History, title => Title, personality => Personality,
+             pin => Pin, popout => Popout, auth_button => AuthButton}}.
+
+chat_selectors(Main) ->
     Selectors = frame(Main, horizontal, "chat-panel", [{spacing, 16}, {show, false}]),
     PB = frame(Selectors, vertical, "chat-selector", [{hexpand, true}]),
     _ = label(PB, <<"Personality">>, "chat-panel-title", []),
@@ -916,39 +1072,32 @@ build_ui(Config, Options, Instance) ->
     _ = label(PrB, <<"Project">>, "chat-panel-title", []),
     Projects = create(listbox, erm_chat_projects, PrB,
         [{items, ["No project"]}, {height, 130}, {hexpand, true}, {data, {action, project}}]),
-    Transcript = create(scrolled, erm_chat_transcript, Main,
-        [{expand, true}, {hscroll, never}, {vscroll, automatic}, {follow_bottom, true},
-         {class, "chat-transcript"}]),
-    ComposerWrap = frame(Main, vertical, "chat-composer-wrap", [{hexpand, true}]),
-    ComposerCard = frame(ComposerWrap, vertical, "chat-composer-card", [{hexpand, true}]),
-    EditorScroll = create(scrolled, erm_chat_editor_scroll, ComposerCard,
-        [{height, 100}, {hscroll, never}, {vscroll, automatic}, {hexpand, true}]),
-    Composer = create(editor, erm_chat_composer, EditorScroll,
-        [{wrap, true}, {editable, true}, {submit_on_enter, true}, {hexpand, true},
-         {class, "chat-composer"}, {data, {action, submit}}]),
-    Controls = frame(ComposerCard, horizontal, "chat-composer-controls", [{spacing, 10}]),
-    Modes = frame(Controls, horizontal, "chat-modes", [{spacing, 2}]),
-    Indexed = button(Modes, <<"Indexed">>, {direct, false}, "chat-mode"),
-    Direct = button(Modes, <<"Direct">>, {direct, true}, "chat-mode"),
-    ui(Indexed, {tooltip, "Search knowledge indexes before answering"}),
-    ui(Direct, {tooltip, "Chat with the model directly, without a knowledge index"}),
-    _ = label(Controls, <<"Enter to send · Shift+Enter for a new line"/utf8>>,
-              "chat-hint", [{hexpand, true}, {wrap, true}]),
-    Check = button(Controls, <<"Check reply">>, refresh, "chat-quiet"),
-    Recover = button(Controls, <<"Try in new chat">>, recover_draft, "chat-quiet"),
-    Stop = button(Controls, <<"Stop waiting">>, stop_waiting, "chat-quiet"),
-    Send = button(Controls, <<"Send  ↑"/utf8>>, submit, "chat-send"),
-    Status = label(ComposerWrap, <<"Ready">>, "chat-status", [{wrap, true}, {hexpand, true}]),
-    %% Configure hidden panels/controls before the first native layout; showing
-    %% the window first can permanently inflate its initial requested height.
-    ui(Stop, {show, false}), ui(Check, {show, false}), ui(Recover, {show, false}),
-    ui(Window, {show, true}), ui(Composer, {focus, true}),
-    {Window, #{sidebar => Sidebar, history => History, title => Title,
-        personality => Personality, pin => Pin, popout => Popout, connection => Connection,
-        indexed => Indexed, direct => Direct,
-        endpoint => Endpoint, token => Token, auth_button => AuthButton, selectors => Selectors,
-        personalities => Personalities, projects => Projects, transcript => Transcript,
-        composer => Composer, stop => Stop, check => Check, recover => Recover, send => Send, status => Status}}.
+    #{selectors => Selectors, personalities => Personalities, projects => Projects}.
+
+support_header(Root, Config) ->
+    Main = frame(Root, vertical, "chat-main", [{expand, true}]),
+    Bar = frame(Main, horizontal, "chat-header", [{hexpand, true}, {spacing, 6}]),
+    _ = label(Bar, <<"ECAI">>, "support-brand", []),
+    _ = label(Bar, <<"Workbench support">>, "support-title", [{hexpand, true}]),
+    _ = button(Bar, <<"New chat">>, new, "chat-quiet"),
+    Auth = button(Bar, case maps:get(token, Config, <<>>) of
+        <<>> -> <<"Sign in">>; _ -> <<"Disconnect">> end, auth_button, "chat-quiet"),
+    Card = frame(Main, vertical, "support-context", [{hexpand, true}, {spacing, 5}]),
+    Line = frame(Card, horizontal, "support-row", [{spacing, 10}]),
+    Stage = label(Line, <<"Reading Workbench…"/utf8>>, "support-stage", [{hexpand, true}, {wrap, true}]),
+    _ = label(Line, <<"Local summary">>, "support-private", []),
+    Add = button(Line, <<"Add status">>, add_status, "support-add"),
+    ui(Add, [{enable, false}, {tooltip, "Copy this summary into your draft for review"}]),
+    Next = label(Card, <<>>, "support-next", [{wrap, true}, {width_chars, 1}, {hexpand, true}]),
+    Learning = label(Card, <<>>, "support-learning", [{wrap, true}, {width_chars, 1}, {hexpand, true}]),
+    {Main, #{auth_button => Auth, stage => Stage, next => Next, learning => Learning, add => Add}}.
+
+support_notice(#state{config = #{token := <<>>}}) ->
+    <<"Local help is available. Sign in to ask ECAI.">>;
+support_notice(_) ->
+    <<"ECAI saves sent messages to your account. Compute charges may apply.">>.
+
+render_sidebar(#state{support = Support} = S) when is_map(Support) -> S;
 
 render_sidebar(S) ->
     Parent = w(history, S), clear(Parent),
@@ -966,20 +1115,26 @@ render_sidebar(S) ->
     end, S#state.order), S.
 
 update_mode(S) ->
-    ui(w(indexed, S), {enable, S#state.direct}),
+    Restricted = is_map(S#state.support) andalso maps:get(indexes, S#state.config) =:= none,
+    ui(w(indexed, S), {show, not Restricted}),
+    ui(w(indexed, S), {enable, S#state.direct andalso not Restricted}),
     ui(w(direct, S), {enable, not S#state.direct}).
 
-render_active(S) -> render_active(S, bottom).
-render_active(S, Scroll) ->
-    C = active_chat(S), Meta = maps:get(conversation, C),
-    update_mode(S),
+render_header(_, #state{support = Support}) when is_map(Support) -> ok;
+render_header(Meta, S) ->
     ui(w(popout, S), {show, is_binary(S#state.active)}),
     ui(w(title, S), {text, maps:get(<<"title">>, Meta, <<"New chat">>)}),
     Ref = maps:get(<<"personality_ref">>, Meta, <<"default">>),
     Name = personality_name(Ref, S#state.personalities),
     ui(w(personality, S), {label, <<Name/binary, "  ▾"/utf8>>}),
     ui(w(pin, S), {label, case maps:get(<<"pinned">>, Meta, false) of
-                                    true -> <<"Unpin">>; _ -> <<"Pin">> end}),
+                                    true -> <<"Unpin">>; _ -> <<"Pin">> end}).
+
+render_active(S) -> render_active(S, bottom).
+render_active(S, Scroll) ->
+    C = active_chat(S), Meta = maps:get(conversation, C),
+    update_mode(S),
+    render_header(Meta, S),
     ui(w(composer, S), {text, maps:get(draft, C, <<>>)}),
     Messages = maps:get(messages, C, []), Pending = maps:get(pending, C, none),
     Parent = w(transcript, S),
@@ -988,6 +1143,7 @@ render_active(S, Scroll) ->
     ui(Parent, {follow_bottom, not Welcome}),
     clear(Parent),
     case {Messages, Pending, maps:get(loaded, C, true)} of
+        {[], none, true} when is_map(S#state.support) -> support_welcome(Parent);
         {[], none, true} -> welcome(Parent);
         {[], none, false} -> _ = label(Parent, <<"Loading conversation…"/utf8>>, "chat-muted", []);
         _ ->
@@ -997,8 +1153,8 @@ render_active(S, Scroll) ->
                 true -> _ = button(Parent, <<"Load earlier messages">>, {earlier, S#state.active}, "chat-quiet");
                 false -> ok
             end,
-            lists:foreach(fun(M) -> render_message(Parent, M) end, Visible),
-            render_pending(Parent, Pending, Messages)
+            lists:foreach(fun(M) -> render_message(Parent, M, S#state.support) end, Visible),
+            render_pending(Parent, Pending, Messages, S#state.support)
     end,
     Waiting = is_map(Pending) andalso maps:get(state, Pending) =:= waiting,
     Uncertain = is_map(Pending) andalso maps:get(state, Pending) =:= uncertain,
@@ -1010,30 +1166,36 @@ render_active(S, Scroll) ->
     Text = case {Waiting, Uncertain} of
         {true, _} -> <<"ECAI is preparing a reply…"/utf8>>;
         {_, true} -> maps:get(error, Pending, <<"Reply status is unknown. Check reply before sending again.">>);
+        _ when is_map(S#state.support) -> support_notice(S);
         _ -> <<"Conversations are saved to your ECAI account.">>
     end,
     notice(Text, S).
 
-render_pending(_, none, _) -> ok;
-render_pending(Parent, P, Messages) ->
+render_pending(_, none, _, _) -> ok;
+render_pending(Parent, P, Messages, Support) ->
     Text = maps:get(text, P), Base = maps:get(baseline, P),
     Present = lists:any(fun(M) -> maps:get(<<"seq">>, M, 0) > Base
         andalso maps:get(<<"role">>, M, <<>>) =:= <<"user">>
         andalso maps:get(<<"content">>, M, <<>>) =:= Text end, Messages),
-    case Present of false -> render_message(Parent, #{<<"role">> => <<"user">>, <<"content">> => Text}); true -> ok end,
+    case Present of false -> render_message(Parent, #{<<"role">> => <<"user">>, <<"content">> => Text}, Support); true -> ok end,
     _ = label(Parent, case maps:get(state, P) of
         waiting -> <<"●  ECAI is thinking…"/utf8>>;
         uncertain -> <<"Reply pending — check saved history"/utf8>>
     end, "chat-thinking", [{wrap, true}]), ok.
 
-render_message(Parent, M) ->
-    Role = maps:get(<<"role">>, M, undefined), Text = maps:get(<<"content">>, M, <<>>),
+render_message(Parent, M, Support) ->
+    Role = maps:get(<<"role">>, M, undefined), Raw = maps:get(<<"content">>, M, <<>>),
+    Text = case is_map(Support) andalso Role =:= <<"user">> of
+        true -> erm_work_support:display(Raw);
+        false -> Raw
+    end,
     IsUser = Role =:= <<"user">>,
     Row = frame(Parent, vertical, case IsUser of true -> "chat-message user";
                                                        false -> "chat-message assistant" end,
                 [{hexpand, true}, {spacing, 9}]),
     Author = case M of
         #{<<"role">> := <<"user">>} -> <<"You">>;
+        _ when is_map(Support) -> <<"ECAI · Workbench guide"/utf8>>;
         #{<<"meta">> := #{<<"retrieval_selection">> := #{<<"mode">> := <<"none">>}}} ->
             <<"ECAI · Direct"/utf8>>;
         _ -> <<"ECAI">>
@@ -1045,7 +1207,8 @@ render_message(Parent, M) ->
             _ = button(Row, <<"Copy">>, {copy, Text}, "chat-copy");
         false ->
             Blocks = erm_chat_markdown:blocks(Text),
-            lists:foreach(fun(B) -> render_block(Row, B, Role) end, Blocks),
+            RenderRole = case Support of undefined -> Role; _ -> support end,
+            lists:foreach(fun(B) -> render_block(Row, B, RenderRole) end, Blocks),
             Actions = frame(Row, horizontal, "chat-actions", [{spacing, 4}]),
             _ = button(Actions, <<"Copy text">>, {copy, erm_chat_markdown:plain(Blocks)}, "chat-copy"),
             _ = button(Actions, <<"Copy Markdown">>, {copy, Text}, "chat-copy")
@@ -1083,6 +1246,18 @@ render_block(Parent, B, Role) ->
     _ = label(Parent, <<>>, Class, [{markup, Markup}, {wrap, true},
               {selectable, true}, {hexpand, true}, {width_chars, 1}]),
     review_button(Parent, B, Role).
+
+support_welcome(Parent) ->
+    Box = frame(Parent, vertical, "support-welcome", [{hexpand, true}, {spacing, 10}]),
+    _ = label(Box, <<"How can I help?">>, "support-heading", []),
+    _ = label(Box, <<"Ask about your next step or choose a question below. "
+                     "Add status copies the summary into your draft for review.">>,
+              "support-intro", [{wrap, true}, {width_chars, 1}, {hexpand, true}]),
+    [button(Box, Q, {support_question, Q}, "chat-suggestion") ||
+        Q <- [<<"How do I start my first work item?">>,
+              <<"What should I check when verification fails?">>,
+              <<"Why is learning still pending after a merge?">>]],
+    ok.
 
 welcome(Parent) ->
     Box = frame(Parent, vertical, "chat-welcome", [{expand, true}, {spacing, 16}]),
@@ -1122,8 +1297,13 @@ scroll_position(Parent, preserve) ->
 preserve_draft(Id, S) -> case S#state.active =:= Id of true -> save_draft(S); false -> S end.
 update_send_control(S) ->
     C = active_chat(S),
-    ui(w(send, S), {enable, maps:get(pending, C, none) =:= none
-        andalso maps:get(loaded, C, true) andalso not mutation_busy(S#state.active, S)}).
+    Ready = maps:get(pending, C, none) =:= none
+        andalso maps:get(loaded, C, true) andalso not mutation_busy(S#state.active, S),
+    ui(w(send, S), {enable, Ready}),
+    case S#state.support of
+        undefined -> ok;
+        Support -> ui(w(add, S), {enable, Ready andalso maps:is_key(context, Support)})
+    end.
 mutation_busy(Id, S) -> lists:any(fun(J) ->
     maps:get(context, J) =:= Id andalso is_write(maps:get(kind, J))
 end, maps:values(S#state.jobs)).

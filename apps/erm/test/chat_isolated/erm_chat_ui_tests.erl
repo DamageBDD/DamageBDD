@@ -141,6 +141,159 @@ window_isolation_and_close_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
     ?assertEqual([<<"erm_chat">>], maps:keys(Sheets))
 end) end}.
 
+support_opens_locally_and_defers_sign_in_test_() -> {timeout, 15, fun() ->
+    with_backend(2, fun() ->
+        application:set_env(erm, chat, (options())#{token => <<>>}),
+        with_support(fun(Pid) ->
+            ?assertEqual(undefined, whereis(erm_chat)),
+            ?assertMatch(#{login_modal := false, credentials_configured := false}, erm_chat:status(Pid)),
+            ?assertEqual({error, auth_required}, erm_chat:send(Pid, <<"How do I start?">>)),
+            ?assertMatch(#{login_modal := true, requests := 0}, erm_chat:status(Pid)),
+            ?assertEqual(<<"How do I start?">>, text(erm_chat_composer)),
+            type_text(erm_chat_login_email, <<"user@example.com">>),
+            type_text(erm_chat_login_password, <<"fixture password">>),
+            key(erm_chat_login_password, 'Return', <<>>),
+            answer(api_call(login), {ok, #{<<"access_token">> => ?TOKEN}}),
+            await_support(fun() -> maps:get(credentials_configured, erm_chat:status(Pid)) end),
+            ?assertEqual(<<"How do I start?">>, text(erm_chat_composer)),
+            ?assertEqual(nomatch, binary:match(term_to_binary(objects()), ?TOKEN))
+        end)
+    end)
+end}.
+
+support_status_is_reviewable_and_history_reconciles_test_() -> {timeout, 15, fun() ->
+    with_backend(2, fun() ->
+        application:set_env(erm, chat, options()),
+        with_support(fun(Pid) ->
+            Question = <<"Why am I waiting?">>, Id = <<"support">>,
+            type_text(erm_chat_composer, Question),
+            Pid ! {support_context, self(), #{stage => <<"Review">>, next => <<"Review diff">>,
+                                             learning => <<"Learner 3 of 8">>}},
+            ?assertMatch(#{requests := 0}, erm_chat:status(Pid)),
+            ?assertEqual(Question, text(erm_chat_composer)),
+            click_label(<<"Add status">>),
+            await_support(fun() -> binary:match(text(erm_chat_composer), <<"Learner 3 of 8">>) =/= nomatch end),
+            Draft = text(erm_chat_composer),
+            ?assertNotEqual(nomatch, binary:match(Draft, Question)),
+            ?assertNotEqual(nomatch, binary:match(Draft, <<"Review diff">>)),
+            ?assertMatch(#{requests := 0, active := new_chat}, erm_chat:status(Pid)),
+            key(erm_chat_composer, 'Return', Draft),
+            Create = api_call(create),
+            ?assertMatch([#{<<"title">> := <<"Workbench support">>,
+                            <<"personality_ref">> := <<"default">>, <<"project_id">> := null}], args(Create)),
+            answer(Create, {ok, #{<<"conversation">> => conversation(Id, <<"Workbench support">>)}}),
+            First = api_call(send_direct), [Id, Wire] = args(First),
+            ?assertNotEqual(nomatch, binary:match(Wire, <<"Workbench">>)),
+            ?assertNotEqual(nomatch, binary:match(Wire, Draft)),
+            answer(First, reply(Id, Wire, <<"Check learning">>)),
+            await_support(fun() -> maps:get(pending, erm_chat:status(Pid)) =:= 0 end),
+            ?assertMatch(#{message_count := 2, requests := 0}, erm_chat:status(Pid)),
+            ?assert(lists:member(Draft, text_values())),
+            ?assertNot(lists:member(Wire, text_values())),
+            Followup = <<"What comes next?">>,
+            {ok, _} = erm_chat:send(Pid, Followup),
+            Next = api_call(send_direct), [Id, Wire2] = args(Next),
+            ?assertNotEqual(nomatch, binary:match(Wire2, <<"Workbench">>)),
+            ?assertNotEqual(nomatch, binary:match(Wire2, Followup)),
+            ?assertEqual(nomatch, binary:match(Wire2, <<"Learner 3 of 8">>)),
+            answer(Next, {error, #{uncertain => false, message => <<"Rejected">>}}),
+            await_support(fun() -> text(erm_chat_composer) =:= Followup end),
+            key(erm_chat_composer, 'Return', Followup),
+            Retry = api_call(send_direct), ?assertEqual([Id, Wire2], args(Retry)),
+            answer(Retry, {error, #{uncertain => true, message => <<"Timeout">>}}),
+            Get = api_call(get), ?assertEqual([Id], args(Get)),
+            ?assertEqual({error, pending_request}, erm_chat:send(Pid, Followup)),
+            answer(Get, history(Id, messages(Id, Wire, <<"Check learning">>) ++ [
+                message(Id, 3, <<"user">>, Wire2), message(Id, 4, <<"assistant">>, <<"Refresh">>)])),
+            await_support(fun() -> maps:get(pending, erm_chat:status(Pid)) =:= 0 end),
+            ?assertMatch(#{message_count := 4}, erm_chat:status(Pid)),
+            ?assert(lists:member(Followup, text_values()))
+        end)
+    end)
+end}.
+
+support_uses_selected_indexes_and_personality_test_() -> {timeout, 15, fun() ->
+    with_backend(2, fun() ->
+        application:set_env(erm, chat, options()),
+        Indexes = [<<"erm-docs">>],
+        Ref = <<"purchase:", (binary:copy(<<"a">>, 64))/binary>>,
+        PrevIndexes = application:get_env(erm, workbench_support_indexes),
+        PrevPersona = application:get_env(erm, workbench_support_personality),
+        try
+            application:set_env(erm, workbench_support_indexes, Indexes),
+            application:set_env(erm, workbench_support_personality, Ref),
+            with_support(fun(Pid) ->
+                ?assertEqual({error, invalid_message}, erm_chat:send(Pid, binary:copy(<<"x">>, 16384))),
+                ?assertMatch(#{requests := 0}, erm_chat:status(Pid)),
+                click_label(<<"Indexed">>),
+                await_support(fun() -> maps:get(mode, erm_chat:status(Pid)) =:= indexed end),
+                Q = <<"Where can I read about the verifier?">>,
+                {ok, _} = erm_chat:send(Pid, Q),
+                Create = api_call(create),
+                ?assertMatch([#{<<"personality_ref">> := Ref}], args(Create)),
+                Id = <<"docs">>,
+                C = (conversation(Id, <<"Workbench support">>))#{<<"personality_ref">> := Ref},
+                answer(Create, {ok, #{<<"conversation">> => C}}),
+                Send = api_call(send_selected),
+                [Indexes, Id, Wire] = args(Send),
+                ?assertMatch({0, _}, binary:match(Wire, Q)),
+                {ok, Reply} = reply(Id, Wire, <<"~~~sh\npwd\n~~~\n">>),
+                answer(Send, {ok, Reply#{<<"conversation">> := C}}),
+                await_support(fun() -> maps:get(pending, erm_chat:status(Pid)) =:= 0 end),
+                ?assertEqual([], [P || #{type := button, props := P} <- maps:values(objects()),
+                    maps:get(label, P, undefined) =:= <<"Review in terminal…"/utf8>>]),
+                click_label(<<"New chat">>),
+                await_support(fun() -> maps:get(active, erm_chat:status(Pid)) =:= new_chat end),
+                ?assertMatch(#{message_count := 0, conversations := 1}, erm_chat:status(Pid))
+            end)
+        after
+            restore_env(workbench_support_indexes, PrevIndexes),
+            restore_env(workbench_support_personality, PrevPersona)
+        end
+    end)
+end}.
+
+support_inherits_sign_in_without_changing_primary_test_() -> {timeout, 15, fun() ->
+    with_ui(fun() ->
+        Primary = whereis(erm_chat),
+        application:set_env(erm, chat, (options())#{token => <<>>}),
+        type_text(erm_chat_composer, <<"private primary draft">>),
+        with_support(fun(Pid) ->
+            ?assertNotEqual(Primary, Pid),
+            ?assertMatch(#{credentials_configured := true, mode := direct}, erm_chat:status(Pid)),
+            {ok, _} = erm_chat:send(Pid, <<"How do I verify?">>),
+            Create = api_call(create), Mon = monitor(process, worker(Create)),
+            ok = gen_server:call(Pid, stop_waiting), await_down(Mon),
+            ?assert(lists:member(<<"How do I verify?">>, text_values())),
+            ?assertMatch(#{pending := 0, active := new_chat}, erm_chat:status(Primary))
+        end),
+        ?assertEqual(Primary, whereis(erm_chat)),
+        ?assertEqual(<<"private primary draft">>, text(erm_chat_composer))
+    end)
+end}.
+
+with_support(Fun) ->
+    {ok, Pid} = erm_chat:open_support(self()),
+    try
+        ?assertMatch(#{requests := 0, login_modal := false}, erm_chat:status(Pid)),
+        Fun(Pid),
+        ?assertMatch(#{requests := 0, pending := 0}, erm_chat:status(Pid)),
+        receive {chat_api_call, Unexpected, _, _, _} -> error({unexpected_support_call, Unexpected})
+        after 0 -> ok end
+    after erm_chat:stop(Pid) end.
+
+%% The regular chat waiter drains background sidebar requests. In support,
+%% even fetching the account's conversation list would be a regression.
+await_support(Pred) -> await_support(Pred, 400).
+await_support(_, 0) -> error(support_timeout);
+await_support(Pred, Left) ->
+    case Pred() of
+        true -> ok;
+        false ->
+            receive {chat_api_call, Kind, _, _, _} -> error({unexpected_support_call, Kind})
+            after 5 -> await_support(Pred, Left - 1) end
+    end.
+
 popout_fetches_history_without_replaying_messages_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
     Messages = messages(<<"a">>, <<"old question">>, <<"old answer">>),
     open_loaded(<<"a">>, Messages),

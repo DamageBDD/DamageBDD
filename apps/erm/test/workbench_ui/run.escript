@@ -3,7 +3,10 @@
 %% Exercise the native Workbench with a real repository and the test GTKGS backend.
 -mode(compile).
 
-main([]) ->
+main([]) -> run([erm_workbench_ui_tests]);
+main(["support"]) -> run([erm_work_support_ui_tests]).
+
+run(Tests) ->
     Test = filename:dirname(filename:absname(escript:script_name())),
     App = filename:dirname(filename:dirname(Test)),
     Tmp = filename:join(os:getenv("TMPDIR", "/tmp"), "erm-gui-" ++
@@ -13,7 +16,7 @@ main([]) ->
         ok = file:change_mode(Tmp, 8#700),
         setup(Tmp, App),
         application:set_env(erm, log_to_file, false),
-        eunit:test(erm_workbench_ui_tests, [verbose])
+        eunit:test(Tests, [verbose])
     after
         file:del_dir_r(Tmp)
     end,
@@ -21,6 +24,7 @@ main([]) ->
 
 setup(Tmp, App) ->
     lists:foreach(fun os:unsetenv/1, ["ERM_WORK_REPO", "ERM_WORK_MODEL", "ERM_WORK_ECAI",
+                                    "ECAI_API_URL", "ECAI_API_TOKEN",
                                     "OPENAI_API_KEY", "CODEX_API_KEY",
                                     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]),
     lists:foreach(fun({K,V}) -> true = os:putenv(K, filename:join(Tmp, V)) end,
@@ -43,7 +47,9 @@ setup(Tmp, App) ->
     Sources = ["src/gtknode4_backend.erl", "src/erm_log.erl", "src/gtknode4.erl",
                "src/gtknode4_sup.erl", "src/gtknode4_fake.erl", "src/gtkgs.erl",
                "src/gtkgs_motion.erl", "src/erm_theme.erl", "test/chat_isolated/erm_chat_test_backend.erl",
-               "src/erm_chat.erl", "src/erm_chat_codex.erl",
+               "src/erm_chat.erl", "src/erm_chat_codex.erl", "src/erm_chat_api.erl",
+               "src/erm_chat_markdown.erl", "test/chat_isolated/erm_chat_test_api.erl",
+               "test/workbench_ui/erm_work_support_ui_tests.erl",
                "src/erm_work.erl", "src/erm_workbench.erl",
                "test/workbench_ui/erm_workbench_ui_tests.erl"] ++
               filelib:wildcard("src/erm_codex_*.erl", App) ++

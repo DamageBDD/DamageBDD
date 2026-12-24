@@ -52,6 +52,7 @@ valid_row(_, _) -> false.
 summary(#{<<"head">> := Head, <<"created_at">> := Time, <<"learner">> := Learner} = Data, Main) ->
     Age = erlang:system_time(second) - Time,
     #{<<"connected">> => true, <<"head">> => Head, <<"learner">> => Learner,
+      <<"created_at">> => Time,
       <<"current">> => Head =:= Main andalso Age >= 0 andalso Age < 3600,
       <<"unavailable">> => maps:get(<<"unavailable">>, Data, []),
       <<"repairs">> => length(maps:get(<<"repairs">>, Data)),
