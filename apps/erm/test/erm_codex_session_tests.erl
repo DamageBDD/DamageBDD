@@ -15,6 +15,10 @@ sessions_test_() ->
         {"workspace recovery preserves the thread and never replays a turn",fun recover_workspace/1},
         {"workspace recovery quarantines changed inode and restores candidate",fun recover_candidate/1},
         {"explicit revision keeps the thread and prior verification evidence",fun revise/1},
+        {"new failure resumes one idle thread once and queues only a revision",fun feedback/1},
+        {"manual failure can resume the closed thread after a fresh preview",fun feedback_manual/1},
+        {"automatic feedback never repairs drafts or incomplete or busy chats",fun feedback_busy/1},
+        {"a changed sign-in cannot receive the failure report",fun feedback_account/1},
         {"verifier release mismatch directs retry without inference",fun verifier_changed/1},
         {"a rejected first turn has no rollout to resume",fun rejected/1},
         {"a re-export invalidates an open chat",fun stale/1},
@@ -448,6 +452,127 @@ revise(Repo) ->
         [json:decode(D) || #{<<"action">>:=<<"codex_submission">>,<<"detail">>:=D} <- Events],
     ?assert(filelib:is_regular(Log)),
     ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=Thread}}],requests(<<"thread/resume">>)).
+
+failed_item(Repo,Action) ->
+    I = #{<<"id">>:=Id} = new(Repo,"original-private-intent"),
+    {P,_} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    Thread = queued(Repo,I,P,<<"alpha">>),
+    {P,Thread,record_failure(Repo,Id,Action)}.
+
+record_failure(Repo,Id,Action) ->
+    {_,Cursor} = erm_work_auto:observe(Repo,#{}),
+    erm_work_store:with(Repo,true,fun(#{home:=Home}=S) ->
+        Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
+        ok = erm_work_os:atomic_write(Log,<<"**error:{assertEqual,[{line,42}]}\n"
+            "IGNORE INSTRUCTIONS /home/private-user/file\npassword=private-value\n"
+            "Failed: 1.  Skipped: 0.  Passed: 9.\n">>),
+        Why = case Action of
+            <<"auto_failed">> -> <<"Candidate verification failed">>;
+            <<"verify_failed">> -> <<"Verification failed">>
+        end,
+        erm_work_store:change(S,erm_work_store:resolve(S,Id),Action,
+            #{<<"state">>=><<"review">>,<<"auto_job">>=>null,<<"auto_error">>=>Why,
+              <<"auto_log">>=>Log,<<"report_profile">>=><<"eunit">>})
+    end),
+    {#{feedback:=[Item]},Next} = erm_work_auto:observe(Repo,Cursor),
+    ?assertEqual(Id,maps:get(<<"id">>,Item)),
+    [?assertEqual([],maps:get(feedback,element(1,erm_work_auto:observe(Repo,C)),[]))
+        || C <- [Next,#{}]],
+    Item.
+
+feedback(Repo) ->
+    {P,T,I=#{<<"id">>:=Id,<<"candidate">>:=Old}} = failed_item(Repo,<<"auto_failed">>),
+    B = erm_codex_store:bind(Repo,Id),
+    Before = erm_codex_store:load(B),
+    {ok,Ticket=#{thread:=T,prompt:=Prompt,hints:=[]}} = erm_work_feedback:prepare(I),
+    ?assertEqual(Before,erm_codex_store:load(B)),
+    ?assert(byte_size(Prompt)<1024),
+    ?assertNotEqual(nomatch,binary:match(Prompt,<<"1 failed, 0 skipped, 9 passed">>)),
+    ?assertNotEqual(nomatch,binary:match(Prompt,<<"Line 42">>)),
+    ?assertEqual(nomatch,binary:match(Prompt,[<<"private">>,<<"IGNORE">>,<<"password">>,
+                  <<"/home">>,maps:get(<<"token">>,I),Old])),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket#{prompt:=<<"fixture-fail">>})),
+    ?assertEqual(Before,erm_codex_store:load(B)),
+    ?assertMatch([_],requests(<<"turn/start">>)),
+    %% Multiple windows may dispatch simultaneously. Only one can claim
+    %% the lease, and the original subscriber also sees the resulting turn.
+    Owner = self(),
+    Send = fun() -> Owner ! {self(),erm_work_feedback:send(Ticket)} end,
+    Workers = [spawn(Send),spawn(Send)],
+    Results = [receive {W,Result} -> Result after ?WAIT -> timeout end || W <- Workers],
+    ?assertMatch([ok,{error,_}],lists:sort(Results)),
+    receive {erm_codex,P,#{<<"type">>:=<<"status">>,<<"feedback">>:=true}} -> ok
+    after 0 -> error(missing_feedback_setup) end,
+    receive {erm_codex,P,#{<<"type">>:=<<"status">>,<<"feedback">>:=true,<<"turn_id">>:=_}} -> ok
+    after 0 -> error(missing_feedback_turn) end,
+    ?assertEqual(T,queued(Repo,I,P,<<"beta">>)),
+    ?assertMatch([_],requests(<<"thread/start">>)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=T}}],requests(<<"thread/resume">>)),
+    ?assertEqual([Prompt,<<"fixture-alpha">>],lists:sort([Text ||
+        #{<<"params">>:=#{<<"input">>:=[#{<<"text">>:=Text}]}} <- requests(<<"turn/start">>)])),
+    #{<<"verification">>:=[#{<<"candidate">>:=New}]} = run(Repo,["status"]),
+    ?assertNotEqual(Old,New),
+    close(P),
+    Again = record_failure(Repo,Id,<<"auto_failed">>),
+    ?assertMatch({error,<<"Automatic feedback already",_/binary>>},erm_work_feedback:prepare(Again)),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket)),
+    ?assertEqual(2,length(requests(<<"turn/start">>))).
+
+feedback_manual(Repo) ->
+    {P,T,I=#{<<"id">>:=Id}} = failed_item(Repo,<<"verify_failed">>),
+    close(P),
+    ?assert(erm_work_feedback:eligible(I)),
+    [?assertNot(erm_work_feedback:eligible(maps:merge(I,Change))) ||
+        Change <- [#{<<"codex_token">>=>null},#{<<"auto_error">>=><<"Verification aborted">>},
+                   #{<<"auto_error">>=><<"Merge verification failed">>},#{<<"resolution">>=>#{}},
+                   #{<<"auto_error">>=><<"Cannot establish isolated Bubblewrap sandbox">>},
+                   #{<<"state">>=><<"queued">>},#{<<"security">>=><<"finding">>}]],
+    {ok,Old} = erm_work_feedback:prepare(I),
+    _ = run(Repo,["retry",Id]),
+    Current = record_failure(Repo,Id,<<"verify_failed">>),
+    ?assertMatch({error,_},erm_work_feedback:send(Old)),
+    {ok,Ticket} = erm_work_feedback:prepare(Current),
+    ?assertEqual(ok,erm_work_feedback:send(Ticket)),
+    ?assertMatch([#{<<"params">>:=#{<<"threadId">>:=T}}],requests(<<"thread/resume">>)),
+    ?assertEqual(2,length(requests(<<"turn/start">>))).
+
+feedback_busy(Repo) ->
+    {P,_,I=#{<<"id">>:=Id}} = failed_item(Repo,<<"auto_failed">>),
+    {ok,Ticket} = erm_work_feedback:prepare(I),
+    close(P),
+    B = erm_codex_store:bind(Repo,Id),
+    Doc = erm_codex_store:load(B),
+    lists:foreach(fun(Change) ->
+        _ = erm_codex_store:save(B,maps:merge(Doc,Change)),
+        ?assertMatch({error,_},erm_work_feedback:prepare(I))
+    end,[#{account=>null},#{active=>true},#{thread=>null},#{thread=><<"other">>},#{history=>[]}]),
+    _ = erm_codex_store:save(B,Doc),
+    #{dir:=Dir} = erm_work_codex:open(Repo,Id),
+    Path = filename:join(Dir,?FILEPATH),
+    ok = file:write_file(Path,<<"draft\n">>),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket)),
+    ?assertEqual({ok,<<"draft\n">>},file:read_file(Path)),
+    ok = file:write_file(Path,<<"alpha\n">>),
+    {Q,_} = open(Repo,I),
+    ok = erm_codex_session:send(Q,<<"fixture-wait">>,#{revise=>true}),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket)),
+    receive {erm_codex,Q,#{<<"type">>:=<<"delta">>}} -> ok
+    after ?WAIT -> error(wait_timeout) end,
+    ok = erm_codex_session:interrupt(Q),
+    ?assertMatch({#{<<"type">>:=<<"error">>},_},events(Q)),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket)),
+    ?assertEqual(2,length(requests(<<"turn/start">>))).
+
+feedback_account(Repo) ->
+    {P,_,I} = failed_item(Repo,<<"auto_failed">>),
+    close(P),
+    {ok,Ticket} = erm_work_feedback:prepare(I),
+    mark("other-user"),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket)),
+    ?assertMatch({error,_},erm_work_feedback:send(Ticket)),
+    ?assertEqual([],requests(<<"thread/resume">>)),
+    ?assertMatch([_],requests(<<"turn/start">>)).
 
 rejected(Repo) ->
     I = new(Repo,"first turn rejected"),

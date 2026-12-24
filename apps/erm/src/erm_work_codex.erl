@@ -2,7 +2,7 @@
 %% private copy of its filtered export. The repository never runs Git in it.
 -module(erm_work_codex).
 -include_lib("kernel/include/file.hrl").
--export([open/2, check/1, submit/1, reset/1, recover/1, browse/3, read_page/3]).
+-export([open/2, check/1, submit/1, reset/1, recover/1, browse/3, read_page/3, feedback/2]).
 -import(erm_work_os,[require/2, mkdir/1, realpath/1, digest/1]).
 -import(erm_work_git,[git/2, checked/3, safe_path/2]).
 
@@ -64,6 +64,30 @@ check(Ctx) ->
         _ = inspect(Ctx),
         ok
     end).
+
+%% Automatic feedback may resume only an existing, unmodified snapshot.
+%% Never install, recover or reset it. Compare every byte and executable bit
+%% to the same filtered candidate used by install/4, outside the ledger lock.
+feedback(Repo,Id) ->
+    {C,I,M} = trusted(Repo,fun(S) ->
+        true = filelib:is_dir(filename:join(erm_work_os:state(),<<"erm/codex">>)),
+        Item = erm_work_store:resolve(S,Id),
+        require(erm_work_inbox:from_codex(S,Item),"Expected a Codex patch"),
+        {Ctx,Manifest} = context(S,Item),
+        {Ctx,erm_work_info:enrich(S,Item),Manifest}
+    end),
+    identity(C),
+    Files = source(C,M,maps:get(<<"candidate">>,I)),
+    Seen = inspect(C),
+    true = map_size(Seen) =:= map_size(Files),
+    maps:foreach(fun(N,{Mode,Oid}) ->
+        {Mode,Data} = read(filename:join(maps:get(dir,C),N),maps:get(N,Seen)),
+        Oid = blob_id(Data,maps:get(base,C))
+    end,Files),
+    Seen = inspect(C),
+    Modules = maps:from_keys([filename:basename(N,<<".erl">>) || N <- maps:keys(Files),
+                              filename:extension(N) =:= <<".erl">>],true),
+    {C,I,Modules}.
 
 %% A tool argument is a key in the filtered manifest, never a host path,
 %% revision or Git argument. Read the pinned input, not mutable scratch.
@@ -178,7 +202,8 @@ submit(Ctx=#{id:=Id,repo:=Repo,base:=Base,token:=Token,home:=Home}) ->
             case maps:get(expected_report,Ctx,undefined) of
                 undefined -> ok;
                 Expected ->
-                    require(maps:with(maps:keys(Expected),Now#{<<"repository">>=>Repo}) =:= Expected,
+                    Row = Now#{<<"repository">>=>Repo,<<"main_head">>=>maps:get(main,S)},
+                    require(maps:with(maps:keys(Expected),Row) =:= Expected,
                             "Report became stale. No changes submitted.")
             end,
             require(maps:get(<<"candidate">>,Now) =:= maps:get(<<"candidate">>,Item),
@@ -406,6 +431,11 @@ read(Path,Expected={_,_,Size,Mode,_,_}) ->
         {case Mode band 8#111 of 0 -> <<"100644">>; _ -> <<"100755">> end,Bytes}
     after file:close(F) end.
 
+blob_id(Data,Base) ->
+    Algo = case byte_size(Base) of 40 -> sha; 64 -> sha256 end,
+    Hash = crypto:hash(Algo,[<<"blob ">>,integer_to_binary(byte_size(Data)),0,Data]),
+    binary:encode_hex(Hash,lowercase).
+
 %% Build a complete Git tree in a disposable index. Only bytes already
 %% checked by ERM enter Git. Ignore rules, text filters and the agent's own
 %% progress notifications cannot decide which files become a candidate.
@@ -419,12 +449,10 @@ build(#{repo:=Repo,dir:=Dir,base:=Base,scope:=Scope}=Ctx,Files,Tmp) ->
         checked(Repo,["update-index","--force-remove","--",N],Index)
     end,Removed),
     Blob = filename:join(Tmp,<<"blob">>),
-    Algo = case byte_size(Base) of 40 -> sha; 64 -> sha256 end,
     maps:foreach(fun(N,Meta) ->
         erm_work_os:checkpoint(),
         {Mode,Data} = read(filename:join(Dir,N),Meta),
-        Hash = crypto:hash(Algo,[<<"blob ">>,integer_to_binary(byte_size(Data)),0,Data]),
-        Oid = binary:encode_hex(Hash,lowercase),
+        Oid = blob_id(Data,Base),
         case maps:get(N,Files,missing) of
             {Mode,Oid} -> ok;
             _ ->

@@ -1,9 +1,10 @@
-%% One supervised session per current export. The only operation that can
-%% send source to the signed-in model is an explicit user-submitted turn.
+%% One supervised session per current export. The Workbench countdown can
+%% request one constrained follow-up on an existing completed thread.
 -module(erm_codex_session).
 -behaviour(gen_server).
 -export([open/3,start_link/1,send/2,send/3,steer/3,interrupt/1,detach/1,cli/3]).
 -export([check_report/2,interrupt/2,refresh/1,recover/3]).
+-export([feedback_idle/2,feedback/3]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,format_status/1]).
 -import(erm_work_os,[require/2]).
 -define(TIMEOUT, 30000).
@@ -52,16 +53,74 @@ call(Pid,Message) ->
     try gen_server:call(Pid,Message,infinity)
     catch exit:_ -> {error,<<"Codex session closed. Reopen this work item.">>} end.
 
+%% Preview must not attach, materialize a workspace or start a session.
+%% Respect an idle local chat's existing lease and refuse foreign holders.
+feedback_idle(#{home:=Home,id:=Id,token:=T}=C,Hash) ->
+    Children = case whereis(erm_codex_sup) of
+        undefined -> [];
+        _ -> supervisor:which_children(erm_codex_sup)
+    end,
+    case lists:keyfind({Home,Id,T},1,Children) of
+        {_,P,_,_} when is_pid(P) -> call(P,{feedback_idle,Hash});
+        false -> erm_codex_store:with_idle(C,fun(Current) -> Hash = Current, ok end)
+    end.
+
+%% The caller is a disposable observer, never the user's chat composer.
+feedback(Repo,Id,Ticket) ->
+    B = erm_codex_store:bind(Repo,Id),
+    {ok,P} = erm_codex_sup:session(B),
+    case call(P,{feedback,Ticket}) of
+        {ok,Detach} ->
+            M = monitor(process,P),
+            try follow(P,M,true,<<>>,false) of
+                #{<<"status">>:=<<"verification_queued">>} -> ok;
+                _ -> {error,<<"Codex made no new changes. Review the patch manually.">>}
+            after
+                demonitor(M,[flush]),
+                case Detach of true -> detach(P); false -> ok end
+            end;
+        Error -> Error
+    end.
+
 init(B) ->
     process_flag(sensitive,true),
     process_flag(trap_exit,true),
     %% Don't block the supervisor on disk I/O. Acquire the per-export lease
     %% on the first attachment, before materializing or touching the snapshot.
-    {ok,#{binding=>B,subscribers=>#{},busy=>false,port=>undefined,lease=>undefined,
+    {ok,#{binding=>B,subscribers=>#{},busy=>false,feedback=>false,port=>undefined,lease=>undefined,
           poll=>undefined,timer=>undefined,setup=>undefined,cancel=>undefined,report=>undefined},30000}.
 
 format_status(Status) -> maps:map(fun(log,_) -> []; (_,_) -> redacted end,Status).
 
+handle_call({feedback_idle,Hash},_,S=#{busy:=false,doc:=D}) ->
+    Reply = case erm_work_os:digest(term_to_binary(D,[deterministic])) of
+        Hash -> ok;
+        _ -> {error,<<"Chat changed">>}
+    end,
+    {reply,Reply,S};
+handle_call({feedback,Ticket},{Who,_},S=#{busy:=false,binding:=B,lease:=Old}) ->
+    try
+        Lease = case Old of undefined -> erm_codex_store:lease(B); _ -> Old end,
+        try
+            #{report:=Report,prompt:=Prompt} = Ticket,
+            {C,D,Ticket} = erm_work_feedback:pin(Report),
+            B = maps:with(maps:keys(B),C),
+            D = maps:get(doc,S,D),
+            true = is_process_alive(element(1,Lease)),
+            true = is_process_alive(Who),
+            Detach = not maps:is_key(Who,maps:get(subscribers,S)),
+            Ready = attach(Who,S#{ctx=>C,doc=>D,lease:=Lease}),
+            Claimed = erm_codex_store:claim_feedback(C,D),
+            {reply,{ok,Detach},queue(Prompt,true,undefined,Report,Ready#{doc:=Claimed,feedback:=true})}
+        catch K:R:Stack ->
+            case Old of undefined -> erm_codex_store:release(Lease); _ -> ok end,
+            erlang:raise(K,R,Stack)
+        end
+    catch _:_ ->
+        attach_failure(<<"The failure or thread changed. Check the original chat manually.">>,S)
+    end;
+handle_call({feedback,_},_,S) ->
+    {reply,{error,<<"A Codex turn is already running.">>},S};
 handle_call({attach,Who},_,S) ->
     try
         S1 = attach(Who,S),
@@ -166,16 +225,18 @@ handle_call({send,Text,Opts},_,S=#{ctx:=C,doc:=D}) ->
             T -> T
         end,
         Prompt = message(Request,I,Opts),
-        Ref = make_ref(),
-        self() ! {start_turn,Ref},
-        {reply,ok,S#{busy:=true,ref=>Ref,prompt=>Prompt,revise=>Revise,turn=>undefined,
-                     cancel:=Cancel,report:=Report,
-                     partial=><<>>,diff=><<>>}}
+        {reply,ok,queue(Prompt,Revise,Cancel,Report,S)}
     catch
         throw:{work_error,Why} -> {reply,{error,reason(Why)},S};
         _:_ -> {reply,{error,<<"Could not prepare this turn. Check the current work item.">>},S}
     end;
 handle_call(_,_,S) -> {reply,{error,<<"Unsupported session operation">>},S}.
+
+queue(Prompt,Revise,Cancel,Report,S) ->
+    Ref = make_ref(),
+    self() ! {start_turn,Ref},
+    S#{busy:=true,ref=>Ref,prompt=>Prompt,revise=>Revise,turn=>undefined,
+       cancel:=Cancel,report:=Report,partial=><<>>,diff=><<>>}.
 
 stop_check(#{cancel:=Token}) -> fun() -> cancelled(Token) end.
 cancelled(undefined) -> false;
@@ -185,6 +246,10 @@ check_cancel(Token) -> require(not cancelled(Token),"Turn interrupted. No change
 %% A report must follow its exact export and candidate, including a retry of
 %% the same commit whose outcome was recorded after the draft was prepared.
 check_selected(_,_,undefined) -> ok;
+check_selected(C,Item,#{<<"main_head">>:=Main,<<"patch">>:=Patch}=Expected) ->
+    require(#{<<"main_head">>=>Main,<<"patch">>=>Patch} =:=
+            maps:with([<<"main_head">>,<<"patch">>],Item),"The checked patch or main changed."),
+    check_selected(C,Item,maps:without([<<"main_head">>,<<"patch">>],Expected));
 check_selected(#{repo:=Repo},Item,Expected) ->
     Keys = [<<"repository">>,<<"id">>,<<"token">>,<<"base">>,<<"candidate">>,<<"state">>,<<"updated">>],
     require(map_size(Expected)=:=length(Keys) andalso
@@ -328,9 +393,10 @@ handle_info({connect,Ref},S=#{ref:=Ref,busy:=true,port:=P,ctx:=C,doc:=D}) ->
     %% Account checks and thread/resume can wait on multiple RPC deadlines.
     %% Only this server can send the actual prompt. Stop remains responsive.
     Owner = self(),
+    Feedback = maps:get(feedback,S),
     Setup = spawn_monitor(fun() ->
         process_flag(sensitive,true),
-        Result = try connect(P,C,D) catch
+        Result = try connect(P,C,D,Feedback) catch
             throw:{work_error,Why} -> {error,Why};
             _:_ -> {error,<<"Codex setup failed. Check codex login status and CLI compatibility.">>}
         end,
@@ -430,7 +496,7 @@ terminate(_,S) ->
 
 %% Pin access to the approved Codex profile and a single ChatGPT identity.
 %% A different model provider or API-key login must not consume paid usage.
-connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D) ->
+connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D,Feedback) ->
     _ = rpc(P,<<"initialize">>,#{<<"capabilities">>=>#{<<"experimentalApi">>=>true},
          <<"clientInfo">>=>#{<<"name">>=><<"erm_workbench">>,
          <<"title">>=><<"ERM Workbench">>,<<"version">>=><<"1.0.0">>}}),
@@ -458,11 +524,17 @@ connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D) ->
     Params = #{<<"cwd">>=>Dir,<<"approvalPolicy">>=><<"never">>,
                <<"modelProvider">>=><<"openai">>,<<"developerInstructions">>=>Instructions},
     Response = case Prev of
-        null -> rpc(P,<<"thread/start">>,Params#{<<"ephemeral">>=>false,<<"dynamicTools">>=>tools()});
-        _ -> rpc(P,<<"thread/resume">>,Params#{<<"threadId">>=>Prev,<<"excludeTurns">>=>true})
+        null when not Feedback -> rpc(P,<<"thread/start">>,Params#{<<"ephemeral">>=>false,<<"dynamicTools">>=>tools()});
+        Id when is_binary(Id) -> rpc(P,<<"thread/resume">>,Params#{<<"threadId">>=>Id,<<"excludeTurns">>=>true})
     end,
     T = validate_thread(Response,Dir),
     require(Prev=:=null orelse T=:=Prev,"Codex resumed a different thread"),
+    case Feedback of
+        true ->
+            #{<<"thread">>:=#{<<"status">>:=#{<<"type">>:=<<"idle">>}}} = Response,
+            Account = account(rpc(P,<<"account/read">>,#{<<"refreshToken">>=>false}));
+        false -> ok
+    end,
     {T,Account,Native,Probe}.
 
 %% A fixed sandboxed argv, no model input or command output in the transcript.
@@ -561,9 +633,13 @@ rpc(P,M,Args) ->
         {error,Msg} -> throw({work_error,[M,<<" failed. ">>,reason(Msg)]})
     end.
 
-check_current(#{ctx:=C,report:=Report,cancel:=Cancel}) ->
+check_current(#{ctx:=C,report:=Report,cancel:=Cancel,turn:=Turn}) ->
     case Report of
         undefined -> ok;
+        #{<<"main_head">>:=_} when Turn =:= undefined ->
+            {C,I,_} = erm_work_codex:feedback(maps:get(repo,C),maps:get(id,C)),
+            true = erm_work_feedback:eligible(I),
+            check_selected(C,I,Report);
         _ -> check_selected(C,erm_codex_store:item(C),Report)
     end,
     check_cancel(Cancel).
@@ -681,7 +757,7 @@ finish(Kind,Msg,R,Dirty,S=#{ctx:=C,doc:=D,turn:=U}) ->
         _ -> D
     end,
     Journal = erm_codex_store:append(History#{active:=Dirty},E),
-    S1 = S#{turn:=undefined,busy:=false,prompt:= <<>>,diff:= <<>>,partial:= <<>>,state:=State,
+    S1 = S#{turn:=undefined,busy:=false,feedback:=false,prompt:= <<>>,diff:= <<>>,partial:= <<>>,state:=State,
             report:=undefined,cancel:=undefined},
     try save(C,Journal) of
         Saved ->
@@ -724,7 +800,9 @@ update_state(I,S=#{state:=Previous}) ->
 save(C,D) -> erm_codex_store:save(C,D).
 status(S,Msg) -> emit(S,event(<<"status">>,Msg)).
 event(Kind,Msg) -> #{<<"type">>=>Kind,<<"text">>=>Msg}.
-emit(#{subscribers:=Subs},E) -> maps:foreach(fun(P,_) -> P ! {erm_codex,self(),E} end,Subs).
+emit(#{subscribers:=Subs,feedback:=Feedback},Event) ->
+    E = case Feedback of true -> Event#{<<"feedback">>=>true}; false -> Event end,
+    maps:foreach(fun(P,_) -> P ! {erm_codex,self(),E} end,Subs).
 reason(Io) ->
     try clip(re:replace(iolist_to_binary(Io),<<"[\\x00-\\x1f\\x7f]">>,<<" ">>,[global,{return,binary}]),1200)
     catch _:_ -> <<"Session operation failed.">> end.

@@ -161,6 +161,7 @@ ask(Id,Tool,Args,S=#{thread:=T,turn:=#{id:=U}}) ->
     emit(#{id=>Id,method=><<"item/tool/call">>,
            params=>#{callId=>uuid(),threadId=>T,turnId=>Turn,tool=>Tool,arguments=>Args}}),S.
 
+mode(<<"ERM automatic correction.",_/binary>>) -> <<"beta">>;
 mode(Text) ->
     case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|expired|logout|unauthorized|autherror|nochange|browse)">>,[global,{capture,[1],binary}]) of
         {match,Matches} -> hd(lists:last(Matches));

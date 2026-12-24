@@ -49,7 +49,8 @@ the Codex credentials file.
 ## Use the native window
 
 1. Open **Codex work items** in ERM Chat or open **Workbench**.
-2. Choose **Trust & open** for a checkout you control. Describe your task,
+2. In Workbench, choose **Cards & setup** and then **Show setup** if
+   needed. Choose **Trust & open** for a checkout you control. Describe your task,
    select one application scope such as `apps/damage`, and select **New ChatGPT session**.
 3. Select **Open in ERM Chat**. Inspect the prefilled request and scope. Edit
    the request if needed. Select **Send to Codex** when ready.
@@ -63,7 +64,13 @@ the Codex credentials file.
 5. Use **Preview diff** to see the latest provisional changes. Review the
    actual queued candidate in Workbench before acceptance. The ERM desktop
    node processes the queue even after you close Workbench.
-6. After verification, choose **Revise** to replace a Codex candidate.
+6. With **Auto-fix on**, Workbench waits ten seconds before it sends
+   eligible verification failures to the original Codex conversation.
+   Select **Cancel send** to handle the failure manually. ERM allows one
+   automatic attempt per export and queues a changed patch for checks.
+   See [automatic fixes](erm_workbench.md#automatic-fixes-in-the-original-codex-thread)
+   for eligibility, ECAI hints and controls. For a manual fix, choose
+   **Revise** to replace a Codex candidate.
    Choose **Revise with failure** to include a short failure summary.
    If a command exits with a nonzero status, the summary identifies the
    candidate or merged preview, the command and its exit status. EUnit can
@@ -72,7 +79,8 @@ the Codex credentials file.
    created, check the failure reason in the work item's history. ERM never
    attaches full build logs automatically. A changed candidate needs fresh
    verification. Earlier evidence stays in history.
-7. For an editable excerpt, select **Report to Codex** in Workbench. Check
+7. For an editable excerpt, choose **Draft report** in Workflow or
+   **Report to Codex** under **Cards & setup**. Check
    the draft for private data, edit it and select **Send report to Codex**.
    Pressing Enter in this draft inserts a line break. **Discard report**
    restores your earlier unsent text. **Stop** interrupts preparation or the
