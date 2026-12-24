@@ -580,9 +580,9 @@ ahead_result(#{kind:=staging,retiring:=true},{ok,T,Id},S=#{pending_start:=Starte
         undefined->Retired;
         _->foreign_start(Retired)
     end,
-    sync_protection(Next),reply_retire_waiter({ok,maps:get(retired,Next)},Next);
+    sync_protection(Next),finish_retirement(Next);
 ahead_result(#{kind:=staging,retiring:=true},_,S=#{pending_start:=undefined})->
-    sync_protection(S),reply_retire_waiter({ok,maps:get(retired,S)},S);
+    sync_protection(S),finish_retirement(S);
 ahead_result(#{kind:=staging,retiring:=true},_,S)->foreign_start(S);
 ahead_result(#{kind:=staging},{ok,T,Id},S=#{pending_start:=Started}) ->
     Next=S#{staged=>#{entry=>Id,track=>T}},
@@ -710,6 +710,17 @@ release_retired(Checked,S) ->
                 _->Acc
             end
     end,S,Checked).
+
+finish_retirement(S) ->
+    Next=reply_retire_waiter({ok,maps:get(retired,S)},S),
+    %% A typed Next retires the old append while planning. Its demand may
+    %% then wait in fulfill/1 with no foreground job. Once the append replies,
+    %% resume that demand instead of leaving loading_player stuck forever.
+    %% Preserve the existing observer confirmation path for an opening entry.
+    case Next of
+        #{want_next:=Why,pending_start:=undefined} when Why=/=false -> lookahead(Next);
+        _ -> Next
+    end.
 
 reply_retire_waiter(Reply,S=#{job:=#{retire_waiter:=From}=Job})->
     gen_server:reply(From,Reply),S#{job=>maps:remove(retire_waiter,Job)};

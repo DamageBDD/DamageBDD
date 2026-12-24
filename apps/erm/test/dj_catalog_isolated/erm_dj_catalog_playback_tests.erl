@@ -204,6 +204,46 @@ unmatched_request_preserves_the_playing_mix_for_next_test() ->
             end end)
     end).
 
+typed_next_during_retiring_append_test_() ->
+    [{lists:flatten(io_lib:format("typed Next resumes after retiring append: ~p",[Result])),
+      fun()->next_during_retiring_append(Result) end}
+     || Result<-[ok,{error,cancelled}]].
+
+next_during_retiring_append(Result) ->
+    with_catalog(fun(_) ->
+        Ref=make_ref(),
+        true=ets:insert(dj_playback_fixture,{stage_gate,self(),Ref}),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>1}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        Worker=receive {stage_waiting,Ref,Pid}->Pid
+               after 3000->error(append_not_started) end,
+        try
+            #{phase:=playing,current:=#{id:=First},queue:=[#{id:=Second},#{id:=Third}|_],
+              context:=Mix}=erm_dj_session:status(),
+            ok=erm_dj_session:request(<<"next">>),
+            %% The typed intent has retired the append and is waiting for its
+            %% exact result. Do not release it until that demand is registered.
+            until_observed({waiting_for_retiring_append,Second},fun erm_dj_session:status/0,
+                fun(S)->case S of
+                    #{phase:=thinking,stage:=loading_player,busy:=true,
+                      last_request:=<<"next">>,current:=#{id:=First},preparing:=undefined}->true;
+                    _->false
+                end end),
+            ?assertEqual(1,ets:lookup_element(dj_playback_fixture,count,2)),
+            Worker!{release_stage,Ref,Result},
+            until_observed({resumed_after_retiring_append,Second},fun erm_dj_session:status/0,
+                fun(S)->case S of
+                    #{phase:=playing,busy:=false,current:=#{id:=Second},context:=Mix,
+                      queue:=[#{id:=Third}|_]}->true;
+                    _->false
+                end end),
+            ?assertEqual(2,ets:lookup_element(dj_playback_fixture,count,2)),
+            ?assertEqual(1,?F:count({fetch,Second}))
+        after
+            Worker!{release_stage,Ref,{error,cancelled}}
+        end
+    end).
+
 first_failed_request_waits_for_explicit_next_before_playing_from_source_test() ->
     with_catalog(fun(_) ->
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
