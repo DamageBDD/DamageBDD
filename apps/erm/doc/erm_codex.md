@@ -233,11 +233,11 @@ automatic push, installation, deployment or learning run occurs.
 
 When **Merge blocked** appears during preview, check **History**. For
 overlapping edits, close the idle chat and choose **Resolve conflicts**
-on the same work item. For
-`attribute_context_changed`, compare the Erlang declarations and the
-combined draft even if there are no conflict markers. Choose **Mark
-reviewed** for each file and **Verify resolution** to test the combined
-preview. This keeps the candidate and conversation.
+on the same work item. Clean proposals resume scoped EUnit. Only files
+that still require a decision open in the editor. For a clean
+`attribute_context_changed` preview, check the Erlang declarations in
+**Merged preview** before accepting. The candidate and conversation stay
+with the work item.
 
 While a `Cannot merge` error is in review, ERM Chat hides **Revise with
 failure**. The CLI returns guidance for `--revise --diagnostics` and for

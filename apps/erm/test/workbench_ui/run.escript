@@ -4,6 +4,7 @@
 -mode(compile).
 
 main([]) -> run([erm_workbench_ui_tests]);
+main(["conflicts"]) -> run([{timeout, 90, fun erm_workbench_ui_tests:conflict_checks/0}]);
 main(["support"]) -> run([erm_work_support_ui_tests]).
 
 run(Tests) ->

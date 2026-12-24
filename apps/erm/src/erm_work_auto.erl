@@ -493,17 +493,18 @@ verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log"
             end
     end.
 
-verify_preview(Repo,Main,#{<<"candidate">>:=Candidate,<<"scope">>:=Scope,
-        <<"id">>:=Id,<<"auto_profile">>:=Profile}=Job, Log, Run) ->
+verify_preview(Repo,Main,#{<<"auto_profile">>:=Profile}=Job,Log,Run) ->
     erm_work_os:checkpoint(),
-    try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
-                <<"ECAI verification preview for ",Id/binary>>) of
-        Preview ->
+    try erm_work_resolution:preview(Repo,Main,Job,Profile) of
+        {Preview,Receipt} ->
             erm_work_os:checkpoint(),
             erm_work_store:ref(#{repo=>Repo},Job,<<"preview">>,Preview),
             try
                 verified(Run(Repo,Preview,Profile,Log),<<"Merged preview failed">>),
-                {passed,Preview,Log}
+                case Receipt of
+                    null -> {passed,Preview,Log};
+                    _ -> {passed,Preview,Log,Receipt}
+                end
             catch throw:{work_error,Why} -> {preview_failed,Why,Preview,Log}
             end
     catch throw:{work_error,MergeWhy} ->
@@ -526,7 +527,12 @@ finish(S,#{<<"id">>:=Id}=Job,Main,Result) ->
         true -> publish(S,I,Main,Result)
     end.
 
-publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
+publish(S,I,Main,{passed,Preview,Log,Receipt}) ->
+    publish(S,I,Main,{passed,Preview,Log},Receipt#{<<"verified">>:=true});
+publish(S,I,Main,Result) ->
+    publish(S,I,Main,Result,null).
+
+publish(S=#{main:=Now,repo:=Repo},I,Main,Result,Resolution) ->
     #{<<"id">>:=Id,<<"candidate">>:=C,<<"auto_profile">>:=Profile,
       <<"auto_log">>:=Log,<<"branch">>:=Branch,<<"base">>:=Base,<<"path">>:=Path}=I,
     Outcome = case {Result,Now =:= Main} of
@@ -543,7 +549,7 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result) ->
     {Action,Fields} = case Outcome of
         {passed,Preview,Second} ->
             Final = case Profile of <<"check">> -> <<"checked">>; _ -> <<"verified">> end,
-            {<<"auto_passed">>,#{<<"state">>=>Final,<<"profile">>=>Profile,
+            {<<"auto_passed">>,#{<<"state">>=>Final,<<"profile">>=>Profile,<<"resolution">>=>Resolution,
                 <<"preview">>=>Preview,<<"preview_log">>=>Second,<<"auto_error">>=>null}};
         stale ->
             {<<"auto_stale">>,#{<<"state">>=><<"verification_queued">>,<<"profile">>=>null,

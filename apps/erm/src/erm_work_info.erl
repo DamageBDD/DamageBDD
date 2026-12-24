@@ -298,7 +298,11 @@ actions(Merge, Verb, #{<<"state">> := State} = Item, Main) ->
         lists:member(State,[<<"review">>,<<"checked">>,<<"verified">>,<<"queued">>]) andalso
         is_binary(maps:get(<<"candidate">>,Item,null)) andalso is_binary(maps:get(<<"token">>,Item,null))
         andalso maps:get(<<"auto_job">>,Item,null) =:= null,
-    Resolve = [conflicts || CanReview, maps:get(<<"base">>,Item,null) =/= Main] ++
+    CleanPassed = is_binary(Preview) andalso maps:get(<<"preview_main">>,Item,null) =:= Main
+        andalso maps:get(<<"profile">>,Item,null) =:= <<"eunit">>
+        andalso maps:get(<<"auto_error">>,Item,null) =:= null
+        andalso (Saved =:= null orelse (is_map(Saved) andalso maps:get(<<"automatic">>,Saved,false))),
+    Resolve = [conflicts || CanReview, not CleanPassed, maps:get(<<"base">>,Item,null) =/= Main] ++
               [discard_resolution || CanReview, is_map(Saved)],
     Allowed = case Saved of
         #{<<"verified">>:=true,<<"main">>:=Main,<<"commit">>:=Preview} -> Writes -- [retry];
@@ -416,6 +420,10 @@ action(_, #{<<"auto_log">> := Log}, <<"auto_verifying">>) ->
 action(#{main:=Main},#{<<"resolution">>:=#{<<"main">>:=Old}},State)
         when Old =/= Main, (State =:= <<"review">> orelse State =:= <<"verified">> orelse State =:= <<"queued">>) ->
     {<<"Main changed. Reopen Resolve conflicts or discard the saved resolution and run fresh checks.">>,history,<<>>};
+action(_,#{<<"resolution">>:=#{<<"automatic">>:=true,<<"verified">>:=false}}=I,State)
+        when State =:= <<"review">> orelse State =:= <<"queued">> ->
+    {<<"The clean preview did not pass EUnit. Check the log, then choose Resolve conflicts to recheck and retry.">>,
+     history,maps:get(<<"auto_log">>,I,null)};
 action(_,#{<<"resolution">>:=#{<<"verified">>:=false}}=I,State)
         when State =:= <<"review">> orelse State =:= <<"queued">> ->
     {<<"Resolution has no passing EUnit result. Reopen Resolve conflicts to revise the saved result.">>,
@@ -448,7 +456,7 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
         <<"Cannot merge addition, deletion, rename or mode conflict on ",_/binary>> ->
             <<"Choose Resolve conflicts. If main changed a file the candidate deleted, "
               "use Keep main file to preserve the other changes.">>;
-        <<"Cannot merge ",_/binary>> -> <<"Choose Resolve conflicts to review all overlaps in this item.">>;
+        <<"Cannot merge ",_/binary>> -> <<"Choose Resolve conflicts. Clean results resume scoped EUnit automatically.">>;
         _ -> <<"View the log, draft a report to Codex or retry checks.">>
     end,
     {<<"Verification stopped. ",Reason/binary,". ",Advice/binary>>,history,Log};

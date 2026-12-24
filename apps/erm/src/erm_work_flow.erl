@@ -463,7 +463,7 @@ diagnostic_target(Repo,#{<<"state">>:=State,<<"candidate">>:=Candidate}) ->
 %% semantics; final integration tests the affected app on the exact combined commit.
 manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
         I=#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope,
-            <<"id">>:=Id,<<"path">>:=Path,<<"branch">>:=Branch},Profile) ->
+            <<"path">>:=Path,<<"branch">>:=Branch},Profile) ->
     Policy=erm_work_pool:settings(Home),
     Strategy=maps:get(verification_strategy,Policy), Mode=maps:get(verification_mode,Policy),
     TestScope=case Profile of <<"eunit">> -> Scope; _ -> null end,
@@ -475,11 +475,10 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
             <<"merge_first">> ->
                 clean(Repo,Path,Branch,Base),
                 erm_work_os:checkpoint(),
-                Target=case Base =:= Main of
-                    true -> Candidate;
+                {Target,Resolution}=case Base =:= Main of
+                    true -> {Candidate,null};
                     false ->
-                        try erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
-                                <<"ECAI verification preview for ",Id/binary>>)
+                        try erm_work_resolution:preview(Repo,Main,I,Profile)
                         catch throw:{work_error,Why}=Error ->
                             Log = filename:join(Home,<<(erm_work_os:key())/binary,".log">>),
                             erm_work_info:ensure_failure_log(Log,iolist_to_binary(Why)),
@@ -492,7 +491,8 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
                 end,
                 erm_work_os:checkpoint(),
                 erm_work_store:ref(S,I,<<"preview">>,Target),
-                verify(S,I,Target,Profile,Evidence#{<<"preview">>=>Target,<<"preview_main">>=>Main})
+                verify(S,I,Target,Profile,Evidence#{<<"preview">>=>Target,<<"preview_main">>=>Main,
+                                                   <<"resolution">>=>Resolution})
         end
     end).
 
