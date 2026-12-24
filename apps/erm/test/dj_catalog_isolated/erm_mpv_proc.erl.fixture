@@ -8,10 +8,14 @@ command(load_cached_audio,[Path,Format]) ->
     start_entry(next_id(),Path,Format).
 command(play,[],_) -> ok;
 command(stage_file,[Current,Path,Format],_) ->
-    case {ets:lookup(dj_playback_fixture,entry),ets:lookup(dj_playback_fixture,staged)} of
-        {[{entry,Current,_,_}],[]} ->
-            Id=next_id(), ets:insert(dj_playback_fixture,{staged,Id,Path,Format}), {ok,Id};
-        _ -> {error,playback_changed}
+    case stage_gate() of
+        ok ->
+            case {ets:lookup(dj_playback_fixture,entry),ets:lookup(dj_playback_fixture,staged)} of
+                {[{entry,Current,_,_}],[]} ->
+                    Id=next_id(), ets:insert(dj_playback_fixture,{staged,Id,Path,Format}), {ok,Id};
+                _ -> {error,playback_changed}
+            end;
+        {error,_}=Error -> Error
     end;
 command(discard_next,[Id,Path],_) ->
     ets:match_delete(dj_playback_fixture,{staged,Id,Path,'_'}), ok;
@@ -25,6 +29,19 @@ command(get_property,[<<"playlist">>],_) ->
     [{entry,Id,Path,_}]=ets:lookup(dj_playback_fixture,entry),
     Staged=[#{<<"id">>=>I,<<"filename">>=>P} || {staged,I,P,_}<-ets:lookup(dj_playback_fixture,staged)],
     {ok,[#{<<"id">>=>Id,<<"current">>=>true,<<"filename">>=>Path}|Staged]}.
+
+%% One-shot barrier: let a test retire an already-issued append before
+%% the player reports its result, without relying on scheduling or sleeps.
+stage_gate() ->
+    case ets:take(dj_playback_fixture,stage_gate) of
+        [{stage_gate,Owner,Ref}] ->
+            Owner!{stage_waiting,Ref,self()},
+            receive
+                {release_stage,Ref,Result} -> Result
+            after 4000 -> {error,fixture_stage_timeout}
+            end;
+        [] -> ok
+    end.
 
 finish_current() -> promote(<<"eof">>).
 
