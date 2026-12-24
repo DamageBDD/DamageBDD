@@ -146,6 +146,8 @@ review(_, #{main := M,candidate := C,base := B}) when B =/= <<>>, (M =:= <<>> or
     <<"One version deletes this section. Check whether the other version still needs it.">>;
 review(_, #{auto := {clicks,_}}) ->
     <<"Check that each button has one handler in click/2 and still checks the job and confirmation state.">>;
+review(_, #{auto := {panel_clicks,_}}) ->
+    <<"Check each panel action in click/2, including its state pattern and guards. Keep the fallback last.">>;
 review(_, #{auto := {fields,_}}) ->
     <<"Check that both resets run together so an earlier selection or review cannot carry over.">>;
 review(_, #{auto := {exports,_}}) ->

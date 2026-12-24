@@ -530,6 +530,12 @@ merge(Pid, Repo, Id, Base, Widgets) ->
         ?assertEqual(MergeRef, Read(wb_abort, data)),
         ?assertNotEqual(OldAbort, MergeRef),
         Pid ! {gtkgs, wb_abort, click, OldAbort, []},
+        Pid ! {work_progress, self(), {merge, applying, Checked}},
+        Pid ! {work_done, self(), stale},
+        Pid ! {'DOWN', MergeRef, process, self(), stale},
+        Pid ! {gtkgs, wb_refresh, click, {work_item, Id, wb_merge}, []},
+        ?assertMatch(#{job := {MergePid, MergeRef, _}, deferred_view := none,
+                       merge_progress := #{phase := testing}}, State()),
         ?assertMatch(#{merge_progress := #{id := Id, stopping := false}}, State()),
         %% Browse a second card while the verifier holds the ledger. A
         %% delayed merge click cannot retarget either selection or worker.
@@ -1304,6 +1310,8 @@ keep_main_file(WB, Repo, Widgets, W, Read, Click, Mixed) ->
             wait(fun() -> binary:match(Read(wb_conflict_path,label),Panel) =/= nomatch
                           andalso not Read(wb_keep_main_file,show) end),
             ?assertNot(Read(wb_conflict_verify,enable)),
+            ?assertNot(Read(wb_auto_chunk,enable)),
+            ?assertNot(Read(wb_auto_file,enable)),
             ?assertMatch(#{<<"state">> := <<"review">>,<<"preview">> := null},Run(["hint", Id])),
             ?assertEqual(Before,History()),
             Click(wb_conflict_previous),

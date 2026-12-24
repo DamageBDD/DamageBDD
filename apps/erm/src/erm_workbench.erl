@@ -150,6 +150,7 @@ handle_info({gtkgs, Ref, click, {work_item, Id, Name}, _},
         {ok, #{Name := Ref, item := Item}} -> dispatch({Name, Item}, S);
         _ -> {noreply, S}
     end;
+handle_info({gtkgs, _, click, {work_item, _, _}, _}, S) -> {noreply, S};
 handle_info({gtkgs, Name, click, _, _}, S) when is_atom(Name) ->
     dispatch(Name, S);
 handle_info(poll_downloads, S) ->
@@ -158,7 +159,7 @@ handle_info(poll_downloads, S) ->
 handle_info({poll_done, Pid, Result}, #{poll := {Pid, Ref, Repo, View}} = S) ->
     demonitor(Ref, [flush]),
     {noreply, polled(Repo, View, Result, S#{poll := idle})};
-handle_info({'DOWN', Ref, process, _, _}, #{poll := {_, Ref, Repo, _}} = S) ->
+handle_info({'DOWN', Ref, process, Pid, _}, #{poll := {Pid, Ref, Repo, _}} = S) ->
     {noreply, polled(Repo, undefined, failed, S#{poll := idle})};
 handle_info({work_progress, Pid, {merge, Phase, Commit}},
             #{job := {Pid, _, {action, _, <<"merge">>}}, merge_progress := Merge} = S)
@@ -170,10 +171,10 @@ handle_info({work_progress, Pid, {merge, Phase, Commit}},
 handle_info({work_done, Pid, Result}, #{job := {Pid, Ref, Kind}} = S) ->
     demonitor(Ref, [flush]),
     {noreply, deferred_view(render(Kind, Result, finish_job(S)))};
-handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}, conflict := C} = S) when is_map(C) ->
+handle_info({'DOWN', Ref, process, Pid, _}, #{job := {Pid, Ref, _}, conflict := C} = S) when is_map(C) ->
     message("Verification stopped unexpectedly. Review the work item before retrying. Drafts are still open."),
     {noreply, finish_job(S#{pending := true})};
-handle_info({'DOWN', Ref, process, _, _}, #{job := {_, Ref, _}} = S) ->
+handle_info({'DOWN', Ref, process, Pid, _}, #{job := {Pid, Ref, _}} = S) ->
     S1 = finish_job(S),
     message("Operation stopped unexpectedly. Outcome unknown; refresh before retrying."),
     {noreply, deferred_view(clear(S1#{pending := true}))};
@@ -1742,6 +1743,7 @@ clear_diff(Name) -> set(Name,[{label,<<>>},{markup,<<>>}]).
 
 chunk_reason(none) -> "Both versions need a decision. Show the diff to choose a side for this chunk, or combine them in the editor.";
 chunk_reason({clicks,_}) -> "Move the new button handlers into click/2 with their existing guards and actions.";
+chunk_reason({panel_clicks,_}) -> "Keep both sets of panel actions in click/2. Check their order and the fallback.";
 chunk_reason({fields,_}) -> "Both versions reset different fields. Keep both resets and the original values for the other fields.";
 chunk_reason({lines,_}) -> "The edits affect separate lines. Both changes can be kept.";
 chunk_reason({exports,_}) -> "Both sides add exports. Keep the original list and add each new entry once.";
