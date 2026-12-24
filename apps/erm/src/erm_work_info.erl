@@ -3,6 +3,7 @@
 -module(erm_work_info).
 -include_lib("kernel/include/file.hrl").
 -export([snapshot/0, display/2, hints/2, suggest/3, rank/3, summary/2, enrich/2, enrich_all/2]).
+-export([diagnostic_excerpt/1]).
 -export([clean_log/1, report/2, ensure_failure_log/2, failure_summary/1, conflict_context/2]).
 
 display(Text, Limit) ->
@@ -402,7 +403,7 @@ action(#{exports := Exports, inbox := Inbox}, #{<<"token">> := Token, <<"id">> :
     case [P || #{<<"archive">> := P, <<"token">> := T, <<"item">> := I} <- Exports,
                T =:= Token, I =:= Id, filelib:is_regular(P)] of
         [Archive] -> reply(Inbox, Archive);
-        _ -> {<<"The source archive is missing. Export again and use the new snapshot for your patch.">>, export, <<>>}
+        _ -> {<<"Export again because the source archive is missing. Use the new snapshot for your patch.">>, export, <<>>}
     end;
 action(_, _, <<"verification_queued">>) ->
     {<<"Patch matched. Start the worker if inactive, or abort checks to return to review.">>, watch, <<>>};
@@ -644,6 +645,9 @@ report_field(Item, Key, Pattern) ->
         true -> Value;
         false -> <<"unknown">>
     end.
+
+%% A local preview uses the same redaction as a draft, without creating a report.
+diagnostic_excerpt(Bytes) -> fit(excerpts(redact(clean_log(Bytes))), 1800).
 
 %% Omit entire credential-bearing lines so quoted values, spaces and
 %% unrelated delimiters do not leak the remainder. Never send this draft

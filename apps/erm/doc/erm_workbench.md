@@ -7,12 +7,29 @@ never pushes a branch, rebases it or deletes stale work automatically.
 
 ## Window layout
 
-Below 1100 pixels wide, repository controls, verifier settings and work
-items stack vertically. At 1100 pixels the two control groups sit side
-by side above the work items. At 1360 pixels the work items and viewer
-move beside the controls. Resize without losing edits or selection.
-Scroll the browser in short windows. The operation and confirmation
-controls stay outside that scrolling area.
+Workbench opens in **Workflow**. Filter the queue by status or search by
+title, scope, item ID or candidate hash. Choose a row or use the arrow keys
+to inspect its stages and latest evidence. From 1000 logical pixels, the
+queue sits beside the details and uses about a third of the window. Below
+960 pixels the panels stack. The filter keeps the current result set of up
+to 100 items.
+
+Choose **Cards & setup** to open a checkout, create work, change worker
+settings or return to a review. **Open item** takes you directly to the
+selected item in that view. Choose **Workflow** to return to the overview.
+
+In **Cards & setup**, the queue and the selected item sit side
+by side from 1360 logical pixels at the default text size. Settings share a
+row above them. Choose **Details** to switch the actions, paths and next
+step to that item. Opening a diff, log or history replaces the inbox.
+**Close** brings the inbox back.
+
+The sections stack at 1300 pixels or less. Between those widths, the
+window keeps its current layout. Increasing the ERM text size raises
+both thresholds. Once a checkout has work items, setup collapses in
+stacked or short windows. **Show setup** and **Hide setup** override this
+for the current window. Drafts and open reviews survive resizing, even
+with updates paused. Abort and confirmation stay outside the scroll area.
 
 ## First use
 
@@ -88,9 +105,10 @@ Use **Trust & open** on a checkout you control. Enter the first request and
 scope, click **New ChatGPT session**, then **Copy archive path** and **Copy
 ChatGPT prompt**. Attach that archive and paste the prompt into a new
 conversation. Repeat for each task. ERM watches Downloads for trusted
-checkouts even with Workbench closed. Pausing the window suspends only
-its display updates. Use `erm work worker stop` to suspend automatic intake
-and verification for the repository.
+checkouts even with Workbench closed. Pausing the window suspends display
+updates and cancels pending automatic repair requests. Use
+`erm work worker stop` to suspend automatic intake and verification for
+the repository.
 
 The same workflow is available from a terminal at the checkout root.
 
@@ -406,8 +424,9 @@ routing intact. Use `--json` after a command for automation.
 
 ## Remember a checkout
 
-Open `erm workbench`, enter the absolute root of a repository you control
-and select **Trust & open** once. Click a saved path to switch repositories.
+Open `erm workbench` and choose **Cards & setup**. If settings are hidden,
+select **Show setup**. Enter the absolute root of a repository you control
+and choose **Trust & open** once. Click a saved path to switch repositories.
 The most recently used saved checkout reopens next time. If you set
 `ERM_WORK_REPO` in the desktop environment, its path takes precedence. A new
 path still needs explicit trust. A previously entered path from older
@@ -435,12 +454,70 @@ worktrees. It cannot verify the contents of the checkout. If the drive is
 missing or the checkout has been replaced, inspect the location before
 trusting it again. ERM will not silently open a different saved repository.
 
+## Workflow overview
+
+The stage strip summarises Worktree, Patch, Checks, Accept and Local main.
+A question mark indicates missing evidence. Waiting includes outstanding
+patches and queued checks. Ready includes actions at several stages.
+Merged requires evidence from local main and says nothing about release.
+A follow-up displays its recorded parent ID. Retries share the same history.
+
+After selection settles, a local read shows recent activity or a redacted
+failure excerpt. For recognised EUnit output, the comparison and test totals
+appear above the log. Review excerpts before sharing any text. Opening the
+overview never marks a diff reviewed or sends a report.
+
+### Automatic fixes in the original Codex thread
+
+**Auto-fix on** is the default in the desktop Workbench. A newly recorded
+candidate or merged-preview verification failure can start a **10-second**
+countdown. Check the title and short ID above the queue. Hover over this
+notice to inspect the outgoing text. **Cancel send** cancels that failure.
+The status bar stays above both views, even while scrolling. Each failure
+gets a separate countdown, including failures outside the current filter.
+
+Use **Auto-fix on** to switch it off for this window. Set
+`ERM_WORK_CODEX_AUTOFIX=0` before launching Workbench to start with it off.
+Switching checkouts, pausing updates or closing Workbench disarms pending
+countdowns. Opening the app or turning the feature back on does not replay
+old failures. Once sent, the request cannot be withdrawn. Open the original
+chat to stop a running turn.
+
+ERM resumes the saved thread and checks its original account, export,
+candidate, workspace and main. It sends a constrained repair request with
+a recognised check category, test counts and available module or line
+information. Full logs and composer text stay local. Codex retains its
+normal access to the scoped snapshot. A fresh, matching ECAI graph can
+suggest up to three in-scope modules from the snapshot. A missing or stale
+graph contributes no hints. The retry does not train ECAI on failed code.
+
+Each export permits one automatic correction attempt. ERM records the
+attempt before contacting Codex. A changed patch enters scoped verification
+again. If verification fails again, inspect the item and continue manually.
+A missing original thread, a changed or busy session, an edited workspace,
+a security finding, an unrecognised diagnostic or a stopped verifier needs
+manual attention. Downloaded patches, conflicts and failed final merges
+keep their existing explicit handoff. Auto-fix does not approve changes,
+merge, release or deploy them.
+
+### Retry the same candidate
+
+**Retry in 10s** schedules one verification retry for an eligible failed
+review without asking Codex to edit it. This separate timer starts on
+request. To cancel it, choose **Cancel retry**, switch items, change filters
+or leave Workflow. Paused updates disable the shortcut. A change to the selected item or main invalidates the request.
+At expiry the usual locked retry path checks the current ledger, candidate
+and repository again. A retry can replace the previous preview and check
+results. It preserves attempt history. No retry intent survives a restart.
+Acceptance, conflict decisions, merge, release and sending an edited draft
+still require user action.
+
 ## From prompt to local merge in the desktop
 
-Open the trusted checkout that has `main` checked out. Each work item shows
-its title, a status icon, the status in words and the available actions.
-Choose an action directly on its row, or choose **Details** to see the next
-step, paths, command and any blocker. Hover over an action for more detail.
+Open the trusted checkout that has `main` checked out. In **Cards & setup**,
+each row shows the title and status. Choose **Details** to select a work
+item. Its actions, next step, paths, command and any blocker appear together.
+Hover over an action for more detail.
 **Accept** appears only after you review the current candidate.
 
 The first click takes effect immediately. Workbench ignores repeated clicks
@@ -598,9 +675,11 @@ paused. Closing a window does not cancel a running Git transaction.
 
 ### Send a failure back to Codex
 
-Select the failed work item and choose **Report to Codex**. **View log**
-is optional. The report uses the recorded attempt, independent of which page
-is visible. ERM removes terminal formatting and selects failure excerpts
+For a manual report, cancel any pending automatic send for the item.
+Select the failed item and choose **Draft report** in Workflow or
+**Report to Codex** in Cards & setup. **View log** is optional.
+The report uses the recorded attempt, independent of which page is visible.
+ERM removes terminal formatting and selects failure excerpts
 from the last 256 KiB. The draft is capped at 10 KiB. Check for private
 data, credentials and misleading log text. Redaction can miss secrets.
 

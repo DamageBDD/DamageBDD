@@ -205,7 +205,7 @@ dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
         {Supervisor,_,_} -> erm_work_service:active_jobs(Supervisor)
     end,
     Running = Prior =/= [],
-    {Q,Head,Mark,Results,Idle} = with(Repo,fun(S) ->
+    {Q,Head,Mark,Results,Idle,Failed} = with(Repo,fun(S) ->
         %% Also reconcile on service startup and after a job completes
         %% on an older baseline. Observer and drain modes never requeue.
         ChangedBaseline = maps:get(head,Last,undefined) =/= maps:get(main,S)
@@ -218,7 +218,7 @@ dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
         Count = length(Events),
         Queue = queue(Current),
         {Queue,maps:get(main,Current),Count,completed(Events,maps:get(mark,Last,Count),Count),
-         idle_stamp(Queue,Running,Current)}
+         idle_stamp(Queue,Running,Current),failed_since(Mode,Current,maps:get(mark,Last,Count),Count)}
     end),
     {Workers,Pool} = case {Mode,Service} of
         {service,{Sup,Profile,Owner}} ->
@@ -234,10 +234,26 @@ dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
     Changed = Replies =/= [] orelse maps:get(mark,Last,Mark) =/= Mark
               orelse maps:get(head,Last,Head) =/= Head orelse maps:get(queue,Last,[]) =/= Q,
     {Text,Notice} = watch_message(Q,Results,case Changed of true -> #{}; false -> Last end),
-    {#{<<"changed">>=>Changed,<<"message">>=>Text,<<"downloads">>=>Dir,
+    %% Only the local desktop observer receives these enriched rows.
+    Extra = case Failed of [] -> #{}; _ -> #{feedback => Failed} end,
+    {Extra#{<<"changed">>=>Changed,<<"message">>=>Text,<<"downloads">>=>Dir,
        <<"replies">>=>Replies,<<"verification">>=>Q,<<"results">>=>Results,<<"pool">>=>Pool},
      #{repo=>Repo,directory=>Dir,samples=>Seen,worker=>Worker,mark=>Mark,head=>Head,queue=>Q,
        notice=>Notice,idle=>Idle,pool=>Pool}}.
+
+%% Read the append-only ledger, not the current search or selected row.
+%% The first observation sets a baseline. A later action on the same item
+%% invalidates a failure even if a retry reused the candidate hash.
+failed_since(observe,#{events:=Events,items:=Items}=Store,Prev,Count)
+  when is_integer(Prev), Prev >= 0, Prev < Count ->
+    Changes = [{Id,maps:get(<<"updated">>,json:decode(D),null)} ||
+        #{<<"action">>:=A,<<"item">>:=Id,<<"detail">>:=D} <- lists:nthtail(Prev,Events),
+        A =:= <<"auto_failed">> orelse A =:= <<"verify_failed">>],
+    Failed = [I || #{<<"id">>:=Id,<<"updated">>:=U,<<"state">>:= <<"review">>,
+                     <<"token">>:=T,<<"codex_token">>:=T}=I <- Items,
+                     is_binary(T), lists:member({Id,U},Changes)],
+    erm_work_info:enrich_all(Store,lists:reverse(Failed));
+failed_since(_,_,_,_) -> [].
 
 %% A worker can both start and finish between two polls. Read exactly the
 %% appended events, so a retry cannot change the outcome of a previous job.

@@ -6,6 +6,11 @@
 -export([show/0, start_link/0, close/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
+%% Logical pixels at normal text scale. A dead band avoids chatter at the split.
+-define(SPLIT_WIDTH, 1360).
+-define(STACK_WIDTH, 1300).
+-define(LAYOUT_MS, 250).
+
 -ifdef(ERM_WORKBENCH_UI_ISOLATED).
 -define(SCAN_MS, 250).
 -else.
@@ -40,13 +45,12 @@ init([]) ->
     process_flag(sensitive, true),
     Monitor = monitor(process, gtkgs:start()),
     try
-        ok = gtkgs:set_themed_stylesheet(workbench_style, css()),
+        ok = gtkgs:set_themed_stylesheet(workbench_style, [css(), erm_work_visual:css()]),
         Repo = os:getenv("ERM_WORK_REPO", ""),
         W = build(Repo),
-        reveal(),
-        self() ! measure_window,
-        S = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
-              layout => stacked,
+        LayoutRef = erlang:start_timer(0, self(), measure_layout),
+        Initial = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
+              layout => vertical, layout_ref => LayoutRef, layout_scale => layout_scale(),
               cards => #{}, clicks => #{},
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
@@ -56,6 +60,8 @@ init([]) ->
               selected => undefined, item => undefined, reviewed => undefined,
               previewed => undefined, conflict => none,
               confirm => none, viewer => none, chats => #{}, pool_display => undefined, pool_mode => <<"fail_fast">>, pool_strategy => <<"candidate_first">>},
+        S = erm_work_visual:open(erm_work_feedback_ui:init(Initial)),
+        reveal(),
         erlang:send_after(?SCAN_MS, self(), poll_downloads),
         {ok, submit(repos, ["repos"], S)}
     catch _:_ ->
@@ -63,16 +69,15 @@ init([]) ->
         {stop, workbench_unavailable}
     end.
 
-handle_call(show, _, S) -> reveal(), {reply, ok, S};
+handle_call(show, _, S) -> reveal(), {reply, ok, S#{layout_scale => layout_scale()}};
 handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
 %% GTK4 exposes the allocation through reads even without configure events.
-handle_info(measure_window, S) ->
-    Width = gtkgs:read(wb_window, allocated_width),
-    Next = adapt_layout(Width, S),
-    erlang:send_after(400, self(), measure_window),
-    {noreply, Next};
+handle_info({timeout, Ref, measure_layout}, #{layout_ref := Ref} = S) ->
+    Layout = adapt_layout(gtkgs:read(wb_window, allocated_width), S),
+    Next = adapt_setup(Layout),
+    {noreply, Next#{layout_ref := erlang:start_timer(?LAYOUT_MS, self(), measure_layout)}};
 handle_info({gtkgs, wb_window, configure, _, [Width, _]}, S) ->
     {noreply, adapt_layout(Width, S)};
 %% A queued click must never approve the next file or a reopened prompt.
@@ -99,6 +104,14 @@ handle_info({gtkgs, wb_window, Event, _, _}, S) when Event =:= hidden; Event =:=
     {stop, normal, S};
 handle_info({'DOWN', M, process, _, _}, #{monitor := M} = S) ->
     {stop, normal, S};
+%% The cancel button is outside both the scrolling workflow and card views.
+handle_info({gtkgs, Name, click, Stamp, _}, S)
+  when Name =:= wb_feedback_cancel; Name =:= wb_feedback_toggle ->
+    {noreply, erm_work_feedback_ui:click(Name,Stamp,S)};
+handle_info({feedback_tick, Ref}, S) ->
+    {noreply, erm_work_feedback_ui:tick(Ref,S)};
+handle_info({'DOWN', M, process, _, Reason}, #{feedback_jobs := Jobs} = S) when is_map_key(M,Jobs) ->
+    {noreply, erm_work_feedback_ui:done(M,Reason,S)};
 %% The same controls serve item actions, releases, scope and editor approvals.
 %% Check the exact prompt instance before routing to either dispatcher.
 handle_info({gtkgs, Name, click, Stamp, _}, S) when Name =:= wb_confirm; Name =:= wb_cancel ->
@@ -137,6 +150,14 @@ handle_info({gtkgs, Name, click, Stamp, _}, #{conflict := C, job := idle} = S)
     end;
 handle_info({gtkgs, Name, _, _, _}, #{conflict := C} = S) when is_map(C), Name =/= wb_abort ->
     {noreply, S};
+handle_info({gtkgs, wb_workflow, click, _, _}, #{workflow := _} = S) ->
+    {noreply, erm_work_visual:close(S)};
+handle_info({gtkgs, wb_workflow, click, _, _}, #{job := idle, confirm := none, conflict := none} = S) ->
+    {noreply, erm_work_visual:open(S)};
+handle_info({gtkgs, _, _, _, _} = Event, #{workflow := _} = S) ->
+    workflow_event(Event, S);
+handle_info({work_visual, _, _} = Event, #{workflow := _} = S) ->
+    workflow_event(Event, S);
 handle_info({gtkgs, wb_repo, change, _, _}, #{job := idle} = S) ->
     message("Select a saved checkout or choose Trust & open."),
     set(wb_recent, {selected_index, -1}),
@@ -157,7 +178,8 @@ handle_info({gtkgs, Ref, click, {work_item, Id, Name}, _},
             #{job := Job, confirm := none, cards := Cards, merge_progress := Merge} = S)
         when Job =:= idle; Name =:= wb_select, is_map(Merge) ->
     case maps:find(Id, Cards) of
-        {ok, #{Name := Ref, item := Item}} -> dispatch({Name, Item}, S);
+        {ok, #{Name := Ref, item := Item}} when Name =:= wb_select; Id =:= map_get(selected, S) ->
+            dispatch({Name, Item}, S);
         _ -> {noreply, S}
     end;
 handle_info({gtkgs, _, click, {work_item, _, _}, _}, S) -> {noreply, S};
@@ -190,6 +212,12 @@ handle_info({'DOWN', Ref, process, Pid, _}, #{job := {Pid, Ref, _}} = S) ->
     {noreply, deferred_view(clear(S1#{pending := true}))};
 handle_info(_, S) -> {noreply, S}.
 
+workflow_event(Event, S) ->
+    case erm_work_visual:event(Event, S) of
+        {dispatch, Name, Item, Next} -> dispatch({Name, Item}, Next);
+        Next -> {noreply, Next}
+    end.
+
 %% Accept the first click immediately. Keep independent deadlines across
 %% redraws, including jobs that finish before the second click arrives.
 dispatch(Button, #{clicks := Clicks} = S) ->
@@ -214,6 +242,9 @@ click_key(Name, _) when Name =:= wb_refresh; Name =:= wb_trust; Name =:= wb_forg
     {Name, input(wb_repo)};
 click_key(Name, #{target := Repo, selected := Id}) -> {Name, Repo, Id}.
 
+click(wb_toggle_setup, S) ->
+    Visible = not maps:get(setup_visible, S, true),
+    {noreply, setup_visible(Visible, S#{setup_mode => manual})};
 click(wb_trust, S) -> {noreply, request(trust, S)};
 click(wb_forget, S) -> {noreply, request(forget, S)};
 click(wb_refresh, S) -> {noreply, request(status, S)};
@@ -224,7 +255,7 @@ click(wb_watch, #{watching := On} = S) ->
     set(wb_watch, {label, case On of true -> "Resume updates"; false -> "Pause updates" end}),
     %% Only pause display updates. The next tick
     %% must reconcile an item that completed while the view was paused.
-    S1 = S#{watching := not On, pending := true},
+    S1 = erm_work_feedback_ui:reset(S#{watching := not On, pending := true}),
     watch_note(S1, <<"Watching downloads">>),
     {noreply, S1};
 click(wb_copy, #{path := Path} = S) when is_binary(Path) ->
@@ -317,13 +348,24 @@ click(wb_retry_eligible, #{job := idle, confirm := none} = S) ->
     {noreply, retry_eligible(S)};
 click(wb_stop_worker, #{job := idle, confirm := none} = S) ->
     {noreply, worker(stop_worker, "stop", S)};
-click({wb_select, Item}, S) -> {noreply, select(Item, S)};
+click({wb_select, Item}, S) ->
+    Next = select(Item, S),
+    case maps:get(layout, Next) of
+        vertical -> set(wb_browser, {scroll_end, true});
+        horizontal -> ok
+    end,
+    {noreply, Next};
 click({wb_codex, Item}, S) -> {noreply, open_codex(select(Item, S))};
 click({Name, Item}, S) ->
     case lists:keyfind(Name, 1, actions()) of
         {_, Action, _, _} ->
             case allowed(Action, S#{item := Item}) of
-                true -> {noreply, action(Action, false, select(Item, S))};
+                true ->
+                    Next = case lists:member(Action,[<<"review">>,<<"history">>,<<"log">>,<<"preview">>]) of
+                        true -> S;
+                        false -> erm_work_feedback_ui:manual(Item,S)
+                    end,
+                    {noreply, action(Action, false, select(Item, Next))};
                 false -> {noreply, S}
             end;
         false -> {noreply, S}
@@ -340,7 +382,17 @@ cleanup() ->
 
 reveal() ->
     set(wb_window, {show, true}),
-    set(case input(wb_repo) of <<>> -> wb_repo; _ -> wb_query end, {setfocus, true}).
+    Focus = case gtkgs:read(wb_flow_host,show) of
+        true -> wb_flow_search;
+        _ -> setup_focus()
+    end,
+    set(Focus,{setfocus, true}).
+
+setup_focus() ->
+    case gtkgs:read(wb_controls, show) of
+        false -> wb_toggle_setup;
+        _ -> case input(wb_repo) of <<>> -> wb_repo; _ -> wb_query end
+    end.
 
 %% Downloaded work needs a confirmed handoff and a fresh session token.
 %% The session backend separately rechecks the ledger on open and send.
@@ -433,7 +485,7 @@ saved(Path, S) ->
 %% redirect a reply based on the selected row, current query or active window.
 bind(Repo, #{target := Repo} = S) -> S;
 bind(Repo, S) ->
-    New = S#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>, pool_strategy := <<"candidate_first">>,
+    New = (erm_work_feedback_ui:reset(S))#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>, pool_strategy := <<"candidate_first">>,
              release_status := undefined},
     set(wb_release, {enable,false}),
     set(wb_release_status, {label,"Refresh a trusted checkout to view release status."}),
@@ -455,8 +507,10 @@ watch_note(S, Text) ->
     end,
     set(wb_watch_note, {label, Note}).
 
-poll(#{conflict := C} = S) when is_map(C) -> S;
-poll(#{job := idle, poll := idle, target := Repo, cursor := Cursor, watching := true,
+poll(S) -> poll_ready(erm_work_feedback_ui:advance(S)).
+
+poll_ready(#{conflict := C} = S) when is_map(C) -> S;
+poll_ready(#{job := idle, poll := idle, target := Repo, cursor := Cursor, watching := true,
        pending := Pending, view := {_, Mode} = View} = S) when is_binary(Repo) ->
     case input(wb_repo) =:= Repo andalso saved(Repo, S) of
         false -> bind(undefined, S);
@@ -480,7 +534,7 @@ poll(#{job := idle, poll := idle, target := Repo, cursor := Cursor, watching := 
             end),
             S#{poll := {Pid, Ref, Repo, View}}
     end;
-poll(S) -> S.
+poll_ready(S) -> S.
 
 polled(_, _, _, #{conflict := C} = S) when is_map(C) -> S#{pending := true};
 polled(Repo, _, _, #{target := Other} = S) when Repo =/= Other -> S;
@@ -499,7 +553,7 @@ polled(Repo, View, {Summary, Next, Reply}, S = #{job := Job, view := Current}) -
         false -> ok
     end,
     watch_note(S1, maps:get(<<"message">>, Summary, <<"Watching downloads">>)),
-    case Reply of
+    Refreshed = case Reply of
         unchanged -> S1;
         _ when Job =/= idle; View =/= Current -> S1#{pending := true};
         {error, Reason} -> watch_note(S1, Reason), S1#{pending := true};
@@ -510,7 +564,8 @@ polled(Repo, View, {Summary, Next, Reply}, S = #{job := Job, view := Current}) -
                     render(Kind, Reply, S1#{pending := false});
                 false -> bind(undefined, S1)
             end
-    end.
+    end,
+    erm_work_feedback_ui:observe(maps:get(feedback,Summary,[]),Refreshed).
 
 submit(Kind, Args, S) ->
     message(case Kind of
@@ -634,7 +689,7 @@ merge_cards(Id, Enabled, Cards) ->
             false -> ok
         end,
         maps:foreach(fun(_, Ref) -> set(Ref, {enable, Enabled}) end,
-                     maps:without([title, item, root, wb_select], Card))
+                     maps:without([title, item, root, actions, wb_select], Card))
     end, Cards).
 
 finish_job(S) ->
@@ -702,11 +757,13 @@ review_key(Item) ->
                <<"resolution">>], Item).
 
 buttons(#{conflict := C, confirm := Question} = S) when is_map(C) ->
+    set(wb_workflow, {enable, false}),
     set(wb_conflict_panel, {enable, Question =:= none}),
     confirmation_bar(Question =/= none),
     S;
 buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
+    set(wb_workflow, {enable, Normal andalso maps:get(job,S) =:= idle}),
     Writable = Normal andalso maps:get(merge_progress, S) =:= none,
     set(wb_retry_eligible, {enable, Writable andalso is_binary(maps:get(target,S))}),
     set(wb_release, {enable, Writable andalso release_ready(S)}),
@@ -717,6 +774,7 @@ buttons(#{confirm := Confirmation} = S) ->
     set(wb_pool_mode, {enable, Ready}),
     set(wb_pool_strategy, {enable, Ready}),
     set(wb_rows, {enable, Normal}),
+    set(wb_action_host, {enable, Writable}),
     Cards = maps:get(cards, S),
     Previous = maps:get(highlighted, S, undefined),
     Current = maps:get(selected, S),
@@ -731,7 +789,9 @@ buttons(#{confirm := Confirmation} = S) ->
     confirmation_bar(not Normal),
     S#{highlighted => Current}.
 
-highlight(#{wb_select := Select, item := Item} = Card, Current, S) ->
+highlight(#{root := Root, actions := Actions, wb_select := Select, item := Item} = Card, Current, S) ->
+    set(Root, {classes, case Current of true -> "wb_card wb_current"; false -> "wb_card" end}),
+    set(Actions, {show, Current}),
     set(Select, {label, case Current of true -> "✓ Selected"; false -> "Details" end}),
     case maps:find(wb_accept, Card) of
         {ok, Accept} -> set(Accept, {show, Current andalso allowed(<<"accept">>, S)});
@@ -1882,6 +1942,7 @@ rows(Rows, S) ->
     S1 = render_cards(Rows, S),
     case Rows of
         [] ->
+            set(wb_item_title, [{label, "Work item details"}, {tooltip, ""}]),
             set(wb_detail, {label, "Select a work item to see its scope and worktree."}),
             set(wb_copy, {enable, false}),
             set(wb_copy_prompt, {show, false}),
@@ -1900,7 +1961,10 @@ rows(Rows, S) ->
 
 render_cards(Rows, #{rows := Rows} = S) -> S;
 render_cards(Rows, #{cards := Old} = S) ->
-    maps:foreach(fun(_, #{root := Root}) -> ok = gtkgs:destroy(Root) end, Old),
+    maps:foreach(fun(_, #{root := Root, actions := Actions}) ->
+        ok = gtkgs:destroy(Actions),
+        ok = gtkgs:destroy(Root)
+    end, Old),
     Cards = maps:from_list([{maps:get(<<"id">>, Item), card(Item)} || Item <- Rows]),
     S#{rows := Rows, cards := Cards}.
 
@@ -1908,8 +1972,9 @@ card(#{<<"id">> := Id} = Item) ->
     Root = widget(frame, undefined, wb_rows, [{orient, vertical}, {spacing, 4},
                                               {hexpand, true}, {class, "wb_card"}]),
     Header = row(Root),
-    Title = label(Header, undefined, row_label(Item), "wb_section"),
-    Select = item_button(Header, Id, wb_select, "Details", "Show guidance, paths and command"),
+    Title = label(Header, undefined, row_label(Item), "wb_row_title"),
+    Select = item_button(Header, Id, wb_select, "Details", "Show actions, guidance and paths"),
+    set(Select, {accessible_label, <<"Details for ", (row_label(Item))/binary>>}),
     Verbs = maps:get(<<"actions">>, Item, []),
     Steps = [{Name, Text, Tip} || {Name, Verb, Text, Tip} <- actions(), lists:member(Verb, Verbs)],
     Buttons = case codex_item(Item) andalso maps:get(<<"merge_status">>, Item, unknown) =:= <<"unmerged">> of
@@ -1921,11 +1986,23 @@ card(#{<<"id">> := Id} = Item) ->
             [{wb_codex, Chat, "Open this thread without sending a request"} | Steps];
         false -> Steps
     end,
-    item_buttons(Root, Id, Buttons, #{root => Root, item => Item, title => Title, wb_select => Select}).
+    %% Leave the queue stationary on selection. Each group keeps the item's
+    %% original refs so a queued event cannot target a different worktree.
+    Group = widget(frame, undefined, wb_action_host,
+                   [{orient, vertical}, {hexpand, true}, {show, false}]),
+    item_buttons(Group, Id, Buttons, #{root => Root, actions => Group, item => Item,
+                                       title => Title, wb_select => Select}).
 
 item_buttons(_, _, [], Card) -> Card;
 item_buttons(Root, Id, Buttons, Card) ->
-    Line = flow(Root),
+    %% Use balanced rows when the inspector is wide enough. GTK wraps
+    %% sooner when a translated label or a larger font needs more room.
+    Columns = case length(Buttons) of
+        N when N > 6, N =< 12 -> (N + 1) div 2;
+        _ -> 6
+    end,
+    Line = widget(flow, undefined, Root, [{spacing, 4}, {min_children, 1},
+                                          {max_children, Columns}, {hexpand, true}]),
     lists:foldl(fun({Name, Text, Tip}, Acc) ->
         Ref = item_button(Line, Id, Name, Text, Tip),
         %% A resolved merge is also gated on reviewing the exact preview.
@@ -1938,6 +2015,7 @@ item_buttons(Root, Id, Buttons, Card) ->
 
 item_button(Parent, Id, Name, Text, Tip) ->
     Style = case Name of
+        wb_select -> [{min_width, 82}];
         wb_codex -> [{class, "wb_primary"}];
         _ -> primary(Name)
     end,
@@ -2009,6 +2087,8 @@ select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path
         false -> <<Hint/binary, "\n", Extra/binary>>
     end,
     Status = maps:get(<<"status_label">>, Row, maps:get(<<"state">>, Row)),
+    Title = line(maps:get(<<"title">>, Row, <<"Work item details">>)),
+    set(wb_item_title, [{label, string:slice(Title, 0, 140)}, {tooltip, Title}]),
     set(wb_status, [{label, <<"Next step  ·  "/utf8, (line(Status))/binary>>}, {tooltip, Hint}]),
     set(wb_detail, {label, <<(line(Scope))/binary, "  ·  "/utf8, (line(Path))/binary>>}),
     set(wb_copy, {enable, Path =/= <<>>}),
@@ -2026,6 +2106,7 @@ select(#{<<"scope">> := Scope, <<"path">> := Path} = Row, S) when is_binary(Path
     buttons(S1#{path := Path, selected := maps:get(<<"id">>, Row), command := Cmd, extra := Extra,
                 item := Row, prompt := Prompt});
 select(_, S) ->
+    set(wb_item_title, [{label, "Unavailable item"}, {tooltip, ""}]),
     set(wb_detail, {label, "No worktree recorded."}),
     set(wb_copy, {enable, false}),
     set(wb_copy_prompt, {show, false}),
@@ -2052,7 +2133,8 @@ line(B) when is_binary(B) ->
 line(_) -> <<>>.
 
 controls(On) ->
-    [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows,
+    set(wb_workflow, {enable, On}),
+    [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows, wb_action_host,
                                   wb_scope, wb_new, wb_session, wb_find, wb_start_worker, wb_stop_worker, wb_retry_eligible, wb_release,
                                   wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy, wb_pool_timeout,
                                   wb_confirm, wb_cancel]].
@@ -2062,26 +2144,54 @@ message(T) ->
     set(wb_note, [{label, string:slice(Text, 0, 220)}, {tooltip, Text}]).
 set(N, Options) -> ok = gtkgs:config(N, Options).
 
-adapt_layout(Width, S) when is_integer(Width), Width > 1 ->
-    Mode = if Width >= 1360 -> wide;
-              Width >= 1100 -> medium;
-              true -> stacked
-           end,
-    case maps:get(layout, S, stacked) of
-        Mode -> S;
-        _ ->
-            split(wb_columns, Mode =:= wide),
-            split(wb_settings, Mode =:= medium),
-            S#{layout => Mode}
+%% Reorient the two pairs in place. Only the lower pair takes spare height.
+%% GTK reports logical pixels. Cache ERM's additional font scale on open.
+layout_scale() -> max(100, maps:get(scale, erm_theme:settings())).
+
+adapt_layout(W, #{layout := Current, layout_scale := Scale} = S) when is_integer(W), W > 1 ->
+    if
+        Current =:= vertical, W * 100 >= ?SPLIT_WIDTH * Scale -> orient_pairs(horizontal, S);
+        Current =:= horizontal, W * 100 =< ?STACK_WIDTH * Scale -> orient_pairs(vertical, S);
+        true -> S
     end;
 adapt_layout(_, S) -> S.
 
-split(Name, SideBySide) ->
-    Direction = case SideBySide of true -> horizontal; false -> vertical end,
-    set(Name, [{orient, Direction}, {homogeneous, SideBySide}]).
+%% Free the viewport for work on a small screen once a checkout has rows.
+%% Keep setup available for onboarding, and respect an explicit choice.
+adapt_setup(#{setup_mode := manual} = S) -> S;
+adapt_setup(#{target := undefined} = S) -> setup_visible(true, S);
+adapt_setup(#{rows := []} = S) -> setup_visible(true, S);
+adapt_setup(#{layout := vertical} = S) -> setup_visible(false, S);
+adapt_setup(#{layout_scale := Scale} = S) ->
+    case gtkgs:read(wb_window, allocated_height) of
+        H when is_integer(H), H > 1, H * 100 < 850 * Scale -> setup_visible(false, S);
+        H when is_integer(H), H * 100 >= 900 * Scale -> setup_visible(true, S);
+        _ -> S
+    end.
 
-column(Parent, Name) ->
-    widget(frame, Name, Parent, [{orient, vertical}, {spacing, 6}, {hexpand, true}]).
+setup_visible(Show, S) ->
+    case maps:get(setup_visible, S, true) of
+        Show -> S;
+        _ ->
+            set(wb_controls, {show, Show}),
+            Label = case Show of true -> "Hide setup"; false -> "Show setup" end,
+            set(wb_toggle_setup, {label, Label}),
+            set(wb_browser, {scroll_y, 0}),
+            S#{setup_visible => Show}
+    end.
+
+orient_pairs(Direction, S) ->
+    Gap = case Direction of horizontal -> 20; vertical -> 8 end,
+    Options = [{orient, Direction}, {homogeneous, Direction =:= horizontal}, {spacing, Gap}],
+    set(wb_controls, Options),
+    set(wb_workspace, Options),
+    S#{layout := Direction}.
+
+pair(Parent, Name, First, Second, Grow) ->
+    Pair = widget(frame, Name, Parent, [{orient, vertical}, {homogeneous, false}, {show, true},
+                                       {spacing, 8}, {hexpand, true}, {vexpand, Grow}]),
+    Options = [{orient, vertical}, {spacing, 6}, {hexpand, true}, {vexpand, Grow}],
+    {widget(frame, First, Pair, Options), widget(frame, Second, Pair, Options)}.
 
 flow(Parent) ->
     widget(flow, undefined, Parent, [{spacing, 4}, {min_children, 1},
@@ -2095,6 +2205,9 @@ build(Repo) ->
     Header = row(Body),
     widget(label, undefined, Header, [{label, "Workbench"}, {class, "wb_title"}]),
     label(Header, wb_note, "Loading trusted repositories…", "wb_note"),
+    erm_work_feedback_ui:build(Header, Body),
+    button(Header, wb_workflow, "Workflow", [{tooltip, "Switch between cards and the workflow overview"}]),
+    widget(frame, wb_flow_host, Body, [{orient, vertical}, {expand, true}, {show, false}]),
     %% Give cancellation and progress their own row; a long title/status
     %% cannot push the cancel button outside the workbench viewport.
     Operation = row(Body),
@@ -2102,11 +2215,22 @@ build(Repo) ->
         {tooltip, "Stop the current operation at a safe point. Completed Git changes are kept."}]),
     widget(label, wb_merge_progress, Operation, [{label, ""}, {class, "wb_note"},
         {show, false}, {wrap, true}, {hexpand, true}, {max_width_chars, 112}]),
-    Browser = widget(scrolled, wb_browser, Body, [{expand, true}, {show, true},
-                                                 {hscroll, automatic}, {vscroll, automatic}]),
-    Columns = column(Browser, wb_columns),
-    Settings = column(Columns, wb_settings),
-    Repository = column(Settings, undefined),
+    Browser = widget(scrolled, wb_browser, Body, [{orient, vertical}, {spacing, 10},
+        {expand, true}, {show, true}, {hscroll, automatic}, {vscroll, automatic}]),
+    {Repository, Services} = pair(Browser, wb_controls, wb_checkout, wb_automation, false),
+    {Queue, Inspector} = pair(Browser, wb_workspace, wb_queue_pane, wb_inspector, true),
+    checkout_controls(Repository, Repo),
+    worker_controls(Services),
+    work_queue(Queue),
+    item_details(Inspector),
+    conflict_panel(Body),
+    Confirmation = widget(frame, wb_confirmation, Body, [{class,"wb_confirmation"},{orient, horizontal}, {spacing, 8}, {show, false}]),
+    label(Confirmation, wb_question, "", "wb_note"),
+    button(Confirmation, wb_cancel, "Cancel", [{show, false}]),
+    button(Confirmation, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
+    W.
+
+checkout_controls(Repository, Repo) ->
     label(Repository, undefined, "Trusted repositories", "wb_section"),
     widget(listbox, wb_recent, Repository, [{items, []}, {min_height, 68}, {show, false},
                                       {accessible_label, "Trusted repositories"}]),
@@ -2124,8 +2248,10 @@ build(Repo) ->
     button(Actions, wb_session, "New ChatGPT session", [{class, "wb_primary"},
         {tooltip, "Prepare a private snapshot for Codex or ChatGPT. No files are sent."}]),
     button(Actions, wb_new, "Create worktree", [{tooltip, "Create a local branch and worktree"}]),
-    label(Repository, wb_watch_note, "Open a trusted checkout to match downloads", "wb_note"),
-    Services = column(Settings, undefined),
+    label(Repository, wb_watch_note, "Open a trusted checkout to match downloads", "wb_note").
+
+worker_controls(Services) ->
+    label(Services, undefined, "Worker and verification", "wb_section"),
     Workers = row(Services),
     button(Workers, wb_start_worker, "Start worker", [{show, false},
         {tooltip, "Enable automatic intake and verification for this repository on the ERM node"}]),
@@ -2163,12 +2289,19 @@ build(Repo) ->
     button(Order, wb_pool_strategy, "Candidate first", [{enable,false},{tooltip,
         "Merge first checks the reconciled preview directly if main advanced; candidate first checks the original first. Apply saves the selection."}]),
     button(Policies, wb_pool_apply, "Apply", [{enable,false},{tooltip,"Persist verifier settings for this trusted repository; no restart required"}]),
-    label(PoolBox, wb_pool_note, "Loading verifier settings…", "wb_note"),
-    Root = column(Columns, wb_workspace),
-    label(Root, undefined, "Work items", "wb_section"),
+    label(PoolBox, wb_pool_note, "Loading verifier settings…", "wb_note").
+
+work_queue(Root) ->
+    Heading = row(Root),
+    label(Heading, undefined, "Work items", "wb_item_title"),
+    button(Heading, wb_toggle_setup, "Hide setup", [{tooltip, "Toggle repository and worker controls"}]),
     List = widget(scrolled, wb_list, Root, [{expand, true}, {min_height, 180},
                                             {hscroll, automatic}, {vscroll, automatic}]),
-    widget(frame, wb_rows, List, [{orient, vertical}, {spacing, 5}, {hexpand, true}]),
+    widget(frame, wb_rows, List, [{orient, vertical}, {spacing, 4}, {hexpand, true}]).
+
+item_details(Root) ->
+    label(Root, wb_item_title, "Work item details", "wb_item_title"),
+    widget(frame, wb_action_host, Root, [{orient, vertical}, {hexpand, true}]),
     Details = row(Root),
     label(Details, wb_detail, "Select a work item to see its scope and worktree.", "wb_path"),
     button(Details, wb_copy_prompt, "Copy ChatGPT prompt", [{show, false},
@@ -2196,13 +2329,7 @@ build(Repo) ->
     label(Footer, undefined, "Findings and patch inbox", "wb_section"),
     label(Footer, wb_ecai, "", "wb_ecai"),
     widget(listbox, wb_attention, Root, [{items, []}, {expand, true}, {min_height, 80},
-                                        {accessible_label, "Findings and patch inbox"}]),
-    conflict_panel(Body),
-    Confirmation = widget(frame, wb_confirmation, Body, [{class,"wb_confirmation"},{orient, horizontal}, {spacing, 8}, {show, false}]),
-    label(Confirmation, wb_question, "", "wb_note"),
-    button(Confirmation, wb_cancel, "Cancel", [{show, false}]),
-    button(Confirmation, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
-    W.
+                                        {accessible_label, "Findings and patch inbox"}]).
 
 conflict_panel(Parent) ->
     Panel = widget(frame, wb_conflict_panel, Parent, [{orient, vertical}, {spacing, 8},
@@ -2328,6 +2455,9 @@ label(P, N, Label, Class) ->
 
 css() -> <<".erm_workbench { background: {{bg}}; color: {{text}}; font-family: {{font}}; }"
 ".erm_workbench label { color: {{text}}; font-size: {{14px}}; }"
+".erm_workbench .wb_item_title { color: {{text}}; font-size: {{16px}}; font-weight: 700; }"
+".erm_workbench .wb_row_title { color: {{text}}; font-weight: 500; }"
+".erm_workbench .wb_current { box-shadow: inset 4px 0 {{accent}}; }"
 ".erm_workbench .wb_title { font-size: {{23px}}; font-weight: 700; }"
 ".erm_workbench .wb_section { color: {{muted}}; font-weight: 600; }"
 ".erm_workbench .wb_summary { background: {{surface}}; border-radius: 8px; padding: 12px; font-weight: 600; }"

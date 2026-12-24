@@ -31,12 +31,13 @@ workbench() ->
             end)
         end,
         wait(fun() -> maps:get(job, sys:get_state(Pid)) =:= idle end),
+        default_workflow(Pid, Widgets),
         ?assertEqual(<<>>, Read(wb_repo, text)),
         ?assertEqual(false, Read(wb_copy, enable)),
         %% Static controls are visible even when disabled. Contextual
         %% confirmation controls must remain hidden until requested.
         [?assertEqual({K, true}, {K, Read(K, show)}) ||
-            K <- [wb_copy, wb_refresh, wb_release]],
+            K <- [wb_copy, wb_refresh, wb_release, wb_workflow]],
         [?assertEqual({K, false}, {K, Read(K, show)}) ||
             K <- [wb_confirm, wb_cancel, wb_abort]],
         Set(wb_repo, <<"relative">>),
@@ -154,6 +155,7 @@ workbench() ->
         {ok, Pid2} = erm_workbench:show(),
         wait(fun() -> maps:get(job, sys:get_state(Pid2)) =:= idle end),
         Second = collect(maps:get(window, sys:get_state(Pid2)), #{}),
+        default_workflow(Pid2, Second),
         ?assertEqual(Repo, gtkgs:read(maps:get(wb_repo, Second), text)),
         ?assertMatch([_], gtkgs:read(maps:get(wb_rows, Second), children)),
         ?assertMatch(<<"Preserve uncommitted", _/binary>>, gtkgs:read(maps:get(wb_hint, Second), label)),
@@ -169,10 +171,140 @@ workbench() ->
                       maps:get(job, sys:get_state(Pid2)) =:= idle end),
         ?assertEqual([Other], gtkgs:read(maps:get(wb_recent, Second), items)),
         ?assertEqual([], gtkgs:read(maps:get(wb_rows, Second), children)),
+        ?assertEqual([], gtkgs:read(maps:get(wb_action_host, Second), children)),
         ?assertEqual({ok, <<"changes">>}, file:read_file(Draft))
     after
         erm_workbench:close(), gen_server:stop(Sup)
     end.
+
+default_workflow(Pid, Widgets) ->
+    W = widget_lookup(Pid, Widgets),
+    ?assert(maps:is_key(workflow, sys:get_state(Pid))),
+    ?assert(gtkgs:read(W(wb_flow_host), show)),
+    ?assertNot(gtkgs:read(W(wb_browser), show)),
+    ?assertNot(gtkgs:read(W(wb_feedback_cancel), show)),
+    Resize = fun(Width, Axis, QueueWidth) ->
+        ok = gtkgs:config(W(wb_window), {allocated_width, Width}),
+        wait(fun() ->
+            Flow = maps:get(workflow, sys:get_state(Pid)),
+            maps:get(axis, Flow) =:= Axis andalso maps:get(queue_width, Flow, 0) =:= QueueWidth
+        end),
+        ?assertEqual(QueueWidth, maps:get(min_width, gtkgs:read(W(wb_flow_queue), options)))
+    end,
+    Resize(2048, horizontal, 655),
+    Resize(1366, horizontal, 437),
+    Resize(800, vertical, 338),
+    #{feedback_on := Enabled,feedback_toggle := Stamp} = sys:get_state(Pid),
+    ok = gtkgs:inject(W(wb_feedback_toggle), clicked, #{}),
+    wait(fun() -> maps:get(feedback_on,sys:get_state(Pid)) =/= Enabled end),
+    Pid ! {gtkgs,wb_feedback_toggle,click,Stamp,[]},
+    ?assertEqual(not Enabled,maps:get(feedback_on,sys:get_state(Pid))),
+    ok = gtkgs:inject(W(wb_feedback_toggle), clicked, #{}),
+    wait(fun() -> maps:get(feedback_on,sys:get_state(Pid)) =:= Enabled end),
+    press(Pid, W, wb_workflow),
+    wait(fun() -> not maps:is_key(workflow, sys:get_state(Pid)) end),
+    ?assert(gtkgs:read(W(wb_browser), show)).
+
+%% Open the same failed item with updates enabled, then paused after review.
+%% The workflow owns its controls and timer, never the card's review or job.
+workflow_panel(Pid, W, Watching) ->
+    State = fun() -> sys:get_state(Pid) end,
+    Snapshot = fun() ->
+        {maps:with([selected, rows, reviewed, previewed, viewer, job, watching, confirm], State()),
+         gtkgs:read(W(wb_query), text)}
+    end,
+    #{selected := Id, job := idle, watching := Watching} = State(),
+    Before = Snapshot(),
+    press(Pid, W, wb_workflow),
+    wait(fun() -> maps:is_key(workflow, State()) end),
+    Flow = fun() -> maps:get(workflow, State()) end,
+    #{item := #{<<"id">> := Id} = Item, gate := none, stamp := Stamp} = Flow(),
+    ?assert(is_reference(Stamp)),
+    ?assert(erm_work_visual_model:retryable(Item)),
+    Host = W(wb_flow_host),
+    ?assert(gtkgs:read(Host, show)),
+    ?assertNot(gtkgs:read(W(wb_browser), show)),
+    #{wb_flow_page := Page, wb_flow_list := List, wb_flow_retry := Retry,
+      wb_flow_cancel := Cancel} = collect(Host, #{}),
+    ?assertEqual(listbox, gtkgs:read(List, type)),
+    ?assertMatch([_ | _], gtkgs:read(List, items)),
+    ?assertEqual(Watching, gtkgs:read(Retry, show)),
+    case Watching of
+        true ->
+            feedback_cancel(Pid, W, Item),
+            ?assertEqual(Stamp, gtkgs:read(Retry, data)),
+            ok = gtkgs:inject(Retry, clicked, #{}),
+            wait(fun() -> maps:get(gate, Flow()) =/= none end),
+            #{gate := {#{<<"id">> := Id}, _}, stamp := Armed} = Flow(),
+            ?assertNotEqual(Stamp, Armed),
+            ?assertEqual(Armed, gtkgs:read(Cancel, data)),
+            ok = gtkgs:inject(Cancel, clicked, #{}),
+            wait(fun() -> maps:get(gate, Flow()) =:= none end),
+            ?assertNotEqual(Armed, maps:get(stamp, Flow()));
+        false ->
+            %% Even a direct event for the paused selection must not arm retry.
+            Pid ! {gtkgs, wb_flow_retry, click, Stamp, []},
+            ?assertEqual(none, maps:get(gate, Flow()))
+    end,
+    Timer = maps:get(timer, Flow()),
+    ?assert(is_reference(Timer)),
+    press(Pid, W, wb_workflow),
+    wait(fun() -> not maps:is_key(workflow, State()) end),
+    ?assertEqual(false, erlang:read_timer(Timer)),
+    ?assertMatch({error, {object_not_found, _}}, gtkgs:read(Page, name)),
+    ?assertNot(gtkgs:read(Host, show)),
+    ?assert(gtkgs:read(W(wb_browser), show)),
+    ?assertEqual(Before, Snapshot()),
+    case Watching of
+        true ->
+            workflow_expiry(Pid, W, Item),
+            ?assertEqual(Before, Snapshot());
+        false -> ok
+    end,
+    Stamp.
+
+%% Exercise the real pinned cancel control without launching a Codex turn.
+%% Simulate the local preparation reply with a ticket that has no thread.
+feedback_cancel(Pid,W,Item) ->
+    Ref = make_ref(), Mon = make_ref(),
+    sys:replace_state(Pid, fun(#{feedback_jobs := Jobs}=S) ->
+        Preparing = S#{feedback_on := true, feedback := #{ref => Ref,phase => preparing,item => Item},
+                       feedback_jobs := Jobs#{Mon => {prepare,Ref,Item}}},
+        erm_work_feedback_ui:done(Mon,{feedback_result,{ok,#{}}},Preparing)
+    end),
+    Cancel = W(wb_feedback_cancel),
+    ?assert(gtkgs:read(Cancel,show)),
+    ?assertEqual(Ref,gtkgs:read(Cancel,data)),
+    Pid ! {gtkgs,wb_feedback_cancel,click,make_ref(),[]},
+    ?assertMatch(#{feedback := #{phase := countdown}},sys:get_state(Pid)),
+    ok = gtkgs:inject(Cancel,clicked,#{}),
+    wait(fun() -> not gtkgs:read(Cancel,show) end),
+    Pid ! {feedback_tick,Ref},
+    ?assertMatch(#{feedback := #{phase := notice}, feedback_jobs := #{}},sys:get_state(Pid)),
+    ?assertEqual(0,map_size(maps:get(feedback_jobs,sys:get_state(Pid)))).
+
+%% Advance the deadline inside the GTKGS owner. Intercept the request
+%% before Workbench dispatch so this test never queues a real retry.
+workflow_expiry(Pid, W, Item) ->
+    press(Pid, W, wb_workflow),
+    wait(fun() -> maps:is_key(workflow, sys:get_state(Pid)) end),
+    sys:replace_state(Pid, fun(#{workflow := #{ref := Ref}} = S) ->
+        Tick = {work_visual,Ref,tick},
+        Due = fun(#{workflow := #{stamp := Stamp}} = Current, Pin, Offset) ->
+            #{workflow := F} = Armed =
+                erm_work_visual:event({gtkgs,wb_flow_retry,click,Stamp,[]},Current),
+            #{gate := {Item,_},timer := Timer} = F,
+            erlang:cancel_timer(Timer),
+            End = erlang:monotonic_time(millisecond) + Offset,
+            erm_work_visual:event(Tick,Armed#{workflow := F#{gate := {Pin,End}}})
+        end,
+        #{workflow := #{gate := none}} = Stale = Due(S,Item#{<<"candidate">> := <<"old">>},0),
+        #{workflow := #{gate := none}} = Late = Due(Stale,Item,-2000),
+        {dispatch,wb_retry,Item,Closed} = Due(Late,Item,0),
+        false = maps:is_key(workflow,Closed),
+        Closed
+    end),
+    ?assertNot(maps:is_key(workflow,sys:get_state(Pid))).
 
 session(Pid, Repo, Downloads, Widgets) ->
     State = fun() -> sys:get_state(Pid) end,
@@ -259,6 +391,7 @@ session(Pid, Repo, Downloads, Widgets) ->
     ?assertEqual(<<"Copy log path">>, Read(wb_copy_extra, label)),
     ?assertEqual(Base, erm_work_git:oid(Repo, <<"refs/heads/main">>)),
     ?assert(filelib:is_file(Patch)),
+    FirstStamp = workflow_panel(Pid, W, true),
     Click(wb_watch),
     wait(fun() -> not maps:get(watching, State()) andalso maps:get(poll, State()) =:= idle end),
     Label = Read(title, label),
@@ -268,9 +401,12 @@ session(Pid, Repo, Downloads, Widgets) ->
     ?assertEqual(false, Read(wb_accept, show)),
     ?assertEqual(true, Read(wb_verify, show)),
     [#{<<"candidate">> := SHA}] = maps:get(rows, State()),
+    responsive_layout(Pid, W, Read),
     inspect(Pid, Widgets, wb_log, <<"Candidate ", SHA/binary>>),
     inspect(Pid, Widgets, wb_history, <<"auto_failed">>),
     inspect(Pid, Widgets, wb_review, <<"+example">>),
+    ?assertNotEqual(undefined, maps:get(reviewed, State())),
+    ?assertNotEqual(FirstStamp, workflow_panel(Pid, W, false)),
     ?assertEqual(false, Read(wb_accept, show)),
     %% A downloaded patch has no Codex thread. Only confirmation may bind
     %% a new chat to the failed candidate, and opening it must not send.
@@ -313,6 +449,80 @@ session(Pid, Repo, Downloads, Widgets) ->
     wait(fun() -> maps:get(job, State()) =:= idle andalso Read(wb_start_worker, show) end),
     {ok, #{<<"policy_enabled">> := false}} = erm_work:request(["--repo",Repo,"worker","status"]),
     {Id, Base}.
+
+%% Exercise the live window with a selected card, a draft and polling paused.
+%% Set the fake GTK allocation, then wait for a complete measurement even
+%% when the width should leave the layout unchanged.
+responsive_layout(Pid, W, Read) ->
+    ?assertEqual([W(wb_checkout), W(wb_automation)], Read(wb_controls, children)),
+    ?assertEqual([W(wb_queue_pane), W(wb_inspector)], Read(wb_workspace, children)),
+    ?assertEqual(W(wb_queue_pane), Read(wb_list, parent)),
+    ?assertEqual(W(wb_inspector), Read(wb_viewer, parent)),
+    ?assertEqual(W(wb_inspector), Read(wb_action_host, parent)),
+    ?assertEqual(1, length(Read(wb_action_host, children))),
+    [Group] = Read(wb_action_host, children),
+    ?assert(gtkgs:read(Group, show)),
+    ?assertEqual(W(wb_inspector), Read(wb_attention, parent)),
+    ?assertEqual(Read(wb_browser, parent), Read(wb_confirmation, parent)),
+    ?assertEqual(Read(wb_browser, parent), Read(wb_conflict_panel, parent)),
+    Snapshot = fun() ->
+        {maps:with([selected, cards, viewer, watching, confirm], sys:get_state(Pid)),
+         Read(wb_query, text), Read(wb_item_title, label), Read(wb_diff, text)}
+    end,
+    Resize = fun(Width, Direction) ->
+        ok = gtkgs:config(W(wb_window), {allocated_width, Width}),
+        Ref = maps:get(layout_ref, sys:get_state(Pid)),
+        wait(fun() -> Ref =/= maps:get(layout_ref, sys:get_state(Pid)) end),
+        lists:foreach(fun(Name) ->
+            Options = Read(Name, options),
+            ?assertEqual(Direction, maps:get(orientation, Options)),
+            ?assertEqual(Direction =:= horizontal, maps:get(homogeneous, Options))
+        end, [wb_controls, wb_workspace])
+    end,
+    ?assertEqual(<<"Parallel wallet tab">>, Read(wb_item_title, label)),
+    Before = Snapshot(),
+    ok = gtkgs:config(W(wb_window), {allocated_height, 1102}),
+    Resize(1040, vertical),
+    ?assertNot(Read(wb_controls, show)),
+    Resize(1360, horizontal),
+    ?assert(Read(wb_controls, show)),
+    ok = gtkgs:config(W(wb_window), {allocated_height, 768}),
+    Resize(1366, horizontal),
+    ?assertNot(Read(wb_controls, show)),
+    ok = gtkgs:config(W(wb_window), {allocated_height, 1102}),
+    Resize(1330, horizontal),
+    Resize(0, horizontal),
+    ?assertEqual(Before, Snapshot()),
+    press(Pid, W, wb_log),
+    wait(fun() -> Read(wb_viewer, show) andalso maps:get(job, sys:get_state(Pid)) =:= idle end),
+    Open = Snapshot(),
+    Resize(1300, vertical),
+    Resize(1330, vertical),
+    Resize(2048, horizontal),
+    Resize(760, vertical),
+    ?assertEqual(Open, Snapshot()),
+    ?assert(Read(wb_viewer, show)),
+    ?assertNot(Read(wb_attention, show)),
+    ?assertNot(Read(wb_controls, show)),
+    press(Pid, W, wb_toggle_setup),
+    wait(fun() -> Read(wb_controls, show) end),
+    Resize(1040, vertical),
+    ?assert(Read(wb_controls, show)),
+    ?assertEqual(Open, Snapshot()),
+    Appearance = erm_theme:settings(),
+    try
+        ok = erm_theme:save(Appearance#{scale := 120}),
+        ok = erm_workbench:show(),
+        Resize(1366, vertical),
+        Resize(1632, horizontal),
+        ?assertEqual(Open, Snapshot())
+    after
+        ok = erm_theme:save(Appearance),
+        ok = erm_workbench:show()
+    end,
+    Resize(1040, vertical),
+    press(Pid, W, wb_close_view),
+    wait(fun() -> Read(wb_attention, show) end).
 
 inspect(Pid, Widgets, Button, Expected) ->
     W = widget_lookup(Pid, Widgets),
@@ -813,7 +1023,8 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
             maps:get(<<"id">>, Row) =:= Id andalso maps:get(<<"state">>, Row) =:= <<"review">>
         end, Rows)
     end),
-    %% The button identifies its own item, even while another card is selected.
+    %% A queued click from a hidden group must not open a report for
+    %% another worktree. Select the original item before acting on it.
     Cards = maps:get(cards, State()),
     [Other | _] = maps:keys(Cards) -- [Id],
     ready(WB, wb_select),
@@ -822,6 +1033,17 @@ codex_report(WB, {Repo, Id, _} = Key, Widgets) ->
     ReportButton = maps:get(wb_report, maps:get(Id, Cards)),
     ?assert(gtkgs:read(ReportButton, show)),
     ?assertEqual({work_item, Id, wb_report}, gtkgs:read(ReportButton, data)),
+    Original = maps:get(actions, maps:get(Id, Cards)),
+    Active = maps:get(actions, maps:get(Other, Cards)),
+    ?assertNot(gtkgs:read(Original, show)),
+    ?assert(gtkgs:read(Active, show)),
+    WB ! {gtkgs, ReportButton, click, {work_item, Id, wb_report}, []},
+    ?assertMatch(#{selected := Other, job := idle, confirm := none}, State()),
+    ready(WB, wb_select),
+    ok = gtkgs:inject(maps:get(wb_select, maps:get(Id, Cards)), clicked, #{}),
+    wait(fun() -> maps:get(selected, State()) =:= Id end),
+    ?assertNot(gtkgs:read(Active, show)),
+    ?assert(gtkgs:read(Original, show)),
     ready(WB, wb_report),
     ok = gtkgs:inject(ReportButton, clicked, #{}),
     wait(fun() ->

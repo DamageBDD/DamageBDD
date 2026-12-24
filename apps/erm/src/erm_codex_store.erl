@@ -3,7 +3,7 @@
 -module(erm_codex_store).
 -include_lib("kernel/include/file.hrl").
 -export([bind/2,item/1,lease/1,release/1,load/1,save/2,append/2,summary/1,migrate/2,with_idle/2]).
--export([binding/2,transcript/2]).
+-export([binding/2,transcript/2,feedback_pin/2,claim_feedback/2]).
 -import(erm_work_os,[require/2]).
 -define(MAX, 8 bsl 20).
 
@@ -44,8 +44,30 @@ item(#{repo:=Repo,home:=H,id:=Id,token:=T,base:=Base,scope:=Scope}) ->
                 maps:get(<<"token">>,I,null)=:=T andalso maps:get(<<"base">>,I)=:=Base
                 andalso maps:get(<<"scope">>,I)=:=Scope,
                 "The export changed. Reopen the work item."),
-        I
+        I#{<<"main_head">>=>maps:get(main,S)}
     end).
+
+%% Pin the entire journal, including any later user turn on this same
+%% thread. A migrated journal retains its old token and cannot authorize
+%% feedback for a new export without a corresponding local submission.
+feedback_pin(#{id:=Id,token:=Token}=B,Patch) ->
+    #{active:=false,account:=A,thread:=T,history:=History}=D = load(B),
+    true = is_binary(A) andalso byte_size(A) =:= 64,
+    true = is_binary(T) andalso byte_size(T) > 0 andalso byte_size(T) =< 256,
+    #{<<"type">>:=<<"result">>,<<"thread_id">>:=T,<<"turn_id">>:=U,
+      <<"id">>:=Id,<<"patch">>:=Patch,<<"status">>:=Status} = lists:last(History),
+    true = is_binary(U) andalso byte_size(U) > 0,
+    true = Status =:= <<"verification_queued">> orelse Status =:= <<"unchanged">>,
+    require(maps:get(<<"feedback_export">>,D,null) =/= Token,
+            "Automatic feedback already attempted for this export."),
+    {D,erm_work_os:digest(term_to_binary(D,[deterministic]))}.
+
+%% Only the session owner may call this under its per-export lease. The
+%% reservation survives failures, interruptions and process restarts.
+claim_feedback(#{token:=Token}=B,D) ->
+    D = load(B),
+    true = maps:get(<<"feedback_export">>,D,null) =/= Token,
+    save(B,D#{<<"feedback_export">>=>Token}).
 
 path(#{home:=H,token:=T}) -> filename:join(H,<<"codex-",T/binary,".etf">>).
 

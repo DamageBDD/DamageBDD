@@ -51,6 +51,16 @@ init({Repo, Id}) ->
 format_status(Status) ->
     maps:map(fun(log, _) -> []; (_, _) -> redacted end, Status).
 
+%% Never race an edited report, an unsent follow-up or a manual submission.
+handle_call(feedback_idle, _, S) ->
+    Idle = case S of
+        #{busy := false, pending := none, report := none, opening := idle,
+          stopping := false, sending := undefined, steering := undefined,
+          workspace_recovery := false, session := Pid} when is_pid(Pid) ->
+            gtkgs:read(cd_composer,text) =:= <<>>;
+        _ -> false
+    end,
+    {reply,Idle,S};
 handle_call(status, _, S) ->
     {reply, (maps:with([id, state, busy], S))#{mode => codex}, S};
 handle_call({draft, _, _, _}, _, #{report := Report} = S) when Report =/= none ->
@@ -370,6 +380,11 @@ event(#{<<"type">> := <<"diff">>, <<"text">> := Text}, S) ->
     set(cd_diff, {text, display(Text, 262144)}),
     set(cd_changes, {show, Text =/= <<>>}),
     case Text of <<>> -> view(false, S); _ -> S end;
+%% A Workbench repair joins the existing chat. Keep composer text intact,
+%% including a draft typed while the session was acquiring its lease.
+event(#{<<"type">> := <<"status">>, <<"feedback">> := true, <<"text">> := Text} = E, S) ->
+    Turn = maps:get(<<"turn_id">>,E,maps:get(turn,S)),
+    controls(note(Text,S#{busy := true,turn := Turn,cancel := undefined,sending := undefined}));
 event(#{<<"type">> := <<"status">>, <<"turn_id">> := Turn, <<"text">> := Text}, S) ->
     %% Only clear this window's draft once turn/start was accepted.
     S1 = case {maps:get(cancel, S), maps:get(report, S)} of
