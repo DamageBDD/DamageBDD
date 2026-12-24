@@ -18,6 +18,7 @@ sessions_test_() ->
         {"verifier release mismatch directs retry without inference",fun verifier_changed/1},
         {"a rejected first turn has no rollout to resume",fun rejected/1},
         {"a re-export invalidates an open chat",fun stale/1},
+        {"repair keeps prior work local and shares the same request in chat and archive",fun repair_export/1},
         {"mid-turn failure never queues a partial edit",fun failed/1},
         {"mid-turn process exit never queues a partial edit",fun crashed/1},
         {"interruption cancels a running turn",fun cancel/1},
@@ -470,6 +471,36 @@ stale(Repo) ->
     failure(P,<<"fixture-alpha">>),
     ?assertEqual([],requests(<<"turn/start">>)),
     empty(Repo).
+
+repair_export(Repo) ->
+    Request = <<"PinePhone verification and deployment">>,
+    #{<<"id">>:=Id,<<"base">>:=Base,<<"token">>:=Old} = I = new(Repo,Request),
+    Binding = erm_codex_store:bind(Repo,Id),
+    {P,#{<<"intent">>:=Request}} = open(Repo,I),
+    ok = erm_codex_session:send(P,<<"fixture-alpha">>),
+    Thread = queued(Repo,I,P,<<"alpha">>),
+    close(P),
+    #{<<"results">>:=[#{<<"state">>:=<<"checked">>}]} = erm_work_auto:once(Repo,<<"check">>),
+    #{<<"id">>:=Id,<<"base">>:=Base,<<"intent">>:=Request,<<"token">>:=Token,
+      <<"candidate">>:=null,<<"patch">>:=null,<<"archive">>:=File} = Fresh = run(Repo,["repair",Id]),
+    ?assertNotEqual(Old,Token),
+    #{thread:=Thread,history:=[_|_]} = erm_codex_store:load(Binding),
+    ?assert(erm_work_store:with(Repo,false,fun(#{inbox:=Rows}) ->
+        lists:any(fun(#{<<"token">>:=T,<<"data">>:=Bytes}) ->
+            T =:= Old andalso binary:match(Bytes,<<"+alpha">>) =/= nomatch
+        end,Rows)
+    end)),
+    {ok,Entries} = erl_tar:extract(File,[memory,compressed]),
+    Files = maps:from_list(Entries),
+    ?assertEqual(<<"before\n">>,maps:get("apps/erm/example",Files)),
+    #{<<"intent">>:=Prompt,<<"token">>:=Token} = json:decode(maps:get("ERM-WORKITEM.json",Files)),
+    ?assertMatch({0,_},binary:match(Prompt,<<Request/binary,"\n\nContinue this work">>)),
+    ?assertNotEqual(nomatch,binary:match(Prompt,<<"complete fix against this snapshot">>)),
+    ?assertEqual(nomatch,binary:match(Prompt,<<"Earlier replies are superseded">>)),
+    ?assertNotEqual(nomatch,binary:match(maps:get("REQUEST.md",Files),Prompt)),
+    {Q,#{<<"intent">>:=Prompt,<<"thread_id">>:=null,<<"history">>:=[]}} = open(Repo,Fresh),
+    close(Q),
+    ?assertMatch([_],requests(<<"turn/start">>)).
 
 failed(Repo) -> incomplete(Repo,<<"fixture-fail">>).
 crashed(Repo) -> incomplete(Repo,<<"fixture-crash">>).

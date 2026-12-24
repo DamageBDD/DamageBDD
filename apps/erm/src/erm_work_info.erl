@@ -402,7 +402,7 @@ action(#{exports := Exports, inbox := Inbox}, #{<<"token">> := Token, <<"id">> :
     case [P || #{<<"archive">> := P, <<"token">> := T, <<"item">> := I} <- Exports,
                T =:= Token, I =:= Id, filelib:is_regular(P)] of
         [Archive] -> reply(Inbox, Archive);
-        _ -> {<<"Export again. The source archive is missing and earlier replies will expire.">>, export, <<>>}
+        _ -> {<<"The source archive is missing. Export again and use the new snapshot for your patch.">>, export, <<>>}
     end;
 action(_, _, <<"verification_queued">>) ->
     {<<"Patch matched. Start the worker if inactive, or abort checks to return to review.">>, watch, <<>>};
@@ -448,7 +448,7 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
     end,
     {<<"Verification stopped. ",Reason/binary,". ",Advice/binary>>,history,Log};
 action(_, _, <<"received">>) -> {<<"Prepare the patch in an isolated Git index, then review the diff.">>, prepare, <<>>};
-action(_, _, <<"repair">>) -> {<<"Check history for the patch error. Run repair for a corrected export.">>, history, <<>>};
+action(_, _, <<"repair">>) -> {<<"Check History for the patch error. Choose Repair to keep the request and create a fresh snapshot.">>, history, <<>>};
 action(_, _, <<"checked">>) -> {<<"Only the structural check passed. Choose Verify EUnit before accepting.">>, verify, <<>>};
 action(#{main := Main}, #{<<"preview_main">> := Old}, <<"verified">>) when is_binary(Old), Old =/= Main ->
     {<<"Main has moved. Retry checks for a fresh merged preview. Review diff before accepting.">>, retry, <<>>};

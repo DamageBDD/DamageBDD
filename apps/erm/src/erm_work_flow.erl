@@ -260,8 +260,12 @@ snapshot(S=#{repo:=Repo,home:=Home,exports:=Exports},
     Name = filename:basename(Branch),
     Dest = filename:join(Home,<<Name/binary,"-",(binary:part(Token,0,10))/binary,".tar.gz">>),
     {Action,Request} = case Repair of
-        true -> {<<"repair_export">>, <<Intent/binary,"\nReturn a corrected replacement against this "
-                                      "snapshot. Preserve unrelated changes. Earlier replies are superseded.">>};
+        true ->
+            %% Shared by the archive and ERM Chat. A fresh export may be
+            %% opened without the earlier conversation or candidate.
+            {<<"repair_export">>, <<Intent/binary,"\n\nContinue this work using any earlier discussion "
+                "or patch available to you. Keep what works, fix the remaining issue, and preserve "
+                "unrelated changes. Include the complete fix against this snapshot.">>};
         false -> {<<"export">>,Intent}
     end,
     {Manifest,Count,Excluded} = erm_work_git:archive(Repo,Dest,

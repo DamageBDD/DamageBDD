@@ -606,9 +606,10 @@ data, credentials and misleading log text. Redaction can miss secrets.
 
 - For a Codex candidate, the report opens in its existing conversation.
   **Resume Codex chat** also reopens that conversation without a report.
-- For a downloaded patch, **Start Codex chat** binds a new snapshot to the
-  same work item and candidate. Earlier replies expire. Browser history stays
-  in the browser. The previous patch and verification evidence stay local.
+- For a downloaded patch, **Start Codex chat** opens a new conversation
+  with the same candidate. Browser history stays in the browser. ERM keeps
+  the previous patch and verification evidence locally. Patches addressed
+  to the old snapshot can no longer update the item.
 - After a failed merge check, **Start follow-up** supersedes the queued item
   and opens a new chat with the original proposal and its base. The accepted
   branch remains intact. The follow-up needs verification and review again.
@@ -618,6 +619,18 @@ the previous composer text. Discarding the draft leaves a confirmed snapshot
 or follow-up in place. If you retry or change the candidate, prepare a fresh
 report. Changed code returns to the verification queue. Review the new diff
 before accepting it.
+
+### Repair from a fresh snapshot
+
+**Repair** keeps the work item, original request, scope and base commit.
+ERM saves the old patch and any recorded chat separately. The new snapshot
+starts from the base files, and opening it in ERM Chat starts a separate
+conversation. Only patches for the new snapshot can update the item.
+
+To keep working on a Codex candidate in its conversation, choose **Resume
+Codex chat** or **Report to Codex** before creating a fresh snapshot. If you
+use **Repair** after a patch failed to apply, include the relevant error from
+**History** and any decisions the new chat needs.
 
 ### Stop work
 
@@ -638,7 +651,7 @@ if the action completed while you pressed Abort.
 
 | Status | Next step |
 | --- | --- |
-| Verification failed | Choose **View log**. Fix missing build inputs and retry, or select **Report to Codex**. **Repair** creates a replacement snapshot and expires earlier replies after confirmation. |
+| Verification failed | Choose **View log**. Fix missing build inputs and retry, or select **Report to Codex** to revise the candidate. Choose **Repair** to start from the base files again. |
 | Verification aborted | Choose **Verify EUnit** or **Retry checks** for a candidate. For a queued merge, choose **Merge into main** and confirm again. |
 | Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. Use **Resolve conflicts** to stay on the current item and keep its chat. **Follow-up** starts a separate item on current main. |
 | Merge verification failed | Inspect **View log**. Once the cause is fixed, retry **Merge into main** and confirm again. |

@@ -676,7 +676,7 @@ actions() -> [
     {wb_abort_checks, <<"abort">>, "Abort checks", "Stop only this verification attempt and keep the candidate for review"},
     {wb_verify, <<"verify">>, "Verify EUnit", "Run offline EUnit for this work item's application"},
     {wb_retry, <<"retry">>, "Retry checks", "Queue automatic verification, including a preview if main moved"},
-    {wb_repair, <<"repair">>, "Repair", "Create a replacement snapshot for a corrected reply"},
+    {wb_repair, <<"repair">>, "Repair", "Keep the request and create a fresh snapshot from the work item's base"},
     {wb_accept, <<"accept">>, "Accept", "Advance only the managed work branch to the reviewed commit"},
     {wb_queue, <<"queue">>, "Queue for merge", "Mark this item ready for a separate manual merge"},
     {wb_merge, <<"merge">>, "Merge into main", "Confirm and test the affected application on the combined commit; full regression is Release"},
@@ -848,12 +848,20 @@ confirmation(<<"report">>, #{<<"state">> := <<"queued">>}) ->
 confirmation(<<"report">>, Item) ->
     case codex_item(Item) of
         true -> none;
-        false -> {"Start Codex chat", "Keep this candidate and start a separate Codex chat? Earlier replies expire. Review the report before sending."}
+        false -> {"Start Codex chat", "Open this patch in a new Codex chat? Browser history stays in the browser. "
+                                      "Only patches for the new snapshot will be accepted. Review the report before sending."}
     end;
-confirmation(<<"repair">>, _) ->
-    {"Replace snapshot", "Replace this candidate with a new request? Earlier replies will expire."};
+confirmation(<<"repair">>, Item) ->
+    Hint = case {lists:member(<<"report">>, maps:get(<<"actions">>, Item, [])), codex_item(Item)} of
+        {true, true} -> " To revise this patch in the same chat, cancel and choose Report to Codex.";
+        {true, false} -> " To open this patch in a new chat, cancel and choose Report to Codex.";
+        {false, true} -> " To keep working on this patch, cancel and choose Resume Codex chat.";
+        _ -> ""
+    end,
+    {"Create fresh snapshot", ["Use the same request and base in a fresh snapshot? "
+                               "The previous patch and chat stay separate. New patches must target the new snapshot.", Hint]};
 confirmation(<<"export">>, #{<<"state">> := <<"exported">>}) ->
-    {"Replace snapshot", "Recreate the missing snapshot? Earlier replies will expire."};
+    {"Replace snapshot", "Recreate the missing snapshot? Only patches for the new snapshot will be accepted."};
 confirmation(<<"followup">>, _) ->
     {"Create follow-up", "Supersede this item and start a replacement from current main? The old branch stays intact."};
 confirmation(_, _) -> none.
@@ -1140,6 +1148,7 @@ success(<<"release">>) -> "Full regression passed. Local verified release tag an
 success(<<"verify">>) -> "EUnit passed. Review the candidate before accepting.";
 success(<<"retry">>) -> "Verification requested. Check the worker status for progress.";
 success(<<"prepare">>) -> "Candidate prepared. Review the diff and run EUnit.";
+success(<<"repair">>) -> "Repair snapshot ready. Before sending, add any error details or earlier decisions the new chat needs.";
 success(<<"recover">>) -> "Recovery finished. Check the selected item.";
 success(<<"learned">>) -> "Recorded the matching ECAI learning cycle.";
 success(pool) -> "Verifier pool settings saved. Running jobs keep their allocation and verification mode.";
