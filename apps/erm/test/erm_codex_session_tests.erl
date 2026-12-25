@@ -10,6 +10,7 @@ sessions_test_() ->
     [{Title,{timeout,45,fun() -> fixture(Test) end}} || {Title,Test} <- [
         {"two concurrent chats stage distinct verification candidates",fun parallel/1},
         {"follow-ups reopen the same durable thread",fun resume/1},
+        {"only configured models reach the bound provider",fun model_selection/1},
         {"pinned patch repair preserves the existing chat and history",fun repair_chat/1},
         {"scope expansion resumes a checked candidate in its original thread",fun scope_revision/1},
         {"workspace recovery preserves the thread and never replays a turn",fun recover_workspace/1},
@@ -36,6 +37,7 @@ sessions_test_() ->
         {"API-key authentication cannot silently use paid inference",fun api_key/1},
         {"network-enabled profile refuses to launch a turn",fun config/1},
         {"server sandbox downgrade refuses to launch a turn",fun unsafe_thread/1},
+        {"server provider mismatch refuses to send",fun(Repo) -> unsafe(Repo,"wrong-provider") end},
         {"unexpected command approval request is declined",fun approval/1},
         {"other thread and turn events stay out of a chat",fun foreign/1}
     ]].
@@ -247,6 +249,36 @@ queued(Repo,#{<<"id">>:=Id},P,Expected) ->
     ?assert(lists:member(<<"+",Expected/binary>>,binary:split(Diff,<<"\n">>,[global]))),
     ?assertEqual(nomatch,binary:match(Diff,<<"preview-only">>)),
     Thread.
+
+model_selection(Repo) ->
+    Previous = application:get_env(erm,codex_models),
+    Provider = <<"fixture">>,
+    Model = <<"test-v1">>,
+    try
+        ok = application:set_env(erm,codex_models,#{Provider=>[Model,<<"test-v2">>]}),
+        I = new(Repo,"fixture-nochange"),
+        {P,_} = open(Repo,I),
+        ?assertMatch({error,_},erm_codex_session:send(P,<<>>,#{provider=>Provider,model=><<"unknown">>})),
+        ?assertEqual([],requests(<<"thread/start">>)),
+        ok = erm_codex_session:send(P,<<>>,#{provider=>Provider,model=>Model}),
+        {#{<<"type">>:=<<"result">>,<<"thread_id">>:=Thread},_} = events(P),
+        close(P),
+        [#{<<"params">>:=#{<<"modelProvider">>:=Provider,<<"model">>:=Model}}] = requests(<<"thread/start">>),
+        {Q,#{<<"thread_id">>:=Thread,<<"provider">>:=Provider,<<"model">>:=Model}} = open(Repo,I),
+        ?assertMatch({error,_},erm_codex_session:send(Q,<<"retry">>,#{provider=><<"openai">>,model=>null})),
+        ok = erm_codex_session:send(Q,<<"fixture-nochange">>,#{model=><<"test-v2">>}),
+        {#{<<"type">>:=<<"result">>,<<"thread_id">>:=Thread},_} = events(Q),
+        close(Q),
+        [#{<<"params">>:=#{<<"modelProvider">>:=Provider,<<"model">>:=<<"test-v2">>}}] =
+            requests(<<"thread/resume">>),
+        ?assertEqual([Model,<<"test-v2">>],lists:sort([M ||
+            #{<<"params">>:=#{<<"model">>:=M}} <- requests(<<"turn/start">>)]))
+    after
+        case Previous of
+            undefined -> application:unset_env(erm,codex_models);
+            {ok,Old} -> application:set_env(erm,codex_models,Old)
+        end
+    end.
 
 resume(Repo) ->
     I = new(Repo,"fixture-nochange"),

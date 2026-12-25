@@ -110,8 +110,10 @@ handle_call({feedback,Ticket},{Who,_},S=#{busy:=false,binding:=B,lease:=Old}) ->
             true = is_process_alive(Who),
             Detach = not maps:is_key(Who,maps:get(subscribers,S)),
             Ready = attach(Who,S#{ctx=>C,doc=>D,lease:=Lease}),
+            Choice = erm_codex_models:resolve(D,#{}),
             Claimed = erm_codex_store:claim_feedback(C,D),
-            {reply,{ok,Detach},queue(Prompt,true,undefined,Report,Ready#{doc:=Claimed,feedback:=true})}
+            Next = Ready#{doc:=Claimed,feedback:=true,selection=>Choice},
+            {reply,{ok,Detach},queue(Prompt,true,undefined,Report,Next)}
         catch K:R:Stack ->
             case Old of undefined -> erm_codex_store:release(Lease); _ -> ok end,
             erlang:raise(K,R,Stack)
@@ -233,7 +235,8 @@ handle_call({send,Text,Opts},_,S=#{ctx:=C,doc:=D}) ->
             T -> T
         end,
         Prompt = message(Request,I,Opts),
-        {reply,ok,queue(Prompt,Revise,Cancel,Report,S)}
+        Choice = erm_codex_models:resolve(D,Opts),
+        {reply,ok,queue(Prompt,Revise,Cancel,Report,S#{selection=>Choice})}
     catch
         throw:{work_error,Why} -> {reply,{error,reason(Why)},S};
         _:_ -> {reply,{error,<<"Could not prepare this turn. Check the current work item.">>},S}
@@ -311,7 +314,9 @@ attach(Who,S=#{subscribers:=Subs,doc:=D,ctx:=C}) ->
         false -> Subs#{Who=>monitor(process,Who)}
     end,
     Hist = maps:get(history,D),
+    {Provider,Model} = erm_codex_models:saved(D),
     Ready = #{<<"type">>=><<"ready">>,<<"text">>=><<"Snapshot ready">>,
+        <<"provider">>=>Provider,<<"model">>=>Model,
         <<"intent">>=>maps:get(intent,C),<<"title">>=>maps:get(title,C),<<"scope">>=>maps:get(scope,C),
         <<"state">>=>State,<<"busy">>=>maps:get(busy,S),<<"thread_id">>=>maps:get(thread,D),
         <<"turn_id">>=>maps:get(turn,S,undefined),<<"history">>=>Hist,<<"id">>=>maps:get(id,C)},
@@ -393,7 +398,8 @@ handle_info({open_port,Ref},S=#{ref:=Ref,busy:=true,ctx:=C,cancel:=Cancel}) ->
         check_cancel(Cancel),
         ok = erm_work_codex:check(C),
         check_cancel(Cancel),
-        case erm_codex_port:start_link(self(),maps:get(dir,C)) of
+        {Provider,_} = maps:get(selection,S),
+        case erm_codex_port:start_link(self(),maps:get(dir,C),Provider) of
             {ok,P} ->
                 self() ! {connect,Ref},
                 {noreply,S#{port:=P}};
@@ -409,9 +415,10 @@ handle_info({connect,Ref},S=#{ref:=Ref,busy:=true,port:=P,ctx:=C,doc:=D}) ->
     %% Only this server can send the actual prompt. Stop remains responsive.
     Owner = self(),
     Feedback = maps:get(feedback,S),
+    Choice = maps:get(selection,S),
     Setup = spawn_monitor(fun() ->
         process_flag(sensitive,true),
-        Result = try connect(P,C,D,Feedback) catch
+        Result = try connect(P,C,D,Feedback,Choice) catch
             throw:{work_error,Why} -> {error,Why};
             _:_ -> {error,<<"Codex setup failed. Check codex login status and CLI compatibility.">>}
         end,
@@ -509,9 +516,8 @@ terminate(_,S) ->
     close(S),
     erm_codex_store:release(maps:get(lease,S,undefined)).
 
-%% Pin access to the approved Codex profile and a single ChatGPT identity.
-%% A different model provider or API-key login must not consume paid usage.
-connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D,Feedback) ->
+%% Check the same ChatGPT identity even for explicitly configured providers.
+connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D,Feedback,{Provider,Model}) ->
     _ = rpc(P,<<"initialize">>,#{<<"capabilities">>=>#{<<"experimentalApi">>=>true},
          <<"clientInfo">>=>#{<<"name">>=><<"erm_workbench">>,
          <<"title">>=><<"ERM Workbench">>,<<"version">>=><<"1.0.0">>}}),
@@ -536,13 +542,15 @@ connect(P,#{dir:=Dir,scope:=Scope},#{thread:=Prev,account:=OldAccount}=D,Feedbac
        "start background jobs or contact services. The checkout and dependencies are absent. ",
        "ERM reconstructs and verifies the actual changes. Report changes and any untested assumptions. ",
        "After a restart inspect the current files first. Interrupted edits can have been rolled back.">>,
-    Params = #{<<"cwd">>=>Dir,<<"approvalPolicy">>=><<"never">>,
-               <<"modelProvider">>=><<"openai">>,<<"developerInstructions">>=>Instructions},
+    Params = with_model(Model,#{<<"cwd">>=>Dir,<<"approvalPolicy">>=><<"never">>,
+               <<"modelProvider">>=>Provider,<<"developerInstructions">>=>Instructions}),
     Response = case Prev of
         null when not Feedback -> rpc(P,<<"thread/start">>,Params#{<<"ephemeral">>=>false,<<"dynamicTools">>=>tools()});
         Id when is_binary(Id) -> rpc(P,<<"thread/resume">>,Params#{<<"threadId">>=>Id,<<"excludeTurns">>=>true})
     end,
-    T = validate_thread(Response,Dir),
+    T = validate_thread(Response,Dir,Provider),
+    require(Model=:=null orelse maps:get(<<"model">>,Response,null)=:=Model,
+            "Codex did not confirm the selected model. No prompt sent."),
     require(Prev=:=null orelse T=:=Prev,"Codex resumed a different thread"),
     case Feedback of
         true ->
@@ -626,17 +634,22 @@ permissions(C) ->
               [<<"apps">>,<<"plugins">>,<<"hooks">>,<<"computer_use">>,<<"multi_agent_v2">>]),
               "Disable additional tools for snapshot sessions.").
 
-validate_thread(#{<<"thread">>:=#{<<"id">>:=T,<<"cwd">>:=Dir},<<"cwd">>:=Dir,
-        <<"approvalPolicy">>:=<<"never">>,<<"modelProvider">>:=<<"openai">>,
+with_model(null,Params) -> Params;
+with_model(Model,Params) -> Params#{<<"model">>=>Model}.
+
+validate_thread(#{<<"thread">>:=#{<<"id">>:=T,<<"cwd">>:=Dir}=Thread,<<"cwd">>:=Dir,
+        <<"approvalPolicy">>:=<<"never">>,<<"modelProvider">>:=Provider,
         <<"sandbox">>:=#{<<"type">>:=<<"workspaceWrite">>,<<"networkAccess">>:=false,
-        <<"excludeSlashTmp">>:=true,<<"excludeTmpdirEnvVar">>:=true,<<"writableRoots">>:=[]}}=R,Dir) ->
+        <<"excludeSlashTmp">>:=true,<<"excludeTmpdirEnvVar">>:=true,<<"writableRoots">>:=[]}}=R,Dir,Provider) ->
+    require(maps:get(<<"modelProvider">>,Thread,Provider)=:=Provider,
+            "Codex returned a different thread provider. No prompt sent."),
     Profile = maps:get(<<"activePermissionProfile">>,R,#{}),
     require(is_binary(T) andalso T=/= <<>> andalso byte_size(T)=<256 andalso
             maps:get(<<"id">>,Profile,null)=:=<<"erm-snapshot">> andalso
             maps:get(<<"runtimeWorkspaceRoots">>,R,[])=:=[Dir],
             "Codex changed the workspace or permission profile."),
     T;
-validate_thread(_,_) ->
+validate_thread(_,_,_) ->
     throw({work_error,<<"Codex did not confirm restricted workspace access. No prompt sent.">>}).
 
 rpc(P,M,Args) ->
@@ -662,7 +675,9 @@ check_current(#{ctx:=C,report:=Report,cancel:=Cancel,turn:=Turn}) ->
 start_turn(S=#{port:=P,connection:={Thread,Account},ctx:=C,doc:=D,prompt:=Prompt,ref:=Ref}) ->
     try
         check_cancel(maps:get(cancel,S)),
-        Params = #{<<"threadId">>=>Thread,<<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Prompt}]},
+        {Provider,Model} = Choice = maps:get(selection,S),
+        Params = with_model(Model,#{<<"threadId">>=>Thread,
+                                    <<"input">>=>[#{<<"type">>=><<"text">>,<<"text">>=>Prompt}]}),
         U = case erm_codex_port:request(P,<<"turn/start">>,Params,?TIMEOUT,stop_check(S)) of
             {ok,#{<<"turn">>:=#{<<"status">>:=<<"failed">>}=Failed}} ->
                 throw({work_error,turn_failure(Failed)});
@@ -673,8 +688,10 @@ start_turn(S=#{port:=P,connection:={Thread,Account},ctx:=C,doc:=D,prompt:=Prompt
                 throw({work_error,[<<"turn/start failed. ">>,reason(Msg)]})
         end,
         require(is_binary(U) andalso byte_size(U)>0,"Codex did not return a turn ID"),
-        Doc = save(C,D#{thread:=Thread,account:=Account,source_tools=>maps:get(native,S)}),
-        emit(S,(event(<<"status">>,<<"Codex is working in the snapshot.">>))#{<<"turn_id">>=>U}),
+        Doc = save(C,D#{thread:=Thread,account:=Account,source_tools=>maps:get(native,S),
+                         <<"codex_selection">>=>Choice}),
+        emit(S,(event(<<"status">>,<<"Codex is working in the snapshot.">>))#{
+            <<"turn_id">>=>U,<<"provider">>=>Provider,<<"model">>=>Model}),
         S#{doc:=Doc,turn:=U,timer:=erlang:send_after(?MAX_TURN_MS,self(),{turn_timeout,Ref})}
     catch
         throw:{work_error,Why} -> fail(Why,S);

@@ -186,6 +186,8 @@ workbench() ->
         ok = gtkgs:inject(Window, hidden, #{}),
         wait(fun() -> whereis(erm_workbench) =:= undefined end),
         ?assertEqual([], gtkgs:stylesheets()),
+        PreviousModels = application:get_env(erm, codex_models),
+        ok = application:set_env(erm, codex_models, #{<<"fixture">> => [<<"one">>, <<"two">>]}),
         {ok, Pid2} = erm_workbench:show(),
         wait(fun() -> maps:get(job, sys:get_state(Pid2)) =:= idle end),
         Second = collect(maps:get(window, sys:get_state(Pid2)), #{}),
@@ -198,7 +200,13 @@ workbench() ->
         {Id, Base} = try session(Pid2, Repo, Downloads, Second)
                      after gen_server:stop(WorkSup) end,
         with_verifier(fun() -> merge(Pid2, Repo, Id, Base, Second) end),
-        codex(Pid2, Repo, Second),
+        try codex(Pid2, Repo, Second)
+        after
+            case PreviousModels of
+                undefined -> application:unset_env(erm, codex_models);
+                {ok, OldModels} -> application:set_env(erm, codex_models, OldModels)
+            end
+        end,
         conflict_suite(Pid2, Repo, Second),
         ok = gtkgs:inject(maps:get(wb_forget, Second), clicked, #{}),
         wait(fun() -> gtkgs:read(maps:get(wb_repo, Second), text) =:= <<>> andalso
@@ -215,6 +223,8 @@ default_workflow(Pid, Widgets) ->
     ?assert(gtkgs:read(W(wb_flow_host), show)),
     ?assertNot(gtkgs:read(W(wb_browser), show)),
     ?assertNot(gtkgs:read(W(wb_feedback_cancel), show)),
+    ?assert(gtkgs:read(W(wb_provider), show)),
+    ?assert(gtkgs:read(W(wb_model), show)),
     Resize = fun(Width, Axis, QueueWidth) ->
         ok = gtkgs:config(W(wb_window), {allocated_width, Width}),
         wait(fun() ->
@@ -891,11 +901,22 @@ codex(WB, Repo, Widgets) ->
         wait(fun() -> maps:get(state,erm_chat:status(P)) =:= <<"exported">> end),
         {P,collect(maps:get(window,sys:get_state(P)),#{})}
     end,
+    Click(wb_provider),
+    wait(fun() -> maps:get(selection,State()) =:= {<<"fixture">>,<<"one">>} end),
+    Click(wb_model),
+    wait(fun() -> maps:get(selection,State()) =:= {<<"fixture">>,<<"two">>} end),
     K1 = Session(<<"fixture-nochange">>),
     {A,WA} = Open(K1),
+    ?assertEqual(gtkgs:read(W(wb_model),label),gtkgs:read(maps:get(cd_model,WA),label)),
+    Click(wb_provider),
+    wait(fun() -> maps:get(selection,State()) =:= erm_codex_models:default() end),
     K2 = {Repo,Id,_} = Session(<<"fixture-wait">>),
     {B,WB2} = Open(K2),
     ?assertNotEqual(A,B),
+    ok = gtkgs:inject(maps:get(cd_model,WA),clicked,#{}),
+    wait(fun() -> maps:get(selection,sys:get_state(A)) =:= {<<"fixture">>,<<"one">>} end),
+    ?assertEqual(erm_codex_models:default(),maps:get(selection,sys:get_state(B))),
+    ?assertEqual(erm_codex_models:default(),maps:get(selection,State())),
     ?assertEqual(<<"fixture-nochange">>,gtkgs:read(maps:get(cd_composer,WA),text)),
     ?assertEqual(<<"fixture-wait">>,gtkgs:read(maps:get(cd_composer,WB2),text)),
     ?assertEqual([], filelib:wildcard(filename:join(os:getenv("CODEX_HOME"),"requests-*.jsonl"))),
@@ -916,6 +937,8 @@ codex(WB, Repo, Widgets) ->
                   not maps:get(busy,erm_chat:status(A)) end),
     ?assertNot(lists:member(<<"Fixture wait">>,labels(A))),
     ?assertNot(lists:member(<<"Fixture nochange">>,labels(B))),
+    ?assertNot(gtkgs:read(maps:get(cd_provider,WA),enable)),
+    ?assertNot(gtkgs:read(maps:get(cd_model,WB2),enable)),
     ?assertEqual(true,gtkgs:read(maps:get(cd_stop,WB2),show)),
     ?assertEqual(true,gtkgs:read(maps:get(cd_steer,WB2),show)),
     ?assertEqual(false,gtkgs:read(maps:get(cd_steer,WA),show)),
@@ -976,6 +999,7 @@ codex(WB, Repo, Widgets) ->
     wait(fun() -> lists:member(<<"Fixture nochange">>,labels(Reopened)) andalso
                   not gtkgs:read(Recover,show) end),
     ?assertEqual(Files, codex_requests()),
+    ?assertEqual({<<"fixture">>,<<"one">>},maps:get(selection,sys:get_state(Reopened))),
     ok = erm_chat:stop(Reopened),
     codex_report(WB, K2, Widgets),
     scope_ui(WB,Repo,FirstId,Widgets).

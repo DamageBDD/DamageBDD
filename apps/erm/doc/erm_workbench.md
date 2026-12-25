@@ -582,6 +582,10 @@ The first click takes effect immediately. Workbench ignores repeated clicks
 on the same action for the same item for 350 ms. When a confirmation appears,
 check the item title and choose whether to proceed or cancel.
 
+Use **Provider** and **Model** in the main window to choose defaults for new
+Codex chats. You can adjust them above the chat composer before sending.
+See [provider configuration and saved threads](erm_codex.md#provider-and-model).
+
 1. Enter the prompt and scope, then choose **New ChatGPT session**.
    For an existing worktree, select it and choose **Create snapshot**.
 2. Choose **Open in ERM Chat**, review the prompt and send it. Alternatively,

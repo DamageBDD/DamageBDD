@@ -25,7 +25,8 @@ If needed, run `codex login` and sign in with ChatGPT. This integration
 refuses API-key sessions. Model use is subject to your account's permissions
 and usage limits. Opening a work item, looking at history and running the
 offline tests require no inference. Sending a message shares your prompt and
-relevant source context with OpenAI. Inspect the export before sharing it.
+relevant source context with the selected provider (OpenAI by default).
+Inspect the export before sharing it.
 The export filter cannot detect every secret.
 
 If the desktop cannot find the binary, set `ERM_CODEX_BIN` to its absolute
@@ -45,6 +46,36 @@ codex login status
 Keep that home outside your repository and exported scratch folders. Use
 the same profile when reopening a saved thread. ERM never reads or copies
 the Codex credentials file.
+
+## Provider and model
+
+In the Workbench main window, click **Provider** and **Model** to cycle through the
+choices for newly opened Codex chats. Each chat has its own controls above
+the composer. Changing a choice sends nothing. Switching providers selects
+that provider's first model. A button is disabled when only one choice is
+available. **Codex default** leaves model selection to Codex.
+
+The first accepted turn binds the provider to the thread. Use a new export
+to switch providers. You can change the model between turns. Reopening a
+thread restores the last accepted choice, including for automatic fixes.
+Older threads use OpenAI with the Codex default. Browser handoff is unchanged.
+
+By default only OpenAI is enabled. To customize the model list or enable
+another trusted Codex provider, set the `codex_models` application environment
+key for `erm`. For example, an Erlang system configuration can contain
+
+```erlang
+[{erm, [{codex_models, #{<<"openai">> => [<<"gpt-5.4">>],
+                         <<"team">> => [<<"team-model">>]}}]}].
+```
+
+Replace the example IDs with exact IDs supported by your Codex profile.
+The example adds `team` to the selector. Configure that provider separately
+in the trusted profile. Only enable providers approved to receive your code
+and diagnostics. ERM still requires the same ChatGPT sign-in, filters the
+child environment and checks the sandbox. Providers requiring API keys from
+the parent environment won't work. If a saved choice is removed, ERM refuses
+to send until you select an available model or restore the provider.
 
 ## Use the native window
 
@@ -267,7 +298,8 @@ systemctl --user restart erm-user.service
 - Local execution uses a restricted Codex profile. The export is the only
   writable workspace. Minimal platform reads are allowed. Tool networking,
   extra approvals and enabled MCP servers are refused. The Codex client
-  itself needs a connection to OpenAI. An incompatible client stops the turn.
+  itself needs access to the selected provider and ChatGPT account services.
+  An incompatible client stops the turn.
 - The bridge uses a temporary supervised worker per export with a cross-process
   lease. A single export can be active in one ERM process at a time. CLI
   history remains readable. Different exports can run concurrently.

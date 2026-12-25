@@ -154,7 +154,7 @@ names() ->
      "erm_work_inbox","erm_work_info","erm_work_legacy","erm_work_os","erm_work_store","erm_work_resolution",
      "erm_work_trust","erm_work_verify","erm_work_eunit_guard","erm_work_pool","erm_work_semantic","erm_work_watch","erm_work_auto",
      "erm_work_worker","erm_work_service","erm_work_poller","erm_work_control","erm_work_sup",
-     "erm_work_codex","erm_codex_port","erm_codex_session","erm_codex_store","erm_codex_sup",
+     "erm_work_codex","erm_codex_models","erm_codex_port","erm_codex_session","erm_codex_store","erm_codex_sup",
      "ecai_index_job_codec","ecai_semantic_merge","ecai_merge_forms","ecai_merge_structured","ecai_merge_clauses"].
 
 %% A distribution copy carries the same readable sources as comment blocks.
