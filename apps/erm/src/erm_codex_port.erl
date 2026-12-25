@@ -2,7 +2,7 @@
 %% request bodies, stderr, credentials or partial frames go to the ledger.
 -module(erm_codex_port).
 -behaviour(gen_server).
--export([start_link/2, request/4, request/5, notify/3, respond/3, stop/1]).
+-export([start_link/2, start_link/3, request/4, request/5, notify/3, respond/3, stop/1]).
 -export([login_required/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
@@ -11,7 +11,10 @@
 -define(CLOSED, <<"Codex App Server disconnected">>).
 
 start_link(Owner,Cwd) when is_pid(Owner), is_binary(Cwd) ->
-    gen_server:start_link(?MODULE,{Owner,Cwd},[]).
+    start_link(Owner,Cwd,<<"openai">>).
+
+start_link(Owner,Cwd,Provider) when is_pid(Owner), is_binary(Cwd), is_binary(Provider) ->
+    gen_server:start_link(?MODULE,{Owner,Cwd,Provider},[]).
 
 request(Pid,Method,Params,Timeout) when is_binary(Method), is_map(Params),
         is_integer(Timeout), Timeout > 0, Timeout < 16#ffffffff ->
@@ -62,7 +65,7 @@ call(Pid,Request,Timeout) ->
         exit:_ -> {error,?CLOSED}
     end.
 
-init({Owner,Cwd}) ->
+init({Owner,Cwd,Provider}) ->
     process_flag(trap_exit,true),
     process_flag(sensitive,true),
     try
@@ -73,7 +76,7 @@ init({Owner,Cwd}) ->
                                 filename:pathtype(P) =:= absolute],":"),
         Exe = executable(Path),
         Port = open_port({spawn_executable,Exe},
-            [binary,use_stdio,exit_status,hide,{args,args()},
+            [binary,use_stdio,exit_status,hide,{args,args(Provider)},
              {cd,unicode:characters_to_list(Cwd)},{env,env(Path)}]),
         {ok,#{port=>Port,owner=>Owner,monitor=>monitor(process,Owner),
               next=>1,pending=>#{},parts=>[],size=>0}}
@@ -102,8 +105,8 @@ env(Path) ->
 %% These overrides do not mutate the login or on-disk configuration. CLI -c
 %% splits dotted keys literally, so the :root etc. keys must be unquoted.
 %% The owner also checks the effective configuration before starting work.
-args() ->
-    Config = ["model_provider=\"openai\"","web_search=\"disabled\"",
+args(Provider) ->
+    Config = ["model_provider=" ++ binary_to_list(iolist_to_binary(json:encode(Provider))),"web_search=\"disabled\"",
               "project_doc_max_bytes=0","approval_policy=\"never\"",
               "default_permissions=\"erm-snapshot\"",
               "permissions.erm-snapshot.extends=\":workspace\"",

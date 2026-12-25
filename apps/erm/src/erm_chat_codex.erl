@@ -2,17 +2,20 @@
 %% the thread and persistence. This process owns only its GTKGS window.
 -module(erm_chat_codex).
 -behaviour(gen_server).
--export([start/2, start_link/2, draft/3, draft/4]).
+-export([start/2, start/3, start_link/2, start_link/3, draft/3, draft/4]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, format_status/1]).
 
-start(Repo, Item) ->
+start(Repo, Item) -> start(Repo, Item, erm_codex_models:default()).
+
+start(Repo, Item, Choice) ->
     case whereis(erm_sup) of
-        undefined -> gen_server:start(?MODULE, {Repo, Item}, []);
+        undefined -> gen_server:start(?MODULE, {Repo, Item, Choice}, []);
         Sup -> supervisor:start_child(Sup, #{id => {?MODULE, make_ref()}, restart => temporary,
-                    start => {?MODULE, start_link, [Repo, Item]}})
+                    start => {?MODULE, start_link, [Repo, Item, Choice]}})
     end.
 
-start_link(Repo, Item) -> gen_server:start_link(?MODULE, {Repo, Item}, []).
+start_link(Repo, Item) -> start_link(Repo, Item, erm_codex_models:default()).
+start_link(Repo, Item, Choice) -> gen_server:start_link(?MODULE, {Repo, Item, Choice}, []).
 
 %% The Workbench worker waits for this specific chat to validate the draft.
 %% Neither GTK owner waits on disk or session startup.
@@ -28,7 +31,7 @@ draft(Pid, Row, Text, Stopped) when is_map(Row), is_function(Stopped, 0),
     catch _:_ -> {error, <<"Cannot open the report. Reopen this work item.">>} end;
 draft(_, _, _, _) -> {error, <<"Expected a verification report up to 64 KiB.">>}.
 
-init({Repo, Id}) ->
+init({Repo, Id, Choice}) ->
     process_flag(sensitive, true),
     Style = <<"erm_codex_", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
     try
@@ -36,6 +39,7 @@ init({Repo, Id}) ->
         Monitor = monitor(process, gtkgs:server()),
         Window = build(),
         S = #{repo => Repo, id => Id, window => Window, style => Style, gtk => Monitor,
+              selection => Choice, bound => false,
               session => undefined, opening => idle, monitor => undefined, early => [],
               state => undefined, busy => false, stopping => false, sending => undefined,
               turn => undefined, steering => undefined, unsent_update => false,
@@ -103,6 +107,12 @@ handle_info({gtkgs, _, click, {copy, Ref}, _}, S) ->
         _ -> ok
     end,
     {noreply, S};
+handle_info({gtkgs, Name, click, _, _},
+            #{busy := false, opening := idle, pending := none, steering := undefined,
+              workspace_recovery := false, selection := Choice, bound := Bound} = S)
+        when Name =:= cd_model; Name =:= cd_provider, not Bound ->
+    Field = case Name of cd_provider -> provider; cd_model -> model end,
+    {noreply, controls(S#{selection := erm_codex_models:next(Field, Choice)})};
 handle_info({gtkgs, cd_changes, click, _, _}, #{changes := On} = S) ->
     {noreply, view(not On, S)};
 handle_info({gtkgs, cd_retry, click, _, _}, #{session := undefined, opening := idle, workspace_recovery := false} = S) ->
@@ -296,6 +306,7 @@ submit(Action, Text, #{session := Pid, busy := false, steering := undefined, pen
         {_, <<>>} when Action =/= diagnostics -> {{error, empty}, note(<<"Write a message first.">>, S)};
         {true, _} ->
             Prompt = case Action =/= report andalso Text =:= Initial of true -> <<>>; false -> Text end,
+            {Provider, Model} = maps:get(selection, S),
             Opts = case Action of
                 send -> #{};
                 revise -> #{revise => true};
@@ -307,7 +318,8 @@ submit(Action, Text, #{session := Pid, busy := false, steering := undefined, pen
             Owner = self(), Ref = make_ref(), Cancel = atomics:new(1, []),
             spawn(fun() ->
                 process_flag(sensitive, true),
-                Reply = try erm_codex_session:send(Pid, Prompt, Opts#{cancel => Cancel})
+                Reply = try erm_codex_session:send(Pid, Prompt, Opts#{cancel => Cancel,
+                                                provider => Provider, model => Model})
                         catch _:_ -> {error, <<"Send interrupted. Check history before retrying.">>} end,
                 Owner ! {sent, Ref, Reply}
             end),
@@ -322,7 +334,15 @@ allowed(diagnostics, <<"review">>) -> true;
 allowed(report, State) -> allowed(send, State) orelse allowed(revise, State);
 allowed(_, _) -> false.
 
-event(#{<<"type">> := <<"ready">>} = E, S) ->
+bind_selection(#{<<"provider">> := P, <<"model">> := M}, S) ->
+    S#{selection := {P, M}, bound := true};
+bind_selection(_, S) -> S.
+
+event(#{<<"type">> := <<"ready">>} = E, Previous) ->
+    S = case maps:get(<<"thread_id">>, E, null) of
+        null -> Previous;
+        _ -> bind_selection(E, Previous)
+    end,
     Title = display(maps:get(<<"title">>, E, <<>>), 128),
     Scope = maps:get(<<"scope">>, E, <<>>),
     Id = maps:get(id, S),
@@ -385,7 +405,8 @@ event(#{<<"type">> := <<"diff">>, <<"text">> := Text}, S) ->
 event(#{<<"type">> := <<"status">>, <<"feedback">> := true, <<"text">> := Text} = E, S) ->
     Turn = maps:get(<<"turn_id">>,E,maps:get(turn,S)),
     controls(note(Text,S#{busy := true,turn := Turn,cancel := undefined,sending := undefined}));
-event(#{<<"type">> := <<"status">>, <<"turn_id">> := Turn, <<"text">> := Text}, S) ->
+event(#{<<"type">> := <<"status">>, <<"turn_id">> := Turn, <<"text">> := Text} = E, Previous) ->
+    S = bind_selection(E, Previous),
     %% Only clear this window's draft once turn/start was accepted.
     S1 = case {maps:get(cancel, S), maps:get(report, S)} of
         {undefined, _} -> S;
@@ -447,6 +468,13 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     Opening = maps:get(opening,S),
     Idle = not Busy andalso not Pending andalso maps:get(steering, S) =:= undefined
            andalso Opening =:= idle andalso Workspace =:= false,
+    Choice = maps:get(selection, S),
+    {Provider, Model} = erm_codex_models:labels(Choice),
+    {Providers, Models} = erm_codex_models:choices(Choice),
+    set(cd_provider, [{label, Provider}, {enable, Idle andalso not maps:get(bound, S)
+                                                 andalso length(Providers) > 1}]),
+    set(cd_model, [{label, Model}, {enable, Idle andalso Models =/= [] andalso
+                          (length(Models) > 1 orelse not lists:member(element(2, Choice), Models))}]),
     CanRecover = not Busy andalso not Pending andalso Opening =:= idle andalso Workspace =/= false,
     set(cd_retry,{show,Opening =:= idle andalso maps:get(session,S) =:= undefined andalso Workspace =:= false}),
     set(cd_recover,[{show,CanRecover},{label,case Workspace of
@@ -565,7 +593,12 @@ build() ->
     Footer = frame(Root, vertical, "chat-composer-wrap"),
     Top = frame(Footer, horizontal, "chat-actions"),
     label(Top, cd_state, "", "chat-role"),
-    label(Top, undefined, "Sending shares your prompt and relevant code with OpenAI.", "chat-quiet"),
+    label(Top, undefined, "Sending shares your prompt and relevant code with the selected provider.", "chat-quiet"),
+    Choices = frame(Footer, horizontal, "chat-actions"),
+    button(Choices, cd_provider, "", "chat-new",
+           [{show, true}, {tooltip, "Cycle configured providers before the first turn. Saved threads keep their provider"}]),
+    button(Choices, cd_model, "", "chat-new",
+           [{show, true}, {tooltip, "Cycle models for the next turn in this chat"}]),
     Card = frame(Footer, vertical, "chat-composer-card"),
     Input = create(scrolled, cd_input, Card, [{height, 92}, {hexpand, true},
                                          {hscroll, never}, {vscroll, automatic}]),

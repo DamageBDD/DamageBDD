@@ -48,10 +48,12 @@ init([]) ->
         ok = gtkgs:set_themed_stylesheet(workbench_style, [css(), erm_work_visual:css()]),
         Repo = os:getenv("ERM_WORK_REPO", ""),
         W = build(Repo),
+        Choice = erm_codex_models:default(),
+        show_selection(Choice),
         LayoutRef = erlang:start_timer(0, self(), measure_layout),
         Initial = #{window => W, monitor => Monitor, job => idle, cancel => undefined, rows => [], repos => [],
               layout => vertical, layout_ref => LayoutRef, layout_scale => layout_scale(),
-              cards => #{}, clicks => #{},
+              cards => #{}, clicks => #{}, selection => Choice,
               watching => true, target => undefined, cursor => #{}, poll => idle,
               pending => false, view => {make_ref(), status},
               merge_progress => none, deferred_view => none,
@@ -173,6 +175,12 @@ handle_info({gtkgs, wb_workflow, click, _, _}, #{workflow := _} = S) ->
     {noreply, erm_work_visual:close(S)};
 handle_info({gtkgs, wb_workflow, click, _, _}, #{job := idle, confirm := none, conflict := none} = S) ->
     {noreply, erm_work_visual:open(S)};
+handle_info({gtkgs, Name, click, _, _}, #{job := idle, confirm := none, selection := Choice} = S)
+        when Name =:= wb_provider; Name =:= wb_model ->
+    Field = case Name of wb_provider -> provider; wb_model -> model end,
+    Next = erm_codex_models:next(Field, Choice),
+    show_selection(Next),
+    {noreply, S#{selection := Next}};
 handle_info({gtkgs, _, _, _, _} = Event, #{workflow := _} = S) ->
     workflow_event(Event, S);
 handle_info({work_visual, _, _} = Event, #{workflow := _} = S) ->
@@ -448,11 +456,12 @@ open_codex(S) -> S.
 open_chat(Repo, #{<<"id">> := Id, <<"token">> := Token} = Item, Draft, #{chats := Chats} = S) ->
     Key = {Repo, Id, Token},
     Live = maps:filter(fun(_, P) -> is_process_alive(P) end, Chats),
+    Choice = maps:get(selection, S),
     message("Opening ERM Chat…"),
     spawn_job({chat, Key}, fun(Stopped) ->
         Open = case maps:find(Key, Live) of
             {ok, P} -> gen_server:cast(P, show), {ok, P};
-            error -> try erm_chat:open_codex(Repo, Id) catch _:_ -> {error, chat_unavailable} end
+            error -> try erm_chat:open_codex(Repo, Id, Choice) catch _:_ -> {error, chat_unavailable} end
         end,
         case Open of
             {ok, Pid} when is_binary(Draft) ->
@@ -649,6 +658,8 @@ ack_draft(Path,Key) ->
 
 spawn_job(Kind, Fun, S) ->
     controls(false),
+    set(wb_provider, {enable, false}),
+    set(wb_model, {enable, false}),
     set(wb_forget, {enable, false}),
     Owner = self(),
     Flag = atomics:new(1, []),
@@ -742,6 +753,7 @@ finish_job(S) ->
     set(wb_abort, [{show, false}, {label, "Abort operation"}]),
     set(wb_merge_progress, {show, false}),
     controls(true),
+    show_selection(maps:get(selection, S)),
     set(wb_forget, {enable, saved(input(wb_repo), S)}),
     buttons(S#{job := idle, cancel := undefined, merge_progress := none}).
 
@@ -2346,6 +2358,10 @@ build(Repo) ->
     label(Header, wb_note, "Loading trusted repositories…", "wb_note"),
     erm_work_feedback_ui:build(Header, Body),
     button(Header, wb_workflow, "Workflow", [{tooltip, "Switch between cards and the workflow overview"}]),
+    Defaults = row(Body),
+    label(Defaults, undefined, "New Codex chats", "wb_note"),
+    button(Defaults, wb_provider, "", [{tooltip, "Cycle configured Codex providers for new chats"}]),
+    button(Defaults, wb_model, "", [{tooltip, "Cycle models for new chats. Saved threads keep their settings"}]),
     widget(frame, wb_flow_host, Body, [{orient, vertical}, {expand, true}, {show, false}]),
     %% Give cancellation and progress their own row; a long title/status
     %% cannot push the cancel button outside the workbench viewport.
@@ -2370,6 +2386,12 @@ build(Repo) ->
     button(Confirmation, wb_cancel, "Cancel", [{show, false}]),
     button(Confirmation, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
     W.
+
+show_selection(Choice) ->
+    {Provider, Model} = erm_codex_models:labels(Choice),
+    {Providers, Models} = erm_codex_models:choices(Choice),
+    set(wb_provider, [{label, Provider}, {enable, length(Providers) > 1}]),
+    set(wb_model, [{label, Model}, {enable, length(Models) > 1}]).
 
 checkout_controls(Repository, Repo) ->
     label(Repository, undefined, "Trusted repositories", "wb_section"),

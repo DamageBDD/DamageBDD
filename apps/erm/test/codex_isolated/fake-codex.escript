@@ -4,14 +4,14 @@
 -mode(compile).
 -define(FILEPATH, "apps/erm/example").
 
-main(["app-server"|_]) ->
+main(["app-server"|Args]) ->
     Dir = os:getenv("CODEX_HOME"),
     true = filelib:is_regular(filename:join(Dir,"erm-test-fixture")),
     false = filelib:is_dir(".git"),
     ok = io:setopts(standard_io,[binary,{encoding,unicode}]),
     {ok,Cwd} = file:get_cwd(),
     Log = filename:join(Dir,"requests-" ++ os:getpid() ++ ".jsonl"),
-    loop(#{dir=>Dir,log=>Log,cwd=>unicode:characters_to_binary(Cwd)}).
+    loop(#{dir=>Dir,log=>Log,args=>Args,cwd=>unicode:characters_to_binary(Cwd)}).
 
 loop(S=#{log:=Log}) ->
     case io:get_line(standard_io,"") of
@@ -144,13 +144,20 @@ handle(#{<<"method">>:=<<"turn/interrupt">>,<<"id">>:=Id,
 handle(#{<<"method">>:=<<"thread/unsubscribe">>,<<"id">>:=Id},S) ->
     reply(Id,#{status=><<"unsubscribed">>}),S.
 
-thread(T,Params,#{cwd:=Cwd,dir:=Dir}) ->
+thread(T,Params,#{cwd:=Cwd,dir:=Dir,args:=Args}) ->
     Cwd = maps:get(<<"cwd">>,Params,Cwd),
+    Requested = maps:get(<<"modelProvider">>,Params),
+    true = lists:member("model_provider=\"" ++ binary_to_list(Requested) ++ "\"",Args),
+    Provider = case filelib:is_file(filename:join(Dir,"wrong-provider")) of
+        true -> <<"unexpected">>;
+        false -> Requested
+    end,
+    Model = maps:get(<<"model">>,Params,<<"fixture">>),
     Time = erlang:system_time(second),
     #{thread=>#{id=>T,sessionId=>T,cwd=>Cwd,projectId=>null,turns=>[],ephemeral=>false,
                 createdAt=>Time,updatedAt=>Time,source=><<"vscode">>,preview=><<>>,
-                status=>#{type=><<"idle">>},modelProvider=><<"openai">>,cliVersion=><<"0.172.0">>},
-      cwd=>Cwd,modelProvider=><<"openai">>,model=><<"fixture">>,approvalsReviewer=><<"user">>,
+                status=>#{type=><<"idle">>},modelProvider=>Provider,cliVersion=><<"0.172.0">>},
+      cwd=>Cwd,modelProvider=>Provider,model=>Model,approvalsReviewer=><<"user">>,
       activePermissionProfile=>#{id=><<"erm-snapshot">>,extends=><<":workspace">>},
       runtimeWorkspaceRoots=>[Cwd],approvalPolicy=><<"never">>,
       sandbox=>#{type=><<"workspaceWrite">>,networkAccess=>filelib:is_file(filename:join(Dir,"unsafe-thread")),

@@ -7,7 +7,7 @@
 -export([start/0, start/1, start_link/0, start_link/1, child_spec/1,
          show/0, hide/0, stop/0, status/0, new/0, open/1, send/1,
          new_window/0, open_in_new_window/0, status/1, stop/1, open/2, send/2,
-         refresh/0, stop_waiting/0, configure/1, open_support/1, open_codex/2, install_stylesheet/1]).
+         refresh/0, stop_waiting/0, configure/1, open_support/1, open_codex/2, open_codex/3, install_stylesheet/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3, format_status/1]).
 
@@ -69,11 +69,14 @@ support_window(Owner, Options) ->
 
 %% Codex threads have their own transport, lifecycle and GTK owner.
 %% They never reuse an ECAI account token or submit to /ecai/conversations.
-open_codex(Repo, Id) when is_binary(Repo), is_binary(Id) ->
+open_codex(Repo, Id) ->
+    open_codex(Repo, Id, erm_codex_models:default()).
+
+open_codex(Repo, Id, Choice) when is_binary(Repo), is_binary(Id) ->
     case ensure_backend() of
         ok ->
             case require_backend() of
-                ok -> erm_chat_codex:start(Repo, Id);
+                ok -> erm_chat_codex:start(Repo, Id, Choice);
                 Error -> Error
             end;
         Error -> Error
