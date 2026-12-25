@@ -35,7 +35,9 @@ plan(S=#{repo:=Repo,main:=Main},I) ->
         #{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"scope">>:=Scope} = I,
         {Git,Rows} = erm_work_git:conflict_plan(Repo,Base,Main,Candidate,Scope),
         {Automatic,Pending} = split(I,Git,Rows),
-        #{<<"pin">>=>pin(I,Chat,Git,Automatic),<<"automatic">>=>Automatic,
+        Learned = maps:from_list([{P,H} || #{<<"path">>:=P,<<"learned_from">>:=H} <- Rows,
+                                      is_map_key(P,Automatic)]),
+        #{<<"pin">>=>pin(I,Chat,Git,Automatic),<<"automatic">>=>Automatic,<<"learned">>=>Learned,
           <<"conflicts">>=>previous(Repo,I,Git,Pending)}
     end).
 
@@ -122,7 +124,7 @@ receipt(Repo,#{<<"candidate">>:=Candidate,<<"state">>:=State}=I,Main,Target,Git,
       <<"candidate">>=>Candidate,<<"commit">>=>Target,<<"tree">>=>Tree,
       <<"edits">>=>digest(term_to_binary(Edits,[deterministic])),
       <<"paths">>=>lists:sort(maps:keys(Edits)),<<"verified">>=>false,
-      <<"queued">>=>State =:= <<"queued">>}.
+      <<"queued">>=>State =:= <<"queued">> orelse erm_work_recheck:origin(I) =:= <<"queued">>}.
 
 %% Reuse only the exact reviewed two-parent commit. The ordinary integration
 %% path still runs EUnit a second time and rechecks the heads before advancing.

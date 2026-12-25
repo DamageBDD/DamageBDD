@@ -497,7 +497,7 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
             andalso git(Repo, ["rev-list","--parents","-1",Candidate]) =:= <<Candidate/binary," ",Base/binary>>,
             "Expected current main and the original single-parent candidate."),
     merge_index(Repo, Main, Candidate, Scope, Base, fun(Dir, Index, Groups, Paths) ->
-        {Rows, Decisions, _} = lists:foldl(fun({Path, Entries}, {Acc, Proof, Total}) ->
+        {Drafts, Decisions, SizeUsed} = lists:foldl(fun({Path, Entries}, {Acc, Proof, Total}) ->
             erm_work_os:checkpoint(),
             require(not lists:member(<<".codex">>, filename:split(string:casefold(Path))),
                     "Cannot review hidden Codex configuration."),
@@ -510,13 +510,36 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
                     {[Entry|Acc], [{Path,manual,Digest}|Proof], review_size(Total + Size)}
             end
         end, {[],[],0}, Groups),
-        check_deletions(Repo, Base, Candidate, Rows, Paths),
+        check_deletions(Repo, Base, Candidate, Drafts, Paths),
+        Answers = erm_work_merge_memory:recall(Repo, Main, Drafts, Groups),
+        {Rows, Proof} = apply_memory(Repo,Drafts,SizeUsed,Decisions,Answers),
         require(oid(Repo, <<"refs/heads/main">>) =:= Main,
                 "Main advanced. Reopen conflict review."),
-        Stamp = {common(Repo), Base, Main, Candidate, Scope, Groups, Decisions},
+        Stamp = {common(Repo), Base, Main, Candidate, Scope, Groups, Proof},
         Pin = erm_work_os:digest(term_to_binary(Stamp, [deterministic])),
         Fun(Pin, lists:reverse(Rows), Dir, Index, Paths)
     end).
+
+%% A missing or newly disallowed answer must leave normal review usable.
+%% Pin both the integrated source and result hash only when they were used.
+apply_memory(_,Drafts,_,Decisions,Answers) when map_size(Answers) =:= 0 ->
+    {Drafts,Decisions};
+apply_memory(Repo,Drafts,SizeUsed,Decisions,Answers) ->
+    try
+        {Rows, _} = lists:mapfoldl(fun(#{<<"path">>:=Path,<<"proposed">>:=Draft}=Row,Used) ->
+            case maps:find(Path,Answers) of
+                error -> {Row,Used};
+                {ok,{Head,Hash}} ->
+                    Text = review_blob(Repo,Path,Hash),
+                    check_resolution(Text),
+                    {Row#{<<"clean">>=>true,<<"learned_from">>=>Head,<<"proposed">>:=Text},
+                     review_size(Used - byte_size(Draft) + byte_size(Text))}
+            end
+        end,SizeUsed,Drafts),
+        {Rows,{Decisions,Answers}}
+    catch
+        throw:{work_error,_} -> {Drafts,Decisions}
+    end.
 
 %% A stage 1 + 2 pair is only a proposal to keep main. Never infer approval
 %% from missing stage 3, or allow a free-form edit of a deleted file.

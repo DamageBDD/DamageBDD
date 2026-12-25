@@ -167,6 +167,8 @@ handle_info({gtkgs, Name, click, Stamp, _}, #{conflict := C, job := idle} = S)
     end;
 handle_info({gtkgs, Name, _, _, _}, #{conflict := C} = S) when is_map(C), Name =/= wb_abort ->
     {noreply, S};
+handle_info({gtkgs, wb_merge_ready, click, _, _}, S) ->
+    dispatch(wb_merge_ready,S);
 handle_info({gtkgs, wb_workflow, click, _, _}, #{workflow := _} = S) ->
     {noreply, erm_work_visual:close(S)};
 handle_info({gtkgs, wb_workflow, click, _, _}, #{job := idle, confirm := none, conflict := none} = S) ->
@@ -211,8 +213,8 @@ handle_info({poll_done, Pid, Result}, #{poll := {Pid, Ref, Repo, View}} = S) ->
 handle_info({'DOWN', Ref, process, Pid, _}, #{poll := {Pid, Ref, Repo, _}} = S) ->
     {noreply, polled(Repo, undefined, failed, S#{poll := idle})};
 handle_info({work_progress, Pid, {merge, Phase, Commit}},
-            #{job := {Pid, _, {action, _, <<"merge">>}}, merge_progress := Merge} = S)
-        when is_map(Merge) ->
+            #{job := {Pid, _, {action, _, Action}}, merge_progress := Merge} = S)
+        when is_map(Merge), (Action =:= <<"merge">> orelse Action =:= merge_ready) ->
     M1 = Merge#{phase := Phase, commit := Commit},
     set(wb_abort, {enable, not maps:get(stopping, M1) andalso
                           Phase =/= applying andalso Phase =/= refreshing}),
@@ -322,11 +324,26 @@ click(wb_abort, #{job := {_,_,_}, cancel := Flag} = S) ->
             message("Stopping at the next safe point. Completed steps will be kept…"),
             {noreply, S}
     end;
+click(wb_cancel, #{job := idle, confirm := {merge_ready,_,_}, clicks := Clicks} = S) ->
+    message("Batch cancelled. Every approval stays queued."),
+    {noreply,buttons(S#{confirm := none,clicks := maps:remove(click_key(wb_merge_ready,S),Clicks)})};
 click(wb_cancel, #{job := idle, confirm := {Action, Item}, clicks := Clicks} = S) ->
     {Name, _, _, _} = lists:keyfind(Action, 2, actions()),
     {noreply, buttons(S#{confirm := none, clicks := maps:remove(click_key({Name, Item}, S), Clicks)})};
 click(wb_cancel, #{job := idle} = S) ->
     {noreply, buttons(S#{confirm := none})};
+click(wb_merge_ready, #{job := idle, confirm := none, conflict := none, target := Repo} = S)
+        when is_binary(Repo) ->
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) of
+        true -> {noreply,perform(batch_plan,Repo,fun() -> erm_work:batch_plan(Repo) end,S)};
+        false -> {noreply,S}
+    end;
+click(wb_confirm, #{job := idle, confirm := {merge_ready,Repo,Pin},target := Repo} = S) ->
+    Ready = buttons(S#{confirm := none}),
+    case input(wb_repo) =:= Repo andalso saved(Repo,S) of
+        true -> {noreply,perform(merge_ready,Repo,fun() -> erm_work:merge_ready(Repo,Pin) end,Ready)};
+        false -> message("Checkout changed. Review a new batch."), {noreply,Ready}
+    end;
 click(wb_release, #{job := idle, confirm := none} = S) ->
     {noreply, confirm_release(S)};
 click(wb_confirm,
@@ -504,6 +521,7 @@ bind(Repo, #{target := Repo} = S) -> S;
 bind(Repo, S) ->
     New = (erm_work_feedback_ui:reset(S))#{target := Repo, cursor := #{}, pending := false, pool_display := undefined, pool_mode := <<"fail_fast">>, pool_strategy := <<"candidate_first">>,
              release_status := undefined},
+    set(wb_merge_ready, {enable,false}),
     set(wb_release, {enable,false}),
     set(wb_release_status, {label,"Refresh a trusted checkout to view release status."}),
     set(wb_pool_strategy,[{label,strategy_label(<<"candidate_first">>)},{enable,false}]),
@@ -636,6 +654,12 @@ spawn_job(Kind, Fun, S) ->
     Flag = atomics:new(1, []),
     Stopped = fun() -> atomics:get(Flag, 1) =:= 1 end,
     S1 = case Kind of
+        {action,Repo,merge_ready} ->
+            set(wb_abort,{label,"Stop batch"}),
+            set(wb_merge_progress,{show,true}),
+            update_merge_progress(S#{merge_progress := #{repo=>Repo,id=>batch,title=><<"Merge ready">>,
+                started=>erlang:monotonic_time(second),phase=>waiting,commit=>undefined,
+                stopping=>false,last_text=>undefined}});
         {action, Repo, <<"merge">>} ->
             #{<<"id">> := Id, <<"title">> := Title} = maps:get(item, S),
             %% Leave navigation and drafting available. The writer lock is
@@ -711,6 +735,7 @@ merge_cards(Id, Enabled, Cards) ->
 
 finish_job(S) ->
     case maps:get(merge_progress, S) of
+        #{id := batch} -> ok;
         #{id := Id} -> merge_cards(Id, true, maps:get(cards, S));
         none -> ok
     end,
@@ -774,6 +799,7 @@ review_key(Item) ->
                <<"resolution">>], Item).
 
 buttons(#{conflict := C, confirm := Question} = S) when is_map(C) ->
+    set(wb_merge_ready, {enable, false}),
     set(wb_workflow, {enable, false}),
     set(wb_conflict_panel, {enable, Question =:= none}),
     confirmation_bar(Question =/= none),
@@ -782,6 +808,7 @@ buttons(#{confirm := Confirmation} = S) ->
     Normal = Confirmation =:= none,
     set(wb_workflow, {enable, Normal andalso maps:get(job,S) =:= idle}),
     Writable = Normal andalso maps:get(merge_progress, S) =:= none,
+    set(wb_merge_ready, {enable, Writable andalso maps:get(job,S) =:= idle andalso is_binary(maps:get(target,S))}),
     set(wb_retry_eligible, {enable, Writable andalso is_binary(maps:get(target,S))}),
     set(wb_release, {enable, Writable andalso release_ready(S)}),
     set(wb_start_worker, {enable, Writable}),
@@ -822,6 +849,7 @@ highlight(#{root := Root, actions := Actions, wb_select := Select, item := Item}
 
 ask_confirmation(Question, S) ->
     Stamp = make_ref(),
+    case Question of {merge_ready,_,_} -> ok; _ -> set(wb_question,{tooltip,""}) end,
     set(wb_confirm, {data, Stamp}),
     set(wb_cancel, {data, Stamp}),
     buttons(S#{confirm := Question, confirmation_stamp => Stamp}).
@@ -1018,6 +1046,8 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
         <<"release">> -> "Running clean full regression on pinned main in the background…";
         <<"report">> -> "Preparing an editable report from the local log…";
         <<"abort">> -> "Stopping this verification attempt…";
+        batch_plan -> "Checking all queued approvals in this checkout…";
+        merge_ready -> "Testing each approved change against current main. Completed merges are kept.";
         retry_eligible -> "Checking stale candidates against updated main…";
         worker -> "Starting the verification worker…";
         stop_worker -> "Stopping new intake and verification…";
@@ -1027,6 +1057,8 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     %% original search, even while paused and even after a failed transaction.
     spawn_job({action, Repo, Action}, fun() ->
         case Fun() of
+            {ok, #{<<"items">> := _,<<"pin">> := _} = Plan} when Action =:= batch_plan ->
+                erm_work_os:checkpoint(), {batch_plan,Plan};
             {ok, #{<<"conflicts">> := _} = Plan} ->
                 erm_work_os:checkpoint(), {conflicts, Plan};
             {ok, #{<<"report_text">> := Text, <<"item">> := Bound}} ->
@@ -1043,7 +1075,8 @@ perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
                 %% A late abort may stop the refresh after the write has
                 %% already committed. Never describe that write as aborted.
                 case Action of
-                    <<"merge">> -> erm_work_os:progress({merge, refreshing, undefined});
+                    A when A =:= <<"merge">>; A =:= merge_ready ->
+                        erm_work_os:progress({merge, refreshing, undefined});
                     _ -> ok
                 end,
                 try {refresh, Result, run(["--repo", Repo | Args])}
@@ -1156,6 +1189,25 @@ render(Kind, #{<<"items">> := Items} = Data, S) when is_list(Items) ->
     S1;
 render(_, _, S) -> message("Unexpected response. Check erm work status."), S.
 
+%% The plan intentionally covers the whole checkout, including work outside
+%% the visible filter. The backend revalidates the approvals on confirmation.
+action_result(batch_plan,{batch_plan,#{<<"items">>:=[],<<"blocked">>:=Blocked,<<"skipped">>:=Held}},S) ->
+    message(io_lib:format("No queued approvals ready. ~B merge blocked, ~B queued on hold. Check worker status or History.",
+                          [length(Blocked),length(Held)])), S;
+action_result(batch_plan,{batch_plan,#{<<"items">>:=Items,<<"pin">>:=Pin,<<"main">>:=Head,
+                                      <<"blocked">>:=Blocked}},
+              #{target:=Repo,confirm:=none,conflict:=none}=S) ->
+    Names = [[short(Id),"  ",line(T),"  ",short(C)] ||
+             #{<<"id">>:=Id,<<"title">>:=T,<<"candidate">>:=C} <- Items],
+    Details = unicode:characters_to_binary([Repo,"\n",lists:join("\n",Names)]),
+    Prompt = unicode:characters_to_binary(["Merge ",integer_to_binary(length(Items)),
+        " queued approvals across all filters into main ",short(Head),
+        "? Each runs EUnit. Earlier merges stay if stopped. Hover for the list."]),
+    set(wb_question,[{label,Prompt},{tooltip,Details}]),
+    set(wb_confirm,{label,"Merge ready"}),
+    message(io_lib:format("~B ready. ~B merge blocked. Review the batch before confirming.",
+                          [length(Items),length(Blocked)])),
+    ask_confirmation({merge_ready,Repo,Pin},S);
 %% Only a fresh plan from the checked backend can start this transition.
 %% Polls, editor redraws and changes to a draft never schedule verification.
 action_result(<<"conflicts">>, {conflicts, #{<<"pin">> := Pin, <<"conflicts">> := [],
@@ -1182,6 +1234,8 @@ action_result(<<"resolution">>, {refresh_stopped, {error, Why}}, S) ->
     message(Why), S#{pending := true};
 action_result(<<"resolution">>, Reply, S) ->
     action_result(verified_resolution, Reply, close_conflicts(S));
+action_result(merge_ready,{refresh_stopped,{ok,Batch}},S) ->
+    message([batch_message(Batch)," Refresh to see current work."]), S#{pending := true};
 action_result(Action, {refresh_stopped, Result}, S) ->
     Outcome = case Result of {ok,_} -> success(Action); {error,Why} -> Why end,
     message([Outcome," Refresh stopped. Refresh again to see the current state."]),
@@ -1229,9 +1283,17 @@ action_result(Action, {refresh, Result, Data}, S) ->
         {ok, #{<<"requeued">>:=Ids,<<"skipped">>:=Skipped}} when Action =:= retry_eligible ->
             message([io_lib:format("Requeued ~B stale candidate(s); ~B blocked.",[length(Ids),length(Skipped)]),
                 case Skipped of [#{<<"reason">>:=Reason}|_] -> [" First blocker: ",Reason]; [] -> "" end]);
+        {ok,Batch} when Action =:= merge_ready -> message(batch_message(Batch));
         {ok, _} -> message(success(Action))
     end,
     Updated.
+
+batch_message(#{<<"merged">>:=Done,<<"skipped">>:=Skipped,<<"status">>:=Status}) ->
+    [io_lib:format("Batch ~s. ~B merged, ~B skipped.",[Status,length(Done),length(Skipped)]),
+     case Skipped of
+         [#{<<"id">>:=Id,<<"reason">>:=Why}|_] -> [" ",short(Id)," ",Why];
+         [] -> ""
+     end].
 
 success(clean_preview) -> "Clean preview passed scoped EUnit. Review the candidate and merged preview before advancing.";
 success(verified_resolution) -> "Resolved preview passed EUnit. Open Review diff and Merged preview before advancing the item.";
@@ -2210,7 +2272,7 @@ line(_) -> <<>>.
 controls(On) ->
     set(wb_workflow, {enable, On}),
     [set(N, {enable, On}) || N <- [wb_repo, wb_trust, wb_recent, wb_refresh, wb_query, wb_rows, wb_action_host,
-                                  wb_scope, wb_new, wb_session, wb_find, wb_start_worker, wb_stop_worker, wb_retry_eligible, wb_release,
+                                  wb_scope, wb_new, wb_session, wb_find, wb_start_worker, wb_stop_worker, wb_retry_eligible, wb_merge_ready, wb_release,
                                   wb_pool_apply, wb_pool_workers, wb_pool_schedulers, wb_pool_mode, wb_pool_strategy, wb_pool_timeout,
                                   wb_confirm, wb_cancel]].
 input(N) -> case gtkgs:read(N, text) of B when is_binary(B) -> B; _ -> <<>> end.
@@ -2288,6 +2350,8 @@ build(Repo) ->
     %% Give cancellation and progress their own row; a long title/status
     %% cannot push the cancel button outside the workbench viewport.
     Operation = row(Body),
+    button(Operation, wb_merge_ready, "Merge ready", [{enable,false},
+        {tooltip,"Review all approved queued items in this checkout, including hidden results. Confirm once to test and merge."}]),
     button(Operation, wb_abort, "Abort operation", [{show, false},
         {tooltip, "Stop the current operation at a safe point. Completed Git changes are kept."}]),
     widget(label, wb_merge_progress, Operation, [{label, ""}, {class, "wb_note"},

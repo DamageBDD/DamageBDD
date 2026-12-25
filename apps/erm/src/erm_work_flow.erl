@@ -200,7 +200,7 @@ restore(S=#{repo:=Repo},I=#{<<"state">>:=State,<<"branch">>:=Branch,<<"path">>:=
         true -> reconcile(S,I,State);
         false ->
             Head = oid(Repo,<<"refs/heads/",Branch/binary>>),
-            Expected = case lists:member(State,[<<"accepted">>,<<"queued">>,<<"pending_learning">>,
+            Expected = case erm_work_recheck:origin(I) =:= <<"queued">> orelse lists:member(State,[<<"accepted">>,<<"queued">>,<<"pending_learning">>,
                                                 <<"pending_deployment">>,<<"completed">>]) of
                 true -> Candidate;
                 false -> Base
@@ -242,7 +242,7 @@ checkpoint(S=#{repo:=Repo},I=#{<<"branch">>:=Branch,<<"base">>:=Base,<<"scope">>
 ancestor(Repo,Base,Head) ->
     element(1,erm_work_git:run(Repo,["merge-base","--is-ancestor",Base,Head])) =:= 0.
 
-reset() -> maps:from_keys([<<"resolution">>,<<"patch">>,<<"candidate">>,<<"profile">>,<<"eunit_scope">>,<<"onto">>,<<"integration">>,
+reset() -> maps:from_keys([<<"merge_check">>,<<"recheck_from">>,<<"resolution">>,<<"patch">>,<<"candidate">>,<<"profile">>,<<"eunit_scope">>,<<"onto">>,<<"integration">>,
     <<"auto_job">>,<<"auto_log">>,<<"auto_error">>,<<"preview">>,<<"preview_main">>,
     <<"verification_order">>,<<"auto_profile">>,<<"preview_log">>,<<"codex_token">>,
     <<"codex_handoff">>,<<"report_profile">>,<<"verification_strategy">>,<<"verification_mode">>,<<"retry_main">>,<<"retry_from_main">>],null).
@@ -600,7 +600,7 @@ advance(S=#{repo:=Repo},I,Main) ->
 advanced(S,I,true) -> erm_work_store:finish(S,I);
 advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
 
-integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed) ->
+integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed,Batch) ->
     require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
     require(Reviewed =:= null orelse Profile =:= <<"eunit">>,"Reviewed resolutions require EUnit."),
     #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
@@ -611,6 +611,14 @@ integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed) ->
     erm_work_os:checkpoint(),
     Commit = try
         case Reviewed of
+            %% Earlier approvals in this batch may have touched this file.
+            %% Build directly from the current head and candidate. The exact
+            %% result still goes through integration EUnit before publication.
+            null when Batch, Profile =:= <<"eunit">>, is_binary(map_get(<<"token">>,I)),
+                      Main =/= map_get(<<"base">>,I) ->
+                {Target,_,_} = erm_work_git:verification_preview(Repo,maps:get(<<"base">>,I),
+                    Main,Candidate,Scope,<<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>),
+                Target;
             null -> erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,
                 <<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>);
             _ -> Reviewed
@@ -798,7 +806,7 @@ action(Cmd,S,I,Opts,Data) ->
             end,
             erm_work_resolution:with_preview(S,I,fun(_) -> element(2,advance(S,I,false)) end);
         <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
-        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C) end);
+        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C,maps:get(batch,Opts,false)) end);
         <<"recover">> when State =:= <<"auto_verifying">> ->
             erm_work_auto:recover(S,I);
         <<"recover">> -> element(2,restore(S,I));
