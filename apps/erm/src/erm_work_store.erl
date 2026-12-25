@@ -4,7 +4,7 @@
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
 -export([with/3, path/1, save/1, event/4, change/4, reserve/5, reserve/6, resolve/2, ref/4,
-         finish/2, findings/1, inbox/1, outbox/1]).
+         finish/2, findings/1, inbox/1, outbox/1, merge_history/1]).
 
 with(Cwd, ViaRegistry, Fun) ->
     Repo = erm_work_os:realpath(erm_work_git:git(Cwd, ["rev-parse","--show-toplevel"])),
@@ -52,16 +52,29 @@ load(Context) ->
                     Imported#{items:=Newest}
             end,
             save(maps:merge(Context, Rows#{legacy=>Stamp}));
-        {ok,#file_info{type=regular,uid=Uid,mode=Mode}} ->
-            require(Uid =:= erm_work_os:uid() andalso Mode band 8#077 =:= 0,
-                    "Unsafe native Workbench ledger permissions"),
-            {ok,Bytes} = file:read_file(path(Context)),
-            Rows = decode(Bytes),
+        {ok,#file_info{type=regular}=Info} ->
+            Rows = snapshot(path(Context),Info),
             require(maps:get(legacy,Rows) =:= Stamp,
                     "Legacy ledger changed after migration. Stop old Workbench writers and reconcile both ledgers."),
             maps:merge(Rows,Context);
         _ -> require(false,"Cannot open native Workbench ledger")
     end.
+
+%% Review runs both under the ledger lock and in a leased worker. Read one
+%% atomic snapshot without re-entering the lock or creating a repository.
+merge_history(Home) ->
+    Uid = erm_work_os:uid(),
+    {ok,#file_info{type=directory,uid=Uid,mode=M}} = file:read_link_info(Home),
+    true = M band 8#077 =:= 0,
+    File = path(#{home=>Home}),
+    {ok,#file_info{type=regular}=Info} = file:read_link_info(File),
+    maps:with([items,learning],snapshot(File,Info)).
+
+snapshot(File,#file_info{uid=Uid,mode=Mode}) ->
+    require(Uid =:= erm_work_os:uid() andalso Mode band 8#077 =:= 0,
+            "Unsafe native Workbench ledger permissions"),
+    {ok,Bytes} = file:read_file(File),
+    decode(Bytes).
 
 decode(<<"ERMW",1,Hash:32/binary,Payload/binary>>) ->
     require(crypto:hash(sha256,Payload) =:= Hash, "Workbench ledger checksum failed"),
@@ -182,7 +195,7 @@ inspect(#{repo:=Repo,main:=Main,learning:=Jobs},I,Trees,Branches) ->
     Merged = lists:member(State,[<<"pending_learning">>,<<"pending_deployment">>,<<"completed">>,<<"retired">>]),
     Active = State =/= <<"retired">>,
     Present = maps:get(Path,Trees,undefined) =:= B andalso filelib:is_dir(Path),
-    Expected = case Merged orelse lists:member(State,[<<"accepted">>,<<"queued">>,<<"integrating">>]) of
+    Expected = case Merged orelse erm_work_recheck:origin(I) =:= <<"queued">> orelse lists:member(State,[<<"accepted">>,<<"queued">>,<<"integrating">>]) of
         true -> [Candidate];
         false when State =:= <<"superseded">>; State =:= <<"abandoned">> -> [Base,Candidate];
         false -> [Base]

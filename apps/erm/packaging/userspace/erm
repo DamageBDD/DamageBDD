@@ -24,7 +24,7 @@ main(["work" | Args]) ->
                 MD5 = M:module_info(md5)
             end, [erm_work_auto, erm_work_watch, erm_work_worker, erm_work_service,
                   erm_work_poller, erm_work_control, erm_work_sup, erm_work_semantic, erm_work_codex,
-                  erm_work_resolution,
+                  erm_work_resolution, erm_work_batch, erm_work_merge_memory, erm_work_recheck,
                   erm_codex_port, erm_codex_session, erm_codex_store, erm_codex_sup, ecai_semantic_merge,
                   ecai_merge_forms, ecai_merge_clauses, ecai_merge_structured,
                   erm_work_build_cache, erm_work_pool, erm_work_eunit_guard, ecai_index_job_codec]),

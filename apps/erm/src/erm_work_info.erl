@@ -243,8 +243,9 @@ status_label(_, V, #{<<"state">> := <<"queued">>}) when V =:= doctor; V =:= stat
 status_label(_, V, _) when V =:= doctor; V =:= status -> <<"Checkout needs attention">>;
 status_label(_, _, #{<<"state">> := S, <<"auto_error">> := <<"Verification aborted">>})
   when S =:= <<"review">>; S =:= <<"queued">> -> <<"Verification aborted">>;
-status_label(unmerged, history, #{<<"state">> := <<"review">>,
-                                  <<"auto_error">> := <<"Cannot merge ",_/binary>>}) ->
+status_label(unmerged, history, #{<<"state">> := State,
+                                  <<"auto_error">> := <<"Cannot merge ",_/binary>>})
+  when State =:= <<"review">>; State =:= <<"queued">> ->
     <<"Merge blocked">>;
 status_label(_, export, #{<<"state">> := <<"exported">>}) -> <<"Snapshot missing">>;
 status_label(_, Verb, #{<<"state">> := State} = Item) ->
@@ -417,6 +418,15 @@ action(_, _, <<"verification_queued">>) ->
     {<<"Patch matched. Start the worker if inactive, or abort checks to return to review.">>, watch, <<>>};
 action(_, #{<<"auto_log">> := Log}, <<"auto_verifying">>) ->
     {<<"Verification in progress. Abort checks stops this attempt and keeps the candidate.">>, history, Log};
+action(#{main:=Main},#{<<"merge_check">>:=#{<<"main">>:=Main,<<"status">>:=<<"blocked">>},
+             <<"auto_error">>:=<<"Cannot merge ",_/binary>>=Why}=I,State)
+        when State =:= <<"review">> orelse State =:= <<"queued">> ->
+    {<<Why/binary,". Workbench will recheck when the inputs change. Choose Resolve conflicts to review now.">>,
+     history,maps:get(<<"auto_log">>,I,null)};
+action(#{main:=Main},#{<<"merge_check">>:=#{<<"main">>:=Main,<<"status">>:=<<"deferred">>,
+             <<"reason">>:=Why},<<"auto_error">>:=<<"Cannot merge ",_/binary>>}=I,State)
+        when State =:= <<"review">> orelse State =:= <<"queued">> ->
+    {<<"Automatic merge check on hold. ",Why/binary>>,history,maps:get(<<"auto_log">>,I,null)};
 action(#{main:=Main},#{<<"resolution">>:=#{<<"main">>:=Old}},State)
         when Old =/= Main, (State =:= <<"review">> orelse State =:= <<"verified">> orelse State =:= <<"queued">>) ->
     {<<"Main changed. Reopen Resolve conflicts or discard the saved resolution and run fresh checks.">>,history,<<>>};
@@ -436,6 +446,13 @@ action(Store,#{<<"resolution">>:=#{<<"verified">>:=true},<<"auto_error">>:=null}
             {<<"Review diff and Merged preview unlock Merge into main. EUnit runs again on the same commit.">>,merge,P};
         Block -> Block
     end;
+action(Store,#{<<"auto_error">>:=null,<<"profile">>:=<<"eunit">>,
+               <<"merge_check">>:=#{<<"status">>:=<<"clean">>}},<<"queued">>) ->
+    integration(Store);
+action(_,#{<<"auto_error">>:=Why,<<"merge_check">>:=Check}=I,<<"queued">>)
+        when is_binary(Why), is_map(Check), Why =/= <<"Verification aborted">> ->
+    {<<"Merge held. ",Why/binary,". Check the log or review the conflict.">>,history,
+     maps:get(<<"auto_log">>,I,null)};
 action(_, #{<<"auto_error">> := <<"Verification aborted">>} = I, <<"review">>) ->
     {<<"Checks stopped. Review the candidate, run EUnit or retry automatic checks.">>,
      review, maps:get(<<"auto_log">>,I,<<>>)};

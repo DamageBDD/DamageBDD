@@ -6,7 +6,7 @@
 -import(erm_work_os,[require/2]).
 
 -if(defined(TEST) orelse defined(ERM_WORKBENCH_UI_ISOLATED)).
--export([once/2,one/4,one_id/5,verify_candidate/4]).
+-export([once/2,one/4,one_id/5,verify_candidate/4,recheck/3]).
 -endif.
 
 with(Repo, Fun) ->
@@ -46,10 +46,13 @@ queue(#{items:=Items}) ->
 %% Reconcile only unaccepted candidates with evidence pinned to an older
 %% main. The ledger transaction is the deduplication gate; merge preparation
 %% and tests happen later under the existing per-item verifier lease.
-retry_eligible(S=#{items:=Items,main:=Main}) ->
+retry_eligible(S) -> retry_eligible(S,manual).
+
+retry_eligible(S=#{items:=Items,main:=Main},Mode) ->
     {Next,Queued,Skipped} = lists:foldl(fun(I,{Acc,Q,K}) ->
         erm_work_os:checkpoint(),
-        case stale_evidence(I,Main) of
+        case stale_evidence(I,Main) andalso
+             (Mode =/= service orelse not erm_work_recheck:blocked(I)) of
             false -> {Acc,Q,K};
             true ->
                 Id=maps:get(<<"id">>,I),
@@ -99,6 +102,11 @@ ensure_retryable(#{repo:=Repo,main:=Main},
         #{<<"candidate">>:=Candidate,<<"base">>:=Base,<<"branch">>:=Branch,<<"path">>:=Path}=I) ->
     Old=retry_baseline(I),
     Pinned=maps:get(<<"preview_main">>,I),
+    require(case maps:get(<<"resolution">>,I,null) of
+                null -> true;
+                #{<<"automatic">>:=true} -> true;
+                _ -> false
+            end, "Saved manual resolution. Review the pinned result first."),
     require(not is_map(maps:get(<<"codex_handoff">>,I,null)),
             "An explicit Codex follow-up is bound. Retry individually if ready."),
     require(Old =/= <<>> andalso erm_work_git:oid(Repo,Old) =:= Old andalso
@@ -198,20 +206,48 @@ idle_stamp([],false,S) ->
     end;
 idle_stamp(_,_,_) -> undefined.
 
+%% Scan one item between worker polls. The worker never holds the ledger
+%% while constructing a conflict plan, and observers never schedule work.
+recheck(Repo,{_,<<"eunit">>,Owner},service) ->
+    Pending = with(Repo, fun(#{home:=Home}=S) ->
+        case may_claim(Home,Owner) of
+            true -> {maps:with([repo,home,main],S),erm_work_recheck:pending(S)};
+            false -> none
+        end
+    end),
+    case Pending of
+        {Context,[_|Rest]=Items} ->
+            {Item,Key,Result}=erm_work_recheck:probe(Context,Items),
+            %% A confirmed merge batch owns this gate between commits.
+            %% It must never lose an approval to the background checker.
+            _ = erm_work_os:try_lock(lock(Context),fun() ->
+                with(Repo,fun(#{home:=Home}=S) ->
+                    case may_claim(Home,Owner) of
+                        true -> erm_work_recheck:publish(S,Item,Key,Result);
+                        false -> ok
+                    end
+                end)
+            end),
+            Rest =/= [];
+        _ -> false
+    end;
+recheck(_,_,_) -> false.
+
 dispatch(Repo,Service,Dir,Last,Stable,Seen,Mode) ->
     Replies = poll_replies(Repo,Dir,Stable),
     Prior = case Service of
         undefined -> [];
         {Supervisor,_,_} -> erm_work_service:active_jobs(Supervisor)
     end,
-    Running = Prior =/= [],
+    More = recheck(Repo,Service,Mode),
+    Running = Prior =/= [] orelse More,
     {Q,Head,Mark,Results,Idle,Failed} = with(Repo,fun(S) ->
         %% Also reconcile on service startup and after a job completes
         %% on an older baseline. Observer and drain modes never requeue.
         ChangedBaseline = maps:get(head,Last,undefined) =/= maps:get(main,S)
             orelse maps:get(mark,Last,undefined) =/= length(maps:get(events,S)),
         Current = case Mode =:= service andalso ChangedBaseline of
-            true -> element(1,retry_eligible(S));
+            true -> element(1,retry_eligible(S,service));
             false -> S
         end,
         Events = maps:get(events,Current),
@@ -286,6 +322,8 @@ watch_message(_,Results,_) ->
     end,
     #{<<"id">>:=Id,<<"state">>:=State} = Focus,
     Outcome = case State of
+        <<"queued">> when is_binary(map_get(<<"auto_error">>,Focus)) -> <<"Merge held. Check history">>;
+        <<"queued">> -> <<"Verified. Ready to merge">>;
         <<"verified">> -> <<"Verification passed">>;
         <<"checked">> -> <<"Structural check passed">>;
         <<"review">> when map_get(<<"auto_error">>,Focus) =:= <<"Verification aborted">> ->
@@ -398,7 +436,8 @@ abort(#{home:=Home}=S,#{<<"id">>:=Id}=Selected) ->
     %% A claim reserves the path before the verifier actually opens it.
     Path = maps:get(<<"auto_log">>,I,null),
     Log = case is_binary(Path) andalso filelib:is_regular(Path) of true -> Path; false -> null end,
-    Fields = #{<<"state">>=><<"review">>,<<"auto_error">>=><<"Verification aborted">>,
+    Fields = #{<<"state">>=>erm_work_recheck:origin(I),<<"recheck_from">>=>null,
+        <<"auto_error">>=><<"Verification aborted">>,
         <<"auto_job">>=>null,<<"profile">>=>null,<<"candidate">>=>maps:get(<<"candidate">>,I),
         <<"patch">>=>maps:get(<<"patch">>,I),<<"preview">>=>null,<<"preview_main">>=>null,
         <<"preview_log">>=>null,<<"retry_main">>=>null,<<"auto_log">>=>Log},
@@ -429,11 +468,16 @@ requeue(#{home:=Home}=S,I) ->
     erm_work_store:change(S,I,<<"verification_interrupted">>,
         #{<<"state">>=><<"verification_queued">>,<<"auto_job">>=>null,<<"profile">>=>null}).
 
-claim(S=#{home:=Home,main:=Main},Profile,Id) ->
+claim(S=#{home:=Home,main:=Main},Default,Id) ->
     case lists:keyfind(Id,1,[{maps:get(<<"id">>,E),E} || E<-queue(S)]) of
         false -> idle;
         {Id,#{<<"state">>:=State}} ->
             I=erm_work_store:resolve(S,Id),
+            %% Preserve the EUnit requirement across worker restarts.
+            Profile = case maps:get(<<"recheck_from">>,I,null) of
+                null -> Default;
+                _ -> <<"eunit">>
+            end,
             case State of
                 <<"auto_verifying">> ->
                     %% Only this item's lease is held. Other live attempts
@@ -474,7 +518,7 @@ run(Repo,#{<<"eunit_scope">>:=Scope}=Job,Main) ->
 verify_candidate(Repo,#{<<"base">>:=Base,<<"candidate">>:=Candidate,<<"auto_log">>:=Log,
            <<"auto_profile">>:=Profile,<<"verification_strategy">>:=Strategy,
            <<"path">>:=Path,<<"branch">>:=Branch}=Job, Main, Run) ->
-    erm_work_git:clean(Repo,Path,Branch,Base),
+    erm_work_git:clean(Repo,Path,Branch,erm_work_recheck:expected(Job)),
     case maps:get(<<"retry_main">>,Job,null) of
         Target when is_binary(Target) ->
             require(forward(Repo,Target,Main),"Main was rewritten after retry was queued. Review manually.");
@@ -534,7 +578,7 @@ publish(S,I,Main,Result) ->
 
 publish(S=#{main:=Now,repo:=Repo},I,Main,Result,Resolution) ->
     #{<<"id">>:=Id,<<"candidate">>:=C,<<"auto_profile">>:=Profile,
-      <<"auto_log">>:=Log,<<"branch">>:=Branch,<<"base">>:=Base,<<"path">>:=Path}=I,
+      <<"auto_log">>:=Log,<<"branch">>:=Branch,<<"path">>:=Path}=I,
     Outcome = case {Result,Now =:= Main} of
         {{passed,_,_},false} ->
             case forward(Repo,Main,Now) of
@@ -542,7 +586,7 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result,Resolution) ->
                 false -> {failed,<<"Main was rewritten during verification. Review manually.">>}
             end;
         {{passed,_,_},true} ->
-            try erm_work_git:clean(Repo,Path,Branch,Base), Result
+            try erm_work_git:clean(Repo,Path,Branch,erm_work_recheck:expected(I)), Result
             catch throw:{work_error,W} -> {failed,W} end;
         _ -> Result
     end,
@@ -562,7 +606,20 @@ publish(S=#{main:=Now,repo:=Repo},I,Main,Result,Resolution) ->
     %% Persist the identity and log pointers with the final event. Retry and
     %% revision actions can reset these on the work item before the next poll.
     Complete = maps:merge(#{<<"preview">>=>null,<<"preview_log">>=>null,<<"retry_main">>=>null},Fields),
-    Evidence = Complete#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,I),
+    %% The lease is finished. Restore accepted branches to queued on both
+    %% pass and failure. A stale lease keeps its origin for the next claim.
+    Returned = case {maps:get(<<"state">>,Complete),erm_work_recheck:origin(I)} of
+        {<<"verification_queued">>,_} -> Complete;
+        {_,<<"queued">>} -> Complete#{<<"state">>=><<"queued">>,<<"recheck_from">>=>null};
+        _ -> Complete#{<<"recheck_from">>=>null}
+    end,
+    Recorded = case Returned of
+        #{<<"auto_error">>:=<<"Cannot merge ",_/binary>>} when Main =:= Now, Profile =:= <<"eunit">> ->
+            Returned#{<<"merge_check">>=>#{<<"key">>=>erm_work_recheck:stamp(S,I),
+                         <<"main">>=>Main,<<"status">>=><<"blocked">>}};
+        _ -> Returned
+    end,
+    Evidence = Recorded#{<<"auto_job">>=>null,<<"candidate">>=>C,<<"patch">>=>maps:get(<<"patch">>,I),
         <<"auto_log">>=>Log,<<"auto_profile">>=>Profile,<<"preview_main">>=>Main,
         <<"eunit_scope">>=>maps:get(<<"eunit_scope">>,I,null),
         <<"verification_strategy">>=>maps:get(<<"verification_strategy">>,I,null),

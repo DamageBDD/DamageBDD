@@ -25,9 +25,10 @@ conflict_checks() ->
 
 conflict_suite(Pid, Repo, Widgets) ->
     with_verifier(fun() ->
-        queued_preview(Repo),
+        Unapproved = queued_preview(Repo),
         clean_previews(Pid, Repo, Widgets),
-        resolve_conflicts(Pid, Repo, Widgets)
+        resolve_conflicts(Pid, Repo, Widgets),
+        merge_ready(Pid, Repo, Widgets, Unapproved)
     end).
 
 with_window(Fun) ->
@@ -1195,7 +1196,75 @@ queued_preview(Repo) ->
     ?assertEqual(Change(Updated), erm_work_git:raw(Repo, ["cat-file","blob",<<Preview/binary,":",Path/binary>>])),
     ?assertMatch(#{<<"resolution">> := #{<<"automatic">> := true, <<"verified">> := true,
                                       <<"commit">> := Preview}}, Run(["hint", Id])),
-    ?assertEqual(Main, Git(["rev-parse", "HEAD"])).
+    ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
+    Id.
+
+%% A single confirmation covers the ready queue, including approved items
+%% outside the current search. A verified but unapproved item stays put.
+merge_ready(WB, Repo, Widgets, Unapproved) ->
+    Run = fun(Args) -> {ok, Result} = erm_work:request(["--repo", Repo | Args]), Result end,
+    Head = fun() -> erm_work_git:oid(Repo, <<"refs/heads/main">>) end,
+    Before = Head(),
+    Make = fun(Name) ->
+        Path = <<"apps/erm/",Name/binary,".txt">>,
+        #{<<"id">> := Id, <<"base">> := Before} = Run(["session", Name, "--scope", "apps/erm"]),
+        Patch = filename:join(os:getenv("HOME"), <<Name/binary,".patch">>),
+        ok = file:write_file(Patch, ["diff --git a/",Path," b/",Path,
+            "\nnew file mode 100644\n--- /dev/null\n+++ b/",Path,"\n@@ -0,0 +1 @@\n+",Name,"\n"]),
+        Run(["import", Patch, "--to", Id]),
+        #{<<"candidate">> := Candidate} = Run(["prepare", Id]),
+        #{<<"state">> := <<"verified">>} = Run(["verify", Id, "--profile", "eunit"]),
+        #{<<"state">> := <<"accepted">>} = Run(["accept", Id]),
+        #{<<"state">> := <<"queued">>} = Run(["queue", Id]),
+        {Id, Candidate, Path, Name}
+    end,
+    [{First,_,_,_},{Second,_,_,_}] = Items = [Make(<<"batchalpha">>), Make(<<"batchbeta">>)],
+    {ok, #{<<"main">> := Before, <<"pin">> := Pin, <<"items">> := Ready}} = erm_work:batch_plan(Repo),
+    ?assertEqual([First,Second], [Id || #{<<"id">> := Id} <- Ready]),
+    W = widget_lookup(WB, Widgets),
+    Read = reader(W),
+    Click = fun(K) ->
+        ?assertEqual({K,true,true}, {K,Read(K,show),Read(K,enable)}),
+        press(WB, W, K)
+    end,
+    ok = gtkgs:config(W(wb_query), {text, <<"batchalpha">>}),
+    Click(wb_find),
+    wait(fun() -> case sys:get_state(WB) of
+        #{job := idle, rows := [#{<<"id">> := First}]} -> true;
+        _ -> false
+    end end),
+    Ask = fun() ->
+        Click(wb_merge_ready),
+        wait(fun() -> Read(wb_confirm,show) andalso maps:get(job,sys:get_state(WB)) =:= idle end),
+        ?assertMatch(#{confirm := {merge_ready, Repo, Pin}}, sys:get_state(WB)),
+        Read(wb_confirm,data)
+    end,
+    Old = Ask(),
+    Click(wb_cancel),
+    wait(fun() -> not Read(wb_confirm,show) end),
+    ?assertEqual(Before, Head()),
+    ?assertNotEqual(Old, Ask()),
+    WB ! {gtkgs, wb_confirm, click, Old, []},
+    ?assertMatch(#{job := idle, confirm := {merge_ready, Repo, Pin}}, sys:get_state(WB)),
+    Click(wb_confirm),
+    wait(fun() -> case sys:get_state(WB) of
+        #{job := idle, confirm := none} -> true;
+        _ -> false
+    end end, 1200),
+    Last = lists:foldl(fun({Id, Candidate, Path, Name}, Parent) ->
+        #{<<"state">> := <<"pending_learning">>, <<"integration">> := Landed} = Run(["hint", Id]),
+        ?assertEqual(<<Parent/binary," ",Candidate/binary>>,
+                     erm_work_git:git(Repo, ["show","-s","--format=%P",Landed])),
+        ?assertEqual({ok, <<Name/binary,"\n">>}, file:read_file(filename:join(Repo,Path))),
+        #{<<"events">> := Events} = Run(["history", Id]),
+        ?assertEqual([{ok, Candidate}, {ok, Landed}],
+            [file:read_file(maps:get(<<"log">>, json:decode(D))) ||
+                #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events]),
+        Landed
+    end, Before, Items),
+    ?assertEqual(Last, Head()),
+    ?assertMatch(#{<<"state">> := <<"verified">>}, Run(["hint", Unapproved])),
+    ?assertMatch({ok, #{<<"items">> := []}}, erm_work:batch_plan(Repo)).
 
 %% Check both a disjoint change and a clean three-way text proposal.
 %% One click must test the combined commit without changing either branch.

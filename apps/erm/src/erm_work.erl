@@ -1,6 +1,7 @@
 %% Native Workbench entry point shared by the release CLI and GTK worker.
 -module(erm_work).
 -export([main/0, main/1, request/1, perform/3, perform_scope/3, resolve_conflicts/4]).
+-export([batch_plan/1, merge_ready/2]).
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
 
@@ -27,6 +28,7 @@ main(Args) ->
 
 failed(<<"doctor">>,R) -> maps:get(<<"findings">>,R,[]) =/= [];
 failed(<<"scan">>,R) -> held(R);
+failed(<<"merge-ready">>,#{<<"merged">>:=_,<<"skipped">>:=Skipped}) -> Skipped =/= [];
 failed(<<"verify">>,#{<<"scoped_verification">>:=Run}) ->
     maps:get(<<"result">>,Run) =/= <<"passed">>;
 failed(_,_) -> false.
@@ -74,6 +76,15 @@ resolve_conflicts(Repo, Row=#{<<"id">>:=Id}, Pin, Edits) ->
         {ok,dispatch(<<"resolve_conflicts">>,Id,#{<<"--repo">>=>Repo,
             selection=>{<<"conflicts">>,Row}, resolution=>{Pin,Edits}})}
     end).
+
+%% The immutable confirmation is shared by the CLI and GTK. A bare
+%% merge-ready only reports the plan, even if there is a single candidate.
+batch_plan(Repo) ->
+    request(["--repo",Repo,"merge-ready"]).
+
+merge_ready(Repo,Pin) when is_binary(Pin), byte_size(Pin) =:= 64 ->
+    request(["--repo",Repo,"merge-ready","--confirm",Pin]);
+merge_ready(_,_) -> {error,<<"Invalid merge confirmation.">>}.
 
 perform_scope(Repo,Row=#{<<"id">>:=Id},Scope) ->
     attempt(fun() ->
@@ -127,6 +138,7 @@ help() ->
       "    --module runs scoped EUnit only. It leaves acceptance and integration unchanged.\n"
       "  accept [ITEM] | queue [ITEM]\n"
       "  merge [ITEM] [--profile compile|eunit] | recover [ITEM] | retire [ITEM]\n"
+      "  merge-ready [--confirm PIN]   Plan queued approvals or run the pinned plan with EUnit\n"
       "  release COMMIT    Clean full regression of pinned main, then local verified tag\n"
       "  release-status    Show current main's release receipt\n"
       "  learning | learned [ITEM] [--receipt REF] | deployed [ITEM] --receipt REF\n"
@@ -176,6 +188,7 @@ spec(Cmd) ->
         <<"abort">> -> {required,[],[]};
         <<"verify">> -> {optional,["--profile","--module","--full"],[]};
         <<"merge">> -> {optional,["--profile"],[]};
+        <<"merge-ready">> -> {none,["--confirm"],[]};
         <<"release">> -> {required,[],[]};
         <<"release-status">> -> {none,[],[]};
         _ ->
@@ -318,6 +331,14 @@ dispatch(Cmd,Arg,Opts) ->
                         false -> ok
                     end,
                     erm_work_build_cache:warm(Repo,maps:get(<<"--profile">>,Opts,<<"eunit">>))
+            end;
+        <<"merge-ready">> ->
+            _ = erm_work_trust:observe(Root),
+            case maps:find(<<"--confirm">>,Opts) of
+                error -> WithStore(fun erm_work_batch:plan/1);
+                {ok,Pin} -> erm_work_auto:with_verifier(WithStore,fun() ->
+                    erm_work_batch:run(WithStore,Pin)
+                end)
             end;
         <<"release">> -> erm_work_release:run(WithStore,Arg);
         <<"release-status">> -> WithStore(fun erm_work_release:status/1);

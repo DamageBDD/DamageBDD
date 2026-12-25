@@ -50,6 +50,9 @@ automation_test_() ->
         {"candidate-first still stops before preview on original failure",fun candidate_first_failure/1},
         {"bulk baseline retry is selective, durable and merge-first",fun baseline_retry/1},
         {"service startup reconciles stale failures automatically",fun baseline_service/1},
+        {"blocked sweep checks all items once and restores queued approvals",fun blocked_sweep/1},
+        {"blocked sweep holds real overlaps until main changes",fun blocked_changes/1},
+        {"blocked sweep respects chat, manual work and batch locks",fun blocked_locks/1},
         {"baseline retry detects conflicts before running any tests",fun baseline_conflict/1},
         {"main rewind does not auto-retry",fun baseline_rewind/1},
         {"failed in-flight older baseline is retryable",fun baseline_inflight/1},
@@ -1181,6 +1184,85 @@ baseline_conflict(Repo) ->
     ?assertEqual(0,erase(baseline_calls)),
     ?assertMatch(#{<<"requeued">>:=[]},run(Repo,["retry-eligible"])),
     untouched(A), {advanced,Main}.
+
+%% Seed persisted failures from before clean previews were supported.
+mark_blocked(Repo,A,Extra) ->
+    erm_work_store:with(Repo,true,fun(S) ->
+        I = erm_work_store:resolve(S,id(A)),
+        element(2,erm_work_store:change(S,I,<<"merge_diagnostic">>,maps:merge(#{
+            <<"preview_main">>=>maps:get(main,S),<<"auto_job">>=>null,
+            <<"preview">>=>null,<<"auto_error">>=><<"Cannot merge concurrent non-Erlang changes to apps/erm/example">>
+        },Extra)))
+    end).
+
+sweep(Repo) -> erm_work_auto:recheck(Repo,{undefined,<<"eunit">>,fixture},service).
+
+blocked_sweep(Repo) ->
+    A=enqueue(Repo,<<"first blocked">>),
+    B=enqueue(Repo,<<"already approved">>),
+    abort(Repo,A),
+    targets(Repo,B,<<"eunit">>,fun(_,_,_,_)->true end),
+    run(Repo,["accept",id(B)]), run(Repo,["queue",id(B)]),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"new upstream\n">>),
+    mark_blocked(Repo,A,#{}), mark_blocked(Repo,B,#{}),
+    {ok,#{<<"blocked">>:=Blocked}}=erm_work:batch_plan(Repo),
+    ?assertEqual(lists:sort([id(A),id(B)]),lists:sort([id(R)||R<-Blocked])),
+    _=erm_work_auto:observe(Repo,#{}),
+    false=erm_work_auto:recheck(Repo,{undefined,<<"eunit">>,fixture},drain),
+    false=erm_work_auto:recheck(Repo,{undefined,<<"check">>,fixture},service),
+    ?assertEqual(<<"review">>,state(Repo,A)),
+    true=sweep(Repo),false=sweep(Repo),false=sweep(Repo),
+    ?assertMatch(#{<<"findings">>:=[]},run(Repo,["doctor"])),
+    Verify=fun(R,C,<<"eunit">>,Log)->
+        ?assertEqual(Main,oid(R,<<C/binary,"^1">>)),ok=file:write_file(Log,C),true end,
+    ?assertMatch(#{<<"state">>:=<<"verified">>,<<"verification_strategy">>:=<<"merge_first">>},
+                 targets(Repo,A,<<"eunit">>,Verify)),
+    %% Restart with a check profile must not weaken the recheck.
+    ?assertMatch(#{<<"state">>:=<<"queued">>,<<"profile">>:=<<"eunit">>},
+                 targets(Repo,B,<<"check">>,Verify)),
+    {ok,#{<<"blocked">>:=[],<<"items">>:=[Ready]}}=erm_work:batch_plan(Repo),
+    ?assertEqual(id(B),id(Ready)),
+    ?assertEqual(maps:get(<<"candidate">>,B),oid(maps:get(<<"path">>,B),<<"HEAD">>)),
+    untouched(A),{advanced,Main}.
+
+blocked_changes(Repo) ->
+    A=enqueue(Repo,<<"overlapcheck">>), abort(Repo,A),
+    _=advance_main(Repo,?EXAMPLE,<<"competing edit\n">>),
+    mark_blocked(Repo,A,#{}),
+    {#{<<"verification">>:=[]},_}=tick(Repo,#{},<<"eunit">>),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"merge_check">>:=#{<<"pending">>:=[?EXAMPLE]}},item(Repo,A)),
+    Before=history(Repo,A),
+    _=tick(Repo,#{},<<"eunit">>),
+    ?assertEqual(Before,history(Repo,A)),
+    Main=advance_main(Repo,?EXAMPLE,<<"before\n">>),
+    false=sweep(Repo),
+    ?assertEqual(<<"verification_queued">>,state(Repo,A)),
+    ?assertMatch(#{<<"state">>:=<<"review">>,<<"preview">>:=P} when is_binary(P),
+                 targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->false end)),
+    Failed=history(Repo,A),
+    false=sweep(Repo),
+    ?assertEqual(Failed,history(Repo,A)),
+    untouched(A),{advanced,Main}.
+
+blocked_locks(Repo) ->
+    A=enqueue(Repo,<<"guard sweep">>),abort(Repo,A),
+    Main=advance_main(Repo,<<"apps/damage/example">>,<<"upstream\n">>),
+    mark_blocked(Repo,A,#{<<"resolution">>=>#{<<"verified">>=>false}}),
+    false=sweep(Repo),?assertEqual(<<"review">>,state(Repo,A)),
+    mark_blocked(Repo,A,#{<<"resolution">>=>null,<<"codex_handoff">>=>#{}}),
+    false=sweep(Repo),?assertEqual(<<"review">>,state(Repo,A)),
+    mark_blocked(Repo,A,#{<<"codex_handoff">>=>null}),
+    Gate=filename:join(erm_work_worker:home(Repo),<<"verify-queue.lock">>),
+    erm_work_os:lock(Gate,fun()->false=sweep(Repo) end),
+    ?assertEqual(<<"review">>,state(Repo,A)),
+    %% A replacement committed after probing invalidates this result.
+    S=erm_work_store:with(Repo,true,fun(X)->X end),
+    {I,Key,Result}=erm_work_recheck:probe(S,erm_work_recheck:pending(S)),
+    mark_blocked(Repo,A,#{<<"auto_error">>=><<"Verification aborted">>}),
+    erm_work_store:with(Repo,true,fun(Now) ->
+        ?assertEqual(Now,erm_work_recheck:publish(Now,I,Key,Result))
+    end),
+    untouched(A),{advanced,Main}.
 
 baseline_rewind(Repo) ->
     A=enqueue(Repo,<<"rewind">>),
