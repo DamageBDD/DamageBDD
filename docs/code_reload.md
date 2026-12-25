@@ -4,6 +4,20 @@
 Configuration is a tuple proplist in the existing `damage` application entry.
 There is no HTTP/BDD API for enabling it or choosing paths.
 
+## Updated patch baseline
+
+This is a complete replacement for the earlier `damagebdd-fs-reload.patch`,
+rebased onto the latest supplied `rebar.config` and `damage_app.erl`.
+Apply it to those files before applying the earlier patch, not on top of the
+previous complete patch. The new reloader modules, shell hook, configuration
+fragment and EUnit tests are unchanged from the earlier source bundle.
+
+The updated `rebar.config` keeps the dependency cleanup, explicit test-profile
+`meck` dependency, OQS post-compile and clean hooks, CUDA profile, native port
+configuration and existing release overlays. Only the Sync dependency/comments,
+shell wiring, optional release applications and reloader documentation/config
+packaging are changed. The startup module changes only the Sync phase.
+
 ## Apply and resolve dependencies
 
 From the repository root, apply the supplied patch and then run:
