@@ -3,11 +3,11 @@
 -module(erm_panel_x11).
 -behaviour(gen_server).
 
--export([start_link/0, subscribe/0, screen/0, pointer/0, buttons/0, find_window/1, find_window/2,
+-export([start_link/0, subscribe/0, screen/0, pointer/0, pointer/1, buttons/0, find_window/1, find_window/2,
          dock/3, overlay/2, move_resize/2, focus/1, unfocus/1, tray/3, tray/4, detach/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -ifdef(TEST).
--export([strut/3]).
+-export([strut/3, pointer_sample/3]).
 -endif.
 
 -import(erm_panel_x11_wire, [send/4, ask/4]).
@@ -15,6 +15,7 @@
 -define(SUBSTRUCTURE, ((1 bsl 19) bor (1 bsl 20))).
 -define(PROPERTY, (1 bsl 22)).
 -define(CARDINAL, 6).
+-define(WINDOW, 33).
 -define(ATOM, 4).
 -define(MAX_ICONS, 128).
 -define(BACKGROUND, 16#ff101823).
@@ -27,7 +28,10 @@
 start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
 subscribe() -> call(subscribe).
 screen() -> call(screen).
-pointer() -> call(pointer).
+pointer() ->
+    {X,Y,Mask,_} = pointer(none),
+    {X,Y,Mask}.
+pointer(OldMask) -> call({pointer,OldMask}).
 buttons() -> call(buttons).
 find_window(Instance) -> call({find,iolist_to_binary(Instance)}).
 dock(Xid,Rect,Edge) when Edge =:= top; Edge =:= bottom -> call({place,Xid,Rect,Edge}).
@@ -70,6 +74,7 @@ atoms(C, Screen) ->
              {icon_size, <<"_NET_SYSTEM_TRAY_ICON_SIZE">>},
              {visual, <<"_NET_SYSTEM_TRAY_VISUAL">>}, {colors, <<"_NET_SYSTEM_TRAY_COLORS">>},
              {xembed, <<"_XEMBED">>}, {info, <<"_XEMBED_INFO">>},
+             {keyboard, <<"_ERM_VIRTUAL_KEYBOARD">>},
              {type, <<"_NET_WM_WINDOW_TYPE">>}, {dock, <<"_NET_WM_WINDOW_TYPE_DOCK">>},
              {motif, <<"_MOTIF_WM_HINTS">>}, {desktop, <<"_NET_WM_DESKTOP">>},
              {state, <<"_NET_WM_STATE">>}, {sticky, <<"_NET_WM_STATE_STICKY">>},
@@ -86,10 +91,13 @@ handle_call(subscribe,{Pid,_},S=#state{subscribers=Subs}) ->
     end;
 handle_call(screen,_,S) -> {reply,screen_size(S),S};
 handle_call(buttons,_,S) -> {reply,S#state.xi =/= undefined,S};
-handle_call(pointer,_,S=#state{c=C,root=Root}) ->
-    <<_:128,X:16/signed-native,Y:16/signed-native,_:32,Mask:16/native,_/binary>> =
-        ask(C,query_pointer,0,<<Root:32/native>>),
-    {reply,{X,Y,Mask},S};
+handle_call({pointer,OldMask},_,S=#state{c=C,root=Root,atoms=A,windows=Windows}) ->
+    Packet = ask(C,query_pointer,0,<<Root:32/native>>),
+    Lookup = fun
+        (Id) when is_map_key(Id,Windows) -> none;
+        (Id) -> property(C,Id,maps:get(keyboard,A),?WINDOW,1)
+    end,
+    {reply,pointer_sample(Packet,OldMask,Lookup),S};
 handle_call({find,Instance},_,S=#state{c=C}) ->
     {reply,find_window(C,Instance),S};
 handle_call({place,Id,Rect,Mode},_,S=#state{c=C,windows=Windows}) ->
@@ -171,6 +179,23 @@ terminate(_,S=#state{c=C}) ->
     end.
 
 barrier(C) -> _ = ask(C,get_input_focus,0,<<>>), ok.
+
+%% QueryPointer identifies the actual root child even if an overlay moved
+%% to make room for the keyboard. Only a new button press with an open
+%% popup needs a property lookup. Use none when there is no popup.
+pointer_sample(<<_:96,Child:32/native,X:16/signed-native,Y:16/signed-native,
+                 _:32,Mask:16/native,_/binary>>, OldMask, Lookup) ->
+    Target = case Child =/= 0 andalso OldMask =/= none andalso
+                  (Mask band (bnot OldMask) band 16#700) =/= 0 of
+        true ->
+            case Lookup(Child) of
+                <<1,32,_:48,?WINDOW:32/native,0:32,1:32/native,_:96,Owner:32/native>>
+                  when Owner =/= 0, Owner =/= Child -> {keyboard,Owner};
+                _ -> Child
+            end;
+        false -> Child
+    end,
+    {X,Y,Mask,Target}.
 
 get_focus(C) ->
     <<1,Revert,_:48,Id:32/native,_/binary>> = ask(C,get_input_focus,0,<<>>),

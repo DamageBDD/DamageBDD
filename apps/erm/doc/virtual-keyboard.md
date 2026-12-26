@@ -28,18 +28,36 @@ Set this in the greeter's launch environment. The button works in all modes.
 
 ## Signed-in applications
 
-The [PinePhone login package](../packaging/desktop/pinephone/README.md) enables
-the native GTK4 keyboard for the signed-in session. On other systems set
-`ERM_VIRTUAL_KEYBOARD=1` before starting ERM to opt in. Set it to `0` to
-suppress automatic activation by the PinePhone layout.
-For the GTKGS port the ERM application setting `{virtual_keyboard, true}` or
-`{virtual_keyboard, false}` overrides that environment default. A per-port
-environment override has highest priority. The default is `auto`.
+On Linux, focusing an editable GTKGS entry or text editor opens the keyboard
+when a physical typing keyboard is missing. This works on desktop, tablet
+and phone layouts. Disconnecting a keyboard while editing triggers the same
+check within a few seconds. A touchscreen or pen tap can open the keyboard
+even with a physical keyboard attached. Read-only and disabled fields are
+ignored.
 
-Tap a GTKGS entry or editor. The keys stay in the same window as the field.
+The application and window pickers start with search focused. In ERM Home,
+tap search to begin. Click the panel clock to pin the world clock and focus
+its filter. Keyboard taps keep that popup open.
+
+On X11 the keyboard spans the active window's monitor, even for a narrow
+popup. It normally docks at the bottom. For windows near the bottom it can
+use the top to leave more content visible. The active window reserves the
+overlap, scrolls to the current field or caret and restores the space when
+the keyboard closes. The keyboard follows the window between monitors.
+On short screens it drops the completion row to leave room for the keys.
+Other GTK backends use the embedded keyboard.
+
+Set `ERM_VIRTUAL_KEYBOARD=1` before starting ERM to always show the keyboard on
+focus, including with a physical keyboard. Set it to `0` to disable the GTKGS
+keyboard. Leave it unset for automatic detection. The
+[PinePhone session](../packaging/desktop/pinephone/README.md) enables it
+explicitly. The ERM application setting `{virtual_keyboard, true}` or
+`{virtual_keyboard, false}` overrides the inherited environment, and an
+explicit per-port value takes precedence over both.
+
 Tap **123** for a number pad, **#+=** for punctuation and cursor arrows,
-**ABC** to return, and **Shift** for one uppercase letter. The down arrow hides
-the keyboard. Tap the field again to reopen it. Return activates an entry or
+**ABC** to return, and **Shift** for one uppercase letter. Tap **⌄** to hide the keyboard.
+Tap the field again to reopen it. Return activates an entry or
 inserts a line break. Chat composers with `submit_on_enter` have separate
 **Send** and line-break keys.
 
@@ -64,7 +82,8 @@ The existing `{secret, true}` and `{input_purpose, digits}` options also work.
 Use `password` or `pin` at creation on a single-line entry. Switching the
 keyboard layout later leaves the entry masked. Numeric mode is a layout
 hint. Validate input in the application. Use `erm_virtual_keyboard:enabled/0`
-to check the live renderer capability. A field's existing sensitivity,
+to check whether the renderer supports the keyboard. Visibility depends on
+focus and the input device. A field's existing sensitivity,
 editability, selection and hardware keyboard handling still apply.
 
 ## Checks
@@ -73,7 +92,13 @@ Run `bash apps/erm/test/virtual_keyboard/run.sh` with GTK4 development headers,
 Erlang/OTP 28 or 29 and a graphical session or Xvfb. Geometry and keyboard
 detection tests run without GTK. With Xvfb the native checks cover portrait
 and landscape phones, a scaled phone, a tablet and a desktop. They use a
-synthetic input directory and disposable challenge responses. They exercise manual opening, focus changes and
-detaching a keyboard while the password field stays focused. They do
-not authenticate a real account. See the package guide for seat, boot,
-recovery and on-device checks.
+synthetic input directory and disposable challenge responses. The tests
+exercise focus, manual dismissal, disconnecting a hardware keyboard and
+opening a monitor-wide keyboard from a small window. They do not sign in to
+an account.
+
+After building the desktop, run the picker smoke test with
+`ERM_MENU_TEST_X11=1 python3 apps/erm/test/herbst_isolated/test_menu_x11.py`.
+It opens both pickers and clicks virtual keys to filter and select a window.
+Set `ERM_VIRTUAL_KEYBOARD=1` in the existing private GTK panel test session
+to also check the world clock's keyboard width and X11 focus.

@@ -46,7 +46,7 @@ window.erm_menu {
 }
 .erm_menu entry.em_input selection { background: {{accent}}; color: {{on_accent}}; }
 .erm_menu .em_input placeholder { color: {{muted}}; }
-.erm_menu .em_results { margin: 12px 0; }
+.erm_menu scrolledwindow.em_results { margin: 12px 0; }
 .erm_menu .ew_divider { min-height: 1px; margin: 5px 2px; background: {{border}}; }
 .erm_menu .em_row {
   min-height: 43px;
@@ -93,7 +93,7 @@ window.erm_menu {
 .erm_menu.em_phone .em_search { padding: 0 8px 0 0; }
 .erm_menu.em_phone .em_glass { min-width: 72px; min-height: 72px; margin: 0; }
 .erm_menu.em_phone entry.em_input { min-height: 72px; font-size: 22px; }
-.erm_menu.em_phone .em_results { margin: 8px 0; }
+.erm_menu.em_phone scrolledwindow.em_results { margin: 8px 0; }
 .erm_menu.em_phone .em_row { margin: 3px 0; min-height: 90px; border-radius: 14px; }
 .erm_menu.em_phone .em_target {
   min-height: 90px; padding: 0 12px; font-size: 22px; font-weight: 500;
@@ -111,3 +111,30 @@ window.erm_menu {
   min-height: 52px;
 }
 .erm_menu.em_short .em_title { font-size: 18px; }
+
+/* Recover vertical space for the independently scrolling matches whenever
+   the display keyboard is docked. Keep search and navigation accessible. */
+.erm_menu.erm-keyboard-open .em_sheet { padding-top: 4px; padding-bottom: 4px; }
+.erm_menu.erm-keyboard-open .em_top { margin-bottom: 4px; }
+.erm_menu.erm-keyboard-open scrolledwindow.em_results { margin: 4px 0; }
+.erm_menu.erm-keyboard-open .em_footer { padding-top: 4px; }
+.erm_menu.erm-keyboard-open.em_phone .em_glass,
+.erm_menu.erm-keyboard-open.em_phone entry.em_input,
+.erm_menu.erm-keyboard-open.em_phone .em_close,
+.erm_menu.erm-keyboard-open.em_phone .em_nav,
+.erm_menu.erm-keyboard-open.em_phone .em_accept { min-height: 48px; }
+
+/* A rotated phone can leave just 150px above the keyboard. */
+.erm_menu.erm-keyboard-open.em_low .em_sheet,
+.erm_menu.erm-keyboard-open.em_low .em_footer { padding-top: 0; padding-bottom: 0; }
+.erm_menu.erm-keyboard-open.em_low .em_top { margin-bottom: 1px; }
+.erm_menu.erm-keyboard-open.em_low scrolledwindow.em_results { margin: 1px 0; }
+.erm_menu.erm-keyboard-open.em_low .em_glass,
+.erm_menu.erm-keyboard-open.em_low entry.em_input { min-height: 34px; font-size: 18px; }
+.erm_menu.erm-keyboard-open.em_low .em_close,
+.erm_menu.erm-keyboard-open.em_low .em_nav,
+.erm_menu.erm-keyboard-open.em_low .em_accept {
+  min-height: 28px; font-size: 16px; padding-top: 0; padding-bottom: 0;
+}
+.erm_menu.erm-keyboard-open.em_low .em_row { min-height: 44px; margin: 1px 0; }
+.erm_menu.erm-keyboard-open.em_low .em_target { min-height: 44px; font-size: 16px; }

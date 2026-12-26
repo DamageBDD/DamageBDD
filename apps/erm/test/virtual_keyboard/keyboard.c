@@ -1,11 +1,18 @@
 /* Real renderer tree, with its outbound distribution messages captured locally. */
 #include <ei.h>
+#ifdef __linux__
+#include "../../c_src/erm_dm_keyboard.h"
+/* Leave the production policy intact, redirect only its sysfs input. */
+static const char *test_inputs = "";
+#define erm_dm_keyboard_policy(setting, path) erm_dm_keyboard_policy((setting), test_inputs)
+#endif
 static int send_event(ei_cnode *, int, char *, char *, int);
 #define ei_reg_send send_event
 #define main gtknode4_main
 #include "../../c_src/gtknode4/gtknode4.c"
 #undef main
 #undef ei_reg_send
+#undef erm_dm_keyboard_policy
 
 static int events, submits;
 static gboolean private_events;
@@ -52,25 +59,86 @@ static void press(ErmKeyboard *kb, const char *name) {
   g_error("Missing keyboard key %s", name);
 }
 
+/* gtk_widget_compute_bounds cannot translate between two GtkRoots. */
+static graphene_rect_t panel_bounds(ErmKeyboard *kb) {
+  GtkRoot *root = gtk_widget_get_root(kb->shell);
+  graphene_rect_t area;
+#ifdef ERM_VK_DOCK
+  if (kb->detached) {
+    g_assert_true(gtk_widget_get_root(kb->panel) == GTK_ROOT(kb->dock));
+    g_assert_true(gtk_window_is_active(GTK_WINDOW(root)));
+    GdkDisplay *display = gtk_widget_get_display(kb->shell);
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
+    GdkMonitor *monitor = gdk_display_get_monitor_at_surface(display, surface);
+    GdkRectangle screen;
+    gdk_monitor_get_geometry(monitor, &screen);
+    int scale = gdk_surface_get_scale_factor(surface);
+    Display *dpy = gdk_x11_display_get_xdisplay(display);
+    Window owner = gdk_x11_surface_get_xid(surface);
+    Window keys = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(kb->dock)));
+    XWindowAttributes attrs;
+    g_assert_true(XGetWindowAttributes(dpy, keys, &attrs));
+    g_assert_true(attrs.override_redirect);
+    g_assert_cmpint(attrs.map_state, ==, IsViewable);
+    g_assert_cmpint(attrs.width, ==, screen.width * scale);
+    g_assert_cmpint(attrs.height, ==, kb->placement.height);
+    g_assert_cmpint(attrs.x, ==, screen.x * scale);
+    g_assert_true(attrs.y == screen.y * scale ||
+                  attrs.y + attrs.height == (screen.y + screen.height) * scale);
+    Window child, focus;
+    int x, y, revert;
+    XGetInputFocus(dpy, &focus, &revert);
+    g_assert_cmpuint(focus, ==, owner);
+    g_assert_true(XTranslateCoordinates(dpy, keys, owner, 0, 0, &x, &y, &child));
+    graphene_rect_init(&area, x / scale, y / scale, screen.width, attrs.height / scale);
+    return area;
+  }
+#endif
+  g_assert_true(gtk_widget_compute_bounds(kb->panel, GTK_WIDGET(root), &area));
+  return area;
+}
+
 static void fits(ErmKeyboard *kb) {
   settle();
   g_assert_true(gtk_widget_get_mapped(kb->panel));
-  g_assert_cmpint(gtk_widget_get_width(kb->shell), <=, 360);
-  g_assert_cmpint(gtk_widget_get_height(kb->shell), <=, 640);
-  g_assert_cmpint(gtk_widget_get_height(kb->panel), <, 320);
+  graphene_rect_t area = panel_bounds(kb);
+  int width = gtk_widget_get_width(kb->grid);
+  int height = gtk_widget_get_height(kb->grid);
+  g_assert_cmpfloat(width, >=, area.size.width * 0.94);
+  g_assert_cmpfloat(height, >=, area.size.height * 0.79);
   for (GtkWidget *key = gtk_widget_get_first_child(kb->grid); key;
        key = gtk_widget_get_next_sibling(key)) {
-    g_assert_cmpint(gtk_widget_get_width(key), >=, 29);
-    g_assert_cmpint(gtk_widget_get_height(key), >=, 40);
+    g_assert_cmpint(gtk_widget_get_width(key), >=, width / 10 - 8);
+    g_assert_cmpint(gtk_widget_get_height(key), >=, height / 5 - 7);
+    g_assert_cmpint(gtk_widget_get_height(key), >=, kb->compact ? 25 : 34);
   }
 }
 
-int main(void) {
-  g_setenv("ERM_LAYOUT_PROFILE", "pinephone", TRUE);
+static void dismissed(ErmKeyboard *kb) {
+  g_assert_false(gtk_widget_get_visible(kb->panel));
+  g_assert_cmpuint(kb->hardware_watch, ==, 0);
+#ifdef ERM_VK_DOCK
+  if (kb->detached) {
+    g_assert_false(gtk_widget_get_visible(kb->dock));
+    g_assert_cmpuint(kb->track, ==, 0);
+    g_assert_cmpint(gtk_widget_get_margin_top(kb->scroll), ==, 0);
+    g_assert_cmpint(gtk_widget_get_margin_bottom(kb->scroll), ==, 0);
+  }
+#endif
+}
+
+int main(int argc, char **argv) {
+  gboolean small = argc == 2 && !strcmp(argv[1], "--dock-only");
+  g_unsetenv("ERM_LAYOUT_PROFILE");
+  g_unsetenv("PLATFORM");
   g_setenv("ERM_VIRTUAL_KEYBOARD", "0", TRUE);
   g_assert_false(erm_vk_enabled());
   g_unsetenv("ERM_VIRTUAL_KEYBOARD");
   g_assert_true(erm_vk_enabled());
+#ifdef __linux__
+  if (!small && g_getenv("ERM_TEST_INPUT")) test_inputs = g_getenv("ERM_TEST_INPUT");
+#endif
+  if (small) g_setenv("ERM_VIRTUAL_KEYBOARD", "1", TRUE);
   gtk_init();
   Gn4State st = {0};
   st.app = gtk_application_new("org.erm.KeyboardTest", G_APPLICATION_NON_UNIQUE);
@@ -79,7 +147,7 @@ int main(void) {
   Gn4Widget *win = gn4_create_widget(&st, 1, "window", 0, &(Gn4Options){0});
   GtkWindow *window = GTK_WINDOW(win->widget);
   gtk_window_set_decorated(window, FALSE);
-  gtk_window_set_default_size(window, 360, 640);
+  gtk_window_set_default_size(window, small ? 290 : 360, small ? 210 : 640);
   Gn4Options col = {.orientation = "vertical"};
   gn4_create_widget(&st, 2, "box", 1, &col);
   Gn4Widget *entry = gn4_create_widget(&st, 3, "entry", 2, &(Gn4Options){0});
@@ -89,10 +157,44 @@ int main(void) {
   Gn4Widget *editor = gn4_create_widget(&st, 5, "text_view", 2, &(Gn4Options){0});
   GtkTextBuffer *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(editor->widget));
   gtk_window_present(window);
+#ifdef ERM_VK_DOCK
+  if (g_getenv("ERM_TEST_BARE_X")) {
+    /* xvfb-run has no window manager to grant the picker focus. */
+    settle();
+    Display *dpy = gdk_x11_display_get_xdisplay(gtk_widget_get_display(win->widget));
+    Window owner = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(window)));
+    XSetInputFocus(dpy, owner, RevertToParent, CurrentTime);
+    XSync(dpy, False);
+  }
+#endif
   gtk_widget_grab_focus(entry->widget);
   ErmKeyboard *kb = erm_vk_for(entry->widget);
   g_assert_nonnull(kb);
+  settle();
+#ifdef __linux__
+  if (*test_inputs) {
+    g_assert_false(gtk_widget_get_visible(kb->panel));
+    g_assert_cmpuint(kb->hardware_watch, !=, 0);
+    test_inputs = "";
+    for (int i = 0; i < 45 && !gtk_widget_get_visible(kb->panel); ++i) settle();
+    g_assert_cmpuint(kb->hardware_watch, ==, 0);
+  }
+#endif
   fits(kb);
+  if (small) {
+    graphene_rect_t area = panel_bounds(kb);
+    g_assert_cmpfloat(area.size.width, >, gtk_widget_get_width(win->widget));
+    press(kb, "q");
+    g_assert_cmpstr(gtk_editable_get_text(edit), ==, "q");
+    gtk_widget_set_visible(win->widget, FALSE);
+    settle();
+    dismissed(kb);
+    gn4_destroy_widget(&st, 1);
+    g_hash_table_destroy(st.widgets);
+    g_object_unref(st.app);
+    puts("Independent GTKGS keyboard passed");
+    return 0;
+  }
   press(kb, "h"); press(kb, "e"); press(kb, "l");
   g_assert_cmpstr(gtk_button_get_label(GTK_BUTTON(kb->words[0])), ==, "hello");
   g_signal_emit_by_name(kb->words[0], "clicked");
@@ -106,7 +208,7 @@ int main(void) {
   g_assert_cmpstr(gtk_editable_get_text(edit), ==, "éQ界@\\_");
   press(kb, "123"); fits(kb); press(kb, "7");
   press(kb, "⌄");
-  g_assert_false(gtk_widget_get_visible(kb->panel));
+  dismissed(kb);
   erm_vk_tapped(NULL, 1, 0, 0, entry->widget);
   g_assert_true(gtk_widget_get_visible(kb->panel));
   gtk_widget_grab_focus(secret->widget);
@@ -153,11 +255,14 @@ int main(void) {
   for (int i=0; i<10; ++i) {
     settle();
     g_assert_true(gtk_widget_compute_bounds(bottom->widget, win->widget, &field));
-    g_assert_true(gtk_widget_compute_bounds(kb->panel, win->widget, &panel));
-    if (field.origin.y + field.size.height <= panel.origin.y) break;
+    panel = panel_bounds(kb);
+    if (field.origin.y + field.size.height <= panel.origin.y ||
+        field.origin.y >= panel.origin.y + panel.size.height) break;
   }
   g_assert_cmpfloat(field.origin.y, >=, 0);
-  g_assert_cmpfloat(field.origin.y + field.size.height, <=, panel.origin.y);
+  g_assert_cmpfloat(field.origin.y + field.size.height, <=, gtk_widget_get_height(win->widget));
+  g_assert_true(field.origin.y + field.size.height <= panel.origin.y ||
+                field.origin.y >= panel.origin.y + panel.size.height);
   gn4_destroy_widget(&st, 7);
   Gn4Widget *late = gn4_create_widget(&st, 6, "entry", 1, &(Gn4Options){.input_purpose="pin"});
   gtk_widget_grab_focus(late->widget);

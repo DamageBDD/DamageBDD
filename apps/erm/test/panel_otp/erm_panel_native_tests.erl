@@ -45,6 +45,7 @@ smoke(Path) ->
         #{docks:=[#{xid:=Bar}]} = erm_panel:status(),
         ok = erm_panel:show(clock),
         #{overlay:=clock} = erm_panel:status(),
+        clock_keyboard(W,H),
         erm_panel ! {gtkgs,0,change,search,[#{text=><<"Sydney">>}]},
         erm_panel ! {gtkgs,0,keypress,[],[escape]},
         #{overlay:=none} = erm_panel:status(),
@@ -77,6 +78,41 @@ smoke(Path) ->
         case is_process_alive(Sup) of true -> gen_server:stop(Sup); false -> ok end,
         application:unset_env(erm,gtknode4_cnode_executable)
     end.
+
+%% A desktop-scale display must not squeeze the keyboard into the 490 px
+%% clock popup. Check the separate mapped X window and retained input focus.
+clock_keyboard(W,H) ->
+    case os:getenv("ERM_VIRTUAL_KEYBOARD") of
+        "1" ->
+            #{popup:=#{xid:=Pop,rect:={_,_,Frame,_}}} = sys:get_state(erm_panel),
+            C = erm_panel_x11_wire:open(),
+            try
+                Key = erm_panel_x11_wire:intern(C,<<"_ERM_VIRTUAL_KEYBOARD">>),
+                await(fun(_) -> keyboard_visible(C,Key,Pop,W,H,Frame) end),
+                <<_:64,Pop:32/native,_/binary>> = erm_panel_x11_wire:ask(C,get_input_focus,0,<<>>)
+            after erm_panel_x11_wire:close(C) end;
+        _ -> ok
+    end.
+
+keyboard_visible(#{root:=Root}=C,Key,Pop,W,H,Frame) ->
+    <<_:256,Children/binary>> = erm_panel_x11_wire:ask(C,query_tree,0,<<Root:32/native>>),
+    lists:any(fun(Id) ->
+        Prop = erm_panel_x11_wire:ask(C,get_property,0,
+            <<Id:32/native,Key:32/native,33:32/native,0:32,1:32/native>>),
+        case Prop of
+            <<1,32,_:48,33:32/native,0:32,1:32/native,_:96,Pop:32/native>> ->
+                case {erm_panel_x11_wire:ask(C,get_window_attributes,0,<<Id:32/native>>),
+                      erm_panel_x11_wire:ask(C,get_geometry,0,<<Id:32/native>>)} of
+                    {<<_:208,2,_/binary>>,
+                     <<_:96,X:16/signed-native,Y:16/signed-native,Width:16/native,
+                       Height:16/native,_/binary>>} ->
+                        X >= 0 andalso Y >= 0 andalso X+Width =< W andalso Y+Height =< H
+                            andalso Width >= W*9 div 10 andalso (W < 600 orelse Width > Frame);
+                    _ -> false
+                end;
+            _ -> false
+        end
+    end,[Id || <<Id:32/native>> <= Children]).
 
 %% Exercise the same entry point as a user at the erm_user shell. The
 %% panel must outlive its starter, and leave the existing GTK stack up.

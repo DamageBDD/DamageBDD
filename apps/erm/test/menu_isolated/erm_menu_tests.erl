@@ -113,6 +113,64 @@ cancel_and_stale() ->
 fixture() -> {#{window=>window,entry=>input},new([<<"first">>,<<"second">>],4,true)}.
 run(V,M) -> erm_menu:loop(V,M,#{socket=>socket},{make_ref(),make_ref()},true).
 
+%% Exercise the real GTKGS request format without opening an X display.
+%% The keyboard window never receives focus, even when navigating by touch.
+picker_focus_test() ->
+    with_renderer(fun(Ref,Calls) ->
+        Win = Ref(window), Entry = Ref(input),
+        [begin
+             View = #{window=>Win,entry=>Entry,layout=>#{style=>Style},slots=>Slots},
+             ok = erm_menu_view:show(View),
+             ?assertEqual([{window,[{show,true}]},{input,[{setfocus,true}]}],Calls())
+         end || Style <- ["em_phone","em_touch","em_desktop"],
+                Slots <- [[],[#{children=>#{target=>Ref(first)}}]]]
+    end).
+
+picker_page_enter_test_() -> {spawn,fun() ->
+    with_renderer(fun(Ref,Calls) ->
+        Entry = Ref(input),
+        Model = new([<<"app 1">>,<<"app 2">>,<<"app 3">>,<<"app 4">>],2,false),
+        self() ! {gtkgs,Entry,change,query,[#{text=><<"app">>}]},
+        self() ! {gtkgs,Ref(next),click,page_down,[]},
+        %% Native and virtual Return use the same GTK entry activation event.
+        self() ! {gtkgs,Entry,keypress,query,['Return',<<"app">>]},
+        ?assertEqual({ok,<<"app 3">>},run(#{window=>Ref(window),entry=>Entry},Model)),
+        ?assertEqual([{input,[{setfocus,true}]}],Calls())
+    end)
+end}.
+
+picker_scroll_test() ->
+    with_renderer(fun(Ref,Calls) ->
+        Rows = [<<"one">>,<<"two">>,<<"three">>],
+        Model = new(Rows,3,false),
+        [begin
+             V = #{count=>Ref(count),empty=>Ref(empty),accept=>Ref(accept),
+                   results=>Ref(results),layout=>#{rows=>3},info=>info(Model),
+                   slots=>[#{last=>R} || R <- page(M)]},
+             erm_menu_view:render(V,M),
+             ?assertEqual({results,[{scroll_y,Y}]},lists:last(Calls()))
+         end || {M,Y} <- [{move(Model,next),90.0},{move(Model,previous),180.0},{Model,0}]]
+    end).
+
+with_renderer(Test) ->
+    Server = spawn_link(fun() -> renderer([]) end),
+    try Test(fun(Id) -> {gtkgs_ref,Server,Id} end,
+             fun() -> gen_server:call(Server,calls) end)
+    after Server ! stop end.
+
+renderer(Calls) ->
+    receive
+        {'$gen_call',From,{config,_,{gtkgs_ref,_,Id},Options}} ->
+            gen_server:reply(From,ok), renderer([{Id,Options}|Calls]);
+        {'$gen_call',From,{read,_,_,text}} ->
+            gen_server:reply(From,<<"app">>), renderer(Calls);
+        {'$gen_call',From,{read,_,_,scroll_max}} ->
+            gen_server:reply(From,180.0), renderer(Calls);
+        {'$gen_call',From,calls} ->
+            gen_server:reply(From,lists:reverse(Calls)), renderer([]);
+        stop -> ok
+    end.
+
 focus_test() ->
     ?assertEqual(ignore,erm_menu_x11:event(#{},<<10,3,0:48,1,0:184>>)),
     ?assertEqual(ignore,erm_menu_x11:event(#{},<<10,2,0:48,0,0:184>>)),
@@ -141,6 +199,9 @@ phone_layout_test() ->
             erm_window_layout:plan(phone_panel,{W,H},Rows),
         ?assert(PanelHeight =< H andalso PanelHeight >= 220 + 96*PanelPer)
     end,[{360,620},{720,640},{720,1344},{1440,624}]),
+    %% No empty block is reserved for a keyboard inside the picker.
+    ?assertMatch(#{per:=1,height:=372},
+        erm_menu_view:plan(720,1344,#{touch=>phone},[hd(Rows)])),
     ?assertMatch(#{per:=1,height:=H} when H < 360,
         erm_menu_view:plan(720,360,#{touch=>phone},[])).
 

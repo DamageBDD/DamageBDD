@@ -37,7 +37,8 @@ gtknode4: gtknode4.o gtknode4_motion.o
 gtknode4_motion.o: gtknode4_motion.c gtknode4_motion.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-gtknode4.o: gtknode4.c gtknode4.h gtknode4_identity.h gtknode4_orbit.h gtknode4_orbit_scenes.h gtknode4_motion.h erm_voice_notes_keys.h gtknode4_chat.h gtknode4_clamp.h erm_virtual_keyboard.h
+gtknode4.o: gtknode4.c gtknode4.h gtknode4_identity.h gtknode4_orbit.h gtknode4_orbit_scenes.h gtknode4_motion.h erm_voice_notes_keys.h gtknode4_chat.h gtknode4_clamp.h erm_virtual_keyboard.h \
+              erm_keyboard_dock.h erm_keyboard_area.h ../erm_dm_keyboard.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 install: gtknode4

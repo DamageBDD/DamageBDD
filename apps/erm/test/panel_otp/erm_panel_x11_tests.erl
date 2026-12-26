@@ -37,6 +37,43 @@ strut_test() ->
     ?assertEqual([0,0,0,318,0,0,0,0,0,0,0,1279],
                  ?X:strut({0,762,1280,38},bottom,1080)).
 
+keyboard_pointer_test() ->
+    %% Real QueryPointer and GetProperty reply layouts, including negative
+    %% root coordinates on a monitor to the left of the main display.
+    Sample = fun(Child,Mask,Previous,Lookup) ->
+        Packet = <<1,1,0:48,42:32/native,Child:32/native,(-76):16/signed-native,
+                   580:16/native,0:32,Mask:16/native,0:48>>,
+        ?X:pointer_sample(Packet,Previous,Lookup)
+    end,
+    Prop = fun(Type,More,Owner) ->
+        fun(8) -> <<1,32,0:16,1:32/native,Type:32/native,More:32/native,1:32/native,
+                    0:96,Owner:32/native>> end
+    end,
+    ?assertEqual({-76,580,256,{keyboard,7}},Sample(8,256,0,Prop(33,0,7))),
+    [?assertEqual({-76,580,256,8},Sample(8,256,0,Lookup)) ||
+        Lookup <- [Prop(6,0,7),Prop(33,4,7),Prop(33,0,0),Prop(33,0,8),
+                   fun(8) -> {error,bad_window} end]],
+    NoQuery = fun(_) -> error(unexpected_lookup) end,
+    ?assertEqual({-76,580,0,8},Sample(8,0,0,NoQuery)),
+    ?assertEqual({-76,580,256,8},Sample(8,256,256,NoQuery)),
+    ?assertEqual({-76,580,256,8},Sample(8,256,none,NoQuery)),
+    ?assertEqual({-76,580,256,0},Sample(0,256,0,NoQuery)).
+
+keyboard_popup_test() ->
+    Popup = #{kind=>clock,xid=>7,rect=>{20,550,490,566},pinned=>true},
+    S = #{bars=>[],xi=>true,mask=>0,hover=>none,popup=>Popup},
+    %% The XID follows a moved popup even outside its original rectangle.
+    ?assertEqual(S#{mask=>256},erm_panel:pointer(40,45,256,7,S)),
+    ?assertEqual(S#{mask=>256},erm_panel:pointer(40,1200,256,{keyboard,7},S)),
+    %% A keyboard over the tray must not activate a tray icon on fallback
+    %% displays without XI2.
+    Bar = #{index=>0,xid=>9,rect=>{0,1170,900,38},clock_width=>174,icons=>[#{id=>mail}],icon_x=>580},
+    Bottom = S#{bars=>[Bar],xi=>false},
+    ?assertEqual(Bottom#{mask=>1024},erm_panel:pointer(589,1180,1024,{keyboard,7},Bottom)),
+    Idle = Bottom#{popup=>none},
+    ?assertEqual(Idle,erm_panel:pointer(880,1180,0,8,Idle)),
+    ?assertMatch(#{hover:={wait,{0,clock},_}},erm_panel:pointer(880,1180,0,9,Idle)).
+
 %% These fixtures claim X selections. Opt in only with a private X server.
 desktop_test_() ->
     case {os:getenv("ERM_PANEL_TEST_SESSION"),os:getenv("DISPLAY")} of

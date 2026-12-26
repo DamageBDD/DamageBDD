@@ -224,7 +224,8 @@ handle_info({gtkgs, launcher_position, click, _, _}, #state{prefs = Prefs, query
     end,
     ok = gtkgs:destroy(launcher_bar),
     {ok, [_]} = gtkgs:create_tree(Slot, search(Position, Text)),
-    ok = gtkgs:config(launcher_position, {setfocus, true}),
+    %% Restore editing after replacing the search bar, including its keyboard.
+    ok = gtkgs:config(launcher_search, {setfocus, true}),
     {noreply, remember(Prefs#{search := Position}, S)};
 handle_info({gtkgs, Ref, click, _, _}, S) ->
     case lists:keyfind(Ref, 1, S#state.matches) of

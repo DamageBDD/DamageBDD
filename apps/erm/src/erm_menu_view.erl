@@ -7,9 +7,6 @@
 -endif.
 -import(erm_menu_model, [page/1,info/1]).
 
-%% Room for the virtual keyboard plus the search controls and one result.
--define(PHONE_HEIGHT,688).
-
 open(Input, Opts, Instance) ->
     Phone = maps:get(touch,Opts,false) =:= phone,
     {W,H,Tag} = monitor_area(Instance,Phone),
@@ -22,9 +19,13 @@ open(Input, Opts, Instance) ->
     {ok,Css} = file:read_file(filename:join(priv(),"menu.css")),
     ok = gtkgs:set_themed_stylesheet(erm_menu,Css),
     Title = maps:get(title,Opts,<<"Choose an item">>),
-    Class = case Phone andalso Height < ?PHONE_HEIGHT of
-        true -> Style ++ " em_short";
-        false -> Style
+    %% A small result set can have a short window even on a tall display.
+    %% Compact controls only when the work area itself has little room.
+    Class = if
+        Phone, H < 480 -> Style ++ " em_short em_low";
+        Phone, H < 704 -> Style ++ " em_short";
+        H < 480 -> Style ++ " em_low";
+        true -> Style
     end,
     Win = widget(window,gtkgs:server(),[{title,Title},{wm_class,"erm_menu"},
         {wm_instance,Instance},{width,Width},{height,Height},{show,false},{chat_shortcuts,true},
@@ -49,11 +50,8 @@ open(Input, Opts, Instance) ->
         {hexpand,true},{class,"em_input"}]),
     %% Keep navigation and search outside the scrolling result area when
     %% the on-screen keyboard shrinks the available height.
-    List = case Phone of
-        true -> widget(scrolled,Root,[{orient,vertical},{vexpand,true},{hexpand,true},
-                        {hscroll,never},{vscroll,automatic},{class,"em_results"}]);
-        false -> box(Root,vertical,"em_results")
-    end,
+    List = widget(scrolled,Root,[{orient,vertical},{vexpand,true},{hexpand,true},
+                                {hscroll,never},{vscroll,automatic},{class,"em_results"}]),
     SizePx = case Style of "em_phone" -> 44; "em_touch" -> 26; _ -> 21 end,
     {_,Parents} = erm_window_layout:containers(List,Layout),
     Slots = [slot(P,SizePx,Layout,R) || {P,R} <- lists:zip(Parents,page(Model),trim)],
@@ -76,7 +74,7 @@ open(Input, Opts, Instance) ->
     spacer(Footer),
     Action = maps:get(action,Opts,<<"Select">>),
     Accept = button(Footer,<<Action/binary,"   ↵"/utf8>>,accept,"em_accept",Action),
-    View = #{window=>Win,entry=>Entry,count=>Count,slots=>Slots,empty=>Empty,
+    View = #{window=>Win,entry=>Entry,count=>Count,slots=>Slots,empty=>Empty,results=>List,
         accept=>Accept,layout=>Layout,
         empty_text=>maps:get(empty,Opts,<<"No items available">>)},
     {render(View,Model),Model}.
@@ -110,8 +108,8 @@ monitor_area(Instance,Phone) ->
     end.
 
 plan(W,H,#{touch:=phone},Items) ->
-    #{height:=Height} = Plan = erm_window_layout:plan(phone,{W-16,H-16},Items),
-    Plan#{style=>"em_phone",height=>max(Height,min(?PHONE_HEIGHT,H-16))};
+    Plan = erm_window_layout:plan(phone,{W-16,H-16},Items),
+    Plan#{style=>"em_phone"};
 plan(W,H,#{layout:=windows}=Opts,Items) ->
     {_,_,Style} = layout(W,H,maps:get(touch,Opts,false)),
     Preferred = erm_window_layout:preferred_height(desktop,Items),
@@ -187,13 +185,8 @@ row_class({_,true,_}) -> "em_row em_selected";
 row_class({_,_,#{urgent:=true}}) -> "em_row em_urgent";
 row_class(_) -> "em_row".
 
-show(#{window:=Win,layout:=#{style:="em_phone"},slots:=Slots}) ->
-    %% Do not raise the virtual keyboard until the user taps search.
-    case Slots of
-        [#{children:=#{target:=First}}|_] -> set(First,{setfocus,true});
-        [] -> ok
-    end,
-    set(Win,{show,true});
+%% Open directly in search on all profiles, including an empty picker.
+%% GTKGS decides whether a physical or on-screen keyboard handles input.
 show(#{window:=Win,entry:=Entry}) ->
     set(Win,{show,true}),
     set(Entry,{setfocus,true}).
@@ -223,7 +216,26 @@ render(#{slots:=Slots,count:=Count,empty:=Empty,accept:=Btn}=View, Model) ->
     end,
     Padded = Page ++ lists:duplicate(length(Slots)-length(Page),none),
     Divider = erm_window_layout:show_divider([I || {_,_,I} <- Page],Slots,maps:get(divider,View,none)),
-    View#{slots=>lists:zipwith(fun(S,R) -> paint(S,R,View) end,Slots,Padded),info=>Info,divider=>Divider}.
+    Painted = lists:zipwith(fun(S,R) -> paint(S,R,View) end,Slots,Padded),
+    case Old of
+        undefined -> ok;
+        _ -> reveal_selection(View,Pos,length(Page))
+    end,
+    View#{slots=>Painted,info=>Info,divider=>Divider}.
+
+%% Keep the highlighted row in the shortened viewport without moving
+%% focus away from search. A new query always starts on the first row.
+reveal_selection(#{results:=List,layout:=#{rows:=Rows}},Pos,Count) ->
+    Offset = max(0,Pos-1) rem Rows,
+    case Offset of
+        0 -> set(List,{scroll_y,0});
+        _ ->
+            case gtkgs:read(List,scroll_max) of
+                Max when is_number(Max),Max>0 ->
+                    set(List,{scroll_y,Max*Offset/max(1,min(Rows,Count)-1)});
+                _ -> ok
+            end
+    end.
 
 paint(#{last:=R} = Slot,R,_) -> Slot;
 paint(#{row:=Row} = Slot,none,_) ->

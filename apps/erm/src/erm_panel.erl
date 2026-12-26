@@ -4,7 +4,7 @@
 -export([main/0, start/0, stop/0, status/0, show/1, start_link/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2]).
 -ifdef(TEST).
--export([config/1, hover_action/4]).
+-export([config/1, hover_action/4, pointer/5]).
 -endif.
 
 %% Release entry point. Do not call main/0 in the user's running VM.
@@ -217,9 +217,10 @@ handle_info(minute,S) ->
     erlang:send_after(60010-erlang:system_time(millisecond) rem 60000,self(),minute),
     Timed = [erm_panel_view:clocks(B,Local,Pins) || B <- Bars],
     {noreply,Next#{bars=>Timed,popup=>erm_panel_flyout:tick(P,Next)}};
-handle_info(pointer,S) ->
-    {X,Y,Mask} = erm_panel_x11:pointer(),
-    Next = pointer(X,Y,Mask,S),
+handle_info(pointer,#{mask:=Old,popup:=Popup}=S) ->
+    Watch = case Popup of none -> none; _ -> Old end,
+    {X,Y,Mask,Target} = erm_panel_x11:pointer(Watch),
+    Next = pointer(X,Y,Mask,Target,S),
     Delay = case Next of #{popup:=none,hover:=none} -> 95; _ -> 45 end,
     erlang:send_after(Delay,self(),pointer),
     {noreply,Next};
@@ -396,10 +397,23 @@ press(Button,X,Y,S) ->
         _ -> S
     end.
 
-pointer(X,Y,Mask,#{mask:=Old,xi:=Xi,popup:=Popup}=S) ->
+%% A separate keyboard may overlap the tray or extend beyond the popup.
+%% Keep only its owning popup open and never dispatch these taps to the tray.
+pointer(_,_,Mask,{keyboard,Owner},#{popup:=Popup}=S) ->
+    Next = S#{mask=>Mask,hover=>none},
+    case Popup of
+        none -> Next;
+        #{xid:=Owner} -> Next;
+        _ -> close(Next)
+    end;
+pointer(X,Y,Mask,Target,#{mask:=Old,xi:=Xi,popup:=Popup}=S) ->
     New = Mask band (bnot Old) band 16#700,
-    Inside = case Popup of none -> false; #{rect:=Rect} -> erm_panel_view:inside(Rect,X,Y) end,
-    {Bar,Hit} = locate(X,Y,S),
+    Inside = case Popup of #{xid:=Target} -> true; _ -> false end,
+    %% Never hover or click through a keyboard covering a bottom dock.
+    {Bar,Hit} = case locate(X,Y,S) of
+        {#{xid:=Target},_}=Over -> Over;
+        _ -> {none,outside}
+    end,
     Next = S#{mask=>Mask},
     case {Inside,Hit,New} of
         {false,outside,Bits} when Bits=/=0 -> close(Next);

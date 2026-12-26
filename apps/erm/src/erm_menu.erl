@@ -77,9 +77,6 @@ loop(#{window:=Win,entry:=Entry}=V,M,#{socket:=Socket}=X,{Caller,Backend}=Watch,
             finish(erm_menu_model:choose(M,Id),V,M,X,Watch,Dirty);
         {gtkgs,_,click,accept,_} ->
             finish(erm_menu_model:selection(M),V,M,X,Watch,Dirty);
-        {gtkgs,_,click,Dir,_} when Dir=:=page_up; Dir=:=page_down ->
-            %% Leave the keyboard closed when paging by touch.
-            navigate(Dir,V,M,X,Watch,Dirty);
         {gtkgs,_,click,Action,_} ->
             ok = gtkgs:config(Entry,{setfocus,true}),
             navigate(Action,V,M,X,Watch,Dirty);

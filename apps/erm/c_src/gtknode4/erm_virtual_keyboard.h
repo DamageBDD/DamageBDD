@@ -1,12 +1,18 @@
 /* Shared by gtknode4 and the separate greetd prompt. Keep key presses inside
  * the GTK process. In particular, PAM never needs a BEAM, clipboard or IME
- * round trip. The window owns the panel; it never owns a reference to a
- * previously focused input. */
+ * round trip. Resolve the current input on each press. Only GTKGS uses
+ * the monitor dock. The private greeter keeps its full-screen layout. */
 #ifndef ERM_VIRTUAL_KEYBOARD_H
 #define ERM_VIRTUAL_KEYBOARD_H
 
 #include <gtk/gtk.h>
 #include <string.h>
+#if defined(ERM_VK_GTKGS) && defined(__linux__)
+#include "../erm_dm_keyboard.h"
+#endif
+#if defined(ERM_VK_GTKGS) && defined(GDK_WINDOWING_X11)
+#define ERM_VK_DOCK 1
+#endif
 
 typedef enum { VK_ALPHA, VK_SYMBOLS, VK_NUMERIC } ErmVkMode;
 typedef enum {
@@ -21,14 +27,30 @@ typedef struct {
   ErmVkMode mode;
   gboolean private_prompt, shift;
   guint reveal_tick, frames;
+  gboolean compact;
+#ifdef ERM_VK_GTKGS
+  guint hardware_watch;
+#endif
+#ifdef ERM_VK_DOCK
+  GtkWidget *scroll, *dock;
+  GdkRectangle placement;
+  guint track;
+  gboolean detached;
+#endif
 } ErmKeyboard;
 
 static gboolean erm_vk_enabled(void) {
   const char *flag = g_getenv("ERM_VIRTUAL_KEYBOARD");
+#ifdef ERM_VK_GTKGS
+  /* Capability is available on every profile. Decide whether to open
+   * at focus time, so a docked device can lose its physical keyboard. */
+  return !flag || (strcmp(flag, "0") && g_ascii_strcasecmp(flag, "false"));
+#else
   if (flag && *flag)
     return !strcmp(flag, "1") || !g_ascii_strcasecmp(flag, "true");
   return !g_strcmp0(g_getenv("ERM_LAYOUT_PROFILE"), "pinephone") ||
          !g_strcmp0(g_getenv("PLATFORM"), "pinephone");
+#endif
 }
 
 /* GtkEntry and GtkPasswordEntry delegate focus to an internal GtkText. */
@@ -59,7 +81,7 @@ static GtkInputPurpose erm_vk_purpose(GtkWidget *w) {
 }
 
 static gboolean erm_vk_predict(ErmKeyboard *kb, GtkWidget *w) {
-  if (kb->private_prompt || !w || kb->mode != VK_ALPHA ||
+  if (kb->private_prompt || kb->compact || !w || kb->mode != VK_ALPHA ||
       GTK_IS_PASSWORD_ENTRY(w) ||
       (GTK_IS_ENTRY(w) && !gtk_entry_get_visibility(GTK_ENTRY(w)))) return FALSE;
   GtkInputPurpose p = erm_vk_purpose(w);
@@ -210,10 +232,18 @@ static void erm_vk_insert(GtkWidget *w, const char *text) {
 
 static void erm_vk_layout(ErmKeyboard *, GtkWidget *, ErmVkMode);
 
+static void erm_vk_show(ErmKeyboard *, GtkWidget *);
+#ifdef ERM_VK_DOCK
+#include "erm_keyboard_dock.h"
+#endif
+
 static void erm_vk_press(GtkButton *key, gpointer data) {
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(data), "erm-keyboard");
   GtkWidget *w = erm_vk_field(kb->shell);
   if (!w || !gtk_widget_get_visible(kb->panel)) return;
+#ifdef ERM_VK_GTKGS
+  if (!gtk_window_is_active(GTK_WINDOW(gtk_widget_get_root(kb->shell)))) return;
+#endif
   ErmVkAction action = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(key), "action"));
   GtkWidget *delegate = GTK_IS_TEXT_VIEW(w) ? w :
       GTK_WIDGET(gtk_editable_get_delegate(GTK_EDITABLE(w)));
@@ -222,8 +252,7 @@ static void erm_vk_press(GtkButton *key, gpointer data) {
     case VK_SYM: erm_vk_layout(kb, w, VK_SYMBOLS); return;
     case VK_123: erm_vk_layout(kb, w, VK_NUMERIC); return;
     case VK_HIDE:
-      gtk_widget_set_visible(kb->panel, FALSE);
-      erm_vk_suggest(kb, NULL);
+      erm_vk_show(kb, NULL);
       return;
     case VK_SHIFT:
       kb->shift = !kb->shift;
@@ -304,8 +333,12 @@ static void erm_vk_row(ErmKeyboard *kb, int y, int x, int width, const char *key
 static void erm_vk_layout(ErmKeyboard *kb, GtkWidget *w, ErmVkMode mode) {
   if (kb->grid) gtk_box_remove(GTK_BOX(kb->panel), kb->grid);
   kb->grid = gtk_grid_new();
-  /* The greeter allocates the entire dock, including on layer changes. */
-  if (kb->private_prompt) gtk_widget_set_vexpand(kb->grid, TRUE);
+  /* Fill the allocated dock on every layer, including Shift and symbols. */
+  gboolean fill = kb->private_prompt;
+#ifdef ERM_VK_DOCK
+  fill = fill || kb->detached;
+#endif
+  gtk_widget_set_vexpand(kb->grid, fill);
   kb->mode = mode;
   if (mode != VK_ALPHA) kb->shift = FALSE;
   gtk_grid_set_column_homogeneous(GTK_GRID(kb->grid), TRUE);
@@ -348,6 +381,9 @@ static void erm_vk_layout(ErmKeyboard *kb, GtkWidget *w, ErmVkMode mode) {
 
 static void erm_vk_show(ErmKeyboard *kb, GtkWidget *w) {
   if (!w) {
+#ifdef ERM_VK_DOCK
+    if (kb->detached) erm_vk_hide_dock(kb);
+#endif
     gtk_widget_set_visible(kb->panel, FALSE);
     erm_vk_suggest(kb, NULL);
     return;
@@ -359,12 +395,65 @@ static void erm_vk_show(ErmKeyboard *kb, GtkWidget *w) {
   erm_vk_layout(kb, w, digits ? VK_NUMERIC :
       g_object_get_data(G_OBJECT(w), "erm-symbols") ? VK_SYMBOLS : VK_ALPHA);
   gtk_widget_set_visible(kb->panel, TRUE);
+#ifdef ERM_VK_DOCK
+  if (kb->detached) {
+    if (!erm_vk_place(kb)) {
+      erm_vk_show(kb, NULL);
+      return;
+    }
+    if (!kb->track) kb->track = g_timeout_add(200, erm_vk_track_dock, kb);
+  }
+#endif
 }
+
+#ifdef ERM_VK_GTKGS
+static void erm_vk_follow_focus(ErmKeyboard *kb);
+
+#ifdef __linux__
+static gboolean erm_vk_check_hardware(gpointer data) {
+  ErmKeyboard *kb = data;
+  kb->hardware_watch = 0;
+  erm_vk_follow_focus(kb);
+  return G_SOURCE_REMOVE;
+}
+#endif
+
+static gboolean erm_vk_app_allowed(ErmKeyboard *kb, GtkWidget *field) {
+  g_clear_handle_id(&kb->hardware_watch, g_source_remove);
+  GtkRoot *root = gtk_widget_get_root(kb->shell);
+  if (!field || !GTK_IS_WINDOW(root) || !gtk_window_is_active(GTK_WINDOW(root)))
+    return FALSE;
+  /* A touch tap is an explicit request, even on a convertible whose
+   * folded keyboard is still reported as attached by Linux. */
+  if (g_object_steal_data(G_OBJECT(field), "erm-keyboard-touch") ||
+      gtk_widget_get_visible(kb->panel)) return TRUE;
+#ifdef __linux__
+  const char *flag = g_getenv("ERM_VIRTUAL_KEYBOARD");
+  if ((!flag || !*flag) && (!g_strcmp0(g_getenv("ERM_LAYOUT_PROFILE"), "pinephone") ||
+                            !g_strcmp0(g_getenv("PLATFORM"), "pinephone"))) return TRUE;
+  if (erm_dm_keyboard_policy(flag, "/sys/class/input") == DM_KB_ATTACHED) {
+    kb->hardware_watch = g_timeout_add_seconds(2, erm_vk_check_hardware, kb);
+    return FALSE;
+  }
+#endif
+  return TRUE;
+}
+
+static void erm_vk_unmap(GtkWidget *shell, gpointer unused) {
+  (void)unused;
+  ErmKeyboard *kb = g_object_get_data(G_OBJECT(shell), "erm-keyboard");
+  g_clear_handle_id(&kb->hardware_watch, g_source_remove);
+  erm_vk_show(kb, NULL);
+}
+#endif
 
 /* A private prompt may defer opening until requested. Always dismiss on
  * focus loss, and leave explicit requests independent of this policy. */
 static void erm_vk_follow_focus(ErmKeyboard *kb) {
   GtkWidget *field = erm_vk_field(kb->shell);
+#ifdef ERM_VK_GTKGS
+  if (!erm_vk_app_allowed(kb, field)) field = NULL;
+#endif
   if (field && kb->auto_show &&
       (gtk_widget_get_visible(kb->panel) || !kb->auto_show())) return;
   erm_vk_show(kb, field);
@@ -400,7 +489,15 @@ static void erm_vk_tapped(GtkGestureClick *click, int n, double x, double y,
                           gpointer widget) {
   (void)click; (void)n; (void)x; (void)y;
   ErmKeyboard *kb = erm_vk_for(widget);
-  if (kb && !gtk_widget_get_visible(kb->panel)) erm_vk_reset(widget);
+  if (!kb || gtk_widget_get_visible(kb->panel)) return;
+#ifdef ERM_VK_GTKGS
+  GdkDevice *dev = click ? gtk_event_controller_get_current_event_device(GTK_EVENT_CONTROLLER(click)) : NULL;
+  if ((click && gtk_gesture_single_get_current_sequence(GTK_GESTURE_SINGLE(click))) ||
+      (dev && (gdk_device_get_source(dev) == GDK_SOURCE_TOUCHSCREEN ||
+               gdk_device_get_source(dev) == GDK_SOURCE_PEN)))
+    g_object_set_data(G_OBJECT(widget), "erm-keyboard-touch", GINT_TO_POINTER(1));
+#endif
+  erm_vk_reset(widget);
 }
 
 /* Install this only on real inputs. Descendants created dynamically by GTKGS
@@ -457,7 +554,13 @@ static void erm_vk_style(GtkWidget *shell) {
     ".erm-keyboard button:active, .erm-keyboard .predictions button:active"
     " { background: #075043; color: white; }"
     ".erm-keyboard.compact button, .erm-keyboard.compact .predictions button"
-    " { min-height: 30px; margin: 1px; }";
+    " { min-height: 30px; margin: 1px; }"
+    "window.erm-keyboard-surface { background: #d9e5df; }"
+    ".erm-keyboard-surface .erm-keyboard button { min-height: 0; margin: 2px; }"
+    ".erm-keyboard-surface .erm-keyboard.compact { padding: 2px; }"
+    ".erm-keyboard-surface .erm-keyboard.compact button { margin: 1px; font-size: 15px; }"
+    ".erm-keyboard-surface .erm-keyboard.roomy button { margin: 3px; font-size: 23px; }"
+    ".erm-keyboard-surface .erm-keyboard .predictions button { min-height: 32px; font-size: 15px; }";
   GtkCssProvider *provider = gtk_css_provider_new();
 #if GTK_CHECK_VERSION(4, 12, 0)
   gtk_css_provider_load_from_string(provider, css);
@@ -493,6 +596,22 @@ static void erm_vk_realized(GtkWidget *shell, gpointer panel) {
   g_signal_connect_object(s, "layout", G_CALLBACK(erm_vk_size), panel, 0);
 }
 
+static void erm_vk_free(gpointer data) {
+  ErmKeyboard *kb = data;
+#ifdef ERM_VK_GTKGS
+  g_clear_handle_id(&kb->hardware_watch, g_source_remove);
+#endif
+#ifdef ERM_VK_DOCK
+  g_clear_handle_id(&kb->track, g_source_remove);
+  if (kb->detached) {
+    if (kb->reveal_tick) gtk_widget_remove_tick_callback(kb->panel, kb->reveal_tick);
+    if (kb->dock) gtk_window_destroy(GTK_WINDOW(kb->dock));
+    g_object_unref(kb->panel);
+  }
+#endif
+  g_free(kb);
+}
+
 /* Reserve space below the content, instead of obscuring the field being
  * edited. The outer viewport also covers forms without a scroller of their
  * own, including long or translated authentication prompts. */
@@ -507,7 +626,7 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
   /* The authentication helper positions its two regions directly in the
    * output. Keep application windows on their usual natural-size layout. */
   kb->shell = private_prompt ? gtk_overlay_new() : gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  g_object_set_data_full(G_OBJECT(kb->shell), "erm-keyboard", kb, g_free);
+  g_object_set_data_full(G_OBJECT(kb->shell), "erm-keyboard", kb, erm_vk_free);
   erm_vk_style(kb->shell);
   GtkWidget *scroll = gtk_scrolled_window_new();
   gtk_widget_set_vexpand(scroll, TRUE);
@@ -523,6 +642,19 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
   kb->panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(kb->panel, "erm-keyboard");
   gtk_widget_set_visible(kb->panel, FALSE);
+#ifdef ERM_VK_DOCK
+  kb->scroll = scroll;
+  kb->detached = !private_prompt && GDK_IS_X11_DISPLAY(gtk_widget_get_display(GTK_WIDGET(window)));
+  if (kb->detached) {
+    /* The inactive wrapper must not impose a scrollbar's minimum size
+     * on small desktop windows like the 38 px panel. */
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_EXTERNAL,
+                                   GTK_POLICY_EXTERNAL);
+    /* Keep the panel out of the application tree. Create its X window
+     * only when an editable field in this top level actually needs it. */
+    g_object_ref_sink(kb->panel);
+  } else
+#endif
   if (private_prompt) gtk_overlay_add_overlay(GTK_OVERLAY(kb->shell), kb->panel);
   else gtk_box_append(GTK_BOX(kb->shell), kb->panel);
   kb->strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
@@ -536,7 +668,14 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
     gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
     gtk_box_append(GTK_BOX(kb->strip), kb->words[i]);
   }
-  g_signal_connect(kb->shell, "realize", G_CALLBACK(erm_vk_realized), kb->panel);
+#ifdef ERM_VK_GTKGS
+  g_signal_connect(kb->shell, "unmap", G_CALLBACK(erm_vk_unmap), NULL);
+  g_signal_connect_object(window, "notify::is-active", G_CALLBACK(erm_vk_focus), kb->shell, 0);
+#endif
+#ifdef ERM_VK_DOCK
+  if (!kb->detached)
+#endif
+    g_signal_connect(kb->shell, "realize", G_CALLBACK(erm_vk_realized), kb->panel);
   g_signal_connect_object(window, "notify::focus-widget", G_CALLBACK(erm_vk_focus), kb->shell, 0);
   return kb->shell;
 }

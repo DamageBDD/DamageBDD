@@ -10,7 +10,7 @@ import unittest
 APP = Path(__file__).resolve().parents[2]
 BUILD = APP.parents[1] / "_build/default/lib/erm"
 TOOLS = ("Xvfb", "xvfb-run", "xauth", "herbstluftwm", "herbstclient", "xmessage", "xdotool",
-         "xclip", "cksum", "erl", "epmd")
+         "xclip", "cksum", "erl", "epmd", "xprop")
 SCENARIO = r'''
 set -eu
 hc() { herbstclient "$@"; }
@@ -52,6 +52,45 @@ wait_for hc compare clients.focus.title = Beta
 hc compare clients.focus.floating = false
 beta=$(hc get_attr clients.focus.winid)
 geometry=$(hc get_attr clients.focus.content_geometry)
+
+# The display keyboard has its own X11 window. It must never steal keyboard
+# focus from the picker, which cancels on a genuine focus change.
+keyboard_ready() {
+    local picker dock_owner
+    hc compare clients.focus.class = erm_menu || return 1
+    picker=$(hc get_attr clients.focus.winid)
+    keyboard=$(xdotool search --onlyvisible --name '^ERM Keyboard$') || return 1
+    [[ $keyboard =~ ^[0-9]+$ ]] || return 1
+    dock_owner=$(xprop -id "$keyboard" _ERM_VIRTUAL_KEYBOARD | awk '/\(WINDOW\)/ {print $NF}')
+    [[ $dock_owner =~ ^0x[0-9a-fA-F]+$ ]] || return 1
+    (( dock_owner == picker )) || return 1
+    read -r kb_width kb_height < <(xdotool getwindowgeometry --shell "$keyboard" |
+        awk -F= '/^WIDTH=/ {w=$2} /^HEIGHT=/ {h=$2} END {print w,h}')
+    (( kb_width == screen_width && kb_height >= 150 ))
+}
+
+read -r screen_width screen_height < <(xdotool getdisplaygeometry)
+ERM_VIRTUAL_KEYBOARD=1 "$HLWM_BIN/erm-menu" apps &
+menu_pid=$!
+wait_for keyboard_ready
+xdotool key Escape
+wait "$menu_pid" || test $? = 1
+wait_for hc compare clients.focus.title = Beta
+
+# Select the second item with a virtual q and the bottom-row Enter key.
+# Both keys must go through the focused GTK entry. No synthetic key event
+# or physical Return is sent to the picker in this case.
+printf '%s\0meta\037\037detail\037Editor\n' Other Query > "$HOME/picker-rows"
+ERM_VIRTUAL_KEYBOARD=1 ERM_LAYOUT_PROFILE=pinephone "$HLWM_BIN/erm-menu" windows \
+    < "$HOME/picker-rows" > "$HOME/selected" &
+menu_pid=$!
+wait_for keyboard_ready
+xdotool mousemove --window "$keyboard" "$((kb_width / 20))" "$((kb_height * 37 / 100))" click 1
+hc compare clients.focus.class = erm_menu
+xdotool mousemove --window "$keyboard" "$((kb_width * 3 / 4))" "$((kb_height * 9 / 10))" click 1
+wait "$menu_pid"
+test "$(cat "$HOME/selected")" = 1
+wait_for hc compare clients.focus.title = Beta
 
 # Exercise server keycode lookup, passive grabs and the native Shift mask.
 printf '%s\n' zero one two three four five > "$HOME/rows"
@@ -137,12 +176,13 @@ class MenuX11Tests(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_RUNTIME_DIR": tmp,
                    "CM_DIR": tmp, "USER": "fixture", "PASSWORD_STORE_DIR": tmp + "/store",
                    "LANG": "C.UTF-8", "HLWM_BIN": str(APP / "priv/herbstluftwm/bin"),
-                   "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "GTK_A11Y": "none"}
+                   "GDK_BACKEND": "x11", "GSK_RENDERER": "cairo", "GTK_A11Y": "none",
+                   "ERM_VIRTUAL_KEYBOARD": "0"}
             if "LD_LIBRARY_PATH" in os.environ:
                 env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
             with (Path(tmp) / "wm.log").open("w+") as log:
                 result = subprocess.run(["xvfb-run", "-a", "bash", "-c", SCENARIO], env=env,
-                                        stdout=log, stderr=subprocess.STDOUT, timeout=40)
+                                        stdout=log, stderr=subprocess.STDOUT, timeout=50)
                 log.seek(0)
                 self.assertEqual(result.returncode, 0, log.read()[-4000:])
 

@@ -1,9 +1,11 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "gtknode4.h"
 #include "gtknode4_identity.h"
 #include "gtknode4_motion.h"
 #include "gtknode4_orbit.h"
 #include "gtknode4_clamp.h"
-#include "erm_virtual_keyboard.h"
 
 #include <errno.h>
 #include <math.h>
@@ -23,6 +25,9 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #endif
+
+#define ERM_VK_GTKGS 1
+#include "erm_virtual_keyboard.h"
 
 #define GN4_PROTOCOL_VERSION 1
 #define GN4_GTK_DISPATCH_LIMIT 32

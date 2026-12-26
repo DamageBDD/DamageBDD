@@ -20,13 +20,16 @@ In a full DamageBDD checkout with the default profile, run the following
 from the repository root in an X11 session.
 
 ```sh
+make -C apps/erm/c_src/gtknode4
 rebar3 compile
 apps/erm/priv/herbstluftwm/bin/erm-menu apps
 ```
 
-The existing native GTKGS renderer must be available in the built ERM
-application. If it needs rebuilding, run `make -C apps/erm/c_src/gtknode4`
-before compiling. No renderer source or protocol change is needed.
+The picker starts with search focused. When a physical keyboard is absent
+the [ERM keyboard](virtual-keyboard.md) fills the monitor width. Search stays
+above the results, which scroll as you move the selection. To try this with a
+physical keyboard attached, prefix the launcher command with
+`ERM_VIRTUAL_KEYBOARD=1`.
 
 For a packaged desktop, build and deploy the updated ERM user release
 through the normal installer. The build entry is
