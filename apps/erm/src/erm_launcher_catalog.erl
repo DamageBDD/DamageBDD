@@ -76,7 +76,11 @@ appearance(Name) ->
 %% These existing GTKGS utilities have local UI entry points only. Keep
 %% them off the CLI socket and out of the HTTP application registry.
 utilities() ->
-    [
+    Phone = case os:getenv("ERM_LAYOUT_PROFILE") of
+        "pinephone" -> [{"dialer", "Phone", "call-start", fun erm_dialer:show/0}];
+        _ -> []
+    end,
+    Phone ++ [
         {"operator", "ECAI Operator", "applications-system", fun erm_ecai_operator:show/0},
         {"dose", "Dose", "alarm", fun erm_dose:show/0},
         {"volume", "Volume", "audio-volume-high", fun erm_volume:show/0},

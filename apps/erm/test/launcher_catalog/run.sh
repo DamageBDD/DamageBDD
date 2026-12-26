@@ -6,10 +6,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 export ERL_CRASH_DUMP="$work/crash"
 erlc -DTEST -Werror -o "$work" src/{erm_launcher,erm_launcher_settings}.erl
+erlc -Werror -DTEST -o "$work" src/{erm_modem,erm_dialer}.erl
 erlc -Werror -o "$work" src/{erm_cli_apps,erm_appmenu,erm_launcher_catalog}.erl \
     test/launcher_catalog/erm_launcher_catalog_tests.erl
 erl -boot no_dot_erlang -noshell -pa "$work" -eval '
-    case eunit:test(erm_launcher_catalog_tests, [verbose]) of ok -> halt(); _ -> halt(1) end.'
+    case eunit:test([erm_launcher_catalog_tests, erm_modem, erm_dialer], [verbose]) of ok -> halt(); _ -> halt(1) end.'
 if [[ ${1:-} == --with-gtk ]]; then
     otp=$(erl -boot no_dot_erlang -noshell -eval 'io:format("~ts",[code:root_dir()]), halt().')
     cc -Wall -Wextra -Werror -Wno-deprecated-declarations -ffunction-sections -fdata-sections \
