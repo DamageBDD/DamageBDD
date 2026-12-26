@@ -2,16 +2,43 @@
 -export([start_link/0,init/0]).
 start_link()->proc_lib:start_link(?MODULE,init,[],10000).
 init()->
-    S=gtkgs:server(),
+    {Catalogue,Notice}=lessons(fun ecai_robotics_lessons:all/0),
+    Available=simulator_available(damage_robotics_plan),
+    Ready=case Available of true->Notice; false->simulator_notice() end,
+    case gtkgs:create_tree(root,window_tree(Catalogue,Ready)) of
+        {ok,[W]} ->
+            case map_window(W) of
+                ok ->
+                    proc_lib:init_ack({ok,self()}),
+                    loop([],traffic,Catalogue,Available);
+                {error,_}=Error ->
+                    try gtkgs:destroy(W) catch _:_ -> ok end,
+                    proc_lib:init_ack(Error)
+            end;
+        {error,_}=Error ->
+            %% GTKGS rolls back the partial tree. Keep the failed node in the reply.
+            proc_lib:init_ack(Error)
+    end.
+
+map_window(W) ->
+    case gtkgs:config(W,{map,true}) of
+        ok ->
+            case gtkgs:sync() of
+                ok -> ok;
+                {error,R} -> {error,{sync_failed,R}}
+            end;
+        {error,R} -> {error,{map_failed,R}}
+    end.
+
+window_tree(Catalogue,Ready) ->
     Buttons=[button(rit_red,"Red",{add,{led,red}}),button(rit_green,"Green",{add,{led,green}}),
       button(rit_blue,"Blue",{add,{led,blue}}),button(rit_motor1,"Motor 1",{add,{motor,1,1,1,500}}),
       button(rit_motor2,"Motor 2",{add,{motor,2,1,1,500}}),button(rit_wait,"Wait",{add,{wait,500}}),
       button(rit_undo,"Undo",undo),button(rit_clear,"Clear",clear)],
-    {Catalogue,Notice}=lessons(fun ecai_robotics_lessons:all/0),
     Lessons=[Title || {_,Title,_,_}<-Catalogue],
-    Available=simulator_available(damage_robotics_plan),
-    Ready=case Available of true->Notice; false->simulator_notice() end,
-    {ok,[W]}=gtkgs:create_tree(S,[{window,rit_window,[{title,"ECAI Robotics Lab - Simulator"},{size,{760,720}},{orient,vertical}],[
+    %% A GtkWindow accepts a single child. The vertical box owns all controls.
+    [{window,rit_window,[{title,"ECAI Robotics Lab - Simulator"},{size,{760,720}}],[
+     {frame,rit_content,[{orient,vertical},{expand,true}],[
       {label,rit_banner,[{label,{text,"SIMULATION ONLY | No physical robot connected"}},{border,8}]},
       {listbox,rit_lessons,[{items,Lessons},{proportion,1},{expand,true}]},
       {label,rit_question,[{label,{text,"Choose a lesson or build your own blocks."}}]},
@@ -24,8 +51,8 @@ init()->
       {frame,rit_actions,[{orient,horizontal}],[
        button(rit_run,"Simulate",run),button(rit_save,"Save notebook",save),button(rit_stop,"STOP / clear",clear),button(rit_close,"Close",close)]},
       {label,rit_status,[{label,{text,Ready}}]}
-    ]}]),
-    ok=gtkgs:config(W,{map,true}),ok=gtkgs:sync(),proc_lib:init_ack({ok,self()}),loop([],traffic,Catalogue,Available).
+     ]}
+    ]}].
 
 %% Keep the displayed order and click indices tied to the same snapshot.
 lessons(Load)->
@@ -56,7 +83,9 @@ simulator_notice()->
 button(Id,Title,Data)->{button,Id,[{label,Title},{data,Data},{border,6}]}.
 loop(P,Id,Catalogue,Available)->
     receive
-      {gtkgs,rit_lessons,click,_,[Index,_,true]} when is_integer(Index),Index>=0,Index<length(Catalogue)->
+      {gtkgs,rit_lessons,Event,_,[Index,_,true]}
+        when (Event=:=select orelse Event=:=click),
+             is_integer(Index),Index>=0,Index<length(Catalogue)->
           %% Existing GTKGS lists use zero-based indices.
           {I,_,Q,Plan}=lists:nth(Index+1,Catalogue),
           gtkgs:config(rit_question,{label,{text,Q}}),
@@ -88,6 +117,21 @@ status(T)->gtkgs:config(rit_status,{label,{text,lists:flatten(T)}}).
 
 -ifdef(TEST).
 -include_lib("eunit/include/eunit.hrl").
+
+single_window_child_test()->
+    {Catalogue,Notice}=builtin_lessons(),
+    [{window,rit_window,_,[{frame,rit_content,Opts,Controls}]}]=window_tree(Catalogue,Notice),
+    ?assertEqual(vertical,proplists:get_value(orient,Opts)),
+    ?assertMatch({label,rit_banner,_},lists:keyfind(rit_banner,2,Controls)),
+    ?assertMatch({listbox,rit_plan,_},lists:keyfind(rit_plan,2,Controls)),
+    {label,rit_status,StatusOpts}=lists:keyfind(rit_status,2,Controls),
+    ?assertEqual({text,Notice},proplists:get_value(label,StatusOpts)).
+
+lesson_list_order_test()->
+    Catalogue=[{second,"Blue","Blue?",[{led,blue}]},{first,"Red","Red?",[{led,red}]}],
+    [{window,_,_,[{frame,_,_,Controls}]}]=window_tree(Catalogue,simulator_notice()),
+    {listbox,rit_lessons,Opts}=lists:keyfind(rit_lessons,2,Controls),
+    ?assertEqual(["Blue","Red"],proplists:get_value(items,Opts)).
 
 missing_lessons_test()->
     {Rows,_}=lessons(fun()->erlang:error(undef) end),
