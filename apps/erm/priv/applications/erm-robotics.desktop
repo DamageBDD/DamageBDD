@@ -1,10 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=ECAI Robotics Lab
-Comment=Offline educational robotics simulator
+Comment=Simulate Apitor experiments or run Robot J over Bluetooth with adult approval
 Exec=erm robotics
 TryExec=erm
 Icon=applications-science
 Terminal=false
-Categories=Education;Science;
-Keywords=ECAI;ERM;Apitor;Robotics;Gherkin;Simulator;
+Categories=Education;
+Keywords=ECAI;ERM;Junior;Science;Apitor;Robotics;Gherkin;Simulator;Bluetooth;Robot J;
+StartupWMClass=erm_robotics

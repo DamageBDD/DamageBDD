@@ -45,7 +45,7 @@ tree(File) ->
         "pinephone" -> {360, 640};
         _ -> {700, 600}
     end,
-    [{window, config_window, [{title, "ERM Configuration"}, {wm_class, "erm_config"},
+    [{window, config_window, [{title, "ECAI Configuration"}, {wm_class, "erm_config"},
         {width, W}, {height, H}, {show, false}], [
         {frame, [{orient, vertical}, {spacing, 8}, {margin, 12}], [
             {label, [{label, File}, {wrap, true}]},

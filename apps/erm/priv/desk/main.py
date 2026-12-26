@@ -110,7 +110,7 @@ def scroller():
 
 class Surface(Gtk.ApplicationWindow):
     def __init__(self, app, rect, primary):
-        super().__init__(application=app, title="ERM Desk")
+        super().__init__(application=app, title="ECAI Desktop")
         self.app, self.primary = app, primary
         self.width, self.height = rect.width, rect.height
         self.usable = self.height
@@ -126,7 +126,7 @@ class Surface(Gtk.ApplicationWindow):
         ui.style(self, "desk")
         if app.preview:
             if app.sample:
-                self.set_title("ERM Desk · Preview")
+                self.set_title("ECAI Desktop · Preview")
             self.set_default_size(min(rect.width, 1100), min(rect.height, 680))
             self.set_size_request(240, 180)
             self.connect("size-allocate", self.allocated)
@@ -428,7 +428,7 @@ class Desk(Gtk.Application):
         self.mode = mode
         self.display = Gdk.Display.get_default()
         if not self.display:
-            raise SystemExit("ERM Desk needs an X11 display.")
+            raise SystemExit("ECAI Desktop needs an X11 display.")
         screen = Gdk.Screen.get_default()
         self.hlwm = isinstance(screen, GdkX11.X11Screen) and screen.get_window_manager_name() == "herbstluftwm"
         self.published = None
@@ -521,7 +521,7 @@ class Desk(Gtk.Application):
             try:
                 fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print("ERM Desk is already running. Session D-Bus is unavailable.", file=sys.stderr)
+                print("ECAI Desktop is already running. Session D-Bus is unavailable.", file=sys.stderr)
                 self.quit()
                 return
         if self.mode == "settings":
@@ -762,7 +762,7 @@ if __name__ == "__main__":
     os.dup2(2, 1)
     os.environ.pop("ERM_HLWM_SESSION_TOKEN", None)
     GLib.set_prgname("erm-desk")
-    GLib.set_application_name("ERM Desk")
+    GLib.set_application_name("ECAI Desktop")
     app = Desk(sys.argv[1])
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda: app.quit() or False)
     app.register(None)

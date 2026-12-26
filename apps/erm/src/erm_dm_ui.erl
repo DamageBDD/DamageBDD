@@ -157,14 +157,14 @@ tree(S = #{users := Users, sessions := Sessions}, Arrival) ->
         index_of(maps:get(user, S), username, Users), 3, RowHeight, P),
     SessionsList = listbox(dm_sessions, [maps:get(label, X) || X <- Sessions],
         index_of(maps:get(session, S), id, Sessions), 2, RowHeight, P),
-    [{window, dm_window, [{title, "ERM Sign In"}, {class, Class}, {map, false},
+    [{window, dm_window, [{title, "ECAI Sign In"}, {class, Class}, {map, false},
                           {width, Width}, {height, Height},
                           {min_width, 265}, {min_height, 200} | Role], [
         chooser(Arrival, {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never}], [
             {frame, dm_root, [{orient, vertical}, {spacing, Spacing}, {margin, Margin},
                               {class, 'dm-content'}, {vexpand, true}, {valign, center}], [
                 {frame, dm_header, [{orient, vertical}, {spacing, 3}], [
-                    {label, dm_brand, [{text, "ERM"}, {class, 'dm-brand'}, {align, start}]},
+                    {label, dm_brand, [{text, "ECAI"}, {class, 'dm-brand'}, {align, start}]},
                     {label, dm_title, [{text, "Welcome"}, {class, 'dm-title'}, {align, start}]}
                 ]},
                 {frame, dm_accounts, [{orient, vertical}, {spacing, 6}], [

@@ -8,8 +8,7 @@ case "${ERM_USERSPACE_RELEASE:-}" in erm_user|erm-user) ;; *) echo 'Invalid stan
 build=${REBAR_BUILD_DIR:?Rebar3 3.23 or later must export REBAR_BUILD_DIR to hooks}
 case "$build" in /*) ;; *) build="$root/$build" ;; esac
 release="$build/rel/$ERM_USERSPACE_RELEASE"
-escript "$root/apps/erm/packaging/userspace/verify-release.escript" "$release"
-escript "$root/apps/erm/packaging/desktop/stage-release.escript" "$release" "$root"
+sh "$root/apps/erm/packaging/userspace/stage-desktop.sh" "$release"
 if [ "${ERM_USERSPACE_ACTION:-}" = tar ]; then
     archive="$(dirname -- "$release")/erm-user-desktop.tar.gz"
     temporary=$(mktemp "$archive.tmp.XXXXXXXX")
@@ -19,5 +18,5 @@ if [ "${ERM_USERSPACE_ACTION:-}" = tar ]; then
     trap - EXIT HUP INT TERM
     printf 'Built %s\n' "$archive"
 else
-    printf 'Built standalone desktop release: %s\n' "$release"
+    printf 'Built ECAI Desktop release: %s\n' "$release"
 fi

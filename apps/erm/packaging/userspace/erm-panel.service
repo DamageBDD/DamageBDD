@@ -1,5 +1,5 @@
 [Unit]
-Description=ERM herbstluftwm panel
+Description=ECAI Desktop panel
 PartOf=erm-user.service
 Requisite=erm-user.service
 After=erm-user.service

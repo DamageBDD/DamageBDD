@@ -1,0 +1,32 @@
+#!/bin/sh
+# Isolated stdin/stdout contract fake. No D-Bus or radio.
+set -eu
+if [ "$1" = setup ]; then
+    printf 'SETTING service\nSETTING power\nSETTING scan\n'
+fi
+case "$1" in
+    setup|scan) printf 'DEVICE 10:11:12:13:14:15 ApitorTX-0001\nDEVICE AA:BB:CC:DD:EE:FF ApitorTJ-0021\nDEVICE 01:02:03:04:05:06 Unnamed\nDONE\n'; exit 0 ;;
+    supervised) [ "$2" = AA:BB:CC:DD:EE:FF ] && [ "$3" = ApitorTJ-0021 ] || exit 1 ;;
+    *) exit 2 ;;
+esac
+# Reject the first request, then require a new approval each time.
+if [ ! -e "$HOME/rejected" ]; then
+    touch "$HOME/rejected"
+    echo 'ERROR approval_denied'
+    exit 1
+fi
+echo APPROVED
+echo READY
+read -r answer
+[ "$answer" = GO ] || { echo 'ERROR stopped'; exit 1; }
+echo 'STEP 1'
+case "$4" in
+    l1,w500,l3,w500,l4)
+        printf 'STEP 2\nSTEP 3\nSTEP 4\nSTEP 5\nDONE\n' ;;
+    m111:500)
+        read -r stop
+        [ "$stop" = STOP ]
+        echo 'ERROR stopped'
+        exit 1 ;;
+    *) echo 'ERROR bad_plan'; exit 1 ;;
+esac

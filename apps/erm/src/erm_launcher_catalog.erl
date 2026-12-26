@@ -16,7 +16,7 @@ items(Mode, Shortcuts) ->
     %% entries hidden by the phone profile. Keep distinct apps with equal
     %% display names. An XDG label can never supply a native target.
     Reserved = [<<"erm-", (list_to_binary(Name))/binary>> || {Name, _} <- Registered] ++
-        [<<"erm-node-unlock">>, <<"erm-phone">>, <<"erm-home">>],
+        [<<"erm-node-unlock">>, <<"erm-phone">>, <<"erm-home">>, <<"ecai-junior-robotics">>],
     unique(Native, #{}) ++ installed(Reserved).
 
 %% Home already owns the desktop. Only the role-filtered phone shortcuts
@@ -47,13 +47,13 @@ native(Name, Description) ->
 
 %% Metadata only. A new registry command appears even before an icon is
 %% chosen for it. The applications themselves remain owned by erm_cli_apps.
-appearance("home") -> {"ERM Home", "go-home"};
+appearance("home") -> {"ECAI Home", "go-home"};
 appearance("dashboard") -> {"DamageBDD dashboard", "view-grid"};
 appearance("node-unlock") -> {"Unlock DamageBDD node", "changes-prevent"};
 appearance("phone-settings") -> {"Power & screen", "preferences-desktop-display"};
 appearance("phone-power") -> {"Power menu", "system-shutdown"};
 appearance("chat") -> {"ECAI Chat", "chat-message-new"};
-appearance("workbench") -> {"ERM Workbench", "applications-engineering"};
+appearance("workbench") -> {"ECAI Workbench", "applications-engineering"};
 appearance("robotics") -> {"ECAI Robotics Lab", "applications-science"};
 appearance("locate") -> {"ECAI Locate", "system-search"};
 appearance("lens") -> {"ERM Lens", "camera-video"};
@@ -87,7 +87,7 @@ utilities() ->
         {"zones", "World Clock", "preferences-system-time", fun erm_zones:show/0},
         {"voice-notes", "Voice Notes", "media-record", fun erm_voice_notes:start/0},
         {"share", "Share to ECAI", "document-send", fun erm_share:show/0},
-        {"config", "ERM Configuration", "preferences-system", fun erm_config:show/0},
+        {"config", "ECAI Configuration", "preferences-system", fun erm_config:show/0},
         {"logs", "Log Viewer", "text-x-generic", fun erm_logview:show/0},
         {"nostr", "NostrMini", "mail-message-new", fun erm_nostr_client:show/0},
         {"drishti", "Drishti Bommai", "face-smile", fun erm_drishti_bommai:start/0}

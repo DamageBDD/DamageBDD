@@ -157,9 +157,17 @@ plugin_checks(Source,Raw,State,Fixture) ->
         [{arch,["xorg-xrandr","xorg-xinput","xorg-setxkbmap"]},
          {deb,["x11-xserver-utils","x11-xkb-utils","xinput"]},
          {rpm,["xrandr","xinput","setxkbmap"]}]),
+    lists:foreach(fun({Platform,RadioPackages}) ->
+        check({apitor_runtime,Platform},[],RadioPackages --
+            rebar3_pkg_prv:plat_specs(Metadata,depends,Platform))
+        end,
+        [{arch,["bluez","polkit","polkit-gnome"]},
+         {deb,["bluez","polkitd","lxqt-policykit"]},
+         {rpm,["bluez","polkit","lxqt-policykit"]}]),
     check(plugin_arch_cli_escript,true,lists:member("erlang-core",ArchDependencies)),
     check(plugin_no_damage_dependencies,[],ArchDependencies --
-        ["erlang-core","bash","coreutils","util-linux","systemd","herbstluftwm","tmux","xterm","greetd","mpv",
+        ["bash","coreutils","util-linux","systemd","herbstluftwm","tmux","xterm","greetd","mpv",
+         "erlang-core","bluez","polkit","polkit-gnome",
          "python","dbus","xorg-server","xf86-input-libinput","xorg-xauth","xorg-xdpyinfo",
          "xorg-xrandr","xorg-xinput","xorg-setxkbmap","gtk4",
          "libshumate","libx11","libxcb","openssl","ncurses","zlib","gcc-libs"]).

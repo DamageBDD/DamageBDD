@@ -41,12 +41,13 @@ the new files. The picker can open while the main ERM service is restarting.
 
 Press **Super+Delete** or choose **Applications** from the panel. Type
 `erm` to find the bundled apps, or use a command name such as `erm chat`,
-`erm player` or `erm node-unlock` and press Enter. Keywords such as
-`shorts`, `ECDJ` and `MPV` also work.
+`erm player` or `erm node-unlock` and press Enter. Search for `Apitor` or `robotics` to open
+[ECAI Robotics Lab](ecai_robotics_lab.md). Keywords such as `shorts`, `ECDJ`
+and `MPV` also work.
 
 The picker and ERM Desk share the desktop entries in `priv/applications`.
 The [apps listed by the CLI](erm_cli.md) appear when `erm` is on the
-session's `PATH` and open in the running ERM user service. ERM Desktop
+session's `PATH` and open in the running ERM user service. ECAI Desktop
 Settings and ERM Shot use their own launchers. Shot opens the region
 editor when the packaged `/opt/erm-user/bin/erm-shot` is installed.
 A user entry with the same filename takes priority, including one with

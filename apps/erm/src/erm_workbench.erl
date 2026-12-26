@@ -2448,7 +2448,7 @@ flow(Parent) ->
 
 build(Repo) ->
     W = widget(window, wb_window, gtkgs:server(), [
-        {title, "ERM Workbench"}, {width, 1160}, {height, 840}, {min_width, 760}, {min_height, 560},
+        {title, "ECAI Workbench"}, {width, 1160}, {height, 840}, {min_width, 760}, {min_height, 560},
         {class, "erm_workbench"}, {wm_class, "erm_workbench"}, {wm_instance, "erm_workbench"}]),
     Body = widget(frame, undefined, W, [{orient, vertical}, {margin, 14}, {spacing, 6}, {expand, true}]),
     Header = row(Body),

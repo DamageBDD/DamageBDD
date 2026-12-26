@@ -16,7 +16,11 @@ items() ->
     Locales = locales(env("LC_ALL", env("LC_MESSAGES", env("LANG", "C")))),
     Rows = [{string:casefold(Name), Id, Row} || {Id, Path} <- maps:to_list(Entries),
             #{label := Name} = Row <- [item(Id, Path, Desktops, Locales)]],
-    {ok, [Row || {_, _, Row} <- lists:sort(Rows)]}.
+    %% Leave the old per-user shortcut on disk. Hide the redundant alias only
+    %% when the visible, installed Robotics Lab can take its place.
+    HasLab = lists:keymember("erm-robotics.desktop", 2, Rows),
+    {ok, [Row || {_, Id, Row} <- lists:sort(Rows),
+                 not (HasLab andalso Id =:= "ecai-junior-robotics.desktop")]}.
 
 %% Games and Shop ship descriptors even without a system-wide install.
 %% User/system overrides and each file's TryExec still take priority.

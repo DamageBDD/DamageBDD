@@ -8,6 +8,7 @@ system_service_menu_test() ->
         true = os:putenv(Key, "1"),
         [{submenu, {apps, _}, Apps}, {submenu, {logs, _}, Logs} | _] = erm_tray:default_menu(),
         ?assert(lists:keymember(open_dashboard, 1, Apps)),
+        ?assertEqual([{open_robotics,"ECAI Robotics Lab"}], [E || {open_robotics,_}=E <- Apps]),
         ?assertMatch([{{logs, erm}, _}], Logs),
         lists:foreach(fun(Action) ->
             ?assertNot(lists:keymember(Action, 1, Apps)),

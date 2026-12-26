@@ -10,6 +10,9 @@ import unittest
 APP = Path(__file__).resolve().parents[2]
 PACKAGE = APP / "packaging" / "desktop"
 APPEARANCE_MODULES = ("erm_theme", "erm_appearance")
+ROBOTICS_MODULES = ("erm_launcher_catalog", "erm_robotics_sup", "erm_robotics_app", "erm_robotics_view",
+                    "erm_robotics_kit", "erm_robotics_trial", "erm_robotics_journal", "erm_robotics_live",
+                    "erm_robotics_link")
 GYM_MODULES = ("erm_gym_editor", "erm_gym_planner",
                "erm_gym", "erm_gym_ui", "erm_gym_session", "erm_gym_store", "erm_gym_program", "gymapp_gtkgs")
 SHOP_MODULES = ("erm_shop", "erm_shop_ui", "erm_shop_model", "erm_shop_store",
@@ -408,7 +411,7 @@ class StagingTests(unittest.TestCase):
         shutil.copytree(APP / "priv/tmux", self.release / "lib/erm-0.1.0/priv/tmux",
                         dirs_exist_ok=True)
         shutil.copytree(APP / "priv/erm_gym", self.release / "lib/erm-0.1.0/priv/erm_gym")
-        for name in (*GYM_MODULES, *APPEARANCE_MODULES):
+        for name in (*GYM_MODULES, *APPEARANCE_MODULES, *ROBOTICS_MODULES):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
         shutil.copy2(APP / "priv/bin/erm_tmux_server",
                      self.release / "lib/erm-0.1.0/priv/bin/erm_tmux_server")
@@ -418,7 +421,8 @@ class StagingTests(unittest.TestCase):
                      "erm_cli", "erm_cli_server", "erm_cli_apps", "erm_locate",
                      "erm_locate_watch", "erm_locate_schedule"):
             (self.release / f"lib/erm-0.1.0/ebin/{name}.beam").touch()
-        (self.release / "releases/0.1.0/start.script").write_text('{script,{"fixture","1"},[{primLoad,[yamerl_constr]}]}.\n')
+        (self.release / "releases/0.1.0/start.script").write_text(
+            '{script,{"fixture","1"},[{primLoad,[yamerl_constr,' + ",".join(ROBOTICS_MODULES) + ']}]}.\n')
         self.make_clean_boot()
 
     def tearDown(self):
@@ -673,6 +677,37 @@ class StagingTests(unittest.TestCase):
         p = self.stage()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("erm_mpv_service.beam", p.stderr)
+
+    def test_robotics_is_integrated_in_the_desktop(self):
+        result = self.stage()
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        for destination, source in [
+                ("erm-desktop/erm-robotics.desktop", "priv/applications/erm-robotics.desktop"),
+                ("erm-desktop/org.damagebdd.erm.apitor.policy", "packaging/desktop/org.damagebdd.erm.apitor.policy"),
+                ("erm-user/ecai_robotics_lab.md", "doc/ecai_robotics_lab.md")]:
+            staged = self.release / "share" / destination
+            self.assertEqual((APP / source).read_bytes(), staged.read_bytes())
+            self.assertEqual(0o644, staged.stat().st_mode & 0o777)
+            self.assertFalse(staged.is_symlink())
+
+    def test_robotics_requires_the_launcher_and_embedded_modules(self):
+        app = self.release / "lib/erm-0.1.0"
+        for path in (app / "priv/applications/erm-robotics.desktop", app / "ebin/erm_robotics_link.beam"):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.unlink()
+                try:
+                    result = self.stage()
+                    self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                    self.assertIn(path.name, result.stderr)
+                finally:
+                    path.write_bytes(original)
+        boot = self.release / "releases/0.1.0/start.script"
+        boot.write_text(boot.read_text().replace("erm_robotics_live,", ""))
+        result = self.stage()
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn("robotics_module_missing_from_boot", result.stderr)
+        self.assertIn("erm_robotics_live", result.stderr)
 
     def test_gym_desktop_assets_and_modules_are_required(self):
         priv = self.release / "lib/erm-0.1.0/priv"

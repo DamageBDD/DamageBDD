@@ -70,14 +70,21 @@ class SetupTests(unittest.TestCase):
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text("#!/bin/sh\nexit 0\n")
             p.chmod(0o755)
+        # Setup must validate the port, never run it while staging or installing.
+        self.apitor = self.release / "lib/erm-0.1.0/priv/bin/erm_apitor"
+        self.apitor.parent.mkdir(parents=True)
+        self.apitor.write_text("#!/bin/sh\nexit 99\n")
+        self.apitor.chmod(0o755)
         mappings = {
             "erm-desk.desktop": PACKAGE.parent / "priv/applications/erm-desk.desktop",
+            "erm-robotics.desktop": PACKAGE.parent / "priv/applications/erm-robotics.desktop",
             "greetd.toml": PACKAGE / "greetd/config.toml",
             "greetd-switch.toml": PACKAGE / "greetd/switch.toml",
             "greeter.config": PACKAGE / "sysconfig/greeter.config",
             "session-host.config": PACKAGE / "sysconfig/session-host.config",
         }
-        for name in ["check-switch-vt.py", "erm-greetd-switch.service", "greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
+        for name in ["org.damagebdd.erm.apitor.policy",
+                     "check-switch-vt.py", "erm-greetd-switch.service", "greetd-erm.conf", "erm-session.target", "erm-greeter.sysusers",
                      "erm.portal", "erm-portals.conf", "org.freedesktop.impl.portal.desktop.erm.service",
                      "xdg-desktop-portal-erm.service",
                      "erm-greeter.tmpfiles", "erm_greeter", "erm_session", "install.sh"]:
@@ -118,6 +125,7 @@ class SetupTests(unittest.TestCase):
         self.install()
         for name in ["opt/erm-user/bin/erm-setup", "usr/lib/systemd/user/erm-user.service",
                      "usr/lib/systemd/user/erm-panel.service", "usr/share/applications/erm-desk.desktop",
+                     "usr/share/applications/erm-robotics.desktop",
                      "usr/lib/systemd/user/erm-session.target", "etc/xdg/autostart/erm-autostart.desktop",
                      "usr/share/xsessions/erm-herbstluftwm.desktop", "etc/erm/greeter.config",
                      "etc/greetd/erm.toml", "usr/lib/systemd/system/erm-greetd-switch.service",
@@ -291,6 +299,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertFalse((self.root / "usr/bin/erm").is_symlink())
         self.assertFalse(os.path.lexists(self.root / "usr/share/applications/erm-desk.desktop"))
+        self.assertFalse(os.path.lexists(self.root / "usr/share/applications/erm-robotics.desktop"))
         self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-desk"))
         self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-dm"))
         self.assertFalse(os.path.lexists(self.root / "usr/bin/erm-session"))

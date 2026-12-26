@@ -1,0 +1,233 @@
+%% Exercise the real GTKGS event path. No pixels or hardware are tested.
+-module(erm_robotics_smoke).
+-include_lib("eunit/include/eunit.hrl").
+
+playthrough_test_() -> {timeout, 20, fun playthrough/0}.
+
+%% Use the real registry and supervision path under an isolated, empty
+%% desktop supervisor. Only GTK startup is replaced by the in-memory backend.
+open_lab() ->
+    Call = fun(erm_sup,start_gtknode4,[]) -> ok;
+              (M,F,A) -> apply(M,F,A)
+           end,
+    ok = erm_cli_apps:open_with("robotics",Call),
+    [{erm_robotics_app,Pid,worker,_}] = supervisor:which_children(erm_robotics_sup),
+    Pid.
+
+playthrough() ->
+    {ok, Sup} = gtknode4_sup:start_link(#{mode => fake, backend => erm_games_ui_fake}),
+    unlink(Sup),
+    {ok, Desktop} = supervisor:start_link({local,erm_sup},erm_robotics_sup,[]),
+    unlink(Desktop),
+    try
+        ok = gtknode4:await_ready(1000),
+        App = open_lab(),
+        Ref = monitor(process, App),
+        %% GTKGS names are private to the app. Resolve its registry once.
+        Names = element(6,sys:get_state(gtkgs)),
+        Widget = fun(Name) -> {gtkgs_ref,gtkgs:server(),maps:get({App,Name},Names)} end,
+        Window = Widget(rit_window),
+        ?assertEqual(true,gtkgs:read(Window,map)),
+        ?assertEqual([Widget(rit_content)],gtkgs:read(Window,children)),
+        ?assertEqual(vertical,gtkgs:read(Widget(rit_content),orientation)),
+        ?assertEqual(<<"ECAI Robotics Lab">>,gtkgs:read(Widget(rit_brand),text)),
+        ok = gtkgs:config(Widget(rit_prediction),{text,<<"Draft">>}),
+        ok = gtkgs:config(Window,{show,false}),
+        ?assertEqual(false,gtkgs:read(Window,map)),
+        ?assertEqual(App,open_lab()),
+        await(present,fun()->gtkgs:read(Window,map)=:=true end),
+        ?assertEqual(<<"Draft">>,gtkgs:read(Widget(rit_prediction),text)),
+        exercise(Widget),
+        live_exercise(Widget),
+        click(Widget(rit_close)),
+        receive {'DOWN',Ref,process,App,Reason} -> ?assertEqual(normal,Reason)
+        after 2000 -> error(close_timeout) end,
+        ?assertMatch({error,{object_not_found,_}},gtkgs:inspect(Window))
+    after
+        gen_server:stop(Desktop),
+        gen_server:stop(Sup)
+    end.
+
+exercise(W) ->
+    Lessons = W(rit_lessons),
+    Plan = W(rit_plan),
+    Status = W(rit_status),
+    Save = W(rit_save),
+    Titles = gtkgs:read(Lessons,items),
+    ?assertEqual(10,length(Titles)),
+    ?assertMatch([<<"01",_/binary>>,<<"02",_/binary>>|_],Titles),
+    Traffic = gtkgs:read(Plan,items),
+    ?assertEqual(5,length(Traffic)),
+    ?assertEqual(false,gtkgs:read(W(rit_gherkin),editable)),
+    ?assertEqual(false,gtkgs:read(Save,enabled)),
+    Prediction = <<"I think it ends green.">>,
+    Pulse = <<"Motor two goes backwards.">>,
+    ok = gtkgs:config(W(rit_prediction),{text,Prediction}),
+    select(Lessons,1),
+    await_text(W(rit_title),<<"Motor pulse">>),
+    await(pulse,fun() -> length(gtkgs:read(Plan,items)) =:= 1 end),
+    ?assertEqual(<<>>,gtkgs:read(W(rit_prediction),text)),
+    ok = gtkgs:config(W(rit_prediction),{text,Pulse}),
+    [click(W(Button)) || Button <- [rit_dir,rit_speed,rit_ms,rit_motor2]],
+    await(custom_motor,fun() -> length(gtkgs:read(Plan,items)) =:= 2 end),
+    click(W(rit_step)),
+    await_text(Status,<<"Paused">>),
+    ?assertEqual(false,gtkgs:read(Save,enabled)),
+    click(W(rit_step)),
+    await_text(Status,<<"Complete">>),
+    ?assertEqual(<<"M2   -2000">>,gtkgs:read(W(rit_m2),text)),
+    select(Lessons,0),
+    await_text(W(rit_title),<<"Traffic lights">>),
+    await(traffic,fun() -> gtkgs:read(Plan,items) =:= Traffic end),
+    ?assertEqual(Prediction,gtkgs:read(W(rit_prediction),text)),
+    click(W(rit_clear)),
+    await(clear,fun() -> gtkgs:read(Plan,items) =:= [] end),
+    click(W(rit_reset)),
+    await(reset,fun() -> gtkgs:read(Plan,items) =:= Traffic end),
+    click(W(rit_code_tab)),
+    await(code,fun() -> gtkgs:read(W(rit_code),shown) end),
+    await_text(W(rit_gherkin),<<"Feature:">>),
+    click(W(rit_back)),
+    await(lab,fun() -> gtkgs:read(W(rit_lab),shown) end),
+    click(W(rit_run)),
+    await_text(W(rit_phase),<<"Running">>),
+    click(W(rit_stop)),
+    await_text(Status,<<"Stopped">>),
+    ?assertEqual(Traffic,gtkgs:read(Plan,items)),
+    ?assertEqual(false,gtkgs:read(Save,enabled)),
+    ?assertEqual({ok,[]},erm_robotics_journal:recent(1)),
+    ?assertEqual(Prediction,gtkgs:read(W(rit_prediction),text)),
+    Observation = <<"I saw yellow before green.">>,
+    click(W(rit_run)),
+    await_text(Status,<<"Complete">>),
+    await_text(W(rit_led),<<"GREEN">>),
+    await(save_enabled,fun() -> gtkgs:read(Save,enabled) end),
+    ok = gtkgs:config(W(rit_observation),{text,Observation}),
+    click(W(rit_clear)),
+    await_text(Status,<<"Save your observation">>),
+    ?assertEqual(Traffic,gtkgs:read(Plan,items)),
+    select(Lessons,1),
+    await_text(W(rit_title),<<"Motor pulse">>),
+    ?assertEqual(Pulse,gtkgs:read(W(rit_prediction),text)),
+    select(Lessons,0),
+    await_text(W(rit_title),<<"Traffic lights">>),
+    ?assertEqual(Observation,gtkgs:read(W(rit_observation),text)),
+    click(Save),
+    await_text(Status,<<"Saved">>),
+    {ok,[{_,Note}]} = erm_robotics_journal:recent(2),
+    click(W(rit_book_tab)),
+    await_text(W(rit_saved_note),Observation),
+    [?assertNotEqual(nomatch,binary:match(Note,Text)) ||
+        Text <- [Prediction,Observation,<<"Simulation only">>,<<"LED: green">>,
+                 <<"Motors: stopped">>,<<"Feature:">>]],
+    select(Lessons,6),
+    await_text(W(rit_title),<<"Gear ratio">>),
+    click(W(rit_kind)),
+    click(W(rit_step)),
+    await(gear_inputs,fun() -> gtkgs:read(W(rit_measure),shown) end),
+    ok = gtkgs:config(W(rit_observation),{text,<<"Half a turn">>}),
+    ok = gtkgs:config(W(rit_value_a),{text,<<"12">>}),
+    ok = gtkgs:config(W(rit_value_b),{text,<<"0">>}),
+    click(Save),
+    await_text(Status,<<"Fill both">>),
+    ok = gtkgs:config(W(rit_value_b),{text,<<"24">>}),
+    click(Save),
+    await_text(Status,<<"Saved">>),
+    click(W(rit_book_tab)),
+    await_text(W(rit_saved_note),<<"0.50 output turns">>),
+    await_text(W(rit_saved_note),<<"Manual observation">>),
+    select(W(rit_history),1),
+    await_text(W(rit_saved_note),Observation).
+
+live_exercise(W) ->
+    %% Before simulation a scan is permitted. Nothing is selected automatically.
+    select(W(rit_lessons),2),
+    await_text(W(rit_title),<<"Reversing">>),
+    click(W(rit_live_tab)),
+    await_text(W(rit_live_limit),<<"Finish simulating">>),
+    find_hub(W,rit_setup),
+    ?assertEqual(false,gtkgs:read(W(rit_request),enabled)),
+    click(W(rit_rehearse)),
+    await_text(W(rit_phase),<<"Complete">>),
+    click(W(rit_live_tab)),
+    await(retained_scan,fun()->gtkgs:read(W(rit_request),enabled)=:=true end),
+    ?assertEqual(false,gtkgs:read(W(rit_go),enabled)),
+    click(W(rit_request)),
+    await_text(W(rit_detail),<<"Approval cancelled">>),
+    ?assertEqual(false,gtkgs:read(W(rit_go),enabled)),
+    ?assertEqual(false,gtkgs:read(W(rit_request),enabled)),
+    click(W(rit_back_lab)),
+    select(W(rit_lessons),0),
+    await_text(W(rit_title),<<"Traffic lights">>),
+    click(W(rit_again)),
+    await_text(W(rit_phase),<<"Ready">>),
+    [click(W(rit_step)) || _ <- lists:seq(1,5)],
+    await_text(W(rit_phase),<<"Complete">>),
+    connect_hub(W),
+    ?assertEqual(true,gtkgs:read(W(rit_go),enabled)),
+    ?assertEqual(false,gtkgs:read(W(rit_lab_tab),enabled)),
+    click(W(rit_go)),
+    await_text(W(rit_detail),<<"Writes accepted">>),
+    await_text(W(rit_live_limit),<<"One attempt">>),
+    ?assertEqual(false,gtkgs:read(W(rit_go),enabled)),
+    ?assertEqual(false,gtkgs:read(W(rit_request),enabled)),
+    click(W(rit_back_lab)),
+    ok=gtkgs:config(W(rit_observation),{text,<<"Checked all three colours">>}),
+    click(W(rit_save)),await_text(W(rit_status),<<"Saved">>),
+    {ok,[{_,Entry}]}=erm_robotics_journal:recent(1),
+    ?assertNotEqual(nomatch,binary:match(Entry,<<"Bluetooth transport only">>)),
+    ?assertNotEqual(nomatch,binary:match(Entry,<<"Last requested block: 5">>)),
+    ?assertEqual(nomatch,binary:match(Entry,<<"AA:BB">>)),
+    select(W(rit_lessons),1),
+    await_text(W(rit_title),<<"Motor pulse">>),
+    click(W(rit_reset)),await_text(W(rit_phase),<<"Ready">>),
+    click(W(rit_step)),await_text(W(rit_phase),<<"Complete">>),
+    connect_hub(W),
+    click(W(rit_emergency)),await_text(W(rit_detail),<<"Cancelled">>),
+    %% Cancelling before GO leaves a simulated trial eligible for a fresh
+    %% connection. Stopping after GO consumes that trial.
+    find_hub(W,rit_scan),click(W(rit_request)),await_text(W(rit_live_status),<<"Approved for one run">>),
+    click(W(rit_go)),
+    await_text(W(rit_detail),<<"Sending 1 of 1">>),
+    click(W(rit_emergency)),await_text(W(rit_detail),<<"Cancelled">>),
+    await_text(W(rit_live_limit),<<"One attempt">>),
+    click(W(rit_back_lab)),
+    await_text(W(rit_observe_hint),<<"Run interrupted">>),
+    click(W(rit_again)),await_text(W(rit_phase),<<"Ready">>),
+    ?assertEqual(true,gtkgs:read(W(rit_sim),enabled)).
+
+find_hub(W,Button) ->
+    click(W(Button)),
+    await_text(W(rit_detail),<<"Select your hub">>),
+    ?assertEqual(false,gtkgs:read(W(rit_request),enabled)),
+    select(W(rit_hubs),0),
+    await_text(W(rit_detail),<<"Robot X (ApitorTX-0001) is scan only">>),
+    ?assertEqual(false,gtkgs:read(W(rit_request),enabled)),
+    select(W(rit_hubs),2),
+    await_text(W(rit_detail),<<"Unknown (Unnamed) is scan only">>),
+    ?assertEqual(false,gtkgs:read(W(rit_request),enabled)),
+    select(W(rit_hubs),1),
+    await_text(W(rit_detail),<<"Possible Robot J">>).
+connect_hub(W) ->
+    click(W(rit_live_tab)),
+    await(live,fun()->gtkgs:read(W(rit_live),shown) end),
+    find_hub(W,rit_scan),
+    ?assertEqual(true,gtkgs:read(W(rit_request),enabled)),
+    click(W(rit_request)),
+    await_text(W(rit_live_status),<<"Approved for one run">>).
+click(Widget) -> inject(Widget,clicked,#{}).
+select(Widget,I) -> inject(Widget,selection_changed,#{index=>I,selected=>true}).
+inject(Widget,Event,Payload) ->
+    Id = gtkgs:read(Widget,native_id),
+    ok = gtknode4:call({inject,Id,Event,Payload},1000).
+
+await_text(Widget,Text) ->
+    await(Text,fun() -> binary:match(gtkgs:read(Widget,text),Text) =/= nomatch end).
+await(Tag,Check) -> await(Tag,Check,erlang:monotonic_time(millisecond)+4500).
+await(Tag,Check,Deadline) ->
+    Now = erlang:monotonic_time(millisecond),
+    case Check() of
+        true -> ok;
+        false when Now < Deadline -> timer:sleep(10),await(Tag,Check,Deadline);
+        false -> error({timeout,Tag})
+    end.

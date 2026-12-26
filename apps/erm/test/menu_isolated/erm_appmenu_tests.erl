@@ -10,6 +10,8 @@ bundled_apps_test() ->
         Model = erm_menu_model:new(Rows, 8, true),
         lists:foreach(fun({Name, _}) -> check_app(Name, Model, Rows) end,
                       erm_cli_apps:list()),
+        [?assertEqual("erm-robotics.desktop", selected(Model, Q)) ||
+            Q <- [<<"Apitor">>, <<"Junior">>, <<"ECAI Robotics">>]],
         ?assertEqual("erm-lens.desktop", selected(Model, <<"shorts">>)),
         ?assertEqual("erm-dj.desktop", selected(Model, <<"ECDJ">>)),
         ?assertEqual("erm-player.desktop", selected(Model, <<"MPV">>)),
@@ -35,6 +37,16 @@ check_app(Name, Model, Rows) ->
 selected(Model, Text) ->
     {ok, {desktop, Path, _}} = erm_menu_model:selection(erm_menu_model:query(Model, Text)),
     filename:basename(Path).
+
+robotics_upgrade_test() ->
+    with_dirs(fun(User, First, _) ->
+        app(User, "ecai-junior-robotics", "Old shortcut", ""),
+        ?assertEqual([<<"Old shortcut">>], labels()),
+        app(First, "erm-robotics", "ECAI Robotics Lab", ""),
+        ?assertEqual([<<"ECAI Robotics Lab">>], labels()),
+        write(User, "erm-robotics", "[Desktop Entry]\nHidden=true\n"),
+        ?assertEqual([<<"Old shortcut">>], labels())
+    end).
 
 precedence_test() ->
     with_dirs(fun(User, First, Last) ->

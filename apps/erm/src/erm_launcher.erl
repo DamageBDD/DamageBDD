@@ -46,11 +46,11 @@ close() ->
     end.
 
 init({desktop, #{window := Options, shortcuts := Shortcuts}}) ->
-    Titled = lists:keystore(title, 1, Options, {title, "ERM Desktop"}),
+    Titled = lists:keystore(title, 1, Options, {title, "ECAI Desktop"}),
     Window = lists:keystore(window_role, 1, Titled, {window_role, "erm-phone-desktop"}),
     build(desktop, Window, Shortcuts);
 init(_Config) ->
-    build(launcher, [{title, "ERM Applications"}, {wm_class, "erm_launcher"},
+    build(launcher, [{title, "ECAI Applications"}, {wm_class, "erm_launcher"},
                      {width, 360}, {height, 560}, {show, false}], []).
 
 build(Mode, Window, Shortcuts) ->

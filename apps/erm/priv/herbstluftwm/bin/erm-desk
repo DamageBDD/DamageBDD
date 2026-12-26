@@ -13,12 +13,12 @@ status() {
     log=$(herbstclient getenv ERM_DESK_LOG 2>/dev/null) || log=
     if [[ -n $log ]]; then printf 'Startup log  %s\n' "$log"; fi
     # Older running instances predate the WM registration. Exclude the GTK
-    # leader, previews and unrelated windows with "ERM Desk" in their title.
+    # leader, previews and unrelated windows with a similar title.
     if [[ -z $ids ]] && command -v xwininfo >/dev/null; then
-        ids=$(LC_ALL=C xwininfo -root -tree | awk '/"ERM Desk": \("erm-desk" / {printf "%s ",$1}')
+        ids=$(LC_ALL=C xwininfo -root -tree | awk '/"(ECAI Desktop|ERM Desk)": \("erm-desk" / {printf "%s ",$1}')
     fi
     if [[ -z $ids ]]; then
-        printf 'No ERM Desk windows registered on %s. Run herbstclient reload after an upgrade.\n' "${DISPLAY:-this display}" >&2
+        printf 'No ECAI Desktop windows registered on %s. Run herbstclient reload after an upgrade.\n' "${DISPLAY:-this display}" >&2
         return 1
     fi
     clients=$(herbstclient list_clients) || return 1
@@ -67,7 +67,7 @@ if [[ -n $ebin && -r $ebin/erm_desk.beam && -r $ebin/erm_desk_weather.beam ]] &&
 fi
 desktop=${release:-/opt/erm-user}/bin/erm-desktop
 if [[ ! -x $desktop ]]; then
-    printf 'ERM Desk requires a built checkout or an installed desktop release. Could not run %s\n' "$desktop" >&2
+    printf 'ECAI Desktop requires a built checkout or an installed desktop release. Could not run %s\n' "$desktop" >&2
     exit 69
 fi
 exec "$desktop" desk "$mode"

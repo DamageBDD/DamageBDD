@@ -115,6 +115,20 @@ class DesktopFiles(unittest.TestCase):
         self.assertEqual(files.pinned([{}, None, "\udcfe.desktop", "x" * 4096 + ".desktop",
                                        "/tmp/a.desktop", "../b.desktop", "a\0.desktop"]), [])
 
+    def test_robotics_upgrade_keeps_pins_and_hides_only_the_redundant_shortcut(self):
+        old = "ecai-junior-robotics.desktop"
+        lab = "erm-robotics.desktop"
+        with patch.object(files, "_BUNDLED", self.root), \
+             patch.object(GLib, "get_user_data_dir", return_value=str(self.root)), \
+             patch.object(GLib, "get_system_data_dirs", return_value=[]), \
+             patch.object(Gio.DesktopAppInfo, "new", side_effect=TypeError), \
+             patch.object(Gio.AppInfo, "get_all", return_value=[]):
+            (self.root / old).write_text(ENTRY)
+            self.assertEqual([item.key for item in files.applications()], [old])
+            (self.root / lab).write_text(ENTRY)
+            self.assertEqual([item.key for item in files.applications()], [lab])
+            self.assertEqual([item.key for item in files.pinned([old])], [old])
+
     def test_xdg_apps_locales_and_trash_in_private_home(self):
         # Start fresh so GLib has never cached host XDG values. Real GIO
         # lookup and Trash paths are exercised, all launches intercepted.

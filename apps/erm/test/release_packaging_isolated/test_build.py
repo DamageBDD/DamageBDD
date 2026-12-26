@@ -30,7 +30,7 @@ class BuildTests(unittest.TestCase):
         self.desktop = self.root / "apps/erm/packaging/desktop"
         self.userspace.mkdir(parents=True)
         self.desktop.mkdir(parents=True)
-        for name in ["build.sh", "rebar3.sh", "require-build-context.sh", "build-native.sh", "stage-release.sh"]:
+        for name in ["build.sh", "rebar3.sh", "require-build-context.sh", "build-native.sh", "stage-desktop.sh", "stage-release.sh"]:
             shutil.copy2(SOURCE / "apps/erm/packaging/userspace" / name, self.userspace / name)
         shutil.copytree(SOURCE / "apps/erm/packaging/userspace/pkg-bin", self.userspace / "pkg-bin")
         shutil.copy2(SOURCE / "apps/erm/packaging/desktop/build.sh", self.desktop / "build.sh")
@@ -68,7 +68,14 @@ sys.exit(int(os.environ.get('BUILD_TEST_FPM_EXIT', '0')))
 import json, os, sys
 with open(os.environ['BUILD_TEST_LOG'], 'a') as out:
     out.write(json.dumps({'command': 'make', 'argv': sys.argv[1:]}) + '\\n')
-sys.exit(int(os.environ.get('BUILD_TEST_NATIVE_EXIT', '0')))
+status = int(os.environ.get('BUILD_TEST_NATIVE_EXIT', '0'))
+if not status and sys.argv[-1] == 'all' and not os.environ.get('BUILD_TEST_SKIP_HELPER'):
+    from pathlib import Path
+    out = Path(os.environ['APITOR_BINDIR']) / 'erm_apitor'
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text('production helper fixture')
+    out.chmod(0o644 if os.environ.get('BUILD_TEST_NO_EXEC') else 0o755)
+sys.exit(status)
 """)
         self.command("escript", """
 import json, os, subprocess, sys
@@ -99,6 +106,11 @@ if not status:
     target = Path(sys.argv[2]) / 'bin/erm-setup'
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text('staged desktop helper\\n')
+    share = Path(sys.argv[2]) / 'share/erm-desktop'
+    share.mkdir(parents=True, exist_ok=True)
+    for asset in ('erm-robotics.desktop', 'org.damagebdd.erm.apitor.policy'):
+        if asset != os.environ.get('BUILD_TEST_SKIP_ASSET'):
+            (share / asset).write_text(asset)
 sys.exit(status)
 """)
         shutil.copy2(self.bin / "escript", self.otp / "bin/escript")
@@ -121,7 +133,9 @@ sys.exit(status)
         env = self.env.copy()
         build = self.root / "custom build"
         release = build / "rel" / name
-        release.mkdir(parents=True)
+        app = release / "lib/erm-1/ebin/erm.app"
+        app.parent.mkdir(parents=True)
+        app.touch()
         (release / "payload").write_text("release payload\n")
         env.update(ERM_USERSPACE_BUILD="1", ERM_USERSPACE_CONFIG_READY="1",
                    ERM_USERSPACE_ACTION=action, ERM_USERSPACE_RELEASE=name, REBAR_BUILD_DIR=str(build))
@@ -409,14 +423,50 @@ sys.exit(status)
         self.assertEqual(29, result.returncode)
         self.assertEqual(["-C", str(self.root / "apps/erm/c_src"), "-f", "Makefile.dm"], self.records()[0]["argv"])
 
+    def test_native_preflight_checks_apitor_development_tools(self):
+        env = dict(self.env, ERM_USERSPACE_BUILD="1", ERM_USERSPACE_CONFIG_READY="1")
+        result = self.run_script(self.userspace / "build-native.sh", env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(["-C", str(self.root / "apps/erm/c_src/apitor"), "check"], self.records()[-1]["argv"])
+
+    def test_release_refreshes_a_cached_apitor_port(self):
+        env, release = self.stage_environment()
+        helper = release / "lib/erm-1/priv/bin/erm_apitor"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("stale")
+        result = self.run_script(self.userspace / "stage-release.sh", env=env)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("production helper fixture", helper.read_text())
+        self.assertTrue(os.access(helper, os.X_OK))
+
+    def test_incomplete_robotics_payload_never_reaches_archive(self):
+        env, release = self.stage_environment("tar")
+        for key, value, error in [
+                ("BUILD_TEST_NATIVE_EXIT", "29", 29),
+                ("BUILD_TEST_SKIP_HELPER", "1", 66),
+                ("BUILD_TEST_NO_EXEC", "1", 66),
+                ("BUILD_TEST_SKIP_ASSET", "org.damagebdd.erm.apitor.policy", 66),
+                ("BUILD_TEST_SKIP_ASSET", "erm-robotics.desktop", 66)]:
+            with self.subTest(key=key, value=value):
+                shutil.rmtree(release / "share", ignore_errors=True)
+                shutil.rmtree(release / "lib/erm-1/priv", ignore_errors=True)
+                result = self.run_script(self.userspace / "stage-release.sh", env={**env, key: value})
+                self.assertEqual(error, result.returncode, result.stderr)
+                self.assertFalse((release.parent / "erm-user-desktop.tar.gz").exists())
+
     def test_tar_contains_staged_desktop_payload(self):
         env, release = self.stage_environment("tar")
         result = self.run_script(self.userspace / "stage-release.sh", env=env)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(["verify-release.escript", "stage-release.escript"], [x["command"] for x in self.records()])
+        self.assertEqual(["verify-release.escript", "stage-release.escript", "make"], [x["command"] for x in self.records()])
         with tarfile.open(release.parent / "erm-user-desktop.tar.gz") as archive:
             self.assertEqual(b"staged desktop helper\n", archive.extractfile("./bin/erm-setup").read())
             self.assertEqual(b"release payload\n", archive.extractfile("./payload").read())
+            helper = archive.getmember("./lib/erm-1/priv/bin/erm_apitor")
+            self.assertEqual(0o755, helper.mode)
+            self.assertEqual(b"production helper fixture", archive.extractfile(helper).read())
+            for asset in ("erm-robotics.desktop", "org.damagebdd.erm.apitor.policy"):
+                self.assertTrue(archive.getmember("./share/erm-desktop/" + asset).isfile())
         self.assertEqual([], list(release.parent.glob("*.tmp.*")))
 
     def test_verification_failure_prevents_staging_and_tar(self):
@@ -441,6 +491,8 @@ sys.exit(status)
         records = self.records()
         self.assertEqual([str(release)], records[0]["argv"])
         self.assertEqual([str(release), str(self.root)], records[1]["argv"])
+        self.assertEqual(["-C", str(self.root / "apps/erm/c_src/apitor"), "all"], records[2]["argv"])
+        self.assertTrue(os.access(release / "lib/erm-1/priv/bin/erm_apitor", os.X_OK))
         self.assertFalse((release.parent / "erm-user-desktop.tar.gz").exists())
 
 

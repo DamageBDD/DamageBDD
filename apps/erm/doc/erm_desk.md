@@ -43,7 +43,7 @@ the existing renderer and refreshes its settings.
 | `erm-desk status` | Check X11 window types, stacking hints and WM ownership, and show the startup log path |
 | `erm-desk stop` | End this display's instance until the next session start or WM reload |
 
-Open **ERM Desktop Settings** from the application menu when windows cover
+Open **ECAI Desktop Settings** from the application menu when windows cover
 the desktop. Settings opened outside a running desktop still save your choices.
 Settings are stored under `$XDG_CONFIG_HOME/erm/desk.json`, normally
 `~/.config/erm/desk.json`. To opt out across logins put `ERM_DESK=off` in

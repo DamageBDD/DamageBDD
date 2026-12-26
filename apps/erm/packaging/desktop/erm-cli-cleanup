@@ -24,6 +24,13 @@ done
 if [ -e "$prefix/opt/erm-user/bin/erm" ] || [ -L "$prefix/opt/erm-user/bin/erm" ]; then
     exit 0
 fi
+# Never remove an administrator's replacement or follow a link outside
+# the staging root. Match the exact bytes accepted by erm-setup.
+action=$prefix/usr/share/polkit-1/actions/org.damagebdd.erm.apitor.policy
+if [ "$(realpath -m -- "$action")" = "$action" ] && [ -f "$action" ] && [ ! -L "$action" ] &&
+    [ "$(sha256sum < "$action")" = '6c53d03e3374fe145ed196ef67670e86016960a76550f332d09c9391896bab0b  -' ]; then
+    rm -- "$action"
+fi
 for name in erm erm-shell erm-desk erm-dm erm-session elocate; do
     alias=$prefix/usr/bin/$name
     case "$name" in erm-dm) target=erm-login-manager ;; *) target=$name ;; esac
@@ -32,7 +39,8 @@ for name in erm erm-shell erm-desk erm-dm erm-session elocate; do
     fi
 done
 # Remove only setup's XDG metadata links, preserving local replacements.
-for path in usr/share/applications/erm-desk.desktop usr/lib/systemd/user/xdg-desktop-portal-erm.service \
+for path in usr/share/applications/erm-desk.desktop usr/share/applications/erm-robotics.desktop \
+        usr/lib/systemd/user/xdg-desktop-portal-erm.service \
         usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service \
         usr/share/xdg-desktop-portal/portals/erm.portal usr/share/xdg-desktop-portal/erm-portals.conf; do
     parent=$prefix/${path%/*}
