@@ -191,12 +191,34 @@ statistics, even when there is only room for the count.
 | Activity or Super+Ctrl+I | Inspect CPU, memory, network, storage, uptime and available sensors. The ERM menu includes activity when the strip is hidden. |
 | World clock | Hover over the local time or a pinned city. Click or press Super+Ctrl+T to pin the clock and search by city, region, abbreviation or offset, including `UTC+05:30`. Scroll to browse installed time zones. |
 | KDE Connect | Hover for devices or click to pin. The first number counts connected devices and the second counts devices available to pair. |
+| Wi-Fi | Click the signal icon beside the tray to choose a wireless network. Hover for the connection name and signal strength. |
 | Tray | Click to activate. StatusNotifier actions include right-click menus, middle-click and wheel input when supported. The arrow cycles through crowded pages. |
 
 The two shortcuts follow the configured primary modifier. From a terminal,
 `herbstclient emit_hook erm_panel clock` and `herbstclient emit_hook erm_panel activity`
 toggle the same views. The clock reads local IANA TZif files including aliases
 and seasonal changes. The sun indicates 06:00–17:59 local civil time.
+
+### Wi-Fi
+
+In a signed-in desktop or phone session, click or tap the Wi-Fi icon beside
+the tray. Select a network, enter its password if requested and press
+**Connect**. The current network appears first. Select it to **Disconnect**.
+Use **Rescan** to request a fresh scan. Turning Wi-Fi off affects the
+computer's wireless radio. You can reopen the picker with
+`herbstclient emit_hook erm_panel wifi`.
+
+New connections are temporary unless you select **Save and auto-connect**.
+This asks NetworkManager to save a profile for your account. A saved
+profile uses its existing authentication settings. For hidden networks,
+new enterprise profiles or saved password changes, use **Manage connections**
+when the optional `nm-connection-editor` is installed.
+
+The picker uses the system NetworkManager service and the signed-in user's
+existing permissions. It prefers the connected Wi-Fi adapter. Systems
+without a managed wireless adapter show its status and keep the rest
+of the panel available. Passwords go through a masked GTKGS entry and
+D-Bus. ERM never includes them in command arguments or panel status.
 
 ### KDE Connect
 

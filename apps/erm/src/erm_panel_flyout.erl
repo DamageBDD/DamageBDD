@@ -17,7 +17,7 @@ open(Kind,Bar,Pin,S) ->
     Rect = geometry(Bar,Size,Edge),
     Win = erm_panel_view:window(Title,Rect,overlay),
     Touch = maps:get(phone,Bar,false) andalso
-        (Kind =:= windows orelse Kind =:= menu orelse Kind =:= tags orelse is_tuple(Kind)),
+        (Kind =:= wifi orelse Kind =:= windows orelse Kind =:= menu orelse Kind =:= tags orelse is_tuple(Kind)),
     Sheet = col(maps:get(win,Win),if
         Touch, element(3,Rect)<440 -> "ep_sheet ep_touch ep_narrow";
         Touch -> "ep_sheet ep_touch";
@@ -32,6 +32,7 @@ open(Kind,Bar,Pin,S) ->
     View = case Kind of
         clock -> clock(Sheet,P,S);
         activity -> stats(Sheet,P);
+        wifi -> erm_panel_wifi_ui:open(Sheet,P,maps:get(wifi,S,#{state=>loading,rows=>[]}));
         kdeconnect -> erm_panel_devices:open(Sheet,P,maps:get(kdeconnect,S));
         windows ->
             %% Retain the anchor, not a stale copy of the desktop or tray.
@@ -84,6 +85,8 @@ follow(P,_,_) -> P.
 
 spec(clock,_) -> {"World clock",{right,490,566},[]};
 spec(activity,_) -> {"System activity",{activity,472,466},[]};
+spec(wifi,#{phone:=true}) -> {"Wi-Fi",{right,680,1080},[]};
+spec(wifi,_) -> {"Wi-Fi",{right,430,570},[]};
 spec(windows,#{monitor:=D}=Bar) ->
     {Tag,Rows} = window_groups(D),
     #{width:=W,height:=H} = Layout = window_plan(Bar,Rows),
@@ -179,7 +182,8 @@ pin(#{xid:=X}=P) ->
     P#{pinned=>true}.
 
 close(none) -> ok;
-close(#{win:=Win,xid:=X,kind:=Kind}) ->
+close(#{win:=Win,xid:=X,kind:=Kind}=P) ->
+    case Kind of wifi -> erm_panel_wifi_ui:clear(P); _ -> ok end,
     erm_panel_x11:unfocus(X),
     gtkgs:destroy(Win),
     case Kind of

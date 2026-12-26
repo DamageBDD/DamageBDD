@@ -34,11 +34,12 @@ pinephone_layout_test() ->
     [begin
         Layout = ?V:layout(W,true),
         #{meter_width:=Meter,tag_budget:=Budget,clock_width:=Clock,device_width:=Device,
-          net_width:=Net,ram_width:=Ram} = Layout,
-        ?assert(Meter>=108),
+          net_width:=Net,ram_width:=Ram,wifi_width:=Wifi} = Layout,
+        ?assert(Meter>=84),
+        ?assert(Wifi>=44),
         ?assert(Budget>=0),
         Bar = Layout#{rect=>{0,0,W,96},icons=>[]},
-        Start = W-Clock-Device-Net-Ram-Meter,
+        Start = W-Clock-Wifi-Device-Net-Ram-Meter,
         ?assertEqual(windows,?V:hit(Bar,Start-1,20)),
         ?assertEqual(activity,?V:hit(Bar,Start,20)),
         ?assertEqual(activity,?V:hit(Bar,Start+Meter-1,20)),
@@ -55,12 +56,14 @@ phone_tray_targets_test() ->
     %% StatusNotifier icons share the reduced portrait width.
     [begin
         #{slot_width:=Slot,capacity:=Cap,clock_width:=Clock,meter_width:=Meter,
-          count_width:=Count,brand_width:=Menu} = L = ?V:layout(W,true),
+          count_width:=Count,brand_width:=Menu,wifi_width:=Wifi} = L = ?V:layout(W,true),
         ?assert(Menu>=48 andalso Count>=48),
         ?assert(Slot>=40 andalso Cap>=2),
         Left = W-Clock-2*Slot,
-        ?assert(Left>=Menu+Count+Meter),
+        ?assert(Left>=Menu+Count+Meter+Wifi),
         B = L#{rect=>{0,0,W,96},icons=>[#{id=>mail}],icon_x=>Left,primary=>true,tray_total=>2},
+        ?assertEqual(wifi,?V:hit(B,Left-Wifi,20)),
+        ?assertEqual(wifi,?V:hit(B,Left-1,20)),
         ?assertEqual({icon,mail},?V:hit(B,Left,20)),
         ?assertEqual({icon,mail},?V:hit(B,Left+Slot-1,20)),
         ?assertEqual(bar,?V:hit(B,Left+Slot,20)),
@@ -68,8 +71,66 @@ phone_tray_targets_test() ->
         ?assertEqual(windows,?V:hit(B,?V:count_anchor(B),20)),
         More = B#{tray_total=>3,icon_x=>Left+Slot},
         ?assertEqual(bar,?V:hit(More,Left,20)),
+        ?assertEqual(wifi,?V:hit(More,Left-1,20)),
         ?assertEqual(?V:count_anchor(B),?V:count_anchor(More))
     end || W <- [360,480,640,720]].
+
+wifi_layout_test() ->
+    %% Full trays include space for a page arrow even at capacity one.
+    [begin
+        L = ?V:layout(W,Phone),
+        Tray = max(2,maps:get(capacity,L))*maps:get(slot_width,L,26),
+        Fixed = lists:sum([maps:get(K,L) || K <- [clock_width,wifi_width,brand_width,
+            count_width,device_width,meter_width,net_width,ram_width]]),
+        ?assert(Fixed+Tray+148*maps:get(pins,L)+maps:get(tag_budget,L)=<W),
+        Bar = L#{rect=>{104,40,W,38},icons=>[],primary=>false},
+        Right = 104+W-maps:get(clock_width,L),
+        ?assertEqual(wifi,?V:hit(Bar,Right-maps:get(wifi_width,L),41)),
+        ?assertEqual(wifi,?V:hit(Bar,Right-1,41)),
+        ?assertEqual(clock,?V:hit(Bar,Right,41))
+    end || W <- [320,360,400,435,440,480,500,640,660,720,760,800,850,960,1110,1200,1440,1920],
+           Phone <- [true,false]].
+
+wifi_button_test() ->
+    Initial = maps:from_list(?V:wifi_button(7,56,96)),
+    ?assertMatch(#{data:={open,7,wifi},width:=56,icon_size:=36},Initial),
+    Options = fun(View) -> maps:from_list(?V:wifi_options({44,38},View)) end,
+    [begin
+        #{icon_name:=Icon,tooltip:=Hint,accessible_label:=Hint} = Options(#{state=>State}),
+        ?assertEqual(<<"network-wireless-",Suffix/binary,"-symbolic">>,Icon),
+        ?assertMatch({_,_},binary:match(Hint,<<"Choose a network">>))
+    end || {State,Suffix} <- [{loading,<<"acquiring">>},{connecting,<<"acquiring">>},
+        {disconnected,<<"offline">>},{unavailable,<<"disabled">>},{off,<<"disabled">>},
+        {no_adapter,<<"hardware-disabled">>},{connected,<<"connected">>}]],
+    Connected = #{state=>connected,ssid=><<"Guest\n",16#202E/utf8,"Cafe">>,strength=>83},
+    #{tooltip:=Tip,icon_name:=Good} = Options(Connected),
+    ?assertMatch({_,_},binary:match(Tip,<<"Guest  Cafe">>)),
+    ?assertMatch({_,_},binary:match(Tip,<<"83%">>)),
+    ?assertEqual(<<"network-wireless-signal-excellent-symbolic">>,Good),
+    ?assertMatch(#{icon_name:= <<"network-wireless-signal-weak-symbolic">>},
+                 Options(Connected#{ssid=><<255>>,strength=>15})),
+    ?assertMatch(#{icon_name:= <<"network-wireless-hardware-disabled-symbolic">>},
+                 Options(#{state=>off,hardware_enabled=>false})).
+
+wifi_repaint_test() ->
+    %% Capture the real GTKGS config call. Repeating an identical update must
+    %% not issue a second call or replace the button's click target.
+    Ref = {gtkgs_ref,self(),41},
+    Bar = #{wifi_button=>Ref,wifi_width=>44,rect=>{0,0,1024,38}},
+    View = #{state=>connected,ssid=><<"Cafe">>,strength=>63},
+    Owner = self(),
+    Worker = spawn_link(fun() -> Owner ! {painted,?V:wifi(Bar,View)} end),
+    receive
+        {'$gen_call',From,{config,Worker,Ref,Options}} ->
+            gen_server:reply(From,ok),
+            ?assertEqual(?V:wifi_options({44,38},View),Options),
+            ?assertNot(proplists:is_defined(data,Options))
+    after 1000 -> error(no_wifi_update)
+    end,
+    receive
+        {painted,Updated} -> ?assertEqual(Updated,?V:wifi(Updated,View))
+    after 1000 -> error(no_wifi_result)
+    end.
 
 phone_windows_test() ->
     R = #{id=><<"0x1">>,title=><<"ECAI Chat">>,app=><<"erm_chat">>,
@@ -167,18 +228,20 @@ hover_regions_test() ->
     Hit = fun(X) -> ?V:hit(Wide,X,858) end,
     ?assertEqual(menu,Hit(400)),
     ?assertEqual(bar,Hit(476)),
-    ?assertEqual(bar,Hit(575)),
-    ?assertEqual(windows,Hit(576)),
-    ?assertEqual(windows,Hit(1087)),
-    ?assertEqual(windows,Hit(1088)),
-    ?assertEqual(1120,?V:count_anchor(Wide)),
-    ?assertEqual(windows,Hit(1151)),
-    ?assertEqual(activity,Hit(1152)),
-    ?assertEqual(activity,Hit(1645)),
-    ?assertEqual(clock,Hit(1646)),
-    ?assertEqual(clock,Hit(1941)),
-    ?assertEqual(kdeconnect,Hit(1942)),
-    ?assertEqual(kdeconnect,Hit(2041)),
+    ?assertEqual(bar,Hit(531)),
+    ?assertEqual(windows,Hit(532)),
+    ?assertEqual(windows,Hit(1043)),
+    ?assertEqual(windows,Hit(1044)),
+    ?assertEqual(1076,?V:count_anchor(Wide)),
+    ?assertEqual(windows,Hit(1107)),
+    ?assertEqual(activity,Hit(1108)),
+    ?assertEqual(activity,Hit(1601)),
+    ?assertEqual(clock,Hit(1602)),
+    ?assertEqual(clock,Hit(1897)),
+    ?assertEqual(kdeconnect,Hit(1898)),
+    ?assertEqual(kdeconnect,Hit(1997)),
+    ?assertEqual(wifi,Hit(1998)),
+    ?assertEqual(wifi,Hit(2041)),
     ?assertEqual(bar,Hit(2042)),
     ?assertEqual({icon,mail},Hit(2068)),
     ?assertEqual(bar,Hit(2094)),
@@ -186,11 +249,13 @@ hover_regions_test() ->
     Small = (?V:layout(360))#{rect=>{0,0,360,40},icons=>[]},
     ?assertEqual(menu,?V:hit(Small,35,12)),
     ?assertEqual(bar,?V:hit(Small,37,12)),
-    ?assertEqual(bar,?V:hit(Small,179,12)),
-    ?assertEqual(windows,?V:hit(Small,180,12)),
-    ?assertEqual(windows,?V:hit(Small,227,12)),
-    ?assertEqual(kdeconnect,?V:hit(Small,228,12)),
-    ?assertEqual(kdeconnect,?V:hit(Small,287,12)),
+    ?assertEqual(bar,?V:hit(Small,143,12)),
+    ?assertEqual(windows,?V:hit(Small,144,12)),
+    ?assertEqual(windows,?V:hit(Small,191,12)),
+    ?assertEqual(kdeconnect,?V:hit(Small,192,12)),
+    ?assertEqual(kdeconnect,?V:hit(Small,251,12)),
+    ?assertEqual(wifi,?V:hit(Small,252,12)),
+    ?assertEqual(wifi,?V:hit(Small,287,12)),
     ?assertEqual(clock,?V:hit(Small,288,12)).
 
 recent_titles_test() ->

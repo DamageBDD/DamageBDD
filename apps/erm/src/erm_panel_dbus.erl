@@ -1,10 +1,10 @@
-%% Session bus connection for the panel. Only this process performs socket I/O.
+%% One bus connection for the panel. Only this process performs socket I/O.
 %% It owns one authenticated connection and exits when the owner or bus goes
 %% away. The owner chooses whether to reconnect and re-register its objects.
 -module(erm_panel_dbus).
 -behaviour(gen_server).
 
--export([open_link/1, call/8, reply/4, error_reply/4, signal/6]).
+-export([open_link/1, open_system_link/1, call/8, reply/4, error_reply/4, signal/6]).
 -export([init/1, handle_continue/2, handle_cast/2, handle_call/3, handle_info/2, terminate/2]).
 
 -define(BUS, <<"org.freedesktop.DBus">>).
@@ -12,6 +12,7 @@
 -record(state, {owner, ref, socket, ready = false, serial = 1, buffer = <<>>, pending = #{}}).
 
 open_link(Owner) -> gen_server:start_link(?MODULE, Owner, []).
+open_system_link(Owner) -> gen_server:start_link(?MODULE, {system,Owner}, []).
 
 %% The bus sends {dbus_reply, Tag, {ok, Args} | {error, Reason}} to Owner.
 call(Pid, Dest, Path, Interface, Member, Sig, Args, Tag) ->
@@ -37,11 +38,19 @@ signal(Pid, Path, Interface, Member, Sig, Args) ->
                                  interface => Interface, member => Member,
                                  signature => Sig, args => Args}, none}).
 
+init({system,Owner}) ->
+    process_flag(sensitive,true),
+    {ok, #state{owner = Owner, ref = monitor(process, Owner)}, {continue, system}};
 init(Owner) ->
-    {ok, #state{owner = Owner, ref = monitor(process, Owner)}, {continue, connect}}.
+    {ok, #state{owner = Owner, ref = monitor(process, Owner)}, {continue, session}}.
 
-handle_continue(connect, S) ->
-    case connect() of
+handle_continue(Bus, S) ->
+    %% The NetworkManager connection must never follow a session bus address.
+    Result = case Bus of
+        system -> unix("/run/dbus/system_bus_socket");
+        session -> connect()
+    end,
+    case Result of
         {ok, Socket} ->
             Hello = method(?BUS, <<"/org/freedesktop/DBus">>, ?BUS, <<"Hello">>, <<>>, []),
             send(Hello, hello, S#state{socket = Socket});

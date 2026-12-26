@@ -1,11 +1,12 @@
 %% One responsive dock per monitor. GTKGS owns widgets and accessibility,
 %% the X connection supplies the desktop hints before the first map.
 -module(erm_panel_view).
--export([style/2, open/3, update/2, metrics/2, clocks/3, tray/4, hit/3, measure/2,
+-export([style/2, open/3, update/2, metrics/2, clocks/3, wifi/2, tray/4, hit/3, measure/2,
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
          bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1, count_anchor/1]).
 -ifdef(TEST).
 -export([layout/1, layout/2, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1, stylesheet/1]).
+-export([wifi_button/3, wifi_options/2]).
 layout(W) -> layout(W,false).
 -endif.
 
@@ -52,20 +53,21 @@ show(#{win:=Win,xid:=Xid,rect:=Rect}) ->
 %% of title length, tag count and changes to the local clock.
 layout(W,true) ->
     %% The panel renderer uses root pixels. On portrait phones reserve two
-    %% tray slots (next page + one icon), battery and time before titles.
-    {Brand,Count,Meter,Clock,Slot} = if
-        W>=640 -> {80,88,168,96,72};
-        W>=440 -> {56,64,108,72,48};
-        W>=360 -> {48,54,108,62,40};
-        true   -> {40,46,108,56,32}
+    %% tray slots (next page + one icon), Wi-Fi, battery and time before titles.
+    {Brand,Count,Meter,Clock,Slot,Wifi} = if
+        W>=640 -> {80,88,168,96,72,56};
+        W>=480 -> {56,64,108,72,48,48};
+        W>=400 -> {48,54,108,62,40,44};
+        W>=360 -> {48,48,84,56,40,44};
+        true   -> {40,44,84,56,32,32}
     end,
     Capacity = if W>=1200 -> 4; W>=800 -> 3; true -> 2 end,
     Device = if W>=960 -> erm_panel_devices:width(W); true -> 0 end,
     Ram = if W>=850 -> 96; true -> 0 end,
     Net = if W>=1110 -> 136; true -> 0 end,
-    Budget = max(0,W-Brand-Count-Meter-Clock-Slot*Capacity-Device-Ram-Net-44),
+    Budget = max(0,W-Brand-Count-Meter-Clock-Slot*Capacity-Device-Wifi-Ram-Net-44),
     #{width=>W,phone=>true,clock_width=>Clock,capacity=>Capacity,slot_width=>Slot,
-      pins=>0,device_width=>Device,brand_width=>Brand,count_width=>Count,
+      pins=>0,device_width=>Device,wifi_width=>Wifi,brand_width=>Brand,count_width=>Count,
       tag_budget=>Budget,meter_width=>Meter,ram_width=>Ram,net_width=>Net};
 layout(W,false) ->
     Clock = if W>=850 -> 174; true -> 72 end,
@@ -78,9 +80,10 @@ layout(W,false) ->
     Brand = if W>=660 -> 76; true -> 36 end,
     Count = if W>=660 -> 64; true -> 48 end,
     DeviceWidth = erm_panel_devices:width(W),
-    Budget = W-DeviceWidth-Clock-Capacity*?SLOT-Pins*148-Meter-Ram-Net-Brand-Count-44,
+    Wifi = if W>=760 -> 44; true -> 36 end,
+    Budget = max(0,W-DeviceWidth-Wifi-Clock-max(2,Capacity)*?SLOT-Pins*148-Meter-Ram-Net-Brand-Count-44),
     #{width=>W,phone=>false,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
-      brand_width=>Brand,count_width=>Count,tag_budget=>Budget,
+      brand_width=>Brand,count_width=>Count,tag_budget=>Budget,wifi_width=>Wifi,
       meter_width=>Meter,ram_width=>Ram,net_width=>Net}.
 
 tag_width({_,N}) ->
@@ -100,13 +103,14 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size}=Config,Primary) ->
     Tags = row(Root,"ep_tags"),
     %% Keep untrusted title length out of the dock's minimum width. The
     %% viewport can shrink while the tray and clock retain exact positions.
-    Narrow = Phone andalso W<440,
+    Narrow = maps:get(tag_budget,Layout) < 34,
     case Narrow of true -> widget(frame,Root,[{hexpand,true}]); false -> ok end,
     Viewport = widget(scrolled,Root,[{orient,horizontal},{hexpand,true},{show,not Narrow},
         {hscroll,automatic},{vscroll,never},{class,"ep_view"}]),
     Title = row(Viewport,"ep_titles"),
     Counter = control(Root,I,windows,"","ep_count",maps:get(count_width,Layout),"Open windows"),
     {Class,Hint} = case Phone of
+        true when W<400 -> {"ep_battery ep_small","Battery"};
         true -> {"ep_battery","Battery"};
         false -> {"ep_percent","Processor"}
     end,
@@ -115,12 +119,61 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size}=Config,Primary) ->
     Net = control(Root,I,activity,"","ep_net",maps:get(net_width,Layout),"Network"),
     Pins = control(Root,I,clock,"","ep_away",0,"World clock"),
     Device = erm_panel_devices:button(Root,I,maps:get(device_width,Layout)),
+    Wifi = widget(button,Root,wifi_button(I,maps:get(wifi_width,Layout),Size)),
     Tray = row(Root,"ep_tray"),
     Clock = control(Root,I,clock,"","ep_clock",maps:get(clock_width,Layout),"Local time and world clock"),
     B = maps:merge(Window,Layout#{viewport=>Viewport,strip_width=>0,recent=>[]}),
     update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,counter=>Counter,
               meter=>Meter,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
-              device_button=>Device,icons=>[],slots=>[],page=>0},D).
+              device_button=>Device,wifi_button=>Wifi,icons=>[],slots=>[],page=>0},D).
+
+%% Only the icon and its description change. A long or unusual SSID must
+%% never resize the dock, shift the native tray or become a click command.
+wifi_button(I,W,H) ->
+    [{data,{open,I,wifi}},{class,"ep_control ep_wifi"},{width,W} |
+     wifi_options({W,H},#{state=>loading})].
+
+wifi(#{wifi_button:=Ref,wifi_width:=W,rect:={_,_,_,H}}=B,View) ->
+    Options = wifi_options({W,H},View),
+    case B of
+        #{wifi_options:=Options} -> B;
+        _ -> set(Ref,Options), B#{wifi_options=>Options}
+    end;
+wifi(B,_) -> B.
+
+wifi_options({W,H},View) ->
+    Size = min(H-10,if W>=56 -> 36; W>=44 -> 26; true -> 20 end),
+    {Icon,Status} = case View of
+        #{state:=connected} -> wifi_connected(View);
+        #{state:=connecting} -> {"acquiring","Connecting"};
+        #{state:=loading} -> {"acquiring","Checking connection"};
+        #{state:=disconnected} -> {"offline","Disconnected"};
+        #{state:=off,hardware_enabled:=false} -> {"hardware-disabled","Blocked by hardware switch"};
+        #{state:=off} -> {"disabled","Off"};
+        #{state:=no_adapter} -> {"hardware-disabled","No wireless adapter"};
+        _ -> {"disabled","Unavailable"}
+    end,
+    Hint = bin(["Wi-Fi · ",Status," · Choose a network"]),
+    [{icon_name,bin(["network-wireless-",Icon,"-symbolic"])},{icon_size,Size},
+     {tooltip,Hint},{accessible_label,Hint}].
+
+wifi_connected(View) ->
+    Name = case maps:get(ssid,View,<<>>) of
+        S when is_binary(S), S=/= <<>> ->
+            case unicode:characters_to_binary(S) of
+                S -> [" to ",clip(re:replace(S,"[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]"," ",
+                                                [global,unicode,{return,binary}]),66)];
+                _ -> []
+            end;
+        _ -> []
+    end,
+    case maps:get(strength,View,undefined) of
+        N when is_integer(N), N>=0, N=<100 ->
+            Signal = if N>=80 -> "excellent"; N>=55 -> "good"; N>=30 -> "ok";
+                        N>0 -> "weak"; true -> "none" end,
+            {"signal-"++Signal,["Connected",Name," · ",pct(N)," signal"]};
+        _ -> {"connected",["Connected",Name]}
+    end.
 
 %% Preview targets have fixed widths and no native tooltip obscuring the
 %% flyout. Both the GTK layout and the X11 hit test use these same widths.
@@ -251,6 +304,7 @@ previous_slots(_) -> {[],[]}.
 tag_mode(#{phone:=true,tag_budget:=B},_) when B<72 -> hidden;
 tag_mode(#{phone:=true,tag_budget:=B},_) when B<180 -> icon;
 tag_mode(#{phone:=true},_) -> compact;
+tag_mode(#{tag_budget:=Budget},_) when Budget<72 -> icon;
 tag_mode(#{width:=W},_) when W<760 -> compact;
 tag_mode(#{tag_budget:=Budget},Tags) ->
     case lists:sum([tag_width(T) || T <- Tags]) > Budget of
@@ -470,20 +524,22 @@ page_width(_) -> 0.
 %% same boundaries as the pointer. Account for the current tray page.
 count_anchor(#{rect:={X,_,W,_},clock_width:=Clock,count_width:=Count}=Bar) ->
     Right = maps:get(icon_x,Bar,X+W-Clock)-page_width(Bar),
-    {_,_,StatsStart} = controls(Bar,Right),
+    {_,_,_,StatsStart} = controls(Bar,Right),
     StatsStart-Count div 2.
 
 controls(#{meter_width:=Meter,ram_width:=Ram,net_width:=Net}=Bar,Right) ->
-    Devices = Right-maps:get(device_width,Bar,0),
+    Wifi = Right-maps:get(wifi_width,Bar,0),
+    Devices = Wifi-maps:get(device_width,Bar,0),
     StatsEnd = Devices-maps:get(away_width,Bar,0),
-    {Devices,StatsEnd,StatsEnd-Meter-Ram-Net}.
+    {Wifi,Devices,StatsEnd,StatsEnd-Meter-Ram-Net}.
 
 control_at(#{brand_width:=Brand,count_width:=Count}=Bar,X,Right) ->
-    {Devices,StatsEnd,StatsStart} = controls(Bar,Right),
+    {Wifi,Devices,StatsEnd,StatsStart} = controls(Bar,Right),
     Strip = maps:get(strip_width,Bar,0),
     if
         X < Brand -> menu;
         X >= Right -> bar;  % native tray or page arrow
+        X >= Wifi -> wifi;
         X >= Devices -> kdeconnect;
         X >= StatsEnd -> clock;
         X >= StatsStart -> activity;
@@ -551,6 +607,17 @@ base_css() ->
 .ep .ep_peer button.ep_menu:hover { color: {{accent_text}}; background-color: {{hover}}; }
 .ep button.ep_percent { color: {{accent_text}}; }
 .ep button.ep_battery { color: {{accent_text}}; font-size: 14px; margin: 0; }
+.ep button.ep_battery.ep_small { font: 12px 'DejaVu Sans'; }
+.ep button.ep_wifi { color: {{accent_text}}; }
+.ep .ep_wifi_body .ep_reading, .ep .ep_wifi_body .ep_key,
+.ep .ep_wifi_body .ep_h1, .ep .ep_wifi_body .ep_meta { margin: 6px 3px; }
+.ep .ep_sheet button.ep_wifi_row { background: {{card}}; margin: 2px 0;
+  border-radius: 9px; min-height: 40px; padding: 6px 10px; }
+.ep .ep_sheet button.ep_wifi_row.ep_current { color: {{accent_text}}; background: {{tint}}; }
+.ep .ep_sheet button.ep_wifi_row:hover { background: {{hover}}; }
+.ep .ep_touch button.ep_wifi_row { min-height: 82px; font-size: 20px; }
+.ep .ep_touch .ep_wifi_body entry { min-height: 64px; font-size: 22px; }
+.ep .ep_touch.ep_narrow .ep_wifi_body button.ep_menu { font-size: 16px; min-height: 48px; padding: 0 6px; }
 .ep button.ep_ram { color: {{secondary}}; }
 .ep button.ep_net { color: {{info}}; }
 .ep button.ep_away { color: {{muted}}; font: 12px monospace; }

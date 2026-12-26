@@ -66,7 +66,7 @@ status() ->
         undefined -> stopped;
         Pid -> gen_server:call(Pid,status)
     end.
-show(Kind) when Kind =:= kdeconnect; Kind =:= clock; Kind =:= activity; Kind =:= menu; Kind =:= windows ->
+show(Kind) when Kind =:= wifi; Kind =:= kdeconnect; Kind =:= clock; Kind =:= activity; Kind =:= menu; Kind =:= windows ->
     gen_server:cast(?MODULE,{open,Kind}).
 
 start_link() -> gen_server:start_link({local,?MODULE},?MODULE,[],[]).
@@ -84,8 +84,9 @@ init([]) ->
     Sampler = start_sampler(),
     self() ! pointer,
     self() ! minute,
+    self() ! wifi_poll,
     {ok,times(#{config=>Opts,db=>Db,bars=>[],history=>[],items=>[],count=>0,
-                kdeconnect=>erm_panel_kdeconnect:empty(),
+                kdeconnect=>erm_panel_kdeconnect:empty(),wifi=>#{state=>loading,rows=>[]},
                 popup=>none,hover=>none,mask=>0,sampler=>Sampler,
                 xi=>erm_panel_x11:buttons()})}.
 
@@ -161,6 +162,7 @@ handle_call(status,_,#{bars:=Bars,history:=H,items:=Items,count:=N,popup:=P}=S) 
              windows=>case Bars of [Bar|_] -> maps:get(window_count,Bar,0); [] -> 0 end,
              samples=>length(H),status_notifiers=>length(Items),xembed=>N,
              kdeconnect=>maps:with([state,connected,available],maps:get(kdeconnect,S,#{})),
+             wifi=>maps:with([state,strength,interface,busy],maps:get(wifi,S,#{})),
              painting=>maps:is_key(painter,S),repaint=>maps:get(repaint,S,false),
              overlay=>case P of none -> none; _ -> maps:get(kind,P) end},S};
 handle_call(_,_,S) -> {reply,{error,unsupported},S}.
@@ -170,8 +172,12 @@ handle_cast(_,S) -> {noreply,S}.
 
 handle_info({panel_desktop,Ds},S) -> {noreply,desktop(Ds,S)};
 handle_info({panel_hook,Hook},S) when Hook=:=quit; Hook=:=reload -> {stop,normal,S};
-handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity; Kind=:=kdeconnect ->
+handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity; Kind=:=kdeconnect; Kind=:=wifi ->
     {noreply,toggle(Kind,focused(S),S)};
+handle_info(wifi_poll,S) -> {noreply,erm_panel_wifi:poll(S)};
+handle_info({wifi_result,Pid,Result},S) -> {noreply,erm_panel_wifi:finish(S,Pid,Result)};
+handle_info({'EXIT',Pid,_},#{wifi_job:={Pid,_}}=S) ->
+    {noreply,erm_panel_wifi:finish(S,Pid,{error,unavailable})};
 handle_info({panel_kdeconnect,View},#{bars:=Bars,popup:=P}=S) ->
     Updated = [erm_panel_devices:update(B,View) || B <- Bars],
     {noreply,S#{kdeconnect=>View,bars=>Updated,popup=>erm_panel_devices:refresh(P,View)}};
@@ -222,6 +228,8 @@ handle_info({panel_button,Id,Button,_X,_Y},#{popup:=#{xid:=Id,pinned:=false}=P}=
     {noreply,S#{popup=>erm_panel_flyout:pin(P)}};
 handle_info({panel_button,_,Button,X,Y},S) -> {noreply,press(Button,X,Y,S)};
 handle_info({gtkgs,_,click,Action,_},S) -> {noreply,click(Action,S)};
+handle_info({gtkgs,_,keypress,{wifi,T,connect},['Return'|_]},S) ->
+    {noreply,click({wifi,T,connect},S)};
 handle_info({gtkgs,_,change,search,[#{text:=T}]},#{popup:=P}=S) ->
     {noreply,S#{popup=>erm_panel_flyout:search(P,T,S)}};
 handle_info({gtkgs,_,keypress,_,[escape|_]},S) -> {noreply,close(S)};
@@ -233,6 +241,7 @@ handle_info(_,S) -> {noreply,S}.
 
 terminate(_,#{sampler:=Pid}=S) ->
     Pid ! stop,
+    erm_panel_wifi:stop(S),
     try teardown(S) catch _:_ -> ok end,
     [try gtkgs:remove_stylesheet(K) catch _:_ -> ok end ||
      K <- [erm_panel_style,erm_panel_tray,erm_panel_graph]],
@@ -255,8 +264,10 @@ desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,
         false ->
             Reset = teardown(S),
             First = case lists:keymember(Pref,1,New) of true -> Pref; false -> element(1,hd(New)) end,
-            Built = [erm_panel_devices:update(erm_panel_view:open(D,Config,I=:=First),
-                                              maps:get(kdeconnect,S)) || #{index:=I}=D <- Ds],
+            Built = [erm_panel_view:wifi(
+                       erm_panel_devices:update(erm_panel_view:open(D,Config,I=:=First),
+                                                maps:get(kdeconnect,S)),
+                       maps:get(wifi,S,#{state=>loading})) || #{index:=I}=D <- Ds],
             Ready = tray(Reset#{bars=>Built},0),
             Timed = [erm_panel_view:clocks(B,Local,Pins) || B <- maps:get(bars,Ready)],
             [erm_panel_view:show(B) || B <- Timed],
@@ -290,6 +301,9 @@ click({open,I,Kind},#{bars:=Bars}=S) ->
         _ -> S
     end;
 click(close,S) -> close(S);
+click({wifi,T,advanced},#{popup:=#{kind:=wifi,wifi_token:=T}}=S) ->
+    dispatch(["spawn","/usr/bin/nm-connection-editor"],S);
+click({wifi,T,Action},S) -> erm_panel_wifi_ui:click(T,Action,S);
 click({device_page,D},#{popup:=P}=S) -> S#{popup=>erm_panel_devices:turn(P,D)};
 click({kdeconnect,refresh},#{popup:=#{kind:=kdeconnect}}=S) ->
     erm_panel_kdeconnect:action(refresh),S;
@@ -349,7 +363,11 @@ open(windows,B,Pin,S) when not is_map_key(anchor,B) ->
 open(K,B,Pin,S) ->
     Next = close(S),
     Open = Next#{popup=>erm_panel_flyout:open(K,B,Pin,Next),hover=>none},
-    case K of activity -> paint(Open); _ -> Open end.
+    case K of
+        activity -> paint(Open);
+        wifi -> erm_panel_wifi:opened(Open);
+        _ -> Open
+    end.
 
 close(#{popup:=P}=S0) ->
     S = case P of #{kind:=activity} -> cancel_paint(S0); _ -> S0 end,

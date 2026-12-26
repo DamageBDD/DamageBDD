@@ -279,6 +279,7 @@ forward(Owner, Line) ->
 event(<<"erm_panel\tclock">>) -> clock;
 event(<<"erm_panel\tactivity">>) -> activity;
 event(<<"erm_panel\tkdeconnect">>) -> kdeconnect;
+event(<<"erm_panel\twifi">>) -> wifi;
 event(<<"quit_panel">>) -> quit;
 event(<<"reload">>) -> reload;
 event(<<"tag_", _/binary>>) -> refresh;

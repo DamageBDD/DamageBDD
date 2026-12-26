@@ -30,6 +30,7 @@ smoke(Path) ->
         ?assertNotEqual(maps:get(primary,A),maps:get(primary,B)),
         ?assertNotEqual(maps:get(xid,A),maps:get(xid,B)),
         devices(),
+        wifi_picker(),
         Refs = tag_refs(),
         Left = D#{focused=>false,title=><<>>,tags=>[{$+,<<"1">>},{$%,<<"2">>}]},
         Right = Other#{focused=>true,title=><<"Terminal">>,tags=>[{$-,<<"1">>},{$#,<<"2">>}]},
@@ -117,6 +118,18 @@ tray_updates_keep_buttons(Items) ->
 
 await_tray() ->
     await(fun(_) -> not maps:is_key(tray_pending,sys:get_state(erm_panel)) end).
+
+wifi_picker() ->
+    #{bars:=Bars} = sys:get_state(erm_panel),
+    [begin
+        Action = gtkgs:read(Button,data),
+        ?assertEqual({open,I,wifi},Action),
+        erm_panel ! {gtkgs,Button,click,Action,[]},
+        #{popup:=#{index:=I,kind:=wifi,pinned:=true}} = sys:get_state(erm_panel),
+        erm_panel ! {gtkgs,0,keypress,[],[escape]},
+        #{overlay:=none} = erm_panel:status()
+    end || #{index:=I,wifi_button:=Button} <- Bars],
+    ?assert(lists:all(fun(B) -> maps:is_key(wifi_button,B) end,Bars)).
 
 devices() ->
     Rows = [#{id=>integer_to_binary(N),name=><<"Phone">>,status=>connected} || N <- lists:seq(1,12)],
