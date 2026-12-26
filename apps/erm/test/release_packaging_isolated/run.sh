@@ -4,6 +4,7 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 root=$(CDPATH= cd -- "$here/../../../.." && pwd -P)
 python3 "$here/test_build.py" "$root"
+python3 -B "$root/apps/erm/packaging/userspace/test_apitor_packaging.py"
 python3 "$here/test_fpm_hooks.py" "$root"
 if command -v zstd >/dev/null 2>&1; then
     python3 "$here/test_arch_nft.py"

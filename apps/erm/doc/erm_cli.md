@@ -20,7 +20,7 @@ The packaged CLI also accepts `erm dm` and `erm session [start|check|status]`.
 Use the hyphenated commands if a per-user Workbench installation shadows
 `/usr/bin/erm`. Always use `erm-session tty` directly so Xorg keeps its
 controlling terminal. To start the full desktop through SDDM, choose
-**ERM (herbstluftwm)** at login.
+**ECAI Desktop (herbstluftwm)** at login.
 
 ## Installation and apps
 
@@ -55,7 +55,8 @@ Updating the optional per-user CLI alone leaves the node unchanged.
 | `erm apps` | List the packaged app catalog, even with the service stopped |
 | `erm appearance` / `erm open appearance` | Open [Theme & Appearance](erm_appearance.md) to customise ERM apps |
 | `erm lens` / `erm open lens` | Reveal or launch the Lens feed |
-| `erm workbench` | Open the native [Workbench](erm_workbench.md) dashboard |
+| `erm robotics` / `erm open robotics` | Open [ECAI Robotics Lab](ecai_robotics_lab.md) or return to the active experiment |
+| `erm workbench` | Open the native [ECAI Workbench](erm_workbench.md) dashboard |
 | `erm work trust` / `erm work repos` | Remember this checkout root or list saved repositories |
 | `erm work session "task" --app damage` | Export a private snapshot for one ChatGPT conversation |
 | `erm work codex ITEM` | Send the exported request to [Codex in ERM Chat](erm_codex.md) |

@@ -12,7 +12,7 @@ choose how to start it.
 | Goal | Action |
 | --- | --- |
 | Use ERM apps in your current desktop | Run `erm-session start` as your desktop user. |
-| Try the full desktop through SDDM | Choose **ERM (herbstluftwm)** at the login screen. |
+| Try the full desktop through SDDM | Choose **ECAI Desktop (herbstluftwm)** at the login screen. |
 | Launch the full desktop from a local text console | Run [`erm-session tty`](#start-a-session) as your user. Exiting the desktop ends that console login. |
 | Make ERM the default login screen | [Check and enable ERM](#make-erm-the-default-login-screen), then reboot when ready. |
 
@@ -322,7 +322,7 @@ Setup performs these actions automatically:
    managers are refreshed. Where the graphical target is already active, setup
    requests a start through the same credential gate; an active ERM service is
    left running. No manual enable command is required.
-4. Adds **ERM (herbstluftwm)** to the existing login manager's X11 session menu.
+4. Adds **ECAI Desktop (herbstluftwm)** to the existing login manager's X11 session menu.
 5. Installs the ERM greeter account, role configs and dedicated greetd config.
 6. Offers to make the ERM login screen the default at the next boot.
 
@@ -344,7 +344,7 @@ service automatically. SSH and text logins do not trigger autostart.
 Setup leaves lingering disabled unless you already enabled it.
 
 For the full desktop with Xorg, herbstluftwm and nested tmux, select
-**ERM (herbstluftwm)** at your existing login screen. Alternatively, sign in
+**ECAI Desktop (herbstluftwm)** at your existing login screen. Alternatively, sign in
 directly on a free local text console outside tmux and run `erm-session tty`
 without `sudo`. Your user must have no active desktop or ERM service, and the
 configured X display must be free. **Quitting the desktop ends that console

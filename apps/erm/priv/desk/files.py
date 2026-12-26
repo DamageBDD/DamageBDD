@@ -168,6 +168,9 @@ def applications():
             app = _bundled_app(path.name)
             if app and app.should_show():
                 apps[path.name] = _application(path.name, app)
+    # Show one lab in the app picker. Explicit user pins still resolve by ID.
+    if "erm-robotics.desktop" in apps:
+        apps.pop("ecai-junior-robotics.desktop", None)
     return sorted(apps.values(), key=lambda i: (i.name.casefold(), i.key))
 
 

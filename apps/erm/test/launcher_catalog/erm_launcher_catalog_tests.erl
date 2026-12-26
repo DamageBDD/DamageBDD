@@ -3,6 +3,7 @@
 
 catalog_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [fun registry/0, fun phone/0, fun xdg/0,
+                                         fun robotics/0,
                                          fun({Root, _}) -> ?_test(progression(Root)) end,
                                          fun shortcuts/0]}.
 
@@ -76,6 +77,24 @@ registry() ->
     ?assertNot(lists:member(<<"Phone">>, labels(Rows))),
     ?assert(lists:member(<<"ECAI Operator">>, labels(Rows))),
     ?assertEqual({error, erm_not_started}, erm_launcher_catalog:activate({native, "chat"})).
+
+robotics() ->
+    write("ecai-junior-robotics", "Old Junior shortcut", "icon"),
+    ?assertNot(lists:member(<<"Old Junior shortcut">>, labels(erm_launcher_catalog:items(launcher, [])))),
+    write("erm-robotics", "Packaged wrapper", "icon"),
+    lists:foreach(fun(Mode) ->
+        Rows = erm_launcher_catalog:items(Mode, []),
+        [#{label := <<"ECAI Robotics Lab">>, target := {native, "robotics"},
+           keywords := Keys} = Lab] =
+            [R || #{id := I} = R <- Rows,
+                  lists:member(I, [<<"robotics">>, <<"xdg:erm-robotics">>, <<"xdg:ecai-junior-robotics">>])],
+        lists:foreach(fun(Q) ->
+            ?assert(erm_launcher:matches(simple, Q, string:casefold(Keys), Lab))
+        end, [<<"ecai robotics">>, <<"junior">>, <<"apitor">>, <<"bluetooth">>, <<"robot j">>, <<"simulator">>]),
+        ?assertEqual(<<"ECAI Robotics Lab">>,
+            proplists:get_value(accessible_label, erm_launcher:appearance(Lab, {simple, icons})))
+    end, [desktop, launcher]),
+    ?assertEqual(<<"applications-science-symbolic">>, erm_launcher_catalog:window_icon(<<"erm_robotics">>)).
 
 phone() ->
     true = os:putenv("ERM_LAYOUT_PROFILE", "pinephone"),

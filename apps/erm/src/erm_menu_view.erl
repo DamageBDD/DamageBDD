@@ -32,7 +32,7 @@ open(Input, Opts, Instance) ->
         {class,"erm_menu " ++ Class}]),
     Root = box(Win,vertical,"em_sheet"),
     Top = box(Root,horizontal,"em_top"),
-    Phone orelse label(Top,<<"ERM">>,"em_brand"),
+    Phone orelse label(Top,<<"ECAI">>,"em_brand"),
     Heading = case Phone andalso Width < 460 of
         true when Title =:= <<"Windows & tabs">> -> <<"Windows">>;
         true -> clip(unicode:characters_to_binary(Title),12);

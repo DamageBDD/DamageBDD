@@ -10,6 +10,11 @@ start_under_erm()->
     end.
 start_ui()->
     case start_under_erm() of
-        {ok,_}->case supervisor:start_child(?MODULE,#{id=>erm_robotics_app,start=>{erm_robotics_app,start_link,[]},restart=>temporary}) of {error,{already_started,P}}->{ok,P}; R->R end;
+        {ok,Sup}->
+            Child=#{id=>erm_robotics_app,start=>{erm_robotics_app,start_link,[]},restart=>temporary},
+            case supervisor:start_child(Sup,Child) of
+                {error,{already_started,Pid}} -> Pid ! present, {ok,Pid};
+                Result -> Result
+            end;
         E->E
     end.

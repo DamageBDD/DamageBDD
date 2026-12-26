@@ -1,5 +1,5 @@
 [Unit]
-Description=ERM userspace desktop runtime
+Description=ECAI Desktop runtime
 Documentation=https://damagebdd.com
 PartOf=graphical-session.target
 Wants=erm-panel.service

@@ -95,14 +95,14 @@ spec(menu,#{phone:=true,index:=I}=Bar) ->
     Apps = phone_apps(os:getenv("ERM_DESKTOP_RELEASE","/opt/erm-user")),
     Devices = [{"KDE Connect",{open,I,kdeconnect},true} || maps:get(device_width,Bar)=:=0],
     Tags = [{"Workspaces",{open,I,tags},true} || maps:get(tag_budget,Bar)<72],
-    menu("ERM",left,Apps++Tags++Devices,Bar);
+    menu("ECAI",left,Apps++Tags++Devices,Bar);
 spec(menu,#{width:=W,index:=I}=Bar) ->
     Extra = case W<435 of
         true -> [{"System activity",{open,I,activity},true}];
         false -> []
     end,
     Devices = [{"KDE Connect",{open,I,kdeconnect},true} || maps:get(device_width,Bar)=:=0],
-    menu("ERM",left,Extra++Devices++apps(),Bar);
+    menu("ECAI",left,Extra++Devices++apps(),Bar);
 spec(tags,#{monitor:=#{tags:=Tags,index:=I}}=Bar) ->
     menu("Workspaces",left,[{N,{use,I,N},true} || {_,N} <- Tags],Bar);
 spec({sni,Key,Rows},Bar) ->
@@ -136,7 +136,7 @@ phone_apps(Root) ->
     Client = filename:join(Root,"erm-phone"),
     Desktop = filename:join([Root,"bin","erm-desktop"]),
     [{Title,{spawn,[Client,"open",Page]},true} || {Title,Page} <-
-        [{"ERM Launcher","home"},{"DamageBDD dashboard","dashboard"},{"ECAI Chat","chat"}]] ++
+        [{"ECAI Launcher","home"},{"DamageBDD dashboard","dashboard"},{"ECAI Chat","chat"}]] ++
     [{"System apps",{spawn,[Desktop,"menu","apps"]},true}].
 
 apps() ->
@@ -145,7 +145,8 @@ apps() ->
     Commands = case os:find_executable("erm") of
         false -> [];
         Path -> [{Title,{spawn,[Path,Arg]},true} || {Title,Arg} <-
-                 [{"ECAI Chat","chat"},{"Voice","voice"},{"Maps","maps"},
+                 [{"ECAI Chat","chat"},{"ECAI Robotics Lab","robotics"},
+                  {"Voice","voice"},{"Maps","maps"},
                   {"Media","player"},{"ECDJ","dj"},{"Gym","gym"},{"Shop","shop"},
                   {"Theme & Appearance","appearance"}]]
     end,

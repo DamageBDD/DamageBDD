@@ -1,6 +1,6 @@
 # ERM terminal keys after an SDDM login
 
-The intended SDDM entry is **ERM (herbstluftwm)**. It launches the ERM session
+The intended SDDM entry is **ECAI Desktop (herbstluftwm)**. It launches the ERM session
 owner, adopts the SDDM display, configures the bundled WM and starts the user
 runtime. This update fixes two problems in the bundled terminal controls:
 

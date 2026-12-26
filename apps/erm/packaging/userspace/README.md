@@ -1,4 +1,9 @@
-# Standalone ERM installation and startup
+# ECAI Desktop installation and startup
+
+For the single DamageBDD distribution with ECAI Desktop and Robotics Lab,
+use [the unified build](../../../../packaging/unified/README.md). It shares
+the same desktop staging and installer. The instructions below cover the
+separate `erm-user` package for existing deployments.
 
 On Arch Linux x86_64, select the desktop package from the NFT-backed installer.
 To check the latest published package before installing it, run:
@@ -24,6 +29,31 @@ Use `apps/erm/packaging/userspace/build.sh release`, `tar`, or
 `packaging/desktop/build.sh` delegates to the same entry. Native package builds
 require FPM and a matching distro/architecture build environment.
 
+### ECAI Robotics Lab
+
+The standard desktop release, tar archive and native packages all include
+[ECAI Robotics Lab](../../doc/ecai_robotics_lab.md). No separate Junior
+installer, Python Bluetooth application or second runtime is needed.
+The branding changes keep the `erm-user` package, CLI, service names, XDG IDs
+and existing notebooks compatible with earlier installations.
+
+The desktop build host needs a C compiler, make, pkg-config and the GLib/GIO
+development headers. Staging checks the lab's embedded OTP modules and
+rebuilds the production Apitor helper directly in the release. No adapter
+or Bluetooth service is needed to build. The desktop package includes the
+launcher, adult approval policy and guide. Native packages declare BlueZ,
+polkit and a graphical authentication agent as dependencies. A tar install
+needs the equivalent dependencies on the target machine.
+
+After upgrading, restart the graphical session as the same standard user.
+Choose **ECAI → ECAI Robotics Lab** or search for **Apitor**. The app opens in
+simulation. A new session does not automatically scan, connect or run a plan.
+The installer never writes into a user's home directory to remove old menu
+shortcuts. The ECAI launcher hides the old Junior alias. A manually installed
+shortcut may remain visible in another desktop's application menu.
+
+### Release permissions
+
 The build selects umask `022` for public package artifacts, independently of an
 ERM terminal's private runtime umask. Staging also fixes cached release modes:
 directories/executables `0755`, data including the clean boot files `0644`.
@@ -42,7 +72,7 @@ known private-permission payload in the first place.
 The native package after-install hook runs `/opt/erm-user/bin/erm-setup post-install`.
 For a tar release run `sudo ./share/erm-user/install.sh`. Both automatically
 enable `erm-user.service` globally for graphical logins, install the validated
-XDG autostart hook and the **ERM (herbstluftwm)** session entry, and offer the
+XDG autostart hook and the **ECAI Desktop (herbstluftwm)** session entry, and offer the
 next-boot login-manager switch. No user service enable command or linger setting
 is needed. Active graphical user managers receive a gated start request; an
 already-running ERM unit is left running. The desktop is not restarted.
@@ -64,7 +94,7 @@ The current desktop stays open. To undo the change, run `sudo erm-dm restore`
 before rebooting or removing the package. Enable and restore accept `--yes`.
 
 Run `erm-session start` in an existing graphical login as your desktop user.
-For the full desktop, choose **ERM (herbstluftwm)** at sign-in or run
+For the full desktop, choose **ECAI Desktop (herbstluftwm)** at sign-in or run
 `erm-session tty` from a free local text console outside tmux, without
 `sudo`. Quitting the desktop ends that console login.
 
@@ -109,7 +139,7 @@ the VM. App commands open windows in the existing user runtime and leave it
 running after the command exits. They respect disabled GTK/media settings.
 
 ERM Desk runs independently of the ERM user service. Try `erm-desk preview`
-in a window or open **ERM Desktop Settings** with `erm-desk settings`.
+in a window or open **ECAI Desktop Settings** with `erm-desk settings`.
 The bundled herbstluftwm session starts it by default. To disable this, put
 `ERM_DESK=off` in `${XDG_CONFIG_HOME:-$HOME/.config}/herbstluftwm/local.sh`
 and run `herbstclient reload`. Tar installations need GTK 3, Python 3,

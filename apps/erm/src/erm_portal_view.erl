@@ -24,7 +24,7 @@ open(Instance,App,Title,#{width:=W,height:=H,per:=N,dense:=Dense}=Layout,S) ->
         {wm_instance,Instance},{width,W},{height,H},{show,false},{chat_shortcuts,true},{class,Style}]),
     Root = box(Win,vertical,"ep_sheet"),
     Top = box(Root,horizontal,"ep_top"),
-    label(Top,<<"ERM">>,"ep_brand"),
+    label(Top,<<"ECAI">>,"ep_brand"),
     label(Top,T,"ep_title"),
     space(Top),
     case W >= 500 of

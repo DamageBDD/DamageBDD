@@ -9,8 +9,8 @@ usage: erm-setup install [RELEASE_DIRECTORY] [--root DIRECTORY] [--login-manager
        erm-setup refresh-users
 
 Installation enables erm-user.service for graphical logins and installs the
-ERM session and autostart entries. Login-manager replacement is offered
-interactively; without a terminal the current manager is retained.
+ECAI Desktop session, Robotics Lab and autostart entries. Without an
+interactive terminal, setup keeps the current login manager.
 --login-manager enable selects ERM for the next boot without ending this login.
 --root stages an offline filesystem and never contacts its running services.
 EOF
@@ -121,9 +121,10 @@ release_links() {
             echo 'Kept existing /usr/bin/elocate. Use /opt/erm-user/bin/elocate for ECAI Locate.' >&2
         fi
     fi
-    # Keep XDG metadata links relative for offline images. Only ERM
-    # sessions select this D-Bus activated file chooser.
-    for path in usr/share/applications/erm-desk.desktop usr/lib/systemd/user/xdg-desktop-portal-erm.service \
+    # Keep XDG metadata links relative for offline images. The stable
+    # erm-robotics ID also lets the native launcher prefer its own action.
+    for path in usr/share/applications/erm-desk.desktop usr/share/applications/erm-robotics.desktop \
+            usr/lib/systemd/user/xdg-desktop-portal-erm.service \
             usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service \
             usr/share/xdg-desktop-portal/portals/erm.portal usr/share/xdg-desktop-portal/erm-portals.conf; do
         relative=$(realpath -ms --relative-to="$prefix/${path%/*}" "$target/share/erm-desktop/${path##*/}")
@@ -131,6 +132,41 @@ release_links() {
     done
 }
 release_links check
+# A polkit action is trusted system metadata. Accept only the shipped
+# contents, never a link into the release or a locally modified policy.
+apitor_name=org.damagebdd.erm.apitor.policy
+apitor_dir=$prefix/usr/share/polkit-1/actions
+apitor_action=$apitor_dir/$apitor_name
+apitor_source=$source/share/erm-desktop/$apitor_name
+check_apitor_policy() {
+    [ -f "$1" ] && [ ! -L "$1" ] &&
+        [ "$(sha256sum < "$1")" = '6c53d03e3374fe145ed196ef67670e86016960a76550f332d09c9391896bab0b  -' ] ||
+        { echo "missing or conflicting ERM polkit policy: $1" >&2; exit 73; }
+}
+# A unified install must not advertise a lab with a missing runtime.
+# Match the application tree used by the stager, never an orphaned port
+# from a previous package version. Do not execute any staged binary here.
+check_robotics() {
+    [ "$#" -eq 1 ] && [ -f "$1" ] || {
+        echo 'Expected exactly one packaged ERM application for ECAI Robotics Lab.' >&2; exit 66; }
+    port=${1%/ebin/erm.app}/priv/bin/erm_apitor
+    for asset in "$port" "$source/share/erm-desktop/erm-robotics.desktop"; do
+        [ -f "$asset" ] && [ -s "$asset" ] && [ ! -L "$asset" ] ||
+            { echo "missing or invalid ECAI Robotics Lab file: $asset" >&2; exit 66; }
+    done
+    [ -x "$port" ] || { echo "ECAI Robotics Lab helper is not executable: $port" >&2; exit 66; }
+}
+check_robotics "$source"/lib/erm-*/ebin/erm.app
+check_apitor_policy "$apitor_source"
+safe_destination "$apitor_action"
+# Never publish an action under a directory another user can replace.
+for parent in "$prefix/usr" "$prefix/usr/share" "$prefix/usr/share/polkit-1" "$apitor_dir"; do
+    [ -e "$parent" ] || continue
+    [ -d "$parent" ] && [ "$(stat -c %u -- "$parent")" = "$(id -u)" ] &&
+        [ "$((0$(stat -c %a -- "$parent") & 022))" -eq 0 ] ||
+        { echo "untrusted polkit directory: $parent" >&2; exit 73; }
+done
+if [ -e "$apitor_action" ]; then check_apitor_policy "$apitor_action"; fi
 for name in releases/start_erl.data share/erm-user/systemd/user/erm-user.service \
     share/erm-user/systemd/user/erm-panel.service \
     share/erm-user/erm-autostart.desktop share/erm-user/erm-herbstluftwm.desktop \
@@ -285,6 +321,15 @@ install_config() {
         install -m 0644 "$1" "$2"
     fi
 }
+safe_destination "$apitor_action"
+[ -d "$apitor_dir" ] || install -d -m 0755 "$apitor_dir"
+# Publish a complete regular file atomically, including on upgrade.
+tmp=$(mktemp "$apitor_dir/.erm-apitor.XXXXXXXX")
+trap 'rm -f -- "$tmp"' EXIT HUP INT TERM
+install -m 0644 "$share/$apitor_name" "$tmp"
+check_apitor_policy "$tmp"
+mv -fT -- "$tmp" "$apitor_action"
+trap - EXIT HUP INT TERM
 install_file 0755 "$share/erm_greeter" "$prefix/usr/lib/erm-greeter/bin/erm_greeter"
 install_file 0755 "$share/erm_session" "$prefix/usr/lib/erm-session/bin/erm_session"
 install_file 0644 "$user_share/systemd/user/erm-user.service" "$prefix/usr/lib/systemd/user/erm-user.service"
@@ -311,8 +356,9 @@ if "$live"; then
 else
     systemctl --root "$install_root" --global enable erm-user.service
 fi
-printf '%s\n' 'ERM is installed and enabled for graphical user logins.' \
-    'Select ERM (herbstluftwm) at the existing login screen, or keep your current X11 desktop.' \
+printf '%s\n' 'ECAI Desktop is installed and enabled for graphical user logins.' \
+    'Select ECAI Desktop (herbstluftwm) at the existing login screen, or keep your current X11 desktop.' \
+    'Open ECAI Robotics Lab from the application menu.' \
     'The running graphical session has not been restarted.'
 if "$live"; then
     printf '%s\n' 'Run erm-session start in a graphical login or erm-session tty on a free local console.'

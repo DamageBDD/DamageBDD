@@ -109,8 +109,8 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size}=Config,Primary) ->
     Style = if Phone, W>=640 -> "ep_bar ep_phone"; Phone -> "ep_bar ep_compact";
                true -> "ep_bar" end,
     Root = row(maps:get(win,Window),Style),
-    Mark = if W>=660, not Phone -> "≡  ERM"; true -> "≡" end,
-    control(Root,I,menu,Mark,"ep_brand",maps:get(brand_width,Layout),"ERM applications and session"),
+    Mark = if W>=660, not Phone -> "≡ ECAI"; true -> "≡" end,
+    control(Root,I,menu,Mark,"ep_brand",maps:get(brand_width,Layout),"ECAI applications and session"),
     Tags = row(Root,"ep_tags"),
     %% Keep untrusted title length out of the dock's minimum width. The
     %% viewport can shrink while the tray and clock retain exact positions.

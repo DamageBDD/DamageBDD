@@ -49,7 +49,9 @@ test_stage(Source, Erm, Release) ->
     lists:foreach(fun(M) ->
         put_file(Release,"lib/erm_pkg_graph-0.1.0/ebin/" ++ atom_to_list(M) ++ ".beam",<<>>)
     end,Merge),
-    Boot = {script,{"fixture","1"},[{primLoad,[yamerl_constr,erm_cli] ++ Work ++ Merge}]},
+    Lab = [erm_launcher_catalog,erm_robotics_sup,erm_robotics_app,erm_robotics_view,
+           erm_robotics_kit,erm_robotics_trial,erm_robotics_journal,erm_robotics_live,erm_robotics_link],
+    Boot = {script,{"fixture","1"},[{primLoad,[yamerl_constr,erm_cli] ++ Work ++ Merge ++ Lab}]},
     put_file(Release,"releases/0.1.0/start.script",io_lib:format("~tp.~n",[Boot])),
     Before = check_stage(Stage, Target, Alias),
     true = filelib:is_regular(filename:join(Release,"share/erm-user/erm_work_node.md")),
@@ -161,7 +163,7 @@ fixture(Erm, Release) ->
     Priv = filename:join(Release, "lib/erm-0.1.0/priv"),
     lists:foreach(fun(Name) ->
         copy_asset(filename:join([Erm, "priv", Name]), filename:join(Priv, Name))
-    end, ["menu.css", "portal.css", "desk", "shop", "applications", "tmux", "erm_gym",
+    end, ["menu.css", "portal.css", "chat", "desk", "shop", "applications", "tmux", "erm_gym",
           "herbstluftwm", "bin/erm_tmux_server"]),
     {ok, Desktop} = file:read_file(filename:join(Priv, "applications/erm-locate.desktop")),
     true = lists:member(<<"Exec=erm locate">>, binary:split(Desktop, <<"\n">>, [global])).

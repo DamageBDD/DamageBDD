@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Theme & Appearance
-Comment=Choose the theme and appearance of ERM apps
+Comment=Choose the theme and appearance of ECAI Desktop apps
 Exec=erm appearance
 TryExec=erm
 Icon=preferences-desktop-theme

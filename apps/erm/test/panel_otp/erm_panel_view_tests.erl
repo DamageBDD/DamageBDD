@@ -233,9 +233,27 @@ phone_windows_test() ->
             erm_panel_flyout:spec(windows,B),
         ?assert(Width=<W-8 andalso Height=<H-106 andalso N>0),
         ?assert(Height>=220+N*96),
-        {"ERM",_,[{"ERM Launcher",_,true}|Entries]} = erm_panel_flyout:spec(menu,B),
+        {"ECAI",_,[{"ECAI Launcher",_,true}|Entries]} = erm_panel_flyout:spec(menu,B),
         ?assertEqual(maps:get(tag_budget,B)<72,lists:keymember("Workspaces",1,Entries))
     end || {W,H} <- [{360,720},{720,1440},{1440,720}]].
+
+robotics_menu_test() ->
+    %% A packaged CLI enables the menu action. Never execute it during a test.
+    Dir = filename:join(os:getenv("TMPDIR","/tmp"),
+        "erm-panel-menu-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8)))),
+    Previous = os:getenv("PATH"),
+    ok = file:make_dir(Dir),
+    try
+        Stub = filename:join(Dir,"erm"),
+        ok = file:make_symlink("/bin/true",Stub),
+        true = os:putenv("PATH",Dir),
+        {"ECAI",_,Items} = erm_panel_flyout:spec(menu,(?V:layout(1280))#{index=>0}),
+        ?assertEqual([{spawn,[Stub,"robotics"]}],
+                     [A || {"ECAI Robotics Lab",A,true} <- Items])
+    after
+        case Previous of false -> os:unsetenv("PATH"); _ -> os:putenv("PATH",Previous) end,
+        file:del_dir_r(Dir)
+    end.
 
 geometry_test() ->
     B = #{rect=>{900,20,720,38},monitor=>#{rect=>{900,20,720,900}}},

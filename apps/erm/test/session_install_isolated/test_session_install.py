@@ -353,8 +353,16 @@ class InstalledSessionTests(unittest.TestCase):
         entry = (PACKAGE / "erm-autostart.desktop").read_text()
         self.assertIn("Exec=/opt/erm-user/bin/erm-session start", entry)
         self.assertNotIn("X-systemd-skip", entry)
-        self.assertIn("Exec=/opt/erm-user/bin/erm-desktop xsession",
-                      (PACKAGE / "erm-herbstluftwm.desktop").read_text())
+        self.assertIn("Name=ECAI Desktop runtime", entry)
+        session = (PACKAGE / "erm-herbstluftwm.desktop").read_text()
+        brand = "ECAI Desktop (herbstluftwm)"
+        self.assertIn("Name=" + brand, session)
+        self.assertIn("DesktopNames=ERM;herbstluftwm;", session)
+        self.assertIn("Exec=/opt/erm-user/bin/erm-desktop xsession", session)
+        for profile in ["greeter", "session-host"]:
+            config = (PACKAGE.parent / "sysconfig" / (profile + ".config")).read_text()
+            self.assertIn('{id,"herbstluftwm"}', config)
+            self.assertIn('{label,"' + brand + '"}', config)
 
     def test_panel_service_requires_its_live_wm_and_enabled_policy(self):
         env = dict(self.env, ERM_MANAGED_SESSION="1", ERM_HLWM_SESSION_TOKEN="current-token", **self.owner())

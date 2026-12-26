@@ -1,5 +1,16 @@
 # Private per-display locks also work if XDG_RUNTIME_DIR is unavailable.
 service_state=$(service_state_dir) || service_state=''
+# Start in the logged-in WM's scope so polkit can identify the active seat.
+# Desktop imports (including Plasma and GNOME) already have their own agent.
+if [[ ${ERM_MANAGED_SESSION:-0} == 1 && ${ERM_SESSION_ID:-} == herbstluftwm &&
+      -n ${DISPLAY:-} && -n $service_state ]] && exists flock; then
+    for agent in /usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 \
+                 /usr/bin/lxqt-policykit-agent /usr/libexec/lxqt-policykit-agent; do
+        [[ -x $agent ]] || continue
+        flock -n "$service_state/polkit-agent.lock" "$agent" &
+        break
+    done
+fi
 # Revalidate the session periodically and repair drift/cookie rotation. The
 # helper owns a singleton lock and exits when the WM emits its reload hook.
 if [[ ${ERM_HLWM_FIX_AUTH:-1} == 1 && -n $service_state ]]; then

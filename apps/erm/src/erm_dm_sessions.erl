@@ -35,7 +35,7 @@ default_sessions() ->
     [
         [
             {id, "herbstluftwm"},
-            {label, "herbstluftwm"},
+            {label, "ECAI Desktop (herbstluftwm)"},
             {command, "/usr/bin/herbstluftwm"},
             {args, []},
             {desktop, "herbstluftwm"}

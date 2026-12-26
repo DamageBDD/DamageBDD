@@ -36,7 +36,7 @@ init(Opts) ->
         error -> default_icon();
         Value -> Value
     end,
-    {ok, #state{tooltip = text(proplists:get_value(tooltip, Opts, "ERM")),
+    {ok, #state{tooltip = text(proplists:get_value(tooltip, Opts, "ECAI Desktop")),
                 icon = Icon, menu = proplists:get_value(menu, Opts, default_menu()),
                 on_menu = proplists:get_value(on_menu, Opts)}}.
 
@@ -265,15 +265,16 @@ client_menu() ->
 
 default_menu() ->
     {Apps, Logs} = case client_menu() of
-        true -> {[{open_dashboard, "DamageBDD dashboard"}], [{{logs, erm}, "ERM Logs"}]};
+        true -> {[{open_dashboard, "DamageBDD dashboard"}], [{{logs, erm}, "ECAI Desktop logs"}]};
         false -> {[{{app_start, erm}, "Start ERM"}, {{app_stop, erm}, "Stop ERM"},
                {{app_start, damage}, "Start Damage"}, {{app_stop, damage}, "Stop Damage"}],
-              [{{logs, erm}, "ERM Logs"}, {{logs, damage}, "Damage Logs"}]}
+              [{{logs, erm}, "ECAI Desktop logs"}, {{logs, damage}, "Damage Logs"}]}
     end,
-    [{submenu, {apps, "Apps"}, [{open_ecai_chat, "ECAI Chat"},
+    [{submenu, {apps, "Apps"}, [{open_robotics, "ECAI Robotics Lab"}, {open_ecai_chat, "ECAI Chat"},
         {new_ecai_chat_window, "New ECAI Chat window"}, {volume, "Volume"} | Apps]},
-     {submenu, {logs, "Logs"}, Logs}, sep, {quit, "Quit ERM"}].
+     {submenu, {logs, "Logs"}, Logs}, sep, {quit, "Quit ECAI Desktop"}].
 
+dispatch(open_robotics, _) -> erm_cli_apps:open("robotics");
 dispatch(open_ecai_chat, _) -> erm_chat:show();
 dispatch(new_ecai_chat_window, _) -> erm_chat:new_window();
 dispatch(volume, _) -> erm_volume:show();

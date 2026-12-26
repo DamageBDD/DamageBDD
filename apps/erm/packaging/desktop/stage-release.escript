@@ -30,6 +30,7 @@ main([Release0, Source0]) ->
         required(filename:join(Priv, "menu.css")),
         required(filename:join(Priv, "portal.css")),
         required(filename:join([Priv, "applications", "erm-desk.desktop"])),
+        required(filename:join([Priv, "applications", "erm-robotics.desktop"])),
         lists:foreach(fun(Name) -> required(filename:join([Priv, "desk", Name])) end,
             ["main.py", "files.py", "scenery.py", "controls.py", "art.py", "style.css"]),
         lists:foreach(fun(M) -> required(filename:join(Ebin, M ++ ".beam")) end,
@@ -92,7 +93,7 @@ main([Release0, Source0]) ->
         UserShare = filename:join([Release, "share", "erm-user"]),
         lists:foreach(fun(Name) -> copy(filename:join(Desktop, Name),
             filename:join(Share, Name), 8#755) end,
-            ["install.sh", "erm_greeter", "erm_session"]),
+            ["install.sh", "erm_greeter", "erm_session", "erm-cli-cleanup"]),
         copy(filename:join(Desktop, "erm-desktop"), filename:join([Release,"bin","erm-desktop"]), 8#755),
         copy(filename:join([Herbst,"bin","session-menu"]),
              filename:join([Release,"bin","erm-session-menu"]), 8#755),
@@ -102,6 +103,8 @@ main([Release0, Source0]) ->
              filename:join([Release,"bin","erm-desk"]), 8#755),
         copy(filename:join([Priv,"applications","erm-desk.desktop"]),
              filename:join(Share,"erm-desk.desktop"), 8#644),
+        copy(filename:join([Priv,"applications","erm-robotics.desktop"]),
+             filename:join(Share,"erm-robotics.desktop"), 8#644),
         copy(filename:join([Herbst,"bin","screenshot.sh"]),
              filename:join([Release,"bin","erm-shot"]), 8#755),
         lists:foreach(fun(Name) -> copy(filename:join(Desktop, Name),
@@ -138,7 +141,7 @@ main([Release0, Source0]) ->
             ["check-switch-vt.py", "erm-greeter.sysusers", "erm-greeter.tmpfiles", "greetd-erm.conf",
              "erm-greetd-switch.service", "erm-session.target", "user.config.example",
              "erm.portal", "erm-portals.conf", "org.freedesktop.impl.portal.desktop.erm.service",
-             "xdg-desktop-portal-erm.service"]),
+             "xdg-desktop-portal-erm.service", "org.damagebdd.erm.apitor.policy"]),
         copy(filename:join([Source,"apps","erm","doc","erm_display_manager.md"]),
              filename:join(Share,"README.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","tmux-workspaces.md"]),
@@ -154,6 +157,8 @@ main([Release0, Source0]) ->
         end, ["erm_workbench.md","erm_work_node.md","erm_work_ecai.md","erm_codex.md"]),
         copy(filename:join([Source,"apps","erm","doc","erm_appearance.md"]),
              filename:join(UserShare,"erm_appearance.md"), 8#644),
+        copy(filename:join([Source,"apps","erm","doc","ecai_robotics_lab.md"]),
+             filename:join(UserShare,"ecai_robotics_lab.md"), 8#644),
         copy(filename:join([Source,"apps","erm","doc","erm_gym.md"]),
              filename:join(UserShare,"erm_gym.md"), 8#644),
         copy(filename:join([Source,"apps","erm","tools","erm_gym_import.py"]),
@@ -161,7 +166,7 @@ main([Release0, Source0]) ->
         copy(filename:join(UserPackage,"README.md"), filename:join(UserShare,"README.md"), 8#644),
         write_public_directories(Release),
         normalize_release_modes(Release),
-        io:format("ERM desktop entries and assets verified and staged.~n")
+        io:format("ECAI Desktop entries and assets verified and staged.~n")
     catch
         C:R -> io:format(standard_error,"Desktop staging failed: ~p:~p~n",[C,R]), halt(1)
     end;
@@ -190,12 +195,22 @@ verify_boot(Release, Vsn, Ebin) ->
             Preloaded = lists:append([Mods || {primLoad,Mods} <- Instructions]),
             verify_workbench(Ebin, Preloaded),
             case lists:member(yamerl_constr,Preloaded) of
-                true -> ok;
+                true -> verify_robotics(Ebin, Preloaded);
                 false -> error({yamerl_not_in_boot, "Add {yamerl, load} to the erm_user relx release goals"})
             end;
         [] -> error({missing_yamerl, "Add {yamerl, load} to the erm_user relx release goals"});
         _ -> error(ambiguous_yamerl_versions)
     end.
+
+%% The desktop VM is embedded. Finding files in priv alone cannot establish
+%% that the launcher can start the lab or reach the supervised Bluetooth UI.
+verify_robotics(Ebin, Preloaded) ->
+    lists:foreach(fun(M) ->
+        required(filename:join(Ebin, atom_to_list(M) ++ ".beam")),
+        lists:member(M, Preloaded) orelse error({robotics_module_missing_from_boot,M})
+    end, [erm_launcher_catalog,erm_robotics_sup,erm_robotics_app,erm_robotics_view,
+          erm_robotics_kit,erm_robotics_trial,erm_robotics_journal,erm_robotics_live,
+          erm_robotics_link]).
 
 %% Desktop-only staging can have a minimal boot graph. A userspace build
 %% or any release carrying the CLI must contain the entire Workbench.
