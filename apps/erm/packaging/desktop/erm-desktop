@@ -32,7 +32,10 @@ shared_x=0
 # A package marker, never a login-supplied shell fragment. greetd starts
 # the authenticated host with a fresh environment. Set both sides here.
 if [ -f "$root/share/erm-desktop/pinephone" ]; then
-    export ERM_LAYOUT_PROFILE=pinephone ERM_VIRTUAL_KEYBOARD=1
+    export ERM_LAYOUT_PROFILE=pinephone
+    # The greeter checks for a docked keyboard unless explicitly overridden.
+    # Keep the phone's normal GTKGS session touch-enabled.
+    if [ "$role" != greeter ]; then export ERM_VIRTUAL_KEYBOARD=1; fi
     export GDK_BACKEND=x11 GDK_SCALE=2 GSK_RENDERER=cairo
     # On the original VT-based login, redraw the splash before BEAM and
     # Xorg start. A shared display keeps its own cover throughout login.

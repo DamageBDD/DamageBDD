@@ -17,6 +17,7 @@ typedef enum {
 typedef struct {
   GtkWidget *shell, *body, *panel, *grid, *strip, *words[3];
   void (*submit)(gpointer);
+  gboolean (*auto_show)(void);
   ErmVkMode mode;
   gboolean private_prompt, shift;
   guint reveal_tick, frames;
@@ -358,10 +359,19 @@ static void erm_vk_show(ErmKeyboard *kb, GtkWidget *w) {
   gtk_widget_set_visible(kb->panel, TRUE);
 }
 
+/* A private prompt may defer opening until requested. Always dismiss on
+ * focus loss, and leave explicit requests independent of this policy. */
+static void erm_vk_follow_focus(ErmKeyboard *kb) {
+  GtkWidget *field = erm_vk_field(kb->shell);
+  if (field && kb->auto_show &&
+      (gtk_widget_get_visible(kb->panel) || !kb->auto_show())) return;
+  erm_vk_show(kb, field);
+}
+
 static void erm_vk_focus(GObject *window, GParamSpec *spec, gpointer shell) {
   (void)window; (void)spec;
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(shell), "erm-keyboard");
-  erm_vk_show(kb, erm_vk_field(kb->shell));
+  erm_vk_follow_focus(kb);
 }
 
 static void erm_vk_reset(GtkWidget *w) {
@@ -369,7 +379,7 @@ static void erm_vk_reset(GtkWidget *w) {
   if (!kb) return;
   GtkWidget *focus = gtk_root_get_focus(gtk_widget_get_root(w));
   if (focus && (focus == w || gtk_widget_is_ancestor(focus, w)))
-    erm_vk_show(kb, erm_vk_field(kb->shell));
+    erm_vk_follow_focus(kb);
 }
 
 static void erm_vk_notify(GObject *widget, GParamSpec *spec, gpointer data) {
@@ -394,7 +404,10 @@ static void erm_vk_tapped(GtkGestureClick *click, int n, double x, double y,
 /* Install this only on real inputs. Descendants created dynamically by GTKGS
  * use the same path as fields in the initial tree. */
 static void erm_vk_watch(GtkWidget *w) {
-  if (!erm_vk_enabled()) return;
+  if (!erm_vk_enabled()) {
+    ErmKeyboard *kb = erm_vk_for(w);
+    if (!kb || !kb->private_prompt) return;
+  }
   GtkGesture *tap = gtk_gesture_click_new();
   gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(tap), GTK_PHASE_CAPTURE);
   g_signal_connect(tap, "pressed", G_CALLBACK(erm_vk_tapped), w);
@@ -474,7 +487,8 @@ static void erm_vk_realized(GtkWidget *shell, gpointer panel) {
  * own, including long or translated authentication prompts. */
 static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean private_prompt,
                               void (*submit)(gpointer)) {
-  if (!erm_vk_enabled()) return body;
+  /* The login helper always offers a manual keyboard, even on desktops. */
+  if (!private_prompt && !erm_vk_enabled()) return body;
   ErmKeyboard *kb = g_new0(ErmKeyboard, 1);
   kb->body = body;
   kb->submit = submit;
@@ -495,6 +509,7 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
   gtk_widget_set_visible(kb->panel, FALSE);
   gtk_box_append(GTK_BOX(kb->shell), kb->panel);
   kb->strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  if (private_prompt) gtk_widget_set_visible(kb->strip, FALSE);
   gtk_box_set_homogeneous(GTK_BOX(kb->strip), TRUE);
   gtk_widget_add_css_class(kb->strip, "predictions");
   gtk_box_append(GTK_BOX(kb->panel), kb->strip);

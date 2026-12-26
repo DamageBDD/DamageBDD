@@ -608,6 +608,11 @@ or power off. The status line shows when to answer the native verification
 prompt, when the desktop is opening, and when you can retry. The short fades
 respect the GTK animation setting.
 
+When the password field is selected and no physical keyboard is detected,
+ERM DM opens the [virtual keyboard](virtual-keyboard.md) automatically.
+Select **Show keyboard** to open it on demand, including on a docked tablet.
+**Hide keyboard** and the down arrow dismiss it without submitting the form.
+
 Greetd owns PAM and account policy; ERM owns the UI and session lifecycle. Only
 the native `erm_greetd_auth` helper handles password responses. Erlang sends the
 username and catalog session ID and receives fixed state tokens. Responses
@@ -628,6 +633,7 @@ Xorg disables TCP listeners. The terminal owner does not elevate privileges.
 
 ```sh
 apps/erm/test/dm_isolated/run.sh
+bash apps/erm/test/virtual_keyboard/run.sh
 python3 apps/erm/test/dm_switch_isolated/test_switch.py
 python3 -m unittest discover -s apps/erm/test/session_actions_isolated
 apps/erm/test/tmux_isolated/run.sh

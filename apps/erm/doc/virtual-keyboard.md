@@ -1,9 +1,30 @@
 # Touch input in ERM
 
-The [PinePhone login package](../packaging/desktop/pinephone/README.md) selects
-ERM at boot. Its greeter and authenticated session both enable the native GTK4
-keyboard. On other systems set `ERM_VIRTUAL_KEYBOARD=1` before starting ERM to
-opt in. Set it to `0` to suppress automatic activation by the PinePhone layout.
+## Signing in with ERM DM
+
+Selecting the password field opens the ERM keyboard when no physical typing
+keyboard is detected. This includes the initial focus on phones, tablets and
+desktops. If you disconnect the keyboard with the field still selected, the
+prompt checks again every two seconds until it detects the change.
+
+Use **Show keyboard** below the field even with a keyboard connected. Use
+**Hide keyboard** or **⌄** to dismiss it. Tapping the field again follows
+the automatic setting. The same controls work on a second verification
+challenge. Messages without an input field have no keyboard controls.
+
+The helper reads Linux input capabilities from `/sys/class/input` without
+opening event streams. Detection covers the host, so a folded or
+other-seat keyboard may still count. If device information is unavailable,
+the keyboard opens. The greeter accepts `ERM_VIRTUAL_KEYBOARD=1` to always
+open on focus, `0` for manual display only, and `auto` or unset for detection.
+Set this in the greeter's launch environment. The button works in all modes.
+
+## Signed-in applications
+
+The [PinePhone login package](../packaging/desktop/pinephone/README.md) enables
+the native GTK4 keyboard for the signed-in session. On other systems set
+`ERM_VIRTUAL_KEYBOARD=1` before starting ERM to opt in. Set it to `0` to
+suppress automatic activation by the PinePhone layout.
 For the GTKGS port the ERM application setting `{virtual_keyboard, true}` or
 `{virtual_keyboard, false}` overrides that environment default. A per-port
 environment override has highest priority. The default is `auto`.
@@ -43,6 +64,8 @@ editability, selection and hardware keyboard handling still apply.
 
 Run `bash apps/erm/test/virtual_keyboard/run.sh` with GTK4 development headers,
 Erlang/OTP 28 or 29 and a graphical session or Xvfb. The native checks use
-a 360 × 640 logical viewport and disposable challenge responses. They do
+a synthetic input directory, a 360 × 640 logical viewport and disposable
+challenge responses. They exercise manual opening, focus changes and
+detaching a keyboard while the password field stays focused. They do
 not authenticate a real account. See the package guide for seat, boot,
 recovery and on-device checks.

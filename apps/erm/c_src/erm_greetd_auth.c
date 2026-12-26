@@ -10,6 +10,7 @@
  */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
+#include "erm_dm_keyboard.h"
 #include "gtknode4/erm_virtual_keyboard.h"
 #include <glib-unix.h>
 #include <sys/prctl.h>
@@ -34,6 +35,7 @@ static int fd = -1;
 static GtkWidget *prompt_window;
 static GtkWidget *prompt_entry;
 static GMainLoop *prompt_loop;
+static guint keyboard_watch;
 static int prompt_cancelled;
 static int parent_cancelled;
 static int awaiting_cancel_ack;
@@ -204,6 +206,61 @@ static gboolean prompt_key(GtkEventControllerKey *controller, guint keyval,
   return TRUE;
 }
 
+/* Re-evaluate a detached keyboard even if the entry never lost focus.
+ * Only a focused field with a detected keyboard re-arms this timeout. */
+static gboolean prompt_check_detach(gpointer data) {
+  (void)data;
+  keyboard_watch = 0;
+  erm_vk_reset(prompt_entry);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean prompt_auto_show(void) {
+  enum erm_dm_keyboard_policy policy =
+      erm_dm_keyboard_policy(g_getenv("ERM_VIRTUAL_KEYBOARD"), "/sys/class/input");
+  if (policy == DM_KB_ATTACHED && !keyboard_watch)
+    keyboard_watch = g_timeout_add_seconds(2, prompt_check_detach, NULL);
+  return policy == DM_KB_SHOW;
+}
+
+static void prompt_toggle_keyboard(GtkButton *button, gpointer data) {
+  (void)button;
+  GtkWidget *entry = data;
+  ErmKeyboard *kb = erm_vk_for(entry);
+  if (!kb) return;
+  gboolean hide = gtk_widget_get_visible(kb->panel);
+  if (erm_vk_field(kb->shell) != entry) {
+    /* Tabbing to the button and back must not select the whole response. */
+    GtkEditable *delegate = gtk_editable_get_delegate(GTK_EDITABLE(entry));
+    if (GTK_IS_TEXT(delegate)) gtk_text_grab_focus_without_selecting(GTK_TEXT(delegate));
+    else gtk_widget_grab_focus(entry);
+  }
+  if (hide) erm_vk_show(kb, NULL);
+  else if (!gtk_widget_get_visible(kb->panel) && erm_vk_field(kb->shell) == entry)
+    erm_vk_show(kb, entry);
+}
+
+/* Keep the button in sync with focus changes and the keyboard's own ⌄ key. */
+static void prompt_keyboard_visibility(GtkWidget *panel, GParamSpec *spec, gpointer button) {
+  (void)spec;
+  gboolean shown = gtk_widget_get_visible(panel);
+  if (shown) g_clear_handle_id(&keyboard_watch, g_source_remove);
+  gtk_button_set_label(GTK_BUTTON(button), shown ? "Hide keyboard" : "Show keyboard");
+  GtkRoot *root = gtk_widget_get_root(panel);
+  if (!GTK_IS_WINDOW(root)) return;
+  int height = shown ? 640 : -1;
+  GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
+  if (shown && surface) {
+    GdkMonitor *monitor = gdk_display_get_monitor_at_surface(gtk_widget_get_display(panel), surface);
+    if (monitor) {
+      GdkRectangle bounds;
+      gdk_monitor_get_geometry(monitor, &bounds);
+      height = MIN(height, bounds.height);
+    }
+  }
+  gtk_window_set_default_size(GTK_WINDOW(root), 360, height);
+}
+
 static char *prompt(const char *message, enum prompt_kind kind) {
   gboolean needs_input = kind == PROMPT_SECRET || kind == PROMPT_VISIBLE;
   const char *title = needs_input ? "Verify your sign-in" :
@@ -212,8 +269,7 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   prompt_window = gtk_window_new();
   gtk_window_set_title(GTK_WINDOW(prompt_window), title);
   gtk_window_set_modal(GTK_WINDOW(prompt_window), TRUE);
-  gboolean touch = erm_vk_enabled();
-  gtk_window_set_default_size(GTK_WINDOW(prompt_window), 360, touch ? 640 : -1);
+  gtk_window_set_default_size(GTK_WINDOW(prompt_window), 360, -1);
   gtk_window_set_decorated(GTK_WINDOW(prompt_window), FALSE);
   gtk_widget_add_css_class(prompt_window, "erm-auth");
 
@@ -237,6 +293,7 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
   gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
   gtk_box_append(GTK_BOX(box), label);
+  GtkWidget *keyboard = NULL;
   if (needs_input) {
     prompt_entry = kind == PROMPT_SECRET ? gtk_password_entry_new() : gtk_entry_new();
     gtk_widget_add_css_class(prompt_entry, "auth-input");
@@ -244,12 +301,18 @@ static char *prompt(const char *message, enum prompt_kind kind) {
                                    GTK_ACCESSIBLE_RELATION_LABELLED_BY, label, NULL, -1);
     gtk_box_append(GTK_BOX(box), prompt_entry);
     g_signal_connect(prompt_entry, "activate", G_CALLBACK(entry_activate), NULL);
+    keyboard = gtk_button_new_with_label("Show keyboard");
+    gtk_widget_add_css_class(keyboard, "auth-back");
+    gtk_widget_set_focus_on_click(keyboard, FALSE);
+    gtk_widget_set_size_request(keyboard, -1, 44);
+    gtk_box_append(GTK_BOX(box), keyboard);
+    g_signal_connect_object(keyboard, "clicked", G_CALLBACK(prompt_toggle_keyboard), prompt_entry, 0);
   }
 
   GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
   GtkWidget *cancel = gtk_button_new_with_label("Cancel");
   GtkWidget *ok = gtk_button_new_with_label("Continue");
-  if (touch) {
+  if (needs_input || erm_vk_enabled()) {
     gtk_widget_set_size_request(cancel, -1, 48);
     gtk_widget_set_size_request(ok, -1, 48);
   }
@@ -271,6 +334,10 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   GtkWindow *win = GTK_WINDOW(prompt_window);
   gtk_window_set_child(win, needs_input ? erm_vk_wrap(win, box, TRUE, NULL) : box);
   if (needs_input) {
+    ErmKeyboard *kb = erm_vk_for(prompt_entry);
+    kb->auto_show = prompt_auto_show;
+    g_signal_connect_object(kb->panel, "notify::visible", G_CALLBACK(prompt_keyboard_visibility),
+                            keyboard, 0);
     GtkEditable *text = gtk_editable_get_delegate(GTK_EDITABLE(prompt_entry));
     if (GTK_IS_TEXT(text))
       gtk_text_set_input_hints(GTK_TEXT(text), GTK_INPUT_HINT_PRIVATE |
@@ -279,9 +346,11 @@ static char *prompt(const char *message, enum prompt_kind kind) {
   }
   gtk_window_set_focus(GTK_WINDOW(prompt_window), needs_input ? prompt_entry : ok);
   gtk_window_present(GTK_WINDOW(prompt_window));
+  if (needs_input) erm_vk_reset(prompt_entry);
   emit("state:prompt");
   guint input_watch=g_unix_fd_add(STDIN_FILENO,G_IO_IN|G_IO_HUP|G_IO_ERR,parent_input,NULL);
   prompt_loop=g_main_loop_new(NULL,FALSE); g_main_loop_run(prompt_loop); g_main_loop_unref(prompt_loop); prompt_loop=NULL;
+  g_clear_handle_id(&keyboard_watch, g_source_remove);
   if(input_watch) g_source_remove(input_watch);
   char *out = NULL;
   if (prompt_entry) {
