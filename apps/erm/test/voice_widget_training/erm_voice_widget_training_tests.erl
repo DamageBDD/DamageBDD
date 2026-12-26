@@ -189,13 +189,13 @@ training()->
         screenshot(Window,"pause-selected"),
         click(Window,600,211),wait(fun()->maps:get(action,training_view())=:=stop_music end),
         %% Wake phrase controls select an isolated corpus and restore it on return.
-        type(Window,150,650,"hey erm"),click(Window,350,650),
-        wait(fun()->maps:get(wake,maps:get(profiles,training_view()))=:=<<"hey erm">> end),
+        change_wake(<<"hey erm">>),
         ?assertEqual(0,maps:get(accepted,training_view())),enabled(train,false),
         ?assertEqual(<<"hey erm stop music">>,maps:get(prompt,maps:get(labels,training_view()))),
         screenshot(Window,"new-wake"),
-        type(Window,150,650,"bob"),click(Window,350,650),
-        wait(fun()->maps:get(accepted,training_view())=:=3 end),
+        change_wake(<<"bob">>),
+        ?assertEqual(3,maps:get(accepted,training_view())),
+        ?assertEqual(<<"bob stop music">>,maps:get(prompt,maps:get(labels,training_view()))),
         %% Re-enrol gives the selected voice a fresh, uniquely named reference.
         %% These samples fail verification against the old identity, but must
         %% be accepted as a consistent NEW identity without weakening its gate.
@@ -374,6 +374,35 @@ contains_private(M) when is_map(M)->
 contains_private(L) when is_list(L)->lists:any(fun contains_private/1,L);
 contains_private(_)->false.
 wait_playback(P)->wait(fun()->maps:get(phase,maps:get(playback,erm_phrase_lab:status()))=:=P end,500).
+%% This row moves when the enrolment labels wrap. Focus its actual GTK
+%% controls and use XTEST for both typing and activating the Apply button.
+change_wake(Expected)->
+    #{training_ui:=#{wake:=Entry,controls:=#{set_wake:=Apply}}}=sys:get_state(erm_voice_widget),
+    wake_step(ready,Expected,fun()->wait_enabled(set_wake) end),
+    ok=gtkgs:config(Entry,{setfocus,true}),
+    ok=gtkgs:sync(1000),
+    _=command("xdotool",["key","--clearmodifiers","ctrl+a"]),
+    _=command("xdotool",["type","--clearmodifiers","--delay","12",binary_to_list(Expected)]),
+    wake_step(typed,Expected,fun()->wait(fun()->gtkgs:read(Entry,text)=:=Expected end) end),
+    wake_step(apply_enabled,Expected,fun()->wait_enabled(set_wake) end),
+    ok=gtkgs:config(Apply,{setfocus,true}),
+    ok=gtkgs:sync(1000),
+    _=command("xdotool",["key","--clearmodifiers","space"]),
+    wake_step(selected,Expected,fun()->wait(fun()->
+        maps:get(wake,maps:get(profiles,training_view()))=:=Expected
+    end) end),
+    wake_step(reloaded,Expected,fun()->wait_enabled(set_wake) end).
+
+wake_step(Stage,Expected,Check)->
+    try Check()
+    catch error:wait_timeout ->
+        V=training_view(),
+        error({wake_change_timeout,Stage,#{expected=>Expected,
+            selected=>maps:get(wake,maps:get(profiles,V)),
+            phase=>maps:get(phase,V),enabled=>maps:get(set_wake,maps:get(controls,V)),
+            heading=>maps:get(heading,maps:get(labels,V))}})
+    end.
+
 %% Profile changes can publish the new corpus before native capture acknowledges
 %% the profile. A pointer click on a disabled button is lost.
 wait_enabled(Action)->
