@@ -610,8 +610,10 @@ respect the GTK animation setting.
 
 When the password field is selected and no physical keyboard is detected,
 ERM DM opens the [virtual keyboard](virtual-keyboard.md) automatically.
-Select **Show keyboard** to open it on demand, including on a docked tablet.
-**Hide keyboard** and the down arrow dismiss it without submitting the form.
+The field slides into view over the chooser. The keyboard fills the bottom
+of the display and stays in place while the field moves. Use the keyboard
+icon beside the field to show or hide the keys. Use the back arrow or Escape
+to return to the chooser, or the forward arrow or Enter to continue.
 
 Greetd owns PAM and account policy; ERM owns the UI and session lifecycle. Only
 the native `erm_greetd_auth` helper handles password responses. Erlang sends the

@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
 #include "erm_dm_keyboard.h"
+#include "erm_dm_layout.h"
 #include "gtknode4/erm_virtual_keyboard.h"
 #include <glib-unix.h>
 #include <sys/prctl.h>
@@ -171,22 +172,37 @@ enum prompt_kind { PROMPT_SECRET, PROMPT_VISIBLE, PROMPT_INFO, PROMPT_ERROR };
 
 static void install_prompt_style(void) {
   static const char css[] =
-    "window.erm-auth { background-color: #f1f5f1; color: #18332e; }"
-    ".erm-auth .auth-card { background-color: white; border: 1px solid #b9cfc6;"
-    " border-radius: 18px; padding: 24px; }"
-    ".erm-auth .auth-title { font-size: 23px; font-weight: 600; color: #18332e; }"
-    ".erm-auth .auth-label { color: #4d645c; }"
-    ".erm-auth .auth-input { background-color: white; color: #18332e;"
-    " border: 1px solid #819b91; border-radius: 10px; padding: 6px 10px;"
-    " min-height: 30px; }"
-    ".erm-auth .auth-input:focus-within { outline: 2px solid #146552; outline-offset: 1px; }"
-    ".erm-auth button { background-image: none; box-shadow: none; text-shadow: none;"
-    " border-radius: 10px; min-height: 32px; padding: 3px 14px; }"
-    ".erm-auth button.auth-back { background-color: white; color: #18332e; border: 1px solid #b9cfc6; }"
-    ".erm-auth button.auth-back:hover { background-color: #f1f5f1; }"
-    ".erm-auth button.auth-continue { background-color: #146552; color: white; border: 1px solid #146552; }"
-    ".erm-auth button.auth-continue:hover { background-color: #0d5141; }"
-    ".erm-auth button:focus-visible { outline: 2px solid #146552; outline-offset: 2px; }";
+    "window.erm-auth { background: #f1f5f1; color: #18332e; }"
+    ".erm-auth .auth-label { font-size: 21px; font-weight: 600; color: #18332e; }"
+    ".erm-auth .auth-message { color: #435d53; font-size: 16px; }"
+    ".erm-auth .auth-input { background: white; color: #18332e; font-size: 20px;"
+    " min-width: 0; border: 1px solid #93aba1; border-radius: 16px; padding: 0 12px; }"
+    ".erm-auth .auth-input:focus-within { outline: 2px solid #146552; outline-offset: 0; }"
+    ".erm-auth .auth-actions button { background: transparent; color: #244a3c;"
+    " box-shadow: none; text-shadow: none; border: none; border-radius: 16px;"
+    " min-width: 46px; min-height: 50px; padding: 0; }"
+    ".erm-auth .auth-actions button image { -gtk-icon-size: 22px; }"
+    ".erm-auth .auth-actions button.auth-text { padding: 0 14px; }"
+    ".erm-auth .auth-actions button:hover, .erm-auth .auth-actions button.keyboard-open"
+    " { background: #d8e9e0; color: #115440; }"
+    ".erm-auth .auth-actions button.auth-continue { background: #146552; color: white; }"
+    ".erm-auth .auth-actions button.auth-continue:hover { background: #0d5141; }"
+    ".erm-auth .auth-actions button:focus-visible { outline: 2px solid #146552; outline-offset: 2px; }"
+    ".erm-auth .erm-keyboard { background: #d9e5df; padding: 4px 2px 6px; }"
+    ".erm-auth .erm-keyboard button { min-height: 0; font-size: 19px; margin: 3px 2px; }"
+    ".erm-auth .erm-keyboard button.control, .erm-auth .erm-keyboard button.primary"
+    " { font-size: 15px; }"
+    ".erm-auth .erm-keyboard.compact { padding: 2px 2px 3px; }"
+    ".erm-auth .erm-keyboard.compact button { font-size: 16px; margin: 1px 2px; }"
+    ".erm-auth .erm-keyboard.compact button.control { font-size: 14px; }"
+    ".erm-auth .erm-keyboard.roomy { padding: 7px 5px 10px; }"
+    ".erm-auth .erm-keyboard.roomy button { margin: 4px; border-radius: 12px; font-size: 26px; }"
+    ".erm-auth .erm-keyboard.roomy button.control, .erm-auth .erm-keyboard.roomy button.primary"
+    " { font-size: 22px; }"
+    ".erm-auth .roomy .auth-label { font-size: 30px; }"
+    ".erm-auth .roomy .auth-input { font-size: 26px; }"
+    ".erm-auth .roomy .auth-actions button { min-width: 64px; min-height: 64px; }"
+    ".erm-auth .roomy .auth-actions button image { -gtk-icon-size: 28px; }";
   GtkCssProvider *provider = gtk_css_provider_new();
 #if GTK_CHECK_VERSION(4, 12, 0)
   gtk_css_provider_load_from_string(provider, css);
@@ -194,7 +210,7 @@ static void install_prompt_style(void) {
   gtk_css_provider_load_from_data(provider, css, -1);
 #endif
   gtk_style_context_add_provider_for_display(gdk_display_get_default(),
-    GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
   g_object_unref(provider);
 }
 
@@ -240,101 +256,162 @@ static void prompt_toggle_keyboard(GtkButton *button, gpointer data) {
     erm_vk_show(kb, entry);
 }
 
+/* The greeter WM covers the chooser with this one surface. Seed its logical
+ * size for bare X servers too. Rotation is handled by the next allocation. */
+static void prompt_fullscreen(GtkWindow *win) {
+  GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(win));
+  GdkMonitor *monitor = g_list_model_get_item(gdk_display_get_monitors(display), 0);
+  if (monitor) {
+    GdkRectangle bounds;
+    gdk_monitor_get_geometry(monitor, &bounds);
+    gtk_window_set_default_size(win, bounds.width, bounds.height);
+    g_object_unref(monitor);
+  }
+  gtk_window_fullscreen(win);
+}
+
+typedef struct {
+  GtkWidget *panel;
+  gint64 started;
+  double offset;
+} PromptLayout;
+
+static gboolean prompt_position(GtkOverlay *overlay, GtkWidget *child,
+                                GdkRectangle *rect, gpointer data) {
+  PromptLayout *layout = data;
+  int width = gtk_widget_get_width(GTK_WIDGET(overlay));
+  int height = gtk_widget_get_height(GTK_WIDGET(overlay));
+  ErmDmLayout area = erm_dm_layout(width, height,
+      layout->panel && gtk_widget_get_visible(layout->panel));
+  if (child == layout->panel) {
+    *rect = (GdkRectangle){0, area.field_height, width, area.keyboard_height};
+  } else {
+    int left = (width - area.field_width) / 2;
+    int x = left + (int)((width - left) * layout->offset);
+    *rect = (GdkRectangle){x, 0, area.field_width, area.field_height};
+  }
+  return TRUE;
+}
+
+/* Move the viewport, never unmap the entry or delay input until the
+ * transition finishes. The key grid stays still throughout the slide. */
+static gboolean prompt_slide(GtkWidget *shell, GdkFrameClock *clock, gpointer data) {
+  PromptLayout *layout = data;
+  gint64 now = gdk_frame_clock_get_frame_time(clock);
+  if (!layout->started) layout->started = now;
+  layout->offset = erm_dm_slide(now - layout->started);
+  gtk_widget_queue_allocate(shell);
+  return layout->offset > 0 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+static void describe_action(GtkWidget *button, const char *name) {
+  gtk_widget_set_tooltip_text(button, name);
+  gtk_accessible_update_property(GTK_ACCESSIBLE(button), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
+}
+
+static GtkWidget *prompt_action(GtkWidget *row, const char *icon, const char *fallback,
+                                const char *name) {
+  GtkWidget *button;
+  if (!icon) {
+    button = gtk_button_new_with_label(name);
+    gtk_widget_add_css_class(button, "auth-text");
+  } else {
+    GtkIconTheme *theme = gtk_icon_theme_get_for_display(gtk_widget_get_display(row));
+    button = gtk_icon_theme_has_icon(theme, icon) ? gtk_button_new_from_icon_name(icon)
+                                                 : gtk_button_new_with_label(fallback);
+    describe_action(button, name);
+    gtk_widget_set_focus_on_click(button, FALSE);
+  }
+  gtk_box_append(GTK_BOX(row), button);
+  return button;
+}
+
 /* Keep the button in sync with focus changes and the keyboard's own ⌄ key. */
 static void prompt_keyboard_visibility(GtkWidget *panel, GParamSpec *spec, gpointer button) {
   (void)spec;
   gboolean shown = gtk_widget_get_visible(panel);
-  if (shown) g_clear_handle_id(&keyboard_watch, g_source_remove);
-  gtk_button_set_label(GTK_BUTTON(button), shown ? "Hide keyboard" : "Show keyboard");
-  GtkRoot *root = gtk_widget_get_root(panel);
-  if (!GTK_IS_WINDOW(root)) return;
-  int height = shown ? 640 : -1;
-  GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
-  if (shown && surface) {
-    GdkMonitor *monitor = gdk_display_get_monitor_at_surface(gtk_widget_get_display(panel), surface);
-    if (monitor) {
-      GdkRectangle bounds;
-      gdk_monitor_get_geometry(monitor, &bounds);
-      height = MIN(height, bounds.height);
-    }
-  }
-  gtk_window_set_default_size(GTK_WINDOW(root), 360, height);
+  if (shown) {
+    g_clear_handle_id(&keyboard_watch, g_source_remove);
+    gtk_widget_add_css_class(button, "keyboard-open");
+  } else gtk_widget_remove_css_class(button, "keyboard-open");
+  describe_action(button, shown ? "Hide keyboard" : "Show keyboard");
+  GtkWidget *shell = gtk_widget_get_parent(panel);
+  if (shell) gtk_widget_queue_allocate(shell);
+}
+
+static GtkWidget *prompt_label(const char *message, const char *style) {
+  GtkWidget *label = gtk_label_new(message);
+  gtk_widget_add_css_class(label, style);
+  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
+  gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+  gtk_label_set_justify(GTK_LABEL(label), GTK_JUSTIFY_CENTER);
+  return label;
 }
 
 static char *prompt(const char *message, enum prompt_kind kind) {
   gboolean needs_input = kind == PROMPT_SECRET || kind == PROMPT_VISIBLE;
-  const char *title = needs_input ? "Verify your sign-in" :
-                      kind == PROMPT_ERROR ? "Sign-in needs attention" : "Sign-in information";
   prompt_cancelled = 0;
   prompt_window = gtk_window_new();
-  gtk_window_set_title(GTK_WINDOW(prompt_window), title);
-  gtk_window_set_modal(GTK_WINDOW(prompt_window), TRUE);
-  gtk_window_set_default_size(GTK_WINDOW(prompt_window), 360, -1);
-  gtk_window_set_decorated(GTK_WINDOW(prompt_window), FALSE);
+  GtkWindow *win = GTK_WINDOW(prompt_window);
+  gtk_window_set_title(win, "ERM Authentication");
+  gtk_window_set_decorated(win, FALSE);
   gtk_widget_add_css_class(prompt_window, "erm-auth");
+  prompt_fullscreen(win);
 
-  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-  gtk_widget_add_css_class(box, "auth-card");
-  gtk_widget_set_margin_top(box, 12);
-  gtk_widget_set_margin_bottom(box, 12);
-  gtk_widget_set_margin_start(box, 12);
-  gtk_widget_set_margin_end(box, 12);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_top(box, 6);
+  gtk_widget_set_margin_bottom(box, 6);
+  gtk_widget_set_margin_start(box, 4);
+  gtk_widget_set_margin_end(box, 4);
 
-  GtkWidget *heading = gtk_label_new(title);
-  gtk_label_set_wrap(GTK_LABEL(heading), TRUE);
-  gtk_widget_add_css_class(heading, "auth-title");
-  gtk_label_set_xalign(GTK_LABEL(heading), 0.0f);
-  gtk_box_append(GTK_BOX(box), heading);
-
-  GtkWidget *label = gtk_label_new(message && *message ? message :
-                                   needs_input ? "Authentication response" : "Continue to sign in.");
-  gtk_widget_add_css_class(label, "auth-label");
-  gtk_label_set_wrap(GTK_LABEL(label), TRUE);
-  gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
-  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  if (!needs_input) {
+    const char *title = kind == PROMPT_ERROR ? "Sign-in needs attention" : "Sign-in information";
+    gtk_box_append(GTK_BOX(box), prompt_label(title, "auth-label"));
+  }
+  const char *fallback = kind == PROMPT_SECRET ? "Password" :
+                         needs_input ? "Authentication response" : "Continue to sign in.";
+  GtkWidget *label = prompt_label(message && *message ? message : fallback,
+                                  needs_input ? "auth-label" : "auth-message");
   gtk_box_append(GTK_BOX(box), label);
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_widget_add_css_class(row, "auth-actions");
+  if (!needs_input) gtk_widget_set_halign(row, GTK_ALIGN_CENTER);
+  gtk_box_append(GTK_BOX(box), row);
+  GtkWidget *cancel = prompt_action(row, needs_input ? "go-previous-symbolic" : NULL, "←", "Cancel");
   GtkWidget *keyboard = NULL;
   if (needs_input) {
     prompt_entry = kind == PROMPT_SECRET ? gtk_password_entry_new() : gtk_entry_new();
     gtk_widget_add_css_class(prompt_entry, "auth-input");
+    gtk_editable_set_width_chars(GTK_EDITABLE(prompt_entry), 1);
+    gtk_widget_set_hexpand(prompt_entry, TRUE);
     gtk_accessible_update_relation(GTK_ACCESSIBLE(prompt_entry),
                                    GTK_ACCESSIBLE_RELATION_LABELLED_BY, label, NULL, -1);
-    gtk_box_append(GTK_BOX(box), prompt_entry);
+    gtk_box_append(GTK_BOX(row), prompt_entry);
     g_signal_connect(prompt_entry, "activate", G_CALLBACK(entry_activate), NULL);
-    keyboard = gtk_button_new_with_label("Show keyboard");
-    gtk_widget_add_css_class(keyboard, "auth-back");
-    gtk_widget_set_focus_on_click(keyboard, FALSE);
-    gtk_widget_set_size_request(keyboard, -1, 44);
-    gtk_box_append(GTK_BOX(box), keyboard);
+    keyboard = prompt_action(row, "input-keyboard-symbolic", "⌨", "Show keyboard");
     g_signal_connect_object(keyboard, "clicked", G_CALLBACK(prompt_toggle_keyboard), prompt_entry, 0);
   }
-
-  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  GtkWidget *cancel = gtk_button_new_with_label("Cancel");
-  GtkWidget *ok = gtk_button_new_with_label("Continue");
-  if (needs_input || erm_vk_enabled()) {
-    gtk_widget_set_size_request(cancel, -1, 48);
-    gtk_widget_set_size_request(ok, -1, 48);
-  }
-  gtk_widget_set_halign(row, GTK_ALIGN_END);
-  gtk_widget_set_margin_top(row, 8);
-  gtk_widget_add_css_class(cancel, "auth-back");
+  GtkWidget *ok = prompt_action(row, needs_input ? "go-next-symbolic" : NULL, "→", "Continue");
   gtk_widget_add_css_class(ok, "auth-continue");
-  gtk_box_append(GTK_BOX(row), cancel);
-  gtk_box_append(GTK_BOX(row), ok);
-  gtk_box_append(GTK_BOX(box), row);
   g_signal_connect(ok, "clicked", G_CALLBACK(submit_clicked), NULL);
   g_signal_connect(cancel, "clicked", G_CALLBACK(cancel_clicked), NULL);
-  g_signal_connect(prompt_window, "close-request", G_CALLBACK(prompt_closed), NULL);
+  g_signal_connect(win, "close-request", G_CALLBACK(prompt_closed), NULL);
   GtkEventController *keys = gtk_event_controller_key_new();
   g_signal_connect(keys, "key-pressed", G_CALLBACK(prompt_key), NULL);
   gtk_widget_add_controller(prompt_window, keys);
-  gtk_window_set_default_widget(GTK_WINDOW(prompt_window), ok);
+
   /* Even a visible PAM challenge (for example a second factor) is private. */
-  GtkWindow *win = GTK_WINDOW(prompt_window);
-  gtk_window_set_child(win, needs_input ? erm_vk_wrap(win, box, TRUE, NULL) : box);
+  GtkWidget *shell = needs_input ? erm_vk_wrap(win, box, TRUE, NULL) : gtk_overlay_new();
+  gtk_widget_set_overflow(shell, GTK_OVERFLOW_HIDDEN);
+  gtk_window_set_child(win, shell);
+  gtk_window_set_default_widget(win, ok);
+  PromptLayout *layout = g_new0(PromptLayout, 1);
+  g_object_set_data_full(G_OBJECT(shell), "erm-prompt-layout", layout, g_free);
+  g_signal_connect(shell, "get-child-position", G_CALLBACK(prompt_position), layout);
   if (needs_input) {
     ErmKeyboard *kb = erm_vk_for(prompt_entry);
+    layout->panel = kb->panel;
     kb->auto_show = prompt_auto_show;
     g_signal_connect_object(kb->panel, "notify::visible", G_CALLBACK(prompt_keyboard_visibility),
                             keyboard, 0);
@@ -343,9 +420,20 @@ static char *prompt(const char *message, enum prompt_kind kind) {
       gtk_text_set_input_hints(GTK_TEXT(text), GTK_INPUT_HINT_PRIVATE |
                                GTK_INPUT_HINT_NO_SPELLCHECK | GTK_INPUT_HINT_NO_EMOJI);
     erm_vk_watch(prompt_entry);
+    gboolean animate = TRUE;
+    g_object_get(gtk_widget_get_settings(shell), "gtk-enable-animations", &animate, NULL);
+    if (animate) {
+      layout->offset = 1.0;
+      gtk_widget_add_tick_callback(shell, prompt_slide, layout, NULL);
+    }
+  } else {
+    GtkWidget *scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
+    gtk_overlay_add_overlay(GTK_OVERLAY(shell), scroll);
   }
-  gtk_window_set_focus(GTK_WINDOW(prompt_window), needs_input ? prompt_entry : ok);
-  gtk_window_present(GTK_WINDOW(prompt_window));
+  gtk_window_set_focus(win, needs_input ? prompt_entry : ok);
+  gtk_window_present(win);
   if (needs_input) erm_vk_reset(prompt_entry);
   emit("state:prompt");
   guint input_watch=g_unix_fd_add(STDIN_FILENO,G_IO_IN|G_IO_HUP|G_IO_ERR,parent_input,NULL);

@@ -304,6 +304,8 @@ static void erm_vk_row(ErmKeyboard *kb, int y, int x, int width, const char *key
 static void erm_vk_layout(ErmKeyboard *kb, GtkWidget *w, ErmVkMode mode) {
   if (kb->grid) gtk_box_remove(GTK_BOX(kb->panel), kb->grid);
   kb->grid = gtk_grid_new();
+  /* The greeter allocates the entire dock, including on layer changes. */
+  if (kb->private_prompt) gtk_widget_set_vexpand(kb->grid, TRUE);
   kb->mode = mode;
   if (mode != VK_ALPHA) kb->shift = FALSE;
   gtk_grid_set_column_homogeneous(GTK_GRID(kb->grid), TRUE);
@@ -469,10 +471,19 @@ static void erm_vk_style(GtkWidget *shell) {
 }
 
 static void erm_vk_size(GdkSurface *surface, int width, int height, gpointer panel) {
-  (void)surface; (void)width;
+  (void)surface;
   if (height < 480) gtk_widget_add_css_class(panel, "compact");
   else gtk_widget_remove_css_class(panel, "compact");
   ErmKeyboard *kb = erm_vk_for(panel);
+  if (kb && kb->private_prompt) {
+    if (width >= 700 && height >= 560) {
+      gtk_widget_add_css_class(kb->shell, "roomy");
+      gtk_widget_add_css_class(panel, "roomy");
+    } else {
+      gtk_widget_remove_css_class(kb->shell, "roomy");
+      gtk_widget_remove_css_class(panel, "roomy");
+    }
+  }
   if (kb && gtk_widget_get_visible(panel)) erm_vk_queue_reveal(kb);
 }
 
@@ -493,7 +504,9 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
   kb->body = body;
   kb->submit = submit;
   kb->private_prompt = private_prompt;
-  kb->shell = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  /* The authentication helper positions its two regions directly in the
+   * output. Keep application windows on their usual natural-size layout. */
+  kb->shell = private_prompt ? gtk_overlay_new() : gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   g_object_set_data_full(G_OBJECT(kb->shell), "erm-keyboard", kb, g_free);
   erm_vk_style(kb->shell);
   GtkWidget *scroll = gtk_scrolled_window_new();
@@ -503,11 +516,15 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), body);
   GtkWidget *viewport = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(scroll));
   if (GTK_IS_VIEWPORT(viewport)) gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(viewport), TRUE);
-  gtk_box_append(GTK_BOX(kb->shell), scroll);
+  if (private_prompt) {
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_overlay_add_overlay(GTK_OVERLAY(kb->shell), scroll);
+  } else gtk_box_append(GTK_BOX(kb->shell), scroll);
   kb->panel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(kb->panel, "erm-keyboard");
   gtk_widget_set_visible(kb->panel, FALSE);
-  gtk_box_append(GTK_BOX(kb->shell), kb->panel);
+  if (private_prompt) gtk_overlay_add_overlay(GTK_OVERLAY(kb->shell), kb->panel);
+  else gtk_box_append(GTK_BOX(kb->shell), kb->panel);
   kb->strip = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
   if (private_prompt) gtk_widget_set_visible(kb->strip, FALSE);
   gtk_box_set_homogeneous(GTK_BOX(kb->strip), TRUE);

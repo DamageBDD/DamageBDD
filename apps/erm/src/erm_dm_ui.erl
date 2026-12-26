@@ -162,7 +162,7 @@ tree(S = #{users := Users, sessions := Sessions}, Arrival) ->
                           {min_width, 265}, {min_height, 200} | Role], [
         chooser(Arrival, {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never}], [
             {frame, dm_root, [{orient, vertical}, {spacing, Spacing}, {margin, Margin},
-                              {class, 'dm-card'}, {vexpand, true}, {valign, center}], [
+                              {class, 'dm-content'}, {vexpand, true}, {valign, center}], [
                 {frame, dm_header, [{orient, vertical}, {spacing, 3}], [
                     {label, dm_brand, [{text, "ERM"}, {class, 'dm-brand'}, {align, start}]},
                     {label, dm_title, [{text, "Welcome"}, {class, 'dm-title'}, {align, start}]}
@@ -254,7 +254,7 @@ selection_status(S = #{session := undefined}) ->
     notice(S, neutral, <<"Choose a desktop session under Session & power.">>);
 selection_status(S) -> notice(S, ready, <<"Ready to sign in.">>).
 
-authentication(prompt, S) -> notice(S#{phase => prompting}, neutral, <<"Continue in the verification window.">>);
+authentication(prompt, S) -> notice(S#{phase => prompting}, neutral, <<"Waiting for your response.">>);
 authentication(authenticating, S) -> notice(S#{phase => authenticating}, neutral, <<"Verifying your sign-in...">>);
 authentication(accepted, S) -> notice(S#{phase => accepted}, ready, <<"Opening your desktop...">>);
 authentication(cancelling, S) -> notice(S#{phase => cancelling}, neutral, <<"Cancelling sign-in...">>);
@@ -337,8 +337,7 @@ fade_in(Stage) ->
 
 stylesheet() ->
     <<".erm-dm { background-color: #f1f5f1; color: #18332e; }"
-      ".erm-dm .dm-card { background-color: #fff; border: 1px solid #cadbd2;"
-      " border-radius: 18px; padding: 22px; box-shadow: 0 3px 12px alpha(#18332e,0.07); }"
+      ".erm-dm .dm-content { padding: 12px; }"
       ".erm-dm .dm-brand { font-size: 12px; font-weight: 800; letter-spacing: 2px; color: #146552; }"
       ".erm-dm .dm-title { font-size: 29px; font-weight: 700; color: #18332e; }"
       ".erm-dm .dm-caption { font-size: 13px; font-weight: 600; color: #435d53; }"
@@ -359,7 +358,7 @@ stylesheet() ->
       " background-color: transparent; border: 1px solid transparent; }"
       ".erm-dm .dm-quiet:hover, .erm-dm .dm-disclosure:hover { background-color: #e7efe9; }"
       ".erm-dm button:focus-visible, .erm-dm row:focus-visible { outline: 2px solid #146552; outline-offset: 1px; }"
-      ".erm-dm.dm-phone .dm-card { padding: 14px; }"
+      ".erm-dm.dm-phone .dm-content { padding: 4px; }"
       ".erm-dm.dm-phone .dm-choices row, .erm-dm.dm-phone button { min-height: 48px; font-size: 16px; }"
       ".erm-dm.dm-phone .dm-disclosure { min-height: 48px; font-size: 15px; }">>.
 

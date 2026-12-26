@@ -7,7 +7,7 @@ TTY_TARGET ?= ../priv/erm_tty_owner
 .PHONY: all clean
 all: $(TARGET) $(TTY_TARGET)
 
-$(TARGET): erm_greetd_auth.c erm_dm_keyboard.h gtknode4/erm_virtual_keyboard.h
+$(TARGET): erm_greetd_auth.c erm_dm_keyboard.h erm_dm_layout.h gtknode4/erm_virtual_keyboard.h
 	mkdir -p $(dir $(TARGET))
 	$(CC) $(CFLAGS) $(shell $(PKG_CONFIG) --cflags gtk4) $< -o $@ $(shell $(PKG_CONFIG) --libs gtk4)
 	chmod 0755 $@

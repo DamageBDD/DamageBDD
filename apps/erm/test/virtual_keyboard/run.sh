@@ -8,6 +8,9 @@ trap 'rm -rf -- "$tmp"' EXIT HUP INT TERM
 ${CC:-cc} -std=gnu11 -Wall -Wextra -Werror "$here/detection.c" -o "$tmp/detection"
 "$tmp/detection"
 echo 'DM keyboard detection and policy passed.'
+${CC:-cc} -std=gnu11 -Wall -Wextra -Werror "$here/layout.c" -o "$tmp/layout"
+"$tmp/layout"
+echo 'DM fullscreen geometry and slide checks passed.'
 if ! command -v erlc >/dev/null; then
     echo 'Install Erlang development files first.' >&2
     exit 77
@@ -46,11 +49,18 @@ export ERM_TEST_INPUT="$tmp/input"
 mkdir -p "$ERM_TEST_INPUT/event0/device/capabilities" "$ERM_TEST_INPUT/event0/device/id"
 printf 'fffffffffffffffe\n' > "$ERM_TEST_INPUT/event0/device/capabilities/key"
 printf '0003\n' > "$ERM_TEST_INPUT/event0/device/id/bustype"
-if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-    command -v xvfb-run >/dev/null || { echo 'A display or xvfb-run is required.' >&2; exit 77; }
+if command -v xvfb-run >/dev/null; then
+    export GDK_BACKEND=x11
     xvfb-run -a -s '-screen 0 360x640x24' sh -ec '"$1" && "$2"' sh "$tmp/keyboard" "$tmp/prompt"
-else
+    for size in 640x360 800x1280 1366x768; do
+        xvfb-run -a -s "-screen 0 ${size}x24" "$tmp/prompt" --layout-only
+    done
+    GDK_SCALE=2 xvfb-run -a -s '-screen 0 720x1440x24' "$tmp/prompt" --layout-only
+elif [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
     "$tmp/keyboard"
     "$tmp/prompt"
+else
+    echo 'A display or xvfb-run is required.' >&2
+    exit 77
 fi
 echo 'GTKGS and private prompt tests passed.'

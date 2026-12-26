@@ -7,10 +7,17 @@ keyboard is detected. This includes the initial focus on phones, tablets and
 desktops. If you disconnect the keyboard with the field still selected, the
 prompt checks again every two seconds until it detects the change.
 
-Use **Show keyboard** below the field even with a keyboard connected. Use
-**Hide keyboard** or **⌄** to dismiss it. Tapping the field again follows
-the automatic setting. The same controls work on a second verification
-challenge. Messages without an input field have no keyboard controls.
+The sign-in field slides in from the right on a flat, full-screen background.
+You can start typing immediately. Turning off GTK animations skips the slide.
+Use the keyboard icon beside the field to show or hide the keyboard, even
+with a hardware keyboard attached. **⌄** also hides it. Tapping the field again
+follows the automatic setting. The back arrow cancels and the forward arrow
+submits. The same controls work for a second verification challenge.
+Messages without an input field have no keyboard controls.
+
+The five rows fill the screen width. They take half the height in portrait,
+55% in landscape and 62% on short screens under 480 logical pixels high.
+Hiding the keyboard recenters the field without resizing the window.
 
 The helper reads Linux input capabilities from `/sys/class/input` without
 opening event streams. Detection covers the host, so a folded or
@@ -63,9 +70,10 @@ editability, selection and hardware keyboard handling still apply.
 ## Checks
 
 Run `bash apps/erm/test/virtual_keyboard/run.sh` with GTK4 development headers,
-Erlang/OTP 28 or 29 and a graphical session or Xvfb. The native checks use
-a synthetic input directory, a 360 × 640 logical viewport and disposable
-challenge responses. They exercise manual opening, focus changes and
+Erlang/OTP 28 or 29 and a graphical session or Xvfb. Geometry and keyboard
+detection tests run without GTK. With Xvfb the native checks cover portrait
+and landscape phones, a scaled phone, a tablet and a desktop. They use a
+synthetic input directory and disposable challenge responses. They exercise manual opening, focus changes and
 detaching a keyboard while the password field stays focused. They do
 not authenticate a real account. See the package guide for seat, boot,
 recovery and on-device checks.

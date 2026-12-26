@@ -238,6 +238,7 @@ ui_phone() ->
         with_greeter("ready", fun(UI) ->
             ?assertEqual("erm-dm dm-phone", gtkgs:read(dm_window, class)),
             ?assertEqual("erm-phone-greeter", gtkgs:read(dm_window, window_role)),
+            ?assertEqual('dm-content', gtkgs:read(dm_root, class)),
             ?assertNot(ets:member(gtkgs, dm_arrival)),
             ?assertEqual(360, gtkgs:read(dm_window, width)),
             ?assertEqual(never, gtkgs:read(dm_view, hscroll)),
@@ -327,7 +328,7 @@ ui_switch_blocked() ->
 ui_cancel() ->
     with_greeter("ready", fun(UI) ->
         select_and_login(UI),
-        wait_ui(fun() -> widget_text(dm_status) =:= <<"Continue in the verification window.">> end),
+        wait_ui(fun() -> widget_text(dm_status) =:= <<"Waiting for your response.">> end),
         ?assertEqual(false, gtkgs:read(dm_login, enable)),
         ?assertEqual(true, gtkgs:read(dm_cancel, map)),
         ui_event(UI, dm_cancel, click, []),
@@ -355,7 +356,7 @@ ui_retry(Mode, CheckError) ->
         CheckError(),
         ok = file:write_file(path("mode"), "ready"),
         ui_event(UI, dm_login, click, []),
-        wait_ui(fun() -> widget_text(dm_status) =:= <<"Continue in the verification window.">> end),
+        wait_ui(fun() -> widget_text(dm_status) =:= <<"Waiting for your response.">> end),
         ?assertMatch(#{phase := prompting, helper_alive := true}, erm_dm_auth:status())
     end).
 

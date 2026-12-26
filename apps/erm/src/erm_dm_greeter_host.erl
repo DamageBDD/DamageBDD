@@ -50,7 +50,7 @@ handle_info(start_xorg, S) ->
             {stop, {greeter_xorg_failed, Error}, S}
     end;
 handle_info(start_wm, S) ->
-    %% A small unconfigured WM supplies input focus and modal-window handling.
+    %% A small unconfigured WM supplies input focus and greeter window placement.
     %% Never execute a user's desktop autostart in the pre-login account.
     case os:find_executable("herbstluftwm") of
         false -> {stop, greeter_window_manager_missing, S};
@@ -146,6 +146,9 @@ greeter_layout() ->
              ",", "set", "frame_padding", "0"];
         false ->
             [",", "rule", "focus=on", "floating=on", "floatplacement=center",
+             %% Only the credential surface covers the chooser. The chooser
+             %% stays mapped so Back can immediately restore its selection.
+             ",", "rule", "title=ERM Authentication", "focus=on", "floating=off", "fullscreen=on",
              ",", "attr", "theme.floating.title_when", "never",
              ",", "attr", "theme.floating.border_width", "0"]
     end.
