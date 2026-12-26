@@ -284,11 +284,11 @@ message(Request,I,Opts) ->
 verifier_recovery(#{<<"state">>:=<<"review">>,<<"auto_error">>:=<<"Cannot merge ",Why/binary>>}) ->
     case binary:match(Why,<<". ECAI review required. attribute_context_changed">>) of
         nomatch ->
-            <<"Merge blocked. Check History in Workbench. For overlapping edits, "
-              "close this chat and choose Resolve conflicts.">>;
+            <<"Merge blocked before tests. Close this chat to release its lease. "
+              "The EUnit worker rechecks automatically when main, the candidate or ECAI evidence changes.">>;
         _ ->
-            <<"Close this chat and choose Resolve conflicts in Workbench. "
-              "Compare Erlang declarations with main even if there are no conflict markers.">>
+            <<"Main and the candidate changed Erlang declarations. Close this chat so the EUnit worker "
+              "can recheck them when inputs change. You can skip the old Resolve conflicts step.">>
     end;
 verifier_recovery(#{<<"id">>:=Id,<<"auto_error">>:=?VERIFIER_CHANGED}) ->
     <<"Verifier changed. Restart the ERM desktop service with the current release, "

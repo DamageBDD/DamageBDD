@@ -1321,7 +1321,8 @@ clean_previews(WB, Repo, Widgets) ->
             #{job := idle, selected := Id, item := #{<<"main_head">> := Main}} -> true;
             _ -> false
         end end),
-        ?assert(Read(wb_conflicts, show) andalso Read(wb_conflicts, enable)),
+        ?assertNot(Read(wb_conflicts, show)),
+        ?assert(Read(wb_verify, show) andalso Read(wb_verify, enable)),
         %% A verifier failure on a clean plan has no human draft to discard.
         %% Rechecking the item must work without an automatic retry loop.
         case Path =:= Script of
@@ -1329,18 +1330,18 @@ clean_previews(WB, Repo, Widgets) ->
             false ->
                 true = register(wb_slow_verifier, self()),
                 try
-                    press(WB, W, wb_conflicts),
+                    press(WB, W, wb_verify),
                     receive {verifying, _, reuse} -> ok after 5000 -> error(clean_verifier_not_started) end,
                     {Verifier, _, _} = maps:get(job, sys:get_state(WB)),
                     Verifier ! wb_verifier_fail,
                     wait(fun() -> case sys:get_state(WB) of
                         #{job := idle, conflict := none, item := #{<<"state">> := <<"review">>,
-                          <<"resolution">> := #{<<"automatic">> := true, <<"verified">> := false}}} -> true;
+                          <<"resolution">> := null}} -> true;
                         _ -> false
                     end end)
                 after unregister(wb_slow_verifier) end
         end,
-        press(WB, W, wb_conflicts),
+        press(WB, W, wb_verify),
         wait(fun() -> case sys:get_state(WB) of
             #{job := idle, selected := Id, item := #{<<"state">> := <<"verified">>}} -> true;
             _ -> false
@@ -1348,7 +1349,7 @@ clean_previews(WB, Repo, Widgets) ->
         ?assertNot(Read(wb_conflict_panel, show)),
         ?assertNot(Read(wb_confirm, show)),
         ?assertNot(Read(wb_conflicts, show)),
-        ?assertNot(Read(wb_accept, show)),
+        ?assertEqual(Path =:= Script, Read(wb_accept, show)),
         ?assertEqual(case Path =:= Script of true -> 1; false -> 2 end,
                      length([ok || #{<<"action">> := <<"verification">>} <-
                                        maps:get(<<"events">>, Run(["history", Id]))])),
@@ -1359,9 +1360,68 @@ clean_previews(WB, Repo, Widgets) ->
         ?assertEqual(<<Prefix/binary,"\nmain(_) ->\n    ",Query/binary,".">>,
                      Git(["show", <<Preview/binary,":",Script/binary>>])),
         ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
-        ?assertEqual(Base, erm_work_git:oid(Worktree, <<"HEAD">>))
+        ?assertEqual(Base, erm_work_git:oid(Worktree, <<"HEAD">>)),
+        case Path =:= Script of
+            false -> ok;
+            true ->
+                %% Automatic receipts skip only the two view clicks. Approval,
+                %% queueing and confirmation remain separate user actions.
+                Advance = fun(Button, State) ->
+                    ?assert(Read(Button, show) andalso Read(Button, enable)),
+                    press(WB, W, Button),
+                    wait(fun() -> case sys:get_state(WB) of
+                        #{job := idle, selected := Id, item := #{<<"state">> := State}} -> true;
+                        _ -> false
+                    end end)
+                end,
+                Advance(wb_accept, <<"accepted">>),
+                Advance(wb_queue, <<"queued">>),
+                ?assert(Read(wb_merge, show) andalso Read(wb_merge, enable)),
+                press(WB, W, wb_merge),
+                wait(fun() -> Read(wb_confirm, show) end),
+                ?assertEqual(Main, Git(["rev-parse", "HEAD"])),
+                Advance(wb_confirm, <<"pending_learning">>),
+                ?assertEqual(Preview, Git(["rev-parse", "HEAD"]))
+        end
     end, [{<<"disjointcheck">>, <<"apps/erm/unrelated.md">>, <<"new\n">>, <<"% base">>},
           {<<"textcheck">>, Script, binary:replace(Original, <<"base">>, <<"main">>), <<"% main">>}]).
+
+%% New blockers stay with the worker. Replaying an obsolete card click
+%% must not open an editor, send a report or run a new verification.
+blocked_card(WB, Read, Id) ->
+    #{target := Repo, item := Item} = sys:get_state(WB),
+    ?assert(erm_work_recheck:blocked(Item)),
+    lists:foreach(fun(Name) ->
+        ?assertNot(Read(Name, show)),
+        WB ! {gtkgs, make_ref(), click, {work_item, Id, Name}, []},
+        ?assertMatch(#{job := idle, confirm := none, conflict := none, item := Item},
+                     sys:get_state(WB))
+    end, [wb_conflicts, wb_report, wb_repair, wb_retry, wb_verify]),
+    ?assertNot(Read(wb_conflict_panel, show)),
+    %% An older client can retain actions even after its button has gone.
+    Stale = Item#{<<"actions">> => [<<"conflicts">>, <<"report">>]},
+    ?assertMatch({error, <<"Action blocked", _/binary>>}, erm_work:perform(Repo, <<"conflicts">>, Stale)),
+    ?assertMatch({error, <<"Action blocked", _/binary>>}, erm_work:perform(Repo, <<"report">>, Stale)).
+
+%% Simulate a saved manual plan with a missing input stamp. The editor must
+%% show the original conflicts and require fresh decisions for every file.
+legacy_manual(Repo, Id) ->
+    erm_work_store:with(Repo, true, fun(S) ->
+        Item = erm_work_store:resolve(S, Id),
+        #{<<"pin">> := Pin, <<"automatic">> := Clean, <<"conflicts">> := Rows} =
+            erm_work_resolution:plan(S, Item),
+        Edits = lists:foldl(fun
+            (#{<<"path">> := P, <<"kind">> := <<"modify_delete">>, <<"main">> := M}, E) -> E#{P => M};
+            (#{<<"path">> := P, <<"candidate">> := C}, E) -> E#{P => C}
+        end, Clean, Rows),
+        erm_work_resolution:submit(S, Item, Pin, Edits, fun(_, Receipt) ->
+            ?assertNot(maps:get(<<"automatic">>, Receipt, false)),
+            erm_work_store:change(S, Item, <<"legacy_manual">>,
+                #{<<"resolution">> => maps:remove(<<"input">>, Receipt),
+                  <<"merge_check">> => null, <<"auto_error">> => null}),
+            ok
+        end)
+    end).
 
 %% Resolve real overlapping edits in a Codex work item. All conflicts must
 %% be reviewed, including an executable which the semantic merger rejects.
@@ -1414,6 +1474,16 @@ resolve_conflicts(WB, Repo, Widgets) ->
                          <<"candidate">> := Candidate, <<"preview">> := null,
                          <<"auto_error">> := <<"Cannot merge ",_/binary>>}]} =
         erm_work_auto:once(Repo, <<"eunit">>),
+    %% Exercise the blocked item before loading the older saved decision.
+    Blocked = #{<<"actions">> := BlockedActions} = Run(["hint", Id]),
+    ?assertNot(lists:member(<<"conflicts">>, BlockedActions)),
+    ?assertNot(lists:member(<<"report">>, BlockedActions)),
+    %% A current non-UI caller can obtain the pinned plan without opening
+    %% the editor, starting another verification or changing the ledger.
+    ?assertMatch({ok, #{<<"pin">> := _, <<"conflicts">> := [_ | _]}},
+                 erm_work:perform(Repo, <<"conflicts">>, Blocked)),
+    ?assertEqual(Blocked, Run(["hint", Id])),
+    ok = legacy_manual(Repo, Id),
     W = widget_lookup(WB, Widgets),
     Read = reader(W),
     Click = fun(K) ->
@@ -1779,6 +1849,10 @@ keep_main_file(WB, Repo, Widgets, W, Read, Click, Mixed) ->
     ok = gtkgs:config(W(wb_query), {text, Query}),
     Click(wb_find),
     Await(<<"review">>),
+    blocked_card(WB, Read, Id),
+    ok = legacy_manual(Repo, Id),
+    Click(wb_find),
+    wait(fun() -> Read(wb_conflicts, show) andalso maps:get(job, sys:get_state(WB)) =:= idle end),
     Click(wb_conflicts),
     wait(fun() -> Read(wb_conflict_panel, show) andalso Read(wb_keep_main_file, show) end),
     ?assertNot(Read(wb_conflict_mark, show) andalso Read(wb_conflict_mark, enable)),

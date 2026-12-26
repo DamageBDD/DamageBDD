@@ -600,7 +600,7 @@ advance(S=#{repo:=Repo},I,Main) ->
 advanced(S,I,true) -> erm_work_store:finish(S,I);
 advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
 
-integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed,Batch) ->
+integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed) ->
     require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
     require(Reviewed =:= null orelse Profile =:= <<"eunit">>,"Reviewed resolutions require EUnit."),
     #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
@@ -611,10 +611,10 @@ integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed,Batch) ->
     erm_work_os:checkpoint(),
     Commit = try
         case Reviewed of
-            %% Earlier approvals in this batch may have touched this file.
+            %% Main may have advanced after approval or during a batch.
             %% Build directly from the current head and candidate. The exact
             %% result still goes through integration EUnit before publication.
-            null when Batch, Profile =:= <<"eunit">>, is_binary(map_get(<<"token">>,I)),
+            null when Profile =:= <<"eunit">>, is_binary(map_get(<<"token">>,I)),
                       Main =/= map_get(<<"base">>,I) ->
                 {Target,_,_} = erm_work_git:verification_preview(Repo,maps:get(<<"base">>,I),
                     Main,Candidate,Scope,<<"Merge ",Title/binary,"\n\nERM-Work: ",Id/binary>>),
@@ -806,7 +806,7 @@ action(Cmd,S,I,Opts,Data) ->
             end,
             erm_work_resolution:with_preview(S,I,fun(_) -> element(2,advance(S,I,false)) end);
         <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
-        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C,maps:get(batch,Opts,false)) end);
+        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C) end);
         <<"recover">> when State =:= <<"auto_verifying">> ->
             erm_work_auto:recover(S,I);
         <<"recover">> -> element(2,restore(S,I));

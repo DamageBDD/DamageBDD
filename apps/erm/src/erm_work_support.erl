@@ -46,7 +46,9 @@ step(undefined, _, _, _) ->
 step(_, #{<<"recover">> := _}, _, _) ->
     {<<"Recovery needed">>, <<"Check History and preserve local changes before using Recover to reconcile the work item.">>};
 step(_, #{<<"conflicts">> := _}, _, _) ->
-    {<<"Merge conflict">>, <<"Choose Resolve conflicts to compare the base, main and candidate before editing.">>};
+    {<<"Merge conflict">>, <<"A manual resolution was saved earlier. Its original inputs stay pinned.">>};
+step(_, _, #{<<"auto_error">> := <<"Cannot merge ",_/binary>>}, _) ->
+    {<<"Merge blocked">>, <<"ECAI checks again when the inputs change. A clean result queues scoped EUnit.">>};
 step(_, _, #{<<"merge_status">> := M}, _) when M =:= <<"unknown">>; M =:= <<"missing">>; M =:= <<"candidate_on_main">> ->
     {<<"Merge needs review">>, <<"Check History and the local main branch before attempting another merge.">>};
 step(<<"active">>, #{<<"export">> := _}, _, _) ->
@@ -69,6 +71,8 @@ step(State, #{<<"log">> := _}, _, _) when State =:= <<"review">>; State =:= <<"q
     {<<"Checks need review">>, <<"Use View log to inspect the last check locally before deciding whether to retry.">>};
 step(State, #{<<"verify">> := _}, _, _) when State =:= <<"review">>; State =:= <<"checked">> ->
     {<<"Candidate ready for review">>, <<"Choose Review diff, then Verify EUnit to test the application in scope.">>};
+step(<<"verified">>, #{<<"accept">> := _}, #{<<"resolution">>:=#{<<"automatic">>:=true}}, _) ->
+    {<<"Checks passed">>, <<"EUnit passed on the combined preview. Accept advances the work branch.">>};
 step(<<"verified">>, #{<<"accept">> := _, <<"preview">> := _}, _, _) ->
     {<<"Checks passed">>, <<"Inspect Review diff and Merged preview before deciding whether to Accept on the work branch.">>};
 step(<<"verified">>, #{<<"accept">> := _}, _, _) ->

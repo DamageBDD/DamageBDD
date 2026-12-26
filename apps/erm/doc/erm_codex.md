@@ -262,18 +262,15 @@ automatic push, installation, deployment or learning run occurs.
 
 ## Boundaries and recovery
 
-When **Merge blocked** appears during preview, check **History**. For
-overlapping edits, close the idle chat and choose **Resolve conflicts**
-on the same work item. Clean proposals resume scoped EUnit. Only files
-that still require a decision open in the editor. For a clean
-`attribute_context_changed` preview, check the Erlang declarations in
-**Merged preview** before accepting. The candidate and conversation stay
-with the work item.
+When **Merge blocked** appears, close the idle chat to release its lease.
+The EUnit worker revisits the existing candidate on updated main. It tests
+clean previews automatically and holds unresolved inputs until they change.
+**History** shows the latest decision. No replacement chat is required.
 
 While a `Cannot merge` error is in review, ERM Chat hides **Revise with
 failure**. The CLI returns guidance for `--revise --diagnostics` and for
 `--revise` without a message. Neither starts a turn. You can still write
-an explicit revision or edit and send a report.
+an explicit revision in the existing chat.
 
 If Workbench reports **Workbench verifier changed during startup**, the running
 verifier and the installed module disagree. The build stopped before
@@ -369,19 +366,10 @@ directory. For a candidate imported from an external patch, first use
 
 ### Missing verification logs and conflicts
 
-A merge-first failure can happen before any test process starts. New attempts
-record a private diagnostic-only log when no verifier output exists. An old
-missing log falls back to the durable ledger reason; an existing unsafe log
-is not opened. The report distinguishes merge reconciliation from verifier
-failure and can include bounded, redacted tracked versions of the conflicting
-file (base, main at the attempt, candidate). Review the draft before sending.
-
-Concurrent UTF-8 Markdown and plain-text changes are merged using Git's
-three-way line merge only when it returns a clean result. Overlapping edits,
-binary content, unknown file types, mode and structural conflicts still
-require review. Erlang source continues to use ECAI semantic merging. Retry
-does not force a merge, and a successful text reconciliation still requires
-normal verification.
+A merge-first failure can happen before any test process starts. ERM
+records a private diagnostic when no verifier output exists. A merge
+conflict starts no Codex repair turn. The EUnit worker uses [local ECAI
+evidence](erm_merge_ready.md) to build and check the combined preview.
 
 ### Repair a failed candidate and keep its Codex conversation
 

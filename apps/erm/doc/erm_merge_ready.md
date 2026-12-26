@@ -23,15 +23,35 @@ again after 60 seconds. An unchanged failing EUnit attempt does not repeat.
 History records `merge_rechecked` or `clean_merge_queued` and the relevant
 paths. Saved human decisions stay available for individual review.
 
+## Automatic conflict resolution
+
+The first poll after upgrading invalidates the old check keys. The EUnit
+service also recognizes earlier holds recorded only in a merge check or
+a queued item's history. A new local main triggers another pass. Each
+candidate uses a private Git index and the original base. The worker
+retries a failed queued verification on a newer main and preserves the
+approved work branch. It never advances main during this scan.
+
+ECAI checks exact examples and the ordered module list in ERM isolated
+test runners. When both versions only insert distinct modules into the
+same build comprehension, it retains base order, then main additions
+before candidate additions at each shared position. The source for every
+module must be a regular file in the proposed index. A removal, reorder,
+duplicate, conflicting example or missing module prevents this inference.
+The receipt includes the rule, additions and digests of the inputs and result.
+No escript runs during reconciliation.
+
 ## What ECAI can reuse
 
-The worker uses the existing local learning outbox and Git history. A human
-choice must have passed scoped EUnit and reached the current main history.
+The worker checks the local learning outbox and Git history for integrated
+resolutions that passed scoped EUnit. Before integration, it can also use
+an accepted resolution on the same main with a matching private preview
+ref, input identity, parents, tree and scoped EUnit receipt.
 The repository, file path, file mode and ordered base, main and candidate
 blobs must match exactly. A learned answer is a proposal for testing. It
-cannot grant approval. Missing or contradictory evidence, more than 32
-relevant historical integrations, or a deletion requiring a choice leaves
-the decision to the reviewer. Automatic choices never become human examples.
+cannot grant approval. Contradictory evidence, more than 32 relevant
+examples or an unresolved deletion keeps the item on hold. The worker
+does not start a Codex turn. Automatic answers never become human examples.
 The worker stores no extra source copies and sends no prompts to a model.
 
 ## Merge ready

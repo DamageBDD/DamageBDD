@@ -554,8 +554,8 @@ attempt before contacting Codex. A changed patch enters scoped verification
 again. If verification fails again, inspect the item and continue manually.
 A missing original thread, a changed or busy session, an edited workspace,
 a security finding, an unrecognised diagnostic or a stopped verifier needs
-manual attention. Downloaded patches, conflicts and failed final merges
-keep their existing explicit handoff. Auto-fix does not approve changes,
+manual attention. Merge conflicts use the automatic merge checks below.
+Downloaded patches and failed final merges keep their explicit handoff. Auto-fix does not approve changes,
 merge, release or deploy them.
 
 ### Retry the same candidate
@@ -599,8 +599,8 @@ See [provider configuration and saved threads](erm_codex.md#provider-and-model).
    Large diffs have page controls. **Verify EUnit** tests the item's application.
    **Retry checks** queues the worker again, including a fresh preview
    when main has moved. A structural check alone leaves **Accept** hidden.
-4. After compile or EUnit succeeds, open **Review diff** for the current
-   candidate. Choose **Accept** to advance only its work branch. Choose
+4. After compile or EUnit succeeds, open **Review diff** for an ordinary
+   candidate. A verified automatic resolution can go straight to **Accept**. Choose
    **Queue for merge** to make it available for manual integration.
 5. Choose **Merge into main**. Check the task, candidate ID and main ID,
    then choose **Confirm merge**. ERM tests the affected application on the
@@ -610,124 +610,24 @@ See [provider configuration and saved threads](erm_codex.md#provider-and-model).
 6. When ready, choose **Release** and confirm the exact main commit to run
    clean full regression and record the local verified tag and receipt.
 
-### Resolve conflicts on the same work item
+### Automatic merge checks on the same work item
 
-If main has advanced and a preview or merge stops on overlapping edits,
-close the item's Codex window and choose **Resolve conflicts**. A conflict
-can stop preview construction before EUnit has started. This action uses
-the committed inputs directly, even if the old log is unavailable. It works
-before acceptance and on an already queued merge.
+An active **EUnit** worker checks every eligible **Merge blocked** item on
+startup and when local main, the candidate or ECAI evidence changes. The
+worker scans the entire checkout, including hidden cards and previously
+approved items. Let active Codex turns finish and close idle chats holding
+a lease. The worker revisits temporary holds without a per-item retry.
 
-A clean plan resumes scoped EUnit automatically. New EUnit jobs check the
-combined preview during the existing attempt. For an item already marked
-**Merge blocked**, choose **Resolve conflicts** once to recheck current main.
-When only some files need a decision, the editor lists just those files.
-ERM checks the other files against the exact proposals again on submission.
+ERM constructs the combined tree privately. It checks Git and ECAI proposals
+against the original inputs and runs scoped EUnit when all files are resolved.
+A verified automatic preview can be accepted without opening either diff.
+Existing approvals return to the merge queue. Use **Merge ready** to inspect
+the ready items. Integration still requires confirmation and tests the result.
 
-A successful three-way text merge can supply a preview for a non-Erlang
-file or an Erlang declaration change reported as `attribute_context_changed`.
-Overlapping function edits reported by ECAI, unresolved markers, deletions
-that require a choice and saved manual resolutions still need attention.
-Editing a draft or refreshing the window never starts a verification job.
-Check **Review diff** and **Merged preview** before advancing a combined
-resolution. Acceptance and merge remain explicit.
-
-If main edited a file that the candidate deleted, open **Show diff** to
-compare the base with main. **Keep main file** asks you to confirm the
-path and both commits. Cancel leaves the decision open. The preview uses
-the exact file and mode from main and keeps the other proposed changes.
-The candidate itself still shows the deletion in **Review diff**.
-
-* **Keep and verify** starts scoped EUnit on the combined preview.
-* **Keep and continue** moves to another unresolved file. Review it
-  separately. Marking the last text file reviewed prompts for verification.
-  Use **Undo keep main** to withdraw a file decision before submitting.
-* After EUnit passes, check **Review diff** and **Merged preview**. Accept,
-  queue and merge remain separate steps. The same item, candidate and
-  Codex thread are used throughout.
-
-1. Start with the summary. While a file has unresolved chunks it describes
-   the candidate relative to the base. When the draft is complete it describes
-   what main would gain. Names of buttons, declarations, functions and document
-   sections are local hints. Where names are unavailable the summary gives a
-   line range or a byte offset. A change to Erlang declarations can trigger
-   `attribute_context_changed` even when the text already combines cleanly.
-   For a clean proposal, review the combined result after EUnit runs.
-2. Each row summarizes both sides of one change. Use its numbered button
-   to jump there, or **Skip to next** to leave it open. The last chunk
-   wraps to the first. The number after # identifies the same occurrence
-   even when earlier chunks disappear. **Flag for review** checks the
-   selected chunk locally and keeps it out of automatic staging. Write an
-   optional single-line note (up to 1024 UTF-8 bytes). Mention identifiers
-   such as `wb_copy` for a literal lookup in small chunks. Workbench checks
-   up to three such names and gives the first matching line on each side.
-   Use **Next flagged** to cycle through flags in this file. **Clear flag**
-   keeps the note and releases the hold. No inference runs or messages are
-   sent. Notes and flags live only in the open editor. Closing discards them.
-3. Use **Show diff** for the two sides and **See suggestion** for the combined
-   edit when available. Green + marks additions and red − marks removals.
-   Old and new lines use file numbers when both locations are unique.
-   Otherwise the caption says **Chunk lines**. Colors can fall back to plain
-   text. **Whole file** shows main against the draft with file line numbers.
-   **Hide diff** returns to the summary.
-
-   - **Approve & next** applies the suggested combination to the draft.
-     **Review choices** opens the two sides when no suggestion is available.
-     **Approve main** or **Approve candidate** takes that side only. These
-     choices require the complete selected comparison and advance one chunk.
-   - **Auto-resolve chunk** and **Auto-resolve file** stage eligible edits
-     in the draft. Staged and approved counts are separate. Both still
-     require review of the complete file. **Undo** restores the previous
-     choice and notes until you edit the draft or switch files.
-   - To combine parts yourself, choose **Edit resolution** and compare
-     **Base**, **Main** and **Candidate**. **Find marker** jumps to the first
-     open block. **Back to summary** refreshes the description. Manual edits
-     invalidate the chunk decisions. If marker blocks changed, check and
-     acknowledge any notes from the earlier draft before reviewing the file.
-4. Choose **Mark reviewed** for each complete file. **Next unreviewed**
-   skips finished files. **Edit again** unlocks a reviewed file. The bordered
-   confirmation bar asks before discarding unsaved work or verifying.
-5. Once every file is reviewed, choose **Verify resolution** and confirm.
-   ERM rebuilds the merge in a private Git index and runs scoped EUnit on the
-   combined commit, regardless of the normal candidate-first setting.
-   No working checkout advances. If checks fail, correct the result and
-   verify again. Submitted edits can be reopened against the same inputs.
-6. Inspect **Review diff** and **Merged preview**. The first shows the
-   original candidate. The second shows exactly what main would gain.
-   Choose **Accept**, then **Queue for merge** if the item was in review.
-   For queued work, go directly to **Merge into main** and confirm.
-   ERM retests the same two-parent commit before it advances local main.
-
-The item ID, work branch, candidate, export token and Codex journal stay
-bound to the original item. **Codex history** displays saved messages after
-acceptance or merge without starting another turn. Conflict review uses
-Erlang/OTP and Git directly. It needs no shell scripts, Python or jq.
-
-Automatic suggestions use the intact three-way blocks from Git. They can
-keep identical edits, take the changed side when the other matches the base,
-combine separate line changes and combine simple additive Erlang exports.
-In Erlang files the editor can keep separate literal field resets in a map
-and move simple new GTK button handlers when the candidate moves an unchanged
-handler to `click/2`. It retains the guards and action bodies. The ready count
-applies to this file. At zero, use **Show diff** to compare the two edits
-or **Edit resolution** to combine them. Auto-resolve never picks a winner
-for competing edits. The draft comparison limits output to 256 KiB and flags large
-or incomplete views. Open the editor to inspect full text. Candidate and
-merged Git diffs also show old and new line numbers where the patch format
-permits it. These display changes never alter the submitted bytes.
-
-An edited selection, changed chat during review, busy session or moved
-main prevents stale submission. Refresh and reopen the editor. **Discard
-resolution** clears the saved selection and its verification result while
-keeping the original candidate, chat and audit events. Ordinary verification
-can then run again. No resolution is automatically carried to a new main.
-
-Manual review supports regular UTF-8 files with matching Git modes.
-Keeping a file requires a change on main, a deletion in the candidate
-and other changes to verify. ERM rejects detected renames, deletions on
-main, file and directory collisions, mode conflicts, sensitive paths,
-binary data and extra edits. The limit is 4 MiB per file and
-32 MiB for the combined review. Unsupported changes require separate repair.
+If evidence is insufficient, the item waits for changed inputs. **History**
+shows the hold. The worker never chooses one side by default or asks Codex to
+repair a merge conflict. **Review saved resolution** remains available for
+manual decisions saved before this update. See [merge checks and evidence](erm_merge_ready.md).
 
 ### Background merge checks
 
@@ -808,7 +708,7 @@ if the action completed while you pressed Abort.
 | --- | --- |
 | Verification failed | Choose **View log**. Fix missing build inputs and retry, or select **Report to Codex** to revise the candidate. Choose **Repair** to start from the base files again. |
 | Verification aborted | Choose **Verify EUnit** or **Retry checks** for a candidate. For a queued merge, choose **Merge into main** and confirm again. |
-| Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. Use **Resolve conflicts** to stay on the current item and keep its chat. **Follow-up** starts a separate item on current main. |
+| Merge blocked | Preserve local edits, finish any Git operation or open the trusted main checkout, then refresh. The EUnit worker checks eligible items automatically. **Follow-up** starts a separate item on current main. |
 | Merge verification failed | Inspect **View log**. Once the cause is fixed, retry **Merge into main** and confirm again. |
 | Recovery needed | Choose **Recover** to check Git against the interrupted transaction. |
 | Merged · ECAI learning pending | No further merge is needed. **Check learning** records a matching completed ECAI cycle while this commit is still the main tip. If main has moved, use the receipt workflow. |
@@ -862,7 +762,7 @@ Unset the variable for fully offline operation. Security items skip inference.
 | No headers | Inspect the downloaded file. Use `erm work inbox` then `erm work associate reply.patch --to ITEM`. Use the full digest for duplicate filenames. |
 | Wrong or stale headers | Keep the reply in the inbox. Request a corrected patch. `erm work dismiss DIGEST --reason 'older reply'` records the decision and keeps the bytes. |
 | Bad patch | `erm work history` shows diagnostics and private log paths. `erm work repair` exports a fresh archive with replacement instructions. Review and share only relevant diagnostics separately. |
-| Main conflict | Choose **Resolve conflicts** in Workbench to review and verify on the existing item. Use `erm work repair ITEM --onto-main` only when you want a new linked successor. |
+| Main conflict | The EUnit worker reconciles automatically on the existing item. Use `erm work repair ITEM --onto-main` only when you want a new linked successor. |
 | Manual changes | Commit the intended changes in the managed branch. `erm work checkpoint` adopts a linear series of in-scope commits, invalidates earlier replies and preserves the old base. Then export again. |
 | Interrupted operation | Inspect `erm work doctor`, then `erm work recover ITEM`. It checks observed Git state, reconstructs a clean removed checkout or restores a pending learning record. The ERM worker reclaims interrupted automatic checks. Rerun an interrupted manual check. |
 | Missing mounted drive or stale registration | Restore the mount and inspect `git worktree list --porcelain`. ERM refuses to prune missing registered paths. |

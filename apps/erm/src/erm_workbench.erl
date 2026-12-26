@@ -777,7 +777,7 @@ actions() -> [
     {wb_prepare, <<"prepare">>, "Prepare patch", "Build a candidate without touching your checkout"},
     {wb_review, <<"review">>, "Review diff", "Read the exact candidate changes against their base"},
     {wb_preview, <<"preview">>, "Merged preview", "Inspect the worker's combined changes against current main"},
-    {wb_conflicts, <<"conflicts">>, "Resolve conflicts", "Check overlaps. Clean results resume scoped EUnit. Only unresolved files open in the editor."},
+    {wb_conflicts, <<"conflicts">>, "Review saved resolution", "Reopen a previously saved manual resolution for this item"},
     {wb_discard_resolution, <<"discard_resolution">>, "Discard resolution", "Clear this approval and verification while keeping the candidate and chat"},
     {wb_chat_history, <<"chat_history">>, "Codex history", "Read saved messages locally without starting a turn"},
     {wb_log, <<"log">>, "View log", "Read the latest verification log locally"},
@@ -786,7 +786,7 @@ actions() -> [
     {wb_verify, <<"verify">>, "Verify EUnit", "Run offline EUnit for this work item's application"},
     {wb_retry, <<"retry">>, "Retry checks", "Queue automatic verification, including a preview if main moved"},
     {wb_repair, <<"repair">>, "Repair", "Keep the request and create a fresh snapshot from the work item's base"},
-    {wb_accept, <<"accept">>, "Accept", "Advance only the managed work branch to the reviewed commit"},
+    {wb_accept, <<"accept">>, "Accept", "Advance only the managed work branch to the verified commit"},
     {wb_queue, <<"queue">>, "Queue for merge", "Mark this item ready for a separate manual merge"},
     {wb_merge, <<"merge">>, "Merge into main", "Confirm and test the affected application on the combined commit; full regression is Release"},
     {wb_followup, <<"followup">>, "Follow-up", "Replace a conflicting item with a fresh snapshot from main"},
@@ -795,15 +795,55 @@ actions() -> [
     {wb_history, <<"history">>, "History", "View the local ledger for this item"}
 ].
 
-allowed(_, #{item := undefined}) -> false;
-allowed(Action, #{item := Item, reviewed := Reviewed, previewed := Previewed}) ->
+%% Reject obsolete actions at dispatch as well as in the backend allow-list.
+%% In particular, a failed reconciliation has no verifier report to send.
+available(Action, Item) ->
     lists:member(Action, maps:get(<<"actions">>, Item, [])) andalso
-        case {Action, is_map(maps:get(<<"resolution">>, Item, null))} of
-            {A, true} when A =:= <<"accept">>; A =:= <<"merge">> ->
-                Reviewed =:= review_key(Item) andalso Previewed =:= Reviewed;
-            {<<"accept">>, false} -> Reviewed =:= review_key(Item);
+        case Action of
+            <<"conflicts">> -> saved_manual(Item);
+            A when A =:= <<"report">>; A =:= <<"verify">>; A =:= <<"retry">>; A =:= <<"repair">> ->
+                not erm_work_recheck:blocked(Item);
             _ -> true
         end.
+
+saved_manual(#{<<"resolution">> := #{<<"plan">> := Plan, <<"commit">> := Commit} = R})
+        when is_binary(Plan), is_binary(Commit) ->
+    maps:get(<<"automatic">>, R, false) =:= false;
+saved_manual(_) -> false.
+
+reopen_saved(Plan, S) ->
+    %% A confirmed discard can leave the shared GTK panel disabled.
+    %% Reset controls and navigate only the files needing a decision.
+    #{conflict := #{drafts := Manual} = C} = Next = buttons(open_conflicts(Plan, close_view(S))),
+    case maps:get(<<"automatic">>, Plan, #{}) of
+        Ready when map_size(Ready) > 0 ->
+            message("Clean files are included in the preview. Review only the remaining decisions."),
+            Next#{conflict := C#{drafts := maps:merge(Ready, Manual)}};
+        _ -> Next
+    end.
+
+allowed(_, #{item := undefined}) -> false;
+allowed(Action, #{item := Item, reviewed := Reviewed, previewed := Previewed}) ->
+    available(Action, Item) andalso
+        case {Action, maps:get(<<"resolution">>, Item, null)} of
+            {A, #{<<"automatic">> := true}} when A =:= <<"accept">>; A =:= <<"merge">> ->
+                verified_automatic(Item);
+            {A, R} when is_map(R), (A =:= <<"accept">> orelse A =:= <<"merge">>) ->
+                Reviewed =:= review_key(Item) andalso Previewed =:= Reviewed;
+            {<<"accept">>, _} -> Reviewed =:= review_key(Item);
+            _ -> true
+        end.
+
+%% Reading diffs is optional only for a passing automatic preview of these
+%% exact inputs. The backend revalidates the receipt under the repository lock.
+verified_automatic(#{<<"profile">> := <<"eunit">>, <<"main_head">> := Main,
+                     <<"preview_main">> := Main, <<"candidate">> := Candidate,
+                     <<"preview">> := Commit, <<"auto_error">> := null,
+                     <<"resolution">> := #{<<"automatic">> := true, <<"verified">> := true,
+                                           <<"main">> := Main, <<"candidate">> := Candidate,
+                                           <<"commit">> := Commit}}) ->
+    is_binary(Main) andalso is_binary(Candidate) andalso is_binary(Commit);
+verified_automatic(_) -> false.
 
 review_key(Item) ->
     maps:with([<<"repository">>, <<"id">>, <<"base">>, <<"scope">>, <<"token">>, <<"candidate">>,
@@ -1050,8 +1090,7 @@ retry_eligible(S) -> S.
 perform(Action, Repo, Fun, #{view := {_, Mode}} = S) ->
     message(case Action of
         <<"verify">> -> "Running EUnit using the configured verification strategy…";
-        <<"conflicts">> -> "Checking all overlapping files against the selected main and candidate…";
-        clean_preview -> "No unresolved files. Running scoped EUnit on the combined preview…";
+        <<"conflicts">> -> "Checking the saved resolution against the selected main and candidate…";
         <<"resolution">> -> "Verifying the reviewed merge with EUnit…";
         <<"chat_history">> -> "Reading the local Codex history…";
         <<"merge">> -> "Merge running in background. Browse items or draft your next request.";
@@ -1220,25 +1259,14 @@ action_result(batch_plan,{batch_plan,#{<<"items">>:=Items,<<"pin">>:=Pin,<<"main
     message(io_lib:format("~B ready. ~B merge blocked. Review the batch before confirming.",
                           [length(Items),length(Blocked)])),
     ask_confirmation({merge_ready,Repo,Pin},S);
-%% Only a fresh plan from the checked backend can start this transition.
-%% Polls, editor redraws and changes to a draft never schedule verification.
-action_result(<<"conflicts">>, {conflicts, #{<<"pin">> := Pin, <<"conflicts">> := [],
-                                            <<"automatic">> := Edits}},
-              #{target := Repo, item := Item, conflict := none} = S) ->
-    perform(clean_preview, Repo,
-            fun() -> erm_work:resolve_conflicts(Repo, Item, Pin, Edits) end, close_view(S));
-action_result(<<"conflicts">>, {conflicts, #{<<"conflicts">> := [_|_]} = Plan}, S) ->
-    %% A confirmed discard can leave the shared GTK panel disabled.
-    %% Reset controls and navigate only the files needing a decision.
-    #{conflict := #{drafts := Manual} = C} = Next = buttons(open_conflicts(Plan, close_view(S))),
-    case maps:get(<<"automatic">>, Plan, #{}) of
-        Ready when map_size(Ready) > 0 ->
-            message("Clean files are included in the preview. Review only the remaining decisions."),
-            Next#{conflict := C#{drafts := maps:merge(Ready, Manual)}};
-        _ -> Next
+action_result(<<"conflicts">>, {conflicts, #{<<"conflicts">> := [_|_]} = Plan},
+              #{item := Item, conflict := none} = S) ->
+    case available(<<"conflicts">>, Item) of
+        true -> reopen_saved(Plan, S);
+        false -> S
     end;
 action_result(<<"conflicts">>, {conflicts, _}, S) ->
-    message("Missing merge inputs. Refresh the work item before checking again."), S;
+    message("The saved resolution is no longer available. Refresh the work item."), S;
 action_result(<<"resolution">>, {refresh, {error, Why}, Data}, S) ->
     message(Why),
     retain_conflicts(Data, S);
@@ -1307,8 +1335,7 @@ batch_message(#{<<"merged">>:=Done,<<"skipped">>:=Skipped,<<"status">>:=Status})
          [] -> ""
      end].
 
-success(clean_preview) -> "Clean preview passed scoped EUnit. Review the candidate and merged preview before advancing.";
-success(verified_resolution) -> "Resolved preview passed EUnit. Open Review diff and Merged preview before advancing the item.";
+success(verified_resolution) -> "Saved manual resolution passed EUnit. Open Review diff and Merged preview before advancing the item.";
 success(<<"discard_resolution">>) -> "Resolution discarded. Candidate and chat preserved.";
 success(<<"scope">>) -> "Scope expanded. Reopen Codex chat to resume the same history; verify again before accepting.";
 success(<<"abort">>) -> "Verification aborted. The candidate is available for review or retry.";
@@ -1316,7 +1343,7 @@ success(<<"accept">>) -> "Accepted on the work branch. Queue for merge when read
 success(<<"queue">>) -> "Queued. Check the target and confirm the merge separately.";
 success(<<"merge">>) -> "Merged into local main. Full regression pending Release. Nothing was pushed.";
 success(<<"release">>) -> "Full regression passed. Local verified release tag and receipt recorded.";
-success(<<"verify">>) -> "EUnit passed. Review the candidate before accepting.";
+success(<<"verify">>) -> "EUnit passed. Check the selected item for the next step.";
 success(<<"retry">>) -> "Verification requested. Check the worker status for progress.";
 success(<<"prepare">>) -> "Candidate prepared. Review the diff and run EUnit.";
 success(<<"repair">>) -> "Repair snapshot ready. Before sending, add any error details or earlier decisions the new chat needs.";
