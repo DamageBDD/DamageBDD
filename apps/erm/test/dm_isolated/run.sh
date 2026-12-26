@@ -26,7 +26,7 @@ for mod in "$root/apps/erm/src"/erm_dm*.erl; do
     case "$mod" in */erm_dm_ui.erl) mod=$tmp/erm_dm_ui.erl ;; esac
     set -- "$@" "$mod"
 done
-erlc -Werror -o "$tmp/ebin" "$@" "$root/apps/erm/src/gtkgs_motion.erl" \
+erlc -Werror -DERM_DM_TEST -o "$tmp/ebin" "$@" "$root/apps/erm/src/gtkgs_motion.erl" \
     "$root/apps/erm/src/erm_display.erl" "$root/apps/erm/src/erm_desktop.erl" \
     "$tmp/erm_dm_tests.erl" "$tmp/erm_dm_users.erl" "$tmp/erm_dm_switch.erl" "$tmp/gtkgs.erl"
 cd "$tmp"

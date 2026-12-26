@@ -43,6 +43,9 @@ elif name == "loginctl" and "show-seat" in args:
     if args[args.index("show-seat") + 1] != "seat0":
         unexpected()
     print(" ".join(state.get("ids", state["sessions"])))
+    if state.pop("refresh_ids", False):
+        state.pop("ids")
+        state_path.write_text(json.dumps(state))
 elif name == "xprop" and args == ["-root", "XFree86_VT"]:
     print(f'XFree86_VT(INTEGER) = {state["xvt"]}')
 elif name == "systemctl" and "is-active" in args and args[-1] == "erm-greetd-switch.service":

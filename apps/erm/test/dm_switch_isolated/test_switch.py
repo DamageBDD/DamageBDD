@@ -203,6 +203,26 @@ class SwitchTest(unittest.TestCase):
         self.invoke('erm_dm_switch:greeter_action(<<"bob">>)', "new_login")
         self.assertEqual([], self.effects())
 
+    def test_closing_session_with_old_lock_hint_allows_pam(self):
+        self.seat(greeter("c8", UID, 8, active=True),
+                  session("c1", "alice", OTHER_UID, 1, locked=True, State="closing"))
+        self.invoke('erm_dm_switch:greeter_action(<<"alice">>)', "new_login")
+        self.assertEqual([], self.effects())
+
+    def test_missing_peer_requires_confirmed_removal(self):
+        for refresh, expected in [(True, "new_login"), (False, "{error,logind_unavailable}")]:
+            self.seat(greeter("c8", UID, 8, active=True),
+                      ids=["c8", "c1"], refresh_ids=refresh)
+            self.invoke('erm_dm_switch:greeter_action(<<"alice">>)', expected)
+            self.assertEqual([], self.effects())
+
+    def test_online_session_without_lock_proof_still_blocks_login(self):
+        self.seat(greeter("c8", UID, 8, active=True),
+                  session("c1", "alice", OTHER_UID, 1, locked=True))
+        self.state["proofs"]["c1"] = False
+        self.invoke('erm_dm_switch:greeter_action(<<"alice">>)', "{error,desktop_already_open}")
+        self.assertEqual([], self.effects())
+
     def test_refuse_duplicate_login_for_unlocked_existing_account(self):
         self.seat(greeter("c8", UID, 8, active=True), session("c1", "alice", OTHER_UID, 1))
         self.invoke('erm_dm_switch:greeter_action(<<"alice">>)', "{error,_}")

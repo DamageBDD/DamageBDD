@@ -3,6 +3,9 @@
 
 -include_lib("kernel/include/file.hrl").
 -export([start_user_display/0, start_greeter_display/0, cleanup/1]).
+-ifdef(ERM_DM_TEST).
+-export([display_available/1]).
+-endif.
 
 start_user_display() -> start_display(desktop).
 start_greeter_display() -> start_display(greeter).
@@ -45,13 +48,39 @@ start(N, Role) when is_integer(N), N >= 0, N =< 65535 ->
         {_, false, _} -> {error, xauth_not_found};
         {_, _, false} -> {error, xdpyinfo_not_found};
         {{ok, Launcher}, Xauth, Probe} ->
-            case file:read_link_info(socket_path(N)) of
-                {error, enoent} -> prepare(N, Role, Launcher, Xauth, Probe);
-                {ok, _} -> {error, {display_in_use, N}};
+            case display_available(socket_path(N)) of
+                true -> prepare(N, Role, Launcher, Xauth, Probe);
+                false -> {error, {display_in_use, N}};
                 {error, Reason} -> {error, {display_socket, Reason}}
             end
     end;
 start(_, _) -> {error, invalid_display_number}.
+
+%% A killed Xorg can leave both its socket inode and .X<N>-lock behind.
+%% Let Xorg check the PID lock and reclaim the socket under its own lock.
+%% Unlinking here could remove a replacement server's files.
+display_available(Path) ->
+    case file:read_link_info(Path) of
+        {error, enoent} -> true;
+        {ok, #file_info{mode = Mode}} when Mode band 8#170000 =:= 8#140000 ->
+            unused_socket(Path) andalso unused_socket([0 | Path]);
+        {ok, _} -> false;
+        Error -> Error
+    end.
+
+%% Check both the filesystem and Linux abstract X11 listeners. A timeout
+%% or a permission failure cannot establish that the display is unused.
+unused_socket(Path) ->
+    case socket:open(local, stream, default) of
+        {ok, Socket} ->
+            try socket:connect(Socket, #{family => local, path => list_to_binary(Path)}, 250) of
+                {error, econnrefused} -> true;
+                {error, enoent} -> true;
+                _ -> false
+            after socket:close(Socket)
+            end;
+        _ -> false
+    end.
 
 launcher() ->
     case erm_dm_config:get(xorg_launcher, broker) of
