@@ -77,7 +77,7 @@ erl -boot no_dot_erlang -noshell -eval '
          erm_launcher,erm_launcher_catalog,erm_launcher_settings,erm_gtk_session,erm_theme,erm_appmenu,erm_menu,erm_menu_exec,
          erm_menu_model,erm_menu_session,erm_menu_view,erm_menu_x11,erm_panel,erm_panel_sup,
          erm_panel_wifi,erm_panel_wifi_ui,erm_panel_wifi_nm,erm_panel_wifi_scan,
-         erm_panel_view,erm_panel_metrics,erm_panel_x11,erm_panel_x11_wire]),
+         erm_panel_keyboard,erm_panel_view,erm_panel_metrics,erm_panel_x11,erm_panel_x11_wire]),
     {ok,B} = file:read_file(filename:join(Dir,"start_clean.boot")),
     {script,_,Ops} = binary_to_term(B),
     false = lists:member({apply,{c,erlangrc,[]}},Ops),

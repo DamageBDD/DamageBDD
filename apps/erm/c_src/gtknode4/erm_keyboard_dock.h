@@ -12,6 +12,9 @@ static void erm_vk_insets(ErmKeyboard *kb, int top, int bottom) {
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(kb->scroll), policy, policy);
   gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(kb->scroll),
                                                   !top && !bottom);
+  GtkWidget *viewport = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(kb->scroll));
+  if (GTK_IS_VIEWPORT(viewport))
+    gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(viewport), !top && !bottom);
   gtk_widget_set_margin_top(kb->scroll, top);
   gtk_widget_set_margin_bottom(kb->scroll, bottom);
   erm_vk_queue_reveal(kb);
@@ -20,7 +23,10 @@ static void erm_vk_insets(ErmKeyboard *kb, int top, int bottom) {
 static gboolean erm_vk_close_dock(GtkWindow *dock, gpointer shell) {
   (void)dock;
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(shell), "erm-keyboard");
-  if (kb) erm_vk_show(kb, NULL);
+  if (kb) {
+    kb->wanted = FALSE;
+    erm_vk_show(kb, NULL);
+  }
   return TRUE;
 }
 
@@ -41,10 +47,36 @@ static void erm_vk_create_dock(ErmKeyboard *kb, GtkWindow *owner) {
   g_signal_connect_object(dock, "close-request", G_CALLBACK(erm_vk_close_dock), kb->shell, 0);
 }
 
+/* X11 overlay focus may precede GTK's is-active notification. In the
+ * common case GTK already knows the focused child and no X round trip is
+ * needed. A GTK focus proxy can also be a child of the input window. */
+static gboolean erm_vk_active(ErmKeyboard *kb) {
+  GtkRoot *root = gtk_widget_get_root(kb->shell);
+  if (!GTK_IS_WINDOW(root)) return FALSE;
+  if (gtk_window_is_active(GTK_WINDOW(root))) return TRUE;
+  if (!kb->detached) return FALSE;
+  GdkSurface *s = gtk_native_get_surface(GTK_NATIVE(root));
+  if (!s || gdk_surface_is_destroyed(s)) return FALSE;
+  GdkDisplay *display = gdk_surface_get_display(s);
+  Display *dpy = gdk_x11_display_get_xdisplay(display);
+  Window owner = gdk_x11_surface_get_xid(s), focus;
+  int revert;
+  XGetInputFocus(dpy, &focus, &revert);
+  if (focus == owner) return TRUE;
+  if (focus == None || focus == PointerRoot || focus == DefaultRootWindow(dpy)) return FALSE;
+  Window parent, screen, *children = NULL;
+  unsigned int count;
+  gdk_x11_display_error_trap_push(display);
+  Status ok = XQueryTree(dpy, focus, &screen, &parent, &children, &count);
+  gdk_x11_display_error_trap_pop_ignored(display);
+  if (children) XFree(children);
+  return ok && parent == owner;
+}
+
 static gboolean erm_vk_place(ErmKeyboard *kb) {
   GtkRoot *root = gtk_widget_get_root(kb->shell);
   if (!GTK_IS_WINDOW(root) || !gtk_widget_get_mapped(kb->shell) ||
-      !gtk_window_is_active(GTK_WINDOW(root))) return FALSE;
+      !erm_vk_active(kb)) return FALSE;
   GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(root));
   GdkDisplay *display = gtk_widget_get_display(kb->shell);
   if (!surface || gdk_display_is_closed(display)) return FALSE;
@@ -55,6 +87,12 @@ static gboolean erm_vk_place(ErmKeyboard *kb) {
   Display *dpy = gdk_x11_display_get_xdisplay(display);
   Window owner = gdk_x11_surface_get_xid(surface), child;
   int scale = gdk_surface_get_scale_factor(surface);
+  /* Keep the panel controls reachable on both top and bottom docks.
+   * The panel reports root pixels even for a scale-2 application. */
+  int above = (kb->edge_top + scale - 1) / scale;
+  int below = (kb->edge_bottom + scale - 1) / scale;
+  screen.y += above;
+  screen.height -= above + below;
   int x, y;
   if (!XTranslateCoordinates(dpy, owner, DefaultRootWindow(dpy), 0, 0, &x, &y, &child))
     return FALSE;
@@ -110,18 +148,7 @@ static gboolean erm_vk_place(ErmKeyboard *kb) {
   return TRUE;
 }
 
-/* GdkSurface::layout does not report position-only changes. Track the
- * active owner while visible, including moves between monitors. */
-static gboolean erm_vk_track_dock(gpointer data) {
-  ErmKeyboard *kb = data;
-  if (erm_vk_field(kb->shell) && erm_vk_place(kb)) return G_SOURCE_CONTINUE;
-  kb->track = 0;
-  erm_vk_show(kb, NULL);
-  return G_SOURCE_REMOVE;
-}
-
 static void erm_vk_hide_dock(ErmKeyboard *kb) {
-  g_clear_handle_id(&kb->track, g_source_remove);
   if (kb->dock) gtk_widget_set_visible(kb->dock, FALSE);
   GtkRoot *root = gtk_widget_get_root(kb->shell);
   if (root) gtk_widget_remove_css_class(GTK_WIDGET(root), "erm-keyboard-open");

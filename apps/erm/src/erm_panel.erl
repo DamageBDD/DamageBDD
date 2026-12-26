@@ -85,7 +85,10 @@ init([]) ->
     self() ! pointer,
     self() ! minute,
     self() ! wifi_poll,
+    Keyboard = erm_panel_keyboard:init(Opts),
+    erlang:send_after(300,self(),keyboard_poll),
     {ok,times(#{config=>Opts,db=>Db,bars=>[],history=>[],items=>[],count=>0,
+                keyboard=>Keyboard,
                 kdeconnect=>erm_panel_kdeconnect:empty(),wifi=>#{state=>loading,rows=>[]},
                 popup=>none,hover=>none,mask=>0,sampler=>Sampler,
                 xi=>erm_panel_x11:buttons()})}.
@@ -138,7 +141,7 @@ paint(#{history:=[]}=S) -> S;
 paint(#{bars:=[]}=S) -> S;
 paint(#{painter:=_}=S) -> S#{repaint=>true};
 paint(#{bars:=Bars,history:=History,popup:=P}=S) ->
-    Targets = [maps:with([width,phone,meter,memory,net],B) || B <- Bars],
+    Targets = [maps:with([width,phone,meter,memory,net,keyboard_width],B) || B <- Bars],
     Activity = case P of #{kind:=activity} -> P; _ -> none end,
     Pid = spawn_link(fun() ->
         lists:foreach(fun(B) -> erm_panel_view:metrics(B,History) end,Targets),
@@ -162,6 +165,7 @@ handle_call(status,_,#{bars:=Bars,history:=H,items:=Items,count:=N,popup:=P}=S) 
              windows=>case Bars of [Bar|_] -> maps:get(window_count,Bar,0); [] -> 0 end,
              samples=>length(H),status_notifiers=>length(Items),xembed=>N,
              kdeconnect=>maps:with([state,connected,available],maps:get(kdeconnect,S,#{})),
+             keyboard=>maps:with([auto,status],maps:get(keyboard,S,#{})),
              wifi=>maps:with([state,strength,interface,busy],maps:get(wifi,S,#{})),
              painting=>maps:is_key(painter,S),repaint=>maps:get(repaint,S,false),
              overlay=>case P of none -> none; _ -> maps:get(kind,P) end},S};
@@ -174,6 +178,10 @@ handle_info({panel_desktop,Ds},S) -> {noreply,desktop(Ds,S)};
 handle_info({panel_hook,Hook},S) when Hook=:=quit; Hook=:=reload -> {stop,normal,S};
 handle_info({panel_hook,Kind},S) when Kind=:=clock; Kind=:=activity; Kind=:=kdeconnect; Kind=:=wifi ->
     {noreply,toggle(Kind,focused(S),S)};
+handle_info(keyboard_poll,#{keyboard:=Keyboard}=S) ->
+    Next = keyboard(erm_panel_keyboard:poll(Keyboard),S),
+    erlang:send_after(300,self(),keyboard_poll),
+    {noreply,Next};
 handle_info(wifi_poll,S) -> {noreply,erm_panel_wifi:poll(S)};
 handle_info({wifi_result,Pid,Result},S) -> {noreply,erm_panel_wifi:finish(S,Pid,Result)};
 handle_info({'EXIT',Pid,_},#{wifi_job:={Pid,_}}=S) ->
@@ -270,7 +278,8 @@ desktop(Ds,#{bars:=Bars,config:=#{primary:=Pref}=Config,
                                                 maps:get(kdeconnect,S)),
                        maps:get(wifi,S,#{state=>loading})) || #{index:=I}=D <- Ds],
             Ready = tray(Reset#{bars=>Built},0),
-            Timed = [erm_panel_view:clocks(B,Local,Pins) || B <- maps:get(bars,Ready)],
+            Timed = [erm_panel_view:keyboard(erm_panel_view:clocks(B,Local,Pins),
+                                             maps:get(keyboard,S)) || B <- maps:get(bars,Ready)],
             [erm_panel_view:show(B) || B <- Timed],
             paint(Ready#{bars=>Timed})
     end.
@@ -296,6 +305,13 @@ primary(#{bars:=Bars}) ->
 focused(#{bars:=Bars}=S) ->
     case [B || #{monitor:=#{focused:=true}}=B <- Bars] of [B|_] -> B; [] -> primary(S) end.
 
+keyboard(Keyboard,#{keyboard:=Keyboard}=S) -> S;
+keyboard(Keyboard,#{bars:=Bars}=S) ->
+    S#{keyboard=>Keyboard,bars=>[erm_panel_view:keyboard(B,Keyboard) || B <- Bars]}.
+
+%% These two buttons never replace a pinned flyout or transfer its focus.
+click({keyboard,Action},#{keyboard:=Keyboard}=S) when Action=:=toggle; Action=:=automatic ->
+    keyboard(erm_panel_keyboard:action(Action,Keyboard),S);
 click({open,I,Kind},#{bars:=Bars}=S) ->
     case [B || #{index:=Index}=B <- Bars,I=:=Index] of
         [B] -> toggle(Kind,B,S);
@@ -416,6 +432,7 @@ pointer(X,Y,Mask,Target,#{mask:=Old,xi:=Xi,popup:=Popup}=S) ->
     end,
     Next = S#{mask=>Mask},
     case {Inside,Hit,New} of
+        {false,keyboard,_} -> Next#{hover=>none};
         {false,outside,Bits} when Bits=/=0 -> close(Next);
         {true,_,256} when not Xi -> Next#{popup=>erm_panel_flyout:pin(Popup)};
         {false,_,Bits} when not Xi, Bits>=512 -> press(if Bits>=1024 -> 3; true -> 2 end,X,Y,Next);

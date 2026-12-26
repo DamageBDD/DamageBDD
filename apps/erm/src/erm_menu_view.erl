@@ -91,7 +91,7 @@ priv() ->
 monitor_area(Instance,Phone) ->
     %% The dedicated renderer uses root pixels (GDK_SCALE=1). Ask for
     %% the work area excluding the phone panel's reserved dock space.
-    RectArgs = case Phone of true -> ["-p","cur"]; false -> [] end,
+    RectArgs = case Phone of true -> ["-p","+0"]; false -> [] end,
     Fallback = case Phone of true -> {360,600,undefined}; false -> {1024,768,undefined} end,
     Args = ["-n","chain",",","rule","once","maxage=5","instance=" ++ binary_to_list(Instance),
             "manage=on","floating=on","floatplacement=center","focus=on",",","monitor_rect"]

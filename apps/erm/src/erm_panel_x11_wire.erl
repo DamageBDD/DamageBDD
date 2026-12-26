@@ -190,6 +190,7 @@ opcode(get_geometry) -> 14;
 opcode(query_tree) -> 15;
 opcode(intern_atom) -> 16;
 opcode(change_property) -> 18;
+opcode(delete_property) -> 19;
 opcode(get_property) -> 20;
 opcode(set_selection_owner) -> 22;
 opcode(get_selection_owner) -> 23;

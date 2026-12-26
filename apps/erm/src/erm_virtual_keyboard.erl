@@ -7,7 +7,7 @@
 
 -type mode() :: alphanumeric | numeric | symbols | password | pin.
 
-%% Query the negotiated renderer, including an explicit desktop opt-out.
+%% Query renderer support. The live panel controls activation on X11.
 -spec enabled() -> boolean().
 enabled() ->
     try whereis(gtknode4) =/= undefined andalso gtknode4:status() of

@@ -39,7 +39,7 @@ pinephone_layout_test() ->
         ?assert(Wifi>=44),
         ?assert(Budget>=0),
         Bar = Layout#{rect=>{0,0,W,96},icons=>[]},
-        Start = W-Clock-Wifi-Device-Net-Ram-Meter,
+        Start = W-Clock-Wifi-maps:get(keyboard_width,Layout)-Device-Net-Ram-Meter,
         ?assertEqual(windows,?V:hit(Bar,Start-1,20)),
         ?assertEqual(activity,?V:hit(Bar,Start,20)),
         ?assertEqual(activity,?V:hit(Bar,Start+Meter-1,20)),
@@ -80,7 +80,7 @@ wifi_layout_test() ->
     [begin
         L = ?V:layout(W,Phone),
         Tray = max(2,maps:get(capacity,L))*maps:get(slot_width,L,26),
-        Fixed = lists:sum([maps:get(K,L) || K <- [clock_width,wifi_width,brand_width,
+        Fixed = lists:sum([maps:get(K,L) || K <- [clock_width,wifi_width,keyboard_width,brand_width,
             count_width,device_width,meter_width,net_width,ram_width]]),
         ?assert(Fixed+Tray+148*maps:get(pins,L)+maps:get(tag_budget,L)=<W),
         Bar = L#{rect=>{104,40,W,38},icons=>[],primary=>false},
@@ -90,6 +90,90 @@ wifi_layout_test() ->
         ?assertEqual(clock,?V:hit(Bar,Right,41))
     end || W <- [320,360,400,435,440,480,500,640,660,720,760,800,850,960,1110,1200,1440,1920],
            Phone <- [true,false]].
+
+keyboard_controls_test() ->
+    [begin
+        [Key,Auto] = [maps:from_list(B) || B <- ?V:keyboard_buttons(W,H)],
+        ?assertMatch(#{data:={keyboard,toggle},icon_name:= <<"input-keyboard-symbolic">>},Key),
+        ?assertMatch(#{data:={keyboard,automatic},label:= <<"Auto">>},Auto),
+        ?assertEqual(W,maps:get(width,Key)+maps:get(width,Auto)),
+        ?assert(maps:get(icon_size,Key)<min(H,maps:get(width,Key)))
+    end || {W,H} <- [{56,34},{64,38},{84,48},{88,48},{112,96}]],
+    [begin
+        Opts = maps:from_list(?V:keyboard_options(Value)),
+        #{tooltip:=Hint,accessible_label:=Hint,classes:=Classes} = Opts,
+        ?assertMatch({_,_},binary:match(Hint,Text)),
+        ?assert(lists:member(Style,string:lexemes(Classes," "))),
+        ?assertNot(maps:is_key(data,Opts))
+    end || {Value,Text,Style} <- [{idle,<<"next ERM input">>,"ep_keys"},
+        {hidden,<<"Show keyboard">>,"ep_keys"},{visible,<<"Hide keyboard">>,"ep_on"},
+        {armed,<<"Cancel">>,"ep_armed"},{true,<<"disable">>,"ep_on"},
+        {false,<<"enable">>,"ep_auto"}]].
+
+keyboard_width_test() ->
+    %% Include boundaries between the usual profile breakpoints. At any
+    %% tray occupancy there must be room for the controls and workspace.
+    [begin
+        L = ?V:layout(W,Phone),
+        #{keyboard_width:=Keys,meter_width:=Meter,tag_budget:=Tags} = L,
+        Tray = max(2,maps:get(capacity,L))*maps:get(slot_width,L,26),
+        Other = lists:sum([maps:get(K,L) || K <- [clock_width,wifi_width,brand_width,
+            count_width,device_width,net_width,ram_width]]),
+        MinTag = case Phone of true -> 0; false -> 36 end,
+        ?assert(Keys+Meter+Other+Tray+148*maps:get(pins,L)+max(Tags,MinTag)=<W),
+        case Keys of
+            0 -> ?assert(Phone andalso Meter>=84);
+            _ -> ?assert(Keys>=56)
+        end
+    end || W <- lists:seq(320,2100), Phone <- [true,false]].
+
+keyboard_preserves_flyout_test() ->
+    [begin
+        L = ?V:layout(W,Phone),
+        #{keyboard_width:=Keys,clock_width:=Clock,wifi_width:=Wifi} = L,
+        Bar = L#{index=>0,xid=>11,rect=>{200,600,W,H},icons=>[],primary=>false},
+        Right = W+200-Clock-Wifi,
+        Left = case Keys of 0 -> ?V:count_anchor(Bar)+maps:get(count_width,L) div 2;
+                            _ -> Right-Keys end,
+        KeyWidth = case Keys of 0 -> maps:get(meter_width,L); _ -> Keys end,
+        case Keys of
+            0 -> ?assertEqual(activity,?V:hit(Bar,Left,601));
+            _ -> ?assertEqual(keyboard,?V:hit(Bar,Left,601))
+        end,
+        Popup = #{kind=>Kind,xid=>12,pinned=>true,index=>0},
+        S = #{bars=>[Bar],mask=>0,xi=>Xi,popup=>Popup,hover=>none},
+        [begin
+            ?assertEqual(keyboard,?V:hit(Bar,X,600+H-2)),
+            Press = erm_panel:pointer(X,600+H-2,256,11,S),
+            ?assertEqual(S#{mask=>256},Press),
+            ?assertEqual(S,erm_panel:pointer(X,600+H-2,0,11,Press))
+        end || X <- [Left,Left+KeyWidth-1]]
+    end || {W,H,Phone} <- [{320,96,true},{360,96,true},{720,96,true},
+                              {1440,96,true},{320,38,false},{1366,48,false}],
+           Kind <- [clock,wifi], Xi <- [true,false]].
+
+keyboard_repaint_test() ->
+    Ref = {gtkgs_ref,self(),11}, Auto = {gtkgs_ref,self(),12},
+    Bar = #{keyboard_button=>Ref,automatic_button=>Auto},
+    State = #{auto=>true,status=>hidden},
+    Owner = self(),
+    Worker = spawn_link(fun() ->
+        A = ?V:keyboard(Bar,State),
+        A = ?V:keyboard(A,State),
+        B = ?V:keyboard(A,State#{status=>visible}),
+        C = ?V:keyboard(B,State#{status=>visible,auto=>false}),
+        Owner ! {painted,C}
+    end),
+    [receive
+        {'$gen_call',From,{config,Worker,Widget,Options}} ->
+            gen_server:reply(From,ok),
+            ?assertEqual(?V:keyboard_options(Value),Options)
+    after 1000 -> error(missing_keyboard_update)
+    end || {Widget,Value} <- [{Ref,hidden},{Auto,true},{Ref,visible},{Auto,false}]],
+    receive
+        {painted,Final} -> ?assertMatch(#{keyboard_auto:=false,keyboard_status:=visible},Final)
+    after 1000 -> error(no_keyboard_result)
+    end.
 
 wifi_button_test() ->
     Initial = maps:from_list(?V:wifi_button(7,56,96)),
@@ -158,7 +242,7 @@ geometry_test() ->
     ?assertEqual({1126,58,490,566},erm_panel_flyout:geometry(B,{right,490,566},top)),
     Short = B#{rect=>{900,462,320,38},monitor=>#{rect=>{900,20,320,480}}},
     ?assertEqual({904,30,312,432},erm_panel_flyout:geometry(Short,{right,490,566},bottom)),
-    ?assertMatch(#{clock_width:=72,pins:=0},?V:layout(320)),
+    ?assertMatch(#{clock_width:=56,pins:=0},?V:layout(320)),
     ?assertMatch(#{pins:=2},?V:layout(1920)).
 
 monitor_focus_test() ->
@@ -223,23 +307,25 @@ text_test() ->
 
 hover_regions_test() ->
     %% One status notifier, two native slots and the tray page arrow.
-    Wide = (?V:layout(1920))#{rect=>{400,850,1920,38},away_width=>296,strip_width=>512,
+    Wide = (?V:layout(1920))#{rect=>{400,850,1920,38},away_width=>296,strip_width=>424,
         primary=>true,tray_total=>11,icons=>[#{id=>mail}],icon_x=>2068},
     Hit = fun(X) -> ?V:hit(Wide,X,858) end,
     ?assertEqual(menu,Hit(400)),
     ?assertEqual(bar,Hit(476)),
     ?assertEqual(bar,Hit(531)),
     ?assertEqual(windows,Hit(532)),
-    ?assertEqual(windows,Hit(1043)),
-    ?assertEqual(windows,Hit(1044)),
-    ?assertEqual(1076,?V:count_anchor(Wide)),
-    ?assertEqual(windows,Hit(1107)),
-    ?assertEqual(activity,Hit(1108)),
-    ?assertEqual(activity,Hit(1601)),
-    ?assertEqual(clock,Hit(1602)),
-    ?assertEqual(clock,Hit(1897)),
-    ?assertEqual(kdeconnect,Hit(1898)),
-    ?assertEqual(kdeconnect,Hit(1997)),
+    ?assertEqual(windows,Hit(955)),
+    ?assertEqual(windows,Hit(956)),
+    ?assertEqual(988,?V:count_anchor(Wide)),
+    ?assertEqual(windows,Hit(1019)),
+    ?assertEqual(activity,Hit(1020)),
+    ?assertEqual(activity,Hit(1513)),
+    ?assertEqual(clock,Hit(1514)),
+    ?assertEqual(clock,Hit(1809)),
+    ?assertEqual(kdeconnect,Hit(1810)),
+    ?assertEqual(kdeconnect,Hit(1909)),
+    ?assertEqual(keyboard,Hit(1910)),
+    ?assertEqual(keyboard,Hit(1997)),
     ?assertEqual(wifi,Hit(1998)),
     ?assertEqual(wifi,Hit(2041)),
     ?assertEqual(bar,Hit(2042)),
@@ -249,11 +335,11 @@ hover_regions_test() ->
     Small = (?V:layout(360))#{rect=>{0,0,360,40},icons=>[]},
     ?assertEqual(menu,?V:hit(Small,35,12)),
     ?assertEqual(bar,?V:hit(Small,37,12)),
-    ?assertEqual(bar,?V:hit(Small,143,12)),
-    ?assertEqual(windows,?V:hit(Small,144,12)),
-    ?assertEqual(windows,?V:hit(Small,191,12)),
-    ?assertEqual(kdeconnect,?V:hit(Small,192,12)),
-    ?assertEqual(kdeconnect,?V:hit(Small,251,12)),
+    ?assertEqual(bar,?V:hit(Small,139,12)),
+    ?assertEqual(windows,?V:hit(Small,140,12)),
+    ?assertEqual(windows,?V:hit(Small,187,12)),
+    ?assertEqual(keyboard,?V:hit(Small,188,12)),
+    ?assertEqual(keyboard,?V:hit(Small,251,12)),
     ?assertEqual(wifi,?V:hit(Small,252,12)),
     ?assertEqual(wifi,?V:hit(Small,287,12)),
     ?assertEqual(clock,?V:hit(Small,288,12)).

@@ -120,14 +120,92 @@ static void dismissed(ErmKeyboard *kb) {
 #ifdef ERM_VK_DOCK
   if (kb->detached) {
     g_assert_false(gtk_widget_get_visible(kb->dock));
-    g_assert_cmpuint(kb->track, ==, 0);
+    /* Keep listening while a field is focused but manually dismissed. */
+    g_assert_true((kb->track != 0) == (kb->editing != NULL));
     g_assert_cmpint(gtk_widget_get_margin_top(kb->scroll), ==, 0);
     g_assert_cmpint(gtk_widget_get_margin_bottom(kb->scroll), ==, 0);
   }
 #endif
 }
 
+#ifdef ERM_VK_DOCK
+/* Exercise the same cross-client X11 protocol as the panel on an isolated
+ * display. Never set global properties in a developer's normal session. */
+static void set_control(Display *display, Window window, const char *name,
+                        unsigned long *data, int count) {
+  XChangeProperty(display, window, XInternAtom(display, name, False), XA_CARDINAL,
+                  32, PropModeReplace, (unsigned char *)data, count);
+  XSync(display, False);
+}
+
+static void expect_control(Display *d, Window owner, ErmKeyboard *kb, int status) {
+  unsigned long value = 0;
+  for (int i = 0; i < 16; ++i) {
+    settle();
+    value = 0;
+    erm_vk_read(d, owner, XInternAtom(d, "_ERM_KEYBOARD_STATUS", False), FALSE, &value, 1);
+    if (value == (unsigned long)status &&
+        !!gtk_widget_get_mapped(kb->panel) == (status == 2)) break;
+  }
+  g_assert_cmpint(value, ==, status);
+  g_assert_true(!!gtk_widget_get_mapped(kb->panel) == (status == 2));
+}
+
+static void exercise_controls(ErmKeyboard *kb, GtkWidget *entry, GtkWidget *secret) {
+  Display *d = XOpenDisplay(NULL);
+  g_assert_nonnull(d);
+  GtkRoot *root = gtk_widget_get_root(kb->shell);
+  Window owner = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(root)));
+  Window screen = DefaultRootWindow(d);
+  unsigned long automatic[] = {1,0,38}, manual[] = {0,0,38}, show = 1, hide = 2;
+  expect_control(d,owner,kb,1);
+  set_control(d,screen,"_ERM_KEYBOARD_POLICY",automatic,3);
+  expect_control(d,owner,kb,2);
+  g_assert_true(kb->placement.y + kb->placement.height <= DisplayHeight(d,DefaultScreen(d)) - 38);
+  set_control(d,owner,"_ERM_KEYBOARD_REQUEST",&hide,1);
+  expect_control(d,owner,kb,1);
+  for (int i=0; i<4; ++i) settle();
+  dismissed(kb);
+  gtk_widget_grab_focus(secret);
+  expect_control(d,owner,kb,2);
+  g_assert_false(gtk_widget_get_visible(kb->strip));
+  set_control(d,screen,"_ERM_KEYBOARD_POLICY",manual,3);
+  expect_control(d,owner,kb,1);
+  gtk_widget_grab_focus(entry);
+  erm_vk_tapped(NULL,1,0,0,entry);
+  expect_control(d,owner,kb,1);
+  set_control(d,owner,"_ERM_KEYBOARD_REQUEST",&show,1);
+  expect_control(d,owner,kb,2);
+  press(kb,"q");
+  g_assert_cmpstr(gtk_editable_get_text(GTK_EDITABLE(entry)), ==, "q");
+  press(kb,"⌄");
+  expect_control(d,owner,kb,1);
+  gtk_window_set_focus(GTK_WINDOW(root),NULL);
+  expect_control(d,owner,kb,0);
+  g_assert_cmpuint(kb->track, ==, 0);
+  set_control(d,screen,"_ERM_KEYBOARD_NEXT",&show,1);
+  gtk_widget_grab_focus(secret);
+  expect_control(d,owner,kb,2);
+  gtk_widget_grab_focus(entry);
+  expect_control(d,owner,kb,1);
+  automatic[1]=38; automatic[2]=0;
+  set_control(d,screen,"_ERM_KEYBOARD_POLICY",automatic,3);
+  expect_control(d,owner,kb,2);
+  g_assert_cmpint(kb->placement.y, >=, 38);
+  Window other = XCreateSimpleWindow(d,screen,0,0,10,10,0,0,0);
+  XMapWindow(d,other);
+  XSetInputFocus(d,other,RevertToParent,CurrentTime);
+  XSync(d,False);
+  expect_control(d,owner,kb,0);
+  dismissed(kb);
+  XDeleteProperty(d,screen,XInternAtom(d,"_ERM_KEYBOARD_POLICY",False));
+  XCloseDisplay(d);
+  puts("Live panel policy, manual actions, focus and one-shot request passed");
+}
+#endif
+
 int main(int argc, char **argv) {
+  gboolean controls = argc == 2 && !strcmp(argv[1], "--controls");
   gboolean small = argc == 2 && !strcmp(argv[1], "--dock-only");
   g_unsetenv("ERM_LAYOUT_PROFILE");
   g_unsetenv("PLATFORM");
@@ -136,9 +214,13 @@ int main(int argc, char **argv) {
   g_unsetenv("ERM_VIRTUAL_KEYBOARD");
   g_assert_true(erm_vk_enabled());
 #ifdef __linux__
-  if (!small && g_getenv("ERM_TEST_INPUT")) test_inputs = g_getenv("ERM_TEST_INPUT");
+  if (!small && !controls && g_getenv("ERM_TEST_INPUT")) test_inputs = g_getenv("ERM_TEST_INPUT");
 #endif
   if (small) g_setenv("ERM_VIRTUAL_KEYBOARD", "1", TRUE);
+  if (controls) {
+    g_assert_nonnull(g_getenv("ERM_TEST_BARE_X"));
+    g_setenv("ERM_VIRTUAL_KEYBOARD", "0", TRUE);
+  }
   gtk_init();
   Gn4State st = {0};
   st.app = gtk_application_new("org.erm.KeyboardTest", G_APPLICATION_NON_UNIQUE);
@@ -178,6 +260,15 @@ int main(int argc, char **argv) {
     test_inputs = "";
     for (int i = 0; i < 45 && !gtk_widget_get_visible(kb->panel); ++i) settle();
     g_assert_cmpuint(kb->hardware_watch, ==, 0);
+  }
+#endif
+#ifdef ERM_VK_DOCK
+  if (controls) {
+    exercise_controls(kb,entry->widget,secret->widget);
+    gn4_destroy_widget(&st, 1);
+    g_hash_table_destroy(st.widgets);
+    g_object_unref(st.app);
+    return 0;
   }
 #endif
   fits(kb);

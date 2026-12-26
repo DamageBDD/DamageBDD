@@ -82,17 +82,27 @@ smoke(Path) ->
 %% A desktop-scale display must not squeeze the keyboard into the 490 px
 %% clock popup. Check the separate mapped X window and retained input focus.
 clock_keyboard(W,H) ->
-    case os:getenv("ERM_VIRTUAL_KEYBOARD") of
-        "1" ->
-            #{popup:=#{xid:=Pop,rect:={_,_,Frame,_}}} = sys:get_state(erm_panel),
-            C = erm_panel_x11_wire:open(),
-            try
-                Key = erm_panel_x11_wire:intern(C,<<"_ERM_VIRTUAL_KEYBOARD">>),
-                await(fun(_) -> keyboard_visible(C,Key,Pop,W,H,Frame) end),
-                <<_:64,Pop:32/native,_/binary>> = erm_panel_x11_wire:ask(C,get_input_focus,0,<<>>)
-            after erm_panel_x11_wire:close(C) end;
-        _ -> ok
-    end.
+    #{popup:=#{xid:=Pop,rect:={_,_,Frame,_}},bars:=[#{keyboard_button:=Button}]} =
+        sys:get_state(erm_panel),
+    {keyboard,toggle}=Toggle = gtkgs:read(Button,data),
+    Click = fun() -> erm_panel ! {gtkgs,Button,click,Toggle,[]} end,
+    %% Respect an existing manual preference. Never write the user's settings.
+    #{keyboard:=#{auto:=Auto}} = erm_panel:status(),
+    C = erm_panel_x11_wire:open(),
+    try
+        Key = erm_panel_x11_wire:intern(C,<<"_ERM_VIRTUAL_KEYBOARD">>),
+        Check = fun(Status) ->
+            await(fun(#{overlay:=Overlay,keyboard:=#{status:=Current}}) ->
+                Overlay =:= clock andalso Current =:= Status andalso
+                    keyboard_visible(C,Key,Pop,W,H,Frame) =:= (Status =:= visible)
+            end),
+            <<_:64,Pop:32/native,_/binary>> = erm_panel_x11_wire:ask(C,get_input_focus,0,<<>>)
+        end,
+        case Auto of true -> ok; false -> Check(hidden), Click() end,
+        Check(visible),
+        Click(), Check(hidden),
+        Click(), Check(visible)
+    after erm_panel_x11_wire:close(C) end.
 
 keyboard_visible(#{root:=Root}=C,Key,Pop,W,H,Frame) ->
     <<_:256,Children/binary>> = erm_panel_x11_wire:ask(C,query_tree,0,<<Root:32/native>>),

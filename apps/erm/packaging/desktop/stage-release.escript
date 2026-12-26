@@ -39,7 +39,7 @@ main([Release0, Source0]) ->
              "erm_window_layout", "erm_appmenu", "erm_clipmenu", "erm_passmenu",
              "erm_panel_kdeconnect", "erm_panel_devices", "erm_panel_file",
              "erm_panel_wifi", "erm_panel_wifi_ui", "erm_panel_wifi_nm", "erm_panel_wifi_scan",
-             "erm_panel_sup", "erm_panel_hlwm", "erm_panel_x11", "erm_panel_x11_wire",
+             "erm_panel_keyboard", "erm_panel_sup", "erm_panel_hlwm", "erm_panel_x11", "erm_panel_x11_wire",
              "erm_portal", "erm_portal_backend", "erm_portal_files",
              "erm_portal_dialog", "erm_portal_view", "erm_portal_x11",
              "erm_panel_dbus", "erm_panel_dbus_wire",

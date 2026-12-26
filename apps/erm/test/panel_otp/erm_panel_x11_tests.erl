@@ -74,12 +74,24 @@ keyboard_popup_test() ->
     ?assertEqual(Idle,erm_panel:pointer(880,1180,0,8,Idle)),
     ?assertMatch(#{hover:={wait,{0,clock},_}},erm_panel:pointer(880,1180,0,9,Idle)).
 
+keyboard_status_test() ->
+    Value = fun(Type,More,N) ->
+        <<1,32,0:16,1:32/native,Type:32/native,More:32/native,1:32/native,0:96,N:32/native>>
+    end,
+    ?assertEqual(none,?X:keyboard_value(<<1,0:248>>)),
+    ?assertEqual(1,?X:keyboard_value(Value(6,0,1))),
+    ?assertEqual(2,?X:keyboard_value(Value(6,0,2))),
+    ?assertEqual({error,no_window},?X:keyboard_value({error,3})),
+    [?assertEqual({error,bad_keyboard_status},?X:keyboard_value(Bad)) ||
+        Bad <- [Value(33,0,1),Value(6,4,2),Value(6,0,0),Value(6,0,3),<<>>]].
+
 %% These fixtures claim X selections. Opt in only with a private X server.
 desktop_test_() ->
     case {os:getenv("ERM_PANEL_TEST_SESSION"),os:getenv("DISPLAY")} of
         {"1",D} when is_list(D), D =/= [] ->
             [{Name,{timeout,10,fun() -> fixture(F) end}} ||
              {Name,F} <- [{"dock hints, single instance and focus",fun windows/2},
+                          {"keyboard policy and focused GTKGS requests",fun keyboard/2},
                           {"XEmbed visibility, paging and teardown",fun xembed/2},
                           {"respect another tray manager",fun other_manager/2},
                           {"release clients after selection loss",fun replacement/2},
@@ -126,6 +138,73 @@ property(C,Id,Name) ->
 focus(C) ->
     <<_:64,Id:32/native,_/binary>> = ask(C,43,0,<<>>),
     Id.
+
+keyboard(#{root:=Root}=C,_) ->
+    {ok,_} = ?X:start_link(),
+    Policy = <<"_ERM_KEYBOARD_POLICY">>,
+    Next = <<"_ERM_KEYBOARD_NEXT">>,
+    Request = <<"_ERM_KEYBOARD_REQUEST">>,
+    Status = intern(C,<<"_ERM_KEYBOARD_STATUS">>),
+    Missing = fun(Id,Name) ->
+        Key = intern(C,Name),
+        ?assertMatch(<<1,0,_:240>>,ask(C,get_property,0,<<Id:32/native,Key:32/native,0:64,3:32/native>>))
+    end,
+    App = window(C,1),
+    Proxy = window(C,2),
+    send(C,reparent_window,0,<<Proxy:32/native,App:32/native,0:32>>),
+    send(C,map_window,0,<<App:32/native>>),
+    send(C,map_window,0,<<Proxy:32/native>>),
+    Select = fun(Id) ->
+        send(C,set_input_focus,1,<<Id:32/native,0:32>>),
+        ?assertEqual(Id,focus(C))
+    end,
+    Publish = fun(N) ->
+        send(C,change_property,0,<<App:32/native,Status:32/native,6:32/native,
+                                    32,0:24,1:32/native,N:32/native>>),
+        focus(C)
+    end,
+    Select(1),
+    ?assertEqual(idle,?X:keyboard({auto,false,bottom,96})),
+    ?assertEqual({error,bad_request},?X:keyboard({auto,true,top,129})),
+    ?assertEqual([0,0,96],property(C,Root,Policy)),
+    ?assertEqual(armed,?X:keyboard(toggle)),
+    ?assertEqual([1],property(C,Root,Next)),
+    ?assertEqual(armed,?X:keyboard(poll)),
+    ?assertEqual(idle,?X:keyboard(toggle)),
+    Missing(Root,Next),
+    Select(App),
+    ?assertEqual(armed,?X:keyboard(toggle)),
+    Missing(App,Request),
+    ?assertEqual(idle,?X:keyboard({auto,true,top,38})),
+    ?assertEqual([1,38,0],property(C,Root,Policy)),
+    Missing(Root,Next),
+    ?assertEqual(armed,?X:keyboard(toggle)),
+    Publish(1),
+    ?assertEqual(hidden,?X:keyboard(poll)),
+    ?assertEqual(visible,?X:keyboard(toggle)),
+    ?assertEqual([1],property(C,App,Request)),
+    Missing(Root,Next),
+    %% Press again before the renderer consumes the command.
+    ?assertEqual(hidden,?X:keyboard(poll)),
+    ?assertEqual(hidden,?X:keyboard(toggle)),
+    ?assertEqual([2],property(C,App,Request)),
+    ?assertEqual(visible,?X:keyboard(toggle)),
+    Publish(2),
+    Select(Proxy),
+    ?assertEqual(visible,?X:keyboard(poll)),
+    ?assertEqual(hidden,?X:keyboard(toggle)),
+    ?assertEqual([2],property(C,App,Request)),
+    Missing(Proxy,Request),
+    ?assertEqual(Proxy,focus(C)),
+    Publish(99),
+    ?assertEqual({error,bad_keyboard_status},?X:keyboard(toggle)),
+    Missing(Root,Next),
+    Select(0),
+    ?assertEqual(armed,?X:keyboard(toggle)),
+    gen_server:stop(?X),
+    Missing(Root,Next),
+    Missing(Root,Policy),
+    Select(1).
 
 windows(C,_) ->
     Bar = window(C,1),

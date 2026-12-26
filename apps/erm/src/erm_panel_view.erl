@@ -1,12 +1,12 @@
 %% One responsive dock per monitor. GTKGS owns widgets and accessibility,
 %% the X connection supplies the desktop hints before the first map.
 -module(erm_panel_view).
--export([style/2, open/3, update/2, metrics/2, clocks/3, wifi/2, tray/4, hit/3, measure/2,
+-export([style/2, open/3, update/2, metrics/2, clocks/3, wifi/2, keyboard/2, tray/4, hit/3, measure/2,
          window/3, show/1, widget/3, row/2, col/2, button/5, label/3, set/2,
          bin/1, clip/2, pct/1, rate/1, bytes/1, inside/3, current_tag/1, count_anchor/1]).
 -ifdef(TEST).
 -export([layout/1, layout/2, page/4, spark/1, tag_slots/2, tag_patch/3, tag_classes/1, stylesheet/1]).
--export([wifi_button/3, wifi_options/2]).
+-export([wifi_button/3, wifi_options/2, keyboard_buttons/2, keyboard_options/1]).
 layout(W) -> layout(W,false).
 -endif.
 
@@ -65,12 +65,15 @@ layout(W,true) ->
     Device = if W>=960 -> erm_panel_devices:width(W); true -> 0 end,
     Ram = if W>=850 -> 96; true -> 0 end,
     Net = if W>=1110 -> 136; true -> 0 end,
-    Budget = max(0,W-Brand-Count-Meter-Clock-Slot*Capacity-Device-Wifi-Ram-Net-44),
+    %% At phone widths put the two buttons below the battery reading in
+    %% the same column. This preserves both tray slots even at 320 pixels.
+    Keys = if W>=1250 -> 112; true -> 0 end,
+    Budget = max(0,W-Brand-Count-Meter-Clock-Slot*Capacity-Device-Wifi-Keys-Ram-Net-44),
     #{width=>W,phone=>true,clock_width=>Clock,capacity=>Capacity,slot_width=>Slot,
-      pins=>0,device_width=>Device,wifi_width=>Wifi,brand_width=>Brand,count_width=>Count,
+      pins=>0,device_width=>Device,wifi_width=>Wifi,keyboard_width=>Keys,brand_width=>Brand,count_width=>Count,
       tag_budget=>Budget,meter_width=>Meter,ram_width=>Ram,net_width=>Net};
 layout(W,false) ->
-    Clock = if W>=850 -> 174; true -> 72 end,
+    Clock = if W>=850 -> 174; W>=340 -> 72; true -> 56 end,
     Capacity = if W>=1650 -> 9; W>=1350 -> 7; W>=1050 -> 6; W>=760 -> 5;
                   W>=500 -> 4; W>=360 -> 2; true -> 1 end,
     Pins = if W>=1780 -> 2; W>=1450 -> 1; true -> 0 end,
@@ -79,11 +82,19 @@ layout(W,false) ->
     Net = if W>=1110 -> 136; true -> 0 end,
     Brand = if W>=660 -> 76; true -> 36 end,
     Count = if W>=660 -> 64; true -> 48 end,
-    DeviceWidth = erm_panel_devices:width(W),
     Wifi = if W>=760 -> 44; true -> 36 end,
-    Budget = max(0,W-DeviceWidth-Wifi-Clock-max(2,Capacity)*?SLOT-Pins*148-Meter-Ram-Net-Brand-Count-44),
+    Keys = if W>=600 -> 88; W>=360 -> 64; true -> 56 end,
+    Free = W-Keys-Wifi-Clock-max(2,Capacity)*?SLOT-Pins*148-Meter-Ram-Net-Brand-Count,
+    %% Preserve the workspace selector. On very narrow desktops KDE
+    %% Connect remains in the application menu, as on compact phones.
+    DeviceWidth = case erm_panel_devices:width(W) of
+        Needed when Free>=Needed+36 -> Needed;
+        _ when Free>=96 -> erm_panel_devices:width(360);
+        _ -> 0
+    end,
+    Budget = max(0,Free-DeviceWidth-44),
     #{width=>W,phone=>false,clock_width=>Clock,capacity=>Capacity,pins=>Pins,device_width=>DeviceWidth,
-      brand_width=>Brand,count_width=>Count,tag_budget=>Budget,wifi_width=>Wifi,
+      brand_width=>Brand,count_width=>Count,tag_budget=>Budget,wifi_width=>Wifi,keyboard_width=>Keys,
       meter_width=>Meter,ram_width=>Ram,net_width=>Net}.
 
 tag_width({_,N}) ->
@@ -114,18 +125,60 @@ open(#{index:=I,rect:={X,Y,W,H}}=D,#{edge:=Edge,height:=Size}=Config,Primary) ->
         true -> {"ep_battery","Battery"};
         false -> {"ep_percent","Processor"}
     end,
-    Meter = control(Root,I,activity,"",Class,maps:get(meter_width,Layout),Hint),
+    KeyWidth = maps:get(keyboard_width,Layout),
+    MeterParent = case KeyWidth of
+        0 -> widget(frame,Root,[{orient,vertical},{homogeneous,true}]);
+        _ -> Root
+    end,
+    MeterWidth = maps:get(meter_width,Layout),
+    Meter = control(MeterParent,I,activity,"",Class,MeterWidth,Hint),
     Mem = control(Root,I,activity,"","ep_ram",maps:get(ram_width,Layout),"Memory"),
     Net = control(Root,I,activity,"","ep_net",maps:get(net_width,Layout),"Network"),
     Pins = control(Root,I,clock,"","ep_away",0,"World clock"),
     Device = erm_panel_devices:button(Root,I,maps:get(device_width,Layout)),
+    {KeyParent,Buttons} = case KeyWidth of
+        0 -> {row(MeterParent,"ep_keyboard_row"),keyboard_buttons(MeterWidth,Size div 2)};
+        _ -> {Root,keyboard_buttons(KeyWidth,Size)}
+    end,
+    [Key,Auto] = [widget(button,KeyParent,Options) || Options <- Buttons],
     Wifi = widget(button,Root,wifi_button(I,maps:get(wifi_width,Layout),Size)),
     Tray = row(Root,"ep_tray"),
     Clock = control(Root,I,clock,"","ep_clock",maps:get(clock_width,Layout),"Local time and world clock"),
     B = maps:merge(Window,Layout#{viewport=>Viewport,strip_width=>0,recent=>[]}),
     update(B#{index=>I,primary=>Primary,tag_box=>Tags,title=>Title,counter=>Counter,
               meter=>Meter,memory=>Mem,net=>Net,away=>Pins,tray=>Tray,clock=>Clock,
+              keyboard_button=>Key,automatic_button=>Auto,
               device_button=>Device,wifi_button=>Wifi,icons=>[],slots=>[],page=>0},D).
+
+keyboard_buttons(W,H) ->
+    Half = W div 2,
+    Size = min(min(H-4,Half-6),if H>=60 -> 34; H>=42 -> 26; true -> 20 end),
+    [[{data,{keyboard,toggle}},{width,Half},{icon_name,<<"input-keyboard-symbolic">>},{icon_size,Size}],
+     [{data,{keyboard,automatic}},{width,W-Half},{label,<<"Auto">>}]].
+
+%% Repaint only the changed indicator. The targets stay alive across
+%% focus transitions, including a click while a poll is in flight.
+keyboard(#{keyboard_button:=Key,automatic_button:=Button}=B,#{auto:=Auto,status:=Status}) ->
+    case B of
+        #{keyboard_status:=Status} -> ok;
+        _ -> set(Key,keyboard_options(Status))
+    end,
+    case B of
+        #{keyboard_auto:=Auto} -> ok;
+        _ -> set(Button,keyboard_options(Auto))
+    end,
+    B#{keyboard_status=>Status,keyboard_auto=>Auto}.
+
+keyboard_options(Value) ->
+    {Class,Hint} = case Value of
+        idle -> {"ep_keys",<<"Show keyboard on the next ERM input">>};
+        hidden -> {"ep_keys",<<"Show keyboard">>};
+        visible -> {"ep_keys ep_on",<<"Hide keyboard">>};
+        armed -> {"ep_keys ep_armed",<<"Cancel keyboard on the next ERM input">>};
+        true -> {"ep_auto ep_on",<<"Automatic keyboard on. Click to disable">>};
+        false -> {"ep_auto",<<"Automatic keyboard off. Click to enable">>}
+    end,
+    [{classes,"ep_control "++Class},{tooltip,Hint},{accessible_label,Hint}].
 
 %% Only the icon and its description change. A long or unusual SSID must
 %% never resize the dock, shift the native tray or become a click command.
@@ -375,10 +428,19 @@ clocks(#{clock:=C,away:=A,pins:=N,clock_width:=CW}=B,#{time:=T,date:=Date},Pins)
         _ -> remeasure(B#{away_width=>Width})
     end.
 
-metrics(#{width:=W,phone:=Phone,meter:=C,memory:=M,net:=N},[Latest|_]=History) ->
+metrics(#{width:=W,phone:=Phone,meter:=C,memory:=M,net:=N}=Bar,[Latest|_]=History) ->
     #{cpu:=Cpu,memory:=Mem,rx:=Rx,battery:=Bat} = Latest,
     Power = if not Phone, is_number(Bat), W>=1250 -> ["    BAT ",pct(Bat)]; true -> [] end,
-    if Phone -> set(C,battery_options(Bat,maps:get(battery_status,Latest,undefined)));
+    if Phone ->
+           Options = battery_options(Bat,maps:get(battery_status,Latest,undefined)),
+           %% In the shared column keep the full charging status available
+           %% in the tooltip and accessible label.
+           case Bar of
+               #{keyboard_width:=0} ->
+                   Hint = proplists:get_value(accessible_label,Options),
+                   set(C,[{label,bin(["BAT ",pct(Bat)])},{tooltip,Hint},{accessible_label,Hint}]);
+               _ -> set(C,Options)
+           end;
        W>=435 ->
            Graph = if W>=1210 -> ["  ",spark(History)]; true -> [] end,
            set(C,[{label,bin(["CPU ",pct(Cpu),Graph])}]);
@@ -501,7 +563,7 @@ slot(Parent,Text,Action,Class,Title,Width) ->
 
 inside({X,Y,W,H},A,B) -> A>=X andalso A<X+W andalso B>=Y andalso B<Y+H.
 
-hit(#{rect:={X,_,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
+hit(#{rect:={X,Y,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
     case inside(Rect,A,B) of
         false -> outside;
         true when A>=X+W-C -> clock;
@@ -511,7 +573,7 @@ hit(#{rect:={X,_,W,_}=Rect,clock_width:=C}=Bar,A,B) ->
             Slot = maps:get(slot_width,Bar,?SLOT),
             case A>=Left andalso A<Left+length(Items)*Slot of
                 true -> {icon,maps:get(id,lists:nth((A-Left) div Slot+1,Items))};
-                false -> control_at(Bar,A-X,Left-X-page_width(Bar))
+                false -> control_at(Bar,A-X,B-Y,Left-X-page_width(Bar))
             end
     end.
 
@@ -524,29 +586,33 @@ page_width(_) -> 0.
 %% same boundaries as the pointer. Account for the current tray page.
 count_anchor(#{rect:={X,_,W,_},clock_width:=Clock,count_width:=Count}=Bar) ->
     Right = maps:get(icon_x,Bar,X+W-Clock)-page_width(Bar),
-    {_,_,_,StatsStart} = controls(Bar,Right),
+    {_,_,_,_,StatsStart} = controls(Bar,Right),
     StatsStart-Count div 2.
 
 controls(#{meter_width:=Meter,ram_width:=Ram,net_width:=Net}=Bar,Right) ->
     Wifi = Right-maps:get(wifi_width,Bar,0),
-    Devices = Wifi-maps:get(device_width,Bar,0),
+    Keys = Wifi-maps:get(keyboard_width,Bar,0),
+    Devices = Keys-maps:get(device_width,Bar,0),
     StatsEnd = Devices-maps:get(away_width,Bar,0),
-    {Wifi,Devices,StatsEnd,StatsEnd-Meter-Ram-Net}.
+    {Wifi,Keys,Devices,StatsEnd,StatsEnd-Meter-Ram-Net}.
 
-control_at(#{brand_width:=Brand,count_width:=Count}=Bar,X,Right) ->
-    {Wifi,Devices,StatsEnd,StatsStart} = controls(Bar,Right),
+control_at(#{brand_width:=Brand,count_width:=Count,rect:={_,_,_,H}}=Bar,X,Y,Right) ->
+    {Wifi,Keys,Devices,StatsEnd,StatsStart} = controls(Bar,Right),
     Strip = maps:get(strip_width,Bar,0),
     if
         X < Brand -> menu;
         X >= Right -> bar;  % native tray or page arrow
         X >= Wifi -> wifi;
+        X >= Keys -> keyboard;
         X >= Devices -> kdeconnect;
         X >= StatsEnd -> clock;
+        X >= StatsStart, X < StatsStart+map_get(meter_width,Bar),
+          map_get(keyboard_width,Bar)=:=0, Y >= H div 2 -> keyboard;
         X >= StatsStart -> activity;
         X >= StatsStart-Count-Strip -> windows;
         true -> bar
     end;
-control_at(_,_,_) -> bar.
+control_at(_,_,_,_) -> bar.
 
 %% Install the positional selectors once. Only grow the sheet if a larger
 %% row can be displayed. Tag names never enter CSS or class names.
@@ -609,6 +675,14 @@ base_css() ->
 .ep button.ep_battery { color: {{accent_text}}; font-size: 14px; margin: 0; }
 .ep button.ep_battery.ep_small { font: 12px 'DejaVu Sans'; }
 .ep button.ep_wifi { color: {{accent_text}}; }
+.ep button.ep_keys { background: {{card_alt}}; border-radius: 6px 0 0 6px; }
+.ep button.ep_auto { background: {{card_alt}}; color: {{muted}}; border-radius: 0 6px 6px 0;
+  font: bold 11px 'DejaVu Sans'; box-shadow: inset 1px 0 {{border}}; }
+.ep button.ep_on { background: {{accent}}; color: {{on_accent}}; }
+.ep button.ep_armed { background: {{tint}}; color: {{accent_text}}; box-shadow: inset 0 -3px {{focus}}; }
+.ep button.ep_keys:hover, .ep button.ep_auto:hover { outline: 1px solid {{focus}}; outline-offset: -1px; }
+.ep .ep_phone button.ep_auto { font-size: 13px; }
+.ep .ep_keyboard_row button { margin: 0; }
 .ep .ep_wifi_body .ep_reading, .ep .ep_wifi_body .ep_key,
 .ep .ep_wifi_body .ep_h1, .ep .ep_wifi_body .ep_meta { margin: 6px 3px; }
 .ep .ep_sheet button.ep_wifi_row { background: {{card}}; margin: 2px 0;

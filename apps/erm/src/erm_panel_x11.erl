@@ -4,10 +4,10 @@
 -behaviour(gen_server).
 
 -export([start_link/0, subscribe/0, screen/0, pointer/0, pointer/1, buttons/0, find_window/1, find_window/2,
-         dock/3, overlay/2, move_resize/2, focus/1, unfocus/1, tray/3, tray/4, detach/0]).
+         dock/3, overlay/2, move_resize/2, focus/1, unfocus/1, tray/3, tray/4, detach/0, keyboard/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -ifdef(TEST).
--export([strut/3, pointer_sample/3]).
+-export([strut/3, pointer_sample/3, keyboard_value/1]).
 -endif.
 
 -import(erm_panel_x11_wire, [send/4, ask/4]).
@@ -33,6 +33,7 @@ pointer() ->
     {X,Y,Mask}.
 pointer(OldMask) -> call({pointer,OldMask}).
 buttons() -> call(buttons).
+keyboard(Action) -> call({keyboard,Action}).
 find_window(Instance) -> call({find,iolist_to_binary(Instance)}).
 dock(Xid,Rect,Edge) when Edge =:= top; Edge =:= bottom -> call({place,Xid,Rect,Edge}).
 overlay(Xid,Rect) -> call({place,Xid,Rect,overlay}).
@@ -75,6 +76,8 @@ atoms(C, Screen) ->
              {visual, <<"_NET_SYSTEM_TRAY_VISUAL">>}, {colors, <<"_NET_SYSTEM_TRAY_COLORS">>},
              {xembed, <<"_XEMBED">>}, {info, <<"_XEMBED_INFO">>},
              {keyboard, <<"_ERM_VIRTUAL_KEYBOARD">>},
+             {kb_policy, <<"_ERM_KEYBOARD_POLICY">>}, {kb_next, <<"_ERM_KEYBOARD_NEXT">>},
+             {kb_status, <<"_ERM_KEYBOARD_STATUS">>}, {kb_request, <<"_ERM_KEYBOARD_REQUEST">>},
              {type, <<"_NET_WM_WINDOW_TYPE">>}, {dock, <<"_NET_WM_WINDOW_TYPE_DOCK">>},
              {motif, <<"_MOTIF_WM_HINTS">>}, {desktop, <<"_NET_WM_DESKTOP">>},
              {state, <<"_NET_WM_STATE">>}, {sticky, <<"_NET_WM_STATE_STICKY">>},
@@ -91,6 +94,7 @@ handle_call(subscribe,{Pid,_},S=#state{subscribers=Subs}) ->
     end;
 handle_call(screen,_,S) -> {reply,screen_size(S),S};
 handle_call(buttons,_,S) -> {reply,S#state.xi =/= undefined,S};
+handle_call({keyboard,Action},_,S) -> {reply,keyboard_action(Action,S),S};
 handle_call({pointer,OldMask},_,S=#state{c=C,root=Root,atoms=A,windows=Windows}) ->
     Packet = ask(C,query_pointer,0,<<Root:32/native>>),
     Lookup = fun
@@ -170,8 +174,14 @@ handle_info(try_tray,S=#state{owner=0}) -> {noreply,try_tray(S)};
 %% Asynchronous void requests can race with the destruction of a client.
 handle_info(_,S) -> {noreply,S}.
 
-terminate(_,S=#state{c=C}) ->
+terminate(_,S=#state{c=C,root=Root,atoms=A,instance=Instance}) ->
     try
+        case owner(C,maps:get(instance,A)) of
+            Instance ->
+                delete_prop(C,Root,maps:get(kb_next,A)),
+                delete_prop(C,Root,maps:get(kb_policy,A));
+            _ -> ok
+        end,
         release(S),
         barrier(C)
     catch _:_ -> ok
@@ -241,6 +251,95 @@ prop(C,Id,Key,Type,Values) ->
     Data = << <<N:32/native>> || N <- Values >>,
     send(C,change_property,0,<<Id:32/native,Key:32/native,Type:32/native,32,0:24,
                                (length(Values)):32/native,Data/binary>>).
+
+delete_prop(C,Id,Key) -> send(C,delete_property,0,<<Id:32/native,Key:32/native>>).
+
+%% A private GTKGS renderer may own the focused field. Exchange only
+%% visibility and policy, never text, key events or an application PID.
+keyboard_action({auto,On,Edge,H},S=#state{c=C,atoms=A,root=Root})
+  when is_boolean(On), (Edge =:= top orelse Edge =:= bottom), is_integer(H), H>=0, H=<128 ->
+    Enable = case On of true -> 1; false -> 0 end,
+    Insets = case Edge of top -> [H,0]; bottom -> [0,H] end,
+    delete_prop(C,Root,maps:get(kb_next,A)),
+    prop(C,Root,maps:get(kb_policy,A),?CARDINAL,[Enable|Insets]),
+    keyboard_action(poll,S);
+keyboard_action(Action,S=#state{c=C}) when Action =:= poll; Action =:= toggle ->
+    {Focus,_} = get_focus(C),
+    case keyboard_pending(Action,keyboard_target(Focus,S),S) of
+        {error,_}=Error -> Error;
+        {_,Status} when Action =:= poll -> Status;
+        {Id,Status} ->
+            %% Do not forward a tap to a window that just lost focus.
+            case get_focus(C) of
+                {Focus,_} -> keyboard_toggle(Id,Status,S);
+                _ -> {error,focus_changed}
+            end
+    end;
+keyboard_action(_,_) -> {error,bad_request}.
+
+keyboard_target(Id,S=#state{root=Root}) when Id =< 1; Id =:= Root -> keyboard_next(S);
+keyboard_target(Id,S=#state{c=C,root=Root}) ->
+    case keyboard_field(Id,S) of
+        none ->
+            %% A GTK focus proxy can be a child of the actual toplevel.
+            case ask(C,query_tree,0,<<Id:32/native>>) of
+                <<1,_:56,Root:32/native,Parent:32/native,_/binary>> when Parent > 1, Parent =/= Root ->
+                    case keyboard_field(Parent,S) of
+                        none -> keyboard_next(S);
+                        Field -> Field
+                    end;
+                <<1,_:56,Root:32/native,Root:32/native,_/binary>> -> keyboard_next(S);
+                _ -> {error,no_window}
+            end;
+        Field -> Field
+    end.
+
+keyboard_field(Id,#state{c=C,atoms=A}) ->
+    case keyboard_value(property(C,Id,maps:get(kb_status,A),?CARDINAL,1)) of
+        1 -> {Id,hidden};
+        2 -> {Id,visible};
+        Other -> Other
+    end.
+
+keyboard_next(#state{c=C,atoms=A,root=Root}) ->
+    case keyboard_value(property(C,Root,maps:get(kb_next,A),?CARDINAL,1)) of
+        none -> {Root,idle};
+        1 -> {Root,armed};
+        _ -> {error,bad_keyboard_next}
+    end.
+
+keyboard_value(<<1,0,_:16,0:128,_:96>>) -> none;
+keyboard_value(<<1,32,_:16,1:32/native,?CARDINAL:32/native,0:32,1:32/native,_:96,N:32/native>>)
+  when N =:= 1; N =:= 2 -> N;
+keyboard_value({error,_}) -> {error,no_window};
+keyboard_value(_) -> {error,bad_keyboard_status}.
+
+%% A second tap can arrive before GTKGS consumes the first request.
+%% Reverse that intent. A normal poll always reports the actual field.
+keyboard_pending(toggle,{Id,Status}=Target,#state{c=C,atoms=A})
+  when Status =:= hidden; Status =:= visible ->
+    case keyboard_value(property(C,Id,maps:get(kb_request,A),?CARDINAL,1)) of
+        none -> Target;
+        1 -> {Id,visible};
+        2 -> {Id,hidden};
+        Error -> Error
+    end;
+keyboard_pending(_,Target,_) -> Target.
+
+keyboard_toggle(Id,Status,#state{c=#{socket:=Socket}=C,root=Root,atoms=A}) ->
+    Next = maps:get(kb_next,A),
+    {Seq,Result} = case Status of
+        idle -> {prop(C,Root,Next,?CARDINAL,[1]),armed};
+        armed -> {delete_prop(C,Root,Next),idle};
+        _ ->
+            delete_prop(C,Root,Next),
+            {Command,Pending} = case Status of hidden -> {1,visible}; visible -> {2,hidden} end,
+            {prop(C,Id,maps:get(kb_request,A),?CARDINAL,[Command]),Pending}
+    end,
+    %% ChangeProperty has no success reply. Collect a raced BadWindow
+    %% before claiming success. The next poll reads the renderer's status.
+    barrier(C),
+    receive {x11_error,Socket,Seq,_} -> {error,no_window} after 0 -> Result end.
 
 configure(C,Id,{X,Y,W,H}) ->
     send(C,configure_window,0,<<Id:32/native,15:16/native,0:16,X:32/native,Y:32/native,W:32/native,H:32/native>>).

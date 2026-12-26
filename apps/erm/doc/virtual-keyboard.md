@@ -28,36 +28,45 @@ Set this in the greeter's launch environment. The button works in all modes.
 
 ## Signed-in applications
 
-On Linux, focusing an editable GTKGS entry or text editor opens the keyboard
-when a physical typing keyboard is missing. This works on desktop, tablet
-and phone layouts. Disconnecting a keyboard while editing triggers the same
-check within a few seconds. A touchscreen or pen tap can open the keyboard
-even with a physical keyboard attached. Read-only and disabled fields are
-ignored.
+The ERM panel has two controls beside Wi-Fi. On narrow phone layouts they
+sit below the battery reading.
 
-The application and window pickers start with search focused. In ERM Home,
-tap search to begin. Click the panel clock to pin the world clock and focus
-its filter. Keyboard taps keep that popup open.
+- **Keyboard icon** shows or hides the keyboard for the focused ERM field
+  without taking focus. If no editable field is selected, click once to
+  show it on the next input or again to cancel. This works with Auto off.
+- **Auto** is highlighted when enabled. It starts on, even with a physical
+  keyboard attached. Switch it off to use only manual controls. The change
+  applies to the current field and to other running ERM renderers on this
+  X11 display. The panel saves your choice under
+  `$XDG_CONFIG_HOME/erm/keyboard-auto` (normally `~/.config/erm/keyboard-auto`).
 
-On X11 the keyboard spans the active window's monitor, even for a narrow
-popup. It normally docks at the bottom. For windows near the bottom it can
-use the top to leave more content visible. The active window reserves the
-overlap, scrolls to the current field or caret and restores the space when
-the keyboard closes. The keyboard follows the window between monitors.
+With Auto on, focusing an editable GTKGS entry or text editor opens the
+keyboard. Hiding it keeps the current field focused. Tap that field again
+or select another field to reopen it. Read-only and disabled fields are
+ignored. The application launcher and window selector start with search
+focused. In ERM Home, tap search. Click the panel clock to pin the world
+clock and focus its filter. Keyboard taps keep the popup open.
+
+The keyboard spans the active window's monitor on X11, even for small
+popups. It usually docks at the bottom and can move to the top to leave
+more of the window visible. It leaves room for the panel. The window
+reserves the overlap, scrolls to the field or caret and restores the space
+when the keyboard closes. The keyboard follows the window between monitors.
 On short screens it drops the completion row to leave room for the keys.
-Other GTK backends use the embedded keyboard.
 
-Set `ERM_VIRTUAL_KEYBOARD=1` before starting ERM to always show the keyboard on
-focus, including with a physical keyboard. Set it to `0` to disable the GTKGS
-keyboard. Leave it unset for automatic detection. The
-[PinePhone session](../packaging/desktop/pinephone/README.md) enables it
-explicitly. The ERM application setting `{virtual_keyboard, true}` or
-`{virtual_keyboard, false}` overrides the inherited environment, and an
-explicit per-port value takes precedence over both.
+The X11 panel takes precedence over hardware detection and inherited
+`ERM_VIRTUAL_KEYBOARD` settings. It controls signed-in ERM apps only.
+Standalone renderers retain hardware detection and the previous overrides
+(`1` for always on, `0` for off, unset for detection). Other GTK backends
+use the embedded keyboard. The private sign-in prompt has its own controls.
+
+When upgrading, rebuild both the native GTKGS renderer and the Erlang code.
+For an installed desktop, rebuild and install the ERM user release. Sign out
+and back in to update the panel, picker and running apps together.
 
 Tap **123** for a number pad, **#+=** for punctuation and cursor arrows,
 **ABC** to return, and **Shift** for one uppercase letter. Tap **⌄** to hide the keyboard.
-Tap the field again to reopen it. Return activates an entry or
+Return activates an entry or
 inserts a line break. Chat composers with `submit_on_enter` have separate
 **Send** and line-break keys.
 
@@ -83,7 +92,7 @@ Use `password` or `pin` at creation on a single-line entry. Switching the
 keyboard layout later leaves the entry masked. Numeric mode is a layout
 hint. Validate input in the application. Use `erm_virtual_keyboard:enabled/0`
 to check whether the renderer supports the keyboard. Visibility depends on
-focus and the input device. A field's existing sensitivity,
+focus and the activation setting. A field's existing sensitivity,
 editability, selection and hardware keyboard handling still apply.
 
 ## Checks
@@ -100,5 +109,5 @@ an account.
 After building the desktop, run the picker smoke test with
 `ERM_MENU_TEST_X11=1 python3 apps/erm/test/herbst_isolated/test_menu_x11.py`.
 It opens both pickers and clicks virtual keys to filter and select a window.
-Set `ERM_VIRTUAL_KEYBOARD=1` in the existing private GTK panel test session
-to also check the world clock's keyboard width and X11 focus.
+The private GTK panel test also checks the world clock keyboard width,
+manual show and hide, and retained X11 focus.

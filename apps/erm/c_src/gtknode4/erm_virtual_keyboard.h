@@ -34,14 +34,20 @@ typedef struct {
 #ifdef ERM_VK_DOCK
   GtkWidget *scroll, *dock;
   GdkRectangle placement;
-  guint track;
-  gboolean detached;
+  GtkWidget *editing; /* weak, cleared when the field is destroyed */
+  guint track, settle;
+  int policy, published, edge_top, edge_bottom;
+  gboolean detached, wanted;
 #endif
 } ErmKeyboard;
 
 static gboolean erm_vk_enabled(void) {
   const char *flag = g_getenv("ERM_VIRTUAL_KEYBOARD");
 #ifdef ERM_VK_GTKGS
+#ifdef ERM_VK_DOCK
+  /* A running panel may enable the keyboard after this window was built. */
+  if (gtk_is_initialized() && GDK_IS_X11_DISPLAY(gdk_display_get_default())) return TRUE;
+#endif
   /* Capability is available on every profile. Decide whether to open
    * at focus time, so a docked device can lose its physical keyboard. */
   return !flag || (strcmp(flag, "0") && g_ascii_strcasecmp(flag, "false"));
@@ -152,11 +158,11 @@ static const char *const erm_vk_dictionary[] = {
 /* GtkViewport scrolls on focus, but the new keyboard allocation can shrink
  * the viewport a frame later. Recheck that allocation, from the innermost
  * scroller outwards. Follow the caret rather than a tall editor's edges. */
-static gboolean erm_vk_reveal(GtkWidget *panel, GdkFrameClock *clock, gpointer data) {
+static gboolean erm_vk_reveal(GtkWidget *source, GdkFrameClock *clock, gpointer data) {
   ErmKeyboard *kb = data;
-  (void)clock;
+  (void)source; (void)clock;
   GtkWidget *field = erm_vk_field(kb->shell);
-  if (field && gtk_widget_get_visible(panel)) {
+  if (field && gtk_widget_get_visible(kb->panel)) {
     float y = 0, height = gtk_widget_get_height(field);
     if (GTK_IS_TEXT_VIEW(field)) {
       GtkTextView *view = GTK_TEXT_VIEW(field);
@@ -174,6 +180,7 @@ static gboolean erm_vk_reveal(GtkWidget *panel, GdkFrameClock *clock, gpointer d
       if (!GTK_IS_SCROLLED_WINDOW(p) || !gtk_widget_compute_bounds(field, p, &bounds))
         continue;
       GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p));
+      if (!GTK_IS_TEXT_VIEW(field)) height = bounds.size.height;
       double top = gtk_adjustment_get_value(adj) + bounds.origin.y + y;
       gtk_adjustment_clamp_page(adj, top - 4, top + height + 4);
     }
@@ -184,9 +191,11 @@ static gboolean erm_vk_reveal(GtkWidget *panel, GdkFrameClock *clock, gpointer d
 }
 
 static void erm_vk_queue_reveal(ErmKeyboard *kb) {
-  kb->frames = 3;
+  /* The detached keyboard has its own frame clock. Wait for the
+   * content window to reallocate before clamping its scroll position. */
+  kb->frames = 4;
   if (!kb->reveal_tick)
-    kb->reveal_tick = gtk_widget_add_tick_callback(kb->panel, erm_vk_reveal, kb, NULL);
+    kb->reveal_tick = gtk_widget_add_tick_callback(kb->shell, erm_vk_reveal, kb, NULL);
 }
 
 static void erm_vk_suggest(ErmKeyboard *kb, GtkWidget *w) {
@@ -235,13 +244,16 @@ static void erm_vk_layout(ErmKeyboard *, GtkWidget *, ErmVkMode);
 static void erm_vk_show(ErmKeyboard *, GtkWidget *);
 #ifdef ERM_VK_DOCK
 #include "erm_keyboard_dock.h"
+#include "erm_keyboard_control.h"
 #endif
 
 static void erm_vk_press(GtkButton *key, gpointer data) {
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(data), "erm-keyboard");
   GtkWidget *w = erm_vk_field(kb->shell);
   if (!w || !gtk_widget_get_visible(kb->panel)) return;
-#ifdef ERM_VK_GTKGS
+#ifdef ERM_VK_DOCK
+  if (!erm_vk_active(kb)) return;
+#elif defined(ERM_VK_GTKGS)
   if (!gtk_window_is_active(GTK_WINDOW(gtk_widget_get_root(kb->shell)))) return;
 #endif
   ErmVkAction action = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(key), "action"));
@@ -252,6 +264,9 @@ static void erm_vk_press(GtkButton *key, gpointer data) {
     case VK_SYM: erm_vk_layout(kb, w, VK_SYMBOLS); return;
     case VK_123: erm_vk_layout(kb, w, VK_NUMERIC); return;
     case VK_HIDE:
+#ifdef ERM_VK_DOCK
+      if (kb->detached) { erm_vk_control(kb, KB_HIDE); return; }
+#endif
       erm_vk_show(kb, NULL);
       return;
     case VK_SHIFT:
@@ -401,7 +416,6 @@ static void erm_vk_show(ErmKeyboard *kb, GtkWidget *w) {
       erm_vk_show(kb, NULL);
       return;
     }
-    if (!kb->track) kb->track = g_timeout_add(200, erm_vk_track_dock, kb);
   }
 #endif
 }
@@ -413,7 +427,11 @@ static void erm_vk_follow_focus(ErmKeyboard *kb);
 static gboolean erm_vk_check_hardware(gpointer data) {
   ErmKeyboard *kb = data;
   kb->hardware_watch = 0;
-  erm_vk_follow_focus(kb);
+#ifdef ERM_VK_DOCK
+  if (kb->detached) erm_vk_control(kb, KB_REFRESH);
+  else
+#endif
+    erm_vk_follow_focus(kb);
   return G_SOURCE_REMOVE;
 }
 #endif
@@ -421,14 +439,19 @@ static gboolean erm_vk_check_hardware(gpointer data) {
 static gboolean erm_vk_app_allowed(ErmKeyboard *kb, GtkWidget *field) {
   g_clear_handle_id(&kb->hardware_watch, g_source_remove);
   GtkRoot *root = gtk_widget_get_root(kb->shell);
-  if (!field || !GTK_IS_WINDOW(root) || !gtk_window_is_active(GTK_WINDOW(root)))
-    return FALSE;
+  if (!field || !GTK_IS_WINDOW(root)) return FALSE;
+#ifdef ERM_VK_DOCK
+  if (!erm_vk_active(kb)) return FALSE;
+#else
+  if (!gtk_window_is_active(GTK_WINDOW(root))) return FALSE;
+#endif
+  const char *flag = g_getenv("ERM_VIRTUAL_KEYBOARD");
+  if (flag && (!strcmp(flag, "0") || !g_ascii_strcasecmp(flag, "false"))) return FALSE;
   /* A touch tap is an explicit request, even on a convertible whose
    * folded keyboard is still reported as attached by Linux. */
   if (g_object_steal_data(G_OBJECT(field), "erm-keyboard-touch") ||
       gtk_widget_get_visible(kb->panel)) return TRUE;
 #ifdef __linux__
-  const char *flag = g_getenv("ERM_VIRTUAL_KEYBOARD");
   if ((!flag || !*flag) && (!g_strcmp0(g_getenv("ERM_LAYOUT_PROFILE"), "pinephone") ||
                             !g_strcmp0(g_getenv("PLATFORM"), "pinephone"))) return TRUE;
   if (erm_dm_keyboard_policy(flag, "/sys/class/input") == DM_KB_ATTACHED) {
@@ -442,6 +465,13 @@ static gboolean erm_vk_app_allowed(ErmKeyboard *kb, GtkWidget *field) {
 static void erm_vk_unmap(GtkWidget *shell, gpointer unused) {
   (void)unused;
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(shell), "erm-keyboard");
+#ifdef ERM_VK_DOCK
+  if (kb->detached) {
+    g_clear_handle_id(&kb->settle, g_source_remove);
+    erm_vk_end_session(kb);
+    return;
+  }
+#endif
   g_clear_handle_id(&kb->hardware_watch, g_source_remove);
   erm_vk_show(kb, NULL);
 }
@@ -450,6 +480,9 @@ static void erm_vk_unmap(GtkWidget *shell, gpointer unused) {
 /* A private prompt may defer opening until requested. Always dismiss on
  * focus loss, and leave explicit requests independent of this policy. */
 static void erm_vk_follow_focus(ErmKeyboard *kb) {
+#ifdef ERM_VK_DOCK
+  if (kb->detached) { erm_vk_control(kb, KB_REFRESH); return; }
+#endif
   GtkWidget *field = erm_vk_field(kb->shell);
 #ifdef ERM_VK_GTKGS
   if (!erm_vk_app_allowed(kb, field)) field = NULL;
@@ -462,6 +495,13 @@ static void erm_vk_follow_focus(ErmKeyboard *kb) {
 static void erm_vk_focus(GObject *window, GParamSpec *spec, gpointer shell) {
   (void)window; (void)spec;
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(shell), "erm-keyboard");
+#ifdef ERM_VK_DOCK
+  if (kb->detached) {
+    erm_vk_control(kb, KB_FOCUS);
+    erm_vk_defer(shell, NULL);
+    return;
+  }
+#endif
   erm_vk_follow_focus(kb);
 }
 
@@ -497,6 +537,13 @@ static void erm_vk_tapped(GtkGestureClick *click, int n, double x, double y,
                gdk_device_get_source(dev) == GDK_SOURCE_PEN)))
     g_object_set_data(G_OBJECT(widget), "erm-keyboard-touch", GINT_TO_POINTER(1));
 #endif
+#ifdef ERM_VK_DOCK
+  if (kb->detached) {
+    if (erm_vk_field(kb->shell) == widget) erm_vk_control(kb, KB_TAP);
+    erm_vk_defer(widget, NULL);
+    return;
+  }
+#endif
   erm_vk_reset(widget);
 }
 
@@ -507,6 +554,13 @@ static void erm_vk_watch(GtkWidget *w) {
     ErmKeyboard *kb = erm_vk_for(w);
     if (!kb || !kb->private_prompt) return;
   }
+#ifdef ERM_VK_DOCK
+  GtkEventController *focus = gtk_event_controller_focus_new();
+  g_signal_connect(focus, "enter", G_CALLBACK(erm_vk_focus_change), w);
+  g_signal_connect(focus, "leave", G_CALLBACK(erm_vk_focus_change), w);
+  gtk_widget_add_controller(w, focus);
+  g_signal_connect(w, "map", G_CALLBACK(erm_vk_defer), NULL);
+#endif
   GtkGesture *tap = gtk_gesture_click_new();
   gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(tap), GTK_PHASE_CAPTURE);
   g_signal_connect(tap, "pressed", G_CALLBACK(erm_vk_tapped), w);
@@ -603,8 +657,9 @@ static void erm_vk_free(gpointer data) {
 #endif
 #ifdef ERM_VK_DOCK
   g_clear_handle_id(&kb->track, g_source_remove);
+  g_clear_handle_id(&kb->settle, g_source_remove);
+  erm_vk_editing(kb, NULL);
   if (kb->detached) {
-    if (kb->reveal_tick) gtk_widget_remove_tick_callback(kb->panel, kb->reveal_tick);
     if (kb->dock) gtk_window_destroy(GTK_WINDOW(kb->dock));
     g_object_unref(kb->panel);
   }
@@ -673,7 +728,8 @@ static GtkWidget *erm_vk_wrap(GtkWindow *window, GtkWidget *body, gboolean priva
   g_signal_connect_object(window, "notify::is-active", G_CALLBACK(erm_vk_focus), kb->shell, 0);
 #endif
 #ifdef ERM_VK_DOCK
-  if (!kb->detached)
+  if (kb->detached) g_signal_connect(kb->shell, "map", G_CALLBACK(erm_vk_defer), NULL);
+  else
 #endif
     g_signal_connect(kb->shell, "realize", G_CALLBACK(erm_vk_realized), kb->panel);
   g_signal_connect_object(window, "notify::focus-widget", G_CALLBACK(erm_vk_focus), kb->shell, 0);
