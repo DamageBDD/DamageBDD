@@ -51,6 +51,8 @@ automation_test_() ->
         {"bulk baseline retry is selective, durable and merge-first",fun baseline_retry/1},
         {"service startup reconciles stale failures automatically",fun baseline_service/1},
         {"blocked sweep checks all items once and restores queued approvals",fun blocked_sweep/1},
+        {"blocked sweep revisits legacy holds and current conflicts on a new main",fun blocked_backlog/1},
+        {"blocked sweep retries failed approved previews only after main advances",fun blocked_approved_retry/1},
         {"blocked sweep holds real overlaps until main changes",fun blocked_changes/1},
         {"blocked sweep respects chat, manual work and batch locks",fun blocked_locks/1},
         {"baseline retry detects conflicts before running any tests",fun baseline_conflict/1},
@@ -1224,6 +1226,111 @@ blocked_sweep(Repo) ->
     ?assertEqual(id(B),id(Ready)),
     ?assertEqual(maps:get(<<"candidate">>,B),oid(maps:get(<<"path">>,B),<<"HEAD">>)),
     untouched(A),{advanced,Main}.
+
+%% A previous worker could leave the only conflict diagnostic in merge_check.
+%% Persist the v1 key against the real candidate and the empty learning outbox.
+legacy_hold(Repo,A,Main) ->
+    Identity=maps:with([<<"id">>,<<"token">>,<<"codex_token">>,<<"base">>,
+                        <<"candidate">>,<<"patch">>,<<"scope">>],item(Repo,A)),
+    Empty=erm_work_os:digest(term_to_binary([],[deterministic])),
+    Key=erm_work_os:digest(term_to_binary({recheck_v1,Main,Empty,Identity},[deterministic])),
+    mark_blocked(Repo,A,#{<<"auto_error">>=>null,<<"profile">>=>null,
+        <<"merge_check">>=>#{<<"main">>=>Main,<<"key">>=>Key,<<"status">>=><<"blocked">>,
+                             <<"pending">>=>[?EXAMPLE]}}),
+    Key.
+
+approved_item(Repo,Title) ->
+    A=enqueue(Repo,Title),
+    #{<<"state">>:=<<"verified">>}=targets(Repo,A,<<"eunit">>,fun(_,_,_,_)->true end),
+    run(Repo,["accept",id(A)]),
+    run(Repo,["queue",id(A)]),
+    A.
+
+blocked_backlog(Repo) ->
+    strategy(Repo,"merge_first"),
+    B=approved_item(Repo,<<"approved legacy">>),
+    A=enqueue(Repo,<<"review legacy">>),
+    C=enqueue(Repo,<<"current conflict">>),
+    Held=advance_main(Repo,?EXAMPLE,<<"competing edit\n">>),
+    lists:foreach(fun(I) ->
+        ?assertMatch(#{<<"state">>:=<<"review">>,<<"auto_error">>:=<<"Cannot merge ",_/binary>>},
+            targets(Repo,I,<<"eunit">>,fun(_,_,_,_)->error(unresolved_preview) end))
+    end,[A,C]),
+    Old=[{I,legacy_hold(Repo,I,Held)} || I <- [A,B]],
+    Items=[A,B,C],
+    {ok,#{<<"blocked">>:=Blocked}}=erm_work:batch_plan(Repo),
+    ?assertEqual(lists:sort([id(I)||I<-Items]),lists:sort([id(I)||I<-Blocked])),
+    Current=history(Repo,C),
+    %% Let the service visit each legacy item. The current stamp is still valid.
+    lists:foreach(fun(_) -> sweep(Repo) end,Old),
+    lists:foreach(fun({I,Key}) ->
+        #{<<"merge_check">>:=#{<<"status">>:=<<"blocked">>,<<"main">>:=Held,<<"key">>:=New}}=item(Repo,I),
+        ?assertNotEqual(Key,New)
+    end,Old),
+    ?assertEqual(Current,history(Repo,C)),
+    History=fun()->erm_work_store:with(Repo,true,fun(#{events:=E})->E end) end,
+    Before=History(),
+    false=sweep(Repo),
+    ?assertEqual(Before,History()),
+    Main=advance_main(Repo,?EXAMPLE,<<"before\n">>),
+    lists:foreach(fun(_) -> sweep(Repo) end,Items),
+    lists:foreach(fun({I,Origin}) ->
+        #{<<"state">>:=<<"verification_queued">>,<<"recheck_from">>:=Origin,
+          <<"retry_main">>:=Main,<<"verification_strategy">>:=<<"merge_first">>,
+          <<"merge_check">>:=#{<<"status">>:=<<"clean">>,<<"main">>:=Main}}=item(Repo,I)
+    end,[{A,<<"review">>},{B,<<"queued">>},{C,<<"review">>}]),
+    Queued=History(),
+    false=sweep(Repo),
+    ?assertEqual(Queued,History()),
+    untouched(A),untouched(C),
+    ?assertEqual(maps:get(<<"candidate">>,B),oid(maps:get(<<"path">>,B),<<"HEAD">>)),
+    {advanced,Main}.
+
+blocked_approved_retry(Repo) ->
+    A=approved_item(Repo,<<"approved preview">>),
+    #{<<"candidate">>:=Candidate,<<"path">>:=Path}=A,
+    %% Older merge attempts recorded a journal event without updating the item.
+    Held=advance_main(Repo,?EXAMPLE,<<"upstream overlap\n">>),
+    erm_work_store:with(Repo,true,fun(S) ->
+        Details=#{<<"main">>=>Held,<<"candidate">>=>Candidate,
+                  <<"reason">>=><<"Cannot merge concurrent non-Erlang changes to apps/erm/example">>},
+        erm_work_store:save(erm_work_store:event(S,id(A),<<"merge_blocked">>,Details))
+    end),
+    ?assertMatch({ok,#{<<"items">>:=[],<<"blocked">>:=[#{<<"candidate">>:=Candidate}]}},
+                 erm_work:batch_plan(Repo)),
+    false=sweep(Repo),
+    ?assertMatch(#{<<"state">>:=<<"queued">>,<<"merge_check">>:=#{<<"status">>:=<<"blocked">>,
+                                                               <<"main">>:=Held}},item(Repo,A)),
+    Main=advance_main(Repo,?EXAMPLE,<<"before\n">>),
+    Verify=fun(Head,Outcome) -> fun(R,Preview,<<"eunit">>,Log) ->
+        ?assertEqual(Head,oid(R,<<Preview/binary,"^1">>)),
+        ?assertEqual(Candidate,oid(R,<<Preview/binary,"^2">>)),
+        ok=file:write_file(Log,Preview,[exclusive]),Outcome
+    end end,
+    false=sweep(Repo),
+    #{<<"state">>:=<<"queued">>,<<"profile">>:=null,<<"auto_error">>:=<<"Merged preview failed">>,
+      <<"preview">>:=Failed}=targets(Repo,A,<<"check">>,Verify(Main,false)),
+    ?assert(is_binary(Failed)),
+    ?assertMatch({ok,#{<<"items">>:=[]}},erm_work:batch_plan(Repo)),
+    ?assertEqual(Candidate,oid(Path,<<"HEAD">>)),
+    Before=history(Repo,A),
+    false=sweep(Repo),
+    ?assertEqual(Before,history(Repo,A)),
+    Fixed=advance_main(Repo,<<"apps/damage/example">>,<<"upstream fixed\n">>),
+    false=sweep(Repo),
+    ?assertMatch(#{<<"state">>:=<<"verification_queued">>,<<"recheck_from">>:=<<"queued">>,
+                   <<"retry_main">>:=Fixed,<<"candidate">>:=Candidate},item(Repo,A)),
+    #{<<"state">>:=<<"queued">>,<<"profile">>:=<<"eunit">>,<<"auto_error">>:=null,
+      <<"preview">>:=Passed}=targets(Repo,A,<<"check">>,Verify(Fixed,true)),
+    ?assertNotEqual(Failed,Passed),
+    {ok,#{<<"items">>:=[Ready],<<"blocked">>:=[]}}=erm_work:batch_plan(Repo),
+    ?assertEqual(id(A),id(Ready)),
+    ?assertEqual(Candidate,oid(Path,<<"HEAD">>)),
+    ?assertEqual(<<>>,git(Path,["status","--porcelain"])),
+    Done=history(Repo,A),
+    false=sweep(Repo),
+    ?assertEqual(Done,history(Repo,A)),
+    {advanced,Fixed}.
 
 blocked_changes(Repo) ->
     A=enqueue(Repo,<<"overlapcheck">>), abort(Repo,A),

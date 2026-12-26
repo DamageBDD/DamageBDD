@@ -1,7 +1,7 @@
-%% An explicit, local review of one immutable merge. Never rebase the work
+%% A local proposal for one immutable merge. Never rebase the work
 %% branch, migrate the Codex journal or install a repository merge driver.
 -module(erm_work_resolution).
--export([plan/2, preview/4, submit/5, with_preview/3, discard/2]).
+-export([identity/1, plan/2, preview/4, submit/5, with_preview/3, discard/2]).
 -import(erm_work_os,[require/2,digest/1]).
 -import(erm_work_git,[git/2,oid/2]).
 
@@ -38,7 +38,7 @@ plan(S=#{repo:=Repo,main:=Main},I) ->
         Learned = maps:from_list([{P,H} || #{<<"path">>:=P,<<"learned_from">>:=H} <- Rows,
                                       is_map_key(P,Automatic)]),
         #{<<"pin">>=>pin(I,Chat,Git,Automatic),<<"automatic">>=>Automatic,<<"learned">>=>Learned,
-          <<"conflicts">>=>previous(Repo,I,Git,Pending)}
+          <<"premerge">>=>erm_work_git:premerge(Rows),<<"conflicts">>=>previous(Repo,I,Git,Pending)}
     end).
 
 %% Keep a saved human draft editable, including after a failed EUnit run.
@@ -68,10 +68,14 @@ preview(Repo,Main,#{<<"id">>:=Id,<<"base">>:=Base,<<"candidate">>:=Candidate,<<"
     case Profile =:= <<"eunit">> andalso is_binary(maps:get(<<"token">>,I,null))
          andalso maps:get(<<"resolution">>,I,null) =:= null of
         true ->
-            {Target,Git,Edits} = erm_work_git:verification_preview(Repo,Base,Main,Candidate,Scope,Message),
-            case map_size(Edits) of
-                0 -> {Target,null};
-                _ -> {Target,(receipt(Repo,I,Main,Target,Git,Edits))#{<<"automatic">>=>true}}
+            {Target,Git,Edits,Proof} = erm_work_git:preview_evidence(Repo,Base,Main,Candidate,Scope,Message),
+            %% Pin a rechecked item even if main has since removed the
+            %% overlap. Approval must refer to the exact combined tree.
+            case map_size(Edits) > 0 orelse maps:get(<<"recheck_from">>,I,null) =/= null of
+                false -> {Target,null};
+                true ->
+                    R = receipt(Repo,I,Main,Target,Git,Edits),
+                    {Target,R#{<<"automatic">>=>true,<<"premerge">>=>Proof}}
             end;
         false -> {erm_work_git:merge_candidate(Repo,Main,Candidate,Scope,Message),null}
     end.
@@ -142,7 +146,7 @@ with_preview(S=#{repo:=Repo,main:=Main},I=#{<<"resolution">>:=R},Fun) when is_ma
                 andalso git(Repo,["rev-list","--parents","-1",Commit]) =:=
                     <<Commit/binary," ",Main/binary," ",Candidate/binary>>
                 andalso git(Repo,["rev-parse",<<Commit/binary,"^{tree}">>]) =:= maps:get(<<"tree">>,R),
-                "Resolution missing, stale or unverified. Reopen Resolve conflicts or discard the resolution."),
+                "Resolution missing, stale or unverified. Discard the saved preview and rerun checks."),
         Allowed = erm_work_git:validate_delta(Repo,Base,Candidate,Scope),
         Changes = erm_work_git:validate_delta(Repo,Main,Commit,Scope),
         require(Changes -- Allowed =:= [],"Resolution edits files outside the proposal."),

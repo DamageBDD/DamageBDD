@@ -3,7 +3,7 @@
 -module(erm_work_info).
 -include_lib("kernel/include/file.hrl").
 -export([snapshot/0, display/2, hints/2, suggest/3, rank/3, summary/2, enrich/2, enrich_all/2]).
--export([diagnostic_excerpt/1]).
+-export([diagnostic_excerpt/1, selection/2]).
 -export([clean_log/1, report/2, ensure_failure_log/2, failure_summary/1, conflict_context/2]).
 
 display(Text, Limit) ->
@@ -149,18 +149,26 @@ read_response(S, Deadline, Acc) ->
     end.
 
 enrich(Store, Item) ->
-    [Result] = enrich_all(Store, [Item]),
-    Result.
+    {Row, _} = selection(Store, Item),
+    Row.
 
 enrich_all(_, []) -> [];
-enrich_all(#{repo := Repo} = Store, Items) ->
+enrich_all(Store, Items) ->
+    Context = with_trees(Store),
+    [element(1, guidance(Context, I)) || I <- Items].
+
+%% The pinned conflict API also serves non-UI callers. Compute its
+%% permission from the ledger alongside the public Workbench row.
+selection(Store, Item) ->
+    guidance(with_trees(Store), Item).
+
+with_trees(#{repo := Repo} = Store) ->
     Trees = erm_work_git:worktrees(Repo),
     Main = case [Path || {Path, <<"main">>} <- maps:to_list(Trees), filelib:is_dir(Path)] of
         [P] -> P;
         _ -> undefined
     end,
-    Context = Store#{trees => Trees, main_path => Main},
-    [guidance(Context, I) || I <- Items].
+    Store#{trees => Trees, main_path => Main}.
 
 guidance(#{repo := Repo, main := Main} = Store, #{<<"state">> := State} = Item) ->
     erm_work_os:checkpoint(),
@@ -187,19 +195,22 @@ guidance(#{repo := Repo, main := Main} = Store, #{<<"state">> := State} = Item) 
     Log = is_binary(Detail) andalso filename:extension(Detail) =:= <<".log">>,
     Aborted = maps:get(<<"auto_error">>, Item, null) =:= <<"Verification aborted">>,
     Failure = Log orelse is_binary(maps:get(<<"auto_error">>, Item, null)),
-    Report = Failure andalso not Aborted andalso Merge =:= unmerged andalso lists:member(Action,[history,merge_blocked])
+    Report = Failure andalso not Aborted andalso Merge =:= unmerged andalso Action =:= history
+             andalso not erm_work_recheck:blocked(Item)
              andalso lists:member(State, [<<"review">>, <<"queued">>])
              andalso is_binary(maps:get(<<"token">>, Item, null))
              andalso is_binary(maps:get(<<"candidate">>, Item, null)),
-    Actions = actions(Merge, Action, Item, Main) ++ [log || Log] ++ [report || Report] ++
+    {BaseActions, CanPlan} = actions(Merge, Action, Item, Main),
+    Actions = BaseActions ++ [log || Log] ++ [report || Report] ++
               [abort || State =:= <<"verification_queued">> orelse State =:= <<"auto_verifying">>] ++
               [scope || Merge =:= unmerged, Action =/= doctor, Action =/= status,
                         Action =/= recover, expandable(Store,Item)],
-    Item#{<<"hint">> => Text, <<"detail">> => Detail, <<"command">> => Cmd,
+    Row = Item#{<<"hint">> => Text, <<"detail">> => Detail, <<"command">> => Cmd,
           <<"repository">> => Repo, <<"main_head">> => Main,
           <<"merge_status">> => atom_to_binary(Merge), <<"merged_commit">> => Commit,
           <<"status_label">> => status_label(Merge, Action, Item),
-          <<"actions">> => [atom_to_binary(A) || A <- Actions]}.
+          <<"actions">> => [atom_to_binary(A) || A <- Actions]},
+    {Row, CanPlan}.
 
 expandable(Store,#{<<"state">>:=State,<<"scope">>:=Scope,<<"token">>:=Token}=Item)
   when is_binary(Scope), Scope =/= <<>>, is_binary(Token), Token =/= <<>> ->
@@ -243,6 +254,9 @@ status_label(_, V, #{<<"state">> := <<"queued">>}) when V =:= doctor; V =:= stat
 status_label(_, V, _) when V =:= doctor; V =:= status -> <<"Checkout needs attention">>;
 status_label(_, _, #{<<"state">> := S, <<"auto_error">> := <<"Verification aborted">>})
   when S =:= <<"review">>; S =:= <<"queued">> -> <<"Verification aborted">>;
+status_label(unmerged, history, #{<<"merge_check">>:=#{<<"status">>:=<<"blocked">>},
+                                   <<"auto_error">>:=null,<<"preview">>:=null,<<"state">>:=State})
+  when State =:= <<"review">>; State =:= <<"queued">> -> <<"Merge blocked">>;
 status_label(unmerged, history, #{<<"state">> := State,
                                   <<"auto_error">> := <<"Cannot merge ",_/binary>>})
   when State =:= <<"review">>; State =:= <<"queued">> ->
@@ -303,17 +317,24 @@ actions(Merge, Verb, #{<<"state">> := State} = Item, Main) ->
         andalso maps:get(<<"profile">>,Item,null) =:= <<"eunit">>
         andalso maps:get(<<"auto_error">>,Item,null) =:= null
         andalso (Saved =:= null orelse (is_map(Saved) andalso maps:get(<<"automatic">>,Saved,false))),
-    Resolve = [conflicts || CanReview, not CleanPassed, maps:get(<<"base">>,Item,null) =/= Main] ++
+    CanPlan = CanReview andalso not CleanPassed andalso maps:get(<<"base">>,Item,null) =/= Main,
+    %% Only saved human drafts need an editor. New conflicts stay with the worker.
+    Legacy = is_map(Saved) andalso maps:get(<<"automatic">>,Saved,false) =:= false,
+    Resolve = [conflicts || CanPlan, Legacy] ++
               [discard_resolution || CanReview, is_map(Saved)],
+    Safe = case erm_work_recheck:blocked(Item) orelse Verb =:= merge_blocked of
+        true -> Writes -- [accept,merge,verify,retry,repair];
+        false -> Writes
+    end,
     Allowed = case Saved of
-        #{<<"verified">>:=true,<<"main">>:=Main,<<"commit">>:=Preview} -> Writes -- [retry];
-        R when is_map(R) -> Writes -- [accept,merge,verify,retry];
-        _ -> Writes
+        #{<<"verified">>:=true,<<"main">>:=Main,<<"commit">>:=Preview} -> Safe -- [retry];
+        R when is_map(R) -> Safe -- [accept,merge,verify,retry];
+        _ -> Safe
     end,
     Token = maps:get(<<"token">>,Item,null),
     Chat = [chat_history || is_binary(Token), Token =:= maps:get(<<"codex_token">>,Item,null),
             State =:= <<"accepted">> orelse State =:= <<"queued">> orelse Merge =:= merged],
-    Reads ++ Resolve ++ Allowed ++ Chat ++ [history].
+    {Reads ++ Resolve ++ Allowed ++ Chat ++ [history], CanPlan}.
 
 transitions(<<"active">>, export, _) -> [export];
 transitions(<<"exported">>, export, _) -> [export];
@@ -418,10 +439,13 @@ action(_, _, <<"verification_queued">>) ->
     {<<"Patch matched. Start the worker if inactive, or abort checks to return to review.">>, watch, <<>>};
 action(_, #{<<"auto_log">> := Log}, <<"auto_verifying">>) ->
     {<<"Verification in progress. Abort checks stops this attempt and keeps the candidate.">>, history, Log};
+action(_,#{<<"merge_check">>:=#{<<"status">>:=<<"blocked">>},<<"auto_error">>:=null,
+           <<"preview">>:=null},State) when State =:= <<"review">> orelse State =:= <<"queued">> ->
+    {<<"Waiting for the EUnit worker to reconcile this candidate against current main.">>,history,<<>>};
 action(#{main:=Main},#{<<"merge_check">>:=#{<<"main">>:=Main,<<"status">>:=<<"blocked">>},
              <<"auto_error">>:=<<"Cannot merge ",_/binary>>=Why}=I,State)
         when State =:= <<"review">> orelse State =:= <<"queued">> ->
-    {<<Why/binary,". Workbench will recheck when the inputs change. Choose Resolve conflicts to review now.">>,
+    {<<Why/binary,". ECAI will recheck when main, the candidate or merge evidence changes.">>,
      history,maps:get(<<"auto_log">>,I,null)};
 action(#{main:=Main},#{<<"merge_check">>:=#{<<"main">>:=Main,<<"status">>:=<<"deferred">>,
              <<"reason">>:=Why},<<"auto_error">>:=<<"Cannot merge ",_/binary>>}=I,State)
@@ -429,15 +453,21 @@ action(#{main:=Main},#{<<"merge_check">>:=#{<<"main">>:=Main,<<"status">>:=<<"de
     {<<"Automatic merge check on hold. ",Why/binary>>,history,maps:get(<<"auto_log">>,I,null)};
 action(#{main:=Main},#{<<"resolution">>:=#{<<"main">>:=Old}},State)
         when Old =/= Main, (State =:= <<"review">> orelse State =:= <<"verified">> orelse State =:= <<"queued">>) ->
-    {<<"Main changed. Reopen Resolve conflicts or discard the saved resolution and run fresh checks.">>,history,<<>>};
+    {<<"Main changed. The worker refreshes automatic previews. Saved manual decisions stay pinned.">>,history,<<>>};
 action(_,#{<<"resolution">>:=#{<<"automatic">>:=true,<<"verified">>:=false}}=I,State)
         when State =:= <<"review">> orelse State =:= <<"queued">> ->
-    {<<"The clean preview did not pass EUnit. Check the log, then choose Resolve conflicts to recheck and retry.">>,
+    {<<"The merged preview failed EUnit. Inspect the log. The worker will retry when main advances.">>,
      history,maps:get(<<"auto_log">>,I,null)};
 action(_,#{<<"resolution">>:=#{<<"verified">>:=false}}=I,State)
         when State =:= <<"review">> orelse State =:= <<"queued">> ->
-    {<<"Resolution has no passing EUnit result. Reopen Resolve conflicts to revise the saved result.">>,
+    {<<"The saved resolution failed EUnit. Inspect the log and the saved decision.">>,
      history,maps:get(<<"auto_log">>,I,null)};
+action(#{main:=Main},#{<<"resolution">>:=#{<<"verified">>:=true,<<"automatic">>:=true,<<"main">>:=Main},
+                          <<"profile">>:=<<"eunit">>,<<"auto_error">>:=null},<<"verified">>) ->
+    {<<"EUnit passed on the combined preview. Accept advances the work branch only.">>,accept,<<>>};
+action(Store,#{<<"resolution">>:=#{<<"verified">>:=true,<<"automatic">>:=true},
+               <<"auto_error">>:=null},<<"queued">>) ->
+    integration(Store);
 action(_,#{<<"resolution">>:=#{<<"verified">>:=true}},<<"verified">>) ->
     {<<"Resolved preview passed EUnit. Open Review diff and Merged preview before choosing Accept.">>,preview,<<>>};
 action(Store,#{<<"resolution">>:=#{<<"verified">>:=true},<<"auto_error">>:=null},<<"queued">>) ->
@@ -451,7 +481,7 @@ action(Store,#{<<"auto_error">>:=null,<<"profile">>:=<<"eunit">>,
     integration(Store);
 action(_,#{<<"auto_error">>:=Why,<<"merge_check">>:=Check}=I,<<"queued">>)
         when is_binary(Why), is_map(Check), Why =/= <<"Verification aborted">> ->
-    {<<"Merge held. ",Why/binary,". Check the log or review the conflict.">>,history,
+    {<<"Merge held. ",Why/binary,". See History for the latest automatic check.">>,history,
      maps:get(<<"auto_log">>,I,null)};
 action(_, #{<<"auto_error">> := <<"Verification aborted">>} = I, <<"review">>) ->
     {<<"Checks stopped. Review the candidate, run EUnit or retry automatic checks.">>,
@@ -470,10 +500,7 @@ action(_, #{<<"auto_error">> := Why} = I, <<"review">>) when is_binary(Why) ->
     end,
     Reason = string:trim(Why, trailing, ". "),
     Advice = case Why of
-        <<"Cannot merge addition, deletion, rename or mode conflict on ",_/binary>> ->
-            <<"Choose Resolve conflicts. If main changed a file the candidate deleted, "
-              "use Keep main file to preserve the other changes.">>;
-        <<"Cannot merge ",_/binary>> -> <<"Choose Resolve conflicts. Clean results resume scoped EUnit automatically.">>;
+        <<"Cannot merge ",_/binary>> -> <<"The EUnit worker checks this item automatically when inputs change.">>;
         _ -> <<"View the log, draft a report to Codex or retry checks.">>
     end,
     {<<"Verification stopped. ",Reason/binary,". ",Advice/binary>>,history,Log};
@@ -498,7 +525,7 @@ action(#{events := Events, main := Main} = Store, #{<<"id">> := Id, <<"candidate
         [{_, <<"merge_blocked">>, Details} | _] when S =:= <<"queued">> ->
             case {integration(Store), json:decode(Details)} of
                 {{_,merge,_}, #{<<"main">> := Main, <<"candidate">> := Candidate, <<"reason">> := Reason}} ->
-                    {<<Reason/binary, " Choose Resolve conflicts to review the merge in this item.">>, merge_blocked,
+                    {<<Reason/binary, " ECAI checks blocked items automatically through the EUnit worker.">>, merge_blocked,
                        maps:get(<<"auto_log">>,Item,<<>>)};
                 {Next, _} -> Next
             end;

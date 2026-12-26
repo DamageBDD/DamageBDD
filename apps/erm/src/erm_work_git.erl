@@ -3,7 +3,7 @@
 
 -export([git/2, raw/2, run/2, oid/2, common/1, worktrees/1, clean/4, with_blobs/2,
          checked/3, private_dir/2, safe_path/2, scope_paths/1, merge_status/2,
-         conflict_plan/5, verification_preview/6, resolve_conflicts/8, resolve_conflicts/9, check_resolution/1, first_marker/1,
+         conflict_plan/5, verification_preview/6, preview_evidence/6, premerge/1, resolve_conflicts/8, resolve_conflicts/9, check_resolution/1, first_marker/1,
          archive/3, validate_delta/4, validate_delta/5, prepare/5, merge_candidate/5, release_tag/2]).
 
 -import(erm_work_os, [require/2, realpath/1]).
@@ -405,10 +405,17 @@ conflict_plan(Repo, Base, Main, Candidate, Scope) ->
 %% EUnit can test a complete, clean proposal. Integration still uses
 %% merge_candidate/5 or the exact verified preview pinned by a receipt.
 verification_preview(Repo, Base, Main, Candidate, Scope, Message) ->
+    {Commit, Pin, Edits, _} = preview_evidence(Repo, Base, Main, Candidate, Scope, Message),
+    {Commit, Pin, Edits}.
+
+premerge(Rows) ->
+    maps:from_list([{P,E} || #{<<"path">>:=P,<<"clean">>:=true,<<"evidence">>:=E} <- Rows]).
+
+preview_evidence(Repo, Base, Main, Candidate, Scope, Message) ->
     review_index(Repo, Base, Main, Candidate, Scope, fun(Pin, Rows, Dir, Index, Paths) ->
         Edits = maps:from_list([clean_proposal(Row) || Row <- Rows]),
         Commit = commit_review(Repo, Main, Candidate, Scope, Message, Rows, Edits, Dir, Index, Paths),
-        {Commit, Pin, Edits}
+        {Commit, Pin, Edits, premerge(Rows)}
     end).
 
 clean_proposal(#{<<"clean">> := true, <<"path">> := Path, <<"proposed">> := Text}) ->
@@ -512,7 +519,7 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
         end, {[],[],0}, Groups),
         check_deletions(Repo, Base, Candidate, Drafts, Paths),
         Answers = erm_work_merge_memory:recall(Repo, Main, Drafts, Groups),
-        {Rows, Proof} = apply_memory(Repo,Drafts,SizeUsed,Decisions,Answers),
+        {Rows, Proof} = apply_memory(Repo,Index,Drafts,SizeUsed,Decisions,Answers),
         require(oid(Repo, <<"refs/heads/main">>) =:= Main,
                 "Main advanced. Reopen conflict review."),
         Stamp = {common(Repo), Base, Main, Candidate, Scope, Groups, Proof},
@@ -522,24 +529,51 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
 
 %% A missing or newly disallowed answer must leave normal review usable.
 %% Pin both the integrated source and result hash only when they were used.
-apply_memory(_,Drafts,_,Decisions,Answers) when map_size(Answers) =:= 0 ->
+apply_memory(_,_,Drafts,_,Decisions,Answers) when map_size(Answers) =:= 0 ->
     {Drafts,Decisions};
-apply_memory(Repo,Drafts,SizeUsed,Decisions,Answers) ->
+apply_memory(Repo,Index,Drafts,SizeUsed,Decisions,Answers) ->
     try
         {Rows, _} = lists:mapfoldl(fun(#{<<"path">>:=Path,<<"proposed">>:=Draft}=Row,Used) ->
             case maps:find(Path,Answers) of
                 error -> {Row,Used};
-                {ok,{Head,Hash}} ->
-                    Text = review_blob(Repo,Path,Hash),
-                    check_resolution(Text),
-                    {Row#{<<"clean">>=>true,<<"learned_from">>=>Head,<<"proposed">>:=Text},
-                     review_size(Used - byte_size(Draft) + byte_size(Text))}
+                {ok,Pick} ->
+                    case proposal(Repo,Index,Path,Pick) of
+                        hold -> {Row,Used};
+                        {Text,Provenance} ->
+                            check_resolution(Text),
+                            {maps:merge(Row#{<<"clean">>=>true,<<"proposed">>:=Text},Provenance),
+                             review_size(Used - byte_size(Draft) + byte_size(Text))}
+                    end
             end
         end,SizeUsed,Drafts),
-        {Rows,{Decisions,Answers}}
+        {Rows,{Decisions,erm_work_os:digest(term_to_binary(Answers,[deterministic]))}}
     catch
         throw:{work_error,_} -> {Drafts,Decisions}
     end.
+
+%% Require the whole build list to be available in the same private
+%% index as the preview. A symlink, deletion or unresolved source is a veto.
+proposal(Repo,Index,Path,{runner,Text,#{<<"modules">>:=Names}=Rule,Known}) ->
+    Paths = [<<"apps/erm/src/",N/binary,".erl">> || N <- Names],
+    Specs = [<<":(literal)",P/binary>> || P <- Paths],
+    Raw = checked(Repo,["ls-files","--stage","--full-name","-z","--"|Specs],Index),
+    Stages = lists:foldl(fun stage/2,#{},binary:split(Raw,<<0>>,[global,trim])),
+    Files = [P || {P,#{<<"0">>:={Mode,_}}} <- maps:to_list(Stages),
+                  Mode =:= <<"100644">> orelse Mode =:= <<"100755">>],
+    Proof = (maps:remove(<<"modules">>,Rule))#{<<"sources">>=>erm_work_os:digest(Raw),
+                                              <<"result">>=>erm_work_os:digest(Text)},
+    case {lists:sort(Files) =:= lists:sort(Paths),Known} of
+        {false,_} -> hold;
+        {true,none} -> {Text,#{<<"evidence">>=>Proof}};
+        {true,{Head,Hash}} ->
+            case review_blob(Repo,Path,Hash) of
+                Text -> {Text,#{<<"evidence">>=>Proof,<<"learned_from">>=>Head}};
+                _ -> hold
+            end
+    end;
+proposal(Repo,_,Path,{Head,Hash}) ->
+    {review_blob(Repo,Path,Hash),#{<<"learned_from">>=>Head,
+        <<"evidence">>=>#{<<"rule">>=><<"exact_inputs_v1">>,<<"source">>=>Head,<<"result">>=>Hash}}}.
 
 %% A stage 1 + 2 pair is only a proposal to keep main. Never infer approval
 %% from missing stage 3, or allow a free-form edit of a deleted file.

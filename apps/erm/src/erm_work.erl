@@ -384,7 +384,7 @@ verification_log(#{home := Home}, #{<<"detail">> := Path}=Item) ->
 %% repository lock. A stale click can never approve a newer submission.
 execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
     Item = erm_work_store:resolve(S,Id),
-    Fresh = erm_work_info:enrich(S,Item),
+    {Fresh, CanPlan} = erm_work_info:selection(S,Item),
     Identity = [<<"repository">>, <<"id">>, <<"token">>, <<"codex_token">>, <<"scope">>, <<"base">>, <<"patch">>, <<"candidate">>,
                 <<"verification_order">>],
     %% A queued attempt can have been picked up since the last refresh.
@@ -396,8 +396,14 @@ execute(Cmd,Id,#{selection := {Action,Row}} = Opts,S,Data) ->
     end,
     require(maps:with(Keys,Row) =:= maps:with(Keys,Fresh),
             "Work item or main changed. Review the refreshed selection and try again."),
-    require(lists:member(Action,maps:get(<<"actions">>,Fresh)),
-            "Action blocked. Check the refreshed status and next step."),
+    Actions = maps:get(<<"actions">>,Fresh),
+    %% Planning and submission share the same guarded API. Reject old
+    %% editor clicks advertising actions that the current row no longer has.
+    Allowed = case Action of
+        <<"conflicts">> -> CanPlan andalso maps:get(<<"actions">>,Row,null) =:= Actions;
+        _ -> lists:member(Action,Actions)
+    end,
+    require(Allowed, "Action blocked. Check the refreshed status and next step."),
     erm_work_os:checkpoint(),
     case Action of
         <<"chat_history">> -> #{<<"chat_history">>=>erm_codex_store:transcript(S,Item)};

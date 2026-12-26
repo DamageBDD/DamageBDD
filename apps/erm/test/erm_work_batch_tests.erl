@@ -3,9 +3,14 @@
 -include_lib("eunit/include/eunit.hrl").
 -import(erm_work_git,[git/2,oid/2]).
 
-batch_guards_test_() -> {timeout,90,fun fixture/0}.
+batch_guards_test_() -> {timeout,90,fun() -> fixture(fun exercise/1) end}.
 
-fixture() ->
+runner_recheck_test_() ->
+    [{atom_to_list(Outcome),{timeout,90,fun() ->
+        fixture(fun(Repo) -> runner_recheck(Repo,Outcome) end)
+    end}} || Outcome <- [passed,failed,missing_source]].
+
+fixture(Test) ->
     Root = <<"/tmp/erm-batch-", (erm_work_os:key())/binary>>,
     Repo = filename:join(Root,<<"checkout">>),
     Env = [{"HOME",Root},{"XDG_STATE_HOME",filename:join(Root,<<"state">>)},
@@ -26,7 +31,7 @@ fixture() ->
         git(Repo,["commit","-qm","base"]),
         ?assertMatch({error,_},erm_work:batch_plan(Repo)),
         {ok,_} = erm_work:request(["trust",Repo]),
-        exercise(Repo)
+        Test(Repo)
     after
         lists:foreach(fun env/1,Before),
         ok = file:del_dir_r(Root)
@@ -39,6 +44,117 @@ request(Repo,Args) ->
     {ok,Value} = erm_work:request(["--repo",Repo|Args]),
     _ = json:encode(Value),
     Value.
+
+runner(Added) ->
+    <<"#!/usr/bin/env escript\n-mode(compile).\nmain([]) ->\n"
+      "    Here = filename:dirname(escript:script_name()),\n"
+      "    Src = filename:join([Here,\"..\",\"..\",\"src\"]),\n"
+      "    [build(filename:join(Src,atom_to_list(M) ++ \".erl\")) || M <-\n"
+      "        [erm_appmenu,",Added/binary,"erm_passmenu,erm_clipmenu]],\n"
+      "    eunit:test(erm_appmenu,[verbose]).\n"
+      "build(Path) -> {ok,M,Beam} = compile:file(Path,[binary]), code:load_binary(M,Path,Beam).\n">>.
+
+stage_runner(Repo,Path,Added,Sources) ->
+    Script = filename:join(Repo,Path),
+    ok = filelib:ensure_dir(Script),
+    ok = file:write_file(Script,runner(Added)),
+    ok = file:change_mode(Script,8#755),
+    lists:foreach(fun(Mod) ->
+        Source = filename:join(Repo,<<"apps/erm/src/",Mod/binary,".erl">>),
+        ok = filelib:ensure_dir(Source),
+        ok = file:write_file(Source,["-module(",Mod,").\n"])
+    end,Sources),
+    git(Repo,["add","apps/erm"]).
+
+blocked_runner(Repo,Path,Outcome) ->
+    Left = <<"erm_cli_apps,erm_launcher_catalog,">>,
+    Right = <<"erm_appmenu_view,">>,
+    stage_runner(Repo,Path,<<>>,[<<"erm_appmenu">>,<<"erm_passmenu">>,<<"erm_clipmenu">>]),
+    git(Repo,["commit","-qm","menu runner"]),
+    #{<<"id">>:=Id} = request(Repo,["session","KDE style app menu","--scope","apps/erm"]),
+    Sources = case Outcome of missing_source -> []; _ -> [<<"erm_appmenu_view">>] end,
+    stage_runner(Repo,Path,Right,Sources),
+    Patch = filename:join(filename:dirname(Repo),<<"menu.patch">>),
+    ok = file:write_file(Patch,erm_work_git:raw(Repo,["diff","--cached"])),
+    git(Repo,["restore","--staged","--worktree","--","apps/erm"]),
+    request(Repo,["import",Patch,"--to",Id]),
+    #{<<"candidate">>:=Candidate} = request(Repo,["prepare",Id]),
+    stage_runner(Repo,Path,Left,[<<"erm_cli_apps">>,<<"erm_launcher_catalog">>]),
+    git(Repo,["commit","-qm","launcher catalogue"]),
+    Main = oid(Repo,<<"HEAD">>),
+    %% Simulate the previous worker's actual stamp on the same main, with
+    %% an empty learning outbox. Upgrading alone must invalidate it once.
+    erm_work_store:with(Repo,true,fun(S) ->
+        I = erm_work_store:resolve(S,Id),
+        Identity = maps:with([<<"id">>,<<"token">>,<<"codex_token">>,<<"base">>,
+                              <<"candidate">>,<<"patch">>,<<"scope">>],I),
+        Old = erm_work_os:digest(term_to_binary([],[deterministic])),
+        Key = erm_work_os:digest(term_to_binary({recheck_v1,Main,Old,Identity},[deterministic])),
+        erm_work_store:change(S,I,<<"auto_failed">>,#{<<"preview_main">>=>Main,
+            <<"auto_error">>=><<"Cannot merge concurrent non-Erlang changes to ",Path/binary>>,
+            <<"merge_check">>=>#{<<"key">>=>Key,<<"status">>=><<"blocked">>,<<"main">>=>Main}})
+    end),
+    {Id,Candidate,Main,runner(<<Left/binary,Right/binary>>)}.
+
+runner_recheck(Repo,Outcome) ->
+    Path = <<"apps/erm/test/menu_isolated/run.escript">>,
+    {Id,Candidate,Main,Expected} = blocked_runner(Repo,Path,Outcome),
+    Item = fun() -> erm_work_store:with(Repo,true,fun(S) -> erm_work_store:resolve(S,Id) end) end,
+    Revision = fun() -> erm_work_store:with(Repo,true,fun erm_work_merge_memory:revision/1) end,
+    Initial = Revision(),
+    Poll = fun() -> erm_work_auto:recheck(Repo,{undefined,<<"eunit">>,fixture},service) end,
+    Before = Item(),
+    false = Poll(),
+    Checked = Item(),
+    ?assertNotEqual(Before,Checked),
+    false = Poll(),
+    ?assertEqual(Checked,Item()),
+    case Outcome of
+        missing_source ->
+            ?assertMatch(#{<<"state">>:=<<"review">>,<<"merge_check">>:=#{<<"status">>:=<<"blocked">>}},Checked);
+        _ ->
+            #{<<"state">>:=<<"verification_queued">>,<<"retry_main">>:=Main,
+              <<"merge_check">>:=#{<<"status">>:=<<"clean">>,<<"premerge">>:=Proof}} = Checked,
+            Digest = erm_work_os:digest(Expected),
+            ?assertMatch(#{Path:=#{<<"rule">>:=<<"isolated_runner_additions_v1">>,
+                                   <<"result">>:=Digest}},Proof),
+            %% Even a restarted worker with a weaker default must test the
+            %% merged preview once, and only for the original app.
+            #{<<"preview">>:=Preview,<<"log">>:=Log,<<"eunit_scope">>:=<<"apps/erm">>} =
+                erm_work_auto:one_id(Repo,<<"check">>,fixture,Id,fun(R,Job,Head) ->
+                    erm_work_auto:verify_candidate(R,Job,Head,fun(_,Commit,<<"eunit">>,File) ->
+                        ok = file:write_file(File,Commit,[exclusive]), Outcome =:= passed
+                    end)
+                end),
+            ?assertEqual({ok,Preview},file:read_file(Log)),
+            ?assertEqual(Main,oid(Repo,<<Preview/binary,"^1">>)),
+            ?assertEqual(Candidate,oid(Repo,<<Preview/binary,"^2">>)),
+            ?assertMatch(<<"100755 blob ",_/binary>>,git(Repo,["ls-tree",Preview,"--",Path])),
+            ?assertEqual(Expected,
+                erm_work_git:raw(Repo,["cat-file","blob",<<Preview/binary,":",Path/binary>>])),
+            case Outcome of
+                passed ->
+                    #{<<"state">>:=<<"verified">>,<<"profile">>:=<<"eunit">>,<<"resolution">>:=Receipt} = Item(),
+                    ?assertMatch(#{<<"verified">>:=true,<<"automatic">>:=true,<<"commit">>:=Preview,
+                                   <<"main">>:=Main,<<"candidate">>:=Candidate,<<"paths">>:=[Path]},Receipt),
+                    ?assert(maps:is_key(<<"premerge">>,Receipt)),
+                    ?assertEqual(Proof,maps:get(<<"premerge">>,Receipt)),
+                    request(Repo,["accept",Id]),
+                    request(Repo,["queue",Id]),
+                    ?assertMatch(#{<<"items">>:=[#{<<"id">>:=Id}]},request(Repo,["merge-ready"]));
+                failed ->
+                    ?assertMatch(#{<<"state">>:=<<"review">>,<<"profile">>:=null,<<"resolution">>:=null,
+                                   <<"auto_error">>:=<<"Merged preview failed">>},Item()),
+                    ?assertMatch({error,_},erm_work:request(["--repo",Repo,"accept",Id]))
+            end
+    end,
+    Final = Item(),
+    false = Poll(),
+    ?assertEqual(Final,Item()),
+    %% A generated result must never train the next recheck on its own output.
+    ?assertEqual(Initial,Revision()),
+    ?assertEqual(Main,oid(Repo,<<"HEAD">>)),
+    ?assertEqual(<<>>,git(Repo,["status","--porcelain"])).
 
 candidate(Repo,Path) ->
     #{<<"id">>:=Id} = request(Repo,["session",<<"Change ",Path/binary>>,"--scope","apps/erm"]),
