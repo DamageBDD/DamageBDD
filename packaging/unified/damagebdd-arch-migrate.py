@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Adopt only verified files from the legacy erm-user setup hook in one pacman -U."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -12,6 +13,11 @@ OLD, NEW = "erm-user", "damagebdd-unified"
 RELEASE = "opt/erm-user/"
 DESKTOP = RELEASE + "share/erm-desktop/"
 USER = RELEASE + "share/erm-user/"
+ROBOTICS = "usr/share/applications/erm-robotics.desktop"
+APITOR = "usr/share/polkit-1/actions/org.damagebdd.erm.apitor.policy"
+# Match the action pinned by erm-setup and erm-cli-cleanup, even if someone
+# modified both the installed template and the system copy identically.
+APITOR_SHA256 = "6c53d03e3374fe145ed196ef67670e86016960a76550f332d09c9391896bab0b"
 
 # Mirror apps/erm/packaging/desktop/erm-setup. Never use glob patterns.
 LINKS = {"usr/bin/" + name: RELEASE + "bin/" + name
@@ -19,6 +25,7 @@ LINKS = {"usr/bin/" + name: RELEASE + "bin/" + name
 LINKS["usr/bin/erm-dm"] = RELEASE + "bin/erm-login-manager"
 for item in (
     "usr/share/applications/erm-desk.desktop",
+    ROBOTICS,
     "usr/lib/systemd/user/xdg-desktop-portal-erm.service",
     "usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.erm.service",
     "usr/share/xdg-desktop-portal/portals/erm.portal",
@@ -36,6 +43,7 @@ COPIES = {
     "usr/lib/sysusers.d/erm-greeter.conf": (DESKTOP + "erm-greeter.sysusers", 0o644),
     "usr/lib/tmpfiles.d/erm-greeter.conf": (DESKTOP + "erm-greeter.tmpfiles", 0o644),
     "usr/share/xsessions/erm-herbstluftwm.desktop": (USER + "erm-herbstluftwm.desktop", 0o644),
+    APITOR: (DESKTOP + Path(APITOR).name, 0o644),
 }
 TARGETS = set(LINKS) | set(COPIES)
 SOURCES = set(LINKS.values()) | {src for src, _ in COPIES.values()}
@@ -85,6 +93,8 @@ def validate(root, rel, owners, identity):
     path, mode = inspect_path(root, rel, identity)
     source, source_mode = inspect_path(root, src, identity)
     if rel in LINKS:
+        if rel == ROBOTICS and not stat.S_ISREG(source_mode):
+            raise ValueError("expected a regular ECAI Robotics Lab desktop entry")
         # The packaged erm-shell and elocate may themselves be relative links.
         if stat.S_ISLNK(source_mode):
             real = source.resolve(strict=True)
@@ -101,7 +111,10 @@ def validate(root, rel, owners, identity):
             raise ValueError("unexpected file type or permissions")
         if not stat.S_ISREG(source_mode) or source_mode & 0o022:
             raise ValueError("unsafe installed template")
-        if path.read_bytes() != source.read_bytes():
+        template = source.read_bytes()
+        if rel == APITOR and hashlib.sha256(template).hexdigest() != APITOR_SHA256:
+            raise ValueError("unrecognised Apitor policy template")
+        if path.read_bytes() != template:
             raise ValueError(f"local changes differ from /{src}")
 
 

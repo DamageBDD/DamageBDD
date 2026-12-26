@@ -50,11 +50,11 @@ Section: utils
 Priority: optional
 Homepage: https://damagebdd.com/
 Conflicts: damage, erm-user, damage-pinephone-node, erm-pinephone-dm
-Depends: bash, coreutils, util-linux, systemd, passwd, openssh-client, ca-certificates, erlang-base, libc6, libstdc++6, openssl, libssl3 | libssl3t64, libgmp10, libsodium23, libtinfo6, zlib1g, libzstd1, libsqlite3-0, python3, tmux, x11-utils, libgtk-4-1, libshumate-1.0-1, libxcb-screensaver0, libxcb-dpms0
+Depends: bash, coreutils, util-linux, systemd, passwd, openssh-client, ca-certificates, erlang-base, libc6, libstdc++6, openssl, libssl3 | libssl3t64, libgmp10, libsodium23, libtinfo6, zlib1g, libzstd1, libsqlite3-0, python3, tmux, x11-utils, libgtk-4-1, libshumate-1.0-1, libxcb-screensaver0, libxcb-dpms0, libglib2.0-0t64 | libglib2.0-0, bluez, polkitd, lxqt-policykit
 Suggests: tor, git, xterm, mpv, python3-gi, gir1.2-gtk-4.0, libpam-systemd, dbus-user-session, xserver-xorg-core, xserver-xorg-input-libinput, xauth, x11-xserver-utils, x11-xkb-utils, xinput, herbstluftwm, greetd
-Description: DamageBDD and ECAI system node with per-user ERM sessions
+Description: DamageBDD system node with ECAI Desktop and Robotics Lab
  Runs the verification and intelligence services under the damage account.
- Graphical ERM sessions use each signed-in user's own runtime.
+ ECAI Desktop runs Robotics Lab in the signed-in user's session.
 EOF
     if (( ${#configs[@]} )); then
         printf '/%s\n' "${configs[@]}" > "$image/DEBIAN/conffiles"
@@ -84,19 +84,20 @@ EOF
         printf 'backup=(%s)\n' "${configs[*]}"
         cat <<'EOF'
 pkgrel=1
-pkgdesc='DamageBDD and ECAI system node with per-user ERM sessions'
+pkgdesc='DamageBDD system node with ECAI Desktop and Robotics Lab'
 url='https://damagebdd.com/'
 license=('Apache-2.0')
 conflicts=('damage' 'erm-user' 'damage-pinephone-node' 'erm-pinephone-dm')
 depends=('bash' 'coreutils' 'util-linux' 'systemd' 'shadow' 'openssh' 'ca-certificates'
          'erlang-core' 'glibc' 'gcc-libs' 'openssl' 'gmp' 'libsodium' 'ncurses' 'zlib' 'zstd' 'sqlite'
-         'tmux' 'python' 'xorg-xdpyinfo' 'gtk4' 'libshumate' 'libx11' 'libxcb')
+         'tmux' 'python' 'xorg-xdpyinfo' 'gtk4' 'libshumate' 'libx11' 'libxcb'
+         'glib2' 'bluez' 'polkit' 'polkit-gnome')
 optdepends=('kubo: IPFS' 'tor: onion services' 'git: Workbench'
             'xterm: terminal' 'mpv: playback' 'python-gobject: desktop'
             'dbus: desktop'
             'xorg-server' 'xf86-input-libinput' 'xorg-xauth'
             'xorg-xrandr' 'xorg-xinput' 'xorg-setxkbmap'
-            'herbstluftwm: ERM desktop' 'greetd: optional login manager')
+            'herbstluftwm: ECAI Desktop' 'greetd: optional login manager')
 install=unified.install
 options=('!strip' '!debug')
 PKGEXT=.pkg.tar.zst

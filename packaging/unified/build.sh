@@ -9,7 +9,8 @@ for path in "$@"; do other+=("$(realpath -e -- "$path")"); done
 cd "$kit/../.."
 case "$(uname -sm)" in 'Linux x86_64'|'Linux aarch64') ;; *) echo 'Unsupported ABI' >&2; exit 69 ;; esac
 for f in rebar.config rebar.lock apps/erm_user/src/erm_user.app.src apps/damage/src/damage.app.src \
-        apps/ecai/src/ecai.app.src config/erm-user.sys.config config/erm-user.vm.args config/sys.config.sample; do
+        apps/ecai/src/ecai.app.src apps/erm/packaging/userspace/stage-desktop.sh \
+        config/erm-user.sys.config config/erm-user.vm.args config/sys.config.sample; do
     [[ -f "$f" ]] || { echo "Full DamageBDD checkout required, missing $f" >&2; exit 66; }
 done
 commit=$(git rev-parse HEAD)
@@ -26,6 +27,8 @@ mkdir -p "$REBAR_BASE_DIR"
 tmp=$(mktemp -d "$REBAR_BASE_DIR/assemble.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/root" "$tmp/packages"
+# The standalone profile hooks are disabled for this dual release.
+make -C apps/erm/c_src/apitor check
 make -B -C apps/erm/c_src -f Makefile.dm
 apps/erm/packaging/userspace/rebar3.sh as prod release --all --output-dir "$tmp/rel"
 "$kit/stage.sh" "$tmp/rel" "$tmp/root"

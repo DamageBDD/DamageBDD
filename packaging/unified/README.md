@@ -7,13 +7,31 @@ Rebar prod compilation produces two isolated OTP boots in a single package.
 | Scope | Owner | What starts |
 | --- | --- | --- |
 | Machine | `damage:damage` | One `damage.service` with Damage and ECAI in the same VM, even with nobody logged in |
-| Graphical user | Signed-in UID | One `erm-user.service` per UID, with ERM and client libraries |
-| Headless or SSH-only | System service only | No ERM autostart |
+| Graphical user | Signed-in UID | One `erm-user.service` per UID, with ECAI Desktop and client libraries |
+| Headless or SSH-only | System service only | No desktop autostart |
 
 The desktop package excludes the Damage, ECAI and Nosternity server applications.
 The system release retains ERM library code for steps. It does not start the ERM
 desktop. User logouts and ERM restarts leave running verification jobs alone.
 The old individual build commands remain available during migration.
+
+## ECAI Desktop and Robotics Lab
+
+The unified package installs **ECAI Robotics Lab** in the signed-in desktop
+session. Open **ECAI → ECAI Robotics Lab** or search for **Apitor**. The shared
+staging step builds a native Bluetooth helper for the desktop architecture,
+checks the desktop boot modules, installs one application entry and supplies
+the administrator approval policy. The system service does not own the helper.
+Neither build nor login initiates discovery or authorizes movement.
+
+The build host needs GLib and GIO development headers. The native package
+declares BlueZ, polkit and a graphical agent. There is no second Robotics
+package or Junior setup script. Keep the existing login manager when upgrading.
+The user service and CLI keep their ERM identifiers. Preserve the notebook in
+`~/.local/share/ecai/robotics-notebook` and restart the user's session after an
+upgrade. See the [lab guide](../../apps/erm/doc/ecai_robotics_lab.md) for
+model detection, the adult prompt and a lights-only bench test. Hardware
+compatibility must be checked on the actual kit.
 
 ## Build and combine
 
@@ -72,7 +90,8 @@ python3 -I "$helper" --check "$pkg" &&
 
 Use the path to your trusted local package. Pacman still prompts to replace
 `erm-user`. Leave that package installed until this transaction. Its setup hook
-created 11 links and nine copies outside pacman's file list. Only unowned
+may have created up to 12 links and ten copies outside pacman's file list.
+The Robotics launcher and approval policy are checked separately when present. Only unowned
 paths included in the new package and verified against the installed ERM
 templates or exact link targets get individual overwrite exceptions. The
 helper never moves or deletes files, authorizes no overwrite under `/etc`,
@@ -132,7 +151,7 @@ followed by `erm start` as that user. No login manager change is needed.
   User settings live in `~/.config/erm/user.config`. One UID shares one user
   manager across its local sessions. The existing login check requires logind,
   a local X11 or Xwayland display, private Xauthority and a working xdpyinfo.
-  A full ERM desktop also needs its window manager and graphical session tools.
+  ECAI Desktop also needs its window manager and graphical session tools.
 * The device tree selects PinePhone or PinePhone Pro. Otherwise a touchscreen
   on the active udev seat selects touch controls. Touchpads keep the desktop
   layout. Phones default to larger controls, GTK scaling, a virtual keyboard

@@ -12,8 +12,7 @@ user=$out/erm_user
 erm=$top/apps/erm/packaging
 damage=$top/apps/damage/priv/pkg
 escript "$kit/verify.escript" "$node" "$user"
-escript "$erm/userspace/verify-release.escript" "$user"
-escript "$erm/desktop/stage-release.escript" "$user" "$top"
+sh "$erm/userspace/stage-desktop.sh" "$user"
 install -m644 "$kit/erm-device" "$user/bin/"
 install -m755 "$kit/status.sh" "$user/bin/damagebdd-status"
 "$user/bin/erm-setup" install "$user" --root "$root" --login-manager keep
@@ -48,6 +47,14 @@ RULES
 make -B -C "$top/apps/erm/c_src/voice_notes" TARGET="$out/erm_voice_notes_audio"
 make -B -C "$top/apps/erm/c_src" -f Makefile.phrase_lab TARGET="$out/erm_phrase_lab"
 for priv in "$root"/opt/{damage,erm-user}/lib/erm-*/priv; do
+    # Check the target directories before replacing or removing helpers.
+    [[ $(realpath -e -- "$priv/bin") == "$priv/bin" ]] ||
+        { echo "Unsafe native helper directory: $priv/bin" >&2; exit 73; }
+    # relx copies ERM's priv directory into both roles. Discard any cached
+    # developer port from the node. The staged desktop owns the fresh ELF.
+    if [[ $priv == "$svc"/lib/erm-*/priv ]]; then
+        rm -f -- "$priv/bin/erm_apitor"
+    fi
     install -m755 "$out/erm_voice_notes_audio" "$priv/bin/"
     install -m755 "$out/erm_phrase_lab" "$priv/"
     # Do not ship a developer's SDK-linked binary in a generic release.

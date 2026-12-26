@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 KIT = Path(__file__).resolve().parents[1]
+POLICY = KIT.parents[1] / "apps/erm/packaging/desktop/org.damagebdd.erm.apitor.policy"
 spec = importlib.util.spec_from_file_location("migration", KIT / "damagebdd-arch-migrate.py")
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -36,7 +37,10 @@ class ArchTransition(unittest.TestCase):
             for dest in [src, rel]:
                 path = self.root / dest
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(src)
+                if rel == m.APITOR:
+                    path.write_bytes(POLICY.read_bytes())
+                else:
+                    path.write_text(src)
                 path.chmod(mode)
         self.unit = self.root / "usr/lib/systemd/user/erm-user.service"
         self.alias = self.root / "usr/bin/elocate"
@@ -44,13 +48,15 @@ class ArchTransition(unittest.TestCase):
     def plan(self):
         return m.plan(self.root, self.incoming, self.owners, self.identity)
 
-    def test_all_20_and_no_wildcard_or_config_exception(self):
+    def test_all_22_and_no_wildcard_or_config_exception(self):
         paths = self.plan()
-        self.assertEqual((11, 9, 20), (len(m.LINKS), len(m.COPIES), len(paths)))
+        self.assertEqual((12, 10, 22), (len(m.LINKS), len(m.COPIES), len(paths)))
+        self.assertIn("usr/share/applications/erm-robotics.desktop", paths)
+        self.assertIn("usr/share/polkit-1/actions/org.damagebdd.erm.apitor.policy", paths)
         cmd = m.command(self.archive, paths)
         self.assertEqual(cmd[:2], [m.PACMAN, "-U"])
         self.assertEqual(cmd[-2:], ["--", str(self.archive)])
-        self.assertEqual(cmd[2:-2:2], ["--overwrite"] * 20)
+        self.assertEqual(cmd[2:-2:2], ["--overwrite"] * 22)
         self.assertEqual(cmd[3:-2:2], paths)
         self.assertTrue(all(p.startswith("usr/") and not set("*?[],").intersection(p) for p in paths))
         with self.assertRaises(ValueError):
@@ -60,9 +66,54 @@ class ArchTransition(unittest.TestCase):
         self.alias.unlink()
         del self.incoming["usr/bin/erm"]
         self.owners["usr/bin/erm-dm"] = {m.OLD}
-        self.assertEqual(len(self.plan()), 17)
+        self.assertEqual(len(self.plan()), 19)
         self.owners.update(self.incoming)
         self.assertEqual(self.plan(), [])
+
+    def test_prior_releases_need_only_their_existing_exceptions(self):
+        (self.root / m.ROBOTICS).unlink()
+        del self.owners[m.LINKS[m.ROBOTICS]]
+        self.assertEqual(set(self.plan()), m.TARGETS - {m.ROBOTICS})
+        (self.root / m.APITOR).unlink()
+        del self.owners[m.COPIES[m.APITOR][0]]
+        self.assertEqual(set(self.plan()), m.TARGETS - {m.ROBOTICS, m.APITOR})
+
+    def test_robotics_link_requires_exact_relative_target_and_regular_source(self):
+        entry = self.root / m.ROBOTICS
+        target = entry.readlink()
+        entry.unlink()
+        entry.symlink_to("/" + m.LINKS[m.ROBOTICS])
+        with self.assertRaisesRegex(ValueError, "expected an ERM symlink"):
+            self.plan()
+        entry.unlink()
+        entry.symlink_to(target)
+        source = self.root / m.LINKS[m.ROBOTICS]
+        source.unlink()
+        source.symlink_to("erm-desk.desktop")
+        with self.assertRaisesRegex(ValueError, "regular ECAI Robotics"):
+            self.plan()
+
+    def test_adopt_only_the_exact_shipped_policy(self):
+        action = self.root / m.APITOR
+        template = self.root / m.COPIES[m.APITOR][0]
+        changed = POLICY.read_bytes().replace(b"auth_admin", b"yes")
+        action.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "local changes"):
+            self.plan()
+        template.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "unrecognised Apitor policy"):
+            self.plan()
+        self.assertEqual(action.read_bytes(), changed)
+
+    def test_refuse_linked_or_writable_policy(self):
+        action = self.root / m.APITOR
+        action.chmod(0o664)
+        with self.assertRaisesRegex(ValueError, "permissions"):
+            self.plan()
+        action.unlink()
+        action.symlink_to(self.root / m.COPIES[m.APITOR][0])
+        with self.assertRaisesRegex(ValueError, "file type"):
+            self.plan()
 
     def test_foreign_package(self):
         self.owners["usr/bin/elocate"] = {"other"}
