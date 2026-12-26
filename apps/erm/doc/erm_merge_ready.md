@@ -39,7 +39,39 @@ before candidate additions at each shared position. The source for every
 module must be a regular file in the proposed index. A removal, reorder,
 duplicate, conflicting example or missing module prevents this inference.
 The receipt includes the rule, additions and digests of the inputs and result.
-No escript runs during reconciliation.
+No escript runs during reconciliation. A clean source proposal is available
+in the private index before the worker checks a runner that depends on it.
+If ECAI stops at a changed export layout, an otherwise clean three-way
+draft can proceed when its entire contents already match main.
+
+The v6 worker checks previous holds once, even on an unchanged main.
+It can also replay the proposals in `apps/erm/priv/erm_work/premerge-v6.json`.
+The worker checks the bundle digest against the installed code and reads
+it from the pinned main commit. Each file record names the path, regular file
+mode and SHA-256 digests of the base, main, candidate and result. Each edit
+contains the starting line on main (one-based), a deletion count and the
+replacement lines. The worker checks the result digest before creating
+a preview. A conflicting local example prevents replay. These proposals
+can go to EUnit but cannot grant acceptance or become human examples.
+
+Two migrations recognize the complete ordered set of changed paths
+and the Git blob IDs from the original base and candidate. Main must
+also have the expected replacement files. The desktop menu keeps the
+current isolated runners, suite selectors and tests. The panel resolver
+keeps the current automatic workflow and its existing review history.
+The worker records retained paths in the pre-merge evidence and tests
+the complete preview before a queued item can return to the merge queue.
+An unrecognized deletion or an edited test body still stops the replay.
+
+The queued panel change supplies the isolated parser for future
+`erm_panel:click/2` conflicts. After merging that change, build and
+install the updated package and restart the user service to load the
+parser. The worker never loads modules from an unverified proposal.
+
+Run `erm work status --json` to inspect `merge_check.pending` and
+`merge_check.automatic`. A zero-length verification queue can mean
+that input checks are still running or unresolved paths remain.
+Reinstalling the same version does not reset the check keys.
 
 ## What ECAI can reuse
 

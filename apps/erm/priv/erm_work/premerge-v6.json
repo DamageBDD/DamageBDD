@@ -1,0 +1,1561 @@
+[
+  {
+    "path": "apps/erm/packaging/desktop/pinephone/README.md",
+    "mode": "100644",
+    "base": "f2ef7ae4cf7ffa426b93f78da0ff5bd4d10f88c9de656d2761e799d8484d69d7",
+    "main": "e676bf64894f509b15aa7884184a0f45dde06941a3c25bd83c952570724d1793",
+    "candidate": "47ea4d4cb27cdfb5c0ab718c08249d1fe70e099a91ce6945cd8dde60de73b5f8",
+    "result": "795ad9eff470cc5cdbb93b836193ad7f20292143f55e2a60e5bf6ffb804717b5",
+    "edits": [
+      [
+        18,
+        0,
+        [
+          "",
+          "## Cellular calls",
+          "",
+          "Open **Phone** from the PinePhone desktop or launcher. The package includes",
+          "ModemManager as a dependency. The session needs the system ModemManager",
+          "service, an enabled voice-capable modem, an unlocked registered SIM and",
+          "permission to manage voice calls. ERM uses the signed-in user's permissions.",
+          "It leaves SIM unlocking, network configuration and call audio routing to",
+          "the system. Verify the handset microphone and earpiece on your image.",
+          "",
+          "Use the keypad for up to 15 digits with an optional leading plus. Tap **Call**",
+          "to place a real cellular call. The number is passed as an argument to mmcli",
+          "and may briefly be visible in process listings. No call history is saved by",
+          "the dialer. It monitors one call at a time while open. Closing the window",
+          "stops monitoring and leaves calls connected. Reopen Phone to end a call.",
+          "There is no background ringing or emergency calling guarantee.",
+          "",
+          "For a device check, use a consenting test recipient. Verify outgoing ringing,",
+          "two-way audio, hangup and return to the keypad. With Phone open, try an",
+          "incoming call, decline it, then answer a second call and have the caller",
+          "hang up. Check that removing the modem disables calling."
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/launcher_catalog/run.sh",
+    "mode": "100755",
+    "base": "0d099b32dd7edb83ff0e7165a75600571d64c7aa6e3c7c40caada578da04d004",
+    "main": "b99c24ea6c2631ce959c6310740de475a1e420fd027bcecb49b74d33ba3cb767",
+    "candidate": "e2ddf0566629d6e2cda46009667af9861296fbb1f4e4245b22f2e6b7c192d376",
+    "result": "fa3623e768588b482836479b913f953e2aaec863880c144395a8a574faaee3a5",
+    "edits": [
+      [
+        9,
+        0,
+        [
+          "erlc -Werror -DTEST -o \"$work\" src/{erm_modem,erm_dialer}.erl"
+        ]
+      ],
+      [
+        12,
+        1,
+        [
+          "    case eunit:test([erm_launcher_catalog_tests, erm_modem, erm_dialer], [verbose]) of ok -> halt(); _ -> halt(1) end.'"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/c_src/erm_greetd_auth.c",
+    "mode": "100644",
+    "base": "382fb1872fd0bcd04d6623449a18c056e92f70d767e16604099b96f9d13712fd",
+    "main": "4290fc70c45b605d8a8f4b570ef9f5d017112260aa0e39e5479dd81f0fa3c833",
+    "candidate": "7f30463fb8fe9efe440d77da6dde9c4860d3977fd895fefccf9a20ba7d74ad4f",
+    "result": "a28b3c241a122c0bf79f5159dcdf304401bb57516c955f16cb8153ed8b18549a",
+    "edits": [
+      [
+        425,
+        1,
+        [
+          "    if (animate && g_strcmp0(g_getenv(\"ERM_DM_REDUCED_MOTION\"), \"true\") != 0) {"
+        ]
+      ],
+      [
+        507,
+        0,
+        [
+          "      emit(\"state:authenticating\");"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/src/erm_dm_auth.erl",
+    "mode": "100644",
+    "base": "62bcb0e6ba931b3394bf36f5da37cc09869cfd2005ae0cec9418b40cd551fe5d",
+    "main": "8dff12f60818f3e72e02d2441fb8acbecf800a308070f08d94e5320b08f88750",
+    "candidate": "bd9b3e476ae653f33e8d8dcc7f351d26c43d7d93f155785af7d68b4961911b77",
+    "result": "7b0ee92299d33090d6eb1cf59bb5862822fcade3d50670b79e668b93aaaaa112",
+    "edits": [
+      [
+        134,
+        2,
+        [
+          "            Reduced = application:get_env(erm, reduced_motion, false) =:= true,",
+          "            Env = [{\"ERM_DM_REDUCED_MOTION\", atom_to_list(Reduced)} |",
+          "                   sanitized_env([\"GREETD_SOCK\", \"DISPLAY\", \"XAUTHORITY\", \"XDG_RUNTIME_DIR\"",
+          "                                  | erm_dm_config:phone_env()])],"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/src/erm_dm_ui.erl",
+    "mode": "100644",
+    "base": "36361b2c5b0434542278d9a5796c6268d7373f5aeb6e2330326104e112c6bdb0",
+    "main": "6ce977b10f09972a022a55956bc98ca75262caf40f7ebff59afcbd9c8bf71a7f",
+    "candidate": "12c45dcbe253fc36309a6abbab3540e1d8b60f917f3571388c9968e3106cae13",
+    "result": "912bb6c84219793a50bc3206cc621ae8ef43a06f19f512b8aa5251685e60ac7b",
+    "edits": [
+      [
+        163,
+        1,
+        [
+          "        chooser(Arrival, {scrolled, dm_view, [{orient, vertical}, {expand, true}, {hscroll, never} | maps:get(dm_view, P)], ["
+        ]
+      ],
+      [
+        170,
+        3,
+        [
+          "                {motion, dm_chooser, maps:get(dm_chooser, P), [",
+          "                    {frame, dm_accounts, [{orient, vertical}, {spacing, 6}], [",
+          "                        {label, dm_accounts_title, [{text, \"Account\"}, {class, 'dm-caption'}, {align, start}]},",
+          "                        AccountList",
+          "                    ]}"
+        ]
+      ],
+      [
+        181,
+        1,
+        [
+          "                {frame, dm_settings, [{orient, vertical}, {spacing, 6} | maps:get(dm_settings, P)], ["
+        ]
+      ],
+      [
+        293,
+        2,
+        [
+          "    %% Leave only the matching background behind the centered native prompt.",
+          "    #{dm_view => [{map, Phase =/= prompting}],",
+          "      dm_chooser => [{map, Idle}], dm_settings => [{map, Idle}],",
+          "      dm_users => [{enable, Idle}], dm_sessions => [{enable, Idle}],",
+          "      dm_login => [{map, Idle}, {enable, Idle andalso ready(S)}], dm_cancel => [{map, CanCancel}],"
+        ]
+      ],
+      [
+        299,
+        2,
+        [
+          "    %% Only a successful StartSession fades the phone arrival layer. Keep its",
+          "    %% allocation intact so the logo stays centered during handoff."
+        ]
+      ],
+      [
+        315,
+        0,
+        [
+          "    case {maps:get(phase, S), maps:get(phase, New)} of",
+          "        {Previous, idle} when Previous =/= idle ->",
+          "            _ = safe(fun() ->",
+          "                gtkgs_motion:sequence(dm_chooser, [",
+          "                    #{duration => 0, to => #{x => -80, opacity => 0.0}},",
+          "                    #{duration => 200, to => #{x => 0, opacity => 1.0}}])",
+          "            end);",
+          "        _ -> ok",
+          "    end,"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/dm_isolated/erm_dm_tests.erl.fixture",
+    "mode": "100644",
+    "base": "9a05dc7ba7b0e2cc96f615fd08bd025d5228457e139e122956ab5f4ee243f0d7",
+    "main": "70d6119c3e6896a7b6cfc20b2ab4bbeca143955c263da1bbe296c6578a59ad22",
+    "candidate": "543b1b956f560c583b6f850c58d23cc244fab0e2e27561c33ea2c2ffb5b78d08",
+    "result": "a9bc22841913e8de659ebd9ef01047a3fbd74ce438c2af94003aedb3593c4b33",
+    "edits": [
+      [
+        330,
+        0,
+        [
+          "        ?assertEqual(true, gtkgs:read(dm_chooser, map)),"
+        ]
+      ],
+      [
+        332,
+        0,
+        [
+          "        _ = erm_dm_ui:status(),",
+          "        ?assertEqual(false, gtkgs:read(dm_view, map)),",
+          "        ?assertEqual(false, gtkgs:read(dm_chooser, map)),",
+          "        ?assertEqual(false, gtkgs:read(dm_login, map)),"
+        ]
+      ],
+      [
+        338,
+        0,
+        [
+          "        _ = erm_dm_ui:status(),",
+          "        ?assertEqual(true, gtkgs:read(dm_view, map)),",
+          "        ?assertEqual(true, gtkgs:read(dm_chooser, map)),",
+          "        ?assertMatch({play, {_, _, [{0, _, _, #{x := X}}, {200, _, _, #{x := 0}}]}}",
+          "                     when X < 0, gtkgs:read(dm_chooser, last_motion)),"
+        ]
+      ],
+      [
+        357,
+        0,
+        [
+          "        _ = erm_dm_ui:status(),",
+          "        ?assertEqual(true, gtkgs:read(dm_chooser, map)),",
+          "        ?assertEqual(true, gtkgs:read(dm_view, map)),"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/src/erm_cli_apps.erl",
+    "mode": "100644",
+    "base": "713c0a7fea7c89711eb8cfc270373722f1a3dbd855074be0645be56acbc3d027",
+    "main": "675bd0745e6f64875d1ead448d41be84d13baad3112528d4c08fbc9f6ed919ca",
+    "candidate": "37b524a244d0eed547445c96dd3f719427442748c2a0401e82579942fe87c4ac",
+    "result": "61ff4eee4516c11ad8447d44aa89dbcb84c2265c9c953ab4ba41a6510e19e5c8",
+    "edits": [
+      [
+        27,
+        0,
+        [
+          "        {\"compute\", \"Connect a cloud worker for ECAI indexing and builds\", compute},"
+        ]
+      ],
+      [
+        131,
+        0,
+        [
+          "dispatch(compute, Call) -> Call(erm_compute, show, []);"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/src/erm_launcher.erl",
+    "mode": "100644",
+    "base": "03544ac23204703f0835b06bbe3a3fe398ce0376c79f48f7fc0e9e5431f67edd",
+    "main": "f7a80c8550e5c7fa7e18aa012321c936f21e9f29d4995575463cc6b3632a8889",
+    "candidate": "556a3e0554a1c91a0d2a20097e67af7a702de90bf25b7da00d327c509b40206b",
+    "result": "88b4f9f5f940bb69fba772f2ae220fb6c856208bfd16de7a86d37a5815bb1cc2",
+    "edits": [
+      [
+        61,
+        1,
+        [
+          "    Apps = [catalog_label(A) || A <- erm_launcher_catalog:items(Mode, Shortcuts)],"
+        ]
+      ],
+      [
+        72,
+        0,
+        [
+          "",
+          "%% Keep the native registry's activation and role filtering.",
+          "catalog_label(#{target := {native, \"compute\"}, keywords := Keys} = App) ->",
+          "    App#{label := <<\"Compute Settings\">>, keywords := <<\"Compute Settings \",Keys/binary>>};",
+          "catalog_label(App) -> App."
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/erm_cli_apps_tests.erl",
+    "mode": "100644",
+    "base": "1d6781a69c580a557771325a5fc9105606c5034d30ad04da4b32e32d918e8886",
+    "main": "a44aa9fab3cb96ffa0952c6973dbf29cbc08d5fe7bd180711c1e246bb26380e2",
+    "candidate": "028fdb5011a10c38e7b388c9c69dd676df9341567b1fa10f241e8f2f98fade4e",
+    "result": "5af99ff013f8f9241d0f0d01e67e427a25ee7df0453fef0ef4a80c9ac86df562",
+    "edits": [
+      [
+        6,
+        1,
+        [
+          "    ?assertEqual([\"lens\", \"chat\", \"workbench\", \"robotics\", \"locate\", \"compute\", \"dj\", \"games\", \"gym\", \"shop\", \"appearance\", \"packages\","
+        ]
+      ],
+      [
+        74,
+        1,
+        [
+          "    Targets=[{\"lens\",erm_lens,show},{\"chat\",erm_chat,show},{\"workbench\",erm_workbench,show}, {\"robotics\",erm_robotics_sup,start_ui},{\"locate\",erm_locate,show},{\"compute\",erm_compute,show},{\"dj\",erm_dj,show},{\"games\",erm_games,show},"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/doc/erm_codex.md",
+    "mode": "100644",
+    "base": "b4919de9519df4697147165e0f5c62a48cce2292e7010c957ad249effb4cb17c",
+    "main": "51499d8f79cdb75a1bef31bc699930edbec3525822a6ed929cf5a67f949525f3",
+    "candidate": "af012fb8dd5a85e6bf50d91b2e073f9a62312f47627ce012404049a2344c3f37",
+    "result": "9d89d21cd048c367087fd76960bf79e1e85b9674b34e2e32c9c1b69258d91bb4",
+    "edits": [
+      [
+        104,
+        1,
+        [
+          "   **Revise** to replace a Codex candidate. When the composer shows **Enter",
+          "   to revise**, Enter also queues a replacement. Use Shift+Enter for a new",
+          "   line. An unfinished update or recovery keeps keyboard submission off."
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/src/erm_chat_codex.erl",
+    "mode": "100644",
+    "base": "bca1440de068c0520d6d88793ea736f6727b612606360b66b5fef0cd66a65b8e",
+    "main": "4923a8d34df519142bf43c05dff58554f60fa94fc867f80ccbc254f6107b5f5b",
+    "candidate": "ce23a1cce982d86604824f2cbb9f62e7999a3e81d4f221f721af1ce621b940c9",
+    "result": "b7603fbb05c896eca52dfab21ece831d1d6e1b33b3ab6c8735523dc3341f4220",
+    "edits": [
+      [
+        102,
+        2,
+        [
+          "handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]},",
+          "            #{unsent_update := false, report := none, state := State} = S) ->",
+          "    Action = case allowed(revise, State) of true -> revise; false -> send end,",
+          "    case State =:= <<\"review\">> andalso is_binary(maps:get(recovery, S, null)) of",
+          "        true -> {noreply, S};",
+          "        false ->",
+          "            {_, Next} = submit(Action, Text, S), {noreply, Next}",
+          "    end;"
+        ]
+      ],
+      [
+        486,
+        1,
+        [
+          "    Recovering = State =:= <<\"review\">> andalso is_binary(maps:get(recovery, S, null)),",
+          "    Enter = Idle andalso (Send orelse Revise) andalso not Recovering andalso not maps:get(unsent_update, S),"
+        ]
+      ],
+      [
+        490,
+        1,
+        []
+      ],
+      [
+        511,
+        0,
+        [
+          "        {_, _, true} when Enter -> <<\"Enter to revise and queue a replacement · Shift+Enter for a new line\"/utf8>>;"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/src/erm_workbench.erl",
+    "mode": "100644",
+    "base": "4c62e1851559cefcd8817b6a9f5a77add8d6351bb164e3df5884a2d7974d6400",
+    "main": "96b0f500da2bac9fa4a9816d71e80edff62d88f013b9dee2a29e516d1f52b79f",
+    "candidate": "f424fbc1e2ded44153f134868dd52288566eac906497289cb5e08c3806cfc0bc",
+    "result": "143fcd10666dc77ae00c0b45d9396d7d74ad3f0288c30bb9202fb3a4e541c087",
+    "edits": [
+      [
+        200,
+        0,
+        [
+          "handle_info({gtkgs, wb_log_query, keypress, _, ['Return' | _]}, #{log_text := _} = S) ->",
+          "    {noreply, find_log(S)};"
+        ]
+      ],
+      [
+        321,
+        0,
+        [
+          "click(wb_log_top, #{log_text := _, viewer := {_, Pages, _}} = S) ->",
+          "    {noreply, display_page(1, {element(1, Pages), 0, 0}, S)};",
+          "click(wb_log_bottom, #{log_text := _, viewer := {_, Pages, _}} = S) ->",
+          "    Last = tuple_size(Pages),",
+          "    End = char_count(element(Last, Pages)),",
+          "    {noreply, display_page(Last, {element(Last, Pages), End, End}, S)};",
+          "click(wb_log_find, #{log_text := _} = S) ->",
+          "    {noreply, find_log(S)};"
+        ]
+      ],
+      [
+        1303,
+        1,
+        [
+          "action_result(_, {view, #{<<\"log_text\">> := Text}}, S) ->",
+          "    show_view(<<\"Verification log\">>, erm_work_info:clean_log(Text), true, S);"
+        ]
+      ],
+      [
+        2001,
+        0,
+        [
+          "    show_view(Title, Data, false, S).",
+          "",
+          "show_view(Title, Data, IsLog, S) ->"
+        ]
+      ],
+      [
+        2012,
+        1,
+        [
+          "    set(wb_log_bar, {show, IsLog}),",
+          "    set(wb_log_query, {text, <<>>}),",
+          "    S1 = case IsLog of",
+          "        true -> S#{log_text => Text};",
+          "        false -> maps:remove(log_text, S)",
+          "    end,",
+          "    page(0, S1#{viewer := {Title, Pages, 1}})."
+        ]
+      ],
+      [
+        2024,
+        1,
+        [
+          "page(Delta, #{viewer := {_, Pages, Index}} = S) ->",
+          "    display_page(min(tuple_size(Pages), max(1, Index + Delta)), top, S);",
+          "page(_, S) -> S.",
+          "",
+          "display_page(I, Range, #{viewer := {Title, Pages, _}} = S) ->"
+        ]
+      ],
+      [
+        2026,
+        1,
+        []
+      ],
+      [
+        2031,
+        0,
+        [
+          "    set(wb_log_result, {label, <<>>}),"
+        ]
+      ],
+      [
+        2032,
+        1,
+        []
+      ],
+      [
+        2040,
+        3,
+        [
+          "    case Range of",
+          "        top ->",
+          "            set(wb_diff,{text,Page}),",
+          "            set(wb_viewer, {scroll_y, 0});",
+          "        {Visible, Start, End} ->",
+          "            set(wb_diff, [{text, Visible}, {reveal_start, Start}, {reveal_end, End}])",
+          "    end,",
+          "    maps:remove(log_match, S#{viewer := {Title, Pages, I}}).",
+          "",
+          "find_log(#{log_text := Text, viewer := {_, Pages, _}} = S) ->",
+          "    Query = input(wb_log_query),",
+          "    From = case maps:get(log_match, S, none) of",
+          "        {Query, Next} -> Next;",
+          "        _ -> 0",
+          "    end,",
+          "    case Query of",
+          "        <<>> ->",
+          "            set(wb_log_result, {label, \"Enter text\"}),",
+          "            set(wb_log_query, {setfocus, true}),",
+          "            maps:remove(log_match, S);",
+          "        _ ->",
+          "            Match = case binary:match(Text, Query, [{scope, {From, byte_size(Text) - From}}]) of",
+          "                nomatch when From > 0 -> binary:match(Text, Query);",
+          "                Result -> Result",
+          "            end,",
+          "            case Match of",
+          "                nomatch ->",
+          "                    set(wb_log_result, {label, \"No match\"}),",
+          "                    maps:remove(log_match, S);",
+          "                {Pos, Len} ->",
+          "                    {I, Offset} = log_page(Pages, 1, Pos),",
+          "                    Page = element(I, Pages),",
+          "                    %% Include the rest of a match split by the page boundary.",
+          "                    Size = max(byte_size(Page), Offset + Len),",
+          "                    Visible = binary:part(Text, Pos - Offset, Size),",
+          "                    Start = char_count(binary:part(Page, 0, Offset)),",
+          "                    S1 = display_page(I, {Visible, Start, Start + char_count(Query)}, S),",
+          "                    set(wb_log_result, {label, case Pos < From of true -> \"Wrapped\"; false -> \"Found\" end}),",
+          "                    S1#{log_match => {Query, Pos + Len}}",
+          "            end",
+          "    end.",
+          "",
+          "log_page(Pages, I, Pos) ->",
+          "    Size = byte_size(element(I, Pages)),",
+          "    case Pos < Size of",
+          "        true -> {I, Pos};",
+          "        false -> log_page(Pages, I + 1, Pos - Size)",
+          "    end.",
+          "",
+          "%% GtkTextIter offsets count Unicode code points, not UTF-8 bytes.",
+          "char_count(Text) -> length(unicode:characters_to_list(Text))."
+        ]
+      ],
+      [
+        2046,
+        0,
+        [
+          "    set(wb_log_bar, {show, false}),",
+          "    set(wb_log_query, {text, <<>>}),"
+        ]
+      ],
+      [
+        2052,
+        1,
+        [
+          "    maps:without([log_text, log_match], S#{viewer := none})."
+        ]
+      ],
+      [
+        2512,
+        0,
+        [
+          "    LogBar = widget(frame, wb_log_bar, Root, [{orient, horizontal}, {spacing, 8}, {show, false}]),",
+          "    button(LogBar, wb_log_top, \"Top\", []),",
+          "    button(LogBar, wb_log_bottom, \"Bottom\", []),",
+          "    entry(LogBar, wb_log_query, \"Find in log (case-sensitive)\", []),",
+          "    button(LogBar, wb_log_find, \"Find next\", []),",
+          "    label(LogBar, wb_log_result, \"\", \"wb_section\"),"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "bc32e5377846d11ea71a761a5892669cb21048e5aba6edcacd8f1a1f486d917d",
+    "main": "9d7afc31e2c0bba4360b459d8f36e076d1607d649a1ab201f7f881e03eb431cc",
+    "candidate": "791932f47d6b69358d549406fa350103e61958f418a20d069681f78b695ecb13",
+    "result": "88e8e283f1c50acd0847569a3041ef8923d765c5c6d9be9454d5ffabe149e112",
+    "edits": [
+      [
+        965,
+        1,
+        [
+          "    %% Return now acts as Revise. The ordinary send API still cannot replace a candidate."
+        ]
+      ],
+      [
+        970,
+        1,
+        [
+          "    ?assertEqual(true,gtkgs:read(maps:get(cd_composer,WB2),submit_on_enter)),",
+          "    ok = gtkgs:inject(maps:get(cd_composer,WB2), keypress, #{key=>return,text=><<\"fixture-beta\">>}),"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "bc32e5377846d11ea71a761a5892669cb21048e5aba6edcacd8f1a1f486d917d",
+    "main": "b9111af593cf272a8a2319fbc4473afec6ff42902afe6e2469235669fb5cf96a",
+    "candidate": "791932f47d6b69358d549406fa350103e61958f418a20d069681f78b695ecb13",
+    "result": "18ab1d2db950ae2e63d0baee199640cb605f5161a469bbdb72e8b55b66ace1cd",
+    "edits": [
+      [
+        991,
+        1,
+        [
+          "    %% Return now acts as Revise. The ordinary send API still cannot replace a candidate."
+        ]
+      ],
+      [
+        996,
+        1,
+        [
+          "    ?assertEqual(true,gtkgs:read(maps:get(cd_composer,WB2),submit_on_enter)),",
+          "    ok = gtkgs:inject(maps:get(cd_composer,WB2), keypress, #{key=>return,text=><<\"fixture-beta\">>}),"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "bc32e5377846d11ea71a761a5892669cb21048e5aba6edcacd8f1a1f486d917d",
+    "main": "9d7a7aeeac757722dfaa8bf29eb9c76c051f03eeef918300b5aa80f5e4d6f5cb",
+    "candidate": "791932f47d6b69358d549406fa350103e61958f418a20d069681f78b695ecb13",
+    "result": "6b3b166bbf9f4ef6974bcbc05aa7a7f74d1451887b5a40ef20d55ee9befd305e",
+    "edits": [
+      [
+        966,
+        1,
+        [
+          "    %% Return now acts as Revise. The ordinary send API still cannot replace a candidate."
+        ]
+      ],
+      [
+        971,
+        1,
+        [
+          "    ?assertEqual(true,gtkgs:read(maps:get(cd_composer,WB2),submit_on_enter)),",
+          "    ok = gtkgs:inject(maps:get(cd_composer,WB2), keypress, #{key=>return,text=><<\"fixture-beta\">>}),"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "bc32e5377846d11ea71a761a5892669cb21048e5aba6edcacd8f1a1f486d917d",
+    "main": "88502607684403727e574efd68e1fabbc0f92ca19f9d768e3ed8844c525e2b72",
+    "candidate": "791932f47d6b69358d549406fa350103e61958f418a20d069681f78b695ecb13",
+    "result": "aabd8bf9714c310cfc85c2c1ed42ae33dfb2d07cb6910364a54d6e45d7633b5e",
+    "edits": [
+      [
+        992,
+        1,
+        [
+          "    %% Return now acts as Revise. The ordinary send API still cannot replace a candidate."
+        ]
+      ],
+      [
+        997,
+        1,
+        [
+          "    ?assertEqual(true,gtkgs:read(maps:get(cd_composer,WB2),submit_on_enter)),",
+          "    ok = gtkgs:inject(maps:get(cd_composer,WB2), keypress, #{key=>return,text=><<\"fixture-beta\">>}),"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5d3eac3c4a638a2f8561d8e86d66060eb634ed761fd1f7c79178a727798d6ca0",
+    "main": "9d7afc31e2c0bba4360b459d8f36e076d1607d649a1ab201f7f881e03eb431cc",
+    "candidate": "0076c270fe6d47506391dadfbb571b8230f641671e275d3d166bb8b5ad83c814",
+    "result": "b9111af593cf272a8a2319fbc4473afec6ff42902afe6e2469235669fb5cf96a",
+    "edits": [
+      [
+        577,
+        0,
+        [
+          "    ?assertEqual(Button =:= wb_log, gtkgs:read(W(wb_log_bar), show)),",
+          "    case Button of",
+          "        wb_log ->",
+          "            Log = gtkgs:read(W(wb_diff), text),",
+          "            Click = fun(Name) -> press(Pid,W,Name) end,",
+          "            Result = fun(Label) ->",
+          "                wait(fun() -> gtkgs:read(W(wb_log_result), label) =:= Label end)",
+          "            end,",
+          "            ok = gtkgs:config(W(wb_log_query), {text, <<\"missing-erm-log-fixture\">>}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"No match\">>),",
+          "            ok = gtkgs:config(W(wb_log_query), {text, Expected}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"Found\">>),",
+          "            ?assertEqual(Expected, gtkgs:read(W(wb_diff), selected_text)),",
+          "            [Click(wb_log_find) || _ <- binary:matches(Log, Expected)],",
+          "            Result(<<\"Wrapped\">>),",
+          "            Click(wb_log_bottom),",
+          "            Result(<<>>),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) ==",
+          "                          gtkgs:read(W(wb_viewer), scroll_max) end),",
+          "            Click(wb_log_top),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) == 0 end),",
+          "            ?assertEqual(Log, gtkgs:read(W(wb_diff), text));",
+          "        _ -> ok",
+          "    end,"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5d3eac3c4a638a2f8561d8e86d66060eb634ed761fd1f7c79178a727798d6ca0",
+    "main": "88e8e283f1c50acd0847569a3041ef8923d765c5c6d9be9454d5ffabe149e112",
+    "candidate": "0076c270fe6d47506391dadfbb571b8230f641671e275d3d166bb8b5ad83c814",
+    "result": "18ab1d2db950ae2e63d0baee199640cb605f5161a469bbdb72e8b55b66ace1cd",
+    "edits": [
+      [
+        577,
+        0,
+        [
+          "    ?assertEqual(Button =:= wb_log, gtkgs:read(W(wb_log_bar), show)),",
+          "    case Button of",
+          "        wb_log ->",
+          "            Log = gtkgs:read(W(wb_diff), text),",
+          "            Click = fun(Name) -> press(Pid,W,Name) end,",
+          "            Result = fun(Label) ->",
+          "                wait(fun() -> gtkgs:read(W(wb_log_result), label) =:= Label end)",
+          "            end,",
+          "            ok = gtkgs:config(W(wb_log_query), {text, <<\"missing-erm-log-fixture\">>}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"No match\">>),",
+          "            ok = gtkgs:config(W(wb_log_query), {text, Expected}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"Found\">>),",
+          "            ?assertEqual(Expected, gtkgs:read(W(wb_diff), selected_text)),",
+          "            [Click(wb_log_find) || _ <- binary:matches(Log, Expected)],",
+          "            Result(<<\"Wrapped\">>),",
+          "            Click(wb_log_bottom),",
+          "            Result(<<>>),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) ==",
+          "                          gtkgs:read(W(wb_viewer), scroll_max) end),",
+          "            Click(wb_log_top),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) == 0 end),",
+          "            ?assertEqual(Log, gtkgs:read(W(wb_diff), text));",
+          "        _ -> ok",
+          "    end,"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5d3eac3c4a638a2f8561d8e86d66060eb634ed761fd1f7c79178a727798d6ca0",
+    "main": "9d7a7aeeac757722dfaa8bf29eb9c76c051f03eeef918300b5aa80f5e4d6f5cb",
+    "candidate": "0076c270fe6d47506391dadfbb571b8230f641671e275d3d166bb8b5ad83c814",
+    "result": "88502607684403727e574efd68e1fabbc0f92ca19f9d768e3ed8844c525e2b72",
+    "edits": [
+      [
+        578,
+        0,
+        [
+          "    ?assertEqual(Button =:= wb_log, gtkgs:read(W(wb_log_bar), show)),",
+          "    case Button of",
+          "        wb_log ->",
+          "            Log = gtkgs:read(W(wb_diff), text),",
+          "            Click = fun(Name) -> press(Pid,W,Name) end,",
+          "            Result = fun(Label) ->",
+          "                wait(fun() -> gtkgs:read(W(wb_log_result), label) =:= Label end)",
+          "            end,",
+          "            ok = gtkgs:config(W(wb_log_query), {text, <<\"missing-erm-log-fixture\">>}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"No match\">>),",
+          "            ok = gtkgs:config(W(wb_log_query), {text, Expected}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"Found\">>),",
+          "            ?assertEqual(Expected, gtkgs:read(W(wb_diff), selected_text)),",
+          "            [Click(wb_log_find) || _ <- binary:matches(Log, Expected)],",
+          "            Result(<<\"Wrapped\">>),",
+          "            Click(wb_log_bottom),",
+          "            Result(<<>>),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) ==",
+          "                          gtkgs:read(W(wb_viewer), scroll_max) end),",
+          "            Click(wb_log_top),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) == 0 end),",
+          "            ?assertEqual(Log, gtkgs:read(W(wb_diff), text));",
+          "        _ -> ok",
+          "    end,"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5d3eac3c4a638a2f8561d8e86d66060eb634ed761fd1f7c79178a727798d6ca0",
+    "main": "6b3b166bbf9f4ef6974bcbc05aa7a7f74d1451887b5a40ef20d55ee9befd305e",
+    "candidate": "0076c270fe6d47506391dadfbb571b8230f641671e275d3d166bb8b5ad83c814",
+    "result": "aabd8bf9714c310cfc85c2c1ed42ae33dfb2d07cb6910364a54d6e45d7633b5e",
+    "edits": [
+      [
+        578,
+        0,
+        [
+          "    ?assertEqual(Button =:= wb_log, gtkgs:read(W(wb_log_bar), show)),",
+          "    case Button of",
+          "        wb_log ->",
+          "            Log = gtkgs:read(W(wb_diff), text),",
+          "            Click = fun(Name) -> press(Pid,W,Name) end,",
+          "            Result = fun(Label) ->",
+          "                wait(fun() -> gtkgs:read(W(wb_log_result), label) =:= Label end)",
+          "            end,",
+          "            ok = gtkgs:config(W(wb_log_query), {text, <<\"missing-erm-log-fixture\">>}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"No match\">>),",
+          "            ok = gtkgs:config(W(wb_log_query), {text, Expected}),",
+          "            Click(wb_log_find),",
+          "            Result(<<\"Found\">>),",
+          "            ?assertEqual(Expected, gtkgs:read(W(wb_diff), selected_text)),",
+          "            [Click(wb_log_find) || _ <- binary:matches(Log, Expected)],",
+          "            Result(<<\"Wrapped\">>),",
+          "            Click(wb_log_bottom),",
+          "            Result(<<>>),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) ==",
+          "                          gtkgs:read(W(wb_viewer), scroll_max) end),",
+          "            Click(wb_log_top),",
+          "            wait(fun() -> gtkgs:read(W(wb_viewer), scroll_y) == 0 end),",
+          "            ?assertEqual(Log, gtkgs:read(W(wb_diff), text));",
+          "        _ -> ok",
+          "    end,"
+        ]
+      ]
+    ]
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5dd56be021c7d47f26b60a45285dee5cbab18e35fb7ff68bc98778cd2b74ff7d",
+    "main": "9d7afc31e2c0bba4360b459d8f36e076d1607d649a1ab201f7f881e03eb431cc",
+    "candidate": "c3f72586274d1a5f9a8d0aea74e60fa9fc239c6bc1ecd9ff0c32f255e022279a",
+    "result": "9d7a7aeeac757722dfaa8bf29eb9c76c051f03eeef918300b5aa80f5e4d6f5cb",
+    "edits": [
+      [
+        30,
+        0,
+        [
+          "        panel_preview(Pid, Repo, Widgets),"
+        ]
+      ],
+      [
+        1389,
+        0,
+        [
+          "%% A safe panel dispatch proposal goes straight to a private EUnit preview.",
+          "%% It must never open a conflict editor or grant acceptance on its own.",
+          "panel_preview(WB, Repo, Widgets) ->",
+          "    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,",
+          "    Run = fun(Args) -> {ok, R} = erm_work:request([\"--repo\", Repo | Args]), R end,",
+          "    W = widget_lookup(WB, Widgets),",
+          "    Read = reader(W),",
+          "    Panel = <<\"apps/erm/src/erm_panel.erl\">>,",
+          "    Write = fun(Root,Text) ->",
+          "        File = filename:join(Root, Panel),",
+          "        ok = filelib:ensure_dir(File),",
+          "        ok = file:write_file(File,Text)",
+          "    end,",
+          "    Old = <<\"-module(erm_panel).\\n-export([click/2]).\\n\"",
+          "            \"click({focus,I},S) -> {focus,I,S};\\nclick(_,S) -> S.\\n\">>,",
+          "    Add = fun(B) -> binary:replace(B,<<\"click(_,S)\">>,",
+          "        <<\"click({apps,I},S) -> {menu,I,S};\\nclick(_,S)\">>) end,",
+          "    Left = binary:replace(Old,<<\"{focus,I,S}\">>,<<\"{select,I,S}\">>),",
+          "    Write(Repo,Old),",
+          "    Git([\"add\",\"--\",Panel]),",
+          "    Git([\"commit\",\"-qm\",\"panel baseline\"]),",
+          "    Query = <<\"panelautoclick\">>,",
+          "    #{<<\"id\">> := Id} = Run([\"session\", Query, \"--scope\", \"apps/erm\"]),",
+          "    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),",
+          "    Write(Workspace,Add(Old)),",
+          "    #{<<\"status\">> := <<\"verification_queued\">>} = erm_work_codex:submit(Context),",
+          "    Write(Repo,Left),",
+          "    Git([\"commit\",\"-qam\",\"new focus handler\"]),",
+          "    Main = Git([\"rev-parse\",\"HEAD\"]),",
+          "    #{<<\"results\">> := [#{<<\"id\">> := Id, <<\"state\">> := <<\"verified\">>,",
+          "                         <<\"candidate\">> := Candidate, <<\"preview\">> := Preview}]} =",
+          "        erm_work_auto:once(Repo, <<\"eunit\">>),",
+          "    ?assertEqual(Add(Left),erm_work_git:raw(Repo,[\"show\",<<Preview/binary,\":\",Panel/binary>>])),",
+          "    ?assertEqual(<<Main/binary,\" \",Candidate/binary>>,Git([\"show\",\"-s\",\"--format=%P\",Preview])),",
+          "    ?assertEqual(Main,Git([\"rev-parse\",\"HEAD\"])),",
+          "    ok = gtkgs:config(W(wb_query), {text, Query}),",
+          "    press(WB,W,wb_find),",
+          "    wait(fun() -> case sys:get_state(WB) of",
+          "        #{job := idle, selected := Id, item := #{<<\"state\">> := <<\"verified\">>}} -> true;",
+          "        _ -> false",
+          "    end end),",
+          "    ?assertNot(Read(wb_conflict_panel, show)),",
+          "    ?assertNot(Read(wb_confirm, show)),",
+          "    ?assertNot(Read(wb_conflicts, show)),",
+          "    ?assert(Read(wb_accept, show) andalso Read(wb_accept, enable)).",
+          ""
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5dd56be021c7d47f26b60a45285dee5cbab18e35fb7ff68bc98778cd2b74ff7d",
+    "main": "88e8e283f1c50acd0847569a3041ef8923d765c5c6d9be9454d5ffabe149e112",
+    "candidate": "c3f72586274d1a5f9a8d0aea74e60fa9fc239c6bc1ecd9ff0c32f255e022279a",
+    "result": "6b3b166bbf9f4ef6974bcbc05aa7a7f74d1451887b5a40ef20d55ee9befd305e",
+    "edits": [
+      [
+        30,
+        0,
+        [
+          "        panel_preview(Pid, Repo, Widgets),"
+        ]
+      ],
+      [
+        1390,
+        0,
+        [
+          "%% A safe panel dispatch proposal goes straight to a private EUnit preview.",
+          "%% It must never open a conflict editor or grant acceptance on its own.",
+          "panel_preview(WB, Repo, Widgets) ->",
+          "    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,",
+          "    Run = fun(Args) -> {ok, R} = erm_work:request([\"--repo\", Repo | Args]), R end,",
+          "    W = widget_lookup(WB, Widgets),",
+          "    Read = reader(W),",
+          "    Panel = <<\"apps/erm/src/erm_panel.erl\">>,",
+          "    Write = fun(Root,Text) ->",
+          "        File = filename:join(Root, Panel),",
+          "        ok = filelib:ensure_dir(File),",
+          "        ok = file:write_file(File,Text)",
+          "    end,",
+          "    Old = <<\"-module(erm_panel).\\n-export([click/2]).\\n\"",
+          "            \"click({focus,I},S) -> {focus,I,S};\\nclick(_,S) -> S.\\n\">>,",
+          "    Add = fun(B) -> binary:replace(B,<<\"click(_,S)\">>,",
+          "        <<\"click({apps,I},S) -> {menu,I,S};\\nclick(_,S)\">>) end,",
+          "    Left = binary:replace(Old,<<\"{focus,I,S}\">>,<<\"{select,I,S}\">>),",
+          "    Write(Repo,Old),",
+          "    Git([\"add\",\"--\",Panel]),",
+          "    Git([\"commit\",\"-qm\",\"panel baseline\"]),",
+          "    Query = <<\"panelautoclick\">>,",
+          "    #{<<\"id\">> := Id} = Run([\"session\", Query, \"--scope\", \"apps/erm\"]),",
+          "    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),",
+          "    Write(Workspace,Add(Old)),",
+          "    #{<<\"status\">> := <<\"verification_queued\">>} = erm_work_codex:submit(Context),",
+          "    Write(Repo,Left),",
+          "    Git([\"commit\",\"-qam\",\"new focus handler\"]),",
+          "    Main = Git([\"rev-parse\",\"HEAD\"]),",
+          "    #{<<\"results\">> := [#{<<\"id\">> := Id, <<\"state\">> := <<\"verified\">>,",
+          "                         <<\"candidate\">> := Candidate, <<\"preview\">> := Preview}]} =",
+          "        erm_work_auto:once(Repo, <<\"eunit\">>),",
+          "    ?assertEqual(Add(Left),erm_work_git:raw(Repo,[\"show\",<<Preview/binary,\":\",Panel/binary>>])),",
+          "    ?assertEqual(<<Main/binary,\" \",Candidate/binary>>,Git([\"show\",\"-s\",\"--format=%P\",Preview])),",
+          "    ?assertEqual(Main,Git([\"rev-parse\",\"HEAD\"])),",
+          "    ok = gtkgs:config(W(wb_query), {text, Query}),",
+          "    press(WB,W,wb_find),",
+          "    wait(fun() -> case sys:get_state(WB) of",
+          "        #{job := idle, selected := Id, item := #{<<\"state\">> := <<\"verified\">>}} -> true;",
+          "        _ -> false",
+          "    end end),",
+          "    ?assertNot(Read(wb_conflict_panel, show)),",
+          "    ?assertNot(Read(wb_confirm, show)),",
+          "    ?assertNot(Read(wb_conflicts, show)),",
+          "    ?assert(Read(wb_accept, show) andalso Read(wb_accept, enable)).",
+          ""
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5dd56be021c7d47f26b60a45285dee5cbab18e35fb7ff68bc98778cd2b74ff7d",
+    "main": "b9111af593cf272a8a2319fbc4473afec6ff42902afe6e2469235669fb5cf96a",
+    "candidate": "c3f72586274d1a5f9a8d0aea74e60fa9fc239c6bc1ecd9ff0c32f255e022279a",
+    "result": "88502607684403727e574efd68e1fabbc0f92ca19f9d768e3ed8844c525e2b72",
+    "edits": [
+      [
+        30,
+        0,
+        [
+          "        panel_preview(Pid, Repo, Widgets),"
+        ]
+      ],
+      [
+        1415,
+        0,
+        [
+          "%% A safe panel dispatch proposal goes straight to a private EUnit preview.",
+          "%% It must never open a conflict editor or grant acceptance on its own.",
+          "panel_preview(WB, Repo, Widgets) ->",
+          "    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,",
+          "    Run = fun(Args) -> {ok, R} = erm_work:request([\"--repo\", Repo | Args]), R end,",
+          "    W = widget_lookup(WB, Widgets),",
+          "    Read = reader(W),",
+          "    Panel = <<\"apps/erm/src/erm_panel.erl\">>,",
+          "    Write = fun(Root,Text) ->",
+          "        File = filename:join(Root, Panel),",
+          "        ok = filelib:ensure_dir(File),",
+          "        ok = file:write_file(File,Text)",
+          "    end,",
+          "    Old = <<\"-module(erm_panel).\\n-export([click/2]).\\n\"",
+          "            \"click({focus,I},S) -> {focus,I,S};\\nclick(_,S) -> S.\\n\">>,",
+          "    Add = fun(B) -> binary:replace(B,<<\"click(_,S)\">>,",
+          "        <<\"click({apps,I},S) -> {menu,I,S};\\nclick(_,S)\">>) end,",
+          "    Left = binary:replace(Old,<<\"{focus,I,S}\">>,<<\"{select,I,S}\">>),",
+          "    Write(Repo,Old),",
+          "    Git([\"add\",\"--\",Panel]),",
+          "    Git([\"commit\",\"-qm\",\"panel baseline\"]),",
+          "    Query = <<\"panelautoclick\">>,",
+          "    #{<<\"id\">> := Id} = Run([\"session\", Query, \"--scope\", \"apps/erm\"]),",
+          "    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),",
+          "    Write(Workspace,Add(Old)),",
+          "    #{<<\"status\">> := <<\"verification_queued\">>} = erm_work_codex:submit(Context),",
+          "    Write(Repo,Left),",
+          "    Git([\"commit\",\"-qam\",\"new focus handler\"]),",
+          "    Main = Git([\"rev-parse\",\"HEAD\"]),",
+          "    #{<<\"results\">> := [#{<<\"id\">> := Id, <<\"state\">> := <<\"verified\">>,",
+          "                         <<\"candidate\">> := Candidate, <<\"preview\">> := Preview}]} =",
+          "        erm_work_auto:once(Repo, <<\"eunit\">>),",
+          "    ?assertEqual(Add(Left),erm_work_git:raw(Repo,[\"show\",<<Preview/binary,\":\",Panel/binary>>])),",
+          "    ?assertEqual(<<Main/binary,\" \",Candidate/binary>>,Git([\"show\",\"-s\",\"--format=%P\",Preview])),",
+          "    ?assertEqual(Main,Git([\"rev-parse\",\"HEAD\"])),",
+          "    ok = gtkgs:config(W(wb_query), {text, Query}),",
+          "    press(WB,W,wb_find),",
+          "    wait(fun() -> case sys:get_state(WB) of",
+          "        #{job := idle, selected := Id, item := #{<<\"state\">> := <<\"verified\">>}} -> true;",
+          "        _ -> false",
+          "    end end),",
+          "    ?assertNot(Read(wb_conflict_panel, show)),",
+          "    ?assertNot(Read(wb_confirm, show)),",
+          "    ?assertNot(Read(wb_conflicts, show)),",
+          "    ?assert(Read(wb_accept, show) andalso Read(wb_accept, enable)).",
+          ""
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl",
+    "mode": "100644",
+    "base": "5dd56be021c7d47f26b60a45285dee5cbab18e35fb7ff68bc98778cd2b74ff7d",
+    "main": "18ab1d2db950ae2e63d0baee199640cb605f5161a469bbdb72e8b55b66ace1cd",
+    "candidate": "c3f72586274d1a5f9a8d0aea74e60fa9fc239c6bc1ecd9ff0c32f255e022279a",
+    "result": "aabd8bf9714c310cfc85c2c1ed42ae33dfb2d07cb6910364a54d6e45d7633b5e",
+    "edits": [
+      [
+        30,
+        0,
+        [
+          "        panel_preview(Pid, Repo, Widgets),"
+        ]
+      ],
+      [
+        1416,
+        0,
+        [
+          "%% A safe panel dispatch proposal goes straight to a private EUnit preview.",
+          "%% It must never open a conflict editor or grant acceptance on its own.",
+          "panel_preview(WB, Repo, Widgets) ->",
+          "    Git = fun(Args) -> erm_work_git:git(Repo, Args) end,",
+          "    Run = fun(Args) -> {ok, R} = erm_work:request([\"--repo\", Repo | Args]), R end,",
+          "    W = widget_lookup(WB, Widgets),",
+          "    Read = reader(W),",
+          "    Panel = <<\"apps/erm/src/erm_panel.erl\">>,",
+          "    Write = fun(Root,Text) ->",
+          "        File = filename:join(Root, Panel),",
+          "        ok = filelib:ensure_dir(File),",
+          "        ok = file:write_file(File,Text)",
+          "    end,",
+          "    Old = <<\"-module(erm_panel).\\n-export([click/2]).\\n\"",
+          "            \"click({focus,I},S) -> {focus,I,S};\\nclick(_,S) -> S.\\n\">>,",
+          "    Add = fun(B) -> binary:replace(B,<<\"click(_,S)\">>,",
+          "        <<\"click({apps,I},S) -> {menu,I,S};\\nclick(_,S)\">>) end,",
+          "    Left = binary:replace(Old,<<\"{focus,I,S}\">>,<<\"{select,I,S}\">>),",
+          "    Write(Repo,Old),",
+          "    Git([\"add\",\"--\",Panel]),",
+          "    Git([\"commit\",\"-qm\",\"panel baseline\"]),",
+          "    Query = <<\"panelautoclick\">>,",
+          "    #{<<\"id\">> := Id} = Run([\"session\", Query, \"--scope\", \"apps/erm\"]),",
+          "    Context = #{dir := Workspace} = erm_work_codex:open(Repo, Id),",
+          "    Write(Workspace,Add(Old)),",
+          "    #{<<\"status\">> := <<\"verification_queued\">>} = erm_work_codex:submit(Context),",
+          "    Write(Repo,Left),",
+          "    Git([\"commit\",\"-qam\",\"new focus handler\"]),",
+          "    Main = Git([\"rev-parse\",\"HEAD\"]),",
+          "    #{<<\"results\">> := [#{<<\"id\">> := Id, <<\"state\">> := <<\"verified\">>,",
+          "                         <<\"candidate\">> := Candidate, <<\"preview\">> := Preview}]} =",
+          "        erm_work_auto:once(Repo, <<\"eunit\">>),",
+          "    ?assertEqual(Add(Left),erm_work_git:raw(Repo,[\"show\",<<Preview/binary,\":\",Panel/binary>>])),",
+          "    ?assertEqual(<<Main/binary,\" \",Candidate/binary>>,Git([\"show\",\"-s\",\"--format=%P\",Preview])),",
+          "    ?assertEqual(Main,Git([\"rev-parse\",\"HEAD\"])),",
+          "    ok = gtkgs:config(W(wb_query), {text, Query}),",
+          "    press(WB,W,wb_find),",
+          "    wait(fun() -> case sys:get_state(WB) of",
+          "        #{job := idle, selected := Id, item := #{<<\"state\">> := <<\"verified\">>}} -> true;",
+          "        _ -> false",
+          "    end end),",
+          "    ?assertNot(Read(wb_conflict_panel, show)),",
+          "    ?assertNot(Read(wb_confirm, show)),",
+          "    ?assertNot(Read(wb_conflicts, show)),",
+          "    ?assert(Read(wb_accept, show) andalso Read(wb_accept, enable)).",
+          ""
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/src/erm_panel.erl",
+    "mode": "100644",
+    "base": "40723f19ca16d68d028c943dff4b8dca8d870d4f3aba48375458022ba217cbd6",
+    "main": "760172c0a01046fb1541b70348ea04f8cd688c83b98f7e43c9cb47486efe09d3",
+    "candidate": "b05bbf35334332d59bac8e429aa3ee982a2eab723b84219a2c66cf8b4e1e2daf",
+    "result": "d3e2586401d3747c79863dddd6bd38831a4ebbf383d40bd83c3870182b7b333d",
+    "edits": [
+      [
+        175,
+        1,
+        [
+          "handle_info({panel_hook,show_menu},#{popup:=#{kind:=menu}=P}=S) ->",
+          "    {noreply,S#{popup=>erm_panel_flyout:pin(P)}};",
+          "handle_info({panel_hook,show_menu},S) -> {noreply,open(menu,focused(S),true,S)};",
+          "handle_info({panel_hook,close_menu},#{popup:=#{kind:=menu}}=S) -> {noreply,close(S)};",
+          "handle_info({panel_hook,Kind},S) when Kind=:=menu; Kind=:=clock; Kind=:=activity; Kind=:=kdeconnect; Kind=:=wifi ->"
+        ]
+      ],
+      [
+        231,
+        0,
+        [
+          "handle_info({app_catalog,Win,Rows},#{popup:=#{kind:=menu,win:=Win}=P}=S) ->",
+          "    {noreply,S#{popup=>erm_panel_apps:loaded(P,Rows)}};",
+          "handle_info({gtkgs,E,change,apps,[#{text:=T}]},#{popup:=#{kind:=menu,entry:=E}=P}=S) ->",
+          "    {noreply,S#{popup=>erm_panel_apps:search(P,T)}};",
+          "handle_info({gtkgs,E,keypress,_,['Return',T]},#{popup:=#{kind:=menu,entry:=E}=P}=S) ->",
+          "    {noreply,click(erm_panel_apps:first(P,T),S)};"
+        ]
+      ],
+      [
+        308,
+        0,
+        [
+          "click({app_view,Win,Action},#{popup:=#{kind:=menu,win:=Win}=P}=S) ->",
+          "    S#{popup=>erm_panel_apps:navigate(P,Action)};",
+          "click({app_row,Win,Id},#{popup:=#{kind:=menu,win:=Win}=P}=S) ->",
+          "    click(erm_panel_apps:choose(P,Id),S);",
+          "click({desktop,_,_}=Value,S) ->",
+          "    Closed = close(S),",
+          "    spawn(fun() ->",
+          "        case erm_appmenu:activate(Value) of",
+          "            ok -> ok;",
+          "            {error,Msg} -> erm_menu_exec:status(\"notify-send\",[\"--\",\"Applications\",Msg],2000)",
+          "        end",
+          "    end),",
+          "    Closed;"
+        ]
+      ]
+    ],
+    "migration": "desktop_menu"
+  },
+  {
+    "path": "apps/erm/src/erm_panel_flyout.erl",
+    "mode": "100644",
+    "base": "21f74e2bd8e9f6f5bb5240748b5a89035e15859b6ef1a38402c3342f171116cd",
+    "main": "3e436fb1cafff86ad0e834f97dfb128674c9898017b380feb0d2d6b102031bd0",
+    "candidate": "8783c42d65fc010d129c304ddb46c064cc1ab3b42ea9a645b1db992ab56276c6",
+    "result": "dbbd5ceb5e5c9869926b8c9fb04a68c0d96f466863ec81d91a8ca556ac73dc31",
+    "edits": [
+      [
+        33,
+        0,
+        [
+          "        menu when not Touch -> erm_panel_apps:open(Sheet,P,Content);"
+        ]
+      ],
+      [
+        105,
+        1,
+        [
+          "    {\"Applications\",{left,640,610},Extra++Devices};"
+        ]
+      ],
+      [
+        141,
+        13,
+        []
+      ]
+    ],
+    "migration": "desktop_menu"
+  },
+  {
+    "path": "apps/erm/src/erm_panel_hlwm.erl",
+    "mode": "100644",
+    "base": "567594390d4b50c5373ad61277f77ca0528153890bc564aad02681f64e3af219",
+    "main": "49885d3c21f74bff17a7035478802dfe4aa42bef9d31ed27121a55fda3c528b9",
+    "candidate": "ed04cb00ac0886f7919be18346f16d8b351f12b3e68c245da5bf193161728e1b",
+    "result": "12a4e48cc46251815fa6d49558201918c6af07994dd090e43684569bc700a9ac",
+    "edits": [
+      [
+        279,
+        0,
+        [
+          "event(<<\"erm_panel\\tmenu\">>) -> menu;",
+          "event(<<\"erm_panel\\tshow_menu\">>) -> show_menu;",
+          "event(<<\"erm_panel\\tclose_menu\">>) -> close_menu;"
+        ]
+      ]
+    ],
+    "migration": "desktop_menu"
+  },
+  {
+    "path": "apps/erm/src/erm_panel_view.erl",
+    "mode": "100644",
+    "base": "a3b23da6651586d6acf372a47198163644de7849eb0e5beece1d56032c5ea17a",
+    "main": "7e755fd8d73f04d92d9a9dd66b78d23097c4f652e791534415be0fd709ff6392",
+    "candidate": "bf89911e9a7cb649e83f0e71a9f1baa4b54330d4c18b2fc0ddf54c41d0cbb982",
+    "result": "14bcca693a0e03e781c6f1a358462433136bd3efb84ef0307d0be037890a1d80",
+    "edits": [
+      [
+        650,
+        0,
+        [
+          ".ep .ep_apps { margin-top: 6px; }",
+          ".ep .ep_sections { margin-right: 10px; }",
+          ".ep .ep_sheet button.ep_app { min-height: 44px; padding: 2px 8px; background-color: {{card}}; }",
+          ".ep .ep_sheet button.ep_app.ep_active { background-color: {{tint}}; color: {{accent_text}}; }",
+          ".ep .ep_sheet button.ep_app:hover { background-color: {{hover}}; }"
+        ]
+      ]
+    ],
+    "migration": "desktop_menu"
+  },
+  {
+    "path": "apps/erm/test/panel_otp/run.escript",
+    "mode": "100755",
+    "base": "556e93dbc7694e8fd6b05825ff15465e9630aa728f3f90e7b31a444784fe3ff2",
+    "main": "0bee61e7775c5f5e5334e283ab4f78c0504b40672cbac8a9f85fa0647fa9ecdd",
+    "candidate": "070a34551008cc70abfbfc1b4db97fc00a5be39bd82c7fb1f63117276b9a7c6a",
+    "result": "24dd0a25a387d68d2cd9a8e03739973349fc20a7932d469e86b87b2b6fa28bd5",
+    "edits": [
+      [
+        12,
+        1,
+        [
+          "                 \"erm_dm_ops.erl\",\"hlwm_events.erl\",\"erm_theme.erl\",\"gtkgs.erl\",",
+          "                 \"erm_menu_model.erl\",\"erm_cli_apps.erl\"]],"
+        ]
+      ]
+    ],
+    "migration": "desktop_menu"
+  },
+  {
+    "migration": "desktop_menu",
+    "paths": [
+      "apps/erm/doc/erm_menu.md",
+      "apps/erm/priv/herbstluftwm/README.erm.md",
+      "apps/erm/priv/herbstluftwm/bin/app-menu.sh",
+      "apps/erm/priv/herbstluftwm/conf.d/50-keybindings.sh",
+      "apps/erm/src/erm_panel.erl",
+      "apps/erm/src/erm_panel_apps.erl",
+      "apps/erm/src/erm_panel_flyout.erl",
+      "apps/erm/src/erm_panel_hlwm.erl",
+      "apps/erm/src/erm_panel_view.erl",
+      "apps/erm/test/dev_reload_isolated/erm_dev_reload_tests.erl",
+      "apps/erm/test/dev_reload_isolated/run.sh",
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_playback_tests.erl",
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_starter_tests.erl",
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_tests.erl",
+      "apps/erm/test/dj_catalog_isolated/run.sh",
+      "apps/erm/test/dj_dependency_isolated/erm_dj_dependency_tests.erl",
+      "apps/erm/test/dj_dependency_isolated/run.sh",
+      "apps/erm/test/dj_http_isolated/erm_dj_http_protocol_tests.erl",
+      "apps/erm/test/dj_http_isolated/run.sh",
+      "apps/erm/test/dj_intent_isolated/erm_dj_intent_transport_tests.erl",
+      "apps/erm/test/dj_intent_isolated/run.sh",
+      "apps/erm/test/dj_service_isolated/erm_dj_service_tests.erl",
+      "apps/erm/test/dj_service_isolated/run.sh",
+      "apps/erm/test/dj_session_isolated/erm_dj_session_tests.erl",
+      "apps/erm/test/dj_session_isolated/run.sh",
+      "apps/erm/test/dj_ui_isolated/erm_dj_ui_tests.erl",
+      "apps/erm/test/dj_ui_isolated/run.escript",
+      "apps/erm/test/erm_isolated_eunit.erl",
+      "apps/erm/test/herbst_isolated/test_menu.py",
+      "apps/erm/test/panel_otp/erm_panel_apps_tests.erl",
+      "apps/erm/test/panel_otp/erm_panel_hlwm_tests.erl",
+      "apps/erm/test/panel_otp/run.escript"
+    ],
+    "inputs": "b2d5f04f5b58cd3596f8ba7ff2c31ac097f883af0ac6e97291644e5295ad2d3e",
+    "retain": [
+      "apps/erm/test/dev_reload_isolated/erm_dev_reload_tests.erl",
+      "apps/erm/test/dev_reload_isolated/run.sh",
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_playback_tests.erl",
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_starter_tests.erl",
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_tests.erl",
+      "apps/erm/test/dj_catalog_isolated/run.sh",
+      "apps/erm/test/dj_dependency_isolated/erm_dj_dependency_tests.erl",
+      "apps/erm/test/dj_dependency_isolated/run.sh",
+      "apps/erm/test/dj_http_isolated/erm_dj_http_protocol_tests.erl",
+      "apps/erm/test/dj_http_isolated/run.sh",
+      "apps/erm/test/dj_intent_isolated/erm_dj_intent_transport_tests.erl",
+      "apps/erm/test/dj_intent_isolated/run.sh",
+      "apps/erm/test/dj_service_isolated/erm_dj_service_tests.erl",
+      "apps/erm/test/dj_service_isolated/run.sh",
+      "apps/erm/test/dj_session_isolated/erm_dj_session_tests.erl",
+      "apps/erm/test/dj_session_isolated/run.sh",
+      "apps/erm/test/dj_ui_isolated/erm_dj_ui_tests.erl",
+      "apps/erm/test/dj_ui_isolated/run.escript",
+      "apps/erm/test/erm_isolated_eunit.erl"
+    ],
+    "required": {
+      "apps/erm/test/dev_reload_isolated/erm_dev_reload_tests.erl": [
+        "ea4607cf17b24287fd1c3111cfe6773bf04b93aa"
+      ],
+      "apps/erm/test/dev_reload_isolated/run.sh": [
+        "43f175e030d379f00e727a105f4c3b130a46c395"
+      ],
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_playback_tests.erl": [
+        "f4be689d971f7d1fb286b3f378fd8a4b0007f5ba"
+      ],
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_starter_tests.erl": [
+        "0c59b838667c8e045d170199585d6e0788db1884"
+      ],
+      "apps/erm/test/dj_catalog_isolated/erm_dj_catalog_tests.erl": [
+        "fabbc0d01c1b9e7edd9ab607c8aba73942cba755"
+      ],
+      "apps/erm/test/dj_catalog_isolated/run.sh": [
+        null
+      ],
+      "apps/erm/test/dj_dependency_isolated/erm_dj_dependency_tests.erl": [
+        "6b9b2cd2a574a026d0a61c76b3cc311aa08b4606"
+      ],
+      "apps/erm/test/dj_dependency_isolated/run.sh": [
+        "a191e71e23593aba18c47c91837acb3e66d75419"
+      ],
+      "apps/erm/test/dj_http_isolated/erm_dj_http_protocol_tests.erl": [
+        "b771cc7fb9dc877cf64e6edf506bb2821446c396"
+      ],
+      "apps/erm/test/dj_http_isolated/run.sh": [
+        "d48bfba737541636c4e9d4f5d94a96ab39433120"
+      ],
+      "apps/erm/test/dj_intent_isolated/erm_dj_intent_transport_tests.erl": [
+        "798cfc11cf3d11523bd6ae8991a248e0c3b529ef"
+      ],
+      "apps/erm/test/dj_intent_isolated/run.sh": [
+        "eb1675ab84cdd85fdef800127f9ad5956f3d395f"
+      ],
+      "apps/erm/test/dj_service_isolated/erm_dj_service_tests.erl": [
+        "d4a433bdae6a36383d2d3d2755d3fbc483a481f8"
+      ],
+      "apps/erm/test/dj_service_isolated/run.sh": [
+        "9caafed70daabfc282739d1f58803652f4d24d66"
+      ],
+      "apps/erm/test/dj_session_isolated/erm_dj_session_tests.erl": [
+        "f81e6b554128e5399ceab9511ecc5dc2c0a53c57"
+      ],
+      "apps/erm/test/dj_session_isolated/run.sh": [
+        "cdc9a375f8d0d5d773c43dffcc67e955238a989e"
+      ],
+      "apps/erm/test/dj_ui_isolated/erm_dj_ui_tests.erl": [
+        "780e273d2e26fd2a4bf54bdbeca95585302b6e6b"
+      ],
+      "apps/erm/test/dj_ui_isolated/run.escript": [
+        "cb4033ba31c0d8e5005d4d85ea1fd5feaf5e1578"
+      ],
+      "apps/erm/test/erm_isolated_eunit.erl": [
+        null
+      ],
+      "apps/erm/test/dj_catalog_isolated/run.escript": [
+        "6313a5bba875a6bb9dc1d539f599fa1d9d12d959"
+      ],
+      "apps/erm/test/erm_isolated_runner.erl": [
+        "55f5629bedfc9e5ab42dda5bd1641e80229ec505"
+      ]
+    }
+  },
+  {
+    "path": "apps/erm/doc/erm_workbench.md",
+    "mode": "100644",
+    "base": "f939fa8cf17c077ad8fcfc1c9b57851b8ea1c1e50a2085db165cbd18a1fa3390",
+    "main": "4b3abc73d8506a34e9dbd382eb1a7a033060f6d2f97d57b14bc4bd091a0b1be1",
+    "candidate": "b21682b8e6674857200a11d72cd8cf1fd863b477c8e009556f7adaf5d76dec16",
+    "result": "3a0e96787ee874f0762bba2ca077e36c5dd8837a5d5e84fe359ba204018b3a7b",
+    "edits": [
+      [
+        627,
+        0,
+        [
+          "For `erm_panel:click/2`, ERM can combine independent actions in a",
+          "disposable Erlang VM. It keeps phone and desktop guards together for each",
+          "action tag and tuple size. Every existing action must remain in order and",
+          "the fallback must stay unchanged. ECAI checks the rest of the module",
+          "independently. A competing change to one action, an unsafe clause or a",
+          "second unresolved edit keeps the item on hold.",
+          ""
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/packaging/desktop/stage-release.escript",
+    "mode": "100755",
+    "base": "37048db33eb03e78e132954bde438b14d2c96bb207b1fb3d00d19098a597b70c",
+    "main": "b1e7cf5425e6e67d1dfe41c21c26802dfd8bd9454ef2249c092ccdec0ec45741",
+    "candidate": "f7552f2d9a565997e180a1b14160cd9c62eb7850f805a384053a44c1e1e1d438",
+    "result": "cb6f2709aa32fd330687658858fd902b707786eabe8ff9fcd73e97216405644a",
+    "edits": [
+      [
+        211,
+        1,
+        [
+          "                 \"erm_work_batch\", \"erm_work_merge_memory\", \"erm_work_panel_click\", \"erm_work_recheck\","
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/packaging/userspace/erm",
+    "mode": "100755",
+    "base": "239e063ecc9de543d2eb3014b32ad440e00ec1cb10586603fcd06af8030439a2",
+    "main": "3919e639b516900a530eccbddb20e00c412f192d390b1f871c3fc4a56d4cede7",
+    "candidate": "2795e5379efeda2605c452ca1e43c893ba78ded5d771aea4208ddafcc2d070b0",
+    "result": "01c3d21a99cb9f2cdc57e43a7541678ad129bbe6739afb456205abcedeaa44b8",
+    "edits": [
+      [
+        27,
+        1,
+        [
+          "                  erm_work_resolution, erm_work_batch, erm_work_merge_memory, erm_work_panel_click, erm_work_recheck,"
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/packaging/userspace/install-work.escript",
+    "mode": "100644",
+    "base": "d6fc8dd33cdb91ede0d89663d851bc0aca8a81b4b5d8108a8c9bce77a57814d8",
+    "main": "cb9931b191c1092f3cddfe1aa8254b959821dc7a28c8c70f91b23a4851dd2220",
+    "candidate": "f7e4e2d2e208793c71a064ae74b922cebb2f39139f03a2fbc04e45d4658919e7",
+    "result": "14202ff23f88d771cc417f3684b7bf5eb8b309cc44acaf30dd90bf5cf72a6fb5",
+    "edits": [
+      [
+        155,
+        1,
+        [
+          "     \"erm_work_batch\",\"erm_work_merge_memory\",\"erm_work_panel_click\",\"erm_work_recheck\","
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "path": "apps/erm/test/erm_work_conflict_git_tests.erl",
+    "mode": "100644",
+    "base": "8b772ad2592237a214807b5467f780f5db26e099a4052630415f404b8b0f4973",
+    "main": "2b32cab95ed2ad95ebfdae95a3b99086e87d3805bc2c4156238cc62c5a2ad158",
+    "candidate": "ba8cdeb596fe2b186e032419fcd6c37d031e7578584daa83fea0d0d6b43a89af",
+    "result": "33de167524e9e01f15b28a6cb829126ee57883fe04ef14e21f33601e5e7155c6",
+    "edits": [
+      [
+        10,
+        0,
+        [
+          "-define(PANEL, <<\"apps/erm/src/erm_panel.erl\">>).",
+          ""
+        ]
+      ],
+      [
+        11,
+        0,
+        [
+          "",
+          "%% Freeze representative panel clauses so the test also works in an",
+          "%% installed build. The semicolon inside the fun is not a clause boundary.",
+          "panel_click_preview_test_() -> {timeout,30,fun() ->",
+          "    Old = <<\"-module(erm_panel).\\n-export([click/2]).\\n\"",
+          "            \"click({recent,I,Id},#{bars:=Bars}=S) ->\\n\"",
+          "            \"    case lists:any(fun\\n\"",
+          "            \"        (#{index:=Index,recent:=Rows}) when Index=:=I -> lists:keymember(Id,1,Rows);\\n\"",
+          "            \"        (_) -> false\\n\"",
+          "            \"    end,Bars) of\\n\"",
+          "            \"        true -> dispatch([\\\"jumpto\\\",Id],S);\\n\"",
+          "            \"        false -> S\\n\"",
+          "            \"    end;\\n\"",
+          "            \"click(windows,#{config:=#{phone:=true}}=S) ->\\n\"",
+          "            \"    case focused(S) of none -> S; B -> toggle(windows,B,S) end;\\n\"",
+          "            \"click(windows,S) -> click({spawn,[erm_panel_flyout:tool(\\\"erm-menu\\\"),\\\"launch\\\",\\\"windows\\\"]},S);\\n\"",
+          "            \"click(_,S) -> S.\\n\">>,",
+          "    Left = binary:replace(Old,<<\"lists:keymember\">>,<<\"Id =/= undefined andalso lists:keymember\">>),",
+          "    NewAction = <<\"click({apps,Id},S) -> open_app(Id,S);\\n\">>,",
+          "    Menu = fun(B) ->",
+          "        Added = binary:replace(B,<<\"click(windows,\">>,<<NewAction/binary,\"click(windows,\">>),",
+          "        <<Added/binary,\"\\nopen_app(Id,S) -> S#{private_panel_4f71e9 => Id}.\\n\">>",
+          "    end,",
+          "    Right = Menu(Old),",
+          "    Combined = Menu(Left),",
+          "    branches([{?PANEL,Old,Left,Right},{?DOC,<<\"old\\n\">>,<<\"old\\n\">>,<<\"menu\\n\">>}],",
+          "        fun(Repo,Base,Main,Candidate) ->",
+          "            %% Only a pinned preview may use this proposal.",
+          "            ?assertThrow({work_error,_},erm_work_git:merge_candidate(Repo,Main,Candidate,?SCOPE,<<\"auto\">>)),",
+          "            {Pin,[#{<<\"path\">> := ?PANEL,<<\"reason\">> := Why,<<\"proposed\">> := Combined,",
+          "                    <<\"clean\">> := true,<<\"evidence\">> := #{<<\"rule\">> := <<\"panel_click_v1\">>}}]} =",
+          "                conflict_plan(Repo,Base,Main,Candidate,?SCOPE),",
+          "            ?assertNotEqual(nomatch,binary:match(Why,<<\"{{function,click,2},unsupported_structure}\">>)),",
+          "            Apply = fun(Key) ->",
+          "                resolve_conflicts(Repo,Base,Main,Candidate,?SCOPE,Key,#{?PANEL=>Combined},<<\"panel\">>)",
+          "            end,",
+          "            ?assertThrow({work_error,_},Apply(<<\"stale\">>)),",
+          "            {Preview,Pin,#{?PANEL:=Combined}} =",
+          "                erm_work_git:verification_preview(Repo,Base,Main,Candidate,?SCOPE,<<\"panel\">>),",
+          "            ?assertEqual(Main,oid(Repo,<<Preview/binary,\"^1\">>)),",
+          "            ?assertEqual(Candidate,oid(Repo,<<Preview/binary,\"^2\">>)),",
+          "            Blob = fun(P) -> erm_work_git:raw(Repo,[\"cat-file\",\"blob\",<<Preview/binary,\":\",P/binary>>]) end,",
+          "            ?assertEqual(Combined,Blob(?PANEL)),",
+          "            ?assertEqual(<<\"menu\\n\">>,Blob(?DOC)),",
+          "            ?assertError(badarg,binary_to_existing_atom(<<\"private_panel_4f71e9\">>,utf8))",
+          "        end)",
+          "end}.",
+          "",
+          "panel_click_manual_test_() ->",
+          "    Old = <<\"-module(erm_panel).\\nclick({open,I},S) -> {open,I,S};\\nclick(_,S) -> S.\\n\">>,",
+          "    Main = binary:replace(Old,<<\"{open,I,S}\">>,<<\"{focus,I,S}\">>),",
+          "    Add = binary:replace(Old,<<\"click(_,S)\">>,<<\"click({apps,I},S) -> {menu,I,S};\\nclick(_,S)\">>),",
+          "    Same = binary:replace(Old,<<\"{open,I,S}\">>,<<\"{other,I,S}\">>),",
+          "    Other = fun(B) -> binary:replace(B,<<\"erm_panel\">>,<<\"another_module\">>) end,",
+          "    [{Name,{timeout,15,fun() ->",
+          "        branches([{Path,B,L,R}],fun(Repo,Base,Head,Candidate) ->",
+          "            {_,[#{<<\"proposed\">> := Draft}=Row]} = conflict_plan(Repo,Base,Head,Candidate,?SCOPE),",
+          "            ?assert(is_binary(Draft)),",
+          "            ?assertNotMatch(#{<<\"evidence\">>:=#{<<\"rule\">>:= <<\"panel_click_v1\">>}},Row)",
+          "        end)",
+          "    end}} || {Name,Path,B,L,R} <- [",
+          "        {\"conflicting edits to the same click action\",?PANEL,Old,Main,Same},",
+          "        {\"wrong path\",?SOURCE,Old,Main,Add},",
+          "        {\"wrong module\",?PANEL,Other(Old),Other(Main),Other(Add)},",
+          "        {\"changed declaration\",?PANEL,Old,<<\"-define(LIMIT, 1).\\n\",Main/binary>>,Add}",
+          "    ]]."
+        ]
+      ]
+    ],
+    "migration": "panel_dispatch"
+  },
+  {
+    "migration": "panel_dispatch",
+    "paths": [
+      "apps/erm/doc/erm_workbench.md",
+      "apps/erm/packaging/desktop/stage-release.escript",
+      "apps/erm/packaging/userspace/erm",
+      "apps/erm/packaging/userspace/install-work.escript",
+      "apps/erm/src/erm_work_git.erl",
+      "apps/erm/src/erm_work_info.erl",
+      "apps/erm/src/erm_work_panel_click.erl",
+      "apps/erm/src/erm_work_resolution.erl",
+      "apps/erm/src/erm_work_semantic.erl",
+      "apps/erm/src/erm_workbench.erl",
+      "apps/erm/test/erm_work_conflict_git_tests.erl",
+      "apps/erm/test/erm_work_panel_click_tests.erl",
+      "apps/erm/test/workbench_ui/erm_workbench_ui_tests.erl"
+    ],
+    "inputs": "229bfa5bd6dd5a87f143fe49cff562db037c714314cd3bbda475995e305ef293",
+    "retain": [
+      "apps/erm/src/erm_work_git.erl",
+      "apps/erm/src/erm_work_info.erl",
+      "apps/erm/src/erm_work_resolution.erl",
+      "apps/erm/src/erm_workbench.erl"
+    ],
+    "required": {
+      "apps/erm/src/erm_work_git.erl": [
+        "7b74155ef8ebf345a7dba1dd2df512b67ea193c2"
+      ],
+      "apps/erm/src/erm_work_info.erl": [
+        "b4df1f4c6937719beae24300f693a4652e94abd8"
+      ],
+      "apps/erm/src/erm_work_resolution.erl": [
+        "d0b2748e84f470a0854cbf85289ae0ec625ce91e"
+      ],
+      "apps/erm/src/erm_workbench.erl": [
+        "b5df63a3daed0491600b38faa83bf31725cd4e0c",
+        "a05c9668cf325a9b832d1bd789be0071592f1e8c"
+      ]
+    }
+  }
+]

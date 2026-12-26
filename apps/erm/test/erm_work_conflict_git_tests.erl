@@ -76,6 +76,29 @@ unsupported_deletions_test_() ->
         {"binary file",[{?SOURCE,<<"old\n">>,<<0,1>>,absent},More]}
     ]].
 
+%% A new export on main can hide that the candidate edit landed already.
+%% Require the complete diff3 result to equal main, even for clean lines.
+layout_replay_test_() -> {timeout,30,fun() ->
+    Header = <<"-module(dashboard).\n-export([value/0]).\n">>,
+    Extra = <<"-export([other/0]).\n">>,
+    Other = <<"other() -> ok.\n">>,
+    Old = <<Header/binary,Other/binary,"value() -> old.\n">>,
+    Changed = binary:replace(Old,<<"old.">>,<<"new.">>),
+    Main = <<Header/binary,Extra/binary,Other/binary,"value() -> new.\n">>,
+    More = {?DOC,<<"original\n">>,<<"original\n">>,<<"updated\n">>},
+    branches([{?SOURCE,Old,Main,Changed},More],fun(Repo,Base,Head,Candidate) ->
+        {Pin,[#{<<"clean">>:=true,<<"reason">>:=Why}]} = conflict_plan(Repo,Base,Head,Candidate,?SCOPE),
+        ?assertNotEqual(nomatch,binary:match(Why,<<"attribute_layout_changed">>)),
+        {Preview,Pin,#{?SOURCE:=Main}} =
+            erm_work_git:verification_preview(Repo,Base,Head,Candidate,?SCOPE,<<"preview">>),
+        ?assertEqual([?DOC],erm_work_git:validate_delta(Repo,Head,Preview,?SCOPE))
+    end),
+    WithoutChange = binary:replace(Main,<<"new.">>,<<"old.">>),
+    branches([{?SOURCE,Old,WithoutChange,Changed}],fun(Repo,Base,Head,Candidate) ->
+        ?assertMatch({_,[#{<<"clean">>:=false}]},conflict_plan(Repo,Base,Head,Candidate,?SCOPE))
+    end)
+end}.
+
 %% An unchanged candidate header cannot make a concurrent -define edit
 %% disappear. A clean suggestion still needs one explicit file review.
 attribute_context_test_() -> {timeout,30,fun() ->

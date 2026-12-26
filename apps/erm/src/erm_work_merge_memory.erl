@@ -1,9 +1,13 @@
-%% Local ECAI evidence from integrated examples and accepted EUnit previews.
-%% The Git objects are the examples. No source, prompts or worktree paths
-%% are copied to another store, and a match can only propose a new preview.
+%% Local ECAI evidence from integrated examples, accepted EUnit previews
+%% and release-pinned proposals. A match can only propose a new preview.
 -module(erm_work_merge_memory).
--export([revision/1, recall/4, propose_runner/4]).
+-export([revision/1, recall/4, recall/5, propose_runner/4, prepare/6]).
 -import(erm_work_git, [git/2, raw/2]).
+-ifdef(TEST).
+-export([pinned/2, retained_inputs/5]).
+-endif.
+-define(REPLAY_FILE, <<"apps/erm/priv/erm_work/premerge-v6.json">>).
+-define(REPLAY_HASH, <<"5be318fe841e29c5984d7524c397bc3ff610470772da32fb22a0d7de00f4321a">>).
 
 %% Acknowledging learning or deployment changes no resolution evidence.
 revision(S) ->
@@ -46,6 +50,9 @@ previews(Items) ->
 %% Only unresolved regular text enters this path after semantic and text
 %% merging. Ambiguous or invalid history must never become a cold start.
 recall(Repo,Main,Rows,Groups) ->
+    recall(Repo,Main,Rows,Groups,select_rules(bundle(Repo,Main),none)).
+
+recall(Repo,Main,Rows,Groups,Bundle) ->
     Wanted = [Path || #{<<"clean">>:=false,<<"path">>:=Path,<<"base">>:=Base,
                         <<"main">>:=Left,<<"candidate">>:=Right} <- Rows,
               lists:all(fun(B) -> erm_work_git:first_marker(B) =:= nomatch end,
@@ -54,24 +61,12 @@ recall(Repo,Main,Rows,Groups) ->
         [] -> #{};
         _ ->
             try
-                Home = filename:join(erm_work_git:common(Repo),<<"erm-work">>),
-                History = case file:read_link_info(erm_work_store:path(#{home=>Home})) of
-                    {error,enoent} -> #{};
-                    _ -> erm_work_store:merge_history(Home)
-                end,
                 Stages = maps:with(Wanted,maps:from_list(Groups)),
-                Relevant = [{Ids,Shared} || {Ids,Paths} <- examples(History),
-                            Shared <- [[P || P <- Paths,is_map_key(P,Stages)]], Shared =/= []],
-                %% Do not silently truncate contradictory evidence.
-                true = length(Relevant) =< 32,
-                Picks = lists:foldl(fun({Ids,Paths},Acc) ->
-                    erm_work_os:checkpoint(),
-                    match(Repo,Main,Ids,Paths,Stages,Acc)
-                end, #{}, Relevant),
+                Picks = learned(Repo,Main,Stages),
                 lists:foldl(fun(#{<<"path">>:=P}=Row,Acc) ->
                     case maps:is_key(P,Stages) of
                         false -> Acc;
-                        true -> propose(Row,maps:get(P,Picks,none),Acc)
+                        true -> propose(Repo,Row,maps:get(P,Picks,none),Bundle,Acc)
                     end
                 end,#{},Rows)
             catch
@@ -80,13 +75,155 @@ recall(Repo,Main,Rows,Groups) ->
             end
     end.
 
-propose(_,ambiguous,Acc) -> Acc;
-propose(#{<<"path">>:=P,<<"base">>:=B,<<"main">>:=M,<<"candidate">>:=C},Pick,Acc) ->
+learned(Repo,Main,Stages) ->
+    Home = filename:join(erm_work_git:common(Repo),<<"erm-work">>),
+    History = case file:read_link_info(erm_work_store:path(#{home=>Home})) of
+        {error,enoent} -> #{};
+        _ -> erm_work_store:merge_history(Home)
+    end,
+    Relevant = [{Ids,Shared} || {Ids,Paths} <- examples(History),
+                Shared <- [[P || P <- Paths,is_map_key(P,Stages)]], Shared =/= []],
+    %% Do not silently truncate contradictory evidence.
+    true = length(Relevant) =< 32,
+    lists:foldl(fun({Ids,Paths},Acc) ->
+        erm_work_os:checkpoint(),
+        match(Repo,Main,Ids,Paths,Stages,Acc)
+    end, #{}, Relevant).
+
+propose(_,_,ambiguous,_,Acc) -> Acc;
+propose(Repo,#{<<"path">>:=P,<<"base">>:=B,<<"main">>:=M,<<"candidate">>:=C}=Row,Pick,Bundle,Acc) ->
     case propose_runner(P,B,M,C) of
         {ok,Text,Rule} -> Acc#{P=>{runner,Text,Rule,Pick}};
-        hold when Pick =:= none -> Acc;
-        hold -> Acc#{P=>Pick}
+        hold ->
+            case {local_rule(Repo,Row,Bundle),Pick} of
+                {none,none} -> Acc;
+                {none,_} -> Acc#{P=>Pick};
+                {{pinned,_,_}=Answer,none} -> Acc#{P=>Answer};
+                {{pinned,Text,_},_} -> Acc#{P=>{confirm,Text,Pick}}
+            end
     end.
+
+%% The installed panel parser runs in a disposable VM. The same bounds,
+%% local evidence veto and pinned preview checks as other proposals apply.
+local_rule(Repo,#{<<"path">>:= <<"apps/erm/src/erm_panel.erl">>}=Row,Bundle) ->
+    %% Older releases can recheck the queued parser itself. Never use
+    %% a parser from the candidate, or let its absence hide exact matches.
+    case pinned(Row,Bundle) of
+        none ->
+            case erlang:function_exported(erm_work_semantic,panel_suggestion,3) of
+                true -> panel_rule(Repo,Row);
+                false -> none
+            end;
+        Answer -> Answer
+    end;
+local_rule(_,Row,Bundle) -> pinned(Row,Bundle).
+
+panel_rule(Repo,#{<<"path">>:=Path,<<"reason">>:=Why,<<"base">>:=B,<<"main">>:=M,<<"candidate">>:=C}) ->
+    erm_work_git:private_dir(erm_work_git:common(Repo),fun(Tmp) ->
+        [ok = file:write_file(filename:join(Tmp,Name),Data,[exclusive])
+         || {Name,Data} <- [{"base",B},{"main",M},{"candidate",C}]],
+        case erm_work_semantic:panel_suggestion(Tmp,Path,Why) of
+            #{<<"panel_auto">>:=Text} ->
+                {pinned,Text,#{<<"rule">>=><<"panel_click_v1">>,
+                    <<"base">>=>erm_work_os:digest(B),<<"main">>=>erm_work_os:digest(M),
+                    <<"candidate">>=>erm_work_os:digest(C),<<"result">>=>erm_work_os:digest(Text)}};
+            _ -> none
+        end
+    end).
+
+%% A proposed replay is never a human approval or a learning receipt.
+%% Read only a bounded, release-pinned bundle from the immutable main tree.
+%% The candidate, worktree and index cannot supply or edit the rules.
+bundle(Repo,Main) ->
+    try
+        Entry = git(Repo,["ls-tree","--full-tree","-l",Main,"--",?REPLAY_FILE]),
+        [<<"100644">>,<<"blob">>,Blob,N,?REPLAY_FILE] = string:lexemes(Entry," \t"),
+        Size = binary_to_integer(N),
+        true = Size > 0 andalso Size =< 262144,
+        Bytes = raw(Repo,["cat-file","blob",Blob]),
+        ?REPLAY_HASH = erm_work_os:digest(Bytes),
+        json:decode(Bytes)
+    catch
+        throw:{work_error,_} -> [];
+        error:_ -> []
+    end.
+
+%% Some older candidates shipped their own copy of features that landed
+%% independently. Only the *complete* original patch can trigger a migration.
+%% Bind every changed path and both source blobs, plus the exact replacement
+%% files on main. A mode change, missing dependency or new edit is a veto.
+prepare(_,_,_,_,_,[]) -> {#{},[]};
+prepare(Repo,Base,Main,Candidate,Paths,Groups) ->
+    Rules = bundle(Repo,Main),
+    Sorted = lists:sort(Paths),
+    case [Spec || #{<<"paths">>:=Ps}=Spec <- Rules, Ps =:= Sorted] of
+        [] -> {#{},select_rules(Rules,none)};
+        [#{<<"migration">>:=Kind,<<"required">>:=Required}=Spec] ->
+            try
+                Old = tree(Repo,Base,Sorted),
+                New = tree(Repo,Candidate,Sorted),
+                Left = tree(Repo,Main,lists:usort(Sorted ++ maps:keys(Required))),
+                Kept = retained_inputs(Sorted,Old,Left,New,Spec),
+                Stages = maps:with(maps:keys(Kept),maps:from_list(Groups)),
+                Picks = learned(Repo,Main,Stages),
+                maps:foreach(fun(P,Pick) ->
+                    {_,Answer} = Pick,
+                    {_,Answer} = maps:get(P,Kept)
+                end,Picks),
+                {Kept,select_rules(Rules,Kind)}
+            catch
+                throw:{work_error,_} -> {#{},select_rules(Rules,none)};
+                error:_ -> {#{},select_rules(Rules,none)}
+            end
+    end.
+
+select_rules(Rules,Kind) ->
+    [R || #{<<"edits">>:=_}=R <- Rules,
+          maps:get(<<"migration">>,R,Kind) =:= Kind].
+
+retained_inputs(Paths,Old,Left,New,#{<<"retain">>:=Keep,<<"inputs">>:=Hash,
+                                     <<"required">>:=Required}) ->
+    Bytes = [begin
+        {Mode,C} = maps:get(P,New),
+        true = Mode =:= <<"100644">> orelse Mode =:= <<"100755">>,
+        {Mode,B} = maps:get(P,Old,{Mode,<<>>}),
+        {Mode,_} = maps:get(P,Left,{Mode,<<>>}),
+        [P,0,B,0,C,0]
+    end || P <- Paths],
+    Hash = erm_work_os:digest(Bytes),
+    true = Keep =/= [] andalso (Keep -- Paths) =:= [] andalso (Paths -- Keep) =/= [],
+    true = Keep -- maps:keys(Required) =:= [],
+    true = maps:fold(fun(P,Allowed,OK) ->
+        {M,Id} = maps:get(P,Left,{<<"100644">>,null}),
+        OK andalso (M =:= <<"100644">> orelse M =:= <<"100755">>)
+            andalso lists:member(Id,Allowed)
+    end,true,Required),
+    maps:from_list([{P,maps:get(P,Left,absent)} || P <- Keep]).
+
+pinned(#{<<"kind">>:=_},_) -> none;
+pinned(_,[]) -> none;
+pinned(#{<<"path">>:=P,<<"mode">>:=Mode,<<"base">>:=B,<<"main">>:=M,<<"candidate">>:=C},Bundle) ->
+    [Base,Main,Candidate] = [erm_work_os:digest(T) || T <- [B,M,C]],
+    Matches = [{Result,Edits} ||
+        #{<<"path">>:=Path,<<"mode">>:=Perm,<<"base">>:=X,<<"main">>:=Y,<<"candidate">>:=Z,
+          <<"result">>:=Result,<<"edits">>:=Edits} <- Bundle,
+        {P,Mode,Base,Main,Candidate} =:= {Path,Perm,X,Y,Z}],
+    case Matches of
+        [] -> none;
+        [{Hash,Steps}] ->
+            Lines = binary:split(M,<<"\n">>,[global]),
+            Text = iolist_to_binary(lists:join(<<"\n">>,splice(Steps,1,Lines))),
+            Hash = erm_work_os:digest(Text),
+            {pinned,Text,#{<<"rule">>=><<"pinned_premerge_v1">>,<<"bundle">>=>?REPLAY_HASH,
+                           <<"base">>=>Base,<<"main">>=>Main,<<"candidate">>=>Candidate,
+                           <<"result">>=>Hash}}
+    end.
+
+%% The positions are one-based lines on the exact original main blob.
+splice([],_,Rest) -> Rest;
+splice([[At,Count,New]|Steps],Start,Lines) when At >= Start, Count >= 0 ->
+    {Before,AtLine} = lists:split(At-Start,Lines),
+    Before ++ New ++ splice(Steps,At+Count,lists:nthtail(Count,AtLine)).
 
 available(Repo,Main,_,H,integrated) ->
     case erm_work_git:run(Repo,["merge-base","--is-ancestor",H,Main]) of

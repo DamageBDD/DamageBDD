@@ -152,3 +152,43 @@ runner_unsafe_test() ->
                     runner_file(<<"erm_a,erm_right,erm_right,erm_b">>),
                     runner_file(<<"erm_a,run(),erm_b">>),runner_file(<<"erm_a,?MACRO,erm_b">>) ] ],
     ?assertEqual(hold,erm_work_merge_memory:propose_runner(<<"apps/erm/build.escript">>,B,L,R)).
+
+-ifdef(TEST).
+pinned_premerge_test() ->
+    Main = <<"one\ntwo\nthree\n">>,
+    Result = <<"one\nnew\nthree\nlast\n">>,
+    Row = #{<<"path">>=>?PATH,<<"mode">>=><<"100644">>,<<"base">>=><<"original">>,
+            <<"main">>=>Main,<<"candidate">>=><<"change">>},
+    Hashes = maps:map(fun(_,Text) -> erm_work_os:digest(Text) end,
+                      maps:with([<<"base">>,<<"main">>,<<"candidate">>],Row)),
+    H = erm_work_os:digest(Result),
+    Example = (maps:merge(Row,Hashes))#{<<"result">>=>H,
+        <<"edits">>=>[[2,1,[<<"new">>]],[4,0,[<<"last">>]]]},
+    Replay = fun(R) -> erm_work_merge_memory:pinned(R,[Example]) end,
+    ?assertMatch({pinned,Result,#{<<"result">>:=H,<<"rule">>:=<<"pinned_premerge_v1">>}},Replay(Row)),
+    [?assertEqual(none,Replay(Row#{K:=Changed})) || {K,Changed} <-
+        [{<<"path">>,<<"apps/erm/different.md">>},{<<"mode">>,<<"100755">>},
+         {<<"base">>,<<"changed">>},{<<"main">>,<<Main/binary," ">>},{<<"candidate">>,<<"other">>}]],
+    ?assertEqual(none,Replay(Row#{<<"kind">>=><<"modify_delete">>})),
+    ?assertError({badmatch,H},erm_work_merge_memory:pinned(Row,[Example#{<<"result">>:= <<"bad">>}])).
+
+retained_inputs_test() ->
+    Paths = [<<"helper">>,<<"old">>,<<"ui">>],
+    Reg = <<"100644">>, Exe = <<"100755">>,
+    Old = #{<<"old">>=>{Exe,<<"a">>},<<"ui">>=>{Reg,<<"b">>}},
+    Left = #{<<"new">>=>{Reg,<<"replacement">>},<<"ui">>=>{Reg,<<"c">>}},
+    Right = #{<<"helper">>=>{Reg,<<"d">>},<<"old">>=>{Exe,<<"e">>},<<"ui">>=>{Reg,<<"f">>}},
+    Expected = erm_work_os:digest(<<"helper",0,0,"d",0,"old",0,"a",0,"e",0,"ui",0,"b",0,"f",0>>),
+    Rule = #{<<"inputs">>=>Expected,<<"retain">>=>[<<"helper">>,<<"old">>],
+             <<"required">>=>#{<<"new">>=>[<<"replacement">>],<<"old">>=>[null],<<"helper">>=>[null]}},
+    Check = fun(L,R) ->
+        try erm_work_merge_memory:retained_inputs(Paths,Old,L,R,Rule)
+        catch error:_ -> hold end
+    end,
+    ?assertEqual(#{<<"old">>=>absent,<<"helper">>=>absent},Check(Left,Right)),
+    ?assertEqual(hold,Check(maps:remove(<<"new">>,Left),Right)),
+    ?assertEqual(hold,Check(Left#{<<"new">>:={Reg,<<"different">>}},Right)),
+    ?assertEqual(hold,Check(Left#{<<"old">>=>{Exe,<<"restored">>}},Right)),
+    ?assertEqual(hold,Check(Left,Right#{<<"ui">>:={Reg,<<"other">>}})),
+    ?assertEqual(hold,Check(Left,Right#{<<"old">>:={Reg,<<"e">>}})).
+-endif.
