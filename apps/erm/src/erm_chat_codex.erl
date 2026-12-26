@@ -99,8 +99,14 @@ handle_cast(_, S) -> {noreply, S}.
 handle_info({gtkgs, cd_window, hidden, _, _}, S) -> {stop, normal, S};
 handle_info({gtkgs, cd_window, destroy, _, _}, S) -> {stop, normal, S#{window := undefined}};
 handle_info({'DOWN', M, process, _, _}, #{gtk := M} = S) -> {stop, normal, S#{window := undefined}};
-handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]}, #{unsent_update := false} = S) ->
-    {_, Next} = submit(send, Text, S), {noreply, Next};
+handle_info({gtkgs, cd_composer, keypress, _, ['Return', Text]},
+            #{unsent_update := false, report := none, state := State} = S) ->
+    Action = case allowed(revise, State) of true -> revise; false -> send end,
+    case State =:= <<"review">> andalso is_binary(maps:get(recovery, S, null)) of
+        true -> {noreply, S};
+        false ->
+            {_, Next} = submit(Action, Text, S), {noreply, Next}
+    end;
 handle_info({gtkgs, _, click, {copy, Ref}, _}, S) ->
     case gtkgs:read(Ref, text) of
         Text when is_binary(Text) -> set(cd_window, {clipboard_text, Text});
@@ -483,11 +489,11 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
     Update = not Report andalso Busy andalso is_binary(maps:get(turn, S)),
     CanUpdate = Update andalso not Stopping andalso maps:get(steering, S) =:= undefined,
     CanWrite = CanUpdate orelse (Idle andalso (Send orelse Revise orelse Report)),
-    Enter = Idle andalso Send andalso not maps:get(unsent_update, S),
+    Recovering = State =:= <<"review">> andalso is_binary(maps:get(recovery, S, null)),
+    Enter = Idle andalso (Send orelse Revise) andalso not Recovering andalso not maps:get(unsent_update, S),
     set(cd_composer, [{editable, CanWrite}, {submit_on_enter, Enter}]),
     set(cd_send, {show, Send andalso Idle}),
     set(cd_revise, {show, Revise andalso Idle}),
-    Recovering = State =:= <<"review">> andalso is_binary(maps:get(recovery, S, null)),
     set(cd_diagnostics, {show, not Report andalso allowed(diagnostics, State) andalso Idle andalso not Recovering}),
     set(cd_send_report, {show, Report andalso Idle andalso is_pid(maps:get(session, S))}),
     set(cd_discard_report, {show, Report andalso Idle}),
@@ -508,6 +514,7 @@ controls(#{busy := Busy, stopping := Stopping, state := State} = S) ->
         {_, true, _} when Enter -> <<"Enter to send · Shift+Enter for a new line"/utf8>>;
         {_, true, _} -> <<"Click Send to Codex to start a new turn.">>;
         {_, _, true} when Recovering -> maps:get(recovery, S);
+        {_, _, true} when Enter -> <<"Enter to revise and queue a replacement · Shift+Enter for a new line"/utf8>>;
         {_, _, true} -> <<"Revision queues a replacement candidate for verification.">>;
         _ when State =:= <<"verification_queued">> -> <<"Queued for verification. Check the worker in Workbench.">>;
         _ when State =:= <<"auto_verifying">> -> <<"Checking this candidate before the next edit.">>;

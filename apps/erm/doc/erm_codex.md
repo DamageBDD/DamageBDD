@@ -101,7 +101,9 @@ to send until you select an available model or restore the provider.
    automatic attempt per export and queues a changed patch for checks.
    See [automatic fixes](erm_workbench.md#automatic-fixes-in-the-original-codex-thread)
    for eligibility, ECAI hints and controls. For a manual fix, choose
-   **Revise** to replace a Codex candidate.
+   **Revise** to replace a Codex candidate. When the composer shows **Enter
+   to revise**, Enter also queues a replacement. Use Shift+Enter for a new
+   line. An unfinished update or recovery keeps keyboard submission off.
    Choose **Revise with failure** to include a short failure summary.
    If a command exits with a nonzero status, the summary identifies the
    candidate or merged preview, the command and its exit status. EUnit can
