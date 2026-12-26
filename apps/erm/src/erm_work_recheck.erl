@@ -58,7 +58,7 @@ stamp(#{main:=Main}=S,I) ->
 key(Main,Revision,I) ->
     Identity = maps:with([<<"id">>,<<"token">>,<<"codex_token">>,<<"base">>,
                           <<"candidate">>,<<"patch">>,<<"scope">>],I),
-    erm_work_os:digest(term_to_binary({recheck_v2,Main,Revision,Identity},[deterministic])).
+    erm_work_os:digest(term_to_binary({recheck_v4,Main,Revision,Identity},[deterministic])).
 
 %% Revisit a failed queued verification only after main moves. This
 %% includes a failed integration attempt, whose original commit remains

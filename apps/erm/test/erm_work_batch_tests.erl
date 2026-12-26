@@ -66,6 +66,59 @@ stage_runner(Repo,Path,Added,Sources) ->
     end,Sources),
     git(Repo,["add","apps/erm"]).
 
+%% A clean three-way source draft can still have three Git stages while
+%% the runner is being planned. Only its validated result may satisfy a
+%% module dependency. A competing edit to the same function stays blocked.
+runner_source_test_() ->
+    [{atom_to_list(Kind),{timeout,45,fun() ->
+        fixture(fun(Repo) -> runner_source(Repo,Kind) end)
+    end}} || Kind <- [clean_declaration,unresolved_source]].
+
+runner_source(Repo,Kind) ->
+    Script = <<"apps/erm/test/menu_isolated/run.escript">>,
+    Source = <<"apps/erm/src/erm_appmenu.erl">>,
+    Scope = <<"apps/erm">>,
+    Left = <<"erm_cli_apps,erm_launcher_catalog,">>,
+    Right = <<"erm_appmenu_view,">>,
+    Spec = <<"-spec start() -> atom().\n">>,
+    Module = fun(Declaration,Colour) ->
+        <<"-module(erm_appmenu).\n-export([start/0,colour/0]).\n",
+          Declaration/binary,"start() -> colour().\ncolour() -> ",Colour/binary,".\n">>
+    end,
+    Commit = fun(Text) ->
+        ok = file:write_file(filename:join(Repo,Source),Text),
+        git(Repo,["commit","-qam","runner and source"]),
+        oid(Repo,<<"HEAD">>)
+    end,
+    stage_runner(Repo,Script,<<>>,[<<"erm_appmenu">>,<<"erm_passmenu">>,<<"erm_clipmenu">>]),
+    Base = Commit(Module(<<>>,<<"old">>)),
+    git(Repo,["switch","-qc","candidate"]),
+    stage_runner(Repo,Script,Right,[<<"erm_appmenu_view">>]),
+    Candidate = Commit(case Kind of
+        clean_declaration -> Module(Spec,<<"old">>);
+        unresolved_source -> Module(<<>>,<<"incoming">>)
+    end),
+    git(Repo,["switch","-q","main"]),
+    stage_runner(Repo,Script,Left,[<<"erm_cli_apps">>,<<"erm_launcher_catalog">>]),
+    Main = Commit(Module(<<>>,<<"current">>)),
+    {Pin,Rows} = erm_work_git:conflict_plan(Repo,Base,Main,Candidate,Scope),
+    Preview = fun() -> erm_work_git:preview_evidence(Repo,Base,Main,Candidate,Scope,<<"preview">>) end,
+    case Kind of
+        clean_declaration ->
+            ?assertMatch([#{<<"path">>:=Source,<<"clean">>:=true},
+                          #{<<"path">>:=Script,<<"clean">>:=true}],Rows),
+            {Head,Pin,_,#{Script:=#{<<"rule">>:=<<"isolated_runner_additions_v1">>}}} = Preview(),
+            Blob = fun(Path) -> erm_work_git:raw(Repo,["cat-file","blob",<<Head/binary,":",Path/binary>>]) end,
+            ?assertEqual(Module(Spec,<<"current">>),Blob(Source)),
+            ?assertEqual(runner(<<Left/binary,Right/binary>>),Blob(Script));
+        unresolved_source ->
+            ?assertMatch([#{<<"path">>:=Source,<<"clean">>:=false},
+                          #{<<"path">>:=Script,<<"clean">>:=false}],Rows),
+            ?assertThrow({work_error,_},Preview())
+    end,
+    ?assertEqual(Main,oid(Repo,<<"HEAD">>)),
+    ?assertEqual(<<>>,git(Repo,["status","--porcelain"])).
+
 blocked_runner(Repo,Path,Outcome) ->
     Left = <<"erm_cli_apps,erm_launcher_catalog,">>,
     Right = <<"erm_appmenu_view,">>,
@@ -89,7 +142,7 @@ blocked_runner(Repo,Path,Outcome) ->
         Identity = maps:with([<<"id">>,<<"token">>,<<"codex_token">>,<<"base">>,
                               <<"candidate">>,<<"patch">>,<<"scope">>],I),
         Old = erm_work_os:digest(term_to_binary([],[deterministic])),
-        Key = erm_work_os:digest(term_to_binary({recheck_v1,Main,Old,Identity},[deterministic])),
+        Key = erm_work_os:digest(term_to_binary({recheck_v2,Main,Old,Identity},[deterministic])),
         erm_work_store:change(S,I,<<"auto_failed">>,#{<<"preview_main">>=>Main,
             <<"auto_error">>=><<"Cannot merge concurrent non-Erlang changes to ",Path/binary>>,
             <<"merge_check">>=>#{<<"key">>=>Key,<<"status">>=><<"blocked">>,<<"main">>=>Main}})

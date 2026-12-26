@@ -453,10 +453,7 @@ commit_review(Repo, Main, Candidate, Scope, Message, Rows, Edits, Dir, Index, Pa
                 %% Both the blob and mode come from the rebuilt index.
                 require(Data =:= MainText, ["Expected the exact main version of ",Path]),
                 Blob;
-            _ ->
-                File = filename:join(Dir, erm_work_os:key()),
-                ok = file:write_file(File, Data, [exclusive]),
-                git(Repo, ["hash-object","-w","--no-filters","--",File])
+            _ -> review_hash(Repo, Dir, Data)
         end,
         stage_blob(Repo, Index, Path, Mode, Hash)
     end, Rows),
@@ -485,6 +482,11 @@ merge_index(Repo, Main, Candidate, Scope, Expected, Fun) ->
         Fun(Dir, Index, lists:sort(maps:to_list(Groups)), Paths)
     end).
 
+review_hash(Repo, Dir, Data) ->
+    File = filename:join(Dir, erm_work_os:key()),
+    ok = file:write_file(File, Data, [exclusive]),
+    git(Repo, ["hash-object","-w","--no-filters","--",File]).
+
 stage_blob(Repo, Index, Path, Mode, Hash) ->
     checked(Repo, ["update-index", "--add", "--cacheinfo", Mode, Hash, Path], Index).
 
@@ -495,6 +497,24 @@ merge_commit(Repo, Main, Candidate, Scope, Message, Index, Paths) ->
     require(Changed -- Paths =:= [], "Cannot merge changes outside the original proposal"),
     git(Repo, ["commit-tree", Tree, "-p", Main, "-p", Candidate, "-m", Message]).
 
+%% The immutable candidate and user checkout remain intact. A retired
+%% runner and its helper may both be absent on main. Remove those paths
+%% from this temporary index only when the full replacement was proven.
+retain_main(Repo,Index,Kept) ->
+    maps:foreach(fun(Path,Entry) ->
+        erm_work_os:checkpoint(),
+        case Entry of
+            absent -> checked(Repo,["update-index","--force-remove","--",Path],Index);
+            {Mode,Blob} -> stage_blob(Repo,Index,Path,Mode,Blob)
+        end
+    end,Kept).
+
+retention_evidence([],_) -> [];
+retention_evidence(Rows,Kept) when map_size(Kept) =:= 0 -> Rows;
+retention_evidence([#{<<"evidence">>:=Evidence}=Row|Rest],Kept) ->
+    [Row#{<<"evidence">>:=Evidence#{<<"retained_main">>=>lists:sort(maps:keys(Kept))}}|Rest];
+retention_evidence([Row|Rest],Kept) -> [Row|retention_evidence(Rest,Kept)].
+
 %% A successful automatic resolution remains authoritative. Bind every Git
 %% stage and automatic result to this review, even when the editor only shows
 %% one file. Never trust paths, modes or object IDs returned by the UI.
@@ -503,7 +523,10 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
             andalso oid(Repo, <<"refs/heads/main">>) =:= Main
             andalso git(Repo, ["rev-list","--parents","-1",Candidate]) =:= <<Candidate/binary," ",Base/binary>>,
             "Expected current main and the original single-parent candidate."),
-    merge_index(Repo, Main, Candidate, Scope, Base, fun(Dir, Index, Groups, Paths) ->
+    merge_index(Repo, Main, Candidate, Scope, Base, fun(Dir, Index, AllGroups, Paths) ->
+        {Kept,Bundle} = erm_work_merge_memory:prepare(Repo,Base,Main,Candidate,Paths,AllGroups),
+        retain_main(Repo,Index,Kept),
+        Groups = [{P,E} || {P,E} <- AllGroups, not is_map_key(P,Kept)],
         {Drafts, Decisions, SizeUsed} = lists:foldl(fun({Path, Entries}, {Acc, Proof, Total}) ->
             erm_work_os:checkpoint(),
             require(not lists:member(<<".codex">>, filename:split(string:casefold(Path))),
@@ -518,43 +541,77 @@ review_index(Repo, Base, Main, Candidate, Scope, Fun) ->
             end
         end, {[],[],0}, Groups),
         check_deletions(Repo, Base, Candidate, Drafts, Paths),
-        Answers = erm_work_merge_memory:recall(Repo, Main, Drafts, Groups),
-        {Rows, Proof} = apply_memory(Repo,Index,Drafts,SizeUsed,Decisions,Answers),
+        Answers = erm_work_merge_memory:recall(Repo, Main, Drafts, Groups, Bundle),
+        {Rows, Proof} = apply_memory(Repo,Dir,Index,Drafts,SizeUsed,Decisions,Answers),
         require(oid(Repo, <<"refs/heads/main">>) =:= Main,
                 "Main advanced. Reopen conflict review."),
-        Stamp = {common(Repo), Base, Main, Candidate, Scope, Groups, Proof},
+        DecisionsUsed = case map_size(Kept) of 0 -> Proof; _ -> {Kept,Proof} end,
+        Stamp = {common(Repo), Base, Main, Candidate, Scope, AllGroups, DecisionsUsed},
         Pin = erm_work_os:digest(term_to_binary(Stamp, [deterministic])),
-        Fun(Pin, lists:reverse(Rows), Dir, Index, Paths)
+        Fun(Pin, retention_evidence(lists:reverse(Rows),Kept), Dir, Index, Paths)
     end).
 
 %% A missing or newly disallowed answer must leave normal review usable.
 %% Pin both the integrated source and result hash only when they were used.
-apply_memory(_,_,Drafts,_,Decisions,Answers) when map_size(Answers) =:= 0 ->
+apply_memory(_,_,_,Drafts,_,Decisions,Answers) when map_size(Answers) =:= 0 ->
     {Drafts,Decisions};
-apply_memory(Repo,Index,Drafts,SizeUsed,Decisions,Answers) ->
+apply_memory(Repo,Dir,Index,Drafts,SizeUsed,Decisions,Answers) ->
     try
-        {Rows, _} = lists:mapfoldl(fun(#{<<"path">>:=Path,<<"proposed">>:=Draft}=Row,Used) ->
-            case maps:find(Path,Answers) of
-                error -> {Row,Used};
-                {ok,Pick} ->
-                    case proposal(Repo,Index,Path,Pick) of
-                        hold -> {Row,Used};
-                        {Text,Provenance} ->
-                            check_resolution(Text),
-                            {maps:merge(Row#{<<"clean">>=>true,<<"proposed">>:=Text},Provenance),
-                             review_size(Used - byte_size(Draft) + byte_size(Text))}
-                    end
-            end
-        end,SizeUsed,Drafts),
+        %% A runner depends on its sources. Resolve exact learned answers
+        %% first, then validate runner proposals against the combined index.
+        Runners = maps:filter(fun
+            (_, {runner,_,_,_}) -> true;
+            (_, _) -> false
+        end, Answers),
+        Other = maps:without(maps:keys(Runners),Answers),
+        {Ready,Used} = apply_proposals(Repo,Index,Drafts,SizeUsed,Other),
+        stage_runner_sources(Repo,Dir,Index,Ready,Runners),
+        {Rows,_} = apply_proposals(Repo,Index,Ready,Used,Runners),
         {Rows,{Decisions,erm_work_os:digest(term_to_binary(Answers,[deterministic]))}}
     catch
         throw:{work_error,_} -> {Drafts,Decisions}
     end.
 
+apply_proposals(_,_,Rows,Used,Answers) when map_size(Answers) =:= 0 -> {Rows,Used};
+apply_proposals(Repo,Index,Rows,SizeUsed,Answers) ->
+    lists:mapfoldl(fun(#{<<"path">>:=Path,<<"proposed">>:=Draft}=Row,Used) ->
+        case maps:find(Path,Answers) of
+            error -> {Row,Used};
+            {ok,Pick} ->
+                case proposal(Repo,Index,Path,Pick) of
+                    hold -> {Row,Used};
+                    {Text,Provenance} ->
+                        check_resolution(Text),
+                        {maps:merge(Row#{<<"clean">>=>true,<<"proposed">>:=Text},Provenance),
+                         review_size(Used - byte_size(Draft) + byte_size(Text))}
+                end
+        end
+    end,SizeUsed,Rows).
+
+%% Clean three-way drafts are normally written during commit_review. Until
+%% then their three Git stages hide the source from ls-files --stage. Only
+%% materialize validated dependencies in this disposable index. Keep every
+%% draft in the plan so commit_review still validates the complete edit set.
+stage_runner_sources(_,_,_,_,Runners) when map_size(Runners) =:= 0 -> ok;
+stage_runner_sources(Repo,Dir,Index,Rows,Runners) ->
+    Needed = maps:from_keys([P || {runner,_,Rule,_} <- maps:values(Runners),
+                                 P <- runner_paths(Rule)],true),
+    lists:foreach(fun
+        (#{<<"path">>:=P,<<"mode">>:=Mode,<<"clean">>:=true,<<"proposed">>:=Text})
+                when is_map_key(P,Needed), (Mode =:= <<"100644">> orelse Mode =:= <<"100755">>) ->
+            erm_work_os:checkpoint(),
+            check_resolution(Text),
+            stage_blob(Repo,Index,P,Mode,review_hash(Repo,Dir,Text));
+        (_) -> ok
+    end,Rows).
+
+runner_paths(#{<<"modules">>:=Names}) ->
+    [<<"apps/erm/src/",N/binary,".erl">> || N <- Names].
+
 %% Require the whole build list to be available in the same private
 %% index as the preview. A symlink, deletion or unresolved source is a veto.
-proposal(Repo,Index,Path,{runner,Text,#{<<"modules">>:=Names}=Rule,Known}) ->
-    Paths = [<<"apps/erm/src/",N/binary,".erl">> || N <- Names],
+proposal(Repo,Index,Path,{runner,Text,Rule,Known}) ->
+    Paths = runner_paths(Rule),
     Specs = [<<":(literal)",P/binary>> || P <- Paths],
     Raw = checked(Repo,["ls-files","--stage","--full-name","-z","--"|Specs],Index),
     Stages = lists:foldl(fun stage/2,#{},binary:split(Raw,<<0>>,[global,trim])),
@@ -571,6 +628,14 @@ proposal(Repo,Index,Path,{runner,Text,#{<<"modules">>:=Names}=Rule,Known}) ->
                 _ -> hold
             end
     end;
+proposal(Repo,Index,Path,{confirm,Text,Learned}) ->
+    %% Never choose between contradictory pinned and local evidence.
+    case proposal(Repo,Index,Path,Learned) of
+        {Text,_}=Answer -> Answer;
+        _ -> hold
+    end;
+proposal(_,_,_,{pinned,Text,Proof}) ->
+    {Text,#{<<"evidence">>=>Proof}};
 proposal(Repo,_,Path,{Head,Hash}) ->
     {review_blob(Repo,Path,Hash),#{<<"learned_from">>=>Head,
         <<"evidence">>=>#{<<"rule">>=><<"exact_inputs_v1">>,<<"source">>=>Head,<<"result">>=>Hash}}}.
@@ -654,7 +719,11 @@ suggestion(Repo, Dir, Path,
         review_text(Proposed),
         Clean = Code =:= 0 andalso Proposed =/= <<>> andalso
             (Why =:= <<"Cannot merge concurrent non-Erlang changes to ",Path/binary>> orelse
-             Why =:= <<"Cannot merge ",Path/binary,". ECAI review required. attribute_context_changed">>) andalso
+             Why =:= <<"Cannot merge ",Path/binary,". ECAI review required. attribute_context_changed">> orelse
+             %% A layout refusal can mask a same-function conflict.
+             %% Accept only a clean replay that contributes no new bytes.
+             (Why =:= <<"Cannot merge ",Path/binary,". ECAI review required. attribute_layout_changed">>
+              andalso Proposed =:= Main)) andalso
             lists:all(fun(T) -> first_marker(T) =:= nomatch end, [Base,Main,Candidate,Proposed]),
         {#{<<"clean">>=>Clean, <<"path">>=>Path, <<"reason">>=>Why, <<"mode">>=>Mode,
            <<"base">>=>Base, <<"main">>=>Main, <<"candidate">>=>Candidate, <<"proposed">>=>Proposed},
