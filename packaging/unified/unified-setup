@@ -1,0 +1,32 @@
+#!/bin/sh
+# Native package hook. Never borrow the invoking user's home, group or cookie.
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$(id -u)" = 0 ] || exit 77
+systemd-sysusers /usr/lib/sysusers.d/damage-unified.conf /usr/lib/sysusers.d/erm-greeter.conf
+[ "$(id -u damage)" != 0 ] && [ "$(id -gn damage)" = damage ] || exit 77
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/damage-unified.conf /usr/lib/tmpfiles.d/erm-greeter.conf
+chown root:damage /opt/damage
+chmod 0750 /opt/damage
+# One-time provisioning only. Do not overwrite operator or wallet state.
+umask 077
+for name in damage.config erm-users.config; do
+    dest=/etc/damage/$name
+    [ ! -L "$dest" ] || exit 73
+    if [ ! -e "$dest" ]; then
+        install -o root -g damage -m 0640 "/opt/damage/share/unified/$name" "$dest"
+    fi
+done
+# Existing host-key setup runs unprivileged, even on upgrades.
+setpriv --reuid=damage --regid=damage --init-groups env -i PATH="$PATH" \
+    HOME=/var/lib/damage PKG_USER=damage PKG_GROUP=damage \
+    sh /opt/damage/share/unified/11-host-key.sh
+if [ ! -e /etc/damage/.unified-installed ]; then
+    systemctl enable damage.service
+    touch /etc/damage/.unified-installed
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    # Leave an already running VM and its in-flight work alone on upgrade.
+    if systemctl is-enabled --quiet damage.service; then systemctl start damage.service; fi
+fi

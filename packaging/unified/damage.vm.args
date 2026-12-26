@@ -1,0 +1,3 @@
+## Only damage.service uses this file. OTP creates a cookie in its private HOME.
+-sname damage
+-kernel inet_dist_use_interface {127,0,0,1}

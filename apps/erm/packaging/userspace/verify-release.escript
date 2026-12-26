@@ -1,5 +1,6 @@
 #!/usr/bin/env escript
 %%! -noshell
+-mode(compile).
 %% Verify the generated boot graph, not only the requested relx goals.
 main([Root]) ->
     try

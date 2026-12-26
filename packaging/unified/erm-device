@@ -1,0 +1,53 @@
+# Sourced by the installed user launchers. Presentation only. A device
+# profile must never choose an account, boot file, socket, role or grant.
+erm_probe_device() {
+    # Short strings and NUL-separated board IDs, never hostname or CPU type.
+    for erm_dt in "$1/sys/firmware/devicetree/base/compatible" "$1/proc/device-tree/compatible"; do
+        if [ -r "$erm_dt" ] && tr '\000' '\n' < "$erm_dt" |
+            grep -Eq '^pine64,pinephone(-pro)?(-[0-9]+([.][0-9]+)*)?$'; then
+            echo pinephone
+            return
+        fi
+    done
+    # Use the session's seat, not a touchpad or another user's devices.
+    for erm_dev in "$1"/sys/class/input/event*/dev; do
+        [ -r "$erm_dev" ] || continue
+        read -r erm_id < "$erm_dev" || continue
+        erm_data=$1/run/udev/data/c$erm_id
+        [ -r "$erm_data" ] && grep -qx 'E:ID_INPUT_TOUCHSCREEN=1' "$erm_data" || continue
+        erm_seat=$(sed -n 's/^E:ID_SEAT=//p' "$erm_data")
+        if [ "${erm_seat:-seat0}" = "${XDG_SEAT:-seat0}" ]; then
+            echo touch
+            return
+        fi
+    done
+    echo desktop
+}
+
+erm_apply_device() {
+    # An explicit user choice is useful with docks and external displays.
+    case ${ERM_DEVICE_PROFILE:-auto} in
+        auto) ERM_DEVICE_PROFILE=$(erm_probe_device "") ;;
+        desktop|touch|pinephone) ;;
+        *) echo 'ERM_DEVICE_PROFILE must be auto, desktop, touch or pinephone' >&2; return 64 ;;
+    esac
+    ERM_UNIFIED_SESSION=1
+    export ERM_UNIFIED_SESSION ERM_DEVICE_PROFILE
+    case $ERM_DEVICE_PROFILE in
+        desktop) export ERM_HLWM_PLATFORM=desktop ERM_LAYOUT_PROFILE=desktop ;;
+        touch) export ERM_HLWM_PLATFORM=surface ERM_LAYOUT_PROFILE=touch ;;
+        pinephone) export ERM_HLWM_PLATFORM=pinephone ;;
+    esac
+    # Keep the clean session host independent of the optional phone seat,
+    # Xorg splash, key grabber and login manager.
+    case $1 in session|xsession) return 0 ;; esac
+    if [ "$ERM_DEVICE_PROFILE" != desktop ]; then
+        export ERM_MENU_TOUCH=${ERM_MENU_TOUCH:-1}
+        export ERM_VIRTUAL_KEYBOARD=${ERM_VIRTUAL_KEYBOARD:-1}
+        export ERM_PANEL_HEIGHT=${ERM_PANEL_HEIGHT:-56}
+    fi
+    if [ "$ERM_DEVICE_PROFILE" = pinephone ]; then
+        export ERM_LAYOUT_PROFILE=pinephone GDK_BACKEND=x11
+        export GDK_SCALE=${GDK_SCALE:-2} GSK_RENDERER=${GSK_RENDERER:-cairo}
+    fi
+}

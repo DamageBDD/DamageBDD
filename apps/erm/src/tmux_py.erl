@@ -5,7 +5,7 @@
          kill/2, kill/3, list/1, list/2, attach/2, attach/3, default_opts/0]).
 -include_lib("kernel/include/file.hrl").
 -ifdef(TEST).
--export([yaml_value/1, workspace_plan/2, select_socket/3]).
+-export([yaml_value/1, workspace_plan/2, select_socket/3, pane_command/1]).
 -endif.
 -define(DEFAULT_YAML, "~/.tmux/configs/default.yml").
 -define(TIMEOUT, 5000).
@@ -1171,19 +1171,26 @@ configured_command(false) -> undefined;
 configured_command([]) -> undefined;
 configured_command(C) -> text(C).
 
-%% Guard the dev shell in legacy tmux YAML. Check liveness in the new pane
-%% so an existing session can still be attached without probing the node.
+%% Decide in ERM before new-session or new-window. An existing tmux server
+%% can predate this login and does not inherit the launcher's environment.
 pane_command(#{command := Cmd, directory := Dir}) when is_list(Cmd) ->
     case string:lexemes(Cmd, " \t") =:= ["rebar3", "shell"] andalso
          filelib:is_regular(filename:join([Dir, "apps", "damage", "src", "damage.app.src"])) of
         true ->
-            case code:priv_dir(erm) of
-                {error, Why} -> fail({damage_shell_launcher_unavailable, Why});
-                Priv -> "exec sh " ++ shell_quote(filename:join([Priv, "bin", "erm_damage_shell"]))
+            case os:getenv("ERM_UNIFIED_SESSION") of
+                %% Only the system service owns Damage, even when offline.
+                "1" -> undefined;
+                _ -> damage_shell_command()
             end;
         false -> Cmd
     end;
 pane_command(W) -> maps:get(command, W, undefined).
+
+damage_shell_command() ->
+    case code:priv_dir(erm) of
+        {error, Why} -> fail({damage_shell_launcher_unavailable, Why});
+        Priv -> "exec sh " ++ shell_quote(filename:join([Priv, "bin", "erm_damage_shell"]))
+    end.
 
 append_command(Args, undefined) -> Args;
 append_command(Args, C) -> Args ++ [C].

@@ -1,0 +1,37 @@
+#!/bin/sh
+# systemd owns the single system VM. Use the service state directory as
+# cwd even when the relx launcher would normally cd to the release root.
+set -eu
+[ "$(id -un)" = damage ] && [ "$(id -u)" != 0 ] || {
+    echo 'Start damage.service as the damage account.' >&2; exit 77;
+}
+umask 077
+unset ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ERL_LIBS ERL_INETRC ERL_ROOTDIR
+unset DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
+export HOME=/var/lib/damage XDG_CONFIG_HOME=/var/lib/damage/.config
+export ROOTDIR=/opt/damage EMU=beam PROGNAME=erl ERL_EPMD_ADDRESS=127.0.0.1
+export DAMAGE_SYS_CONFIG=/etc/damage/damage.config
+cd "$HOME"
+exec 9>>.damage-service.lock
+flock -n 9 || { echo 'Damage service already running' >&2; exit 75; }
+erts= version= extra=
+read -r erts version extra < "$ROOTDIR/releases/start_erl.data" || :
+for part in "$erts" "$version"; do
+    case "$part" in ''|.|..|*[!a-zA-Z0-9._+-]*) exit 65 ;; esac
+done
+[ -z "$extra" ] || exit 65
+export BINDIR="$ROOTDIR/erts-$erts/bin"
+rel=$ROOTDIR/releases/$version
+# Small machines and constrained containers get a smaller scheduler pool.
+# Keep the normal OTP defaults on larger hosts.
+. "$ROOTDIR/bin/node-capacity"
+limit=$(node_schedulers)
+set --
+if [ "$limit" -gt 0 ]; then
+    echo "Damage + ECAI scheduler limit $limit"
+    set -- +S "$limit:$limit" +SDcpu 1 +SDio 2
+fi
+exec "$BINDIR/erlexec" "$@" -noshell -noinput +Bd -mode embedded \
+    -boot "$rel/start" -boot_var SYSTEM_LIB_DIR "$ROOTDIR/lib" \
+    -boot_var ERTS_LIB_DIR "$ROOTDIR/lib" -args_file "$rel/vm.args" \
+    -config "$rel/sys.config" -config "$DAMAGE_SYS_CONFIG"

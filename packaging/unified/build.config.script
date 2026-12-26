@@ -1,0 +1,35 @@
+%% One compilation, two boot graphs. Use "as prod release --all" without
+%% activating the standalone packaging profile or its release hooks.
+"1" = os:getenv("ERM_USERSPACE_BUILD"),
+"erm_user" = os:getenv("ERM_USERSPACE_RELEASE"),
+Parent = rebar_config:consult_file(filename:absname("rebar.config")),
+%% Keep the standalone adapter authoritative for ERM's extra library apps
+%% (including Lens and the ECAI client modules) and toolchain validation.
+Scoped = rebar_config:consult_file("apps/erm/packaging/userspace/build.config.script"),
+Profiles = proplists:get_value(profiles, Scoped),
+Desktop = proplists:get_value(erm_user, Profiles),
+
+%% Global relx options apply to *every* release. Move them inside each
+%% descriptor, keeping already-scoped options and each overlay in its role.
+Role = fun(Name, Config) ->
+    Relx = proplists:get_value(relx, Config),
+    {[Entry], Options} = lists:partition(fun(E) -> element(1, E) =:= release end, Relx),
+    case Entry of
+        {release, {Name, _} = Version, Goals} ->
+            {release, Version, Goals, Options};
+        {release, {Name, _} = Version, Goals, Local} ->
+            {release, Version, Goals, Options ++ Local}
+    end
+end,
+%% relx's generated vm.args otherwise embeds the release name as a shared
+%% distribution cookie. The service owns its cookie in its private HOME.
+{release, NodeVersion, NodeGoals, NodeOptions} = Role(damage, Parent),
+SystemOptions = [O || O <- NodeOptions, element(1, O) =/= vm_args,
+                                        element(1, O) =/= vm_args_src],
+NodeRelease = {release, NodeVersion, NodeGoals,
+               [{vm_args, "packaging/unified/damage.vm.args"} | SystemOptions]},
+UserRelease = Role(erm_user, Desktop),
+%% The standalone adapter intentionally removes the top-level relx entry.
+%% Its erm_user hooks and options stay dormant when only prod is selected.
+false = lists:keymember(relx, 1, Scoped),
+[{relx, [NodeRelease, UserRelease]} | Scoped].

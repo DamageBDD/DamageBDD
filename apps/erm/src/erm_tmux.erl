@@ -21,8 +21,11 @@ options() ->
         true -> #{sessions => ["term0", "term1", "term2"]};
         false -> #{}
     end,
+    %% A touch-only phone should not open development terminals at login.
+    %% Explicit settings in user.config still take precedence.
+    Auto = case os:getenv("ERM_DEVICE_PROFILE") of "pinephone" -> false; _ -> auto end,
     Defaults = maps:merge(
-        #{enabled => auto, launch_terminals => true, retry_ms => 5000,
+        #{enabled => Auto, launch_terminals => true, retry_ms => 5000,
           init_timeout_ms => 60000, use_erm_display => true}, Managed),
     maps:merge(tmux_py:default_opts(), maps:merge(Defaults, Config)).
 

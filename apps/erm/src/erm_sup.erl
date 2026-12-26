@@ -108,7 +108,11 @@ init([]) ->
 %% embedded in the Damage VM can opt in explicitly. The greeter, authenticated
 %% session host and disabled ERM paths never reach this code.
 work_specs(Mode) ->
-    Default = Mode =:= userspace orelse whereis(damage_sup) =:= undefined,
+    %% Keep the Workbench UI available without an automatic build worker on phones.
+    Default = case Mode of
+        userspace -> os:getenv("ERM_DEVICE_PROFILE") =/= "pinephone";
+        desktop -> whereis(damage_sup) =:= undefined
+    end,
     Config = application:get_env(erm,work_verification,#{}),
     case is_map(Config) andalso maps:get(enabled,Config,Default) =:= true
             andalso code:ensure_loaded(erm_work_sup) =:= {module,erm_work_sup}

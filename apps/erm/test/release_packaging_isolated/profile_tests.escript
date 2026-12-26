@@ -95,14 +95,15 @@ lens_checks(Adapter,Source) ->
         proplists:get_value(project_app_dirs,rebar_config:consult_file(Adapter))
     end,
     Write([]),
-    check(verifier_release_provider,["apps/*",Library],Dirs("erm_user")),
-    check(verifier_package_provider,["apps/*",Library],Dirs("erm-user")),
+    Graph = "apps/erm/packaging/userspace/erm_pkg_graph",
+    check(verifier_release_provider,["apps/*",Library,Graph],Dirs("erm_user")),
+    check(verifier_package_provider,["apps/*",Library,Graph],Dirs("erm-user")),
     Write([{nostrlib,"1.0.0"}]),
-    check(verifier_package_pin,["apps/*"],Dirs("erm-user")),
-    check(verifier_inactive_profile,["apps/*",Library],Dirs("erm_user")),
+    check(verifier_package_pin,["apps/*",Graph],Dirs("erm-user")),
+    check(verifier_inactive_profile,["apps/*",Library,Graph],Dirs("erm_user")),
     ok = filelib:ensure_dir("apps/nostrlib/src/nostrlib.app.src"),
     ok = file:write_file("apps/nostrlib/src/nostrlib.app.src",<<>>),
-    check(verifier_umbrella_provider,["apps/*"],Dirs("erm_user")).
+    check(verifier_umbrella_provider,["apps/*",Graph],Dirs("erm_user")).
 
 state(Adapter,Name,Profiles) ->
     true = os:putenv("ERM_USERSPACE_RELEASE",Name),
@@ -156,8 +157,9 @@ plugin_checks(Source,Raw,State,Fixture) ->
         [{arch,["xorg-xrandr","xorg-xinput","xorg-setxkbmap"]},
          {deb,["x11-xserver-utils","x11-xkb-utils","xinput"]},
          {rpm,["xrandr","xinput","setxkbmap"]}]),
+    check(plugin_arch_cli_escript,true,lists:member("erlang-core",ArchDependencies)),
     check(plugin_no_damage_dependencies,[],ArchDependencies --
-        ["bash","coreutils","util-linux","systemd","herbstluftwm","tmux","xterm","greetd","mpv",
+        ["erlang-core","bash","coreutils","util-linux","systemd","herbstluftwm","tmux","xterm","greetd","mpv",
          "python","dbus","xorg-server","xf86-input-libinput","xorg-xauth","xorg-xdpyinfo",
          "xorg-xrandr","xorg-xinput","xorg-setxkbmap","gtk4",
          "libshumate","libx11","libxcb","openssl","ncurses","zlib","gcc-libs"]).

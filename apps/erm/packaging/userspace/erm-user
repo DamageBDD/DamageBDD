@@ -58,6 +58,15 @@ if [ "$action" = credentials ] || [ "$action" = check ]; then
         -start_epmd false -run "$entry" main
 fi
 uid=$(id -u)
+if [ "$action" = foreground ] && [ -f "$root/bin/erm-device" ]; then
+    account=$(id -un) || exit 77
+    case "$uid:$account" in
+        0:*|*:damage|*:erm-greeter|*:erm-greeter-alt)
+            echo 'ERM requires a desktop user account' >&2; exit 77 ;;
+    esac
+    . "$root/bin/erm-device"
+    erm_apply_device user
+fi
 private_dir() {
     [ ! -L "$1" ] && [ -d "$1" ] && \
     [ "$(stat -c %u -- "$1")" = "$uid" ] && \

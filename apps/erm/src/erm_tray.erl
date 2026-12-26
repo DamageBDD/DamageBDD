@@ -6,6 +6,9 @@
 -export([start_link/0, start_link/1, show/0, set_tooltip/1, set_icon/1,
          update_menu/1, notify/2, open/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+-ifdef(TEST).
+-export([default_menu/0, dispatch/2]).
+-endif.
 
 -define(BUS, <<"org.freedesktop.DBus">>).
 -define(PROPS, <<"org.freedesktop.DBus.Properties">>).
@@ -256,11 +259,14 @@ forget_window(S = #state{monitor = Ref}) ->
     erlang:demonitor(Ref, [flush]),
     S#state{window = undefined, monitor = undefined, buttons = #{}}.
 
+client_menu() ->
+    os:getenv("ERM_UNIFIED_SESSION") =:= "1" orelse
+        os:getenv("ERM_LAYOUT_PROFILE") =:= "pinephone".
+
 default_menu() ->
-    %% The phone session has no server applications or access to service logs.
-    {Apps, Logs} = case os:getenv("ERM_LAYOUT_PROFILE") of
-        "pinephone" -> {[{open_dashboard, "DamageBDD dashboard"}], [{{logs, erm}, "ERM Logs"}]};
-        _ -> {[{{app_start, erm}, "Start ERM"}, {{app_stop, erm}, "Stop ERM"},
+    {Apps, Logs} = case client_menu() of
+        true -> {[{open_dashboard, "DamageBDD dashboard"}], [{{logs, erm}, "ERM Logs"}]};
+        false -> {[{{app_start, erm}, "Start ERM"}, {{app_stop, erm}, "Stop ERM"},
                {{app_start, damage}, "Start Damage"}, {{app_stop, damage}, "Stop Damage"}],
               [{{logs, erm}, "ERM Logs"}, {{logs, damage}, "Damage Logs"}]}
     end,
@@ -271,16 +277,21 @@ default_menu() ->
 dispatch(open_ecai_chat, _) -> erm_chat:show();
 dispatch(new_ecai_chat_window, _) -> erm_chat:new_window();
 dispatch(volume, _) -> erm_volume:show();
-dispatch({app_start, App}, _) when is_atom(App) -> application:ensure_all_started(App);
-dispatch({app_stop, App}, _) when is_atom(App) -> application:stop(App);
+dispatch({Action, App}, _) when is_atom(App), (Action =:= app_start orelse Action =:= app_stop) ->
+    %% A saved custom menu may still contain the old embedded-node actions.
+    case client_menu() andalso (App =:= damage orelse App =:= ecai) of
+        true -> {error, system_service};
+        false when Action =:= app_start -> application:ensure_all_started(App);
+        false -> application:stop(App)
+    end;
 dispatch({logs, App}, _) when is_atom(App) ->
     Logs = application:get_env(erm, tray_logs, #{}),
     Default = filename:absname(filename:join("log", atom_to_list(App) ++ ".log")),
     erm_logview:open(maps:get(App, Logs, Default));
 dispatch(open_dashboard, _) ->
-    Default = case os:getenv("ERM_LAYOUT_PROFILE") of
-        "pinephone" -> "http://127.0.0.1:4888/";
-        _ -> "http://localhost:8080"
+    Default = case client_menu() of
+        true -> "http://127.0.0.1:4888/";
+        false -> "http://localhost:8080"
     end,
     open(application:get_env(erm, dashboard_url, Default));
 dispatch(quit, _) -> init:stop();

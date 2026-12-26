@@ -27,6 +27,13 @@ case "${1:-}" in
 esac
 script=$(readlink -f -- "$0")
 root=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd -P)
+case "$role" in
+    panel|desk|menu|session|xsession)
+        if [ -f "$root/bin/erm-device" ]; then
+            . "$root/bin/erm-device"
+            erm_apply_device "$role"
+        fi ;;
+esac
 unset ERM_PHONE_HANDOFF ERM_PHONE_X11_ID
 shared_x=0
 # A package marker, never a login-supplied shell fragment. greetd starts
