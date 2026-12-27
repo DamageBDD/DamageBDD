@@ -5,7 +5,12 @@
 -include_lib("kernel/include/file.hrl").
 -import(erm_work_os,[require/2]).
 
-main() -> main(init:get_plain_arguments()).
+%% The release starts a dedicated VM with -run. Returning from --version
+%% alone leaves that VM alive and the launcher waiting for an exit status.
+main() ->
+    ok = main(init:get_plain_arguments()),
+    halt(0).
+
 main(["--version"]) ->
     io:format("ERM Workbench (Erlang/OTP ~s) semantic merge v1 + Codex bridge v1 + ERM node worker v4 + ECAI build cache v1.1 + adaptive verifier pool v1 + fail-fast v1 + merge-first v1 + idempotent workflow v1~n",
               [erlang:system_info(otp_release)]);
