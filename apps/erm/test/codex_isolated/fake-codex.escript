@@ -169,12 +169,20 @@ ask(Id,Tool,Args,S=#{thread:=T,turn:=#{id:=U}}) ->
            params=>#{callId=>uuid(),threadId=>T,turnId=>Turn,tool=>Tool,arguments=>Args}}),S.
 
 mode(<<"ERM automatic correction.",_/binary>>) -> <<"beta">>;
+mode(<<"Resolve these bounded diff3 blocks only.",_/binary>>=Text) ->
+    Data = lists:last(binary:split(Text,<<"\n">>,[global])),
+    {proposal,iolist_to_binary(json:encode([[Id,<<"combined\n">>] ||
+        [Id,<<"apps/erm/example">>,<<"before\n">>,<<"concurrent\n">>,<<"alpha\n">>] <- json:decode(Data)]))};
 mode(Text) ->
     case re:run(Text,<<"fixture-(alpha|beta|wait|fail|crash|foreign|approval|earlyreject|expired|logout|unauthorized|autherror|nochange|browse)">>,[global,{capture,[1],binary}]) of
         {match,Matches} -> hd(lists:last(Matches));
         nomatch -> <<"nochange">>
     end.
 
+turn({proposal,Answer},S=#{thread:=T,turn:=#{id:=U}}) ->
+    Item = #{type=><<"agentMessage">>,id=>uuid(),text=>Answer,phase=><<"final_answer">>},
+    notify(<<"item/completed">>,#{threadId=>T,turnId=>U,item=>Item}),
+    done(<<"completed">>,S);
 turn(Mode,S=#{thread:=T,turn:=#{id:=U}}) ->
     Changes = lists:member(Mode,[<<"alpha">>,<<"beta">>,<<"wait">>,<<"fail">>,<<"crash">>,<<"logout">>]),
     case Changes of

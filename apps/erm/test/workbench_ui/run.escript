@@ -3,6 +3,7 @@
 %% Exercise the native Workbench with a real repository and the test GTKGS backend.
 -mode(compile).
 
+main(["pilot"]) -> run([erm_work_pilot_ui_tests]);
 main([]) -> run([erm_workbench_ui_tests]);
 main(["release"]) -> run([{timeout, 90, fun erm_workbench_ui_tests:release_checks/0}]);
 main(["conflicts"]) -> run([{timeout, 90, fun erm_workbench_ui_tests:conflict_checks/0}]);
@@ -46,7 +47,8 @@ setup(Tmp, App) ->
     ok = filelib:ensure_path(Ebin),
     ok = file:make_symlink(filename:join(App, "priv"), filename:join(Tmp, "erm-0.1/priv")),
     true = code:add_patha(Ebin),
-    Sources = ["src/gtknode4_backend.erl", "src/erm_log.erl", "src/gtknode4.erl",
+    Sources = ["test/workbench_ui/erm_work_pilot_ui_tests.erl",
+               "src/gtknode4_backend.erl", "src/erm_log.erl", "src/gtknode4.erl",
                "src/gtknode4_sup.erl", "src/gtknode4_fake.erl", "src/gtkgs.erl",
                "src/gtkgs_motion.erl", "src/erm_theme.erl", "test/chat_isolated/erm_chat_test_backend.erl",
                "src/erm_chat.erl", "src/erm_chat_codex.erl", "src/erm_chat_api.erl",

@@ -2,7 +2,7 @@
 %% the observed Git heads and never infers success from partial build logs.
 -module(erm_work_flow).
 -export([create/6, keyed/8, resume/3, request_digest/4, export/3, action/5, report_target/3]).
--export([verify_modules/3]).
+-export([verify_modules/3,verify_pilot_resolution/4]).
 -ifdef(TEST).
 -export([verify_modules/4,keyed_export/4]).
 -endif.
@@ -55,9 +55,16 @@ keyed(Repo,With,Kind,Text,Scope,Security,Key,WantExport) ->
         {Context0,Item0,New}=With(fun(S=#{items:=Items,repo:=R,main:=Base})->
             case [I || I<-Items,maps:get(<<"request_id">>,I,null)=:=Key] of
                 [] ->
-                    Intent=validated_intent(R,Base,Text,Scope),
-                    {S1,Reserved}=erm_work_store:reserve(S,Intent,Scope,Security,null,
-                        #{<<"request_id">>=>Key,<<"request_digest">>=>Hash}),
+                    Short=validated_intent(R,Base,Text,Scope),
+                    %% Preserve indentation, newlines and the complete prompt in
+                    %% pilot exports. Existing session semantics are unchanged.
+                    Request=#{<<"request_id">>=>Key,<<"request_digest">>=>Hash},
+                    {Intent,Fields}=case {Kind,Key} of
+                        {<<"pilot">>,<<"pilot-",Job:32/binary>>} when byte_size(Text)=<32768 ->
+                            {Text,Request#{<<"pilot_id">>=>Job}};
+                        _ -> {Short,Request}
+                    end,
+                    {S1,Reserved}=erm_work_store:reserve(S,Intent,Scope,Security,null,Fields),
                     {S2,Active}=restore(S1,Reserved),
                     {S2,Active,true};
                 [I] ->
@@ -498,8 +505,19 @@ manual_verify(S=#{repo:=Repo,home:=Home,main:=Main},
 
 %% An explicit resolution always verifies the merged tree, even when the
 %% normal automatic worker is configured to try the original candidate first.
-verify_resolution(S=#{home:=Home,main:=Main},I,Pin,Edits) ->
-    erm_work_resolution:submit(S,I,Pin,Edits,fun(Target,Receipt) ->
+verify_resolution(S,I,Pin,Edits) ->
+    verify_resolution(S,I,Pin,Edits,#{}).
+
+%% A generated proposal is never a human example for merge memory, even
+%% when the proposal later passes both preview and integration checks.
+verify_pilot_resolution(S,I,Pin,Edits) ->
+    require(erm_work_pilot_merge:owned(I) andalso erm_work_inbox:from_codex(S,I),
+            "Only a native pilot submission can propose a resolution."),
+    verify_resolution(S,I,Pin,Edits,#{<<"pilot">>=>true,<<"automatic">>=>true}).
+
+verify_resolution(S=#{home:=Home,main:=Main},I,Pin,Edits,Origin) ->
+    erm_work_resolution:submit(S,I,Pin,Edits,fun(Target,Raw) ->
+        Receipt = maps:merge(Raw,Origin),
         Mode = maps:get(verification_mode,erm_work_pool:settings(Home)),
         Evidence = #{<<"resolution">>=>Receipt,<<"preview">>=>Target,<<"preview_main">>=>Main,
                      <<"verification_strategy">>=><<"merge_first">>,<<"verification_mode">>=>Mode,
@@ -577,9 +595,15 @@ heads(#{repo:=Repo},#{<<"onto">>:=Old,<<"integration">>:=New},true) ->
 heads(_,#{<<"path">>:=Path,<<"branch">>:=Branch,<<"base">>:=Old,<<"candidate">>:=New},false) ->
     {Path,Branch,Old,New}.
 
-advance(S=#{repo:=Repo},I,Main) ->
+advance(S=#{repo:=Repo},I,Main,Opts) ->
     {Path,Branch,Expected,Target} = heads(S,I,Main),
     clean(Repo,Path,Branch,Expected),
+    %% An unattended action must still own its lease and the exact tested
+    %% tree after the integration run. This callback never comes from CLI.
+    case Opts of
+        #{pilot_gate:=Gate} -> ok = Gate(Target);
+        _ -> ok
+    end,
     %% After this point complete the Git update and ledger receipt together.
     erm_work_os:checkpoint(),
     case Main of
@@ -600,7 +624,7 @@ advance(S=#{repo:=Repo},I,Main) ->
 advanced(S,I,true) -> erm_work_store:finish(S,I);
 advanced(S,I,false) -> change(S,I,<<"accepted">>,#{<<"state">>=><<"accepted">>}).
 
-integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed) ->
+integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed,Opts) ->
     require(lists:member(Profile,[<<"compile">>,<<"eunit">>]), "Integration requires compile or eunit"),
     require(Reviewed =:= null orelse Profile =:= <<"eunit">>,"Reviewed resolutions require EUnit."),
     #{<<"path">>:=Path,<<"candidate">>:=Candidate,<<"branch">>:=Branch,<<"id">>:=Id,
@@ -644,7 +668,7 @@ integrate(S=#{repo:=Repo,main:=Main,home:=Home},I,Profile,Reviewed) ->
         fun() -> verify(S1,I1,Commit,Profile) end),
     erm_work_os:progress({merge, rechecking, Commit}),
     clean(Repo,Path,Branch,Candidate),
-    {_,Done} = advance(S2,Verified,true),
+    {_,Done} = advance(S2,Verified,true,Opts),
     Done#{<<"log">>=>Log}.
 
 reconcile(S,#{<<"resolution">>:=#{<<"queued">>:=true}}=I,<<"verifying">>) ->
@@ -804,9 +828,9 @@ action(Cmd,S,I,Opts,Data) ->
                             "Main advanced. Retry verification before accepting.");
                 _ -> ok
             end,
-            erm_work_resolution:with_preview(S,I,fun(_) -> element(2,advance(S,I,false)) end);
+            erm_work_resolution:with_preview(S,I,fun(_) -> element(2,advance(S,I,false,Opts)) end);
         <<"queue">> -> element(2,change(S,I,<<"queued">>,#{<<"state">>=><<"queued">>}));
-        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C) end);
+        <<"merge">> -> erm_work_resolution:with_preview(S,I,fun(C) -> integrate(S,I,Profile,C,Opts) end);
         <<"recover">> when State =:= <<"auto_verifying">> ->
             erm_work_auto:recover(S,I);
         <<"recover">> -> element(2,restore(S,I));

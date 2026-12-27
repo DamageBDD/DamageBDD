@@ -3,6 +3,7 @@
 %% user-authored draft can enter the outgoing message through this path.
 -module(erm_work_feedback).
 -export([eligible/1, prepare/1, send/1, pin/1]).
+-export([prompt/3, diagnostic/1]).
 
 -spec eligible(map()) -> boolean().
 eligible(#{<<"token">>:=T,<<"codex_token">>:=T,<<"updated">>:=U,<<"base">>:=Base,

@@ -42,7 +42,7 @@ observe([],S) -> S;
 observe(Items,#{feedback_on := true,watching := true,target := Repo,
                 feedback_since := Since,feedback_queue := Q}=S) ->
     Fresh = [I || #{<<"repository">> := R,<<"updated">> := U}=I <- Items,
-                  R =:= Repo, is_integer(U), U >= Since, erm_work_feedback:eligible(I)],
+                  R =:= Repo, is_integer(U), U >= Since, not erm_work_pilot:managed(I), erm_work_feedback:eligible(I)],
     advance(S#{feedback_queue := lists:uniq(Q ++ Fresh)});
 observe(_,S) -> S.
 

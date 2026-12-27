@@ -131,6 +131,24 @@ handle_info({feedback_tick, Ref}, S) ->
     {noreply, erm_work_feedback_ui:tick(Ref,S)};
 handle_info({'DOWN', M, process, _, Reason}, #{feedback_jobs := Jobs} = S) when is_map_key(M,Jobs) ->
     {noreply, erm_work_feedback_ui:done(M,Reason,S)};
+%% Prompt intake is independent of the foreground job and current workflow view.
+handle_info({gtkgs, wb_pilot_toggle, click, _, _}, S) ->
+    {noreply, pilot_toggle(S)};
+handle_info({gtkgs, wb_pilot_queue, click, Stamp, _},
+            #{pilot_stamp := Stamp, pilot_open := true} = S) when is_reference(Stamp) ->
+    {noreply, pilot_submit(S)};
+handle_info({gtkgs, wb_pilot_reload, click, _, _}, #{pilot_open := true} = S) ->
+    {noreply, pilot_read(S)};
+handle_info({gtkgs, Name, click, _, _}, S) when Name =:= wb_pilot_queue; Name =:= wb_pilot_reload ->
+    {noreply, S};
+handle_info({timeout, Ref, pilot_tick}, #{pilot_timer := Ref, pilot_open := true}=S) ->
+    Next = S#{pilot_timer := erlang:start_timer(15000,self(),pilot_tick)},
+    case maps:get(watching,S) andalso not maps:is_key(pilot_job,S) of
+        true -> {noreply, pilot_read(tick,Next)};
+        false -> {noreply, Next}
+    end;
+handle_info({'DOWN', Ref, process, _, Result}, #{pilot_job := {Ref, Kind}} = S) ->
+    {noreply, pilot_done(Kind, Result, maps:remove(pilot_job,S))};
 %% The same controls serve item actions, releases, scope and editor approvals.
 %% Check the exact prompt instance before routing to either dispatcher.
 handle_info({gtkgs, Name, click, Stamp, _}, S) when Name =:= wb_confirm; Name =:= wb_cancel ->
@@ -551,7 +569,7 @@ bind(Repo, S) ->
     set(wb_pool, {show, is_binary(Repo)}),
     set(wb_pool_note, {label, "Loading verifier settings…"}),
     watch_note(New, <<"Watching downloads">>),
-    New.
+    pilot_bind(Repo, S, New).
 
 watch_note(S, Text) ->
     Note = case S of
@@ -2453,6 +2471,7 @@ build(Repo) ->
         {class, "erm_workbench"}, {wm_class, "erm_workbench"}, {wm_instance, "erm_workbench"}]),
     Body = widget(frame, undefined, W, [{orient, vertical}, {margin, 14}, {spacing, 6}, {expand, true}]),
     Header = row(Body),
+    pilot_controls(Body),
     widget(label, undefined, Header, [{label, "Workbench"}, {class, "wb_title"}]),
     button(Header, wb_support, "ECAI support", [
         {tooltip, "Get help with Workbench, verification and ECAI learning"}]),
@@ -2487,6 +2506,167 @@ build(Repo) ->
     button(Confirmation, wb_cancel, "Cancel", [{show, false}]),
     button(Confirmation, wb_confirm, "Confirm merge", [{show, false}, {class, "wb_primary"}]),
     W.
+
+%% This editor stays usable during foreground checks. It never changes
+%% the work item selection, the review, the checkout or the active operation.
+pilot_controls(Body) ->
+    Bar = row(Body),
+    button(Bar, wb_pilot_toggle, "Prompt queue", [{enable,false},
+        {tooltip,"Stage work in observer mode. Enabled automation can send new prompts to Codex."}]),
+    label(Bar, wb_pilot_summary, "Open a trusted checkout to queue prompts.", "wb_note"),
+    Panel = widget(frame, wb_pilot_panel, Body, [{orient,horizontal},{spacing,12},
+        {homogeneous,true},{hexpand,true},{show,false},{class,"wb_group"}]),
+    Draft = widget(frame, undefined, Panel, [{orient,vertical},{spacing,4},{hexpand,true}]),
+    Top = row(Draft),
+    entry(Top, wb_pilot_scope, "Application scope", [{text,"apps/erm"},{width_chars,12}]),
+    button(Top, wb_pilot_queue, "Queue prompt", [{class,"wb_primary"},{enable,false},
+        {tooltip,"Save to the persistent queue using this checkout’s current automation policy."}]),
+    Box = widget(scrolled, undefined, Draft, [{min_height,80},{hexpand,true},{vscroll,automatic}]),
+    widget(editor, wb_pilot_prompt, Box, [{expand,true},{editable,true},{wrap,true},
+        {accessible_label,"New prompt for this checkout"}]),
+    Plan = widget(frame, undefined, Panel, [{orient,vertical},{spacing,4},{hexpand,true}]),
+    Head = row(Plan),
+    label(Head, wb_pilot_note, "Queued work", "wb_section"),
+    button(Head, wb_pilot_reload, "Refresh plan", [{tooltip,"Inspect proposed actions without running them"}]),
+    List = widget(scrolled, undefined, Plan, [{min_height,80},{hexpand,true},{vscroll,automatic}]),
+    widget(editor, wb_pilot_plan, List, [{expand,true},{editable,false},{wrap,true},
+        {accessible_label,"Prompt queue and proposed actions"}]).
+
+%% A draft and its submission token belong to a single checkout. An old
+%% worker may finish saving there, but cannot clear a newer editor.
+pilot_bind(Repo, #{target := Old}=S, New) ->
+    Drafts = maps:get(pilot_drafts,S,#{}),
+    All = case is_binary(Old) of
+        true -> Drafts#{Old => {input(wb_pilot_prompt),input(wb_pilot_scope)}};
+        false -> Drafts
+    end,
+    {Text,Scope} = maps:get(Repo,All,{<<>>,<<"apps/erm">>}),
+    set(wb_pilot_prompt,{text,Text}),
+    set(wb_pilot_scope,{text,Scope}),
+    set(wb_pilot_plan,{text,<<>>}),
+    set(wb_pilot_note,{label,"Queued work"}),
+    set(wb_pilot_panel,{show,false}),
+    set(wb_pilot_toggle,[{enable,is_binary(Repo)},{label,"Prompt queue"}]),
+    set(wb_pilot_summary,{label,case is_binary(Repo) of
+        false -> "Open a trusted checkout to queue prompts.";
+        true -> "View saved prompts and the current automation policy."
+    end}),
+    maps:without([pilot_stamp,pilot_job,pilot_mode,pilot_summary,pilot_timer],
+                 New#{pilot_open => false,pilot_drafts => maps:remove(Repo,All)}).
+
+pilot_toggle(#{pilot_open := true}=S) ->
+    set(wb_pilot_panel,{show,false}),
+    set(wb_pilot_toggle,{label,"Prompt queue"}),
+    maps:remove(pilot_timer,S#{pilot_open := false});
+pilot_toggle(#{target := Repo}=S) when is_binary(Repo) ->
+    set(wb_pilot_panel,{show,true}),
+    set(wb_pilot_toggle,{label,"Hide prompts"}),
+    set(wb_pilot_prompt,{setfocus,true}),
+    pilot_read(S#{pilot_open => true,pilot_timer => erlang:start_timer(15000,self(),pilot_tick)});
+pilot_toggle(S) -> S.
+
+pilot_read(#{pilot_job := _}=S) -> S;
+pilot_read(S) -> pilot_read(read,S).
+pilot_read(Kind,#{target := Repo}=S) ->
+    pilot_task(Kind,fun() -> pilot_plan(erm_work_pilot:status(Repo)) end,S).
+
+pilot_submit(#{target := Repo,pilot_mode := Mode}=S) ->
+    Text = input(wb_pilot_prompt),
+    Scope = string:trim(input(wb_pilot_scope)),
+    case {input(wb_repo) =:= Repo andalso saved(Repo,S), string:trim(Text), Scope} of
+        {false,_,_} -> set(wb_pilot_note,{label,"Open this checkout again."}), S;
+        {_,<<>>,_} -> set(wb_pilot_note,{label,"Describe the work first."}), S;
+        {_,_,<<>>} -> set(wb_pilot_note,{label,"Set an application scope."}), S;
+        _ ->
+            set(wb_pilot_note,{label,"Saving prompt…"}),
+            pilot_task({save,Text,Scope},fun() ->
+                erm_work_pilot:enqueue(Repo,Text,Scope,erm_work_os:key(),Mode)
+            end,S)
+    end.
+
+pilot_task(Kind,Fun,S) ->
+    %% A background status read must never swallow a submission. A save can
+    %% supersede the read and its completion will perform the next refresh.
+    Active = case Kind of
+        tick -> S;
+        _ ->
+            set(wb_pilot_queue,{enable,false}),
+            set(wb_pilot_reload,{enable,false}),
+            maps:remove(pilot_stamp,S)
+    end,
+    {_,Ref} = spawn_monitor(fun() ->
+        process_flag(sensitive,true),
+        Result = try {pilot_result,Fun()}
+                 catch throw:{work_error,Why} -> {pilot_error,erm_work_info:display(Why,160)};
+                       _:_ -> pilot_error
+                 end,
+        exit(Result)
+    end),
+    Active#{pilot_job => {Ref,Kind}}.
+
+pilot_done({save,Text,Scope},{pilot_result,#{<<"id">> := Id}},S) ->
+    case {input(wb_pilot_prompt),string:trim(input(wb_pilot_scope))} of
+        {Text,Scope} -> set(wb_pilot_prompt,{text,<<>>});
+        _ -> ok
+    end,
+    set(wb_pilot_note,[{label,<<"Saved  ",(string:slice(Id,0,10))/binary>>},{tooltip,Id}]),
+    pilot_read(S);
+pilot_done(tick,{pilot_result,Known},#{pilot_summary := Known,pilot_stamp := _}=S) -> S;
+pilot_done(Kind,{pilot_result,{Mode,Summary,Plan}=View},S) when Kind =:= read; Kind =:= tick ->
+    set(wb_pilot_summary,{label,Summary}),
+    set(wb_pilot_plan,{text,Plan}),
+    set(wb_pilot_reload,{enable,true}),
+    %% Refreshing unrelated jobs must not invalidate a queued click.
+    Stamp = case S of
+        #{pilot_mode := Mode,pilot_stamp := Current} -> Current;
+        _ -> make_ref()
+    end,
+    set(wb_pilot_queue,[{enable,true},{data,Stamp}]),
+    S#{pilot_stamp => Stamp,pilot_mode => Mode,pilot_summary => View};
+pilot_done(Kind,Error,S) ->
+    Reason = case Error of
+        {pilot_error,Why} -> Why;
+        _ -> <<"Check the queue before retrying.">>
+    end,
+    set(wb_pilot_note,[{label,string:slice(Reason,0,66)},{tooltip,Reason}]),
+    set(wb_pilot_reload,{enable,true}),
+    case Kind of
+        {save,_,_} -> pilot_read(S);
+        _ ->
+            set(wb_pilot_queue,{enable,false}),
+            set(wb_pilot_summary,{label,"Queue unavailable. Refresh the plan."}),
+            maps:remove(pilot_stamp,S)
+    end.
+
+pilot_plan(#{<<"mode">> := Mode,<<"jobs">> := Jobs}) ->
+    {Held,Other} = lists:partition(fun(J) -> maps:get(<<"action">>,J) =:= <<"hold">> end,Jobs),
+    Count = integer_to_binary(length(Jobs)),
+    Holds = integer_to_binary(length(Held)),
+    Hint = case Mode of
+        <<"observer">> -> "Stage only. No automatic actions.";
+        <<"assisted">> -> "Create local sessions only.";
+        <<"automatic">> -> "Codex may run. Review before merging.";
+        <<"autonomous">> -> "Codex and eligible local merges enabled."
+    end,
+    Summary = unicode:characters_to_binary([Mode,"    ·    ",Count," saved    ·    ",Holds,
+                                            " need attention    ·    ",Hint]),
+    Plan = case Jobs of
+        [] -> <<"No saved prompts.">>;
+        _ -> unicode:characters_to_binary(lists:join("\n\n",[pilot_row(J) || J <- Held ++ Other]))
+    end,
+    {Mode,Summary,Plan}.
+
+pilot_row(#{<<"id">> := Id,<<"title">> := Title,<<"scope">> := Scope,<<"action">> := Action}=Job) ->
+    Item = case maps:get(<<"item">>,Job,null) of
+        null -> [];
+        I -> ["    ·    item ",string:slice(I,0,10)]
+    end,
+    Why = case maps:get(<<"reason">>,Job,<<>>) of
+        <<>> -> [];
+        Reason -> ["\n",erm_work_info:display(Reason,300)]
+    end,
+    [Action,"    ·    ",Scope,"    ·    ",string:slice(Id,0,10),Item,"\n",
+     erm_work_info:display(Title,140),Why].
 
 show_selection(Choice) ->
     {Provider, Model} = erm_codex_models:labels(Choice),

@@ -3,6 +3,7 @@
 -module(erm_work_codex).
 -include_lib("kernel/include/file.hrl").
 -export([open/2, check/1, submit/1, reset/1, recover/1, browse/3, read_page/3, feedback/2]).
+-export([pristine/2]).
 -import(erm_work_os,[require/2, mkdir/1, realpath/1, digest/1]).
 -import(erm_work_git,[git/2, checked/3, safe_path/2]).
 
@@ -76,8 +77,21 @@ feedback(Repo,Id) ->
         {Ctx,Manifest} = context(S,Item),
         {Ctx,erm_work_info:enrich(S,Item),Manifest}
     end),
+    Modules = pristine(C,M,maps:get(<<"candidate">>,I)),
+    {C,I,Modules}.
+
+%% Check the original bytes even on first dispatch. A pre-existing local
+%% edit, interrupted turn or replaced export must never be sent implicitly.
+pristine(C,Expected) ->
+    M = current(C,fun(_,I,Manifest) ->
+        require(I =:= Expected,"The selected work item changed."),
+        Manifest
+    end),
+    pristine(C,M,maps:get(<<"candidate">>,Expected)).
+
+pristine(C,M,Candidate) ->
     identity(C),
-    Files = source(C,M,maps:get(<<"candidate">>,I)),
+    Files = source(C,M,Candidate),
     Seen = inspect(C),
     true = map_size(Seen) =:= map_size(Files),
     maps:foreach(fun(N,{Mode,Oid}) ->
@@ -85,9 +99,8 @@ feedback(Repo,Id) ->
         Oid = blob_id(Data,maps:get(base,C))
     end,Files),
     Seen = inspect(C),
-    Modules = maps:from_keys([filename:basename(N,<<".erl">>) || N <- maps:keys(Files),
-                              filename:extension(N) =:= <<".erl">>],true),
-    {C,I,Modules}.
+    maps:from_keys([filename:basename(N,<<".erl">>) || N <- maps:keys(Files),
+                    filename:extension(N) =:= <<".erl">>],true).
 
 %% A tool argument is a key in the filtered manifest, never a host path,
 %% revision or Git argument. Read the pinned input, not mutable scratch.
@@ -199,6 +212,10 @@ submit(Ctx=#{id:=Id,repo:=Repo,base:=Base,token:=Token,home:=Home}) ->
         identity(Ctx),
         current(Ctx,fun(S,Now,_) ->
             erm_work_os:checkpoint(),
+            case maps:get(pilot,Ctx,undefined) of
+                undefined -> ok;
+                Pilot -> erm_work_pilot_codex:check(S,Pilot)
+            end,
             case maps:get(expected_report,Ctx,undefined) of
                 undefined -> ok;
                 Expected ->

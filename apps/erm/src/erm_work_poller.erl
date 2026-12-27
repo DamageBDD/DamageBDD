@@ -46,8 +46,10 @@ handle_info(poll,#{repo:=Repo,home:=Home,owner:=Owner,
     Drain = erm_work_worker:stopping(Home,Owner) orelse not erm_work_control:enabled(Home),
     try erm_work_auto:service_tick(S,Cursor,Drain) of
         {Report,Next} ->
-            Phase = case {Drain,maps:get(worker,Next,undefined)} of
-                {true,undefined} -> <<"stopped">>;
+            Idle = maps:get(worker,Next,undefined) =:= undefined andalso
+                (not Drain orelse erm_work_pilot_worker:active(maps:get(supervisor,S)) =:= []),
+            Phase = case {Drain,Idle} of
+                {true,true} -> <<"stopped">>;
                 {true,_} -> <<"stopping">>;
                 _ -> <<"running">>
             end,
