@@ -929,8 +929,9 @@ release_ready(_) -> false.
 confirm_release(S=#{target := Repo,release_status := #{<<"main">> := Head}}) ->
     case release_ready(S) of
         true ->
+            Minutes = integer_to_binary(erm_work_verify:release_wall_ms() div 60000),
             set(wb_question, {label, iolist_to_binary(["Run clean full regression on main ",short(Head),
-                "? On success create a local verified tag. No push or deployment."])}),
+                "? ",Minutes," min build limit. Local tag on success. No push or deployment."])}),
             set(wb_confirm, {label,"Confirm release"}),
             ask_confirmation({release,Repo,Head}, S);
         false -> S

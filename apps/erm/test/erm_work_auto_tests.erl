@@ -774,6 +774,7 @@ embedded(Repo) ->
         until_ready(fun() -> state(Repo,A) =:= <<"checked">> end),
         Pid = list_to_integer(os:getpid()),
         #{<<"pid">>:=Pid,<<"observer">>:=true,<<"profile">>:= <<"check">>}=Snapshot = ready(Repo),
+        ?assertMatch(#{<<"release_wall_ms">>:=1800000},W(["status"])),
         ?assertNot(maps:is_key(<<"instance">>,Snapshot)),
         ?assertNot(maps:is_key(<<"frames">>,Snapshot)),
         ?assertMatch(#{<<"pid">>:=Pid},W(["start"])),

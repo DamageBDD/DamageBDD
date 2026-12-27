@@ -10,6 +10,18 @@ budget_selection_test() ->
           {clean, <<"eunit">>, [<<"a">>]}, {clean, <<"compile">>, []},
           {reuse, <<"compile">>, []}, {clean, <<"check">>, []}]).
 
+release_window_test() ->
+    {Release, Wall} = erm_work_verify:build_window(clean_eunit),
+    ?assertEqual(1800000, Wall),
+    ?assertEqual(Wall - 5000, erm_work_verify:watchdog_ms(Release, "eunit", [])),
+    {Normal, NormalWall} = erm_work_verify:build_window(standard),
+    ?assertEqual({"build", 900000}, {Normal, NormalWall}),
+    ?assertEqual(895000, erm_work_verify:watchdog_ms(Normal, "eunit", [])),
+    lists:foreach(fun({Profile, Filter}) ->
+        ?assertEqual(895000, erm_work_verify:watchdog_ms(Normal, Profile, Filter)),
+        ?assertError({case_clause, _}, erm_work_verify:watchdog_ms(Release, Profile, Filter))
+    end, [{"compile", []}, {"eunit", ["application", "erm"]}, {"eunit", ["some_tests"]}]).
+
 cpu_limits_test() ->
     Current = fun(Cpu) ->
         <<"Max core file size    unlimited unlimited bytes\n"
@@ -19,7 +31,7 @@ cpu_limits_test() ->
     end,
     Free = Current(<<"unlimited unlimited">>),
     Standard = ["--core=0:0", "--cpu=900:900", "--fsize=134217728:134217728"],
-    Clean = ["--core=0:0", "--cpu=1790:1800", "--fsize=134217728:134217728"],
+    Clean = ["--core=0:0", "--cpu=3590:3600", "--fsize=134217728:134217728"],
     ?assertEqual(Standard, erm_work_verify:limits(true, Free, standard)),
     erm_work_pool:with_schedulers(8,fun()->
         ?assertEqual("--cpu=1800:1800",lists:nth(2,erm_work_verify:limits(true,Free,standard))),
@@ -31,8 +43,8 @@ cpu_limits_test() ->
     ?assertEqual(Clean ++ ["--nproc=1200:2048"], erm_work_verify:limits(false, Free, clean_eunit)),
     lists:foreach(fun({Input, CpuArg}) ->
         ?assertEqual(CpuArg, lists:nth(2, erm_work_verify:limits(true, Current(Input), clean_eunit)))
-    end, [{<<"200 600">>, "--cpu=200:600"}, {<<"600 unlimited">>, "--cpu=600:1800"},
-          {<<"1795 1799">>, "--cpu=1790:1799"}]).
+    end, [{<<"200 600">>, "--cpu=200:600"}, {<<"600 unlimited">>, "--cpu=600:3600"},
+          {<<"1795 1799">>, "--cpu=1795:1799"}, {<<"3595 3599">>, "--cpu=3590:3599"}]).
 
 failed_exit_is_logged_test() ->
     Path = filename:join(<<"/tmp">>, <<"erm-exit-", (erm_work_os:key())/binary>>),
