@@ -14,7 +14,7 @@ init(#{repo:=Repo,home:=Home,owner:=Owner,profile:=Profile}=Config) ->
         {length(maps:get(events,S)),erm_work_auto:queue(S)}
     end),
     %% Preserve the event cursor across an OTP restart of this child.
-    Status = case erm_work_worker:read(Home) of
+    Prior = case erm_work_worker:read(Home) of
         #{<<"instance">>:=Owner}=Prev -> Prev;
         _ ->
             Initial = #{<<"state">>=><<"running">>,<<"instance">>=>Owner,
@@ -30,6 +30,8 @@ init(#{repo:=Repo,home:=Home,owner:=Owner,profile:=Profile}=Config) ->
                      <<"replies">>=>[],<<"results">>=>[]})
             end
     end,
+    %% Publish the worker VM's own limit, even when the CLI is newer.
+    Status = Prior#{<<"release_wall_ms">>=>erm_work_verify:release_wall_ms()},
     ok = erm_work_worker:publish(Home,Status),
     self() ! poll,
     Last = #{repo=>Repo,directory=>Dir,mark=>maps:get(<<"mark">>,Status),

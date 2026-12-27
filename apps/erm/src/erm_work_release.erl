@@ -32,6 +32,7 @@ run(WithStore, Expected, Verify) ->
             Log = filename:join(Home, <<Key/binary,".log">>),
             Details = #{<<"commit">>=>Expected,<<"tag">>=>Tag,<<"attempt">>=>Key,
                         <<"log">>=>Log,<<"profile">>=><<"eunit">>,
+                        <<"wall_ms">>=>erm_work_verify:release_wall_ms(),
                         <<"eunit_scope">>=><<"umbrella">>,<<"policy">>=><<"clean">>,
                         <<"verification_mode">>=><<"collect_all">>},
             record(S, <<"release_started">>, Details#{<<"result">>=><<"started">>}),
@@ -102,7 +103,9 @@ finish(WithStore, Attempt=#{<<"commit">>:=Head,<<"tag">>:=Tag}, passed) ->
 status(S=#{main:=Main,repo:=Repo}) ->
     Current = [D || D=#{<<"commit">>:=C} <- attempts(S), C =:= Main],
     Latest = case Current of [First|_] -> First; [] -> #{} end,
-    Base = #{<<"main">>=>Main,<<"tag">>=>tag(Main)},
+    %% Keep the current verifier separate from any historic attempt's limit.
+    Base = #{<<"main">>=>Main,<<"tag">>=>tag(Main),
+             <<"verifier_wall_ms">>=>erm_work_verify:release_wall_ms()},
     case released(S,Main) of
         true ->
             [Receipt|_] = [D || D=#{<<"result">>:=<<"passed">>} <- Current],

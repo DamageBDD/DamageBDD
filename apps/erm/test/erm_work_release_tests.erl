@@ -6,6 +6,7 @@ release_test_() ->
     {foreach, fun setup/0, fun cleanup/1, [
         fun(C) -> ?_test(pass(C)) end,
         fun(C) -> ?_test(failure(C)) end,
+        fun(C) -> ?_test(old_failure(C)) end,
         fun(C) -> ?_test(stale_start(C)) end,
         fun(C) -> ?_test(stale_finish(C)) end,
         fun(C) -> ?_test(atomic_tag(C)) end,
@@ -37,6 +38,8 @@ fake(Repo,Head) -> fun(R,C,Log) ->
 end.
 pass({Repo,Head,With}) ->
     ?assertEqual(<<"unreleased">>,result(With)),
+    ?assertMatch(#{<<"verifier_wall_ms">>:=1800000},status(With)),
+    ?assertNot(maps:is_key(<<"wall_ms">>,status(With))),
     #{<<"commit">>:=Head,<<"result">>:=<<"released">>,<<"eunit_scope">>:=<<"umbrella">>,
       <<"policy">>:=<<"clean">>,<<"log">>:=Log} =
         erm_work_release:run(With,Head,fake(Repo,Head)),
@@ -44,11 +47,20 @@ pass({Repo,Head,With}) ->
     ?assertEqual(Head,oid(Repo,ref(Head))),
     ?assertEqual(Head,oid(Repo,<<"refs/heads/main">>)),
     ?assertEqual(<<"released">>,result(With)),
+    ?assertMatch(#{<<"wall_ms">>:=1800000,<<"verifier_wall_ms">>:=1800000},status(With)),
     %% An explicit rerun on the same commit is safe and does not move the tag.
     #{<<"result">>:=<<"released">>} = erm_work_release:run(With,Head,fake(Repo,Head)),
     git(Repo,["commit","-qm","Next integration","--allow-empty"]),
     ?assertEqual(<<"unreleased">>,result(With)),
     ?assertEqual(Head,oid(Repo,ref(Head))).
+old_failure({_,Head,With}) ->
+    Old = #{<<"commit">>=>Head,<<"result">>=><<"failed">>,<<"log">>=><<"earlier.log">>},
+    Report = With(fun(S) ->
+        erm_work_release:status(erm_work_store:event(S,<<"repository-release">>,<<"release_failed">>,Old))
+    end),
+    ?assertMatch(#{<<"result">>:= <<"failed">>,<<"log">>:= <<"earlier.log">>,
+                   <<"verifier_wall_ms">>:=1800000},Report),
+    ?assertNot(maps:is_key(<<"wall_ms">>,Report)).
 failure({Repo,Head,With}) ->
     ?assertThrow({work_error,_},erm_work_release:run(With,Head,fun(_,_,_) -> false end)),
     ?assertEqual(<<"failed">>,result(With)),

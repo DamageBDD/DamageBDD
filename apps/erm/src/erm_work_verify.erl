@@ -2,11 +2,13 @@
 -module(erm_work_verify).
 -export([run/4, run_candidate/5, run_clean/4, run_modules/4, module_names/1, main/1, ensure_ebins/1,
          dependency_digest/1]).
+-export([release_wall_ms/0]).
 -export([run_result/4, run_candidate_result/5, exit_result/2]).
 -ifdef(TEST).
 -export([unavailable/2, stage_cached/4, sandbox/4]).
 -export([rebar_args/2, application_args/2, eunit_passed/1, locate_build/3]).
 -export([diagnostic/3, cpu_budget/3, limits/3, log_exit/3, guard_env/3, guard_mount/4]).
+-export([build_window/1, watchdog_ms/3]).
 -export([ca_mount/1, sandbox_accounts/2]).
 -export([snapshot/3, sandbox/3, scoped/3, limits/2, checked_group/3, stage_checkouts/2]).
 -endif.
@@ -216,8 +218,10 @@ build(Repo, Commit, Profile, Log, Filter, Policy, Mode) ->
         Probe = execute(Beam, Args ++ ["/usr/bin/true"], 15000, Log, standard),
         require(Probe =:= 0, "Cannot establish isolated Bubblewrap sandbox"),
         snapshot(Repo, Commit, Input),
-        Command = ["/usr/bin/escript", "/" ?WORKER, "build", Profile, Commit, Mode | Filter],
-        Status = execute(Beam, Args ++ Command, 900000, Log, cpu_budget(Policy, Profile, Filter)),
+        Budget = cpu_budget(Policy, Profile, Filter),
+        {Action, WallMs} = build_window(Budget),
+        Command = ["/usr/bin/escript", "/" ?WORKER, Action, Profile, Commit, Mode | Filter],
+        Status = execute(Beam, Args ++ Command, WallMs, Log, Budget),
         exit_result(Profile, Status)
     after
         file:del_dir_r(Temp)
@@ -377,6 +381,23 @@ ca_mount([Path | Rest]) ->
 cpu_budget(clean, <<"eunit">>, []) -> clean_eunit;
 cpu_budget(_, _, _) -> standard.
 
+release_wall_ms() -> 1800000.
+
+%% The host picks a fixed worker action before starting Bubblewrap. Collect-all
+%% is also supported on ordinary candidates, so mode alone cannot select this.
+build_window(standard) -> {"build", 900000};
+build_window(clean_eunit) -> {"release-build", release_wall_ms()}.
+
+%% Use the same window on both sides of the sandbox. Leave five seconds for
+%% the inner VM to exit with status 124 before the host closes the port.
+watchdog_ms(Action, Profile, Filter) ->
+    Budget = case {Action, Profile, Filter} of
+        {"build", _, _} -> standard;
+        {"release-build", "eunit", []} -> clean_eunit
+    end,
+    {Action, WallMs} = build_window(Budget),
+    WallMs - 5000.
+
 %% systemd-run starts the process in a transient user scope. Its trusted BEAM
 %% checks actual cgroup membership before starting Bubblewrap. On a headless
 %% host without a user manager the original, more restrictive UID cap applies.
@@ -449,7 +470,10 @@ limits(Scoped, Current, Budget) ->
     %% Allow two CPU-seconds per wall second for a clean integration.
     %% Keep a short SIGXCPU warning interval and respect stricter host caps.
     {CpuSoft, CpuHard} = case Budget of
-        clean_eunit -> {1790, 1800};
+        clean_eunit ->
+            {_, WallMs} = build_window(clean_eunit),
+            HardSeconds = 2 * (WallMs div 1000),
+            {HardSeconds - 10, HardSeconds};
         standard ->
             Cap=900*max(4,erm_work_pool:scheduler_count()) div 4,
             {Cap,Cap}
@@ -479,11 +503,12 @@ main(["scope" | Args]) ->
     end;
 main(["sandbox", "/usr/bin/bwrap" | Args]) ->
     launch(Args);
-main(["build", Profile, Commit, Mode | Filter])
-        when Mode =:= "fail_fast"; Mode =:= "collect_all" ->
+main([Action, Profile, Commit, Mode | Filter])
+        when (Action =:= "build" orelse Action =:= "release-build"),
+             (Mode =:= "fail_fast" orelse Mode =:= "collect_all") ->
     Args = rebar_args(Profile, Filter),
     %% Already isolated. The only writable build location is a fresh tmpfs.
-    timer:apply_after(895000, erlang, halt, [124]),
+    {ok, _} = timer:apply_after(watchdog_ms(Action, Profile, Filter), erlang, halt, [124]),
     code:del_path("."),
     copy(<<"/input">>, <<"/build">>, true),
     case {filelib:is_dir("/dependencies"),filelib:is_dir("/dependency-cache")} of

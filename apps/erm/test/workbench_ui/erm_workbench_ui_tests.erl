@@ -2,9 +2,30 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -ifdef(ERM_WORKBENCH_UI_ISOLATED).
--export([conflict_checks/0]).
+-export([conflict_checks/0, release_checks/0]).
 
 workbench_test_() -> {timeout, 90, fun workbench/0}.
+%% Run the release controls without needing a prior merge or a particular layout.
+release_checks() ->
+    with_window(fun(Pid, Repo, _Downloads, _Window, Widgets) ->
+        W = widget_lookup(Pid, Widgets),
+        Read = reader(W),
+        Click = fun(K) ->
+            ?assert(Read(K, show)),
+            ?assert(Read(K, enable)),
+            press(Pid, W, K)
+        end,
+        State = fun() -> sys:get_state(Pid) end,
+        Head = fun() -> erm_work_git:oid(Repo, <<"refs/heads/main">>) end,
+        ok = gtkgs:config(W(wb_repo), {text, Repo}),
+        press(Pid, W, wb_trust),
+        wait(fun() -> case State() of
+            #{target := Repo, job := idle} -> true;
+            _ -> false
+        end end),
+        with_verifier(fun() -> release_checks(Pid, Repo, Read, Click, State, Head, Head()) end)
+    end).
+
 conflict_checks() ->
     with_window(fun(Pid, Repo, _Downloads, _Window, Widgets) ->
         W = widget_lookup(Pid, Widgets),
@@ -615,7 +636,8 @@ with_verifier(Fun) ->
     {erm_work_verify, Original, Path} = code:get_object_code(erm_work_verify),
     File = filename:join(os:getenv("HOME"), "erm_work_verify.erl"),
     ok = file:write_file(File, <<
-        "-module(erm_work_verify).\n-export([run/4,run_candidate/5,run_candidate_result/5,run_clean/4]).\n"
+        "-module(erm_work_verify).\n-export([run/4,run_candidate/5,run_candidate_result/5,run_clean/4,release_wall_ms/0]).\n"
+        "release_wall_ms() -> 1800000.\n"
         "run_candidate_result(R,C,P,L,S) -> run_candidate(R,C,P,L,S).\n"
         "run_clean(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,clean).\n"
         "run(Repo,Commit,Profile,Log) -> verify(Repo,Commit,Profile,Log,reuse).\n"
@@ -862,6 +884,14 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     ?assertEqual(Landed, Head()),
     ?assertEqual(false, Read(wb_confirm, show)),
     ?assertEqual(<<"My next feature">>, Read(wb_query, text)),
+    release_checks(Pid, Repo, Read, Click, State, Head, Landed),
+    {ok, #{<<"events">> := Events}} = erm_work:request(["--repo", Repo, "history", Id]),
+    Logs = [maps:get(<<"log">>, json:decode(D)) ||
+            #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events],
+    ?assertEqual([{ok, Candidate}, {ok, Candidate}, {ok, AbortedMerge}, {ok, Landed}],
+                 [file:read_file(L) || L <- Logs]).
+
+release_checks(Pid, Repo, Read, Click, State, Head, Landed) ->
     %% Merge never creates a release tag. Only an explicitly confirmed
     %% repository-level release executes the clean umbrella verifier.
     ReleaseRef = <<"refs/tags/erm-verified-",Landed/binary>>,
@@ -870,6 +900,7 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     Click(wb_release),
     wait(fun() -> Read(wb_confirm, show) end),
     ?assertEqual(<<"Confirm release">>, Read(wb_confirm,label)),
+    ?assertNotEqual(nomatch,binary:match(Read(wb_question,label),<<"30 min build limit">>)),
     Click(wb_cancel),
     wait(fun() -> not Read(wb_confirm, show) end),
     ?assertEqual(<<>>, erm_work_git:oid(Repo,ReleaseRef)),
@@ -889,13 +920,9 @@ merge(Pid, Repo, Id, Base, Widgets) ->
     after unregister(wb_slow_verifier) end,
     ?assertEqual(Landed,erm_work_git:oid(Repo,ReleaseRef)),
     ?assertEqual(Landed,Head()),
-    {ok, #{<<"result">>:=<<"released">>,<<"main">>:=Landed,<<"eunit_scope">>:=<<"umbrella">>}} =
-        erm_work:request(["--repo",Repo,"release-status"]),
-    {ok, #{<<"events">> := Events}} = erm_work:request(["--repo", Repo, "history", Id]),
-    Logs = [maps:get(<<"log">>, json:decode(D)) ||
-            #{<<"action">> := <<"verification">>, <<"detail">> := D} <- Events],
-    ?assertEqual([{ok, Candidate}, {ok, Candidate}, {ok, AbortedMerge}, {ok, Landed}],
-                 [file:read_file(L) || L <- Logs]).
+    {ok, #{<<"result">>:=<<"released">>,<<"main">>:=Landed,<<"eunit_scope">>:=<<"umbrella">>,
+           <<"wall_ms">>:=1800000,<<"verifier_wall_ms">>:=1800000}} =
+        erm_work:request(["--repo",Repo,"release-status"]).
 
 %% The GTKGS controller drives the real session, staging and verification
 %% modules. The only Codex binary in this fixture is a local protocol double.
