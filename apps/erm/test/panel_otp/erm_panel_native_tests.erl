@@ -98,7 +98,13 @@ clock_keyboard(W,H) ->
             end),
             <<_:64,Pop:32/native,_/binary>> = erm_panel_x11_wire:ask(C,get_input_focus,0,<<>>)
         end,
-        case Auto of true -> ok; false -> Check(hidden), Click() end,
+        %% The display is isolated but the host's input devices are real.
+        %% The native hardware fixture checks both outcomes deterministically.
+        await(fun(#{keyboard:=#{status:=S}}) -> S =:= visible orelse S =:= hidden end),
+        case erm_panel:status() of
+            #{keyboard:=#{status:=visible}} -> ?assert(Auto);
+            #{keyboard:=#{status:=hidden}} -> Check(hidden), Click()
+        end,
         Check(visible),
         Click(), Check(hidden),
         Click(), Check(visible)

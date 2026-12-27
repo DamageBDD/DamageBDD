@@ -26,9 +26,9 @@ apps/erm/priv/herbstluftwm/bin/erm-menu apps
 ```
 
 The picker starts with search focused. With **Auto** enabled in the ERM
-panel, the [ERM keyboard](virtual-keyboard.md) opens across the monitor.
-Use the keyboard icon to hide or show it without leaving search. The
-results scroll as you move the selection.
+panel, the [ERM keyboard](virtual-keyboard.md) opens across the monitor
+when no physical keyboard is detected. Use the keyboard icon to hide or show
+it without leaving search. The results scroll as you move the selection.
 
 For a packaged desktop, build and deploy the updated ERM user release
 through the normal installer. The build entry is

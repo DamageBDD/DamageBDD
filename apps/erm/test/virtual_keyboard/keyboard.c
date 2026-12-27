@@ -140,7 +140,7 @@ static void set_control(Display *display, Window window, const char *name,
 
 static void expect_control(Display *d, Window owner, ErmKeyboard *kb, int status) {
   unsigned long value = 0;
-  for (int i = 0; i < 16; ++i) {
+  for (int i = 0; i < 48; ++i) {
     settle();
     value = 0;
     erm_vk_read(d, owner, XInternAtom(d, "_ERM_KEYBOARD_STATUS", False), FALSE, &value, 1);
@@ -150,6 +150,67 @@ static void expect_control(Display *d, Window owner, ErmKeyboard *kb, int status
   g_assert_cmpint(value, ==, status);
   g_assert_true(!!gtk_widget_get_mapped(kb->panel) == (status == 2));
 }
+
+#ifdef __linux__
+/* An older phone launcher forces the keyboard on. The live panel still
+ * owns Auto, including when a USB keyboard is docked after first focus. */
+static void exercise_hardware(ErmKeyboard *kb, GtkWidget *entry, GtkWidget *secret) {
+  Display *d = XOpenDisplay(NULL);
+  g_assert_nonnull(d);
+  GtkRoot *root = gtk_widget_get_root(kb->shell);
+  Window owner = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(root)));
+  Window screen = DefaultRootWindow(d);
+  unsigned long automatic[] = {1,38,0}, manual[] = {0,38,0}, show = 1;
+  const char *attached = g_getenv("ERM_TEST_INPUT");
+  g_assert_nonnull(attached);
+  g_assert_true(erm_dm_has_keyboard(attached));
+  test_inputs = attached;
+  set_control(d,screen,"_ERM_KEYBOARD_POLICY",automatic,3);
+  expect_control(d,owner,kb,1);
+  g_assert_cmpint(kb->policy, ==, 1);
+  gtk_widget_grab_focus(secret);
+  erm_vk_tapped(NULL,1,0,0,secret);
+  expect_control(d,owner,kb,1);
+  gtk_widget_grab_focus(entry);
+  expect_control(d,owner,kb,1);
+
+  /* Hotplug without changing focus. A routine check must preserve Shift. */
+  test_inputs = "";
+  expect_control(d,owner,kb,2);
+  press(kb,"⇧");
+  for (int i = 0; i < 28; ++i) settle();
+  g_assert_true(kb->shift);
+  test_inputs = attached;
+  expect_control(d,owner,kb,1);
+
+  /* Manual display with hardware, and dismissal without hardware, must
+   * both survive a full recheck interval. */
+  set_control(d,owner,"_ERM_KEYBOARD_REQUEST",&show,1);
+  expect_control(d,owner,kb,2);
+  for (int i = 0; i < 28; ++i) settle();
+  expect_control(d,owner,kb,2);
+  gtk_widget_grab_focus(secret);
+  expect_control(d,owner,kb,1);
+  test_inputs = "";
+  gtk_widget_grab_focus(entry);
+  expect_control(d,owner,kb,2);
+  press(kb,"⌄");
+  for (int i = 0; i < 28; ++i) settle();
+  expect_control(d,owner,kb,1);
+  erm_vk_tapped(NULL,1,0,0,entry);
+  expect_control(d,owner,kb,2);
+  set_control(d,screen,"_ERM_KEYBOARD_POLICY",manual,3);
+  expect_control(d,owner,kb,1);
+  test_inputs = attached;
+  set_control(d,screen,"_ERM_KEYBOARD_POLICY",automatic,3);
+  for (int i = 0; i < 8 && kb->policy != 1; ++i) settle();
+  g_assert_cmpint(kb->policy, ==, 1);
+  expect_control(d,owner,kb,1);
+  XDeleteProperty(d,screen,XInternAtom(d,"_ERM_KEYBOARD_POLICY",False));
+  XCloseDisplay(d);
+  puts("Panel Auto: physical keyboard, hotplug, Shift and manual overrides passed");
+}
+#endif
 
 static void exercise_controls(ErmKeyboard *kb, GtkWidget *entry, GtkWidget *secret) {
   Display *d = XOpenDisplay(NULL);
@@ -206,6 +267,7 @@ static void exercise_controls(ErmKeyboard *kb, GtkWidget *entry, GtkWidget *secr
 
 int main(int argc, char **argv) {
   gboolean controls = argc == 2 && !strcmp(argv[1], "--controls");
+  gboolean hardware = argc == 2 && !strcmp(argv[1], "--hardware");
   gboolean small = argc == 2 && !strcmp(argv[1], "--dock-only");
   g_unsetenv("ERM_LAYOUT_PROFILE");
   g_unsetenv("PLATFORM");
@@ -214,12 +276,15 @@ int main(int argc, char **argv) {
   g_unsetenv("ERM_VIRTUAL_KEYBOARD");
   g_assert_true(erm_vk_enabled());
 #ifdef __linux__
-  if (!small && !controls && g_getenv("ERM_TEST_INPUT")) test_inputs = g_getenv("ERM_TEST_INPUT");
+  if (!small && !controls && !hardware && g_getenv("ERM_TEST_INPUT")) {
+    test_inputs = g_getenv("ERM_TEST_INPUT");
+    g_setenv("ERM_LAYOUT_PROFILE", "pinephone", TRUE);
+  }
 #endif
   if (small) g_setenv("ERM_VIRTUAL_KEYBOARD", "1", TRUE);
-  if (controls) {
+  if (controls || hardware) {
     g_assert_nonnull(g_getenv("ERM_TEST_BARE_X"));
-    g_setenv("ERM_VIRTUAL_KEYBOARD", "0", TRUE);
+    g_setenv("ERM_VIRTUAL_KEYBOARD", hardware ? "1" : "0", TRUE);
   }
   gtk_init();
   Gn4State st = {0};
@@ -263,8 +328,12 @@ int main(int argc, char **argv) {
   }
 #endif
 #ifdef ERM_VK_DOCK
-  if (controls) {
-    exercise_controls(kb,entry->widget,secret->widget);
+  if (controls || hardware) {
+#ifdef __linux__
+    if (hardware) exercise_hardware(kb,entry->widget,secret->widget);
+    else
+#endif
+      exercise_controls(kb,entry->widget,secret->widget);
     gn4_destroy_widget(&st, 1);
     g_hash_table_destroy(st.widgets);
     g_object_unref(st.app);

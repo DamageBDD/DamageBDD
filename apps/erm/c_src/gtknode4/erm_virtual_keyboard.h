@@ -36,6 +36,7 @@ typedef struct {
   GdkRectangle placement;
   GtkWidget *editing; /* weak, cleared when the field is destroyed */
   guint track, settle;
+  gint64 auto_recheck_at; /* monotonic microseconds, zero while manually controlled */
   int policy, published, edge_top, edge_bottom;
   gboolean detached, wanted;
 #endif
@@ -181,8 +182,15 @@ static gboolean erm_vk_reveal(GtkWidget *source, GdkFrameClock *clock, gpointer 
         continue;
       GtkAdjustment *adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p));
       if (!GTK_IS_TEXT_VIEW(field)) height = bounds.size.height;
-      double top = gtk_adjustment_get_value(adj) + bounds.origin.y + y;
-      gtk_adjustment_clamp_page(adj, top - 4, top + height + 4);
+      /* Cancel GTK's pending scroll to the pre-dock position. Otherwise
+       * it can undo the reveal after the last frame of the focus animation. */
+      double page = gtk_adjustment_get_page_size(adj);
+      double current = gtk_adjustment_get_value(adj);
+      double top = bounds.origin.y + y;
+      if (page > 0 && top + height + 4 > page)
+        gtk_adjustment_set_value(adj, current + top + height + 4 - page);
+      else if (page > 0 && top < 4)
+        gtk_adjustment_set_value(adj, current + top - 4);
     }
     if (--kb->frames > 0) return G_SOURCE_CONTINUE;
   }
@@ -452,8 +460,6 @@ static gboolean erm_vk_app_allowed(ErmKeyboard *kb, GtkWidget *field) {
   if (g_object_steal_data(G_OBJECT(field), "erm-keyboard-touch") ||
       gtk_widget_get_visible(kb->panel)) return TRUE;
 #ifdef __linux__
-  if ((!flag || !*flag) && (!g_strcmp0(g_getenv("ERM_LAYOUT_PROFILE"), "pinephone") ||
-                            !g_strcmp0(g_getenv("PLATFORM"), "pinephone"))) return TRUE;
   if (erm_dm_keyboard_policy(flag, "/sys/class/input") == DM_KB_ATTACHED) {
     kb->hardware_watch = g_timeout_add_seconds(2, erm_vk_check_hardware, kb);
     return FALSE;

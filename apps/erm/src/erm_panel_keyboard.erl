@@ -34,8 +34,8 @@ update(Status,S) when Status=:=hidden; Status=:=visible; Status=:=idle; Status=:
 
 path() -> filename:join(filename:basedir(user_config,"erm"),"keyboard-auto").
 
-%% Only an explicit off setting disables activation. Ignore obsolete device
-%% detection and old launcher flags when using the live panel.
+%% Auto defaults to hardware detection. The renderer checks devices locally
+%% while a field is focused, independently of old launcher flags.
 load(Path) ->
     case file:read_link_info(Path) of
         {ok,#file_info{type=regular,size=N}} when N =< 4 ->

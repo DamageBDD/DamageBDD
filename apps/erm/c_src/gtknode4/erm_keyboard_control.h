@@ -73,8 +73,21 @@ static void erm_vk_end_session(ErmKeyboard *kb) {
   g_clear_handle_id(&kb->hardware_watch, g_source_remove);
   erm_vk_publish(kb, 0);
   erm_vk_editing(kb, NULL);
+  kb->auto_recheck_at = 0;
   kb->wanted = FALSE;
   if (gtk_widget_get_visible(kb->panel)) erm_vk_show(kb, NULL);
+}
+
+/* The live panel's Auto setting means hardware detection, even if the
+ * launcher used to force the keyboard on. Reuse the existing focus poll
+ * for hotplug without rebuilding the layout or resetting Shift. */
+static void erm_vk_auto_visibility(ErmKeyboard *kb) {
+#ifdef __linux__
+  kb->wanted = erm_dm_keyboard_policy(NULL, "/sys/class/input") == DM_KB_SHOW;
+  kb->auto_recheck_at = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+#else
+  kb->wanted = TRUE;
+#endif
 }
 
 /* Follow focus while the dock is hidden too. A global "next" request
@@ -105,20 +118,31 @@ static void erm_vk_control(ErmKeyboard *kb, ErmKbEvent event) {
   gboolean changed = kb->editing != field || kb->policy != mode;
   erm_vk_editing(kb, field);
   kb->policy = mode;
+  if (changed) kb->auto_recheck_at = 0;
 
   if (managed) {
     g_clear_handle_id(&kb->hardware_watch, g_source_remove);
     g_object_set_data(G_OBJECT(field), "erm-keyboard-touch", NULL);
-    if (changed || event == KB_TAP) kb->wanted = mode == 1;
     erm_vk_read(dpy, screen, erm_vk_atom(display, "_ERM_KEYBOARD_NEXT"), TRUE, &next, 1);
     erm_vk_read(dpy, owner, erm_vk_atom(display, "_ERM_KEYBOARD_REQUEST"), TRUE, &request, 1);
-    if (next == 1 || request == 1) kb->wanted = TRUE;
-    if (request == 2) kb->wanted = FALSE;
+    if (next == 1 || request == 1 || request == 2) {
+      /* Manual Show and Hide last for this field, including across hotplug. */
+      kb->auto_recheck_at = 0;
+      kb->wanted = request != 2;
+    } else if (mode == 0) {
+      if (changed) kb->wanted = FALSE;
+    } else if (changed || event == KB_TAP ||
+               (kb->auto_recheck_at && g_get_monotonic_time() >= kb->auto_recheck_at)) {
+      erm_vk_auto_visibility(kb);
+    }
   } else if (changed || event == KB_TAP || event == KB_REFRESH) {
     /* Standalone sessions retain the hardware and launcher defaults. */
     kb->wanted = erm_vk_app_allowed(kb, field);
   }
-  if (event == KB_HIDE) kb->wanted = FALSE;
+  if (event == KB_HIDE) {
+    kb->auto_recheck_at = 0;
+    kb->wanted = FALSE;
+  }
   gboolean visible = gtk_widget_get_visible(kb->panel);
   if (kb->wanted) {
     if (!visible || changed || event == KB_REFRESH) erm_vk_show(kb, field);

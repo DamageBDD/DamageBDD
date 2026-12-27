@@ -138,9 +138,9 @@ dm restore --yes
 # Exercise release flag propagation without running a display or PAM.
 cat > "$release/erts-1/bin/erlexec" <<'CHECK'
 #!/bin/sh
-test "$ERM_LAYOUT_PROFILE:$ERM_VIRTUAL_KEYBOARD:$GDK_BACKEND:$GDK_SCALE" = pinephone:1:x11:2
+test "$ERM_LAYOUT_PROFILE:${ERM_VIRTUAL_KEYBOARD:-auto}:$GDK_BACKEND:$GDK_SCALE" = pinephone:auto:x11:2
 CHECK
-"$release/bin/erm-desktop" check
+(unset ERM_VIRTUAL_KEYBOARD; "$release/bin/erm-desktop" check)
 # Exercise the first-boot handoff against a private /run and a fake broker.
 mkdir -m 700 "$root/runtime" "$root/splash"
 sed -i -e 's|/run/erm-phone-splash/consumed|"$TEST_ROOT/splash/consumed"|' \

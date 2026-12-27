@@ -56,6 +56,7 @@ if command -v xvfb-run >/dev/null; then
     export GDK_BACKEND=x11 ERM_TEST_BARE_X=1
     xvfb-run -a -s '-screen 0 360x640x24' sh -ec '"$1" && "$2"' sh "$tmp/keyboard" "$tmp/prompt"
     xvfb-run -a -s '-screen 0 360x640x24' "$tmp/keyboard" --controls
+    xvfb-run -a -s '-screen 0 360x640x24' "$tmp/keyboard" --hardware
     for size in 640x360 800x1280 1366x768; do
         xvfb-run -a -s "-screen 0 ${size}x24" sh -ec \
             '"$1" --dock-only && "$2" --layout-only' sh "$tmp/keyboard" "$tmp/prompt"

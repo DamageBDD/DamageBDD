@@ -101,13 +101,6 @@ for dir in sysusers tmpfiles; do
 done
 install -Dm644 "$share/greetd.toml" "$pkg/etc/greetd/erm.toml"
 install -Dm644 "$kit/../../sysconfig/greeter.config" "$pkg/etc/erm/greeter.config"
-# Opt both clean greeter and authenticated ERM into the same renderer policy.
-for config in "$pkg/etc/erm/greeter.config" sys.config.template; do
-    if ! grep -Fq '{virtual_keyboard,' "$config"; then
-        sed -i '/^[[:space:]]*{erm, \[$/a\        {virtual_keyboard, true},' "$config"
-    fi
-    grep -Fq '{virtual_keyboard, true}' "$config" || die 'Unsupported ERM keyboard profile.'
-done
 install -Dm644 "$kit/session-host.config" "$pkg/etc/erm/session-host.config"
 install -Dm644 -t "$pkg/usr/lib/systemd/user" "$kit/../erm-session.target" "$kit/"*.service
 find . -type d -exec chmod 0755 {} +

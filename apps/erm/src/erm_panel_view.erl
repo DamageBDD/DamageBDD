@@ -175,8 +175,8 @@ keyboard_options(Value) ->
         hidden -> {"ep_keys",<<"Show keyboard">>};
         visible -> {"ep_keys ep_on",<<"Hide keyboard">>};
         armed -> {"ep_keys ep_armed",<<"Cancel keyboard on the next ERM input">>};
-        true -> {"ep_auto ep_on",<<"Automatic keyboard on. Click to disable">>};
-        false -> {"ep_auto",<<"Automatic keyboard off. Click to enable">>}
+        true -> {"ep_auto ep_on",<<"Show when no physical keyboard is detected. Click to disable">>};
+        false -> {"ep_auto",<<"Manual keyboard only. Click to enable hardware detection">>}
     end,
     [{classes,"ep_control "++Class},{tooltip,Hint},{accessible_label,Hint}].
 

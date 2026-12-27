@@ -42,10 +42,12 @@ ERM_PHONE_SHARED_X=0 expect_missing 'terminal owner'
 unset ERM_VIRTUAL_KEYBOARD
 EXPECTED_ROLE=greeter EXPECTED_KEYBOARD=auto "$root/bin/erm-desktop" greeter </dev/null
 for flag in 0 1; do
-    ERM_VIRTUAL_KEYBOARD=$flag EXPECTED_ROLE=greeter EXPECTED_KEYBOARD=$flag \
-        "$root/bin/erm-desktop" greeter </dev/null
+    for role in greeter session; do
+        ERM_VIRTUAL_KEYBOARD=$flag EXPECTED_ROLE=$role EXPECTED_KEYBOARD=$flag \
+            "$root/bin/erm-desktop" "$role" </dev/null
+    done
 done
-EXPECTED_ROLE=session EXPECTED_KEYBOARD=1 "$root/bin/erm-desktop" session </dev/null
+EXPECTED_ROLE=session EXPECTED_KEYBOARD=auto "$root/bin/erm-desktop" session </dev/null
 rm "$root/bin/erm-phone-display"
 expect_missing 'phone display helper'
 echo 'ok - terminal-free launch requires both the phone release and seat opt-in'

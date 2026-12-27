@@ -24,6 +24,7 @@ static gboolean erm_vk_close_dock(GtkWindow *dock, gpointer shell) {
   (void)dock;
   ErmKeyboard *kb = g_object_get_data(G_OBJECT(shell), "erm-keyboard");
   if (kb) {
+    kb->auto_recheck_at = 0;
     kb->wanted = FALSE;
     erm_vk_show(kb, NULL);
   }

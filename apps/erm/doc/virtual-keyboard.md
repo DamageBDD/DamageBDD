@@ -34,16 +34,21 @@ sit below the battery reading.
 - **Keyboard icon** shows or hides the keyboard for the focused ERM field
   without taking focus. If no editable field is selected, click once to
   show it on the next input or again to cancel. This works with Auto off.
-- **Auto** is highlighted when enabled. It starts on, even with a physical
-  keyboard attached. Switch it off to use only manual controls. The change
-  applies to the current field and to other running ERM renderers on this
-  X11 display. The panel saves your choice under
+- **Auto** is highlighted when enabled. It defaults to on and opens the
+  keyboard only when no physical typing keyboard is detected. Switch it
+  off for manual control. Changes apply to the current field and other
+  running ERM renderers on this X11 display. The panel saves your choice under
   `$XDG_CONFIG_HOME/erm/keyboard-auto` (normally `~/.config/erm/keyboard-auto`).
 
-With Auto on, focusing an editable GTKGS entry or text editor opens the
-keyboard. Hiding it keeps the current field focused. Tap that field again
-or select another field to reopen it. Read-only and disabled fields are
-ignored. The application launcher and window selector start with search
+With Auto on, focusing an editable GTKGS entry or text editor triggers
+detection. ERM checks again about every two seconds while the field stays
+focused. Unplugging the physical keyboard opens the on-screen keyboard.
+Reconnecting it closes a keyboard that opened automatically. The icon can
+always override detection for the current field. After hiding the keyboard,
+tap the field again to resume Auto or use the icon to show it manually.
+Read-only and disabled fields are ignored.
+
+The application launcher and window selector start with search
 focused. In ERM Home, tap search. Click the panel clock to pin the world
 clock and focus its filter. Keyboard taps keep the popup open.
 
@@ -54,8 +59,10 @@ reserves the overlap, scrolls to the field or caret and restores the space
 when the keyboard closes. The keyboard follows the window between monitors.
 On short screens it drops the completion row to leave room for the keys.
 
-The X11 panel takes precedence over hardware detection and inherited
-`ERM_VIRTUAL_KEYBOARD` settings. It controls signed-in ERM apps only.
+The X11 panel takes precedence over inherited `ERM_VIRTUAL_KEYBOARD`
+settings. The PinePhone profile also uses hardware detection by default.
+Linux checks the same input metadata as the sign-in prompt. If device
+information is unavailable, Auto opens the keyboard to keep typing possible.
 Standalone renderers retain hardware detection and the previous overrides
 (`1` for always on, `0` for off, unset for detection). Other GTK backends
 use the embedded keyboard. The private sign-in prompt has its own controls.
@@ -66,8 +73,8 @@ and back in to update the panel, picker and running apps together.
 
 Tap **123** for a number pad, **#+=** for punctuation and cursor arrows,
 **ABC** to return, and **Shift** for one uppercase letter. Tap **⌄** to hide the keyboard.
-Return activates an entry or
-inserts a line break. Chat composers with `submit_on_enter` have separate
+Return activates an entry or inserts a line break. Chat composers with
+`submit_on_enter` have separate
 **Send** and line-break keys.
 
 Completions come from a small, built-in English word list. Tap a match to
