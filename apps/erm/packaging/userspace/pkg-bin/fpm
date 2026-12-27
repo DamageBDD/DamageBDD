@@ -18,14 +18,19 @@ after_install=
 after_upgrade=no
 after_remove=no
 dependencies=' '
+position=0
+spaced_pins=' '
 remember_dependency() {
-    # Keep the original argument for FPM, but compare package names rather
-    # than constraints so an operator's existing version pin is preserved.
+    # The target and package name may come after dependency arguments.
+    case "$1" in
+        *[[:blank:]]*) spaced_pins="$spaced_pins$position " ;;
+    esac
     dependency_name=${1%%[[:space:]\<\>\=\~\!]*}
     dependencies="$dependencies$dependency_name "
 }
 value_for=
 for argument do
+    position=$((position + 1))
     if [ -n "$value_for" ]; then
         case "$value_for" in
             target) target=$argument ;;
@@ -58,6 +63,24 @@ for argument do
             value_for=ignore ;;
     esac
 done
+
+# FPM writes pacman dependencies verbatim. libalpm treats the space
+# before a comparison operator as part of the package name. Rotate
+# the original arguments once, changing only parsed dependency values.
+if [ "$package_name" = erm-user ] && [ "$target" = pacman ] && [ "$spaced_pins" != " " ]; then
+    position=0
+    for argument do
+        shift
+        position=$((position + 1))
+        case "$spaced_pins" in
+            *" $position "*)
+                argument=$(printf '%s\n' "$argument" | sed -E \
+                    's/^(--depends=)?([[:alnum:]@._+-]+)[[:blank:]]*(>=|<=|=|>|<)[[:blank:]]*([^[:space:]<>=]+)$/\1\2\3\4/')
+                ;;
+        esac
+        set -- "$@" "$argument"
+    done
+fi
 
 # Quick switching requires i3lock and the chooser requires the public portal
 # broker. The desktop supplies its own backend for FileChooser.

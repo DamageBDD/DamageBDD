@@ -20,6 +20,23 @@ def desk_dependencies(target):
     return [arg for name in ("ca-certificates", "curl", *packages[target]) for arg in ("--depends", name)]
 
 
+@unittest.skipUnless(shutil.which("erl") and shutil.which("erlc"), "requires Erlang development tools")
+class WorkbenchVersionTests(unittest.TestCase):
+    def test_packaged_work_version_exits(self):
+        # Mirror the release launcher's -run path. An escript exits on return,
+        # but an interactive VM waits for an explicit shutdown.
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["erlc", "-o", tmp, SOURCE / "apps/erm/src/erm_work.erl"],
+                           cwd=tmp, check=True, timeout=30)
+            result = subprocess.run(
+                ["erl", "+S", "2:2", "-mode", "interactive", "-pa", tmp,
+                 "-noshell", "-noinput", "-start_epmd", "false",
+                 "-run", "erm_work", "main", "-extra", "--version"],
+                cwd=tmp, capture_output=True, text=True, timeout=10)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertIn("ERM Workbench (Erlang/OTP ", result.stdout)
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -229,7 +246,23 @@ sys.exit(status)
                 "--depends", "gst-libav=1.24", "payload"]
         result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(args, self.records()[-1]["argv"])
+        expected = {"xdg-desktop-portal >= 1.18": "xdg-desktop-portal>=1.18",
+                    "gst-plugins-base >= 1.24": "gst-plugins-base>=1.24"}
+        self.assertEqual([expected.get(a, a) for a in args], self.records()[-1]["argv"])
+
+    def test_only_arch_erm_dependency_arguments_are_compacted(self):
+        env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))
+        pin = "example <= 2:3.0-1"
+        for target, name in (("pacman", "erm-user"), ("deb", "erm-user"),
+                             ("rpm", "erm-user"), ("pacman", "other")):
+            with self.subTest(target=target, name=name):
+                args = ["--depends=" + pin, "--description", "--depends=" + pin,
+                        "-t", target, "-n", name, "--", "-d", pin, "payload with spaces"]
+                result = self.run_script(self.userspace / "pkg-bin/fpm", *args, env=env)
+                self.assertEqual(0, result.returncode, result.stderr)
+                if target == "pacman" and name == "erm-user":
+                    args[0] = "--depends=example<=2:3.0-1"
+                self.assertEqual(args, self.records()[-1]["argv"][-len(args):])
 
     def test_missing_arch_media_dependency_is_inserted_before_payload_separator(self):
         env = dict(self.env, ERM_PKG_REAL_FPM=str(self.bin / "fpm"))

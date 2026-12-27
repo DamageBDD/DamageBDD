@@ -39,6 +39,7 @@ main([Source, Rebar, Temporary, Plugin]) ->
         check(userspace_no_inherited_overlay, [],
             proplists:get_all_values(overlay,rebar_state:get(User,relx))),
         Packaged = state(Adapter,"erm-user",[prod,erm_user,erm_pkg]),
+        package_hook_checks(Adapter,User,Packaged),
         [{release,{'erm-user',git},PackageApps}] = releases(Packaged),
         check(package_same_boot_goals, UserApps, PackageApps),
         check(package_single_release, 1, length(releases(Packaged))),
@@ -84,9 +85,9 @@ lens_checks(Adapter,Source) ->
         filename:join([Source,Library,"src","nostrlib.app.src"])),
     check(verifier_dependencies,[kernel,stdlib,crypto],proplists:get_value(applications,Spec)),
     check(verifier_no_service,undefined,proplists:get_value(mod,Spec)),
-    Write = fun(Deps) ->
+    Write = fun(AppDirs, Deps) ->
         ok = file:write_file("rebar.config",io_lib:format("~p.~n~p.~n",[
-            {project_app_dirs,["apps/*"]},
+            {project_app_dirs,AppDirs},
             {profiles,[{erm_user,[{relx,[{release,{erm_user,"1"},[erm_user]}]}]},
                        {erm_pkg,[{deps,Deps},{relx,[{release,{'erm-user',"1"},[erm_user]}]}]}]}]))
     end,
@@ -94,21 +95,64 @@ lens_checks(Adapter,Source) ->
         true = os:putenv("ERM_USERSPACE_RELEASE",Name),
         proplists:get_value(project_app_dirs,rebar_config:consult_file(Adapter))
     end,
-    Write([]),
+    Apps = ["apps/*"],
     Graph = "apps/erm/packaging/userspace/erm_pkg_graph",
-    check(verifier_release_provider,["apps/*",Library,Graph],Dirs("erm_user")),
-    check(verifier_package_provider,["apps/*",Library,Graph],Dirs("erm-user")),
-    Write([{nostrlib,"1.0.0"}]),
-    check(verifier_package_pin,["apps/*",Graph],Dirs("erm-user")),
-    check(verifier_inactive_profile,["apps/*",Library,Graph],Dirs("erm_user")),
+    %% The graph app is always present. Only the fallback verifier is conditional.
+    Fallback = Apps ++ [Library,Graph],
+    Provided = Apps ++ [Graph],
+    Write(Apps,[]),
+    check(verifier_release_provider,Fallback,Dirs("erm_user")),
+    check(verifier_package_provider,Fallback,Dirs("erm-user")),
+    Write(Apps,[{nostrlib,"1.0.0"}]),
+    check(verifier_package_pin,Provided,Dirs("erm-user")),
+    check(verifier_inactive_profile,Fallback,Dirs("erm_user")),
+    Write(Apps,[]),
+    Checkout = "_checkouts/nostrlib/src/nostrlib.app.src",
+    ok = filelib:ensure_dir(Checkout),
+    ok = file:write_file(Checkout,<<>>),
+    check(verifier_checkout_release,Provided,Dirs("erm_user")),
+    check(verifier_checkout_package,Provided,Dirs("erm-user")),
+    ok = file:delete(Checkout),
+    Write([Graph|Apps],[]),
+    check(existing_graph_release,[Graph|Apps] ++ [Library],Dirs("erm_user")),
+    check(existing_graph_package,[Graph|Apps] ++ [Library],Dirs("erm-user")),
+    Write(Apps,[]),
     ok = filelib:ensure_dir("apps/nostrlib/src/nostrlib.app.src"),
     ok = file:write_file("apps/nostrlib/src/nostrlib.app.src",<<>>),
-    check(verifier_umbrella_provider,["apps/*",Graph],Dirs("erm_user")).
+    check(verifier_umbrella_provider,Provided,Dirs("erm_user")),
+    check(verifier_umbrella_package,Provided,Dirs("erm-user")).
 
 state(Adapter,Name,Profiles) ->
     true = os:putenv("ERM_USERSPACE_RELEASE",Name),
     Effective = rebar_config:consult_file(Adapter),
     rebar_state:apply_profiles(rebar_state:new(Effective),Profiles).
+
+package_hook_checks(Adapter,User,Packaged) ->
+    Lock = filename:absname("rebar.lock"),
+    {error,enoent} = file:read_link_info(Lock),
+    Write = fun(Ref) ->
+        Pin = {<<"aebytecode">>,{git,"https://github.com/aeternity/aebytecode.git",{ref,Ref}},0},
+        file:write_file(Lock,io_lib:format("~p.~n",[{"1.2.0",[Pin]}]))
+    end,
+    Overrides = fun(S) -> rebar_state:get(S,overrides,[]) end,
+    Package = fun() -> Overrides(state(Adapter,"erm-user",[prod,erm_user,erm_pkg])) end,
+    Old = Overrides(Packaged),
+    Fix = {override,aebytecode,[{provider_hooks,[{post,[{compile,{default,escriptize}}]}]}]},
+    try
+        ok = Write("6bd6f82c70d800950ea1a2c70c364a4181ff5291"),
+        check(package_escriptize_namespace,lists:sort([Fix|Old]),lists:sort(Package())),
+        check(release_hooks_unchanged,Overrides(User),Overrides(state(Adapter,"erm_user",[prod,erm_user]))),
+        Checkout = "_checkouts/aebytecode",
+        ok = filelib:ensure_dir(Checkout),
+        ok = file:make_dir(Checkout),
+        try check(checkout_hooks_unchanged,Old,Package())
+        after ok = file:del_dir(Checkout) end,
+        ok = Write(lists:duplicate(40,$0)),
+        check(other_pin_unchanged,Old,Package())
+    after
+        file:delete(Lock)
+    end.
+
 releases(State) ->
     [R || R <- rebar_state:get(State,relx), is_tuple(R), element(1,R) =:= release].
 pkg(Key,State) -> proplists:get_value(Key,rebar_state:get(State,pkg)).

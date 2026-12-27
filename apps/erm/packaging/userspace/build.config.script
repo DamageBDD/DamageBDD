@@ -138,8 +138,23 @@ ScopedProfiles = [
         (Key =/= pkg orelse Name =:= erm_pkg)]}
     || {Name, Options} <- Profiles
 ],
-Scoped = [Entry || Entry = {Key, _} <- Parent,
-                  Key =/= relx, Key =/= pkg, Key =/= profiles],
+Scoped0 = [Entry || Entry = {Key, _} <- Parent,
+                   Key =/= relx, Key =/= pkg, Key =/= profiles],
+%% pkg gen keeps the pkg namespace while compiling dependencies. This
+%% aebytecode revision requests bare escriptize. Run its existing hook in
+%% the default namespace and keep its shell hooks and compiler settings.
+AePin = {<<"aebytecode">>, {git, "https://github.com/aeternity/aebytecode.git",
+          {ref, "6bd6f82c70d800950ea1a2c70c364a4181ff5291"}}, 0},
+Scoped = case Selected =:= erm_pkg andalso
+              not filelib:is_dir("_checkouts/aebytecode") andalso
+              lists:member(AePin, rebar_config:consult_lock_file(filename:join(Root, "rebar.lock"))) of
+    true ->
+        AeHook = {override, aebytecode,
+                  [{provider_hooks, [{post, [{compile, {default, escriptize}}]}]}]},
+        ExistingOverrides = proplists:get_value(overrides, Scoped0, []),
+        lists:keystore(overrides, 1, Scoped0, {overrides, [AeHook | ExistingOverrides]});
+    false -> Scoped0
+end,
 %% A relx goal names an OTP application. In this umbrella the verifier
 %% source belongs to Nosternity, which also depends on Damage and ECAI.
 %% Expose only that source as a library in the two desktop builds. Keep
@@ -166,5 +181,10 @@ end,
 true = os:putenv("ERM_USERSPACE_CONFIG_READY", "1"),
 GraphDir = "apps/erm/packaging/userspace/erm_pkg_graph",
 DesktopDirs = proplists:get_value(project_app_dirs, Desktop, AppDirs),
+%% Respect a parent that already supplies the graph app and its search order.
+ProjectDirs = case lists:member(GraphDir, DesktopDirs) of
+    true -> DesktopDirs;
+    false -> DesktopDirs ++ [GraphDir]
+end,
 [{profiles, ScopedProfiles} | lists:keystore(project_app_dirs, 1, Desktop,
-    {project_app_dirs, DesktopDirs ++ [GraphDir]})].
+    {project_app_dirs, ProjectDirs})].
