@@ -11,6 +11,8 @@ catalog_works_without_desktop_test() ->
         Text = iolist_to_binary(Output),
         ?assertNotEqual(nomatch, binary:match(Text, <<"erm NAME">>)),
         ?assertNotEqual([], erm_cli_apps:list()),
+        ?assertNotEqual(nomatch, binary:match(Text, <<"games-ecai">>)),
+        ?assertMatch({73, _}, erm_cli:run(["open", "games-ecai"])),
         lists:foreach(fun({Name, Description}) ->
             ?assert(is_list(Name)),
             ?assertNotEqual([], Description),
@@ -22,6 +24,7 @@ unknown_app_is_rejected_before_connect_test() ->
     with_env([{"ERM_USER_RUNTIME_DIR", false}, {"XDG_RUNTIME_DIR", false}], fun() ->
         ?assertMatch({64, _}, erm_cli:run(["open", "not-an-erm-app"])),
         ?assertMatch({64, _}, erm_cli:run(["open", "lens", "extra"])),
+        ?assertMatch({64, _}, erm_cli:run(["open", "games-ecai", "/tmp/game"])),
         ?assertMatch({64, _}, erm_cli:run(["locate", "reload", "extra"])),
         ?assertMatch({64, _}, erm_cli:run(["locate", "status\nreload"])),
         ?assertMatch({64, _}, erm_cli:run(["eval", "erlang:halt()."]))

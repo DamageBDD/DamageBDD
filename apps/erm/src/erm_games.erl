@@ -2,12 +2,15 @@
 %% Started lazily in the authenticated user's VM. No new HTTP execute surface.
 -module(erm_games).
 -behaviour(gen_server).
--export([show/0,ensure_started/0,start_link/0,start_link/1,child_spec/0,
-    snapshot/0,refresh/0,launch/1,plan/1,favorite/2,configure/2,save_game/1,
+-export([show/0,show/1,ensure_started/0,start_link/0,start_link/1,child_spec/0,
+    snapshot/0,refresh/0,launch/1,launch/2,plan/1,plan/2,favorite/2,configure/2,save_game/1,
     remove/1,log/1,stop/0]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 
 show()->case ensure_started() of {ok,_}->erm_games_ui:show();E->E end.
+show(normal)->show();
+show(ecai)->case ensure_started() of {ok,_}->erm_games_ui:show(ecai);E->E end;
+show(_)->{error,invalid_launch_mode}.
 ensure_started()->
     case allowed() of
         ok->case whereis(?MODULE) of
@@ -43,6 +46,12 @@ snapshot()->call(snapshot).
 refresh()->call(refresh).
 launch(Id)->call({launch,id(Id)}).
 plan(Id)->call({plan,id(Id)}).
+launch(Id,normal)->launch(Id);
+launch(Id,ecai)->call({launch,id(Id),ecai});
+launch(_,_) -> {error,invalid_launch_mode}.
+plan(Id,normal)->plan(Id);
+plan(Id,ecai)->call({plan,id(Id),ecai});
+plan(_,_) -> {error,invalid_launch_mode}.
 favorite(Id,B)->call({favorite,id(Id),B}).
 configure(Id,Launch)->call({configure,id(Id),Launch}).
 save_game(G)->call({save_game,G}).
@@ -77,8 +86,10 @@ handle_call(snapshot,_,S)->
         runners=>maps:get(runners,D,#{}),warnings=>maps:get(warnings,D,[]),
         last_error=>maps:get(last_error,S),config_path=>maps:get(config_path,maps:get(opts,S))},S};
 handle_call(refresh,_,S)->{reply,ok,start_scan(S)};
-handle_call({plan,Id},_,S)->{reply,game_plan(Id,S),S};
-handle_call({launch,Id},_,S)->launch_game(Id,S);
+handle_call({plan,Id},_,S)->{reply,game_plan(Id,normal,S),S};
+handle_call({plan,Id,ecai},_,S)->{reply,game_plan(Id,ecai,S),S};
+handle_call({launch,Id},_,S)->launch_game(Id,normal,S);
+handle_call({launch,Id,ecai},_,S)->launch_game(Id,ecai,S);
 handle_call({favorite,Id,B},_,S) when is_boolean(B)->
     case find(Id,S) of
         {ok,_}->P=maps:get(prefs,S),F=maps:get(favorites,P),
@@ -129,6 +140,9 @@ handle_info({scan_timeout,Ref},S=#{scan:=#{ref:=Ref,pid:=P,monitor:=M}})->
     {noreply,S#{scan:=undefined,last_error:=discovery_timeout}};
 handle_info({game_started,Token,Tracking},S)->
     case maps:find(Token,maps:get(jobs,S)) of
+        %% Steam's ECAI wrapper exits only when the one-shot handoff has
+        %% succeeded or failed. Keep both Play buttons locked until then.
+        {ok,#{mode:=ecai,tracking:=handoff}} -> {noreply,S};
         {ok,#{id:=Id}}->
             Status=case Tracking of direct->running;handoff->dispatched end,
             case Tracking of handoff->erlang:send_after(8000,self(),{handoff_ready,Token});_->ok end,
@@ -156,7 +170,12 @@ handle_info({game_exited,Token,Code,Output},S)->
                 true->
                     S2=update_session(Id,#{status=>Status,exit_code=>Code,output=>Output,
                         error=>Error,ended_at=>erlang:system_time(second)},S1),
-                    {noreply,case Error of undefined->S2;_->S2#{last_error=>{Id,Error}} end};
+                    S3=case {Error,Tracking,maps:get(mode,Job,normal)} of
+                        {undefined,handoff,ecai}->record_handoff(Id,S2);
+                        {undefined,_,_}->S2;
+                        _->S2#{last_error=>{Id,Error}}
+                    end,
+                    {noreply,S3};
                 false->{noreply,S1}
             end;
         error->{noreply,S}
@@ -178,6 +197,12 @@ terminate(_,S)->
     ok.
 code_change(_,S,_)->{ok,S}.
 
+record_handoff(Id,S)->
+    Now=erlang:system_time(second),
+    S1=update_session(Id,#{last_played=>Now},S),
+    P=maps:get(prefs,S1),Last=maps:get(last_played,P),
+    persist_play(P#{last_played:=Last#{Id=>Now}},S1).
+
 start_scan(S=#{scan:=undefined})->
     Owner=self(),Ref=make_ref(),O=maps:get(opts,S),
     {P,M}=spawn_monitor(fun()->
@@ -198,18 +223,31 @@ rebuild(S)->
     BaseIds=[maps:get(id,G)||G<-Base],
     Custom=[G#{genre=><<"Custom">>,description=><<"Your local game or launcher.">>,
         accent=>"#77dfbb",notes=><<>>,custom=>true} || {Id,G}<-maps:to_list(Overrides),not lists:member(Id,BaseIds)],
-    Games=[build_game(G,Overrides,P,D,S)||G<-Base++Custom],
+    Probe=erm_games_ecai:probe(maps:get(opts,S)),
+    Games=[build_game(G,Overrides,P,D,S,Probe)||G<-Base++Custom],
     S#{games:=Games}.
-build_game(G,Overrides,P,D,S)->
-    Id=maps:get(id,G),Installed=maps:get(Id,maps:get(installs,D,#{}),[]),
+build_game(G,Overrides,P,D,S,Probe)->
+    Id=maps:get(id,G),Detected=maps:get(Id,maps:get(installs,D,#{}),[]),
+    Bundled=case Id of
+        <<"ecai-rift-foundry">> -> erm_games_ecai:bundled(Probe);
+        _ -> []
+    end,
+    Installed=Detected++Bundled,
     Override=maps:get(Id,Overrides,#{}),
     Options=(maps:get(opts,S))#{id=>Id},
     Auto=auto_launch(Installed,Options),
     Launch=case maps:get(launch,Override,undefined) of undefined->Auto;L->L end,
+    %% Prefer the original game for ordinary Play. The bundled guest is the
+    %% compute-enabled edition. Explicit profiles always override both.
+    EcaiLaunch=case {maps:get(launch,Override,undefined),Bundled} of
+        {undefined,[Guest]} -> Guest;
+        _ -> Launch
+    end,
     Configured=Launch=/=undefined,
     Check=case Launch of undefined->{error,not_configured};_->erm_games_runner:plan(Launch,Options) end,
     {Status,Reason}=case Check of {ok,_}->{ready,undefined};{error,R}->{needs_setup,R} end,
     G#{title=>maps:get(title,Override,maps:get(title,G)),launch=>Launch,
+       ecai=>erm_games_ecai:describe(EcaiLaunch,Probe#{id=>Id}),ecai_launch=>EcaiLaunch,
        installs=>Installed,installed=>Installed=/=[] orelse direct_installed(Launch,Status),
        configured=>Configured,status=>Status,availability_reason=>Reason,
        favorite=>lists:member(Id,maps:get(favorites,P)),last_played=>maps:get(Id,maps:get(last_played,P),0),
@@ -234,23 +272,26 @@ with_session(G,S)->
     end.
 find(Id,S)->case [G||G<-maps:get(games,S),maps:get(id,G)=:=Id] of
     [G|_]->{ok,G};[]->{error,game_not_found} end.
-game_plan(Id,S)->case find(Id,S) of
+game_plan(Id,Mode,S)->case find(Id,S) of
     {ok,#{launch:=undefined}}->{error,not_configured};
-    {ok,#{launch:=L}}->erm_games_runner:plan(L,(maps:get(opts,S))#{id=>Id});
+    {ok,#{launch:=L}=G}->
+        Target=case Mode of ecai->maps:get(ecai_launch,G,L);normal->L end,
+        erm_games_runner:plan(Target,(maps:get(opts,S))#{id=>Id},Mode);
     E->E end.
 busy(Id,S)->lists:any(fun(J=#{id:=I})->I=:=Id andalso maps:get(busy,J,true) end,maps:values(maps:get(jobs,S))).
-launch_game(Id,S)->
+launch_game(Id,Mode,S)->
     case {busy(Id,S),map_size(maps:get(jobs,S))>=32} of
         {true,_}->{reply,{error,already_launching_or_running},S};
         {_,true}->{reply,{error,too_many_active_launchers},S};
-        {false,false}->case game_plan(Id,S) of
+        {false,false}->case game_plan(Id,Mode,S) of
             {ok,Plan}->
                 Token=make_ref(),{P,M}=erm_games_runner:start(self(),Token,Plan),
-                Job=#{id=>Id,pid=>P,monitor=>M,tracking=>maps:get(tracking,Plan)},
+                Tracking=maps:get(tracking,Plan),
+                Job=#{id=>Id,pid=>P,monitor=>M,tracking=>Tracking,mode=>Mode},
                 Jobs=maps:get(jobs,S),
                 Sessions=maps:get(sessions,S),
                 S1=S#{jobs:=Jobs#{Token=>Job},last_error:=maps:get(config_error,S),
-                    sessions:=Sessions#{Id=>#{status=>launching,token=>Token,error=>undefined,output=><<>>}}},
+                    sessions:=Sessions#{Id=>#{status=>launching,mode=>Mode,tracking=>Tracking,token=>Token,error=>undefined,output=><<>>}}},
                 {reply,{ok,launching},S1};
             {error,R}=E->{reply,E,S#{last_error:={Id,R}}}
         end

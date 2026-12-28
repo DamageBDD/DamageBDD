@@ -130,6 +130,15 @@ class CLIWrapperTests(unittest.TestCase):
         self.assertEqual("erlexec", call["name"])
         self.assertEqual(["open", "lens"], call["argv"][call["argv"].index("-extra") + 1:])
 
+    def test_games_action_is_a_fixed_open_request(self):
+        for args in (("games",), ("games-ecai",), ("open", "games-ecai")):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(0, result.returncode, result.stderr)
+                call = self.calls()[-1]
+                self.assertEqual(["open", args[-1]], call["argv"][call["argv"].index("-extra") + 1:])
+        self.assertEqual(3, len(self.calls()))
+
     def test_locate_open_and_watcher_commands(self):
         unit = WRAPPER.with_name("erm-user.service").read_text().splitlines()
         self.assertIn("ExecReload=/opt/erm-user/bin/erm locate reload", unit)

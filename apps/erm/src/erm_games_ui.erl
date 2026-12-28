@@ -3,7 +3,7 @@
 -module(erm_games_ui).
 -behaviour(gen_server).
 
--export([show/0, start_link/0, close/0, status/0]).
+-export([show/0, show/1, start_link/0, close/0, status/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2,
          terminate/2, code_change/3]).
 -ifdef(TEST).
@@ -12,15 +12,17 @@
 
 -define(PAGE_SIZE, 12).
 -define(POLL_MS, 900).
+-define(GRAPHICS_POLL_MS, 1250).
 
-show() ->
+show() -> show(normal).
+show(Mode) when Mode =:= normal; Mode =:= ecai ->
     case whereis(?MODULE) of
         undefined ->
-            case gen_server:start({local, ?MODULE}, ?MODULE, [], []) of
-                {error, {already_started, Pid}} -> gen_server:call(Pid, show, 20000);
+            case gen_server:start({local, ?MODULE}, ?MODULE, [Mode], []) of
+                {error, {already_started, Pid}} -> gen_server:call(Pid, {show, Mode}, 20000);
                 Result -> Result
             end;
-        Pid -> gen_server:call(Pid, show, 20000)
+        Pid -> gen_server:call(Pid, {show, Mode}, 20000)
     end.
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 close() -> case whereis(?MODULE) of undefined -> ok; P -> gen_server:stop(P) end.
@@ -29,7 +31,8 @@ status() -> case whereis(?MODULE) of
     Pid -> gen_server:call(Pid, status)
 end.
 
-init([]) ->
+init([]) -> init([normal]);
+init([Mode]) ->
     try
         case erm_games:ensure_started() of
             {error, Why} -> error({games_unavailable, Why});
@@ -50,21 +53,24 @@ init([]) ->
         ok = gtkgs:config(maps:get(window, Widgets), {map, true}),
         ok = gtkgs:config(maps:get(search, Widgets), {focus, true}),
         self() ! poll,
-        {ok, #{widgets => Widgets, games => [], snapshot => undefined,
+        S = #{widgets => Widgets, games => [], snapshot => undefined,
                query => <<>>, filter => all, sort => recent, page => 0,
                selected => undefined, cards => [], card_key => undefined,
                detail_key => undefined, header_key => undefined, detail_open => false,
                refresh => undefined, action => undefined, timer => undefined,
+               pending_launch => undefined, focus_ecai => Mode =:= ecai,
                search_timer => undefined, search_token => undefined,
-               editor => undefined, log_window => undefined}}
+               graphics => undefined, graphics_timer => undefined, graphics_view => #{},
+               editor => undefined, log_window => undefined},
+        {ok, graphics_request(status, S)}
     catch Class:Reason:Stack ->
         cleanup(),
         {stop, {games_window_unavailable, Class, Reason, Stack}}
     end.
 
-handle_call(show, _, S) ->
+handle_call({show, Mode}, _, S) ->
     ok = gtkgs:config(maps:get(window, maps:get(widgets, S)), {map, true}),
-    {reply, ok, start_refresh(S)};
+    {reply, ok, start_refresh(S#{focus_ecai := Mode =:= ecai})};
 handle_call(status, _, S) ->
     %% Local BDD/diagnostic handles, not form values or process environment.
     {reply, #{open => true, selected => maps:get(selected, S),
@@ -73,19 +79,29 @@ handle_call(status, _, S) ->
               visible_ids => [maps:get(id, C) || C <- maps:get(cards, S)],
               widgets => maps:get(widgets, S), cards => maps:get(cards, S),
               editor => editor_public(maps:get(editor, S)),
-              busy => maps:get(action, S) =/= undefined}, S};
+              busy => maps:get(action, S) =/= undefined orelse
+                      maps:get(pending_launch, S) =/= undefined}, S};
 handle_call(_, _, S) -> {reply, {error, unsupported_request}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
 handle_info(poll, S) -> {noreply, start_refresh(S#{timer := undefined})};
+handle_info({timeout, Timer, graphics_poll}, S = #{graphics_timer := Timer}) ->
+    {noreply, graphics_request(status, S)};
+handle_info({graphics_result, Ref, Result},
+            S = #{graphics := #{ref := Ref, monitor := Mon}}) ->
+    erlang:demonitor(Mon, [flush]),
+    {noreply, graphics_result(Result, S)};
+handle_info({'DOWN', Mon, process, _, _}, S = #{graphics := #{monitor := Mon}}) ->
+    {noreply, graphics_result({error, <<"Graphics monitor stopped. Retrying…"/utf8>>}, S)};
 handle_info({games_snapshot, Ref, {ok, Snapshot}},
             S = #{refresh := #{ref := Ref, monitor := Mon}}) when is_map(Snapshot) ->
     erlang:demonitor(Mon, [flush]),
+    S0 = S#{refresh := undefined, pending_launch := undefined},
     S1 = case Snapshot =:= maps:get(snapshot, S) of
-        true -> S#{refresh := undefined};
-        false -> render(Snapshot, S#{refresh := undefined})
+        true -> case maps:get(pending_launch, S) of undefined -> S0; _ -> gate(S0) end;
+        false -> render(Snapshot, S0)
     end,
-    {noreply, schedule_poll(S1)};
+    {noreply, schedule_poll(focus_ecai(S1))};
 handle_info({games_snapshot, Ref, Result},
             S = #{refresh := #{ref := Ref, monitor := Mon}}) ->
     erlang:demonitor(Mon, [flush]),
@@ -126,8 +142,12 @@ handle_info({gtkgs, games_editor_sources, select, _, [Index | _]}, S) ->
 handle_info({gtkgs, _, click, {filter, Filter}, _}, S) ->
     {noreply, render_library(S#{filter := Filter, page := 0})};
 handle_info({gtkgs, _, click, {select, Id}, _}, S) ->
-    {noreply, render_library(S#{selected := Id, detail_key := undefined})};
+    S1 = render_library(S#{selected := Id, detail_key := undefined, focus_ecai := false}),
+    _ = gtkgs:config(games_scroll, {scroll_y, 0}),
+    {noreply, S1};
 handle_info({gtkgs, _, click, {play, Id}, _}, S) -> {noreply, play(Id, S)};
+handle_info({gtkgs, _, click, {ecai, Id}, _}, S) ->
+    {noreply, card_ecai(Id, S)};
 handle_info({gtkgs, _, click, {favorite, Id}, _}, S) ->
     {noreply, toggle_favorite(Id, S)};
 handle_info({gtkgs, _, click, {backend, Backend}, _}, S) ->
@@ -138,6 +158,11 @@ handle_info(_, S) -> {noreply, S}.
 terminate(_, S) ->
     cancel_timer(maps:get(timer, S, undefined)),
     cancel_timer(maps:get(search_timer, S, undefined)),
+    cancel_timer(maps:get(graphics_timer, S, undefined)),
+    case maps:get(graphics, S, undefined) of
+        #{command := status} = Job -> cancel_refresh(Job);
+        _ -> ok
+    end,
     %% Snapshot requests are read-only. An explicit launch/save already sent
     %% to the service is allowed to finish even when the window closes.
     cancel_refresh(maps:get(refresh, S, undefined)),
@@ -166,6 +191,7 @@ build() ->
         [{data, {filter, F}}, {class, "games_filter"}])}
         || {F, Text} <- [{all, "All games"}, {installed, "Installed"}, {favorites, "Favorites"}]]),
     Sort = button(Toolbar, games_sort, "Recent ↓", [{tooltip, "Switch between recent activity and title order"}]),
+    Graphics = build_graphics(Root),
     Scroll = w(scrolled, games_scroll, Root, [{orient, vertical}, {spacing, 18},
         {expand, true}, {hscroll, never}, {vscroll, automatic}]),
     Hero = w(frame, games_hero, Scroll, [{orient, vertical}, {spacing, 8},
@@ -174,8 +200,22 @@ build() ->
     label(Hero, games_hero_title, "", [{class, "games_game_title"}, {wrap, true}]),
     label(Hero, games_hero_description, "", [{class, "games_description"}, {wrap, true}]),
     label(Hero, games_hero_status, "", [{class, "games_status"}, {wrap, true}]),
-    Actions = w(flow, Hero, [{spacing, 8}, {min_children, 1}, {max_children, 5}, {hexpand, true}]),
+    EcaiHint = label(Hero, games_ecai_hint, "", [{wrap, true}, {max_width_chars, 96},
+                                                 {class, "games_ecai_hint"}]),
+    SteamSetup = w(frame, games_steam_setup, Hero,
+        [{orient, vertical}, {spacing, 5}, {hexpand, true}, {map, false}]),
+    SteamHelp = label(SteamSetup,
+        "Before your first ECAI launch, paste this line into Steam → Properties → General → Launch Options for this game. Replace any earlier ECAI hook. Without this option, Steam may launch normally.",
+        [{wrap, true}, {max_width_chars, 96}, {class, "games_field_label"}]),
+    OptionRow = row(SteamSetup, 6),
+    SteamOption = w(entry, games_steam_option, OptionRow,
+        [{editable, false}, {text, <<>>}, {hexpand, true}, {width_chars, 16},
+         {accessible_label, "Steam Launch Options"}, {tooltip, "Select all with Ctrl+A, then copy with Ctrl+C"}]),
+    Copy = button(OptionRow, games_copy_option, "Copy", [{accessible_label, "Copy Steam launch option"}]),
+    Actions = w(flow, Hero, [{spacing, 8}, {min_children, 1}, {max_children, 6}, {hexpand, true}]),
     Play = button(Actions, games_play, "▶ Play", [{class, "games_primary"}]),
+    Ecai = button(Actions, games_ecai, "Launch with ECAI",
+        [{class, "games_ecai"}, {enable, false}, {tooltip, "Use ECAI for this launch only"}]),
     Favorite = button(Actions, games_favorite, "☆ Favorite", []),
     Configure = button(Actions, games_configure, "Launch settings", []),
     Details = button(Actions, games_details, "Compatibility", []),
@@ -193,12 +233,16 @@ build() ->
     Next = button(Footer, games_next, "Next →", []),
     label(Root, games_notice, "Native games and your existing launchers, together.",
           [{wrap, true}, {class, "games_notice"}]),
-    #{window => Window, search => Search, grid => Grid, scroll => Scroll,
+    Graphics#{window => Window, search => Search, grid => Grid, scroll => Scroll,
       filters => FilterRefs, new => New, scan => Scan, sort => Sort,
-      play => Play, favorite => Favorite, configure => Configure, details => Details,
+      play => Play, ecai => Ecai, ecai_hint => EcaiHint,
+      steam_setup => SteamSetup, steam_option => SteamOption, steam_help => SteamHelp, copy_option => Copy,
+      favorite => Favorite, configure => Configure, details => Details,
       log => Log,
       previous => Previous, next => Next, empty => Empty}.
 
+click(games_bench_small, S) -> start_benchmark("256x128", S);
+click(games_bench_hd, S) -> start_benchmark("1280x720", S);
 click(games_new, S) -> open_editor(new, S);
 click(games_rescan, S) -> action(scan, fun erm_games:refresh/0, S);
 click(games_sort, S) ->
@@ -207,6 +251,16 @@ click(games_sort, S) ->
 click(games_previous, S) -> render_library(S#{page := max(0, maps:get(page, S) - 1)});
 click(games_next, S) -> render_library(S#{page := maps:get(page, S) + 1});
 click(games_play, S) -> play(maps:get(selected, S), S);
+click(games_ecai, S) -> launch_ecai(maps:get(selected, S), S);
+click(games_copy_option, S) ->
+    case steam_option(find_game(maps:get(selected, S), maps:get(games, S))) of
+        <<>> -> ok;
+        Option ->
+            case gtkgs:config(games_window, {clipboard_text, Option}) of
+                ok -> notice("Copied. Paste into this game's Steam Launch Options before using ECAI.");
+                _ -> notice("Select the Steam launch option and press Ctrl+A, then Ctrl+C.")
+            end
+    end, S;
 click(games_favorite, S) -> toggle_favorite(maps:get(selected, S), S);
 click(games_configure, S) -> open_editor(maps:get(selected, S), S);
 click(games_details, S) ->
@@ -219,6 +273,122 @@ click(games_editor_cancel, S) -> close_editor(S);
 click(games_editor_remove, S = #{editor := #{id := Id, custom := true}}) ->
     action(remove, fun() -> erm_games:remove(Id) end, S);
 click(_, S) -> S.
+
+%% This strip lives outside the scrolling library. Steam may return before
+%% DOOM starts, and the selected game and launch mode are not GPU evidence.
+build_graphics(Root) ->
+    Strip = column(Root, 4),
+    Renderer = label(Strip, games_renderer, "DOOM Eternal renderer · Checking…",
+        [{class, "games_renderer"}, {wrap, true}, {max_width_chars, 96},
+         {tooltip, "Live Vulkan status for DOOM Eternal (Steam 782330)"}]),
+    Bench = row(Strip, 6),
+    label(Bench, "Offscreen benchmark", [{class, "games_field_label"}]),
+    Opts = [{enable, false}, {class, "games_bench"},
+            {tooltip, "Compare ECAI and RTX 3090 on a synthetic scene. This does not measure game FPS."}],
+    Small = button(Bench, games_bench_small, "256 × 128", Opts),
+    HD = button(Bench, games_bench_hd, "1280 × 720", Opts),
+    Report = w(entry, games_report, Bench, [{editable, false}, {map, false}, {text, <<>>},
+        {width_chars, 8}, {hexpand, true}, {accessible_label, "Benchmark report path"},
+        {tooltip, "Select the report path with Ctrl+A, then copy with Ctrl+C"}]),
+    Result = label(Strip, games_benchmark, "", [{class, "games_ecai_hint"},
+        {wrap, true}, {max_width_chars, 96}]),
+    #{renderer => Renderer, benchmark => Result, bench_small => Small,
+      bench_hd => HD, report => Report}.
+
+start_benchmark(Size, S = #{graphics_view := #{enabled := true} = View}) ->
+    %% A delayed status reply must never overwrite the new run.
+    cancel_refresh(maps:get(graphics, S)),
+    Pending = View#{enabled := false, report := <<>>,
+                    benchmark := fmt("Starting offscreen benchmark at ~s…", [Size])},
+    graphics_request({start, Size}, graphics_display(Pending, S));
+start_benchmark(_, S) -> S.
+
+graphics_request(Command, S) ->
+    cancel_timer(maps:get(graphics_timer, S)),
+    Owner = self(), Ref = make_ref(),
+    {Pid, Mon} = spawn_monitor(fun() ->
+        Owner ! {graphics_result, Ref, graphics_query(Command)}
+    end),
+    Job = #{command => Command, pid => Pid, monitor => Mon, ref => Ref},
+    S#{graphics := Job, graphics_timer := undefined}.
+
+graphics_result(Result, S = #{graphics := #{command := Command}}) ->
+    View = case Result of
+        {ok, V} -> V;
+        {error, Message} ->
+            case Command of
+                {start, _} -> notice(join(["Benchmark start failed.", Message], " "));
+                status -> ok
+            end,
+            #{renderer => <<"Unknown">>, enabled => false, benchmark => Message, report => <<>>}
+    end,
+    Timer = erlang:start_timer(?GRAPHICS_POLL_MS, self(), graphics_poll),
+    graphics_display(View, S#{graphics := undefined, graphics_timer := Timer}).
+
+graphics_display(View, S = #{graphics_view := Old}) ->
+    %% Preserve text selection in the report entry and leave cards untouched.
+    maps:foreach(fun(Key, Value) ->
+        case maps:get(Key, Old, undefined) of
+            Value -> ok;
+            _ -> graphics_field(Key, Value)
+        end
+    end, View),
+    S#{graphics_view := View}.
+
+graphics_field(renderer, R) -> text(games_renderer, join(["DOOM Eternal renderer", R], " · "));
+graphics_field(benchmark, B) -> text(games_benchmark, B);
+graphics_field(report, Path) ->
+    gtkgs:config(games_report, [{text, Path}, {map, Path =/= <<>>}]);
+graphics_field(enabled, Active) ->
+    gtkgs:config(games_bench_small, {enable, Active}),
+    gtkgs:config(games_bench_hd, {enable, Active}).
+
+%% Only these fixed arguments go to the installed helper. No game profiles,
+%% command strings or shell interpolation participate in the lookup.
+graphics_query(Command) ->
+    Args = case Command of status -> ["status"]; {start, Size} -> ["start", Size] end,
+    try
+        Data = case os:getenv("XDG_DATA_HOME") of
+            [$/|_] = Base -> Base;
+            _ -> filename:join([os:getenv("HOME"), ".local", "share"])
+        end,
+        absolute = filename:pathtype(Data),
+        Path = filename:join([Data,"erm","games","ecai-vk","erm-graphics"]),
+        Port = open_port({spawn_executable, Path}, [binary, exit_status, use_stdio, {args, Args}]),
+        try graphics_read(Port, <<>>, erlang:monotonic_time(millisecond) + 2500)
+        after
+            %% An exit_status reply can arrive after the port has closed.
+            try erlang:port_close(Port) catch error:badarg -> ok end
+        end
+    catch
+        error:enoent -> {error, <<"Install the ecai-vk graphics tools to enable monitoring and benchmarks.">>};
+        error:eacces -> {error, <<"Check executable permissions on ecai-vk/erm-graphics.">>};
+        _:_ -> {error, <<"Could not run erm-graphics. Check the ecai-vk installation.">>}
+    end.
+
+graphics_read(Port, Acc, Deadline) ->
+    Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {Port, {data, B}} when byte_size(Acc) + byte_size(B) =< 16384 ->
+            graphics_read(Port, <<Acc/binary,B/binary>>, Deadline);
+        {Port, {data, _}} -> {error, <<"Oversized graphics status.">>};
+        {Port, {exit_status, 0}} -> graphics_decode(Acc);
+        {Port, {exit_status, Code}} -> {error, fmt("erm-graphics exited with code ~B.", [Code])}
+    after Remaining ->
+        {error, <<"Graphics monitor timed out. Retrying…"/utf8>>}
+    end.
+
+graphics_decode(Bytes) ->
+    try
+        #{<<"renderer">> := R, <<"benchmark">> := B, <<"running">> := Running,
+          <<"report">> := Report} = jsx:decode(Bytes, [return_maps]),
+        Path = case Report of null -> <<>>; _ -> Report end,
+        true = is_boolean(Running) andalso is_binary(R) andalso is_binary(B) andalso
+               is_binary(Path) andalso byte_size(R) > 0 andalso byte_size(R) =< 1024 andalso
+               byte_size(B) =< 2048 andalso byte_size(Path) =< 4096,
+        {ok, #{renderer => R, benchmark => B, enabled => not Running, report => Path}}
+    catch _:_ -> {error, <<"Invalid status from erm-graphics. Check the ecai-vk version.">>}
+    end.
 
 start_refresh(S = #{refresh := undefined}) ->
     cancel_timer(maps:get(timer, S)),
@@ -250,14 +420,21 @@ action(Tag, Fun, S) ->
     end),
     notice(progress_text(Tag)),
     gate(S#{action := #{ref => Ref, pid => Pid, monitor => Mon, tag => Tag}}).
+action_result({ecai, Id}, {error, Why}, S) ->
+    logger:warning("ERM Games ECAI launch failed for ~p (~0P)", [Id, Why, 5]),
+    notice(join(["ECAI launch failed.", error_text(Why), "Check Launch log for process output."], " ")), S;
 action_result(Tag, {error, Why}, S) ->
     editor_notice(S, error_text(Why)), notice(error_text(Why)),
     case Tag of save -> enable_editor(S, true); _ -> S end;
 action_result(save, _, S) -> notice("Launch settings saved."), close_editor(S);
 action_result(remove, _, S) -> notice("Custom entry removed. Game files are unchanged."), close_editor(S);
 action_result(scan, _, S) -> notice("Scanning your game folders and launcher libraries…"), S;
-action_result({play, _}, _, S) ->
-    notice("Launch requested. The game or its configured launcher will open."), S;
+action_result({play, Id}, {ok, launching}, S) ->
+    notice("Launch requested. The game or its configured launcher will open."),
+    S#{pending_launch := Id};
+action_result({ecai, Id}, {ok, launching}, S) ->
+    notice("ECAI requested for this launch. Play keeps your normal settings."),
+    S#{pending_launch := Id};
 action_result({favorite, _}, _, S) -> notice("Favorites updated."), S;
 action_result({log, Id}, Bytes, S) when is_binary(Bytes) -> open_log(Id, Bytes, S);
 action_result(_, _, S) -> S.
@@ -265,6 +442,7 @@ progress_text(scan) -> "Scanning your libraries…";
 progress_text(save) -> "Saving launch settings…";
 progress_text(remove) -> "Removing custom entry…";
 progress_text({log, _}) -> "Loading launch output…";
+progress_text({ecai, _}) -> "Preparing this launch with ECAI…";
 progress_text({play, _}) -> "Preparing your game…";
 progress_text(_) -> "Updating your library…".
 
@@ -272,6 +450,12 @@ render(Snapshot, S) ->
     Games = maps:get(games, Snapshot, []),
     Selected0 = maps:get(selected, S),
     Selected = case find_game(Selected0, Games) of
+        undefined when Selected0 =:= undefined ->
+            Eligible = case maps:get(focus_ecai, S) of
+                true -> [G || G <- Games, can_ecai(G)];
+                false -> []
+            end,
+            case Eligible of [] -> initial_selection(Games); _ -> initial_selection(Eligible) end;
         undefined -> initial_selection(Games);
         _ -> Selected0
     end,
@@ -309,7 +493,7 @@ render_library(S) ->
     Page = min(LastPage, max(0, maps:get(page, S))),
     Visible = lists:sublist(lists:nthtail(min(Count, Page * ?PAGE_SIZE), Games), ?PAGE_SIZE),
     S0 = S#{page := Page},
-    CardKey = [{maps:with([id, title, genre, accent, status, installed, favorite, launch], G),
+    CardKey = [{maps:with([id, title, genre, accent, status, installed, favorite, launch, ecai, session], G),
                 maps:get(id, G) =:= maps:get(selected, S)} || G <- Visible],
     S1 = case CardKey =:= maps:get(card_key, S) of
         true -> S0;
@@ -353,12 +537,14 @@ card(Parent, G, Selected) ->
     Genre = label(Cover, string:uppercase(to_bin(maps:get(genre, G, <<"GAME">>))), [{class, "games_genre"}, {wrap, true}]),
     Title = label(Root, maps:get(title, G), [{class, "games_card_title"}, {wrap, true}, {width_chars, 19}]),
     Status = label(Root, status_text(G), [{class, "games_card_status"}, {wrap, true}, {width_chars, 19}]),
-    Controls = row(Root, 6),
+    Controls = row(Root, 4),
     View = button(Controls, "Details", [{data, {select, Id}}, {hexpand, true}]),
     Play = button(Controls, "▶", [{data, {play, Id}}, {tooltip, "Play game"}, {class, "games_play_icon"}]),
+    Ecai = w(button, Controls, [{data, {ecai, Id}}, {class, "games_ecai"},
+                               {enable, false} | card_ecai_options(G)]),
     Favorite = button(Controls, case maps:get(favorite, G, false) of true -> "★"; false -> "☆" end,
         [{data, {favorite, Id}}, {tooltip, "Toggle favorite"}, {class, "games_star"}]),
-    #{id => Id, root => Root, select => View, play => Play, favorite => Favorite,
+    #{id => Id, root => Root, select => View, play => Play, ecai => Ecai, favorite => Favorite,
       monogram => Monogram, genre => Genre, title => Title, status => Status}.
 
 update_card(C, G, Selected) ->
@@ -367,6 +553,7 @@ update_card(C, G, Selected) ->
     text(maps:get(genre,C),string:uppercase(to_bin(maps:get(genre,G,<<"GAME">>)))),
     text(maps:get(title,C),maps:get(title,G)),
     text(maps:get(status,C),status_text(G)),
+    _ = gtkgs:config(maps:get(ecai,C), card_ecai_options(G)),
     _ = gtkgs:config(maps:get(favorite,C), {label,to_bin(case maps:get(favorite,G,false) of
         true -> "★"; false -> "☆" end)}),
     C.
@@ -381,13 +568,24 @@ render_detail(S) ->
         false ->
             _ = gtkgs:config(games_hero, {map, Game =/= undefined}),
             case Game of
-                undefined -> ok;
+                undefined ->
+                    _ = gtkgs:config(games_steam_setup, {map, false}),
+                    _ = gtkgs:config(games_steam_option, {text, <<>>});
                 _ ->
                     _ = gtkgs:config(games_hero, {classes, "games_hero " ++ accent(Game)}),
                     text(games_hero_title, maps:get(title, Game)),
                     text(games_hero_description, maps:get(description, Game, "")),
                     text(games_hero_kicker, string:uppercase(to_bin(maps:get(genre, Game, "SELECTED GAME")))),
                     text(games_hero_status, detail_status(Game)),
+                    text(games_ecai_hint, ecai_text(Game)),
+                    _ = gtkgs:config(games_ecai, {tooltip, ecai_tooltip(Game)}),
+                    %% Preserve the selection while copying a long Steam option across polls.
+                    Option = steam_option(Game),
+                    case read_text(games_steam_option) of
+                        Option -> ok;
+                        _ -> gtkgs:config(games_steam_option, {text, Option})
+                    end,
+                    _ = gtkgs:config(games_steam_setup, {map, Option =/= <<>>}),
                     _ = gtkgs:config(games_favorite, {label, case maps:get(favorite, Game, false) of
                         true -> "★ Favorited"; false -> "☆ Favorite" end}),
                     text(games_hero_notes, maps:get(notes, Game,
@@ -402,7 +600,9 @@ render_detail(S) ->
 gate(S) ->
     Busy = maps:get(action, S) =/= undefined,
     G = find_game(maps:get(selected, S), maps:get(games, S)),
-    _ = gtkgs:config(games_play, [{enable, not Busy andalso can_launch(G)},
+    Launchable = not Busy andalso maps:get(pending_launch, S) =:= undefined,
+    _ = gtkgs:config(games_ecai, {enable, Launchable andalso can_ecai(G)}),
+    _ = gtkgs:config(games_play, [{enable, Launchable andalso can_launch(G)},
         {label, play_label(G)}]),
     _ = gtkgs:config(games_favorite, {enable, not Busy andalso G =/= undefined}),
     _ = gtkgs:config(games_log, {enable, not Busy andalso G =/= undefined}),
@@ -412,7 +612,8 @@ gate(S) ->
     _ = gtkgs:config(games_rescan, {enable, not Busy andalso not Scanning}),
     [begin
         CG = find_game(maps:get(id, C), maps:get(games, S)),
-        _ = gtkgs:config(maps:get(play, C), {enable, not Busy andalso can_launch(CG)}),
+        _ = gtkgs:config(maps:get(play, C), {enable, Launchable andalso can_launch(CG)}),
+        _ = gtkgs:config(maps:get(ecai, C), {enable, Launchable andalso can_ecai(CG)}),
         _ = gtkgs:config(maps:get(favorite, C), {enable, not Busy})
     end || C <- maps:get(cards, S)],
     enable_editor(S, not Busy).
@@ -442,11 +643,95 @@ initial_selection(Games) ->
         Recent -> first_id(visible_games(Recent, <<>>, all, recent))
     end.
 find_game(Id, Games) -> case [G || G <- Games, maps:get(id, G) =:= Id] of [G | _] -> G; [] -> undefined end.
+%% A successful action reply precedes the next snapshot. Hold both routes
+%% closed across that interval, even for queued keyboard or card activations.
+play(_, S = #{pending_launch := Id}) when Id =/= undefined -> S;
 play(Id, S) ->
     case can_launch(find_game(Id, maps:get(games, S))) of
         true -> action({play, Id}, fun() -> erm_games:launch(Id) end, S);
         false -> notice("Open Launch settings to select an installed game or launcher."), S
     end.
+
+%% A card sits below the Steam instructions. Bring them into view first,
+%% since the library cannot tell whether the user installed the hook in Steam.
+card_ecai(_, S = #{pending_launch := Id}) when Id =/= undefined -> S;
+card_ecai(_, S = #{action := A}) when A =/= undefined -> S;
+card_ecai(Id, S) ->
+    case steam_option(find_game(Id, maps:get(games, S))) of
+        <<>> -> launch_ecai(Id, S);
+        _ ->
+            S1 = render_library(S#{selected := Id, focus_ecai := false}),
+            _ = gtkgs:config(games_scroll, {scroll_y, 0}),
+            _ = gtkgs:config(games_copy_option, {focus, true}),
+            S1
+    end.
+
+card_ecai_options(G) ->
+    {Label, Action, Tip} = case steam_option(G) of
+        <<>> -> {"ECAI", "Launch with ECAI", ecai_tooltip(G)};
+        _ -> {"ECAI…", "Review ECAI Steam setup", "Review Steam Launch Options before launching with ECAI"}
+    end,
+    [{label, to_bin(Label)}, {accessible_label, join([Action, maps:get(title,G)], " · ")},
+     {tooltip, Tip}].
+
+launch_ecai(_, S = #{pending_launch := Id}) when Id =/= undefined -> S;
+launch_ecai(_, S = #{action := A}) when A =/= undefined -> S;
+launch_ecai(Id, S) ->
+    case find_game(Id, maps:get(games, S)) of
+        undefined -> S;
+        Game ->
+            S1 = render_library(S#{selected := Id}),
+            _ = gtkgs:config(games_scroll, {scroll_y, 0}),
+            case can_ecai(Game) of
+                true -> action({ecai, Id}, fun() -> erm_games:launch(Id, ecai) end, S1);
+                false -> notice(ecai_text(Game)), S1
+            end
+    end.
+
+focus_ecai(S = #{focus_ecai := false}) -> S;
+focus_ecai(S) ->
+    G = find_game(maps:get(selected, S), maps:get(games, S)),
+    Target = case G of
+        undefined -> games_search;
+        _ -> case can_ecai(G) of true -> games_ecai; false -> games_configure end
+    end,
+    _ = gtkgs:config(games_scroll, {scroll_y, 0}),
+    _ = gtkgs:config(Target, {focus, true}),
+    S#{focus_ecai := false}.
+
+can_ecai(#{ecai := #{available := true, mode := steam}} = G) ->
+    steam_option(G) =/= <<>> andalso can_launch(G);
+can_ecai(#{ecai := #{available := true, mode := M}} = G)
+  when M =:= compute; M =:= software -> can_launch(G);
+can_ecai(_) -> false.
+
+steam_option(#{launch := #{backend := steam}, ecai := #{steam_option := V}}) when is_binary(V) -> V;
+steam_option(_) -> <<>>.
+
+ecai_tooltip(#{ecai := #{driver := ecai_vk}}) ->
+    "Use the ecai-vk Steam launch option for the experimental ECAI Vulkan driver.";
+ecai_tooltip(#{ecai := #{mode := steam}}) ->
+    "Without the per-game Steam launch option, the game may start normally.";
+ecai_tooltip(G) -> join(["Launch with ECAI", ecai_text(G)], " · ").
+ecai_text(#{ecai := E} = G) when is_map(E) ->
+    Prefix = case {maps:get(available,E,false), maps:get(mode,E,unavailable)} of
+        {true, compute} -> "ECAI · CUDA compute on CPU";
+        {true, software} -> "ECAI · Software graphics";
+        {true, steam} when map_get(driver,E) =:= ecai_vk -> "ECAI option · Native Vulkan ICD";
+        {true, steam} -> "ECAI · One Steam launch";
+        _ -> "ECAI unavailable"
+    end,
+    Hint = case maps:get(hint, E, <<>>) of
+        <<>> -> reason_text(maps:get(reason, E, undefined));
+        H -> H
+    end,
+    case {maps:get(status, G, needs_setup), maps:get(mode, E, unavailable), steam_option(G)} of
+        {needs_setup, _, _} -> join(["ECAI setup", Hint, "Open Launch settings to configure this game."], " · ");
+        {_, steam, <<>>} -> "ECAI unavailable · Check the Steam app ID and ECAI launcher, then scan again.";
+        _ -> join([Prefix, Hint], " · ")
+    end;
+ecai_text(_) -> "ECAI unavailable · Check the ECAI installation and scan again.".
+
 toggle_favorite(Id, S) ->
     case find_game(Id, maps:get(games, S)) of
         undefined -> S;
@@ -470,11 +755,19 @@ status_text(G) ->
         error -> "Launch failed";
         _ -> "Setup needed"
     end,
-    join([Status, backend_title(game_backend(G))], " · ").
+    Parts = [Status, backend_title(game_backend(G))],
+    case G of
+        #{session := #{mode := ecai}, status := State} when State =/= ready ->
+            join(Parts ++ ["ECAI requested"], " · ");
+        _ -> join(Parts, " · ")
+    end.
 detail_status(G) ->
     case maps:get(status, G, needs_setup) of
         needs_setup -> join([status_text(G), reason_text(maps:get(availability_reason, G, undefined))], "  ·  ");
-        error -> join([status_text(G), "Check launch settings and try again."], "  ·  ");
+        error ->
+            Why = maps:get(error, maps:get(session, G, #{}), undefined),
+            Message = case Why of undefined -> "Check launch settings."; _ -> error_text(Why) end,
+            join([status_text(G), Message, "Open Launch log for output."], "  ·  ");
         _ -> status_text(G)
     end.
 game_backend(G) -> case maps:get(launch, G, undefined) of #{backend := B} -> B; _ -> undefined end.
@@ -798,6 +1091,17 @@ error_text({missing_directory, Path}) -> fmt("Directory not found: ~ts", [Path])
 error_text({missing_setting, executable}) -> "Select the game's executable in Launch settings.";
 error_text({missing_setting, app_id}) -> "Enter this game's store or launcher ID in Launch settings.";
 error_text({missing_setting, Key}) -> fmt("Set ~p in Launch settings.", [Key]);
+error_text({Id, Why}) when is_binary(Id) -> join([Id, error_text(Why)], " · ");
+error_text({launcher_exit, Code}) when is_integer(Code) -> fmt("Launcher exited with code ~B.", [Code]);
+error_text(invalid_app_id) -> "Enter the numeric Steam app ID in Launch settings.";
+error_text(ecai_icd_missing) -> "Install the ecai-vk launcher, ecai_icd.json and libvk_ecai.so, then scan again.";
+error_text(ecai_native_steam_required) -> "Configure native Steam with app ID 782330.";
+error_text(ecai_launcher_missing) -> "Install the ECAI launcher and check its executable permission.";
+error_text(ecai_runtime_missing) -> "Build the ECAI host and guest runtime, then scan again.";
+error_text(ecai_unsupported_store) -> "Choose a supported launcher or use Play.";
+error_text(ecai_flatpak_unsupported) -> "Use a host Steam installation for ECAI, or choose Play for Flatpak.";
+error_text(ecai_unsafe_steam_path) -> "Move the ECAI launcher to a Steam-compatible path.";
+error_text(invalid_launch_mode) -> "Choose Play or Launch with ECAI.";
 error_text(not_configured) -> "Choose a launch method in settings.";
 error_text(game_running) -> "This game already has a tracked running process.";
 error_text(already_launching_or_running) -> "This game is already launching or running.";
@@ -831,6 +1135,14 @@ css() -> <<
 ".erm_games button.games_primary:hover { background: #d3ff87; }\n"
 ".erm_games button.games_primary:disabled { background: #273827; border-color: #3d5136; }\n"
 ".erm_games button.games_primary:disabled label { color: #9aad8f; }\n"
+".erm_games button.games_ecai { border-color: #439b9a; background: #12393c; }\n"
+".erm_games button.games_ecai label { color: #a0f6e7; font-weight: 700; }\n"
+".erm_games button.games_ecai:hover { background: #1a5051; }\n"
+".erm_games button.games_ecai:disabled { background: #111c29; border-color: #26394a; }\n"
+".erm_games button.games_ecai:disabled label { color: #7d92a9; }\n"
+".erm_games .games_ecai_hint { color: #acc7df; font-size: 12px; }\n"
+".erm_games .games_renderer { font-size: 13px; font-weight: 700; color: #dcebf7; }\n"
+".erm_games button.games_bench { min-height: 22px; padding: 3px 10px; }\n"
 ".erm_games button.games_filter { border-radius: 18px; padding: 7px 14px; background: #111b29; }\n"
 ".erm_games button.games_filter.selected { background: #233f3d; border-color: #68c7b9; }\n"
 ".erm_games button.games_filter.selected label { color: #a2f3db; }\n"
@@ -849,7 +1161,7 @@ css() -> <<
 ".erm_games .games_genre { font-size: 9px; font-weight: 800; letter-spacing: 1.6px; color: #c7dfeb; }\n"
 ".erm_games .games_card_title { font-size: 15px; font-weight: 800; min-height: 40px; }\n"
 ".erm_games .games_card_status { font-size: 10px; color: #9caec4; min-height: 16px; }\n"
-".erm_games .games_card button { padding: 7px 9px; }\n"
+".erm_games .games_card button { padding: 7px 7px; min-width: 0; }\n"
 ".erm_games button.games_play_icon label { color: #a6e68a; }\n"
 ".erm_games button.games_star label { color: #f2d17c; font-size: 16px; }\n"
 ".erm_games .accent_lime .games_cover { background: linear-gradient(135deg, #3b4930, #1c2c36); }\n"

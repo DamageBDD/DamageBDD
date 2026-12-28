@@ -7,5 +7,11 @@ TryExec=erm
 Icon=applications-games
 Terminal=false
 Categories=Game;
-Keywords=Games;BeamNG;Insurgency;Steam;Heroic;Lutris;
+Keywords=Games;BeamNG;Insurgency;Steam;Heroic;Lutris;ECAI;
 StartupWMClass=erm_games
+Actions=LaunchECAI;
+
+[Desktop Action LaunchECAI]
+Name=Launch with ECAI
+Exec=erm games-ecai
+Icon=applications-games

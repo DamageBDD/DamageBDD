@@ -80,7 +80,9 @@ mm(Args) ->
                 [binary, exit_status, stderr_to_stdout, {env, [{"LC_ALL", "C"}]},
                  {args, ["--timeout=8" | Args]}]),
             try collect(Port, <<>>, erlang:monotonic_time(millisecond) + 10000)
-            after catch port_close(Port) end
+            after
+                try erlang:port_close(Port) catch error:badarg -> ok end
+            end
     end.
 
 collect(Port, Data, Deadline) when byte_size(Data) < 131072 ->

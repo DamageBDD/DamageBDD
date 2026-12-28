@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""One-shot CPU launches for ERM and native Linux Steam."""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).absolute().parent
+USAGE = """Usage: erm-ecai-launch --native -- EXE [ARG ...]
+       erm-ecai-launch --rift [--verify]
+       erm-ecai-launch --software -- EXE [ARG ...]
+       erm-ecai-launch --steam APPID -- STEAM -silent -applaunch APPID [ARG ...]
+       erm-ecai-launch --steam-hook APPID %command%
+       erm-ecai-launch --print-option APPID"""
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def identifier(app):
+    require(re.fullmatch(r"[0-9]{1,20}", app), "Expected a Steam app ID of 1 to 20 digits.")
+    return app
+
+
+def option(app):
+    path = str(ROOT / "erm-ecai-launch")
+    require(not any(ord(c) < 32 or ord(c) == 127 or c == "%" for c in path), "Install to a path without percent signs or control characters.")
+    return "'" + path.replace("'", "'\\''") + "' --steam-hook " + app + " %command%"
+
+
+def state():
+    return (Path(os.getenv("XDG_STATE_HOME") or Path.home()/".local/state")/"erm"/"ecai").absolute()
+
+
+def private(path):
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077,
+            f"Expected a private directory owned by this user: {path}")
+
+
+@contextmanager
+def lock(path):
+    private(path)
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
+def put(path, value):
+    tmp = path.with_name("." + path.name)
+    tmp.write_text(value)
+    tmp.replace(path)
+
+
+def get(path):
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ""
+
+
+def handshake(app, argv, dest, pending, gate, ttl, log):
+    cutoff = time.monotonic() + ttl
+    put(pending/"active", gate.name + " " + str(cutoff))
+    with (dest/"client.log").open("wb") as client:
+        # A cold Steam client may outlive ERM. Never pass the ERM port or
+        # the per-request directory locks to it.
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=client, stderr=client,
+                                close_fds=True, start_new_session=True)
+    claimed = sent = reported = False
+    while True:
+        now = time.monotonic()
+        if not claimed:
+            require(now < cutoff, "No Steam hook acknowledgement. Set this game's Launch Options to " + option(app))
+            if (gate/"claimed").is_dir():
+                claimed, cutoff = True, now + 110
+            else:
+                code = proc.poll()
+                require(code in (None, 0), f"Steam client exited {code}. See {dest}/client.log")
+        else:
+            require(now < cutoff, "Steam hook preflight or handoff timed out.")
+        if not reported:
+            path = get(gate/"log")
+            if path:
+                print("Probe log", path, file=log, flush=True)
+                print("Probe log", path, file=sys.stderr, flush=True)
+                reported = True
+        why = get(gate/"failed")
+        if why:
+            raise ValueError(why)
+        if sent and (gate/"ack").exists():
+            return
+        if claimed and not sent and (gate/"ready").exists():
+            put(gate/"go", "GO")
+            sent, cutoff = True, now + 5
+        time.sleep(.04)
+
+
+def request(app, argv):
+    require(argv.count("-applaunch") == 1 and
+            argv[argv.index("-applaunch")+1:argv.index("-applaunch")+2] == [app],
+            "Steam command must contain -applaunch with the matching app ID.")
+    option(app)
+    ttl = int(os.environ.get("ERM_ECAI_TIMEOUT", "45"))
+    require(1 <= ttl <= 120, "ERM_ECAI_TIMEOUT must be between 1 and 120 seconds.")
+    root = state()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    private(root)
+    pending = root / ("pending-" + app)
+    pending.mkdir(mode=0o700, exist_ok=True)
+    with lock(pending) as acquired:
+        require(acquired, "A CPU launch for this game is already pending.")
+        dest = Path(tempfile.mkdtemp(prefix="steam-"+app+"-", dir=root))
+        print("Steam request log", dest, file=sys.stderr, flush=True)
+        with (dest/"request.log").open("w") as log, tempfile.TemporaryDirectory(dir=pending) as scratch:
+            gate = Path(scratch)
+            with lock(gate) as owned:
+                require(owned, "Failed to reserve one-shot request.")
+                try:
+                    handshake(app, argv, dest, pending, gate, ttl, log)
+                    print("Steam hook acknowledged CPU handoff. Gameplay remains unverified.", file=log)
+                except (OSError, ValueError) as exc:
+                    print("Stopped.", exc, file=log)
+                    raise
+                finally:
+                    (pending/"active").unlink(missing_ok=True)
+    print("CPU handoff acknowledged for Steam app", app)
+
+
+def active_request(app):
+    root = state()
+    pending = root / ("pending-" + app)
+    try:
+        if not (pending/"active").exists():
+            return None
+        private(root)
+        private(pending)
+        parts = get(pending/"active").split()
+        if not parts:
+            return None
+        require(len(parts) == 2 and re.fullmatch(r"tmp[a-z0-9_]+", parts[0]), "Invalid Steam request.")
+        gate = pending / parts[0]
+        # A file alone never arms the hook. A killed or expired owner loses
+        # the unique generation lock, even if it left an old token behind.
+        with lock(gate) as free:
+            if free or time.monotonic() >= float(parts[1]):
+                return None
+        try:
+            (gate/"claimed").mkdir()
+        except FileExistsError:
+            raise ValueError("This CPU request has already been claimed.")
+        return gate
+    except FileNotFoundError:
+        return None
+
+
+def hook(app, argv):
+    gate = active_request(app)
+    if gate is None:
+        os.execvp(argv[0], argv)
+    try:
+        ids = {os.getenv(k) for k in ("SteamAppId", "SteamGameId", "STEAM_COMPAT_APP_ID")} - {None, ""}
+        require(ids == {app}, "Steam environment does not match the requested app ID.")
+        require(shutil.which(argv[0]), "Steam game command is missing or not executable.")
+        env = mesa_env()
+        env["ERM_ECAI_GATE"] = str(gate)
+        mode = ["--steam"] if app == "782330" else ["--steam-app", app]
+        wrapper = str(ROOT/"doom-eternal.sh")
+        os.execve(wrapper, [wrapper, *mode, *argv], env)
+    except (OSError, ValueError) as exc:
+        put(gate/"failed", str(exc))
+        raise
+
+
+def mesa_env():
+    env = dict(os.environ, LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe")
+    env.pop("ERM_ECAI_GATE", None)
+    return env
+
+
+def main(args):
+    if args in (["--rift"], ["--rift", "--verify"]):
+        os.chdir(ROOT)
+        args = ["--native", "--", str(ROOT/"build/rift-guest"), *args[1:]]
+    if args == ["--help"]:
+        print(USAGE)
+        return
+    if len(args) == 2 and args[0] == "--print-option":
+        print(option(identifier(args[1])))
+        return
+    if len(args) >= 3 and args[0] in ("--native", "--software") and args[1] == "--":
+        if args[0] == "--native":
+            os.execve(sys.executable, [sys.executable, str(ROOT/"run.py"), "--", *args[2:]], mesa_env())
+        wrapper = str(ROOT/"doom-eternal.sh")
+        os.execve(wrapper, [wrapper, "--software", *args[2:]], mesa_env())
+    if len(args) >= 4 and args[0] == "--steam" and args[2] == "--":
+        return request(identifier(args[1]), args[3:])
+    if len(args) >= 3 and args[0] == "--steam-hook":
+        return hook(identifier(args[1]), args[2:])
+    raise ValueError(USAGE)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError) as exc:
+        sys.exit("ERM CPU launch failed. " + str(exc))

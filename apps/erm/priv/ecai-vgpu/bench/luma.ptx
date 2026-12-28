@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: Apache-2.0
+// Integer luma of 0x00RRGGBB pixels. One thread per (x,y) outputs a u32.
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry luma2d(
+    .param .u64 dst,
+    .param .u64 src,
+    .param .u32 width,
+    .param .u32 height
+)
+{
+    .reg .pred %p<1>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<5>;
+
+    ld.param.u64 %rd0, [dst];
+    ld.param.u64 %rd1, [src];
+    ld.param.u32 %r0, [width];
+    ld.param.u32 %r1, [height];
+    mov.u32 %r2, %ctaid.x;
+    mov.u32 %r3, %ntid.x;
+    mov.u32 %r4, %tid.x;
+    mad.lo.u32 %r5, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 bra DONE;
+    mov.u32 %r2, %ctaid.y;
+    mov.u32 %r3, %ntid.y;
+    mov.u32 %r4, %tid.y;
+    mad.lo.u32 %r6, %r2, %r3, %r4;
+    setp.ge.u32 %p0, %r6, %r1;
+    @%p0 bra DONE;
+    mad.lo.u32 %r7, %r6, %r0, %r5;
+    mul.wide.u32 %rd2, %r7, 4;
+    add.u64 %rd3, %rd0, %rd2;
+    add.u64 %rd4, %rd1, %rd2;
+    ld.global.u32 %r8, [%rd4];
+    shr.u32 %r9, %r8, 16;
+    shr.u32 %r10, %r8, 8;
+    and.b32 %r11, %r10, 255;
+    and.b32 %r12, %r8, 255;
+    mad.lo.u32 %r13, %r9, 77, 128;
+    mad.lo.u32 %r14, %r11, 150, %r13;
+    mad.lo.u32 %r15, %r12, 29, %r14;
+    shr.u32 %r8, %r15, 8;
+    st.global.u32 [%rd3], %r8;
+DONE:
+    ret;
+}

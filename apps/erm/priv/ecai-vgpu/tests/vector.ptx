@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+.version 7.0
+.target sm_75
+.address_size 64
+.extern .shared .align 16 .b8 dynamic_tile[];
+
+.visible .entry rotate_block(.param .u64 dst, .param .u64 src)
+.reqntid 16, 1, 1
+{
+    .local .align 16 .b8 private_tile[16];
+    .reg .b32 %r<10>;
+    .reg .b64 %rd<5>;
+    ld.param.u64 %rd0, [src];
+    ld.param.u64 %rd1, [dst];
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %ctaid.x;
+    mad.lo.u32 %r2, %r1, 16, %r0;
+    mul.wide.u32 %rd2, %r2, 16;
+    add.u64 %rd3, %rd0, %rd2;
+    add.u64 %rd4, %rd1, %rd2;
+    ld.global.v4.u32 {%r3,%r4,%r5,%r6}, [%rd3];
+    st.local.v4.u32 [private_tile], {%r6,%r3,%r4,%r5};
+    ld.local.v4.u32 {%r3,%r4,%r5,%r6}, [private_tile];
+    mov.u32 %r7, dynamic_tile;
+    mad.lo.u32 %r8, %r0, 16, %r7;
+    st.shared.v4.u32 [%r8], {%r3,%r4,%r5,%r6};
+    bar.sync 0;
+    add.u32 %r9, %r0, 1;
+    and.b32 %r9, %r9, 15;
+    mad.lo.u32 %r8, %r9, 16, %r7;
+    ld.shared.v4.u32 {%r3,%r4,%r5,%r6}, [%r8];
+    st.global.v4.u32 [%rd4], {%r3,%r4,%r5,%r6};
+    ret;
+}

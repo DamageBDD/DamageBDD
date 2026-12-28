@@ -9,7 +9,7 @@ Native GTK4 game library and launcher for the ERM user session. The interface us
 - A dark, responsive card library with a selected-game panel, debounced live
   search, All / Installed / Favorites filters, title / recent sorting, and
   twelve-card pages. GTK FlowBox changes the number of columns with the window.
-- Twenty curated profiles, plus imported titles outside the curated catalogue.
+- Twenty-two curated profiles, plus imported titles outside the curated catalogue.
 - Direct native launches, Steam, Heroic, Legendary, Lutris, UMU/Proton and Wine.
 - Per-game executable, arguments, working directory, compatibility prefix,
   runner, store ID, environment and discovered-installation selection.
@@ -23,59 +23,89 @@ login, updates and store-managed compatibility settings remain with the selected
 game client. A successful launch request is not evidence of multiplayer or
 anti-cheat compatibility.
 
-## Apply and build
+## Launch with ECAI
 
-This rebased patch targets the `latest-erm.tar.gz` attached on 14 December 2026
-(SHA-256 `0da1bc811b7cec062283a607e5bc51bf9b753eb870fba250782ca5d20b863900`).
-It preserves the newer GTK accessibility and orbit/visualizer code. It is a
-complete replacement for the original game launcher patch. Apply it at the
-**DamageBDD repository root**, where `apps/erm` exists:
+Use **Play** for the saved launcher or **Launch with ECAI** for a single attempt.
+Both paths validate the chosen executable, argv, working directory, environment
+and prefix. Rift Foundry has a separate compute edition for automatic ECAI launches. Choosing ECAI leaves the saved profile intact. The native
+launcher search accepts `games ecai`. The desktop action and `erm games-ecai`
+open the library with the ECAI controls in focus. They never start a game by
+themselves.
+
+| Launch method | What ECAI requests |
+| --- | --- |
+| Native Linux | Per-process CPU implementation of a subset of CUDA and Mesa software OpenGL. No guarantee for native Vulkan or arbitrary game binaries. |
+| Wine or UMU | Mesa CPU Vulkan preflight followed by the existing command and prefix. |
+| Native Steam, DOOM Eternal 782330 | Experimental ECAI Vulkan ICD through the separate ecai-vk launcher. |
+| Native Steam, other app IDs | Existing Mesa software Vulkan route. |
+| Flatpak Steam, Heroic, Legendary, Lutris | Keep Play. The ECAI action stays disabled. |
+
+### Steam setup
+
+Install the separate ECAI Vulkan runtime before choosing **Launch with ECAI**
+for DOOM Eternal. The Games service checks for the executable launcher,
+`ecai_icd.json` and `libvk_ecai.so` together in the Games data directory under
+`ecai-vk`. These file checks run on scan and on every request. Actual driver
+validation belongs to the launcher. The default installation can be checked
+without opening Steam.
 
 ```sh
-git apply --check ~/Downloads/erm-games-launcher-rebased.patch
-git apply ~/Downloads/erm-games-launcher-rebased.patch
+runtime="${XDG_DATA_HOME:-$HOME/.local/share}/erm/games/ecai-vk"
+"$runtime/erm-ecai-launch" --check &&
+"$runtime/erm-ecai-launch" --print-option 782330
 ```
 
-The new GTK FlowBox protocol requires rebuilding the native renderer as well as
-the Erlang modules. For your Arch standalone build, use the existing packaging
-entrypoint from the full repository:
+Select the installed DOOM Eternal entry, choose **Copy** and paste the complete
+line into Steam → Properties → General → Launch Options. Preserve any previous
+options separately and replace earlier hooks. The new path must contain
+`ecai-vk/erm-ecai-launch`. For other titles copy their own game-specific option.
+ERM leaves Steam preferences untouched. Without a matching hook Steam may
+launch normally and the ECAI request can time out.
+
+Choose **Launch with ECAI** once. Wait until the request finishes before another
+launch of this title. Keep the XDG data and state locations consistent between
+ERM and Steam. Check **Launch log** for diagnostics and confirm the device in
+the running game. A successful handoff alone cannot establish rendering or
+performance. Ordinary **Play** continues to use the saved launch plan.
+Restore prior Steam options before removing the runtime.
+
+The DOOM Eternal card requires native Steam app ID 782330 for the ECAI action,
+including when launch settings have been customised. A missing or failed
+driver never redirects that request to the older Mesa helper. Other native Steam
+games continue to use the existing `ecai` runtime and its per-app Steam hooks.
+
+## Build and install
+
+Rift Foundry and the other legacy software routes use the separate runtime in
+`apps/erm/priv/ecai-vgpu`. It is optional for DOOM Eternal. Its installer
+does not supply the new Vulkan ICD. Run this installer from a
+normal account on x86-64 Linux with GCC, G++, OpenMP, SDL2, GNU Make, Bash,
+util-linux and Python 3.10+. For the existing Mesa routes, use the dependencies documented in that runtime.
+
+```sh
+python3 apps/erm/priv/ecai-vgpu/install-user.py
+```
+
+It builds and tests a private release directory, verifies the original Rift
+Foundry guest through the launcher, then atomically switches the `ecai` symlink
+under `${XDG_DATA_HOME:-$HOME/.local/share}/erm/games`. It preserves the previous
+release and refuses to replace an unmanaged path. Use `--rollback` to switch back
+after an upgrade or `--rebuild` to stage a fresh copy. With a custom Games
+`data_dir`, configure the trusted `ecai_launcher` application setting to point
+at the installed absolute path to `erm-ecai-launch`. Profiles cannot set it.
+
+Rebuild and deploy the ERM application, native GTK helper and command-line
+client together through the checkout's normal packaging workflow. For an Arch
+standalone checkout with `apps/erm_user` and the userspace build entrypoint:
 
 ```sh
 apps/erm/packaging/userspace/build.sh pkg --target arch
 ```
 
-Install the resulting package through your usual Arch package workflow, then:
-
-```sh
-systemctl --user restart erm-user.service
-erm games
-```
-
-Building alone does not replace the installed release. The `apps/erm` source
-archive does not contain the umbrella's full dependencies or `apps/erm_user`;
-build in your full checkout. For an existing development runtime, rebuild with
-the same profile that normally supplies ERM. A manual native rebuild is:
-
-```sh
-make -C apps/erm/c_src/gtknode4
-```
-
-Restart its GTK runtime after rebuilding. Hot-loading the Erlang UI into an old
-native node cannot add the missing `flow_box` capability.
-
-The zip contains the patch and the changed/new source files for review. Prefer
-the checked patch over copying entire replacement files into a checkout with
-uncommitted changes.
-
-An optional desktop menu entry is included:
-
-```sh
-install -Dm644 apps/erm/priv/applications/erm-games.desktop \
-  ~/.local/share/applications/erm-games.desktop
-```
-
-It invokes the already installed `erm` command. The existing legacy ERM app
-launcher also has a Games entry; the game window itself always uses GTK4.
+Install the resulting package and restart the user session when safe. Check
+`erm apps` for `games-ecai`. For development, use the same build profile that
+normally runs ERM. The desktop entry at `priv/applications/erm-games.desktop`
+contains both actions.
 
 ## First launch
 
@@ -114,6 +144,8 @@ ID does not mark that game installed.
 
 | Game | Main configured routes |
 | --- | --- |
+| DOOM Eternal | Steam app 782330 with an optional experimental ECAI Vulkan ICD |
+| Rift Foundry | Play keeps the original ~/Games/RiftFoundry install if present. Automatic ECAI launch uses the bundled compute guest. Manual profiles take priority. |
 | BeamNG.drive | Native Linux preferred when detected; Steam; configurable UMU/Wine |
 | Insurgency: Sandstorm | Steam; imported Epic through Heroic/Legendary; configured Lutris |
 | Counter-Strike 2 | Steam |
@@ -292,12 +324,14 @@ Useful local Erlang calls:
 erm_games:snapshot().                 % Library, availability and scan status
 erm_games:refresh().                  % Start a background rescan
 erm_games:plan(<<"beamng">>).          % Inspect the executable/argv before launch
+erm_games:plan(<<"steam-782330">>, ecai).  % Validate without launching
+erm_games:launch(<<"ecai-rift-foundry">>, ecai). % One CPU launch
 erm_games:favorite(<<"beamng">>, true).
 erm_games:log(<<"beamng">>).           % Last completed process output, up to 32 KiB
 erm_games_ui:close().                 % Close just the library window
 ```
 
-Logs are bounded in memory and are not saved as permanent files. Exit errors,
+The ERM process log is bounded in memory. The ECAI Steam and software launchers also write the private logs described above. Exit errors,
 missing runner paths and unavailable executables remain visible through the
 snapshot and UI. The service does not attempt account login or auto-install
 missing runtimes, other than what the explicitly selected upstream launcher

@@ -8,11 +8,26 @@ catalog_has_only_supported_apps_test() ->
                  [Name || {Name, _} <- Apps]),
     ?assert(lists:all(fun({N,D}) -> is_list(N) andalso is_list(D) andalso D =/= [] end, Apps)).
 
+games_action_opens_library_only_test() ->
+    ?assert(lists:keymember("games-ecai", 1, erm_cli_apps:commands())),
+    ?assertNot(lists:keymember("games-ecai", 1, erm_cli_apps:list())),
+    Show = {erm_games, show, [ecai]},
+    with_mock(#{Show => ok}, fun(Call) ->
+        ?assertEqual(ok, erm_cli_apps:open_with(<<"games-ecai">>, Call)),
+        ?assertEqual(Show, lists:last(calls())),
+        ?assert(position({gtknode4, await_ready, [15000]}, calls()) < position(Show, calls())),
+        ?assertEqual([Show], [C || {erm_games, _, _} = C <- calls()])
+    end),
+    with_mock(#{{application,get_env,[erm,enabled,true]} => false}, fun(Call) ->
+        ?assertEqual({error, erm_disabled}, erm_cli_apps:open_with("games-ecai", Call)),
+        ?assertNot(lists:member(Show, calls()))
+    end).
+
 unknown_names_never_touch_runtime_test() ->
     with_mock(#{}, fun(Call) ->
         lists:foreach(fun(Name) ->
             ?assertEqual({error, unknown_app}, erm_cli_apps:open_with(Name, Call))
-        end, ["pay", "shop_demo", "erm_shop", "launcher", "erm_lens", "lens().", <<"lens;halt().">>, lens,
+        end, ["games-ecai /tmp/game", "games-ecai;halt()", "pay", "shop_demo", "erm_shop", "launcher", "erm_lens", "lens().", <<"lens;halt().">>, lens,
               ["lens"], "lens\n", binary:copy(<<"x">>, 100000)]),
         ?assertEqual([], calls())
     end).

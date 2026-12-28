@@ -16,6 +16,10 @@ all() ->
             native_args => ["-nosteam"],
             native_from_steam => true,
             aliases => [<<"BeamNG Drive">>]},
+        %% Keep the previous auto-discovered ID so favourites and overrides survive.
+        profile(<<"steam-782330">>, <<"DOOM Eternal">>, <<"Action / shooter">>,
+            "#e9826e", "782330", <<"Fast-paced first-person combat.">>,
+            <<"Launch with ECAI requests the experimental ECAI Vulkan driver through native Steam and Proton. Replace the previous hook with the ecai-vk option.">>),
         (profile(<<"sandstorm">>, <<"Insurgency: Sandstorm">>, <<"Tactical shooter">>,
             "#d9bd88", "581320",
             <<"Close-quarters tactical combat and cooperative operations.">>,
@@ -82,6 +86,12 @@ all() ->
         profile(<<"rimworld">>, <<"RimWorld">>, <<"Colony / strategy">>,
             "#c2b59e", "294100", <<"Guide a colony through stories of survival on a distant planet.">>,
             <<"Use Steam or add the Linux executable from your standalone licensed installation.">>),
+        #{id => <<"ecai-rift-foundry">>, title => <<"ECAI / Rift Foundry">>,
+            genre => <<"First-person shooter">>, accent => "#55e6d4",
+            description => <<"Fight through the foundry in a CPU-rendered arena.">>,
+            notes => <<"Play keeps the original install when found, otherwise it uses the guest with the system CUDA driver. Automatic ECAI launches use the bundled guest with CPU lighting. Manual launch settings take priority.">>,
+            aliases => [<<"Rift Foundry">>],
+            install_dirs => ["RiftFoundry"], native_candidates => ["rift-foundry"]},
         profile(<<"helldivers2">>, <<"HELLDIVERS 2">>, <<"Co-op shooter">>,
             "#e5dc82", "553850", <<"Cooperate through chaotic planetary missions.">>,
             <<"Launch through Steam's configured compatibility tool. Game updates, online services and anti-cheat can affect compatibility; ERM does not certify multiplayer support.">>)

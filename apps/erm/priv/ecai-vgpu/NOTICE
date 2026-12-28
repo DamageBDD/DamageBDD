@@ -1,0 +1,11 @@
+ECAI virtual compute experiment with a PTX to CPU translator
+Apache-2.0. See LICENSE.
+
+The ECAI Locate excerpt in vendor/elocate_postings.h is the version
+previously extracted for Rift Foundry from the supplied ECAI source.
+See its file header for the changes. Original upstream source file
+apps/ecai/c_src/elocate_postings.h SHA-256
+7796b36cc4baab935b452e07bb53157ae3da16b32c58291576c7f978c8409512.
+See demo/NOTICE for the guest game changes. No commercial game code,
+NVIDIA driver, QEMU binary, operating system image or kernel module
+is bundled. All product names identify the interfaces under test.

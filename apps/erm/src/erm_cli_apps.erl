@@ -2,7 +2,7 @@
 %%% User input is matched against strings; it never becomes an atom, module,
 %%% expression, or arbitrary MFA. Each entry uses its existing public UI API.
 -module(erm_cli_apps).
--export([list/0, open/1]).
+-export([list/0, commands/0, open/1]).
 
 -ifdef(TEST).
 -export([open_with/2]).
@@ -13,6 +13,15 @@
 -spec list() -> [{string(), string()}].
 list() ->
     [{Name, Description} || {Name, Description, _} <- catalog()].
+
+%% Keep one primary desktop descriptor per app. Secondary actions are
+%% fixed commands on the same allowlist, subject to the same session checks.
+-spec commands() -> [{string(), string()}].
+commands() ->
+    [{Name, Description} || {Name, Description, _} <- catalog() ++ actions()].
+
+actions() ->
+    [{"games-ecai", "Open ERM Games with ECAI selected", games_ecai}].
 
 -spec open(string() | binary()) -> ok | {error, term()}.
 open(Name) -> open_with(Name, fun erlang:apply/3).
@@ -61,7 +70,7 @@ open_with(Name0, Call) ->
 
 lookup(Name) when is_binary(Name), byte_size(Name) =< 32 -> lookup(binary_to_list(Name));
 lookup(Name) when is_list(Name), length(Name) =< 32 ->
-    case lists:keyfind(Name, 1, catalog()) of
+    case lists:keyfind(Name, 1, catalog() ++ actions()) of
         {_, _, App} -> {ok, App};
         false -> {error, unknown_app}
     end;
@@ -130,6 +139,7 @@ dispatch(robotics, Call) -> Call(erm_robotics_sup, start_ui, []);
 dispatch(locate, Call) -> Call(erm_locate, show, []);
 dispatch(dj, Call) -> Call(erm_dj, show, []);
 dispatch(games, Call) -> Call(erm_games, show, []);
+dispatch(games_ecai, Call) -> Call(erm_games, show, [ecai]);
 dispatch(gym, Call) -> Call(erm_gym, show, []);
 dispatch(shop, Call) -> Call(erm_shop, show, []);
 dispatch(appearance, Call) -> Call(erm_appearance, show, []);

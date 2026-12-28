@@ -56,8 +56,8 @@ handle_info({'DOWN', Ref, process, _, Result}, #s{action = Ref} = S) ->
 handle_info(_, S) -> {noreply, S}.
 
 terminate(_, _) ->
-    catch gtkgs:destroy(dial_window),
-    catch gtkgs:remove_stylesheet(?MODULE),
+    try gtkgs:destroy(dial_window) catch _:_ -> ok end,
+    try gtkgs:remove_stylesheet(?MODULE) catch _:_ -> ok end,
     ok.
 
 hide(S) ->
