@@ -6,7 +6,7 @@
 
 -spec items(desktop | launcher, [{atom(), unicode:chardata(), fun(() -> term())}]) -> [map()].
 items(Mode, Shortcuts) ->
-    Registered = erm_cli_apps:list(),
+    Registered = erm_cli_apps:commands(),
     Pinned = [shortcut(Key, Label, Action) || {Key, Label, Action} <- Shortcuts],
     Own = [native(Name, Description) || {Name, Description} <- Registered,
             visible(Mode, Name)],
@@ -43,7 +43,13 @@ shortcut(Key, Label, Action) ->
 
 native(Name, Description) ->
     {Label, Icon} = appearance(Name),
-    row(Name, Label, Icon, Description, {native, Name}).
+    Item = row(Name, Label, Icon, Description, {native, Name}),
+    case Name of
+        "games-ecai" ->
+            Keys = maps:get(keywords, Item),
+            Item#{search_only => true, keywords := <<Keys/binary, " games ecai">>};
+        _ -> Item
+    end.
 
 %% Metadata only. A new registry command appears even before an icon is
 %% chosen for it. The applications themselves remain owned by erm_cli_apps.
@@ -59,6 +65,7 @@ appearance("locate") -> {"ECAI Locate", "system-search"};
 appearance("lens") -> {"ERM Lens", "camera-video"};
 appearance("dj") -> {"ERM DJ", "audio-headphones"};
 appearance("games") -> {"ERM Games", "applications-games"};
+appearance("games-ecai") -> {"ERM Games - Launch with ECAI", "applications-games"};
 appearance("gym") -> {"ERM Gym", "emoji-activities"};
 appearance("shop") -> {"ERM Shop", "package-x-generic"};
 appearance("appearance") -> {"Theme & Appearance", "preferences-desktop-appearance"};

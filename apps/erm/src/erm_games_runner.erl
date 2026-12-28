@@ -3,7 +3,7 @@
 %% have an observable lifetime here. Authentication remains in each client.
 -module(erm_games_runner).
 -include_lib("kernel/include/file.hrl").
--export([normalize/1, plan/2, start/3, expand/2, backend/1, valid_id/1]).
+-export([normalize/1, plan/2, plan/3, start/3, expand/2, backend/1, valid_id/1]).
 
 -define(MAX_TEXT, 8192).
 -define(MAX_OUTPUT, 32768).
@@ -27,13 +27,20 @@ normalize(Input) when is_map(Input) ->
     catch throw:R -> {error,R}; _:_ -> {error,invalid_launch_settings} end;
 normalize(_) -> {error,invalid_launch_settings}.
 
-plan(Input, Opts) ->
+plan(Input, Opts) -> plan(Input, Opts, normal).
+plan(Input, Opts, Mode) when Mode =:= normal; Mode =:= ecai ->
     case normalize(Input) of
         {ok,M} ->
-            try {ok, build(M, Opts)}
+            try
+                Plan = build(M, Opts),
+                case Mode of
+                    normal -> {ok,Plan};
+                    ecai -> erm_games_ecai:wrap(M,Plan,Opts)
+                end
             catch throw:R -> {error,R}; _:_ -> {error,invalid_launch_settings} end;
         E -> E
-    end.
+    end;
+plan(_, _, _) -> {error,invalid_launch_mode}.
 
 build(M = #{backend := B, args := Extra, env := Env0}, O) ->
     Home = maps:get(home, O, default_home()),

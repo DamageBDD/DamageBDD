@@ -25,8 +25,12 @@ arguments_are_data_test() ->
 
 ui_lifecycle_test_() -> {timeout, 30, fun ui_lifecycle/0}.
 ui_lifecycle() ->
-    Root = filename:join("/tmp", "erm-games-ui-" ++ integer_to_list(erlang:unique_integer([positive]))),
-    ok = filelib:ensure_dir(filename:join(Root, "placeholder")),
+    Root = filename:join("/tmp", "erm-games-ui-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12)))),
+    ok = file:make_dir(Root),
+    ok = file:change_mode(Root, 8#700),
+    OldXdg = os:getenv("XDG_DATA_HOME"),
+    %% Never run the user's actual monitor during tests. Exercise literal paths.
+    Data = filename:join(Root, "graphics & tests"),
     OldGames = application:get_env(erm, games),
     OldDisplay = application:get_env(erm, display_manager),
     OldLog = application:get_env(erm, log_to_file),
@@ -38,6 +42,7 @@ ui_lifecycle() ->
     {ok, Sup} = gtknode4_sup:start_link(#{mode => fake, backend => erm_games_ui_fake,
                                        gs => #{test_mode => true}}), unlink(Sup),
     try
+        true = os:putenv("XDG_DATA_HOME", Data),
         ok = gtknode4:await_ready(2000),
         {ok,_} = erm_games:ensure_started(),
         {ok, _} = erm_games:save_game(#{id => <<"ui-flatpak">>, title => <<"UI Flatpak Game">>,
@@ -97,10 +102,14 @@ ui_lifecycle() ->
         ?assertEqual(running, maps:get(status, game(<<"ui-running">>))),
         ok = until(fun() -> maps:get(status, game(<<"ui-running">>)) =:= ready end),
         ?assertEqual(#{open => false}, erm_games_ui:status()),
-        ?assertEqual([], gtkgs:stylesheets())
+        ?assertEqual([], gtkgs:stylesheets()),
+        ok = erm_games:stop(),
+        ecai_controls(Data)
     after
-        catch erm_games_ui:close(), catch erm_games:stop(),
+        try erm_games_ui:close() catch _:_ -> ok end,
+        try erm_games:stop() catch _:_ -> ok end,
         exit(Sup, shutdown),
+        case OldXdg of false -> os:unsetenv("XDG_DATA_HOME"); _ -> os:putenv("XDG_DATA_HOME", OldXdg) end,
         restore(games, OldGames), restore(display_manager, OldDisplay), restore(log_to_file, OldLog),
         file:del_dir_r(Root)
     end.
@@ -140,3 +149,190 @@ until(F, 0) -> ?assert(F());
 until(F, N) -> case F() of true -> ok; _ -> timer:sleep(15), until(F,N-1) end.
 restore(K, undefined) -> application:unset_env(erm,K);
 restore(K, {ok,V}) -> application:set_env(erm,K,V).
+
+ecai_controls(Data) ->
+    Id = <<"native">>,
+    Option = <<"'/opt/erm/ecai' --steam-hook 999 %command%">>,
+    Config = #{mode => compute, available => true, hint => <<"Supported CUDA kernels only.">>},
+    Native = #{id => Id, title => <<"Alpha">>, launch => #{backend => native},
+               status => ready, ecai => Config},
+    Steam = Native#{id := <<"steam">>, title := <<"Bravo">>, launch := #{backend => steam},
+                   ecai := #{mode => steam, available => true, hint => <<"One-time setup.">>,
+                             steam_option => Option}},
+    Pid = spawn(erm_games_ui_fake, games, [self(), [Native, Steam]]),
+    true = register(erm_games, Pid),
+    try
+        {ok, _} = erm_games_ui:show(ecai),
+        ok = until(fun() -> maps:get(selected, erm_games_ui:status()) =:= Id end),
+        #{widgets := W, cards := [First, Second]} = erm_games_ui:status(),
+        Play = maps:get(play, W), Ecai = maps:get(ecai, W),
+        Hint = maps:get(ecai_hint, W), Setup = maps:get(steam_setup, W),
+        Entry = maps:get(steam_option, W),
+        ?assertEqual(true, gtkgs:read(Ecai, focus)),
+        ?assertEqual(<<"Launch with ECAI">>, gtkgs:read(Ecai, label)),
+        ?assertEqual(true, gtkgs:read(Ecai, enable)),
+        ?assertEqual(false, gtkgs:read(Setup, map)),
+        click(Ecai),
+        From = expect_launch(Id, ecai),
+        ?assertEqual(true, maps:get(busy, erm_games_ui:status())),
+        ?assertEqual(false, gtkgs:read(Play, enable)),
+        ?assertEqual(false, gtkgs:read(maps:get(ecai, First), enable)),
+        %% A second event already in the queue must not launch twice.
+        whereis(erm_games_ui) ! {gtkgs, games_play, click, undefined, []},
+        ?assertEqual(true, maps:get(busy, erm_games_ui:status())),
+        Running = Native#{status := running, session => #{mode => ecai}},
+        ok = gen_server:call(Pid, {set_games, [Running, Steam]}),
+        gen_server:reply(From, {ok, launching}),
+        ok = until(fun() -> not maps:get(busy, erm_games_ui:status()) end),
+        ok = until(fun() -> binary:match(gtkgs:read(maps:get(status, First), label),
+                                         <<"ECAI requested">>) =/= nomatch end),
+        ?assertEqual(false, gtkgs:read(Ecai, enable)),
+        ?assertEqual(false, gtkgs:read(Play, enable)),
+        Missing = Native#{ecai := #{available => false, mode => unavailable,
+                                    reason => ecai_runtime_missing, hint => <<"Install the runtime.">>}},
+        refresh_games(Pid, [Missing, Steam]),
+        ok = until(fun() -> gtkgs:read(Play, enable) =:= true end),
+        ?assertEqual(false, gtkgs:read(Ecai, enable)),
+        ?assertNotEqual(nomatch, binary:match(gtkgs:read(Hint, label), <<"Install the runtime.">>)),
+        click(Play),
+        PlayFrom = expect_launch(Id, normal),
+        ?assertEqual(true, maps:get(busy, erm_games_ui:status())),
+        gen_server:reply(PlayFrom, {ok, launching}),
+        ok = until(fun() -> not maps:get(busy, erm_games_ui:status()) end),
+        ?assertEqual(true, gtkgs:read(maps:get(ecai, Second), enable)),
+        click(maps:get(ecai, Second)),
+        ok = until(fun() -> maps:get(selected, erm_games_ui:status()) =:= <<"steam">> end),
+        ?assertEqual(false, maps:get(busy, erm_games_ui:status())),
+        ?assertEqual(true, gtkgs:read(Setup, map)),
+        ?assertEqual(false, gtkgs:read(Entry, editable)),
+        ?assertEqual(Option, gtkgs:read(Entry, text)),
+        ?assertNotEqual(nomatch, binary:match(gtkgs:read(maps:get(steam_help,W), label),
+                                               <<"Steam may launch normally">>)),
+        ?assertEqual(true, gtkgs:read(maps:get(copy_option,W), focus)),
+        click(maps:get(copy_option,W)),
+        ok = until(fun() -> gtkgs:read(maps:get(window,W), clipboard_text) =:= Option end),
+        receive {launch_request, _, _, _} -> error(unexpected_steam_launch) after 0 -> ok end,
+        click(Ecai),
+        CardFrom = expect_launch(<<"steam">>, ecai),
+        ?assertEqual(true, maps:get(busy, erm_games_ui:status())),
+        gen_server:reply(CardFrom, {error, ecai_launcher_missing}),
+        ok = until(fun() -> gtkgs:read(maps:get(log, W), enable) =:= true end),
+        click(maps:get(log, W)),
+        receive {log_request, <<"steam">>} -> ok after 2000 -> error(missing_log) end,
+        ok = until(fun() -> not maps:get(busy, erm_games_ui:status()) end),
+        VkOption = <<"'/opt/erm/ecai-vk/erm-ecai-launch' --steam-hook 782330 %command%">>,
+        Vulkan = Steam#{ecai := #{mode => steam, driver => ecai_vk, available => true,
+                                 steam_option => VkOption, hint => <<"Use ecai-vk.">>}},
+        refresh_games(Pid, [Missing, Vulkan]),
+        ok = until(fun() -> gtkgs:read(Entry,text) =:= VkOption end),
+        ?assertNotEqual(nomatch, binary:match(gtkgs:read(Hint,label), <<"Native Vulkan ICD">>)),
+        ?assertEqual(true, gtkgs:read(Ecai,enable)),
+        Absent = Steam#{ecai := #{mode => unavailable, available => false,
+                                 reason => ecai_icd_missing, hint => <<"Install ecai-vk.">>}},
+        refresh_games(Pid, [Missing, Absent]),
+        ok = until(fun() -> gtkgs:read(Ecai,enable) =:= false end),
+        ?assertEqual(<<>>, gtkgs:read(Entry,text)),
+        ?assertEqual(true, gtkgs:read(Play,enable)),
+        ?assertNotEqual(nomatch, binary:match(gtkgs:read(Hint,label), <<"Install ecai-vk.">>)),
+        NoHook = Steam#{ecai := maps:remove(steam_option, maps:get(ecai, Steam))},
+        refresh_games(Pid, [Missing, NoHook]),
+        ok = until(fun() -> binary:match(gtkgs:read(Hint,label), <<"Steam app ID">>) =/= nomatch end),
+        ok = until(fun() -> gtkgs:read(Ecai, enable) =:= false end),
+        ?assertEqual(false, gtkgs:read(Setup, map)),
+        ?assertEqual(true, gtkgs:read(Play, enable)),
+        ?assertNotEqual(nomatch, binary:match(gtkgs:read(Hint, label), <<"Steam app ID">>)),
+        Software = Native#{ecai := Config#{mode := software, hint := <<"Vulkan via CPU.">>}},
+        refresh_games(Pid, [Software, Steam]),
+        click(maps:get(select, First)),
+        ok = until(fun() -> binary:match(gtkgs:read(Hint, label), <<"Vulkan via CPU.">>) =/= nomatch end),
+        ?assertEqual(Id, maps:get(selected, erm_games_ui:status())),
+        ?assertEqual(nomatch, binary:match(gtkgs:read(Hint, label), <<"CUDA">>)),
+        ?assertEqual(false, gtkgs:read(Setup, map)),
+        ?assertEqual(<<>>, gtkgs:read(Entry, text)),
+        ?assertEqual(true, gtkgs:read(Ecai, enable)),
+        ?assertEqual(true, gtkgs:read(Play, enable)),
+        click(maps:get(ecai, First)),
+        SoftwareFrom = expect_launch(Id, ecai),
+        gen_server:reply(SoftwareFrom, {ok, launching}),
+        ok = until(fun() -> not maps:get(busy, erm_games_ui:status()) end),
+        %% Normal opens keep the default selection. The dedicated action
+        %% prefers an eligible game only when opening a fresh library.
+        ok = erm_games_ui:close(),
+        Blocked = Missing#{id := <<"beamng">>, title := <<"Blocked">>},
+        ok = gen_server:call(Pid, {set_games, [Blocked, Native]}),
+        {ok, _} = erm_games_ui:show(),
+        ok = until(fun() -> maps:get(selected, erm_games_ui:status()) =:= <<"beamng">> end),
+        ok = erm_games_ui:show(ecai),
+        ?assertEqual(<<"beamng">>, maps:get(selected, erm_games_ui:status())),
+        ok = erm_games_ui:close(),
+        {ok, _} = erm_games_ui:show(ecai),
+        ok = until(fun() -> maps:get(selected, erm_games_ui:status()) =:= Id end),
+        graphics_controls(Data),
+        receive {launch_request, _, _, _} -> error(duplicate_launch) after 0 -> ok end
+    after
+        try erm_games_ui:close() catch _:_ -> ok end,
+        unregister(erm_games), exit(Pid, kill)
+    end.
+
+graphics_controls(Data) ->
+    #{widgets := #{renderer := Renderer, bench_small := Small, bench_hd := HD,
+                   benchmark := Result, report := Report}, cards := [Card|_]} = erm_games_ui:status(),
+    Has = fun(Ref, Needle) -> binary:match(gtkgs:read(Ref, label), Needle) =/= nomatch end,
+    ok = until(fun() -> Has(Result, <<"Install">>) end),
+    ?assertEqual(false, gtkgs:read(Small, enable)),
+    Dir = filename:join([Data,"erm","games","ecai-vk"]),
+    File = fun(Name) -> filename:join(Dir, Name) end,
+    Helper = File("erm-graphics"),
+    ok = filelib:ensure_dir(Helper),
+    Write = fun(Name, Device, Summary, Busy, Path) ->
+        ok = file:write_file(File(Name), jsx:encode(#{renderer => Device, benchmark => Summary,
+                                                     running => Busy, report => Path}))
+    end,
+    Native = <<"Native ECAI">>, Fallback = <<"Fallback to RTX 3090">>,
+    Write("state", Native, <<"Ready">>, false, <<>>),
+    Write("running", Fallback, <<"Pass 1 of 4">>, true, <<>>),
+    ok = file:write_file(Helper,
+        <<"#!/bin/sh\nset -eu\ncd \"$(dirname \"$0\")\"\n"
+          "if [ \"$1\" = start ]; then\n"
+          "  echo \"$*\" >> calls\n"
+          "  cp running state\n"
+          "  sleep 0.25\n"
+          "fi\ncat state\n">>),
+    ok = file:change_mode(Helper, 8#700),
+    ok = until(fun() -> Has(Renderer, Native) andalso gtkgs:read(Small, enable) end),
+    ?assert(Has(Renderer, <<"DOOM Eternal">>)),
+    click(Small),
+    ok = until(fun() -> Has(Result, <<"Starting">>) end),
+    %% Ignore a queued second click while the helper is still starting.
+    whereis(erm_games_ui) ! {gtkgs, games_bench_hd, click, undefined, []},
+    ?assertEqual(false, maps:get(busy, erm_games_ui:status())),
+    ?assertEqual(false, gtkgs:read(HD, enable)),
+    ok = until(fun() -> Has(Result, <<"Pass 1">>) andalso Has(Renderer, Fallback) end),
+    ?assertEqual(false, gtkgs:read(Small, enable)),
+    Path = <<"/tmp/a result/comparison.json">>,
+    Write("state", <<"No recent presents">>, <<"Paired 256x128">>, false, Path),
+    ok = until(fun() -> Has(Result, <<"Paired">>) andalso gtkgs:read(HD, enable)
+                      andalso gtkgs:read(Report, map) end),
+    ?assertEqual(Path, gtkgs:read(Report, text)),
+    ?assertEqual(false, gtkgs:read(Report, editable)),
+    ?assertNot(Has(Renderer, Fallback)),
+    ?assertEqual(Card, hd(maps:get(cards, erm_games_ui:status()))),
+    click(HD),
+    ok = until(fun() -> Has(Result, <<"Pass 1">>) andalso Has(Renderer, Fallback) end),
+    ?assertEqual(false, gtkgs:read(Report, map)),
+    ?assertEqual({ok, <<"start 256x128\nstart 1280x720\n">>}, file:read_file(File("calls"))),
+    ok = file:write_file(File("state"), <<"bad JSON">>),
+    ok = until(fun() -> Has(Renderer, <<"Unknown">>) andalso Has(Result, <<"Invalid">>) end),
+    ?assertNot(Has(Renderer, Fallback)),
+    ?assertEqual(false, gtkgs:read(HD, enable)).
+
+refresh_games(Pid, Games) ->
+    ok = gen_server:call(Pid, {set_games, Games}),
+    whereis(erm_games_ui) ! poll.
+
+expect_launch(Id, Mode) ->
+    receive
+        {launch_request, From, Actual, Kind} ->
+            ?assertEqual({Id, Mode}, {Actual, Kind}), From
+    after 2000 -> error({missing_launch, Id, Mode})
+    end.

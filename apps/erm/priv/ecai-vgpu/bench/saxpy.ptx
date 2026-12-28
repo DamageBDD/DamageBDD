@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+.version 7.0
+.target sm_75
+.address_size 64
+
+.visible .entry saxpy(
+    .param .u64 dst,
+    .param .u64 xa,
+    .param .u64 ya,
+    .param .f32 scale,
+    .param .u32 length
+)
+{
+    .reg .pred %p<1>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<7>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %rd0, [dst];
+    ld.param.u64 %rd1, [xa];
+    ld.param.u64 %rd2, [ya];
+    ld.param.f32 %f0, [scale];
+    ld.param.u32 %r0, [length];
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 bra DONE;
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    add.u64 %rd5, %rd1, %rd3;
+    add.u64 %rd6, %rd2, %rd3;
+    ld.global.f32 %f1, [%rd5];
+    ld.global.f32 %f2, [%rd6];
+    fma.rn.f32 %f3, %f0, %f1, %f2;
+    st.global.f32 [%rd4], %f3;
+DONE:
+    ret;
+}

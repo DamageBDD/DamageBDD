@@ -74,6 +74,7 @@ Updating the optional per-user CLI alone leaves the node unchanged.
 | `erm locate reload` | Reload Locate settings without restarting the desktop |
 | `erm dj` | Open ECDJ controls |
 | `erm games` / `erm open games` | Open the native game library and launch settings |
+| `erm games-ecai` / `erm open games-ecai` | Open ERM Games with ECAI selected. Choose a game and launch it in the window. |
 | `erm gym` / `erm open gym` | Open [Gym](erm_gym.md) for solo or trainer-led sessions |
 | `erm shop` / `erm open shop` | Open [Shop](erm_shop.md) for Lightning checkout and receipts |
 | `erm player` | Open MPV controls |
@@ -85,6 +86,10 @@ Updating the optional per-user CLI alone leaves the node unchanged.
 | `erm shell --reconnect` | Wait for/reconnect to the service console |
 | `erm start`, `erm status`, `erm stop` | Control the user service |
 | `erm logs`, `erm check`, `erm credentials` | Run the existing packaged helpers |
+
+Search for `games ecai` in ERM Applications or Home to reveal **ERM Games - Launch with ECAI**.
+Desktops that expose application actions also offer **Launch with ECAI** on the ERM Games icon.
+The primary icon and `erm games` keep their usual behavior.
 
 Only one console attachment is allowed; detach an existing tmux console with
 Ctrl-D before attaching elsewhere. Ctrl-D leaves the VM running; `q().` and

@@ -63,8 +63,9 @@ build(Mode, Window, Shortcuts) ->
     case gtkgs:create_tree(Server, tree(Progress, Window, Prefs)) of
         {ok, [_]} ->
             Buttons = [button(A, View) || A <- Apps],
+            Visible = [B || {_, _, App} = B <- Buttons, initially_visible(App)],
             S = #state{monitor = monitor(process, Server), buttons = Buttons,
-                       matches = Buttons, mode = Mode, prefs = Prefs, progress = Progress},
+                       matches = Visible, mode = Mode, prefs = Prefs, progress = Progress},
             ok = present(S),
             {ok, S};
         {error, Reason} -> {stop, Reason}
@@ -154,9 +155,11 @@ search(Position, Text) ->
         {button, launcher_position, Move}
     ]}].
 
+initially_visible(App) -> not maps:get(search_only, App, false).
+
 button(#{keywords := Keywords} = App, View) ->
     {gtkgs_ref, _, _} = Ref = gtkgs:create(button, launcher_list,
-        [{show, true}, {hexpand, true} | appearance(App, View)]),
+        [{show, initially_visible(App)}, {hexpand, true} | appearance(App, View)]),
     {Ref, string:casefold(Keywords), App}.
 
 %% Only expose shortcuts already present in the role-filtered catalog.
@@ -304,6 +307,9 @@ filter(Text, #state{buttons = Buttons, matches = Old} = S) ->
     results(Matches),
     S#state{matches = Matches, query = Text}.
 
+%% Only offer secondary actions during a search. Clearing the query or
+%% returning Home always restores a single tile for the primary application.
+matches(_, <<>>, _, App) -> initially_visible(App);
 matches(Stage, <<"/", _/binary>> = Query, _, App) when Stage =:= guided; Stage =:= expert ->
     case alias_for(App) of
         undefined -> false;

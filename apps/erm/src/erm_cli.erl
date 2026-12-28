@@ -18,9 +18,9 @@ main() ->
 run(["apps"]) ->
     {0, ["ERM apps (open with: erm NAME)\n",
          [["  ", Name, "\t", Description, "\n"] ||
-             {Name, Description} <- erm_cli_apps:list()]]};
+             {Name, Description} <- erm_cli_apps:commands()]]};
 run(["open", Name]) ->
-    case lists:keymember(Name, 1, erm_cli_apps:list()) of
+    case lists:keymember(Name, 1, erm_cli_apps:commands()) of
         false -> {64, "Unknown ERM app. Run `erm apps` to list available names.\n"};
         true ->
             case request(list_to_binary("open " ++ Name)) of

@@ -1,0 +1,9 @@
+Rift Foundry guest port
+
+This demonstration uses the original Rift Foundry game, distributed under
+Apache-2.0. ECAI and ERM are Steven Joseph's projects. The original level,
+artwork, weapon, gameplay, SDL presentation, effects and replay route are
+preserved. The guest port replaces the game's spatial index with a CUDA
+Driver API lightmap and retains its direct CPU reference path. Changes
+are marked in the sources. The host supplies SDL2 at run time. No CUDA
+SDK headers, NVIDIA libraries or other commercial games are bundled here.
