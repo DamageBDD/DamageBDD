@@ -34,7 +34,15 @@ hold(Sup,Repo,Home,Default) ->
                                restart=>permanent,shutdown=>3000,type=>worker,
                                modules=>[erm_work_poller]},
                     case supervisor:start_child(Sup,Poller) of
-                        {ok,_} -> receive {drained,Owner} -> ok end;
+                        {ok,_} ->
+                            case Profile of
+                                <<"eunit">> ->
+                                    Pilot=#{id=>pilot,start=>{erm_work_pilot_worker,start_link,[Config]},
+                                            restart=>permanent,shutdown=>3000,type=>worker},
+                                    {ok,_}=supervisor:start_child(Sup,Pilot);
+                                _ -> ok
+                            end,
+                            receive {drained,Owner} -> ok end;
                         {error,_} -> ok
                     end
             end

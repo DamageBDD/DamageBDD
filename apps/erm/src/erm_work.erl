@@ -125,6 +125,10 @@ help() ->
       "    --once prints one snapshot. --profile checks the active profile. Ctrl+C detaches.\n"
       "  worker start [--profile check|compile|eunit] | worker status | worker stop\n"
       "  worker pool --workers N --schedulers N [--mode fail_fast|collect_all] [--strategy candidate_first|merge_first] [--lock-timeout-ms MS]   Set verifier policy\n"
+      "  pilot    Observer plan, saved prompts and mode confirmation pins\n"
+      "  pilot-add PROMPT --scope apps/NAME [--request-id KEY] [--after JOB]\n"
+      "  pilot-mode observer | pilot-mode assisted|automatic|autonomous --confirm PIN\n"
+      "  pilot-detail JOB | pilot-hold JOB | pilot-resume JOB | pilot-detach JOB\n"
       "  rename [ITEM] --title TEXT | abandon [ITEM] --reason TEXT | checkpoint [ITEM]\n"
       "  export [ITEM] | inbox | import PATCH [--to ITEM] | associate PATCH --to ITEM\n"
       "  dismiss DIGEST --reason TEXT | prepare [ITEM] | review [ITEM] [--preview]\n"
@@ -178,6 +182,13 @@ spec(Cmd) ->
         <<"scan">> -> {none,[],[]};
         <<"watch">> -> {none,["--once","--profile"],[]};
         <<"worker">> -> {required,["--profile","--workers","--schedulers","--mode","--strategy","--lock-timeout-ms"],[]};
+        <<"pilot">> -> {none,[],[]};
+        <<"pilot-add">> -> {required,["--request-id","--after"],["--scope"]};
+        <<"pilot-mode">> -> {required,["--confirm"],[]};
+        <<"pilot-detail">> -> {required,[],[]};
+        <<"pilot-detach">> -> {required,[],[]};
+        <<"pilot-hold">> -> {required,[],[]};
+        <<"pilot-resume">> -> {required,[],[]};
         <<"import">> -> {required,["--to"],[]};
         <<"associate">> -> {required,[],["--to"]};
         <<"dismiss">> -> {required,[],["--reason"]};
@@ -292,6 +303,8 @@ dispatch(<<"worker">>,Action,Opts) ->
             "Pool options require worker pool"),
     erm_work_worker:command(maps:get(<<"--repo">>,Opts,cwd()),Action,
                             maps:get(<<"--profile">>,Opts,undefined));
+dispatch(<<"pilot",_/binary>>=Cmd,Arg,Opts) ->
+    erm_work_pilot:command(maps:get(<<"--repo">>,Opts,cwd()),Cmd,Arg,Opts);
 dispatch(<<"scan">>,_,Opts) ->
     erm_work_auto:scan(maps:get(<<"--repo">>,Opts,cwd()));
 dispatch(<<"watch">>,_,Opts) ->
