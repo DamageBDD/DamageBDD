@@ -29,7 +29,10 @@ class InferenceStatusRecoveryContract(unittest.TestCase):
         self.assertIn('gen_server:reply(maps:get(from, Q), Reply)', self.store)
 
     def test_key_only_index_and_incremental_reads(self):
-        self.assertIn("dets:select(Tab, [{{'$1', '_'}, [], ['$1']}], 256)", self.store)
+        backend = (APP / 'src/ecai_learning_segments.erl').read_text()
+        self.assertIn('?STORAGE:fold_keys(', self.store)
+        self.assertIn('ets:foldl(fun({K, _, _, _}, A) -> Fun(K, A) end, Acc, Tab)', backend)
+        self.assertIn('?STORAGE:lookup(Tab, Key)', self.store)
         self.assertIn('ets:insert(Index, {{Bucket, Key}})', self.store)
         self.assertIn('query_result(Request, {indexed, Tab, Keys})', self.store)
         self.assertIn('fold_records(Fun, Acc, {indexed, Tab, Keys})', self.store)

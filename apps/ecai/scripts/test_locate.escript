@@ -26,6 +26,7 @@ main([]) ->
         Tests = filelib:wildcard("ecai/test/ecai_locate*tests.erl"),
         compile_files(Ebin, [], Tests ++ filelib:wildcard("ecai/src/ecai_locate*.erl") ++
             ["ecai/src/ecai_learning_store.erl", "ecai/src/ecai_code_paths.erl",
+             "ecai/src/ecai_learning_segments.erl", "ecai/src/ecai_learning_legacy.erl",
              "ecai/src/ecai_relation.erl"]),
         maybe_nif(Lib, Ebin),
         Recovery = filename:join(Work, "elocate-recovery"),

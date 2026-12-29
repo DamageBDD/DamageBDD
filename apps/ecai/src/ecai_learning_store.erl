@@ -57,7 +57,7 @@
 ]).
 
 -define(SERVER, ?MODULE).
--define(TABLE, ecai_code_learning_dets).
+-define(STORAGE, ecai_learning_segments).
 -define(DEFAULT_EVENT_LIMIT, 100).
 
 -ifdef(TEST).
@@ -65,7 +65,7 @@
 -endif.
 
 %% Only collection keys are indexed. Graph/source/relation payloads remain on disk.
-%% At most two collection readers share DETS; point reads and writes stay serialized.
+%% At most two collection readers share immutable segments; point reads and writes stay serialized.
 -record(state, {tab, state_root, file, event_seq = 0, index,
                 queries = #{}, pending = [], write_revision = 0}).
 -define(MAX_QUERIES, 32).
@@ -74,7 +74,7 @@
 start_link() -> start_link(#{}).
 start_link(Opts) -> gen_server:start_link({local, ?SERVER}, ?MODULE, Opts, []).
 %% A stop reply can arrive while the old PID still owns the registered
-%% name. Wait for termination before callers reopen the same DETS store.
+%% name. Wait for termination before callers reopen the same store.
 stop() -> gen_server:stop(?SERVER, normal, 5000).
 status() -> gen_server:call(?SERVER, status).
 
@@ -194,16 +194,16 @@ init(Opts) ->
     case ecai_code_paths:state_root(Opts) of
         {ok, Root} ->
             File = ecai_code_paths:dets_file(Root, "codebase_learning.dets"),
-            case dets:open_file(?TABLE, [{file, File}, {type, set}, {auto_save, 10000}]) of
-                {ok, ?TABLE} ->
+            case ?STORAGE:open(File, Opts) of
+                {ok, Tab} ->
                     try
-                        Index = build_index(?TABLE),
-                        Seq = load_event_seq(?TABLE),
-                        {ok, #state{tab = ?TABLE, state_root = Root, file = File,
+                        Index = build_index(Tab),
+                        Seq = load_event_seq(Tab),
+                        {ok, #state{tab = Tab, state_root = Root, file = File,
                                     event_seq = Seq, index = Index}}
                     catch
                         _:_ ->
-                            _ = dets:close(?TABLE),
+                            ok = ?STORAGE:close(Tab),
                             {stop, learning_store_index_failed}
                     end;
                 {error, Reason} ->
@@ -216,50 +216,28 @@ init(Opts) ->
 handle_call(stop, _From, State) ->
     {stop, normal, ok, State};
 handle_call(status, _From, State) ->
-    Info =
-        case dets:info(State#state.tab) of
-            undefined -> [];
-            I -> I
-        end,
-    {reply,
-        #{
+    Info = ?STORAGE:status(State#state.tab),
+    {reply, Info#{
             state_root => State#state.state_root,
-            file => State#state.file,
+            legacy_file => State#state.file,
             event_seq => State#state.event_seq,
             write_revision => State#state.write_revision,
             active_queries => active_queries(State),
             queued_queries => length(State#state.pending),
             index_entries => ets:info(State#state.index, size),
             read_timeout_ms => read_timeout(),
-            query_timeout_ms => query_timeout(),
-            table_info => Info
-        },
-        State};
+            query_timeout_ms => query_timeout()
+        }, State};
 handle_call({put_relations, Scope, Relations, Keys}, _From, State) ->
-    Reply =
-        case
-            dets:insert(State#state.tab, [
-                {{relations, Scope}, Relations},
-                {{relation_keys, Scope}, Keys}
-            ])
-        of
-            ok ->
-                index_insert(State#state.index, {relations, Scope}),
-                index_insert(State#state.index, {relation_keys, Scope}),
-                dets:sync(State#state.tab);
-            Error -> Error
-        end,
-    {reply, Reply, changed(State)};
+    persist([{put, {relations, Scope}, Relations}, {put, {relation_keys, Scope}, Keys}], State);
 handle_call({put, Key, Value}, _From, State) ->
-    Reply = persist_value(State, Key, Value),
-    {reply, Reply, changed(State)};
+    persist([{put, Key, Value}], State);
 handle_call({put_transition, Key, Type, Id, Value0}, _From, State0) ->
-    {Reply, State1} = persist_transition(Key, Type, Id, Value0, State0),
-    {reply, Reply, State1};
+    persist_transition(Key, Type, Id, Value0, State0);
 handle_call({compare_and_put_repair, Fp, Version, Expected, Repair}, _From, State0) ->
     Key = {repair, Fp, Version},
     Current =
-        case dets:lookup(State0#state.tab, Key) of
+        case ?STORAGE:lookup(State0#state.tab, Key) of
             [{Key, Value}] -> Value;
             [] -> not_found
         end,
@@ -267,39 +245,25 @@ handle_call({compare_and_put_repair, Fp, Version, Expected, Repair}, _From, Stat
         false ->
             {reply, {error, conflict}, State0};
         true ->
-            {Reply, State1} = persist_transition(
-                Key,
-                repair,
-                {Fp, Version},
+            case persist_transition(
+                Key, repair, {Fp, Version},
                 Repair#{fingerprint => Fp, finding_version => Version},
                 State0
-            ),
-            Result =
-                case Reply of
-                    ok ->
-                        [{Key, Stored}] = dets:lookup(State1#state.tab, Key),
-                        {ok, Stored};
-                    _ ->
-                        Reply
-                end,
-            {reply, Result, State1}
+            ) of
+                {reply, ok, State1} ->
+                    [{Key, Stored}] = ?STORAGE:lookup(State1#state.tab, Key),
+                    {reply, {ok, Stored}, State1};
+                Failure -> Failure
+            end
     end;
 handle_call({put_checkpoint, Name, Checkpoint0}, _From, State) ->
     Checkpoint = Checkpoint0#{persisted_at => now_iso8601()},
-    Reply = persist_value(State, {checkpoint, Name}, Checkpoint),
-    {reply, Reply, changed(State)};
+    persist([{put, {checkpoint, Name}, Checkpoint}], State);
 handle_call({delete, Key}, _From, State) ->
-    Reply =
-        case dets:delete(State#state.tab, Key) of
-            ok ->
-                index_delete(State#state.index, Key),
-                dets:sync(State#state.tab);
-            Error -> Error
-        end,
-    {reply, Reply, changed(State)};
+    persist([{delete, Key}], State);
 handle_call({get, Key}, _From, State) ->
     Reply =
-        case dets:lookup(State#state.tab, Key) of
+        case ?STORAGE:lookup(State#state.tab, Key) of
             [{Key, Value}] -> {ok, Value};
             [] -> not_found
         end,
@@ -330,17 +294,21 @@ handle_info({'DOWN', Monitor, process, _Pid, _Reason}, State) ->
         finish_query(Ref, {error, learning_store_reader_stopped}, S)
     end, State, Matches),
     {noreply, New};
-handle_info(_Info, State) -> {noreply, State}.
+handle_info(Info, State) ->
+    case ?STORAGE:lock_lost(State#state.tab, Info) of
+        true -> {stop, learning_lock_lost, State};
+        false -> {noreply, State}
+    end.
 
 terminate(_Reason, State) ->
     maps:foreach(fun(_, Q) ->
         cancel_query(Q),
         gen_server:reply(maps:get(from, Q), {error, learning_store_stopping})
     end, State#state.queries),
-    _ = dets:sync(State#state.tab),
-    _ = dets:close(State#state.tab),
-    ok.
+    ?STORAGE:close(State#state.tab).
 
+code_change(_Old, #state{tab = ecai_code_learning_dets}, _Extra) ->
+    {error, learning_store_restart_required};
 code_change(_Old, State, _Extra) -> {ok, State}.
 
 same_repair_revision(not_found, not_found) ->
@@ -354,13 +322,18 @@ same_repair_revision(Expected, Current) when is_map(Expected), is_map(Current) -
 same_repair_revision(_, _) ->
     false.
 
-persist_value(#state{tab = Tab, index = Index}, Key, Value) ->
-    case dets:insert(Tab, {Key, Value}) of
-        ok ->
-            %% Match DETS visibility even when the subsequent sync fails.
-            index_insert(Index, Key),
-            dets:sync(Tab);
-        Error -> Error
+%% Never acknowledge an uncertain write or allocate another event sequence
+%% on the same handle. The supervisor reopens the last durable commit.
+persist(Ops, State = #state{tab = Tab, index = Index}) ->
+    case ?STORAGE:commit(Tab, Ops) of
+        {ok, Next} ->
+            lists:foreach(fun
+                ({put, K, _}) -> index_insert(Index, K);
+                ({delete, K}) -> index_delete(Index, K)
+            end, Ops),
+            {reply, ok, changed(State#state{tab = Next})};
+        {error, Reason} ->
+            {stop, {learning_commit_failed, Reason}, {error, Reason}, State}
     end.
 
 persist_transition(Key, Type, Id, Value0, State0) ->
@@ -374,23 +347,14 @@ persist_transition(Key, Type, Id, Value0, State0) ->
         at => Now,
         state => event_summary(Type, Value)
     },
-    Objects = [
-        {Key, Value},
-        {{event, Type, Id, Seq}, Event},
-        {{meta, event_seq}, Seq}
+    Ops = [
+        {put, Key, Value},
+        {put, {event, Type, Id, Seq}, Event},
+        {put, {meta, event_seq}, Seq}
     ],
-    case dets:insert(State0#state.tab, Objects) of
-        ok ->
-            %% Insert already changed the in-memory table. Never reuse its
-            %% revision if sync fails: stale snapshots must still conflict.
-            [index_insert(State0#state.index, K) || {K, _} <- Objects],
-            State1 = (changed(State0))#state{event_seq = Seq},
-            case dets:sync(State0#state.tab) of
-                ok -> {ok, State1};
-                Error -> {Error, State1}
-            end;
-        Error ->
-            {Error, State0}
+    case persist(Ops, State0) of
+        {reply, ok, State1} -> {reply, ok, State1#state{event_seq = Seq}};
+        Failure -> Failure
     end.
 
 enrich_persisted(Value, Seq, Now) when is_map(Value) ->
@@ -467,9 +431,10 @@ event_summary(_Type, Value) ->
     Value.
 
 load_event_seq(Tab) ->
-    case dets:lookup(Tab, {meta, event_seq}) of
+    case ?STORAGE:lookup(Tab, {meta, event_seq}) of
         [{{meta, event_seq}, Seq}] when is_integer(Seq), Seq >= 0 -> Seq;
-        _ -> 0
+        [] -> 0;
+        _ -> error(invalid_event_sequence)
     end.
 
 collect_events(Tab, Type, Id, Limit) ->
@@ -744,17 +709,7 @@ positive_env(Key, Default) ->
 
 build_index(Tab) ->
     Index = ets:new(ecai_learning_collection_keys, [ordered_set, protected, {read_concurrency, true}]),
-    ok = dets:safe_fixtable(Tab, true),
-    try
-        %% Project keys only; never copy huge relation/source values into ETS.
-        index_page(dets:select(Tab, [{{'$1', '_'}, [], ['$1']}], 256), Index),
-        Index
-    after dets:safe_fixtable(Tab, false) end.
-index_page('$end_of_table', _Index) -> ok;
-index_page({Keys, Continuation}, Index) when is_list(Keys) ->
-    [index_insert(Index, K) || K <- Keys],
-    index_page(dets:select(Continuation), Index);
-index_page({error, Reason}, _) -> error({index_read_failed, Reason}).
+    ?STORAGE:fold_keys(fun(Key, I) -> index_insert(I, Key), I end, Index, Tab).
 
 index_insert(Index, Key) ->
     [ets:insert(Index, {{Bucket, Key}}) || Bucket <- index_buckets(Key)], ok.
@@ -776,6 +731,16 @@ query_bucket({log_incidents, _}) -> log_incidents;
 query_bucket({log_incidents, _, _}) -> log_incidents;
 query_bucket({events, T, Id, _}) -> {events, T, Id};
 query_bucket(Q) -> Q.
+
+%% Event keys within a bucket end in the integer sequence. Bound disk reads
+%% to the requested window even if the event history spans many segments.
+query_keys(Index, Bucket, {events, _, _, Limit}) ->
+    case ets:select_reverse(Index, [{{{Bucket, '$1'}}, [], ['$1']}], Limit) of
+        '$end_of_table' -> [];
+        {Keys, _} -> Keys
+    end;
+query_keys(Index, Bucket, _) ->
+    ets:select(Index, [{{{Bucket, '$1'}}, [], ['$1']}]).
 
 enqueue_query(Request, From = {Caller, _}, State) ->
     case map_size(State#state.queries) >= ?MAX_QUERIES of
@@ -803,7 +768,7 @@ dispatch_queries(State) ->
             Worker = spawn_opt(fun() ->
                 Result = try
                     Bucket = query_bucket(Request),
-                    Keys = ets:select(Index, [{{{Bucket, '$1'}}, [], ['$1']}]),
+                    Keys = query_keys(Index, Bucket, Request),
                     %% Fold each selected value as it is read. Snapshot thinning
                     %% must not retain full source/graph payloads for all keys.
                     query_result(Request, {indexed, Tab, Keys})
@@ -848,7 +813,7 @@ query_result({events, Type, Id, Limit}, Rows) -> collect_events(Rows, Type, Id, 
 query_result(snapshot_data, Rows) -> build_snapshot_data(Rows).
 fold_records(Fun, Acc, {indexed, Tab, Keys}) ->
     lists:foldl(fun(Key, A) ->
-        case dets:lookup(Tab, Key) of
+        case ?STORAGE:lookup(Tab, Key) of
             Objects when is_list(Objects) -> lists:foldl(Fun, A, Objects);
             _ -> error(collection_lookup_failed)
         end

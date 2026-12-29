@@ -14,14 +14,11 @@ a status refresh or the connection test.
 
 ## Store behavior
 
-Point reads already used `dets:lookup/2`. The expensive operation was an unrelated
-collection fold running inside the same serialized store callback.
-
-The store now builds a protected, key-only ETS collection index once at startup.
-It updates the index alongside successful DETS insert/delete operations, before
-sync, so visibility remains consistent even if sync fails. Large source, graph,
-and relation values are not mirrored in ETS. Startup still traverses the DETS
-key space; this is not an on-disk index or a zero-cost startup migration.
+The store now reads values by location in checksummed segments. It rebuilds
+a protected ETS collection index from keys at startup. The owner publishes
+index updates after committing the batch to disk. Source, graph and relation
+payloads stay out of ETS. See [the upgrade guide](LEARNING_SEGMENTS.md) for
+automatic migration, verification and backup requirements.
 
 Collection callbacks defer work to linked, monitored readers. There are at most
 two active readers and 32 admitted requests including queued work. The queue
@@ -47,7 +44,7 @@ Add these optional tuples under the `ecai` application's configuration:
 
 These are the new defaults. They do not configure inference HTTP deadlines.
 The query budget applies once the store admits a query; it cannot interrupt a
-store callback already blocked in disk I/O. Serialized DETS writes/sync and
+store callback already blocked in disk I/O. Serialized segment writes and syncs plus
 individual very large reads can still delay the store. Full repair enumeration
 remains proportional to the number/size of repair records; this patch does not
 introduce a paginated public API or promise constant-memory collection replies.
