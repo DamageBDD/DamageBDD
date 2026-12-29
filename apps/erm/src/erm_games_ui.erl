@@ -10,6 +10,7 @@
 -export([visible_games/4, parse_arguments/1, parse_environment/1]).
 -endif.
 
+-define(DOOM, <<"steam-782330">>).
 -define(PAGE_SIZE, 12).
 -define(POLL_MS, 900).
 -define(GRAPHICS_POLL_MS, 1250).
@@ -61,6 +62,7 @@ init([Mode]) ->
                pending_launch => undefined, focus_ecai => Mode =:= ecai,
                search_timer => undefined, search_token => undefined,
                graphics => undefined, graphics_timer => undefined, graphics_view => #{},
+               doom => undefined, doom_view => #{},
                editor => undefined, log_window => undefined},
         {ok, graphics_request(status, S)}
     catch Class:Reason:Stack ->
@@ -79,11 +81,20 @@ handle_call(status, _, S) ->
               visible_ids => [maps:get(id, C) || C <- maps:get(cards, S)],
               widgets => maps:get(widgets, S), cards => maps:get(cards, S),
               editor => editor_public(maps:get(editor, S)),
+              comparing => maps:get(doom, S) =/= undefined,
               busy => maps:get(action, S) =/= undefined orelse
                       maps:get(pending_launch, S) =/= undefined}, S};
 handle_call(_, _, S) -> {reply, {error, unsupported_request}, S}.
 handle_cast(_, S) -> {noreply, S}.
 
+handle_info({doom_view, Pid, View}, S = #{doom := #{pid := Pid, cancelling := false}}) ->
+    {noreply, doom_display(View, S)};
+handle_info({doom_done, Pid, View}, S = #{doom := #{pid := Pid, monitor := Mon}}) ->
+    erlang:demonitor(Mon, [flush]),
+    {noreply, doom_finished(View, S)};
+handle_info({'DOWN', Mon, process, _, _}, S = #{doom := #{monitor := Mon}}) ->
+    {noreply, doom_finished(#{<<"phase">> => <<"failed">>,
+                             <<"status">> => <<"Controller lost. No new results.">>}, S)};
 handle_info(poll, S) -> {noreply, start_refresh(S#{timer := undefined})};
 handle_info({timeout, Timer, graphics_poll}, S = #{graphics_timer := Timer}) ->
     {noreply, graphics_request(status, S)};
@@ -145,6 +156,8 @@ handle_info({gtkgs, _, click, {select, Id}, _}, S) ->
     S1 = render_library(S#{selected := Id, detail_key := undefined, focus_ecai := false}),
     _ = gtkgs:config(games_scroll, {scroll_y, 0}),
     {noreply, S1};
+handle_info({gtkgs, Ref, click, {doom_compare, ?DOOM}, _}, S) ->
+    {noreply, start_doom(Ref, S)};
 handle_info({gtkgs, _, click, {play, Id}, _}, S) -> {noreply, play(Id, S)};
 handle_info({gtkgs, _, click, {ecai, Id}, _}, S) ->
     {noreply, card_ecai(Id, S)};
@@ -156,6 +169,7 @@ handle_info({gtkgs, Name, click, _, _}, S) -> {noreply, click(Name, S)};
 handle_info(_, S) -> {noreply, S}.
 
 terminate(_, S) ->
+    _ = stop_doom(S),
     cancel_timer(maps:get(timer, S, undefined)),
     cancel_timer(maps:get(search_timer, S, undefined)),
     cancel_timer(maps:get(graphics_timer, S, undefined)),
@@ -194,6 +208,7 @@ build() ->
     Graphics = build_graphics(Root),
     Scroll = w(scrolled, games_scroll, Root, [{orient, vertical}, {spacing, 18},
         {expand, true}, {hscroll, never}, {vscroll, automatic}]),
+    Doom = build_doom(Scroll),
     Hero = w(frame, games_hero, Scroll, [{orient, vertical}, {spacing, 8},
         {class, "games_hero accent_teal"}, {hexpand, true}, {map, false}]),
     label(Hero, games_hero_kicker, "SELECTED GAME", [{class, "games_eyebrow"}]),
@@ -233,7 +248,7 @@ build() ->
     Next = button(Footer, games_next, "Next →", []),
     label(Root, games_notice, "Native games and your existing launchers, together.",
           [{wrap, true}, {class, "games_notice"}]),
-    Graphics#{window => Window, search => Search, grid => Grid, scroll => Scroll,
+    Graphics#{doom => Doom, window => Window, search => Search, grid => Grid, scroll => Scroll,
       filters => FilterRefs, new => New, scan => Scan, sort => Sort,
       play => Play, ecai => Ecai, ecai_hint => EcaiHint,
       steam_setup => SteamSetup, steam_option => SteamOption, steam_help => SteamHelp, copy_option => Copy,
@@ -241,6 +256,13 @@ build() ->
       log => Log,
       previous => Previous, next => Next, empty => Empty}.
 
+click(games_doom_copy, S = #{doom := #{option := Option}, doom_view := #{<<"phase">> := <<"setup">>}}) ->
+    case gtkgs:config(games_window, {clipboard_text, Option}) of
+        ok -> notice("Copied. Paste into DOOM Eternal’s Steam Launch Options.");
+        _ -> notice("Select the Steam option in DOOM Eternal details and press Ctrl+C.")
+    end, S;
+click(games_doom_next, S) -> advance_doom(S);
+click(games_doom_stop, S) -> stop_doom(S);
 click(games_bench_small, S) -> start_benchmark("256x128", S);
 click(games_bench_hd, S) -> start_benchmark("1280x720", S);
 click(games_new, S) -> open_editor(new, S);
@@ -274,6 +296,146 @@ click(games_editor_remove, S = #{editor := #{id := Id, custom := true}}) ->
     action(remove, fun() -> erm_games:remove(Id) end, S);
 click(_, S) -> S.
 
+%% The game comparison is an independent panel above the selection. It
+%% remains available throughout a session even if the grid is filtered.
+build_doom(Scroll) ->
+    Panel = w(frame, games_doom_panel, Scroll, [{orient, vertical}, {spacing, 6},
+        {map, false}, {class, "games_doom_panel"}, {hexpand, true}]),
+    Header = row(Panel, 10),
+    label(Header, "DOOM ETERNAL  /  VULKAN", [{class, "games_eyebrow"}, {wrap, true}]),
+    Copy = button(Header, games_doom_copy, "Copy Steam option",
+        [{class, "games_secondary"}, {map, false}]),
+    Next = button(Header, games_doom_next, "Launch ECAI",
+        [{class, "games_primary"}, {enable, false}, {map, false}]),
+    Stop = button(Header, games_doom_stop, "Cancel", [{class, "games_danger"},
+        {tooltip, "Stop measuring and cancel future launches. The game stays open."}]),
+    Live = label(Panel, games_doom_live, "", [{class, "games_doom_live"}, {wrap, true}]),
+    Status = label(Panel, games_doom_status, "", [{class, "games_description"}, {wrap, true},
+        {max_width_chars, 92}]),
+    Comparison = label(Panel, games_doom_comparison, "",
+        [{class, "games_doom_result"}, {wrap, true}, {map, false}]),
+    File = w(entry, games_doom_report, Panel,
+        [{editable, false}, {text, <<>>}, {map, false}, {width_chars, 12}, {hexpand, true},
+         {accessible_label, "Game comparison report or stop record"},
+         {tooltip, "Copy the report path with Ctrl+A and Ctrl+C"}]),
+    #{panel => Panel, copy => Copy, next => Next, stop => Stop, live => Live, status => Status,
+      comparison => Comparison, report => File}.
+
+doom_ok(#{id := ?DOOM, launch := #{backend := steam, app_id := Id} = L,
+          ecai := #{driver := ecai_vk}} = G)
+  when Id =:= "782330"; Id =:= <<"782330">> ->
+    not maps:is_key(flatpak_id, L) andalso can_ecai(G);
+doom_ok(_) -> false.
+
+compare_gate(#{id := ?DOOM, compare := Ref}, G, Launchable, S) ->
+    Allowed = Launchable andalso doom_ok(G) andalso
+              maps:get(enabled, maps:get(graphics_view, S), false),
+    Tip = case {doom_ok(G), Allowed} of
+        {false, _} -> "Set up native Steam 782330 and the ecai-vk launch option, then rescan.";
+        {true, false} -> "Wait for other launches or benchmarks to finish. Check the graphics monitor.";
+        _ -> "Compare verified game presents. Two launches, three 60-second windows each."
+    end,
+    gtkgs:config(Ref, [{enable, Allowed}, {tooltip, Tip}]);
+compare_gate(_, _, _, _) -> ok.
+
+start_doom(Ref, S = #{doom := undefined, action := undefined, pending_launch := undefined,
+                      graphics_view := #{enabled := true}}) ->
+    G = find_game(?DOOM, maps:get(games, S)),
+    Visible = lists:any(fun(C) -> maps:get(id, C) =:= ?DOOM andalso
+                                   maps:get(compare, C) =:= Ref end, maps:get(cards, S)),
+    case Visible andalso doom_ok(G) of
+        false -> S;
+        true ->
+            cancel_timer(maps:get(graphics_timer, S)),
+            cancel_refresh(maps:get(graphics, S)),
+            Job = erm_games_benchmark:start(steam_option(G)),
+            graphics_field(enabled, false),
+            S0 = S#{doom := Job#{option => steam_option(G)}, graphics := undefined, graphics_timer := undefined,
+                    graphics_view := #{enabled => false}, selected := ?DOOM, focus_ecai := false},
+            S1 = doom_display(#{<<"phase">> => <<"setup">>,
+                  <<"status">> => <<"Checking the Steam hook and Vulkan runtime...">>}, S0),
+            S2 = render_library(S1),
+            gtkgs:config(games_scroll, {scroll_y, 0}),
+            S2
+    end;
+start_doom(_, S) -> S.
+
+advance_doom(S = #{doom := #{pid := Pid, ack := Ack, cancelling := false} = J,
+                  doom_view := #{<<"prompt">> := N}}) when N > Ack ->
+    Pid ! {self(), ready, N},
+    gtkgs:config(games_doom_next, {enable, false}),
+    S#{doom := J#{ack := N}};
+advance_doom(S) -> S.
+
+stop_doom(S = #{doom := #{pid := Pid, cancelling := false} = J}) ->
+    Pid ! {self(), cancel},
+    doom_display(#{<<"phase">> => <<"stopping">>, <<"status">> => <<"Cancelling…"/utf8>>},
+                 S#{doom := J#{cancelling := true}});
+stop_doom(S) -> S.
+
+doom_finished(V, S) ->
+    S1 = doom_display(V, S#{doom := undefined}),
+    graphics_field(renderer, "Checking current presentation…"),
+    graphics_request(status, gate(S1)).
+
+doom_visibility(#{doom := Job, doom_view := View, selected := Id}) ->
+    Show = Job =/= undefined orelse (map_size(View) > 0 andalso Id =:= ?DOOM),
+    gtkgs:config(games_doom_panel, {map, Show}).
+
+previous_run(#{previous := {Msg,File}}, S = #{doom_view := V}) when map_size(V) =:= 0 ->
+    doom_display(#{<<"phase">> => <<"history">>, <<"comparison">> => Msg,
+        <<"status">> => <<"Last completed comparison on this machine">>, <<"report">> => File}, S);
+previous_run(_, S) -> S.
+
+doom_display(V, S = #{doom := Job, doom_view := Old}) ->
+    Active = is_map(Job),
+    Phase = maps:get(<<"phase">>, V),
+    FPS = maps:get(<<"fps">>, V, <<>>),
+    Renderer = maps:get(<<"renderer">>, V, <<"Unverified">>),
+    Live = case FPS of <<>> -> Renderer; _ -> join([FPS, Renderer], "  ·  ") end,
+    Good = maps:get(<<"verified">>, V, false),
+    {Caption, Class} = case Phase of
+        <<"failed">> -> {"Unverified · comparison stopped", "games_doom_fail"};
+        <<"cancelled">> -> {"Cancelled", "games_muted"};
+        <<"done">> -> {"Both renderers verified", "games_doom_live"};
+        <<"history">> -> {"Previous result", "games_muted"};
+        <<"switch">> -> {"ECAI complete · waiting for game exit", "games_renderer"};
+        _ when Good -> {Live, "games_doom_live"};
+        _ -> {Live, "games_renderer"}
+    end,
+    %% Time-critical updates change only the live caption and progress text.
+    case Active of true -> graphics_field(renderer, Caption); false -> ok end,
+    gtkgs:config(games_doom_live, [{label, to_bin(Caption)}, {classes, Class}]),
+    Status = maps:get(<<"status">>, V),
+    case Status =:= maps:get(<<"status">>, Old, undefined) of
+        true -> ok;
+        false -> text(games_doom_status, Status)
+    end,
+    Result = maps:get(<<"comparison">>, V, <<>>),
+    case Result =:= maps:get(<<"comparison">>, Old, undefined) of
+        true -> ok;
+        false -> gtkgs:config(games_doom_comparison, [{label, Result}, {map, Result =/= <<>>}])
+    end,
+    Path = maps:get(<<"report">>, V, <<>>),
+    case Path =:= maps:get(<<"report">>, Old, undefined) of
+        true -> ok;
+        false -> gtkgs:config(games_doom_report, [{text, Path}, {map, Path =/= <<>>}])
+    end,
+    S1 = S#{doom_view := V},
+    Controls = [<<"phase">>, <<"action">>, <<"prompt">>],
+    case maps:with(Controls, V) =:= maps:with(Controls, Old) of
+        true -> ok;
+        false ->
+            Label = maps:get(<<"action">>, V, <<>>),
+            N = maps:get(<<"prompt">>, V, 0),
+            Pending = Active andalso N > maps:get(ack, Job) andalso Label =/= <<>>,
+            gtkgs:config(games_doom_copy, {map, Phase =:= <<"setup">>}),
+            gtkgs:config(games_doom_next, [{map, Pending}, {enable, Pending}, {label, Label}]),
+            gtkgs:config(games_doom_stop, [{map, Active}, {enable, Phase =/= <<"stopping">>}]),
+            doom_visibility(S1)
+    end,
+    S1.
+
 %% This strip lives outside the scrolling library. Steam may return before
 %% DOOM starts, and the selected game and launch mode are not GPU evidence.
 build_graphics(Root) ->
@@ -295,7 +457,7 @@ build_graphics(Root) ->
     #{renderer => Renderer, benchmark => Result, bench_small => Small,
       bench_hd => HD, report => Report}.
 
-start_benchmark(Size, S = #{graphics_view := #{enabled := true} = View}) ->
+start_benchmark(Size, S = #{doom := undefined, graphics_view := #{enabled := true} = View}) ->
     %% A delayed status reply must never overwrite the new run.
     cancel_refresh(maps:get(graphics, S)),
     Pending = View#{enabled := false, report := <<>>,
@@ -314,7 +476,7 @@ graphics_request(Command, S) ->
 
 graphics_result(Result, S = #{graphics := #{command := Command}}) ->
     View = case Result of
-        {ok, V} -> V;
+        {ok, Fresh} -> Fresh;
         {error, Message} ->
             case Command of
                 {start, _} -> notice(join(["Benchmark start failed.", Message], " "));
@@ -323,7 +485,18 @@ graphics_result(Result, S = #{graphics := #{command := Command}}) ->
             #{renderer => <<"Unknown">>, enabled => false, benchmark => Message, report => <<>>}
     end,
     Timer = erlang:start_timer(?GRAPHICS_POLL_MS, self(), graphics_poll),
-    graphics_display(View, S#{graphics := undefined, graphics_timer := Timer}).
+    Old = maps:get(graphics_view, S),
+    FPS = erm_games_benchmark:fps(maps:get(counter, Old, null), maps:get(counter, View, null)),
+    V = case FPS of
+        <<>> -> View;
+        _ -> View#{renderer := join([FPS, maps:get(renderer, View)], " · ")}
+    end,
+    S1 = graphics_display(V, S#{graphics := undefined, graphics_timer := Timer}),
+    S2 = previous_run(V, S1),
+    case maps:get(enabled, V) =:= maps:get(enabled, Old, undefined) of
+        true -> S2;
+        false -> gate(S2)
+    end.
 
 graphics_display(View, S = #{graphics_view := Old}) ->
     %% Preserve text selection in the report entry and leave cards untouched.
@@ -332,7 +505,7 @@ graphics_display(View, S = #{graphics_view := Old}) ->
             Value -> ok;
             _ -> graphics_field(Key, Value)
         end
-    end, View),
+    end, maps:with([renderer, benchmark, report, enabled], View)),
     S#{graphics_view := View}.
 
 graphics_field(renderer, R) -> text(games_renderer, join(["DOOM Eternal renderer", R], " · "));
@@ -346,14 +519,17 @@ graphics_field(enabled, Active) ->
 %% Only these fixed arguments go to the installed helper. No game profiles,
 %% command strings or shell interpolation participate in the lookup.
 graphics_query(Command) ->
-    Args = case Command of status -> ["status"]; {start, Size} -> ["start", Size] end,
     try
         Data = case os:getenv("XDG_DATA_HOME") of
             [$/|_] = Base -> Base;
             _ -> filename:join([os:getenv("HOME"), ".local", "share"])
         end,
         absolute = filename:pathtype(Data),
-        Path = filename:join([Data,"erm","games","ecai-vk","erm-graphics"]),
+        Helper = filename:join([Data,"erm","games","ecai-vk","erm-graphics"]),
+        {Path, Args} = case Command of
+            status -> erm_games_benchmark:snapshot_command(Helper);
+            {start, Size} -> {Helper, ["start", Size]}
+        end,
         Port = open_port({spawn_executable, Path}, [binary, exit_status, use_stdio, {args, Args}]),
         try graphics_read(Port, <<>>, erlang:monotonic_time(millisecond) + 2500)
         after
@@ -381,12 +557,19 @@ graphics_read(Port, Acc, Deadline) ->
 graphics_decode(Bytes) ->
     try
         #{<<"renderer">> := R, <<"benchmark">> := B, <<"running">> := Running,
-          <<"report">> := Report} = jsx:decode(Bytes, [return_maps]),
+          <<"report">> := Report} = Raw = jsx:decode(Bytes, [return_maps]),
         Path = case Report of null -> <<>>; _ -> Report end,
         true = is_boolean(Running) andalso is_binary(R) andalso is_binary(B) andalso
                is_binary(Path) andalso byte_size(R) > 0 andalso byte_size(R) =< 1024 andalso
                byte_size(B) =< 2048 andalso byte_size(Path) =< 4096,
-        {ok, #{renderer => R, benchmark => B, enabled => not Running, report => Path}}
+        Previous = case Raw of
+            #{<<"previous">> := Msg, <<"previous_path">> := File}
+              when is_binary(Msg), is_binary(File), byte_size(Msg) =< 512,
+                   byte_size(File) =< 4096 -> {Msg,File};
+            _ -> undefined
+        end,
+        {ok, #{renderer => R, benchmark => B, enabled => not Running, report => Path,
+               counter => maps:get(<<"counter">>, Raw, null), previous => Previous}}
     catch _:_ -> {error, <<"Invalid status from erm-graphics. Check the ecai-vk version.">>}
     end.
 
@@ -544,7 +727,14 @@ card(Parent, G, Selected) ->
                                {enable, false} | card_ecai_options(G)]),
     Favorite = button(Controls, case maps:get(favorite, G, false) of true -> "★"; false -> "☆" end,
         [{data, {favorite, Id}}, {tooltip, "Toggle favorite"}, {class, "games_star"}]),
+    Compare = case Id of
+        ?DOOM -> button(Root, "Benchmark against RTX 3090",
+            [{data, {doom_compare, Id}}, {enable, false}, {hexpand, true}, {class, "games_ecai"},
+             {accessible_label, "DOOM Eternal · Benchmark against RTX 3090"}]);
+        _ -> undefined
+    end,
     #{id => Id, root => Root, select => View, play => Play, ecai => Ecai, favorite => Favorite,
+      compare => Compare,
       monogram => Monogram, genre => Genre, title => Title, status => Status}.
 
 update_card(C, G, Selected) ->
@@ -600,7 +790,9 @@ render_detail(S) ->
 gate(S) ->
     Busy = maps:get(action, S) =/= undefined,
     G = find_game(maps:get(selected, S), maps:get(games, S)),
-    Launchable = not Busy andalso maps:get(pending_launch, S) =:= undefined,
+    Launchable = not Busy andalso maps:get(pending_launch, S) =:= undefined
+                 andalso maps:get(doom, S) =:= undefined,
+    doom_visibility(S),
     _ = gtkgs:config(games_ecai, {enable, Launchable andalso can_ecai(G)}),
     _ = gtkgs:config(games_play, [{enable, Launchable andalso can_launch(G)},
         {label, play_label(G)}]),
@@ -612,6 +804,7 @@ gate(S) ->
     _ = gtkgs:config(games_rescan, {enable, not Busy andalso not Scanning}),
     [begin
         CG = find_game(maps:get(id, C), maps:get(games, S)),
+        compare_gate(C, CG, Launchable, S),
         _ = gtkgs:config(maps:get(play, C), {enable, Launchable andalso can_launch(CG)}),
         _ = gtkgs:config(maps:get(ecai, C), {enable, Launchable andalso can_ecai(CG)}),
         _ = gtkgs:config(maps:get(favorite, C), {enable, not Busy})
@@ -645,6 +838,7 @@ initial_selection(Games) ->
 find_game(Id, Games) -> case [G || G <- Games, maps:get(id, G) =:= Id] of [G | _] -> G; [] -> undefined end.
 %% A successful action reply precedes the next snapshot. Hold both routes
 %% closed across that interval, even for queued keyboard or card activations.
+play(_, S = #{doom := Job}) when Job =/= undefined -> S;
 play(_, S = #{pending_launch := Id}) when Id =/= undefined -> S;
 play(Id, S) ->
     case can_launch(find_game(Id, maps:get(games, S))) of
@@ -654,6 +848,7 @@ play(Id, S) ->
 
 %% A card sits below the Steam instructions. Bring them into view first,
 %% since the library cannot tell whether the user installed the hook in Steam.
+card_ecai(_, S = #{doom := Job}) when Job =/= undefined -> S;
 card_ecai(_, S = #{pending_launch := Id}) when Id =/= undefined -> S;
 card_ecai(_, S = #{action := A}) when A =/= undefined -> S;
 card_ecai(Id, S) ->
@@ -674,6 +869,7 @@ card_ecai_options(G) ->
     [{label, to_bin(Label)}, {accessible_label, join([Action, maps:get(title,G)], " · ")},
      {tooltip, Tip}].
 
+launch_ecai(_, S = #{doom := Job}) when Job =/= undefined -> S;
 launch_ecai(_, S = #{pending_launch := Id}) when Id =/= undefined -> S;
 launch_ecai(_, S = #{action := A}) when A =/= undefined -> S;
 launch_ecai(Id, S) ->
@@ -1141,6 +1337,10 @@ css() -> <<
 ".erm_games button.games_ecai:disabled { background: #111c29; border-color: #26394a; }\n"
 ".erm_games button.games_ecai:disabled label { color: #7d92a9; }\n"
 ".erm_games .games_ecai_hint { color: #acc7df; font-size: 12px; }\n"
+".erm_games .games_doom_panel { background: #101f2c; border: 1px solid #397975; border-radius: 13px; padding: 13px 16px; }\n"
+".erm_games .games_doom_live { font-size: 16px; font-weight: 800; color: #bdf268; }\n"
+".erm_games .games_doom_result { font-size: 15px; font-weight: 700; color: #a0f6e7; }\n"
+".erm_games .games_doom_fail { font-size: 15px; font-weight: 700; color: #ffaba0; }\n"
 ".erm_games .games_renderer { font-size: 13px; font-weight: 700; color: #dcebf7; }\n"
 ".erm_games button.games_bench { min-height: 22px; padding: 3px 10px; }\n"
 ".erm_games button.games_filter { border-radius: 18px; padding: 7px 14px; background: #111b29; }\n"
