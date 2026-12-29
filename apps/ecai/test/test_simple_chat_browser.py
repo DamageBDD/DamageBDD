@@ -98,6 +98,17 @@ class ChatBackend(Backend):
             if msg == "Missing confirmation":
                 return await route.fulfill(json=dict(ok=True, reply="Unconfirmed answer"))
             selection = dict(mode=body.get("indexes", "all"))
+            if msg == "Unsaved":
+                return await route.fulfill(json=dict(ok=True, reply="Visible reply", history_saved=False,
+                                                     selection=selection, retrieval=dict(count=0, fallback="model")))
+            if msg == "Whitespace":
+                return await route.fulfill(json=dict(ok=True, reply="   "))
+            if msg == "Learning":
+                learning = dict(count=1, status="ok")
+                meta = dict(retrieval_selection=selection, learning=learning)
+                self.messages.append(dict(role="assistant", content="Learning reply", meta=meta))
+                return await route.fulfill(json=dict(ok=True, reply="Learning reply", selection=selection,
+                                                     retrieval=dict(count=0, learning=learning, selection=selection)))
             reply = CODE_REPLY if msg == "Show code" else REPLY if n == 1 else f"Answer {n}"
             self.messages.append(dict(role="assistant", content=reply, meta=dict(retrieval_selection=selection)))
             count = 0 if selection["mode"] == "none" else 2
@@ -259,6 +270,38 @@ async def exercise_single_turn(browser):
     await context.close()
 
 
+async def exercise_learning(browser):
+    backend = ChatBackend()
+    backend.release.set()
+    context, page, errors = await mount(browser, backend, signed_in=True)
+    await page.goto(ORIGIN + "/chat")
+    await expect(page.locator("#historyButton")).to_be_visible()
+    prompt, send = page.locator("#prompt"), page.locator("#send")
+    tools, notice = page.locator(".answer-tools"), page.locator("#notice")
+    await prompt.fill("Learning")
+    await send.click()
+    await expect(tools).to_contain_text("ECAI learning · 1 match")
+    await page.locator("#newChat").click()
+    await page.locator("#historyButton").click()
+    await page.locator("#historyList").get_by_text("My saved chat").click()
+    await expect(tools).to_contain_text("ECAI learning · 1 match")
+    await prompt.fill("Unsaved")
+    await send.click()
+    await expect(page.locator(".answer-text").last).to_contain_text("Visible reply")
+    await expect(tools.last).to_contain_text("Model reply without matching sources")
+    await expect(tools.last).to_contain_text("Unsaved reply")
+    await expect(notice).to_contain_text("Copy this reply")
+    await prompt.fill("Whitespace")
+    await send.click()
+    await expect(notice).to_contain_text("No reply was confirmed")
+    await expect(page.locator("#pending")).to_be_hidden()
+    await expect(tools).to_have_count(2)
+    assert [body for body, _ in backend.turns] == [dict(message=s) for s in ("Learning", "Unsaved", "Whitespace")]
+    assert backend.count("/ecai/chat", "POST") == 0
+    assert not errors, errors
+    await context.close()
+
+
 async def exercise_direct(browser):
     backend = ChatBackend()
     backend.release.set()
@@ -319,9 +362,10 @@ async def main():
             await exercise(browser)
             await exercise_single_turn(browser)
             await exercise_direct(browser)
+            await exercise_learning(browser)
         finally:
             await browser.close()
-    print("PASS simple chat · sign-in, turns, billing, history, mobile, files, new window, no index and clipboard")
+    print("PASS simple chat · sign-in, turns, billing, history, mobile, files, new window, no index, clipboard, learning and unsaved replies")
 
 
 if __name__ == "__main__":

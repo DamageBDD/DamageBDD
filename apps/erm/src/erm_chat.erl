@@ -456,7 +456,7 @@ result(#{kind := load, context := {Id, Epoch}}, {ok, P}, S0) ->
                     C1 = C#{conversation => maps:get(<<"conversation">>, P,
                                                      maps:get(conversation, C)),
                              messages => Messages, pending => Pending, loaded => true},
-                    render_if_active(Id, put_chat(Id, C1, S))
+                    render_if_active(Id, put_chat(Id, reconcile_local(C1), S))
             end
     end;
 result(#{kind := create, context := Old}, {ok, P}, S) ->
@@ -473,18 +473,21 @@ result(#{kind := create, context := Old}, {ok, P}, S) ->
         _ -> notice(<<"ECAI returned an invalid conversation. Refresh history before trying again.">>, S)
     end;
 result(#{kind := send, context := Id}, {ok, P}, S) ->
-    case {maps:find(Id, S#state.chats), maps:get(<<"user_message">>, P, undefined),
-          maps:get(<<"assistant_message">>, P, undefined)} of
-        {{ok, C}, U, A} when is_map(U), is_map(A) ->
-            Ms = merge_messages(maps:get(messages, C, []), valid_messages([U, A])),
-            C1 = C#{conversation => maps:get(<<"conversation">>, P,
-                                             maps:get(conversation, C)),
-                    messages => Ms, pending => none, loaded => true,
-                    load_epoch => maps:get(load_epoch, C, 0) + 1},
-            refresh_sidebar(render_if_active(Id, render_sidebar(put_chat(Id, C1,
-                S#state{sidebar_epoch = S#state.sidebar_epoch + 1}))));
-        _ -> request_error(send, Id, #{uncertain => true,
+    case maps:find(Id, S#state.chats) of
+        {ok, C} ->
+            case reply_messages(P, C) of
+                {ok, C0, Added} ->
+                    Ms = merge_messages(maps:get(messages, C, []), Added),
+                    C1 = C0#{conversation => maps:get(<<"conversation">>, P,
+                                                     maps:get(conversation, C)),
+                             messages => Ms, pending => none, loaded => true,
+                             load_epoch => maps:get(load_epoch, C, 0) + 1},
+                    refresh_sidebar(render_if_active(Id, render_sidebar(put_chat(Id, C1,
+                        S#state{sidebar_epoch = S#state.sidebar_epoch + 1}))));
+                error -> request_error(send, Id, #{uncertain => true,
                     message => <<"Invalid reply. Check the saved conversation.">>}, S)
+            end;
+        error -> S
     end;
 result(#{kind := update, context := Id}, {ok, P}, S0) ->
     S = preserve_draft(Id, S0#state{sidebar_epoch = S0#state.sidebar_epoch + 1}),
@@ -501,6 +504,51 @@ result(#{kind := delete, context := Id}, {ok, _}, S) ->
 result(#{kind := Kind, context := Context}, {error, Error}, S) ->
     request_error(Kind, Context, Error, S);
 result(_, _, S) -> notice(<<"Unexpected ECAI response. Refresh to check saved history.">>, S).
+
+%% Never manufacture a sequence number for an answer the service could not
+%% save. Keep it in this window, attached to the durable question across GETs.
+reply_messages(#{<<"history_saved">> := false, <<"user_message">> := #{<<"id">> := Key} = U,
+                 <<"reply">> := Text} = P, C) when is_binary(Text) ->
+    Local = maps:get(local_replies, C, #{}),
+    Meta = case maps:get(<<"retrieval">>, P, undefined) of
+        #{<<"selection">> := Sel} = R ->
+            (maps:with([<<"learning">>, <<"fallback">>], R))#{<<"retrieval_selection">> => Sel};
+        _ -> #{}
+    end,
+    A = #{<<"role">> => <<"assistant">>, <<"content">> => Text,
+          <<"meta">> => Meta, local_only => true},
+    case {string:trim(Text), valid_messages([U])} of
+        {<<>>, _} -> error;
+        {_, [U]} -> {ok, C#{local_replies => Local#{Key => A}}, [U]};
+        _ -> error
+    end;
+reply_messages(#{<<"user_message">> := U, <<"assistant_message">> :=
+                 #{<<"content">> := Text} = A}, C) when is_map(U), is_binary(Text) ->
+    case {string:trim(Text), valid_messages([U, A])} of
+        {<<>>, _} -> error;
+        {_, [U, A]} -> {ok, C, [U, A]};
+        _ -> error
+    end;
+reply_messages(_, _) -> error.
+
+%% A timed-out append may finish after the reply was delivered. Only remove
+%% the warning when the same question and answer are visible together.
+reconcile_local(#{local_replies := Local, messages := Messages} = C) ->
+    case drop_saved(Messages, Local) of
+        Left when map_size(Left) =:= 0 -> maps:remove(local_replies, C);
+        Left -> C#{local_replies => Left}
+    end;
+reconcile_local(C) -> C.
+
+drop_saved([#{<<"role">> := <<"user">>, <<"id">> := Id, <<"seq">> := U},
+            #{<<"role">> := <<"assistant">>, <<"content">> := Text, <<"seq">> := A} | Rest], Local)
+  when A =:= U + 1 ->
+    case maps:find(Id, Local) of
+        {ok, #{<<"content">> := Text}} -> drop_saved(Rest, maps:remove(Id, Local));
+        _ -> drop_saved(Rest, Local)
+    end;
+drop_saved([_ | Rest], Local) -> drop_saved(Rest, Local);
+drop_saved([], Local) -> Local.
 
 request_error(create, Id, E, S) ->
     %% No message is sent until root receives a successful create result.
@@ -574,8 +622,8 @@ reconcile_pending(P, Messages) ->
     %% not claim that its assistant message resolves our unknown request.
     case Tail of
         [#{<<"role">> := <<"user">>, <<"content">> := Text, <<"seq">> := U},
-         #{<<"role">> := <<"assistant">>, <<"seq">> := A}] ->
-            case U =:= Base + 1 andalso A =:= Base + 2 of
+         #{<<"role">> := <<"assistant">>, <<"seq">> := A, <<"content">> := Answer}] ->
+            case U =:= Base + 1 andalso A =:= Base + 2 andalso string:trim(Answer) =/= <<>> of
                 true -> none;
                 false -> P
             end;
@@ -822,7 +870,12 @@ reconfigure(Options, S) ->
     case maps:size(S#state.jobs) > 0 of
         true -> {error, #{message => <<"Finish or resolve outstanding requests before changing the connection.">>}};
         false ->
-            case erm_chat_api:config(maps:merge(S#state.config, Options)) of
+            Config0 = case Options of
+                #{timeout_ms := Limit} when not is_map_key(reply_timeout_ms, Options) ->
+                    (S#state.config)#{reply_timeout_ms => Limit};
+                _ -> S#state.config
+            end,
+            case erm_chat_api:config(maps:merge(Config0, Options)) of
                 {error, E} -> {error, E};
                 {ok, Config} ->
                     case origin(Config) =/= origin(S#state.config)
@@ -1017,7 +1070,7 @@ build_ui(Config, Options, Instance) ->
     Modes = frame(Controls, horizontal, "chat-modes", [{spacing, 2}]),
     Indexed = button(Modes, <<"Indexed">>, {direct, false}, "chat-mode"),
     Direct = button(Modes, <<"Direct">>, {direct, true}, "chat-mode"),
-    ui(Indexed, {tooltip, "Search knowledge indexes before answering"}),
+    ui(Indexed, {tooltip, "Use permitted indexes and, by default, ECAI learning"}),
     ui(Direct, {tooltip, "Chat with the model directly, without a knowledge index"}),
     _ = label(Controls, <<"Enter to send · Shift+Enter for a new line"/utf8>>,
               "chat-hint", [{hexpand, true}, {wrap, true}]),
@@ -1156,7 +1209,14 @@ render_active(S, Scroll) ->
                 true -> _ = button(Parent, <<"Load earlier messages">>, {earlier, S#state.active}, "chat-quiet");
                 false -> ok
             end,
-            lists:foreach(fun(M) -> render_message(Parent, M, S#state.support) end, Visible),
+            Local = maps:get(local_replies, C, #{}),
+            lists:foreach(fun(M) ->
+                render_message(Parent, M, S#state.support),
+                case maps:find(maps:get(<<"id">>, M, undefined), Local) of
+                    {ok, A} -> render_message(Parent, A, S#state.support);
+                    error -> ok
+                end
+            end, Visible),
             render_pending(Parent, Pending, Messages, S#state.support)
     end,
     Waiting = is_map(Pending) andalso maps:get(state, Pending) =:= waiting,
@@ -1169,6 +1229,7 @@ render_active(S, Scroll) ->
     Text = case {Waiting, Uncertain} of
         {true, _} -> <<"ECAI is preparing a reply…"/utf8>>;
         {_, true} -> maps:get(error, Pending, <<"Reply status is unknown. Check reply before sending again.">>);
+        _ when is_map_key(local_replies, C) -> <<"Copy unsaved replies before closing this window.">>;
         _ when is_map(S#state.support) -> support_notice(S);
         _ -> <<"Conversations are saved to your ECAI account.">>
     end,
@@ -1201,9 +1262,18 @@ render_message(Parent, M, Support) ->
         _ when is_map(Support) -> <<"ECAI · Workbench guide"/utf8>>;
         #{<<"meta">> := #{<<"retrieval_selection">> := #{<<"mode">> := <<"none">>}}} ->
             <<"ECAI · Direct"/utf8>>;
+        #{<<"meta">> := #{<<"fallback">> := <<"model">>}} ->
+            <<"ECAI · Model fallback"/utf8>>;
+        #{<<"meta">> := #{<<"learning">> := #{<<"count">> := N}}} when is_integer(N), N > 0 ->
+            <<"ECAI · Learning"/utf8>>;
         _ -> <<"ECAI">>
     end,
     _ = label(Row, Author, "chat-role", []),
+    case maps:get(local_only, M, false) of
+        true -> _ = label(Row, <<"ECAI could not save this answer. Copy it before closing this window.">>,
+                          "chat-status", [{wrap, true}]);
+        false -> ok
+    end,
     case IsUser of
         true ->
             _ = label(Row, Text, "chat-user-text", [{wrap, true}, {selectable, true}, {hexpand, true}]),

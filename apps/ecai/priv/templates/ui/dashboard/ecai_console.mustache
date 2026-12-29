@@ -558,8 +558,8 @@
         </section>
 
         <section class="view" data-panel="chat" aria-labelledby="chatTitle" hidden>
-          <div class="page-intro"><div class="eyebrow">CONVERSATION</div><h1 id="chatTitle">Chat with ECAI</h1><p>Use knowledge indexes or ask the model directly. Signed-in conversations remain searchable in your private history in either mode.</p></div>
-          <div class="chat-workspace chat-workspace--integrated" id="chatWorkspace">
+          <div class="page-intro"><div class="eyebrow">CONVERSATION</div><h1 id="chatTitle">Chat with ECAI</h1><p>ECAI checks learning and accessible indexes by default. The model can answer when no sources match.</p></div>
+          <div class="chat-workspace chat-workspace--integrated" id="chatWorkspace" data-history="{{#chat_history_disabled}}off{{/chat_history_disabled}}">
             <aside class="chat-history-panel" id="chatHistoryPanel" aria-label="Conversation history">
               <div class="chat-history-actions">
                 <button type="button" class="button button-primary chat-new-button" id="newChatBtn">＋ New chat</button>
@@ -599,7 +599,7 @@
               <details id="chatIndexes" class="knowledge-indexes chat-indexes" aria-label="Conversation knowledge sources">
                 <summary><span>Direct chat or knowledge indexes</span><span id="chatIndexSummary" class="knowledge-index-summary">All indexes</span></summary>
                 <div class="knowledge-index-body">
-                  <p class="context-hint">Choose Direct to ask the model without searching indexes. Your conversation history still applies.</p>
+                  <p class="context-hint">With All indexes, ECAI can recall matching exchanges from this project. Pick specific indexes to restrict the search, or choose Direct to skip retrieval.</p>
                   <div class="knowledge-index-toolbar" role="group" aria-label="Conversation index selection">
                     <button type="button" class="button button-outline button-sm" id="chatIndexAll" aria-pressed="true">All indexes</button>
                     <button type="button" class="button button-outline button-sm" id="chatIndexNone" aria-pressed="false">Direct · no index</button>
@@ -627,7 +627,7 @@
                   </div>
                 </div>
               </form>
-              <div class="form-meta"><span id="chatStatus" role="status">Ready</span><span id="chatRetrievalStatus" class="chat-retrieval-hint" role="status" aria-live="polite">Scope: all indexes · matching: final-word prefix</span><span>Saved + privately indexed when signed in</span></div>
+              <div class="form-meta"><span id="chatStatus" role="status">Ready</span><span id="chatRetrievalStatus" class="chat-retrieval-hint" role="status" aria-live="polite">All indexes + ECAI learning</span><span>{{#chat_history_disabled}}Each question is independent.{{/chat_history_disabled}}{{^chat_history_disabled}}Saved to your private history when signed in{{/chat_history_disabled}}</span></div>
             </div>
           </div>
           <dialog id="chatSearchDialog" class="chat-dialog">
@@ -1389,7 +1389,7 @@ systemctl status ecai-bitcoin-l2</pre><p class="btc-l2-muted">Experimental compa
   <script type="module" src="/static/js/ecai-compute-settings.js?v=compute-only-v1&aws-setup=automatic-aws-v1"></script>
   <script type="module" src="/static/js/ecai-keys.js"></script>
   <script type="module" src="/static/js/ecai-index-mint-settings.js?v=index-mint-settings-v1"></script>
-  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2-direct-v1&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2&account-compute=account-compute-v3&bitcoin-l2=bitcoin-l2-v2&stellar=stellar-v1"></script>
+  <script type="module" src="/static/js/ecai-console.js?v=dashboard-agents-v1-llm-settings-v1-model-internals-v1-personality-conversations-v1-personalities-v1-video-studio-v4-mm-v1-compute-v2-keys-v1-math-samples-explorer-v2-kernel-v1-eval-v1-source-retrieval-v1-knowledge-v2-compute-only-v1&index-mint=index-mint-v1-sidebar-settings-v1&chat=wide-v2-direct-v1-learning-v1&orbital=otv001-v1&recovery=recovery-lab-public-v2&energyflex=energyflex-v1&paymentguard=payment-guard-v1&foodrescue=food-rescue-v1&flight-routing=flight-v3&insect=insect-v1&fusion=fusion-nav-v1&crop=crop-v2&account-compute=account-compute-v3&bitcoin-l2=bitcoin-l2-v2&stellar=stellar-v1"></script>
   <script type="module" src="/static/js/ecai-flight-routing.js?v=flight-v3"></script>
 </body>
 </html>

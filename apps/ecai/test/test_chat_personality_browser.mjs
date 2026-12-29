@@ -25,7 +25,11 @@ $('chatForm').addEventListener('submit',sendChat);$('newChatBtn').addEventListen
 $('chatPersonalityRefresh').addEventListener('click',()=>void task(refreshChatWorkspace));
 window.loaded=refreshChatWorkspace();
 })();`;
-const fixture=`
+// Use the shipping conversation selector. Only the unrelated search page,
+// sample catalog and public demo classifier are absent from this fixture.
+const chooser = read('priv/static/js/ecai-knowledge-search.js').split('export function initKnowledgeSearch(')[0].replaceAll('export function ', 'function ');
+const fixture=chooser+`
+const initKnowledgeSearch=()=>({}),initIndexSamples=()=>{},isPublicSupplyChainRequest=()=>false;
 window.fixture={token:'alice',calls:[],choices:[{ref:'default',name:'ECAI default',version:'built-in'},{ref:'purchase:order-math',personality_id:'mathematician',name:'The Mathematician',version:'1.0.0',package_sha256:'a'.repeat(64)},{ref:'purchase:order-builder',personality_id:'builder',name:'The Builder',version:'1.0.0',package_sha256:'b'.repeat(64)}],conversations:[],projects:[],delay:0,delayMatch:'',patchFailure:false,patchCommitThenFail:false,readFailure:false,listFailure:false};
 const TokenManager={getToken:()=>fixture.token,logout(){fixture.token=null;}};
 window.fetch=async(url,opt={})=>{const p=new URL(url,location.origin).pathname,f=fixture,b=opt.body?JSON.parse(opt.body):null,method=opt.method||'GET';f.calls.push({path:p,body:b,method,token:f.token});let data,status=200;
@@ -43,7 +47,7 @@ const delay=f.delay&&p.includes(f.delayMatch)?f.delay:0;if(delay)await new Promi
 const browser=await chromium.launch({headless:true,args:['--no-sandbox'],...(process.env.ECAI_PERSONALITIES_CHROMIUM?{executablePath:process.env.ECAI_PERSONALITIES_CHROMIUM}:{})});
 const page=await browser.newPage({viewport:{width:1360,height:1000}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
 await page.route('https://ecai-chat.test/**',route=>route.fulfill({status:200,contentType:'text/html',body:'<html></html>'}));
-async function load(){await page.goto('https://ecai-chat.test/');await page.setContent(`<html><head><style>${css}</style><style>main{max-width:1200px;margin:auto;padding:24px;min-width:0}@media(max-width:650px){main{padding:12px}}</style></head><body><main>${markup}</main><div id="consoleToast" hidden></div></body></html>`);await page.addScriptTag({content:fixture+'\n'+logic});await page.evaluate(()=>window.loaded);await page.evaluate(()=>{document.querySelector('[data-panel=chat]').hidden=false;document.querySelector('[data-panel=chat]').classList.add('is-visible');});}
+async function load(){await page.goto('https://ecai-chat.test/');await page.setContent(`<html><head><style>${css}</style><style>main{max-width:1200px;margin:auto;padding:24px;min-width:0}@media(max-width:650px){main{padding:12px}}</style></head><body><main>${markup}</main><div id="consoleToast" hidden></div></body></html>`);await page.addScriptTag({content:fixture+'\n'+logic});await page.evaluate(()=>window.loaded);assert.deepEqual(errors,[]);await page.evaluate(()=>{document.querySelector('[data-panel=chat]').hidden=false;document.querySelector('[data-panel=chat]').classList.add('is-visible');});}
 async function choose(ref){await page.selectOption('#chatPersonality',ref);}
 async function saved(ref='purchase:order-math'){await page.evaluate(ref=>{fixture.conversations=[{id:'existing',title:'Existing mathematical conversation',personality_ref:ref,updated_at:Date.now()}];},ref);await page.evaluate(()=>chatTest.openChatConversation('existing'));}
 async function send(){await page.fill('#chatPrompt','Explain this result');await page.locator('#chatSend').click();}
@@ -60,6 +64,19 @@ await test('late patch and generation cannot modify new account UI',async()=>{aw
 await test('opening thread renders its transcript even if list refresh fails',async()=>{await saved();await page.evaluate(()=>{fixture.conversations.push({id:'second',title:'Second thread',personality_ref:'default'});fixture.listFailure=true;});await page.evaluate(()=>chatTest.openChatConversation('second').catch(()=>{}));assert.match(await page.textContent('#chatMessages'),/History for Second thread/);assert.doesNotMatch(await page.textContent('#chatMessages'),/Existing mathematical/);assert.equal(await page.inputValue('#chatPersonality'),'default');});
 await test('stale pre-save workspace cannot resolve uncertain selection with old data',async()=>{await saved();await page.evaluate(()=>{fixture.delay=160;fixture.delayMatch='/ecai/projects';window.oldWorkspace=chatTest.refreshChatWorkspace();});await page.waitForFunction(()=>!chatTest.state.chatPersonalityLoading);await page.evaluate(()=>{fixture.patchCommitThenFail=true;fixture.readFailure=true;});await choose('purchase:order-builder');await page.waitForFunction(()=>!chatTest.state.chatPersonalitySaving);await page.evaluate(()=>window.oldWorkspace);assert.equal(await page.locator('#chatSend').isDisabled(),true);assert.equal(await page.evaluate(()=>chatTest.state.chatPersonalityUncertain),true);});
 await test('identity reset closes and clears private search and project dialogs',async()=>{await page.evaluate(()=>{document.getElementById('chatSearchQuery').value='private search';document.getElementById('chatSearchResults').textContent='private result';document.getElementById('chatProjectInstructions').value='private project instructions';document.getElementById('chatProjectName').value='private project';document.getElementById('chatProjectId').value='private id';document.getElementById('chatProjectDialog').showModal();chatTest.switchAccount('bob');});assert.equal(await page.locator('#chatProjectDialog').isVisible(),false);for(const id of ['chatSearchQuery','chatProjectInstructions','chatProjectName','chatProjectId'])assert.equal(await page.inputValue('#'+id),'');assert.equal(await page.textContent('#chatSearchResults'),'');});
+await test('a history-disabled node skips history operations for signed-in users',async()=>{
+  await page.evaluate(async()=>{
+    fixture.calls=[];
+    document.getElementById('chatWorkspace').dataset.history='off';
+    await chatTest.refreshChatWorkspace();
+  });
+  assert.equal(await page.locator('#chatSearchBtn').isVisible(),false);
+  assert.equal(await page.locator('#chatPersonality').isVisible(),false);
+  await send();
+  await page.waitForFunction(()=>!chatTest.state.chatBusy);
+  assert.deepEqual(await page.evaluate(()=>fixture.calls.map(c=>[c.method,c.path,c.token])),[['POST','/ecai/chat','alice']]);
+  assert.equal(await page.textContent('#chatStatus'),'Reply received');
+});
 await test('selector and notice fit desktop and mobile',async()=>{await saved();const out=process.env.ECAI_CHAT_PERSONALITY_SCREENSHOTS;await page.waitForTimeout(250);if(out){fs.mkdirSync(out,{recursive:true});await page.screenshot({path:path.join(out,'chat-personality-desktop.png'),fullPage:true});}await page.setViewportSize({width:390,height:844});await page.waitForTimeout(250);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);if(out)await page.screenshot({path:path.join(out,'chat-personality-mobile.png'),fullPage:true});});
 console.log(count+' chat personality browser tests passed.');
 }finally{await browser.close();}

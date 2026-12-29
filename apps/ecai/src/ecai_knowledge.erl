@@ -185,6 +185,9 @@ context(_, _, _, _) -> {error, invalid_query}.
 
 %% Preflight authorization without query workers. Invalid or unauthorized
 %% selections must fail BEFORE the durable conversation appends the user turn.
+%% "all" names no private IDs. Discovery and ownership checks occur in
+%% search_indexes/2 at query time, inside the chat retrieval deadline.
+authorize_indexes(_, all) -> {ok, all};
 authorize_indexes(Principal, Requested) ->
     case validate_indexes(Requested) of
         {ok, Canonical} ->

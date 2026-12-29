@@ -744,7 +744,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     if (tokenChanged) {
       chatIndexChooser.reset();
       chatCapabilities = null;
-      put("chatRetrievalStatus", "All indexes");
+      put("chatRetrievalStatus", "All indexes + ECAI learning");
       resetChat();
       if (state.view === "chat") void task(refreshChatWorkspace);
     }
@@ -776,7 +776,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const response = await fetch(safePath(path), opts);
     const raw = await response.text();
     // A response from the previous identity must not refill private/admin panels.
-    if (epoch !== state.authEpoch && !["/ecai/chat", "/yelp/status"].includes(path))
+    if (epoch !== state.authEpoch && !(method === "GET" && ["/ecai/chat", "/yelp/status"].includes(path)))
       throw new DOMException("Session changed", "AbortError");
     let data;
     try { data = raw ? JSON.parse(raw) : {}; } catch (_) { data = { raw: raw.slice(0, 4000) }; }
@@ -1117,16 +1117,18 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       searchIndexRefresh: "chatIndexRefresh"
     }
   });
+  const chatHistoryEnabled = () => $("chatWorkspace").dataset.history !== "off";
   let chatCapabilities = null;
   async function assertChatScopedBackend() {
     // Do not submit an explicit index selection to old backends that might
     // silently drop it and search all indexes instead.
     const epoch = state.authEpoch;
+    const explicit = Object.hasOwn(chatIndexChooser.body(), "indexes");
     const capability = chatIndexChooser.isEmpty() ? "direct_chat" : "index_selection";
-    if (chatCapabilities?.epoch === epoch && chatCapabilities.retrieval[capability] === true) return;
-    const data = await request("/ecai/chat", {ignoreAuth: true});
+    if (chatCapabilities?.epoch === epoch && (!explicit || chatCapabilities.retrieval?.[capability] === true)) return;
+    const data = await request("/ecai/chat", {ignoreAuth: true, signal: AbortSignal.timeout(20000)});
     if (epoch !== state.authEpoch) return;
-    if (data?.retrieval?.[capability] !== true) {
+    if (explicit && data?.retrieval?.[capability] !== true) {
       const feature = capability === "direct_chat" ? "direct chat" : "index selection";
       throw new Error(`This node does not support ${feature}. No message was sent.`);
     }
@@ -1165,6 +1167,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
   function resetChat() {
     state.chatViewEpoch++; state.chatWorkspaceSequence++;
+    chatIndexChooser.lock(false);
     state.chatBusy = false;
     state.chatThreadLoading = false;
     state.chatPersonalitySaving = false;
@@ -1197,8 +1200,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     $("chatMessages").replaceChildren();
     const welcome = element("div", "chat-welcome");
     const copy = state.authenticated
-      ? (state.chatFilterProjectId ? `Start a conversation in ${chatProjectName(state.chatFilterProjectId)}.` : "Choose Direct to ask the model without an index.")
-      : "Sign in to chat and save searchable conversation history.";
+      ? (state.chatFilterProjectId ? `Start a conversation in ${chatProjectName(state.chatFilterProjectId)}.` : "ECAI checks learning and accessible indexes by default. Choose Direct to skip retrieval.")
+      : "Sign in to chat.";
     welcome.append(element("div", "welcome-icon", "e·"), element("h2", "", "A new conversation"), element("p", "", copy));
     $("chatMessages").append(welcome);
     put("chatStatus", "Ready");
@@ -1364,9 +1367,9 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const area = $("chatMessages");
     area.querySelector(".chat-welcome")?.remove();
     const wrapper = element("div", `chat-turn ${role === "user" ? "from-user" : "from-agent"}` + (options.pending ? " is-pending" : ""));
-    const meta = element("div", "chat-turn-meta", role === "user" ? "You" : "ECAI");
+    const meta = element("div", "chat-turn-meta", role === "user" ? "You" : options.error ? "Request failed" : "ECAI");
     const bubble = element("div", `chat-bubble ${role === "user" ? "from-user" : "from-agent"}`, String(content ?? ""));
-    if (role === "agent" && !options.pending) {
+    if (role === "agent" && !options.pending && !options.error) {
       const copy = element("button", "text-button", "Copy");
       copy.type = "button";
       copy.addEventListener("click", async () => {
@@ -1383,6 +1386,12 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
         setTimeout(() => { copy.textContent = "Copy"; }, 2000);
       });
       meta.append(" · ", copy);
+      const learned = options.learning?.count;
+      if (options.fallback === "model") meta.append(" · Model reply without matching sources");
+      else if (Number.isInteger(learned) && learned > 0) {
+        meta.append(` · ECAI learning · ${learned} match${learned === 1 ? "" : "es"}`);
+      }
+      if (options.unsaved) meta.append(" · Unsaved reply");
     }
     wrapper.append(meta, bubble);
     area.append(wrapper); area.scrollTop = area.scrollHeight;
@@ -1397,7 +1406,10 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       area.append(welcome);
       return;
     }
-    for (const message of messages) addChatMessage(message?.content ?? "", message?.role === "user" ? "user" : "agent");
+    for (const message of messages) {
+      addChatMessage(message?.content ?? "", message?.role === "user" ? "user" : "agent",
+        {learning: message?.meta?.learning, fallback: message?.meta?.fallback});
+    }
   }
   function renderChatProjectOptions() {
     const move = $("chatMoveProject");
@@ -1496,7 +1508,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     }
     state.chatPersonalityLoading = true; renderChatPersonality();
     try {
-      const response = expectSuccess(await request("/ecai/conversations/personalities"));
+      const response = expectSuccess(await request("/ecai/conversations/personalities", {signal: AbortSignal.timeout(20000)}));
       if (epoch !== state.authEpoch || sequence !== state.chatPersonalitySequence) return;
       const unique = new Map();
       for (const item of Array.isArray(response.items) ? response.items : []) {
@@ -1565,11 +1577,11 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
   }
   function renderChatThreadControls() {
     const conversation = activeChatConversation();
-    const persistent = state.authenticated;
+    const persistent = state.authenticated && chatHistoryEnabled();
     const projectId = conversation?.project_id || state.chatFilterProjectId || "";
     put("chatConversationTitle", conversation?.title || "New conversation");
-    put("chatProjectLabel", persistent ? chatProjectName(projectId) : "Guest session");
-    put("chatSessionLabel", conversation ? `History · ${String(conversation.id).slice(0, 8)}` : persistent ? "Saved on send" : `Guest · ${state.chatSession.slice(0, 8)}`);
+    put("chatProjectLabel", persistent ? chatProjectName(projectId) : state.authenticated ? "Single turn" : "Guest session");
+    put("chatSessionLabel", conversation ? `History · ${String(conversation.id).slice(0, 8)}` : persistent ? "Saved on send" : "Temporary");
     const locked = state.chatBusy || state.chatPersonalitySaving || state.chatThreadLoading;
     $("chatRenameBtn").disabled = !conversation || locked;
     $("chatDeleteBtn").disabled = !conversation || locked;
@@ -1580,8 +1592,12 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     renderChatPersonality();
   }
   function setChatHistoryAuthState() {
-    const authenticated = state.authenticated;
-    $("chatHistoryAuth").hidden = authenticated;
+    const enabled = chatHistoryEnabled();
+    const authenticated = enabled && state.authenticated;
+    $("chatHistoryAuth").hidden = !enabled || authenticated;
+    for (const el of $("chatWorkspace").querySelectorAll("#chatSearchBtn, .chat-history-section, .chat-thread-actions, .chat-personality-bar")) {
+      el.hidden = !enabled;
+    }
     $("chatSearchBtn").disabled = !authenticated;
     $("chatNewProjectBtn").disabled = !authenticated;
     $("chatHistoryRefresh").disabled = !authenticated;
@@ -1591,7 +1607,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     if (state.chatPersonalitySaving) return;
     const epoch = state.authEpoch, serial = state.chatViewEpoch, sequence = ++state.chatWorkspaceSequence;
     setChatHistoryAuthState();
-    if (!state.authenticated) {
+    if (!state.authenticated || !chatHistoryEnabled()) {
       state.chatProjects = [];
       state.chatConversations = [];
       state.chatFilterProjectId = "";
@@ -1606,8 +1622,8 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const params = new URLSearchParams({limit: "100"});
     if (state.chatFilterProjectId) params.set("project_id", state.chatFilterProjectId);
     const [projectsResponse, conversationsResponse] = await Promise.all([
-      request("/ecai/projects"),
-      request(`/ecai/conversations?${params}`),
+      request("/ecai/projects", {signal: AbortSignal.timeout(20000)}),
+      request(`/ecai/conversations?${params}`, {signal: AbortSignal.timeout(20000)}),
       refreshChatPersonalities()
     ]);
     if (epoch !== state.authEpoch || serial !== state.chatViewEpoch || sequence !== state.chatWorkspaceSequence) return;
@@ -1623,7 +1639,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     renderChatThreadControls();
   }
   async function selectChatProject(projectId) {
-    if (state.chatBusy || state.chatPersonalitySaving) return;
+    if (state.chatBusy || state.chatPersonalitySaving || state.chatThreadLoading) return;
     state.chatViewEpoch++;
     state.chatFilterProjectId = String(projectId || "");
     const active = activeChatConversation();
@@ -1635,7 +1651,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const body = {personality_ref: state.chatPersonalityRef};
     const epoch = state.authEpoch, serial = state.chatViewEpoch;
     if (state.chatFilterProjectId) body.project_id = state.chatFilterProjectId;
-    const response = expectSuccess(await request("/ecai/conversations", {method: "POST", body}));
+    const response = expectSuccess(await request("/ecai/conversations", {method: "POST", body, signal: AbortSignal.timeout(20000)}));
     if (epoch !== state.authEpoch || serial !== state.chatViewEpoch) throw new DOMException("Conversation changed", "AbortError");
     const conversation = response.conversation;
     if (!conversation?.id) throw new Error("Conversation was not created");
@@ -1652,7 +1668,7 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
     const current = () => epoch === state.authEpoch && serial === state.chatViewEpoch;
     state.chatThreadLoading = true; renderChatThreadControls();
     try {
-      const response = expectSuccess(await request(`/ecai/conversations/${encodeURIComponent(String(id))}`));
+      const response = expectSuccess(await request(`/ecai/conversations/${encodeURIComponent(String(id))}`, {signal: AbortSignal.timeout(20000)}));
       if (!current()) return;
       if (!response.conversation) throw new Error("Conversation was not returned");
       state.chatConversationId = String(response.conversation.id);
@@ -1682,55 +1698,64 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       put("chatStatus", "Message exceeds 16 KiB in UTF-8. Reduce the attachments.");
       return;
     }
-    if (Object.hasOwn(indexSelection, "indexes")) {
+    if (!state.authenticated || Object.hasOwn(indexSelection, "indexes")) {
       state.chatBusy = true;
       chatIndexChooser.lock(true);
       renderChatThreadControls();
       try { await assertChatScopedBackend(); }
       catch (error) {
         if (current()) put("chatStatus", showError(error));
-        state.chatBusy = false; chatIndexChooser.lock(false); renderChatThreadControls();
+        return;
+      } finally {
+        if (current()) { state.chatBusy = false; chatIndexChooser.lock(false); renderChatThreadControls(); }
+      }
+      if (!current()) return;
+      if (selectionKey !== chatIndexChooser.key() || outgoing !== chatOutbound($("chatPrompt").value.trim())) {
+        put("chatStatus", "Draft changed during the access check. Send again when ready.");
         return;
       }
-      if (!current() || selectionKey !== chatIndexChooser.key()) {
-        state.chatBusy = false; chatIndexChooser.lock(false); renderChatThreadControls();
-        return;
-      }
-      state.chatBusy = false; chatIndexChooser.lock(false);
     }
     $("chatPrompt").value = "";
     sizeChatPrompt();
     addChatMessage(message || `[${state.chatAttachments.length} attached text file(s)]`, "user");
     state.chatBusy = true; renderChatThreadControls(); chatIndexChooser.lock(true);
-    put("chatStatus", direct ? "Asking the model directly…" : "Searching selected knowledge context…");
+    put("chatStatus", direct ? "Asking the model directly…" : indexSelection.indexes ? "Searching selected indexes…" : "Checking ECAI learning and indexes…");
     const pending = addChatMessage("Working on your reply…", "agent", {pending:true});
+    const persistent = state.authenticated && chatHistoryEnabled();
     try {
+      // Pick exactly one inference route before sending. A late response or
+      // failed history write must never cause a second billable generation.
+      const headers = {"Idempotency-Key": newKey("ecai-chat")};
       let response;
-      if (state.authenticated) {
+      if (persistent) {
         const conversationId = await ensurePersistentConversation();
         if (!current()) return;
         response = expectSuccess(await request(`/ecai/conversations/${encodeURIComponent(conversationId)}/messages`, {
-          method: "POST", body: {message:outgoing, ...indexSelection}
+          method: "POST", headers, signal: AbortSignal.timeout(315000), body: {message:outgoing, ...indexSelection}
         }));
       } else {
-        response = expectSuccess(await request("/ecai/chat", {method: "POST", body: {
+        response = expectSuccess(await request("/ecai/chat", {method: "POST", headers, signal: AbortSignal.timeout(315000), body: {
           session_id: state.chatSession, user_id: state.chatUser, message:outgoing, ...indexSelection
-        }, ignoreAuth: true}));
+        }, ignoreAuth: !state.authenticated}));
       }
       if (!current()) return;
       if (selectionKey !== chatIndexChooser.key() ||
           !chatIndexChooser.accepts(response)) {
         throw new Error(`The node did not confirm ${direct ? "direct chat" : "the selected indexes"}. Check conversation history before retrying.`);
       }
+      if (typeof response?.reply !== "string" || !response.reply.trim()) {
+        throw new Error("The node returned an empty reply. Check your account before resending.");
+      }
       pending.remove();
-      addChatMessage(response.reply ?? "Empty response", "agent");
       const retrieval = response.retrieval;
+      const unsaved = persistent && response.history_saved === false;
+      addChatMessage(response.reply, "agent", {learning: retrieval?.learning, fallback: retrieval?.fallback, unsaved});
       if (retrieval && typeof retrieval === "object") {
         const count = Math.max(0, Number(retrieval.count) || 0);
         const stateText = retrieval.partial ? " · partial backend coverage" : "";
         const selected = retrieval.selection?.mode === "selected"
           ? `${(retrieval.selection.indexes || []).length} selected` : "all indexes";
-        const summary = direct ? "Direct · no index retrieval" : `${count} knowledge source${count === 1 ? "" : "s"} · ${selected}${stateText}`;
+        const summary = direct ? "Direct · no index retrieval" : `${count} index match${count === 1 ? "" : "es"} · ${selected}${stateText}`;
         $("chatRetrievalStatus").textContent = summary;
         $("chatRetrievalStatus").dataset.partial = String(Boolean(retrieval.partial));
         chatIndexChooser.observe(retrieval.backends);
@@ -1745,22 +1770,33 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
         renderChatHistory();
         renderChatThreadControls();
       }
-      put("chatStatus", state.authenticated ? "Reply received · history indexed" : "Reply received");
+      put("chatStatus", unsaved ? "Copy this reply before leaving. It could not be saved to history." :
+        persistent ? "Reply received · saved to history" : "Reply received");
     } catch (error) {
-      if (!current() || error.name === "AbortError") return;
-      pending.remove();
-      addChatMessage(`Unable to obtain a reply: ${showError(error)}`, "agent");
-      put("chatStatus", state.authenticated ? "Request failed · check conversation history before retrying" : "Request failed");
-      if (state.authenticated) {
-        try { await refreshChatWorkspace(); } catch (_) { /* preserve original error state */ }
+      if (!current()) {
+        if (error.status === 401 && !state.authenticated) put("chatStatus", "Your session expired. Sign in again and check your account before resending.");
+        return;
       }
+      pending.remove();
+      const detail = error.body?.billing ? "Generation failed. The node reported a charge. Check your compute receipts." :
+        error.body?.error === "insufficient_damage" ? "Your DAMAGE balance is too low for this request." :
+        error.status === 401 ? "Sign in to chat with this node." :
+        error.status === 402 ? "Payment was not confirmed. Check your account." :
+        error.status === 409 ? "A request may still be processing. Check your account before resending." :
+        error.body?.error === "node_compute_unavailable" ? "No chat model is available on this node. Check your compute settings." :
+        error.body?.error === "account_provider_failed" ? "Your provider could not generate a reply. Check your compute settings." :
+        error.name === "TimeoutError" ? "The request timed out. The node may still finish and charge for it." :
+        showError(error);
+      addChatMessage(detail, "agent", {error: true});
+      put("chatStatus", persistent ? "Request failed · check history and your account before resending" : "Request failed · check your account before resending");
+      if (persistent) void refreshChatWorkspace().catch(() => {});
     } finally {
       pending.remove();
-      chatIndexChooser.lock(false);
-      if (current()) { state.chatBusy = false; renderChatThreadControls(); $("chatPrompt").focus(); }
+      if (current()) { state.chatBusy = false; chatIndexChooser.lock(false); renderChatThreadControls(); $("chatPrompt").focus(); }
     }
   }
   function openChatSearch() {
+    if (!chatHistoryEnabled()) return;
     if (!state.authenticated) { openLogin("Sign in to search your conversation history."); return; }
     renderChatProjectOptions();
     $("chatSearchProject").value = state.chatFilterProjectId || "";
@@ -3857,7 +3893,10 @@ import {initOrbitalVerification} from "/static/js/ecai-orbital.js?v=otv001-v1";
       if (f) void transcribeAudio(f);
     });
     $("chatPrompt").addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); $("chatForm").requestSubmit(); }
+      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        if (!event.repeat) $("chatForm").requestSubmit();
+      }
     });
     $("newChatBtn").addEventListener("click", resetChat);
     $("chatSearchBtn").addEventListener("click", openChatSearch);

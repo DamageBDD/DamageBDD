@@ -439,6 +439,65 @@ stopping_create_restores_unsent_draft_test_() -> {timeout, 15, fun() -> with_ui(
     ?assertEqual(none, unexpected_call(send))
 end) end}.
 
+default_chat_shows_learning_and_model_fallback_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    Id = <<"a">>,
+    open_loaded(Id, []),
+    {ok, _} = erm_chat:send(<<"question">>),
+    Send = api_call(send),
+    {ok, P} = reply(Id, <<"question">>, <<"grounded answer">>),
+    U = maps:get(<<"user_message">>, P),
+    A = (maps:get(<<"assistant_message">>, P))#{<<"meta">> =>
+        #{<<"learning">> => #{<<"count">> => 1}}},
+    answer(Send, {ok, P#{<<"assistant_message">> := A}}),
+    await_idle(),
+    ?assert(lists:member(<<"ECAI · Learning"/utf8>>, text_values())),
+    ?assert(lists:member(<<"grounded answer">>, markup_values())),
+    B = (message(Id, 4, <<"assistant">>, <<"plain answer">>))#{<<"meta">> =>
+        #{<<"fallback">> => <<"model">>, <<"learning">> => #{<<"count">> => 0}}},
+    open_loaded(Id, [U, A, message(Id, 3, <<"user">>, <<"hello">>), B]),
+    ?assert(lists:member(<<"ECAI · Model fallback"/utf8>>, text_values())),
+    ?assert(lists:member(<<"plain answer">>, markup_values())),
+    ?assertEqual(none, unexpected_call(send_direct))
+end) end}.
+
+unsaved_reply_is_visible_and_copyable_across_refresh_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    Id = <<"a">>,
+    open_loaded(Id, []),
+    {ok, _} = erm_chat:send(<<"question">>),
+    Send = api_call(send),
+    {ok, P} = reply(Id, <<"question">>, <<"retained locally">>),
+    U = maps:get(<<"user_message">>, P),
+    Local = (maps:remove(<<"assistant_message">>, P))#{<<"history_saved">> => false,
+        <<"retrieval">> => #{<<"selection">> => #{<<"mode">> => <<"all">>},
+                             <<"fallback">> => <<"model">>}},
+    answer(Send, {ok, Local}),
+    await_idle(),
+    ?assertMatch(#{message_count := 1, pending := 0}, erm_chat:status()),
+    ?assert(lists:member(<<"retained locally">>, markup_values())),
+    ?assert(lists:member(<<"ECAI · Model fallback"/utf8>>, text_values())),
+    open_loaded(Id, [U]),
+    ?assert(lists:member(<<"ECAI could not save this answer. Copy it before closing this window.">>, text_values())),
+    click_label(<<"Copy Markdown">>),
+    await(fun() -> prop(erm_chat_window, clipboard_text) =:= <<"retained locally">> end),
+    %% A delayed append can finish after a timeout. Show the answer once.
+    open_loaded(Id, [U, maps:get(<<"assistant_message">>, P)]),
+    ?assertEqual(1, length([ok || <<"retained locally">> <- markup_values()])),
+    ?assertNot(lists:member(<<"ECAI could not save this answer. Copy it before closing this window.">>, text_values())),
+    ?assertEqual(none, unexpected_call(send)),
+    ?assertEqual(none, unexpected_call(send_direct))
+end) end}.
+
+blank_reply_cannot_resolve_pending_request_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
+    Id = <<"a">>,
+    open_loaded(Id, []),
+    {ok, _} = erm_chat:send(<<"question">>),
+    answer(api_call(send), reply(Id, <<"question">>, <<" \n\t ">>)),
+    answer(api_call(get), history(Id, messages(Id, <<"question">>, <<"  ">>))),
+    await_idle(),
+    ?assertMatch(#{pending := 1}, erm_chat:status()),
+    ?assertEqual(none, unexpected_call(send))
+end) end}.
+
 malformed_reply_requires_history_before_resend_test_() -> {timeout, 15, fun() -> with_ui(fun() ->
     open_loaded(<<"a">>, []),
     {ok, _} = erm_chat:send(<<"question">>),

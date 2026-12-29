@@ -14,6 +14,8 @@ for fixture in "$ROOT/apps/ecai/test/personalities/chat/"*.erl.fixture; do
     cp -- "$fixture" "$OUT/src/$(basename -- "${fixture%.fixture}")"
 done
 erlc -Werror -o "$OUT" "$ROOT/apps/ecai/src/ecai_chat.erl" \
+    "$ROOT/apps/ecai/src/ecai_chat_learning.erl" \
+    "$ROOT/apps/ecai/src/ecai_tokenizer.erl" \
     "$ROOT/apps/ecai/src/ecai_otp_compat.erl" \
     "$OUT/src/"*.erl
 erl +S 2:2 +A 1 -noshell -pa "$JSX_EBIN" "$OUT" -eval '

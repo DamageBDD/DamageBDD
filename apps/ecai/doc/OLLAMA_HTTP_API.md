@@ -66,6 +66,10 @@ For each managed model the registry also exposes:
 - `ecai/<model>-code-v1` — code index context when `ollama_api_code_index_dir` is configured; otherwise the code-learning architecture card.
 - `ecai/<model>-strict-v1` — requires public index evidence and returns HTTP 422 when none is available.
 - `ecai/chat:latest` — alias to the preferred model with the RAG profile.
+  RAG can include the [learned architecture summary](SIMPLE_CHAT.md#what-the-model-receives)
+  when authorised. The native endpoint never looks up private conversation history.
+  A missing index still allows a model reply. Empty RAG chat replies without
+  tool calls return HTTP 502 and include any available payment receipt.
 - `ecai/code:latest` — alias to the preferred model with the code profile.
 
 The backend model name is never accepted directly from an ECAI tag suffix. The public tag is resolved server-side to a provider/model pair from the managed pool and is restored in the Ollama response.

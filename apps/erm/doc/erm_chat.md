@@ -63,6 +63,7 @@ erm_chat:start(#{
     base_url => <<"http://127.0.0.1:9003">>,
     token => Token,
     timeout_ms => 120000,
+    reply_timeout_ms => 330000,
     connect_timeout_ms => 5000,
     max_response_bytes => 8388608
 }).
@@ -132,9 +133,14 @@ a saved conversation performs a read. It never sends the original prompt again.
 Closing the primary window hides it for the launcher. Closing an additional
 window releases its local state. **Disconnect** affects only that window.
 
-Choose **Direct** to chat with the account's configured model when no knowledge
-index is loaded. Set `indexes => none` in the ERM `chat` settings to start in
-Direct mode. Indexed uses your configured list of IDs or all authorised indexes.
+**Indexed** is the default. It searches authorised indexes and uses ECAI
+learning when available. The **Learning** label indicates that learning
+supplied context. **Model fallback** means the server used the configured
+model without retrieved evidence. Configuring a list of index IDs limits
+retrieval to that selection.
+
+Choose **Direct** to skip retrieval. Set `indexes => none` in the ERM
+`chat` settings to start in Direct mode.
 The choice is captured on Send, even while creating a new conversation.
 Direct includes recent turns from the current conversation and the selected
 personality and project instructions. It skips knowledge lookup and searches of
@@ -162,6 +168,15 @@ no command execution action.
 The verified ECAI conversation API returns a complete JSON reply. It exposes
 neither a token stream nor a generation-cancellation endpoint. While waiting,
 the UI shows a thinking state and keeps navigation responsive.
+
+The default message deadline is 330 seconds, allowing for account payment,
+generation and storage. Other requests default to 120 seconds. An explicit
+`timeout_ms` applies to both unless you also set `reply_timeout_ms`.
+
+If ECAI generated a reply but could not save it, ERM keeps the answer in
+that window and marks it as unsaved. Copy it before closing the window or
+changing accounts. Later turns may lack that context. ERM never resubmits
+the message automatically.
 
 ECAI saves the user message **before** calling its generation backend. A timeout,
 lost connection, or server error can therefore mean that the message is already

@@ -131,7 +131,8 @@ to_json(Req, State = #{action := chat}) ->
             service => <<"ecai_chat">>,
             endpoint => <<"/ecai/chat">>,
             retrieval => #{index_selection => true, direct_chat => true, matching => bool_prefix,
-                           scope => authenticated_account},
+                           scope => authenticated_account,
+                           learning => application:get_env(ecai, chat_learning_enabled, true) =:= true},
             inference => #{authentication_required => true, default_compute => node,
                            metering => damage}
         }),
@@ -158,7 +159,10 @@ handle_chat_json(Raw, Req, State) ->
             SessionID = to_bin(maps:get(<<"session_id">>, Json, <<"emacs">>)),
             %% User IDs in request JSON never select an account or payer.
             UserID = authenticated_owner(State),
-            Message = to_bin(maps:get(<<"message">>, Json, <<>>)),
+            Message = case maps:get(<<"message">>, Json, undefined) of
+                B when is_binary(B) -> case string:trim(B) of <<>> -> <<>>; _ -> B end;
+                _ -> <<>>
+            end,
 
             case {UserID, Message} of
                 {undefined, _} ->
@@ -292,7 +296,8 @@ reply_json(Status, Map, Req0, State) ->
     Req1 =
         cowboy_req:reply(
             Status,
-            #{<<"content-type">> => <<"application/json">>},
+            #{<<"content-type">> => <<"application/json">>,
+              <<"cache-control">> => <<"no-store, private">>},
             jsx:encode(Map),
             Req0
         ),

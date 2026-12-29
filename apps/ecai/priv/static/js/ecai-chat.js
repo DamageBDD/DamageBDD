@@ -129,6 +129,7 @@ function report(error) {
   if (error.status === 413) return notice("The message is too large. Use less than 16 KiB of text.");
   if (error.status === 409) return notice("A request may still be processing. Check your account before sending again.");
   if (error.result?.billing) return notice("Generation failed. The node reported a charge. Check your compute receipts.");
+  if (reason === "node_compute_unavailable") return notice("No chat model is available on this node. Check your provider settings in the dashboard.");
   if (reason === "account_provider_failed") return notice("Your model provider failed. Check your connection in the dashboard.");
   notice("No reply was confirmed. Check your account" + (persistent ? " and history" : "") + " before resending.");
 }
@@ -315,10 +316,18 @@ function addMessage(role, content, retrieval) {
     tools.append(copyButton("Copy", content));
     if (retrieval?.selection?.mode === "none") {
       tools.append("No index");
-    } else if (Number.isInteger(retrieval?.count) && retrieval.count > 0) {
-      tools.append(`${retrieval.count} knowledge source${retrieval.count === 1 ? "" : "s"}`);
+    } else if (retrieval?.fallback === "model") {
+      tools.append(node("span", "Model reply without matching sources"));
+    } else {
+      if (Number.isInteger(retrieval?.count) && retrieval.count > 0) {
+        tools.append(node("span", `${retrieval.count} knowledge source${retrieval.count === 1 ? "" : "s"}`));
+      }
+      const learned = retrieval?.learning?.count;
+      if (Number.isInteger(learned) && learned > 0) {
+        tools.append(node("span", `ECAI learning · ${learned} match${learned === 1 ? "" : "es"}`));
+      }
     }
-    if (retrieval?.partial) tools.append("Partial retrieval");
+    if (retrieval?.partial) tools.append(node("span", "Partial retrieval"));
     turn.append(head, text, tools);
   }
   $("messages").append(turn);
@@ -382,6 +391,10 @@ async function send(event) {
     }
     if (typeof response.reply !== "string" || !response.reply.trim()) throw new Error("Empty reply");
     const turn = addMessage("assistant", response.reply, direct ? {selection: response.selection} : response.retrieval);
+    if (persistent && response.history_saved === false) {
+      turn.querySelector(".answer-tools").append(node("span", "Unsaved reply"));
+      notice("Copy this reply before leaving. It could not be saved to history.");
+    }
     turn.scrollIntoView({block: "nearest"});
   } catch (error) {
     // The server can save the prompt and meter an attempt before returning an
@@ -409,7 +422,9 @@ async function openThread(id) {
     if (response.conversation?.id !== id || !Array.isArray(response.messages)) throw new Error("Invalid history");
     reset();
     conversationId = id;
-    for (const {role, content, meta} of response.messages) addMessage(role, content, {selection: meta?.retrieval_selection});
+    for (const {role, content, meta} of response.messages) {
+      addMessage(role, content, {selection: meta?.retrieval_selection, learning: meta?.learning, fallback: meta?.fallback});
+    }
     showThread(response.messages.length > 0);
     $("thread").scrollTop = $("thread").scrollHeight;
   } catch (error) {

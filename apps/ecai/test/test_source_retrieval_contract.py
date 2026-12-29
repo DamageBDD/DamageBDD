@@ -95,10 +95,11 @@ class SourceRetrievalContract(unittest.TestCase):
             self.assertIn('{'+flag+',false}',read('priv/config/source_retrieval.example.config'))
     def test_browser_reads_source_without_html_injection_or_identity_leak(self):
         s=read('priv/static/js/ecai-console.js')
-        block=s.split('let knowledgeRefreshTimer',1)[1].split('function chatProject(',1)[0]
+        self.assertIn('initKnowledgeSearch({ request, showError, authEpoch: () => state.authEpoch })',s)
+        block=read('priv/static/js/ecai-knowledge-search.js').split('export function initKnowledgeSearch(',1)[1]
         for x in ['/ecai/knowledge/search','/ecai/knowledge/source','source_ref: result.source_ref',
-                  'state.authEpoch !== searchAuthEpoch','ecai:identity-changed','replaceChildren()',
-                  'searchLiveRefresh','panel.hidden','64000']:
+                  'epoch !== authEpoch()', 'key !== currentKey()', 'ecai:identity-changed', 'results.replaceChildren(',
+                  'searchLiveRefresh','panel?.hidden','64000']:
             self.assertIn(x,block)
         self.assertNotIn('ignoreAuth: true',block)
         self.assertNotIn('.innerHTML',block)

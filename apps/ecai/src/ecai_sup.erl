@@ -324,7 +324,9 @@ default_ecai_chat_pool() ->
         ecai_chat,
         [
             {size, 1},
-            {max_overflow, 0}
+            %% Concurrent account requests need not wait for one slow model.
+            %% Provider admission and billing still run in ecai_compute.
+            {max_overflow, 3}
         ],
         [
             {ollama_host, Host},

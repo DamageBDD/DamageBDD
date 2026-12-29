@@ -235,6 +235,7 @@ render_dashboard_page("ecai_console.mustache", Ctx) ->
         ?DASH_TPL("ecai_console.mustache"),
         Ctx#{
             browser_auth_modal => AuthHtml,
+            chat_history_disabled => application:get_env(ecai, conversation_history_enabled, true) =/= true,
             agents_panel => Agents,
             bdd_routing => Routing,
             market_maker_panel => MarketMaker,

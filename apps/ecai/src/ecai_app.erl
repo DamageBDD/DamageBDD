@@ -200,6 +200,9 @@ start_phase(start_trails_http, _StartType, []) ->
             http_ecai,
             [{ip, WsIp}, {port, WsPort}],
             #{
+                %% Non-streaming chat can wait for payment and generation.
+                %% Leave time for the store and for sending the final body.
+                idle_timeout => ecai_chat:compute_timeout() + 60000,
                 env => #{dispatch => get_trails()},
                 metrics_callback => fun prometheus_cowboy2_instrumenter:observe/1,
                 stream_handlers =>

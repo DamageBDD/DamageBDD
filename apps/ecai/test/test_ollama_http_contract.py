@@ -35,7 +35,8 @@ def test_managed_pool_has_interactive_role_and_native_entrypoints():
 
 def test_client_preserves_native_ollama_payload_and_forces_accounted_completion():
     src = read("ecai_ollama_client.erl")
-    assert 'Path = case Kind of' in src
+    src = src.split("ollama_native_request_ready(Kind, Request0, Opts) ->", 1)[1].split("openai_native_request(chat,", 1)[0]
+    assert re.search(r"Path\s*=\s*case Kind of", src)
     assert 'chat -> "/api/chat"' in src
     assert 'generate -> "/api/generate"' in src
     assert 'json_put(<<"stream">>, false' in src

@@ -50,6 +50,10 @@
             %% uses the canonical ECAI term pipeline in a separate private store.
             {conversation_history_enabled, true},
             {conversation_history_context_messages, 12},
+            %% Default chat recalls private exchanges and relevant learned context.
+            {chat_learning_enabled, true},
+            {chat_learning_timeout_ms, 250},
+            {chat_retrieval_timeout_ms, 3000},
             %% Account inference defaults to node compute, paid before dispatch.
             %% Cloud reservations and NFT minting retain their own opt-in budgets.
             {compute_settings_enabled, true},

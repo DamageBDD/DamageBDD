@@ -36,6 +36,7 @@ def main():
     chooser = console[console.index('  const chatIndexChooser ='):console.index('  initIndexSamples({')]
     turns = console[console.index('  function addChatMessage('):console.index('  function renderChatMessages(')]
     send = console[console.index('  async function sendChat('):console.index('  function openChatSearch(')]
+    keys = console[console.index('  function randomHex('):console.index('  function pretty(')]
     init = '''
       const state = {authEpoch:1, chatViewEpoch:1, authenticated:true, chatAttachments:[], view:"chat"};
       const $ = id => document.getElementById(id), put = (id, text) => $(id).textContent = text;
@@ -49,7 +50,7 @@ def main():
         el.textContent = text;
         return el;
       }
-      window.__posts = [];
+      window.__posts = []; window.__keys = [];
       window.__health = {retrieval:{index_selection:true}, inference:{authentication_required:true}};
       window.__indexes = [
           {id:'shared',label:'Shared live index',kind:'shared',scope:'public',state:'ready'},
@@ -61,6 +62,11 @@ def main():
         if (options.method !== "POST") return structuredClone(__health);
         const body = options.body;
         __posts.push({path,body});
+        __keys.push(options.headers?.["Idempotency-Key"]);
+        if (!options.signal) throw new Error("Unbounded request");
+        if (window.__timeout) throw new DOMException("Timed out", "TimeoutError");
+        if (window.__billing) throw Object.assign(new Error(), {body:{billing:{receipt_id:"paid"}}});
+        if (window.__response) return window.__response;
         const selection = body.indexes === "none"
           ? {mode:window.__wrongMode ? "all" : "none",indexes:[]}
           : {mode:"selected",indexes:body.indexes};
@@ -82,7 +88,7 @@ def main():
             page = browser.new_page(viewport={'width':1400,'height':880})
             page.set_content(html)
             page.add_style_tag(content=css + theme)
-            page.add_script_tag(content=model + init + chooser + turns + send)
+            page.add_script_tag(content=model + keys + init + chooser + turns + send)
             page.wait_for_function('Boolean(window.__scope)')
             assert not page.locator('#chatIndexes').evaluate('(e) => e.open'), 'accordion must start closed'
             assert page.evaluate('JSON.stringify(window.__scope())') == '{}'
@@ -131,6 +137,37 @@ def main():
             assert page.evaluate('__posts[4].body.indexes') == 'none'
             page.get_by_role('button',name='All indexes').click()
             assert page.evaluate('JSON.stringify(window.__scope())') == '{}'
+            # Missing authentication must also block the default scope.
+            page.evaluate('state.authEpoch++; __health.inference.authentication_required = true; __send()')
+            assert 'Sign in' in page.locator('#chatStatus').inner_text()
+            assert page.evaluate('__posts.length') == 5
+            assert page.locator('#chatPrompt').input_value() == 'Hello'
+            page.evaluate('''state.authenticated = true; state.authEpoch++;
+                __response = {reply:'Learned answer', retrieval:{count:0, learning:{count:2}}}; __send()''')
+            assert page.evaluate('__posts[5].body') == {'message':'Hello'}
+            assert 'ECAI learning · 2 matches' in page.locator('.chat-turn-meta').last.inner_text()
+            page.evaluate('''__response = {reply:'Generated reply', history_saved:false,
+                retrieval:{count:0, fallback:'model'}}; __send()''')
+            assert page.locator('.chat-bubble').last.inner_text() == 'Generated reply'
+            assert 'Model reply without matching sources' in page.locator('.chat-turn-meta').last.inner_text()
+            assert 'could not be saved' in page.locator('#chatStatus').inner_text()
+            for failure, expected in [
+                ('__response.reply = "  "', 'empty reply'),
+                ('__timeout = true', 'timed out'),
+                ('__timeout = false; __billing = true', 'reported a charge')
+            ]:
+                page.evaluate(failure + '; __send()')
+                assert expected in page.locator('.chat-bubble').last.inner_text()
+                assert page.locator('#chatStatus').inner_text().startswith('Request failed')
+                assert not page.locator('.is-pending').count()
+                assert not page.evaluate('state.chatBusy')
+            # A history-disabled node must choose single turn before submission.
+            page.evaluate('''__billing = false; __response = {reply:'Single response'};
+                $("chatWorkspace").dataset.history = "off"; __send()''')
+            assert page.evaluate('__posts.length') == 11
+            assert page.evaluate('__posts[10].path') == '/ecai/chat'
+            assert page.evaluate('__keys.every(Boolean) && new Set(__keys).size === __posts.length')
+            assert page.locator('#chatStatus').inner_text() == 'Reply received'
             assert page.locator('.chat-workspace').bounding_box()['width'] > 800
             page.set_viewport_size({'width': 540, 'height': 760})
             assert page.locator('#chatIndexes').bounding_box()['width'] <= 540

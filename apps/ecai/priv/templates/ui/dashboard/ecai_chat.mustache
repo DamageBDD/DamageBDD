@@ -77,9 +77,9 @@
               ECAI LLM
             </span>
             <fieldset id="knowledgeMode" aria-label="Knowledge lookup">
-              <label title="Search your ECAI knowledge indexes">
+              <label title="Search ECAI learning and your indexes. The model can answer when no sources match.">
                 <input type="radio" name="indexes" value="all" checked>
-                <span>Indexed</span>
+                <span>Auto</span>
               </label>
               <label title="Ask the LLM directly without searching knowledge indexes">
                 <input type="radio" name="indexes" value="none" id="noIndex">
@@ -131,6 +131,6 @@
   </div>
   <template id="authTemplate">{{{browser_auth_modal}}}</template>
   <script src="/ecai/auth-assets/js/micromodal.min.js"></script>
-  <script type="module" src="/static/js/ecai-chat.js?v=simple-2"></script>
+  <script type="module" src="/static/js/ecai-chat.js?v=simple-3"></script>
 </body>
 </html>

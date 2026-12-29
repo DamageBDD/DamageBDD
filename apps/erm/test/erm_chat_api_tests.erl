@@ -34,6 +34,11 @@ configuration_test() ->
     {ok, C} = erm_chat_api:config(#{}),
     ?assertEqual(<<"http://127.0.0.1:9003">>, maps:get(base_url, C)),
     ?assertEqual(120000, maps:get(timeout_ms, C)),
+    ?assertEqual(330000, maps:get(reply_timeout_ms, C)),
+    ?assertMatch({ok, #{reply_timeout_ms := 2000}}, erm_chat_api:config(#{timeout_ms => 2000})),
+    ?assertMatch({ok, #{reply_timeout_ms := 350000}},
+        erm_chat_api:config(#{timeout_ms => 2000, reply_timeout_ms => 350000})),
+    ?assertMatch({error, _}, erm_chat_api:config(#{reply_timeout_ms => 0})),
     ?assertMatch({ok, _}, erm_chat_api:config(C)),
     ?assertMatch({ok, #{host := <<"127.0.0.1">>}},
                  erm_chat_api:config(#{base_url => <<"http://localhost:9003/">>})),
@@ -263,9 +268,33 @@ durable_sequence_and_scope_validation_test() ->
             _ = received(Ref)
         end).
 
+unsaved_reply_requires_explicit_failure_and_verified_scope_test() ->
+    R = (maps:remove(assistant_message, reply()))#{history_saved => false},
+    D = (maps:remove(assistant_message, direct_reply()))#{history_saved => false},
+    with_server(json(200, R), fun(Config, Ref) ->
+        ?assertMatch({ok, #{<<"history_saved">> := false, <<"reply">> := <<"Hello">>}},
+            erm_chat_api:send(Config, <<"c_1">>, <<"hello">>)),
+        _ = received(Ref)
+    end),
+    with_server([direct_support(), json(200, D)], fun(Config, Ref) ->
+        ?assertMatch({ok, #{<<"history_saved">> := false, <<"reply">> := <<"Hello">>}},
+            erm_chat_api:send(Config#{indexes => none}, <<"c_1">>, <<"hello">>)),
+        _ = received(Ref), _ = received(Ref)
+    end),
+    with_server([direct_support(), json(200, R)], fun(Config, Ref) ->
+        ?assertMatch({error, #{kind := invalid_response, uncertain := true}},
+            erm_chat_api:send(Config#{indexes => none}, <<"c_1">>, <<"hello">>)),
+        _ = received(Ref), _ = received(Ref)
+    end).
+
 send_consistency_validation_test() ->
     R = reply(), A = maps:get(assistant_message, R),
-    Invalid = [R#{assistant_message := A#{seq := 1}},
+    NoAssistant = maps:remove(assistant_message, R),
+    Invalid = [NoAssistant, NoAssistant#{history_saved => true}, R#{history_saved => false},
+               NoAssistant#{history_saved => false, reply := <<"  ">>},
+               NoAssistant#{history_saved => false, user_message := A},
+               R#{reply := <<"\t">>, assistant_message := A#{content := <<"\t">>}},
+               R#{assistant_message := A#{seq := 1}},
                R#{assistant_message := A#{role := <<"user">>}},
                R#{assistant_message := A#{conversation_id := <<"another_conversation">>}},
                R#{reply := <<"does not match stored assistant message">>}],
@@ -311,6 +340,17 @@ chunked_response_limit_test() ->
         ?assertMatch({error, #{kind := response_too_large}},
                      erm_chat_api:list(Config#{max_response_bytes => 1024})),
         _ = received(Ref)
+    end).
+
+reply_deadline_allows_time_for_account_compute_test() ->
+    with_server(fun(Socket) ->
+        receive after 200 -> ok end,
+        gen_tcp:send(Socket, json(200, reply()))
+    end, fun(Config, Ref) ->
+        C = Config#{timeout_ms => 100, reply_timeout_ms => 2000},
+        ?assertMatch({ok, #{<<"reply">> := <<"Hello">>}},
+            erm_chat_api:send(C, <<"c_1">>, <<"hello">>)),
+        ?assertEqual(#{<<"message">> => <<"hello">>}, request_json(received(Ref)))
     end).
 
 timeout_does_not_repeat_write_test() ->

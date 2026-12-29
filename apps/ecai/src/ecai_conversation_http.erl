@@ -257,7 +257,10 @@ send_persistent_message(Principal, ConversationId, Message, Indexes, Req) ->
     case Authorization of
         {ok, Canonical} ->
             ContextLimit = application:get_env(ecai, conversation_history_context_messages, 12),
-            RelatedQuery = case Canonical of none -> none; _ -> Message end,
+            RelatedQuery = case {Canonical, application:get_env(ecai, chat_learning_enabled, true)} of
+                {all, true} -> Message;
+                _ -> none
+            end,
             case ecai_conversation_store:context(Principal, ConversationId, RelatedQuery, ContextLimit) of
                 {error, Reason} -> {error, Reason, Req};
                 {ok, Context} ->
@@ -290,9 +293,9 @@ send_validated_message(Principal, ConversationId, Message, Context, PersonalityR
             ) of
                 {error, Reason} ->
                     {error, Reason, Req};
-                {ok, #{message := UserMessage}} ->
+                {ok, UserTurn} ->
                     send_persistent_reply(
-                        Principal, ConversationId, Message, UserMessage, Options, Req
+                        Principal, ConversationId, Message, UserTurn, Options, Req
                     )
             end.
 
@@ -306,19 +309,19 @@ validate_personality(Principal, Ref) when is_binary(Ref), byte_size(Ref) > 0,
     catch _:_ -> {error, personality_unavailable} end;
 validate_personality(_, _) -> {error, invalid_personality}.
 
-send_persistent_reply(Principal, ConversationId, Message, UserMessage, Options, Req) ->
+send_persistent_reply(Principal, ConversationId, Message, UserTurn, Options, Req) ->
     case ecai_otp_compat:catch_value(fun() ->
         ecai_chat:get_reply(ConversationId, Principal, Message, Options)
     end) of
         {ok, Reply0, SearchMeta} when is_map(SearchMeta) ->
             store_persistent_reply(Principal, ConversationId, Reply0,
-                UserMessage, Options, SearchMeta, Req);
+                UserTurn, Options, SearchMeta, Req);
         {ok, Reply0} ->
             %% Compatibility for existing test doubles and unfiltered clients.
             %% An explicit scope must never be silently ignored by an old worker.
             case maps:get(indexes, Options, all) of
                 all -> store_persistent_reply(Principal, ConversationId, Reply0,
-                    UserMessage, Options, undefined, Req);
+                    UserTurn, Options, undefined, Req);
                 _ -> {error, chat_unavailable, Req}
             end;
         {error, Reason} -> {error, {chat_failed, Reason}, Req};
@@ -326,25 +329,30 @@ send_persistent_reply(Principal, ConversationId, Message, UserMessage, Options, 
         Other -> {error, {chat_failed, Other}, Req}
     end.
 
-store_persistent_reply(Principal, ConversationId, Reply0, UserMessage, Options, SearchMeta, Req) ->
+store_persistent_reply(Principal, ConversationId, Reply0,
+        #{conversation := Before, message := UserMessage}, Options, SearchMeta, Req) ->
     Reply = to_bin(Reply0),
-    Meta0 = #{backend => <<"ecai_chat">>,
+    Meta0 = #{backend => <<"ecai_chat">>, reply_to_seq => maps:get(seq, UserMessage),
               personality_ref => maps:get(personality_ref, Options, <<"default">>)},
-    Meta = case SearchMeta of
-        #{selection := Selection} -> Meta0#{retrieval_selection => Selection};
-        _ -> Meta0
+    Base = #{ok => true, reply => Reply, user_message => UserMessage},
+    {Meta, Payload} = case SearchMeta of
+        #{selection := Selection} ->
+            {maps:merge(Meta0#{retrieval_selection => Selection},
+                        maps:with([learning, fallback], SearchMeta)),
+             Base#{retrieval => SearchMeta, selection => Selection}};
+        _ -> {Meta0, Base}
     end,
-    case ecai_conversation_store:append_message(Principal, ConversationId,
-        <<"assistant">>, Reply, Meta) of
+    %% Generation may already have been charged. A failed or unconfirmed
+    %% history write must not hide the answer or cause another dispatch.
+    case ecai_otp_compat:catch_value(fun() ->
+        ecai_conversation_store:append_message(Principal, ConversationId,
+            <<"assistant">>, Reply, Meta)
+    end) of
         {ok, #{conversation := Conversation, message := AssistantMessage}} ->
-            Base = #{ok => true, reply => Reply, conversation => Conversation,
-                user_message => UserMessage, assistant_message => AssistantMessage},
-            Payload = case SearchMeta of
-                #{selection := SearchSelection} -> Base#{retrieval => SearchMeta, selection => SearchSelection};
-                _ -> Base
-            end,
-            {ok, 200, Payload, Req};
-        {error, Reason} -> {error, Reason, Req}
+            {ok, 200, Payload#{conversation => Conversation, assistant_message => AssistantMessage,
+                               history_saved => true}, Req};
+        _ ->
+            {ok, 200, Payload#{conversation => Before, history_saved => false}, Req}
     end.
 
 conversation_patch(Data) when is_map(Data) ->

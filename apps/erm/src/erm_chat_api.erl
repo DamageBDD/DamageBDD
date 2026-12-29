@@ -40,6 +40,9 @@ config(Opts) when is_map(Opts) ->
         true = byte_size(Token) =< 16384,
         nomatch = re:run(Token, <<"[\\x00-\\x20\\x7f]">>),
         Timeout = bounded(timeout_ms, Opts, 120000, 100, 600000),
+        %% Account compute can take 300 s including payment. Leave time for
+        %% retrieval and saving, but honour an explicit overall deadline.
+        ReplyTimeout = bounded(reply_timeout_ms, Opts, maps:get(timeout_ms, Opts, 330000), 100, 600000),
         ConnectTimeout = bounded(connect_timeout_ms, Opts, 5000, 100, 30000),
         Max = bounded(max_response_bytes, Opts, 8388608, 1024, 33554432),
         Limit = bounded(limit, Opts, 100, 1, 100),
@@ -50,6 +53,7 @@ config(Opts) when is_map(Opts) ->
                                      port => Port, path => Prefix}),
         {ok, #{base_url => Base, token => Token, host => Host, port => Port,
                scheme => Scheme, prefix => Prefix, timeout_ms => Timeout,
+               reply_timeout_ms => ReplyTimeout,
                connect_timeout_ms => min(ConnectTimeout, Timeout),
                max_response_bytes => Max, limit => Limit,
                indexes => Indexes, project_id => Project}}
@@ -211,7 +215,11 @@ attribute_value(K0, V) ->
     end.
 
 request(C, Method, Path, Body, Shape) ->
-    Deadline = erlang:monotonic_time(millisecond) + maps:get(timeout_ms, C),
+    Timeout = case Shape of
+        {Kind, _} when Kind =:= reply; Kind =:= direct_reply -> maps:get(reply_timeout_ms, C);
+        _ -> maps:get(timeout_ms, C)
+    end,
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
     case Shape of
         {direct_reply, _} ->
             %% Older servers may ignore the new scope. Require an affirmative
@@ -430,21 +438,31 @@ valid_shape(direct_reply, #{<<"selection">> := Selection,
                             <<"retrieval">> := #{<<"selection">> := Selection, <<"count">> := 0}} = P) ->
     direct_selection(Selection) andalso valid_shape(reply, P);
 valid_shape(reply, #{<<"reply">> := Reply, <<"conversation">> := C,
-                     <<"user_message">> := U, <<"assistant_message">> := A}) ->
-    text(Reply) andalso record(C, conversation) andalso record(U, message) andalso record(A, message)
+                     <<"user_message">> := U} = P) ->
+    text(Reply) andalso string:trim(Reply) =/= <<>>
+        andalso record(C, conversation) andalso record(U, message)
         andalso maps:get(<<"role">>, U) =:= <<"user">>
-        andalso maps:get(<<"role">>, A) =:= <<"assistant">>
         andalso maps:get(<<"conversation_id">>, U) =:= maps:get(<<"id">>, C)
-        andalso maps:get(<<"conversation_id">>, A) =:= maps:get(<<"id">>, C)
-        %% Another client can append while this request generates. This direct
-        %% response explicitly pairs its two messages even when not adjacent.
-        andalso maps:get(<<"seq">>, A) > maps:get(<<"seq">>, U)
-        andalso maps:get(<<"content">>, A) =:= Reply;
+        andalso valid_assistant(P, U, Reply);
 valid_shape(results, #{<<"results">> := L}) -> records(L, search);
 valid_shape(items, #{<<"items">> := L}) -> records(L, personality);
 valid_shape(projects, #{<<"projects">> := L}) -> records(L, project);
 valid_shape(deleted, _) -> true;
 valid_shape(_, _) -> false.
+
+%% The server may return a generated answer whose history append failed.
+%% Only an explicit failure can omit the durable assistant message.
+valid_assistant(#{<<"history_saved">> := false} = P, _, _) ->
+    not maps:is_key(<<"assistant_message">>, P);
+valid_assistant(#{<<"assistant_message">> := A} = P, U, Reply) ->
+    maps:get(<<"history_saved">>, P, true) =:= true andalso record(A, message)
+        andalso maps:get(<<"role">>, A) =:= <<"assistant">>
+        andalso maps:get(<<"conversation_id">>, A) =:= maps:get(<<"conversation_id">>, U)
+        %% Another client can append during generation. The paired messages
+        %% in this response need not have consecutive sequence numbers.
+        andalso maps:get(<<"seq">>, A) > maps:get(<<"seq">>, U)
+        andalso maps:get(<<"content">>, A) =:= Reply;
+valid_assistant(_, _, _) -> false.
 
 direct_selection(#{<<"mode">> := <<"none">>} = Selection) ->
     maps:get(<<"indexes">>, Selection, []) =:= [];

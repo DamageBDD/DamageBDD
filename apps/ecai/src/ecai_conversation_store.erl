@@ -47,6 +47,7 @@
 -define(MAX_PROJECT_NAME_CHARS, 120).
 -define(MAX_INSTRUCTIONS_BYTES, 8192).
 -define(MAX_MESSAGE_BYTES, 16384).
+-define(MAX_REPLY_BYTES, 131072).
 
 -record(state, {
     conversations,
@@ -84,12 +85,12 @@ delete_conversation(Owner, ConversationId) ->
 
 append_message(Owner, ConversationId, Role0, Content0, Meta) when is_map(Meta) ->
     Role = normalize_role(Role0),
-    Content = normalize_message(Content0),
+    Content = normalize_message(Role, Content0),
     call({append_message, owner(Owner), id(ConversationId), Role, Content, Meta}).
 
 append_exchange(Owner, ConversationId, Question0, Answer0, Meta) when is_map(Meta) ->
-    Question = normalize_message(Question0),
-    Answer = normalize_message(Answer0),
+    Question = normalize_message(<<"user">>, Question0),
+    Answer = normalize_message(<<"assistant">>, Answer0),
     call({append_exchange, owner(Owner), id(ConversationId), Question, Answer, Meta}).
 
 search(Owner, Query, ProjectId, Limit) ->
@@ -297,6 +298,7 @@ append_message0(Owner, ConversationId, Role, Content, Meta, State) ->
             Message = message_map(ConversationId, Seq, Role, Content, Now, Meta),
             ok = dets:insert(State#state.messages, {{Owner, ConversationId, Seq}, Message}),
             ok = index_message(Owner, ConversationId, Seq, Content, State),
+            ok = index_reply(Owner, ConversationId, Seq, Role, Meta, State),
             Conversation1 = case Role of
                 <<"user">> -> maybe_auto_title(Conversation0, Content);
                 _ -> Conversation0
@@ -415,7 +417,10 @@ project_counts(Owner, Conversations) ->
 
 search0(_Owner, <<>>, _ProjectId, _Limit, _State) -> [];
 search0(Owner, Query, ProjectId, Limit, State = #state{postings = Postings}) ->
-    Terms = safe_query_terms(Query),
+    Terms = case ProjectId of
+        {recall, _, _} -> recall_terms(Query);
+        _ -> safe_query_terms(Query)
+    end,
     Scores = lists:foldl(fun(Term, Acc0) ->
         Hits = dets:lookup(Postings, {Owner, Term}),
         lists:foldl(fun
@@ -436,7 +441,8 @@ search0(Owner, Query, ProjectId, Limit, State = #state{postings = Postings}) ->
         ScoreA = maps:get(score, A, 0),
         ScoreB = maps:get(score, B, 0),
         case ScoreA =:= ScoreB of
-            true -> maps:get(updated_at, A, 0) >= maps:get(updated_at, B, 0);
+            true -> {maps:get(updated_at, A, 0), maps:get(conversation_id, A)}
+                >= {maps:get(updated_at, B, 0), maps:get(conversation_id, B)};
             false -> ScoreA > ScoreB
         end
     end, Results0),
@@ -499,6 +505,13 @@ index_message(Owner, ConversationId, Seq, Content, State) ->
     }),
     insert_postings(Owner, ConversationId, Seq, Terms, State).
 
+%% Answers in two windows can finish in either order. Keep the inverse link
+%% in private postings, covered by the same delete and sync as text entries.
+index_reply(Owner, Id, Seq, <<"assistant">>, #{reply_to_seq := Q}, State)
+        when is_integer(Q), Q > 0, Q < Seq ->
+    dets:insert(State#state.postings, {{Owner, {reply_to, Id, Q}}, Id, Seq});
+index_reply(_, _, _, _, _, _) -> ok.
+
 insert_postings(Owner, ConversationId, Seq, Terms, #state{postings = Postings}) ->
     lists:foreach(fun(Term) ->
         ok = dets:insert(Postings, {{Owner, Term}, ConversationId, Seq})
@@ -523,17 +536,32 @@ safe_query_terms(Query) ->
 %%% Durable prompt context
 %%%===================================================================
 
+%% Use exact message postings for recall. Prefix/title hits can otherwise
+%% outrank the answer and then be discarded because titles have no message.
+recall_terms(Query) ->
+    try
+        Tokens = ecai_tokenizer:tokens(Query),
+        Stop = [<<"the">>, <<"for">>, <<"how">>, <<"and">>, <<"are">>, <<"this">>,
+            <<"can">>, <<"you">>, <<"what">>, <<"with">>, <<"from">>, <<"please">>,
+            <<"that">>, <<"when">>, <<"where">>, <<"which">>, <<"was">>, <<"does">>],
+        Terms = lists:sublist([T || T <- Tokens, byte_size(T) >= 3, byte_size(T) =< 128,
+                                    not lists:member(T, Stop)], 8),
+        ecai_terms:terms_from_query(#{text => iolist_to_binary(lists:join(<<" ">>, Terms))}, false)
+    catch _:_ -> [] end.
+
 context0(Owner, ConversationId, Query, Limit, State) ->
     case lookup_conversation(Owner, ConversationId, State) of
         {error, _} = Error -> Error;
         {ok, Conversation} ->
-            Current = recent_messages(Owner, ConversationId, Limit, State),
+            Current = recent_messages(Owner, Conversation, Limit, State),
             ProjectId = maps:get(project_id, Conversation, undefined),
             Related = case Query of
                 none -> [];
                 _ ->
-                    Results = search0(Owner, Query, ProjectId, Limit, State),
-                    related_messages(Owner, ConversationId, Results, Limit, State)
+                    Scope = {recall, ProjectId, ConversationId},
+                    Results = search0(Owner, Query, Scope, Limit, State),
+                    Budget = min(6, min(Limit, 24 - length(Current))),
+                    related_messages(Owner, Results, Budget, State)
             end,
             Instructions = project_instructions(Owner, ProjectId, State),
             {ok, #{
@@ -545,27 +573,44 @@ context0(Owner, ConversationId, Query, Limit, State) ->
             }}
     end.
 
-recent_messages(Owner, ConversationId, Limit, State) ->
-    Messages = messages_for(Owner, ConversationId, State),
-    Count = length(Messages),
-    Start = erlang:max(1, Count - Limit + 1),
-    lists:nthtail(Start - 1, Messages).
+recent_messages(Owner, #{id := Id, message_count := Count}, Limit, State) ->
+    %% Point reads avoid scanning every message on the node for every turn.
+    [M || Seq <- lists:seq(max(1, Count - Limit + 1), Count),
+          {ok, M} <- [lookup_message(Owner, Id, Seq, State)]].
 
-related_messages(Owner, CurrentConversationId, Results, Limit, State) ->
-    {_Seen, Messages} = lists:foldl(fun(Result, {Seen, Acc}) ->
-        ConversationId = maps:get(conversation_id, Result),
-        Seq = maps:get(message_seq, Result, 0),
-        Key = {ConversationId, Seq},
-        case ConversationId =:= CurrentConversationId orelse Seq =:= 0 orelse maps:is_key(Key, Seen) orelse length(Acc) >= Limit of
-            true -> {Seen, Acc};
-            false ->
-                case lookup_message(Owner, ConversationId, Seq, State) of
-                    {ok, Message} -> {Seen#{Key => true}, Acc ++ [Message]};
-                    _ -> {Seen, Acc}
-                end
-        end
-    end, {#{}, []}, Results),
-    Messages.
+%% Recall complete exchanges. An unanswered question is not an example.
+related_messages(_, [], _, _) -> [];
+related_messages(_, _, Budget, _) when Budget < 2 -> [];
+related_messages(Owner, [#{conversation_id := Id, message_seq := Seq} | Rest], Budget, State) ->
+    case exchange(Owner, Id, Seq, State) of
+        {ok, Q, A} -> [Q, A | related_messages(Owner, Rest, Budget - 2, State)];
+        _ -> related_messages(Owner, Rest, Budget, State)
+    end.
+
+exchange(Owner, Id, Seq, State) ->
+    case lookup_message(Owner, Id, Seq, State) of
+        {ok, #{role := <<"assistant">>} = A} ->
+            QSeq = maps:get(reply_to_seq, maps:get(meta, A, #{}), Seq - 1),
+            case lookup_message(Owner, Id, QSeq, State) of
+                {ok, #{role := <<"user">>} = Q} -> {ok, Q, A};
+                _ -> none
+            end;
+        {ok, #{role := <<"user">>} = Q} ->
+            Key = {Owner, {reply_to, Id, Seq}},
+            ASeq = case dets:lookup(State#state.postings, Key) of
+                [{Key, Id, N}] -> N;
+                _ -> Seq + 1  %% Existing exchanges predate explicit links.
+            end,
+            case lookup_message(Owner, Id, ASeq, State) of
+                {ok, #{role := <<"assistant">>} = A} ->
+                    case maps:get(reply_to_seq, maps:get(meta, A, #{}), ASeq - 1) of
+                        Seq -> {ok, Q, A};
+                        _ -> none
+                    end;
+                _ -> none
+            end;
+        _ -> none
+    end.
 
 history_record(Message) ->
     maps:with([conversation_id, seq, role, content, created_at], Message).
@@ -701,6 +746,11 @@ json_project_id(Value) -> Value.
 public_project(Project) ->
     Project.
 
+%% A history search may span projects. Prompt recall is narrower, including
+%% for unassigned threads. Exclude the current thread before applying limits.
+project_matches({recall, Project, Id}, Conversation) ->
+    maps:get(id, Conversation) =/= Id andalso
+        maps:get(project_id, Conversation, undefined) =:= Project;
 project_matches(undefined, _Conversation) -> true;
 project_matches(ProjectId, Conversation) ->
     maps:get(project_id, Conversation, undefined) =:= ProjectId.
@@ -759,11 +809,12 @@ normalize_role(<<"user">>) -> <<"user">>;
 normalize_role(<<"assistant">>) -> <<"assistant">>;
 normalize_role(_) -> erlang:error(invalid_role).
 
-normalize_message(Value) ->
+normalize_message(Role, Value) ->
+    Limit = case Role of <<"assistant">> -> ?MAX_REPLY_BYTES; _ -> ?MAX_MESSAGE_BYTES end,
     Bin = to_bin(Value),
     case {byte_size(Bin), collapse_whitespace(Bin)} of
         {0, _} -> throw(empty_message);
-        {N, _} when N > ?MAX_MESSAGE_BYTES -> throw(message_too_large);
+        {N, _} when N > Limit -> throw(message_too_large);
         {_, <<>>} -> throw(empty_message);
         _ -> Bin
     end.
