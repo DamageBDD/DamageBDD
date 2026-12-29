@@ -10,7 +10,7 @@ main(_) ->
     true=code:add_patha(Out),
     Sources=["gtknode4_backend","gtknode4","gtknode4_fake","gtknode4_sup","gtkgs","erm_log",
         "erm_launcher","erm_launcher_settings","erm_cli_apps","erm_launcher_catalog","erm_appmenu","erm_menu_model",
-        "erm_games_catalog","erm_games_ecai","erm_games_discovery","erm_games_runner","erm_games_store","erm_games","erm_games_ui"],
+        "erm_games_catalog","erm_games_ecai","erm_games_discovery","erm_games_runner","erm_games_store","erm_games","erm_games_benchmark","erm_games_ui"],
     Tests=[erm_games_actions_tests,erm_games_ecai_tests,erm_games_discovery_tests,erm_games_runner_tests,erm_games_store_tests,erm_games_tests,erm_games_ui_tests],
     [compile_file(filename:join([App,"src",Name++".erl"]),Out,App)||Name<-Sources],
     compile_file(filename:join([App,"test","erm_games_ui_fake.erl"]),Out,App),

@@ -268,6 +268,7 @@ ecai_controls(Data) ->
         {ok, _} = erm_games_ui:show(ecai),
         ok = until(fun() -> maps:get(selected, erm_games_ui:status()) =:= Id end),
         graphics_controls(Data),
+        doom_controls(Data, Pid, Vulkan, Native),
         receive {launch_request, _, _, _} -> error(duplicate_launch) after 0 -> ok end
     after
         try erm_games_ui:close() catch _:_ -> ok end,
@@ -335,4 +336,92 @@ expect_launch(Id, Mode) ->
         {launch_request, From, Actual, Kind} ->
             ?assertEqual({Id, Mode}, {Actual, Kind}), From
     after 2000 -> error({missing_launch, Id, Mode})
+    end.
+
+presentation_deltas_test() ->
+    K = binary:copy(<<"a">>,64),
+    A = [K,1000000000,[100,3,4,5,6,7]],
+    ?assertEqual(<<"60.0 FPS">>,erm_games_benchmark:fps(A,[K,2000000000,[160,4,5,6,7,8]])),
+    ?assertEqual(<<"120.0 FPS">>,erm_games_benchmark:fps([K,1,[1]],[K,500000001,[61]])),
+    lists:foreach(fun(B) -> ?assertEqual(<<>>,erm_games_benchmark:fps(A,B)) end,
+        [null,A,[K,2000000000,[90,4,5,6,7,8]],[K,2000000000,[160,3,5,6,7,8]],
+         [K,8000000000,[160,4,5,6,7,8]],[<<"different">>,2000000000,[160,4,5,6,7,8]]]).
+
+doom_controls(Data, Pid, Vulkan, Other) ->
+    Id = <<"steam-782330">>,
+    G = Vulkan#{id := Id, title := <<"DOOM Eternal">>,
+                launch := #{backend => steam, app_id => "782330"}},
+    Fixture = filename:join(Data,"test controller.py"),
+    %% A real Python port with literal argv, a prompt, cancellation and
+    %% terminal result. No test starts a game or touches the user's runtime.
+    ok = file:write_file(Fixture,
+        <<"import sys,json\n"
+          "if '--snapshot' in sys.argv:\n"
+          " print(json.dumps(dict(renderer='Idle',running=False,report='',benchmark='Ready')))\n"
+          " sys.exit(0)\n"
+          "assert sys.argv[1:3]==['--ui','--option'] and '--steam-hook 782330' in sys.argv[3]\n"
+          "def view(phase,**kw):\n"
+          " d=dict(phase=phase,prompt=0,status='Check',renderer='Checking',action='',fps='',verified=False,report='',comparison='')\n"
+          " d.update(kw)\n"
+          " print(json.dumps(d),flush=True)\n"
+          "view('setup',action='Launch ECAI',prompt=1)\n"
+          "reply=input()\n"
+          "if reply=='cancel':\n"
+          " view('cancelled',status='Stopped')\n"
+          " sys.exit(2)\n"
+          "assert reply=='ready 1'\n"
+          "view('ready',prompt=2,action='Start capture',verified=True,renderer='Verified ECAI',fps='41.3 FPS')\n"
+          "assert input()=='ready 2'\n"
+          "view('done',comparison='ECAI 41.30 | RTX 3090 100.00',report='/tmp/example/report.json')\n">>),
+    Old = application:get_env(erm,games_benchmark_fixture),
+    application:set_env(erm,games_benchmark_fixture,Fixture),
+    try
+        refresh_games(Pid,[G,Other]),
+        ok = until(fun() -> lists:member(Id,maps:get(visible_ids,erm_games_ui:status())) end),
+        #{widgets := #{window := Window, doom := D, renderer := R, bench_hd := HD}, cards := Cards} = erm_games_ui:status(),
+        [Card] = [C || C <- Cards, maps:get(id,C)=:=Id],
+        [undefined] = [maps:get(compare,C) || C <- Cards, maps:get(id,C)=/=Id],
+        Compare = maps:get(compare,Card), Next = maps:get(next,D), Stop = maps:get(stop,D),
+        ?assertEqual(<<"Benchmark against RTX 3090">>,gtkgs:read(Compare,label)),
+        ok = until(fun() -> gtkgs:read(Compare,enable) end),
+        refresh_games(Pid,[G#{launch := #{backend => steam, app_id => "1"}},Other]),
+        ok = until(fun() -> not gtkgs:read(Compare,enable) end),
+        whereis(erm_games_ui) ! {gtkgs,Compare,click,{doom_compare,Id},[]},
+        ?assertNot(maps:get(comparing,erm_games_ui:status())),
+        refresh_games(Pid,[G,Other]),
+        ok = until(fun() -> gtkgs:read(Compare,enable) end),
+        click(Compare),
+        ok = until(fun() -> gtkgs:read(Next,enable) end),
+        ?assertEqual(Id,maps:get(selected,erm_games_ui:status())),
+        ?assert(gtkgs:read(maps:get(panel,D),map)),
+        ?assertNot(gtkgs:read(HD,enable)),
+        click(maps:get(copy,D)),
+        Expected = maps:get(steam_option,maps:get(ecai,G)),
+        ok = until(fun() -> gtkgs:read(Window,clipboard_text) =:= Expected end),
+        ?assertNot(gtkgs:read(Compare,enable)),
+        ?assertNot(gtkgs:read(maps:get(play,Card),enable)),
+        whereis(erm_games_ui) ! {gtkgs,Compare,click,{doom_compare,Id},[]},
+        whereis(erm_games_ui) ! {gtkgs,games_play,click,undefined,[]},
+        click(Stop),
+        ok = until(fun() -> gtkgs:read(Compare,enable) end),
+        ?assertEqual(<<"Stopped">>,gtkgs:read(maps:get(status,D),label)),
+        click(Compare),
+        ok = until(fun() -> gtkgs:read(Next,enable) end),
+        click(Next),
+        ok = until(fun() -> gtkgs:read(Next,label) =:= <<"Start capture">> end),
+        ?assertNotEqual(nomatch,binary:match(gtkgs:read(R,label),<<"41.3 FPS">>)),
+        ?assertNotEqual(nomatch,binary:match(gtkgs:read(maps:get(live,D),label),<<"Verified ECAI">>)),
+        refresh_games(Pid,[Other]),
+        ok = until(fun() -> not lists:member(Id,maps:get(visible_ids,erm_games_ui:status())) end),
+        ?assert(gtkgs:read(maps:get(panel,D),map)),
+        refresh_games(Pid,[G,Other]),
+        ok = until(fun() -> lists:member(Id,maps:get(visible_ids,erm_games_ui:status())) end),
+        click(Next),
+        ok = until(fun() -> not maps:get(comparing,erm_games_ui:status()) end),
+        ?assertEqual(<<"ECAI 41.30 | RTX 3090 100.00">>,gtkgs:read(maps:get(comparison,D),label)),
+        ?assertEqual(<<"/tmp/example/report.json">>,gtkgs:read(maps:get(report,D),text)),
+        ?assertNot(gtkgs:read(maps:get(report,D),editable)),
+        ok = until(fun() -> gtkgs:read(HD,enable) end)
+    after
+        restore(games_benchmark_fixture,Old)
     end.
