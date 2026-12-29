@@ -5,6 +5,7 @@
 isolated_test_() -> erm_isolated_runner:suite(?FILE, ?MODULE, "run.escript").
 -else.
 
+-export([init/1]).
 -define(CATALOG, erm_dj_catalog).
 -define(F, erm_dj_catalog_fixture).
 
@@ -25,6 +26,168 @@ metadata_first_and_restart_test() ->
         start_catalog(Opts#{autostart => false}),
         ?assertEqual({ok,lists:sort(Rows)}, sorted_candidates()),
         assert_no_audio()
+    end).
+
+%% A private empty supervisor, available only inside the isolated test VM.
+init([]) -> {ok,{#{strategy=>one_for_one},[]}}.
+
+cold_cache_start_test_() ->
+    [{atom_to_list(Trigger),fun()->cold_cache_start(Trigger) end}
+     || Trigger<-[normal_start,index,prepare]].
+
+cold_cache_start(Trigger) ->
+    with_catalog(2,fun(Opts) ->
+        indexed(), Id=?F:id(1), Pending=?F:id(2), Root=maps:get(data_dir,Opts),
+        {ok,T}=?CATALOG:prepare(Id,50),
+        stop_catalog(normal),
+        %% Leave work on every queue that would contact a provider at startup.
+        DBFile=filename:join([Root,"ektoplazm-index","catalog.dets"]),
+        {ok,DB}=dets:open_file(?MODULE,[{file,DBFile}]),
+        [Page]=?F:catalog_seeds(), Release=?F:id(101),
+        [{{release,Release},R,_}]=dets:lookup(DB,{release,Release}),
+        ok=dets:insert(DB,[{journal,[Pending]},{cursor,[Page],0,0},{{release,Release},R,dirty}]),
+        ok=dets:close(DB),
+        Pages=?F:count({page,Page}), Published=?F:count({metadata,Release}),
+        {ok,Sup}=supervisor:start_link({local,erm_sup},?MODULE,[]),
+        Config=Opts#{starter_root=>default,starter_module=>?F,catalog=>#{enabled=>on_demand}},
+        try
+            Absent=filename:join(Root,"absent"),
+            application:set_env(erm,dj,Config#{data_dir=>Absent}),
+            ?assertEqual({error,no_cache},?CATALOG:start_cached()),
+            ?assertNot(filelib:is_dir(Absent)),
+            application:set_env(erm,dj,Config#{catalog=>#{enabled=>false}}),
+            ?assertEqual({error,catalog_disabled},?CATALOG:start_cached()),
+            ?assertEqual(undefined,whereis(?CATALOG)),
+            application:set_env(erm,dj,Config),
+            {ok,_}=erm_dj:start_cached(),
+            Catalog=whereis(?CATALOG),
+            ?assertMatch({?CATALOG,Catalog,worker,_},lists:keyfind(?CATALOG,1,supervisor:which_children(Sup))),
+            ?assertEqual([Id],cached_candidates()),
+            ok=?CATALOG:set_queue(session,[Id]),
+            ?assertEqual({ok,T},?CATALOG:prepare_cached(Id,80)),
+            ?assertMatch(#{jobs:=[],crawl_state:=cache_only,cleanup_pending:=1,
+                           pending_metadata:=1,starter:=#{state:=pending}},?CATALOG:status()),
+            ?assertEqual({Pages,Published,0,0,1},
+                         {?F:count({page,Page}),?F:count({metadata,Release}),?F:count(starter_load),
+                          ?F:count({drop,Pending}),?F:count({fetch,Id})}),
+            case Trigger of
+                normal_start -> {ok,_}=erm_dj:start();
+                index -> ok=?CATALOG:index();
+                prepare -> {ok,T}=?CATALOG:prepare(Id,80)
+            end,
+            await(fun()->?F:count(starter_load)=:=1 andalso ?F:count({page,Page})>Pages andalso
+                          ?F:count({metadata,Release})>Published andalso ?F:count({drop,Pending})=:=1 end),
+            ?assertEqual(Catalog,whereis(?CATALOG)),
+            ?assertEqual(1,?F:count({fetch,Id}))
+        after
+            gen_server:stop(Sup), application:unset_env(erm,dj)
+        end
+    end).
+
+cache_hint_tracks_revision_and_restart_test() ->
+    with_catalog(2, fun(Opts) ->
+        indexed(), Id=?F:id(1),
+        ?assertEqual([],cached_candidates()),
+        {ok,_}=?CATALOG:prepare(Id,70),
+        ?assertEqual([Id],cached_candidates()),
+        {ok,Rows}=?CATALOG:candidates(),
+        lists:foreach(fun(Row) ->
+            ?assertEqual(#{},maps:with([path,local_path,cache_root,media],Row))
+        end,Rows),
+        stop_catalog(normal),
+        start_catalog(Opts#{autostart=>false}),
+        ?assertEqual([Id],cached_candidates()),
+        ?F:toggle(fetch_offline,true),
+        ?assertMatch({ok,#{id:=Id}},?CATALOG:prepare(Id,70)),
+        ?assertEqual(1,?F:count({fetch,Id})),
+        ?assertMatch(#{last_fetch:=#{id:=Id,source:=cache}},?CATALOG:status()),
+        %% A protected, superseded entry still occupies disk but must no
+        %% longer be advertised as ready for a new request.
+        ok=?CATALOG:set_queue([Id]),
+        ?F:toggle({updated_track,1},true),
+        ok=?CATALOG:refresh(),
+        await(fun()->cached_candidates()=:=[] end),
+        ?assertEqual([Id],?CATALOG:cached_ids()),
+        ?assertEqual({error,metadata_changed},?CATALOG:prepare_cached(Id,70)),
+        ?assertEqual(1,?F:count({fetch,Id}))
+    end).
+
+cache_only_never_downloads_on_miss_or_corruption_test() ->
+    with_catalog(2, fun(_) ->
+        indexed(), Id=?F:id(1),
+        ?assertEqual({error,not_cached},?CATALOG:prepare_cached(Id,70)),
+        ?assertEqual(0,?F:count({fetch,Id})),
+        {ok,T}=?CATALOG:prepare(Id,70),
+        ?assertEqual({ok,T},?CATALOG:prepare_cached(Id,80)),
+        ok=file:write_file(maps:get(local_path,T),<<"corrupt">>),
+        ?assertEqual({error,cached_file_changed},?CATALOG:prepare_cached(Id,90)),
+        ?assertEqual(1,?F:count({fetch,Id})),
+        ?assertEqual(0,?F:count({drop,Id})),
+        ?assertMatch(#{active_streams:=0},?CATALOG:status()),
+        {ok,Repaired}=?CATALOG:prepare(Id,90),
+        ?assertEqual(ok,erm_dj_media:verify_track(Repaired)),
+        ?assertEqual(2,?F:count({fetch,Id}))
+    end).
+
+cache_hit_rechecks_license_after_verification_test() ->
+    with_catalog(1, fun(_) ->
+        indexed(), Id=?F:id(1), Parent=self(),
+        {ok,_}=?CATALOG:prepare(Id,50),
+        ?F:toggle(hold_verify,true),
+        spawn(fun()->Parent!{cache_check,?CATALOG:prepare_cached(Id,50)} end),
+        await(fun()->maps:get(active_streams,?CATALOG:status())=:=1 end),
+        ?F:toggle(withdraw_license,true),
+        ok=?CATALOG:refresh(),
+        await(fun()->not ?CATALOG:has_track(Id) end),
+        ?F:toggle(hold_verify,false),
+        receive {cache_check,Result}->?assertEqual({error,not_cached},Result)
+        after 1000->error(cache_check_timeout) end,
+        ?assertEqual(1,?F:count({fetch,Id})),
+        await(fun()->?CATALOG:cached_ids()=:=[] end)
+    end).
+
+verified_hit_bypasses_unrelated_download_test() ->
+    with_catalog(2, fun(_) ->
+        indexed(), Cached=?F:id(1), Cold=?F:id(2),
+        {ok,T}=?CATALOG:prepare(Cached,50),
+        ?F:toggle(hold_fetch,true),
+        Caller=spawn(fun()->?CATALOG:prepare(Cold,50) end),
+        try
+            await(fun()->?F:count({fetch,Cold})=:=1 end),
+            ?assertEqual({ok,T},?CATALOG:prepare(Cached,50)),
+            ?assertEqual({ok,T},?CATALOG:prepare_cached(Cached,50)),
+            ?assertEqual(1,?F:count({fetch,Cached})),
+            ?assertMatch(#{active_streams:=0,fetch_queue:=0},?CATALOG:status())
+        after
+            exit(Caller,kill), ?F:toggle(hold_fetch,false)
+        end
+    end).
+
+cached_candidates() ->
+    {ok,Rows}=?CATALOG:candidates(),
+    [Id || #{id:=Id,cached:=true}<-Rows].
+
+unrelated_cleanup_failure_preserves_verified_hits_test() ->
+    with_catalog(2, fun(_) ->
+        indexed(), Cached=?F:id(1), Failed=?F:id(2), Cold=?F:id(3),
+        {ok,T}=?CATALOG:prepare(Cached,50),
+        ?F:toggle(ipfs_offline,true), ?F:toggle(drop_offline,true),
+        ?assertEqual({error,ipfs_offline},?CATALOG:prepare(Failed,50)),
+        await(fun()->maps:is_key(clean,maps:get(last_error,?CATALOG:status())) end),
+        ?F:toggle(fetch_offline,true),
+        ?assertEqual([Cached],cached_candidates()),
+        ?assertEqual({ok,T},?CATALOG:prepare(Cached,50)),
+        ?assertEqual(1,?F:count({fetch,Cached})),
+        ?assertEqual({error,{cleanup_pending,ipfs_offline}},?CATALOG:prepare(Cold,50)),
+        ?assertEqual(0,?F:count({fetch,Cold})),
+        ?assertMatch(#{cleanup_pending:=1},?CATALOG:status()),
+        %% A broken local file must neither play nor overwrite the journal.
+        ok=file:write_file(maps:get(local_path,T),<<"corrupt">>),
+        ?assertMatch({error,_},?CATALOG:prepare(Cached,50)),
+        ?assertEqual(1,?F:count({fetch,Cached})),
+        ?assertMatch(#{cleanup_pending:=1},?CATALOG:status()),
+        ?F:toggle(drop_offline,false),
+        await(fun()->maps:get(cleanup_pending,?CATALOG:status())=:=0 end)
     end).
 
 duplicate_preparations_share_one_download_test() ->

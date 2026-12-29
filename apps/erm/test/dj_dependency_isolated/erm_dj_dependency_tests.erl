@@ -66,6 +66,27 @@ indexed_ranking_covers_entire_catalog_and_rotates_equal_genres_test()->
         #{},3,#{ranking_backend=>erm}),
     ?assertEqual([[<<"ambient">>],[<<"disco">>],[<<"techno">>]],lists:sort([maps:get(tags,T)||T<-Top])).
 
+resident_priority_before_shortlist_and_after_hard_policy_test() ->
+    Base = #{source=>ektoplazm_catalog,title=><<"Music">>,tags=>[<<"ambient">>]},
+    Cold = [Base#{id=>integer_to_binary(N)} || N <- lists:seq(1,101)],
+    Hot = Base#{cached=>true,id=><<"zzz">>},
+    Manual = Base#{source=>ecdj,id=><<"yyy">>},
+    Local = Base#{source=>playlist,id=><<"xxx">>},
+    Excluded = Hot#{id=><<"000">>,tags=>[<<"excluded">>]},
+    Tracks = Cold ++ [Hot,Manual,Local,Excluded],
+    P = (erm_dj_policy:default())#{excluded_tags=>[<<"excluded">>]},
+    C = #{cache_first=>true},
+    O = #{ranking_backend=>erm},
+    {{ok,Top},_} = erm_dj_engine:recommend_indexed(Tracks,C,P,#{},3,O),
+    ?assertEqual([<<"xxx">>,<<"yyy">>,<<"zzz">>],lists:sort([maps:get(id,T) || T <- Top])),
+    {{ok,[First,Second]},_} = erm_dj_engine:recommend_indexed(Cold ++ [Hot],C,P,#{},2,O),
+    ?assertEqual(<<"zzz">>,maps:get(id,First)),
+    ?assertEqual(maps:get(score,First),maps:get(score,Second)),
+    %% Explicit tag preferences come before cache locality. No BPM supplied.
+    Hints = C#{mood=><<"focus">>,preferred_tags=>[<<"ambient">>]},
+    {{ok,[Winner]},_} = erm_dj_engine:recommend_indexed([hd(Cold),Local#{tags=>[<<"rock">>]}],Hints,P,#{},1,O),
+    ?assertMatch(#{source:=ektoplazm_catalog,reasons:=#{requested_mood:=<<"focus">>}},Winner).
+
 missing_and_incompatible_optional_interfaces_test_()->
     [?_test(with_dj(#{},fun(Pid,_)->
         case Package of absent->ok;_->fixture(ecai_dj_package,Package) end,

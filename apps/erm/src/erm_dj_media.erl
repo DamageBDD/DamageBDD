@@ -7,20 +7,72 @@
          remove_track/2, play/1, play_managed/1, permitted/2, verify_track/1, verify_managed/1,
          is_managed_path/1]).
 
+-ifdef(TEST).
+-export([prepare_release/4]).
+-endif.
+
 -define(MIB, 1048576).
 -define(TRACK_ROOT, "ecdj-tracks-v1").
 
 prepare_release(Release, CacheDir, Opts) ->
+    prepare_release(Release, CacheDir, Opts, fun erm_dj_http:get/2).
+
+prepare_release(Release, CacheDir, Opts, Get) ->
     guarded(fun() ->
         ok = allowed(Release, Opts),
         Limits = limits(Opts),
         Downloads = maps:get(downloads, Release, []),
         URLs = [U || #{url := U, format := zip} <- Downloads],
         URL = case URLs of [First | _] -> First; [] -> fail(no_archive_download) end,
-        Archive = require(erm_dj_http:get(URL, #{max_bytes => maps:get(archive, Limits),
-                                             timeout => 30000})),
-        prepare(Release, Archive, CacheDir, Opts)
+        Safe = require(erm_dj_ektoplazm:media_url(URL,zip)),
+        Root = cache_dir(CacheDir),
+        %% Only completed provider downloads create this index. Imported
+        %% archives alone cannot attest that these bytes came from this URL.
+        Identity = term_to_binary({Release,Safe,Limits},[deterministic]),
+        Key = hex(crypto:hash(sha256,Identity)),
+        Ref = filename:join(Root,"download-" ++ binary_to_list(Key)),
+        case downloaded_release(Ref,Root,Release) of
+            miss ->
+                Archive = require(Get(Safe, #{max_bytes => maps:get(archive, Limits),
+                                              timeout => 30000})),
+                {ok,[Track|_]} = Ready = prepare(Release, Archive, CacheDir, Opts),
+                Target = filename:dirname(maps:get(local_path,Track)),
+                remember_download(Ref,maps:get(archive_hash,marker(Target))),
+                Ready;
+            Hit -> Hit
+        end
     end).
+
+%% The reference contains a digest, never a filename. Reconstruct the same
+%% content-addressed directory as prepare/4 and revalidate every recording.
+downloaded_release(Ref,Root,Release) ->
+    case file:read_link_info(Ref) of
+        {error,enoent} -> miss;
+        {ok,#file_info{type=regular,size=64}} ->
+            AH=require(file:read_file(Ref)),
+            check(is_hex(binary_to_list(AH)),invalid_cache_manifest),
+            RH=release_hash(Release),
+            Target=release_target(Root,RH,AH),
+            case file:read_link_info(Target) of
+                {error,enoent} -> miss;
+                {ok,#file_info{type=directory}} ->
+                    {ok,Tracks}=load_cache(Target,Root,RH,AH),
+                    Rights=maps:with([source_url,license,license_evidence],Release),
+                    Id=maps:get(id,Release),
+                    check(Tracks=/=[] andalso lists:all(fun(T) ->
+                        maps:get(release_id,T)=:=Id andalso
+                        maps:with([source_url,license,license_evidence],T)=:=Rights
+                    end,Tracks),cache_manifest_mismatch),
+                    {ok,Tracks};
+                _ -> fail(unsafe_cache_entry)
+            end;
+        _ -> fail(unsafe_cache_entry)
+    end.
+
+remember_download(Ref,Hash) ->
+    Temp=Ref++".part-"++binary_to_list(hex(crypto:strong_rand_bytes(12))),
+    require(file:write_file(Temp,Hash,[binary,exclusive,sync])),
+    try require(file:rename(Temp,Ref)) after file:delete(Temp) end.
 
 %% Public for offline import/testing. Release is metadata from a trusted source
 %% adapter, never an NFT payload. Neither archive paths nor executable content
@@ -251,11 +303,9 @@ prepare(Release, Archive, CacheDir0, Opts) when is_binary(Archive), is_map(Opts)
     Root = cache_dir(CacheDir0),
     %% A changed source assertion, attribution or descriptor set must never
     %% revive a cache manifest carrying stale metadata for identical bytes.
-    ReleaseHash = hex(crypto:hash(sha256, term_to_binary(maps:with(
-        [id,source_url,license,license_evidence,title,artist,tags],Release)))),
+    ReleaseHash = release_hash(Release),
     ArchiveHash = hex(crypto:hash(sha256, Archive)),
-    Key = hex(crypto:hash(sha256, <<ReleaseHash/binary, ArchiveHash/binary>>)),
-    Target = filename:join(Root, binary_to_list(Key)),
+    Target = release_target(Root,ReleaseHash,ArchiveHash),
     case file:read_link_info(Target) of
         {ok, #file_info{type = directory}} ->
             load_cache(Target, Root, ReleaseHash, ArchiveHash);
@@ -281,6 +331,14 @@ prepare(Release, Archive, CacheDir0, Opts) when is_binary(Archive), is_map(Opts)
         {error, Reason} -> fail({cache_directory, Reason})
     end;
 prepare(_, _, _, _) -> fail(invalid_media_input).
+
+release_hash(Release) ->
+    hex(crypto:hash(sha256,term_to_binary(maps:with(
+        [id,source_url,license,license_evidence,title,artist,tags],Release)))).
+
+release_target(Root,ReleaseHash,ArchiveHash) ->
+    Key=hex(crypto:hash(sha256,<<ReleaseHash/binary,ArchiveHash/binary>>)),
+    filename:join(Root,binary_to_list(Key)).
 
 limits(Opts) when is_map(Opts) ->
     #{archive => bounded(max_archive_bytes, Opts, 256*?MIB, 256*?MIB),

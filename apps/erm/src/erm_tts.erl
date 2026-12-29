@@ -107,10 +107,27 @@ response({ok, #{tts := _}}, _, _) ->
     undefined;
 response({ok, #{action := answer, text := Text}}, _, _) ->
     Text;
-response({ok, #{playing := Title}}, _, playful) ->
-    ["Playing ", Title, ". Excellent choice. No pressure."];
-response({ok, #{playing := Title}}, _, _) ->
-    ["Playing ", Title];
+response({ok, #{playing := Title}}, _, Personality) ->
+    case spoken_tag(Title) of
+        <<>> -> undefined;
+        Name when Personality =:= playful -> ["Playing ", Name, ". Excellent choice. No pressure."];
+        Name -> ["Playing ", Name]
+    end;
+response({ok, #{title := Title, artist := Artist}}, Command, _) ->
+    %% A custom handler may return metadata too. Only speak it in response
+    %% to an explicit now-playing question, never on track transitions.
+    try erm_voice_intent:parse(Command) of
+        {ok, #{action := now_playing}} ->
+            case {spoken_tag(Title), spoken_tag(Artist)} of
+                {<<>>, _} -> undefined;
+                {Name, <<>>} -> Name;
+                {Name, <<"Unknown artist">>} -> Name;
+                {Name, By} -> <<Name/binary, " by ", By/binary>>
+            end;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end;
 response(ok, Command, Personality) ->
     try erm_voice_intent:parse(Command) of
         {ok, #{action := tts}} -> undefined;
@@ -131,6 +148,15 @@ response({error, _}, _, _) ->
     "I couldn't complete that request.";
 response(_, _, _) ->
     undefined.
+
+%% Never read a path, URL or multiline metadata field into the room.
+spoken_tag(Tag) when is_binary(Tag), byte_size(Tag) =< 512 ->
+    case binary:match(Tag, [<<"/">>, <<"\\">>, <<0>>, <<"\n">>, <<"\r">>]) of
+        nomatch -> Tag;
+        _ -> <<>>
+    end;
+spoken_tag(_) -> <<>>.
+
 acknowledgement(pause, playful) -> "Paused. Take your time.";
 acknowledgement(stop, playful) -> "Stopped. Peace at last.";
 acknowledgement(play, playful) -> "Playing. Let's improve the atmosphere.";

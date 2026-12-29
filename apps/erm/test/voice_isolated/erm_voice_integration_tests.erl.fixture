@@ -53,3 +53,122 @@ missing_later_track_skipped_test() ->
             ?assertEqual(nomatch, binary:match(Body, <<"missing.flac">>))
     after 1000 -> error(no_playlist_loaded)
     end.
+
+%% Real wake coordinator, local music planner and DJ session. Only the
+%% catalogue/player use the existing in-memory DJ fixture.
+wake_and_listen_share_one_mix_test() ->
+    with_dj(fun() ->
+        Query = <<"play ambient from Ektoplazm">>,
+        ok = erm_voice:transcript(<<"Hey computer, ", Query/binary>>, ["computer"]),
+        await_command(1),
+        ?assertMatch(#{enabled := true, last_request := Query,
+                       context := #{source := ektoplazm, tags := [<<"ambient">>]},
+                       current := #{id := <<"a">>}}, erm_dj_session:status()),
+        command("next track", 2),
+        ?assertMatch(#{current := #{id := <<"b">>}}, erm_dj_session:status()),
+        command("previous", 3),
+        ?assertMatch(#{current := #{id := <<"a">>}}, erm_dj_session:status()),
+        command("pause music", 4),
+        ?assertEqual(true, erm_dj_session_fixture:get(pause)),
+        command("resume music", 5),
+        ?assertEqual(false, erm_dj_session_fixture:get(pause)),
+        command("faster", 6),
+        ?assertMatch(#{context := #{source := ektoplazm, tags := [<<"ambient">>],
+                                    tempo := 120}}, erm_dj_session:status()),
+        command("stop", 7),
+        ?assertMatch(#{enabled := false, phase := idle}, erm_dj_session:status()),
+        ?assertEqual(true, erm_dj_session_fixture:get(idle)),
+        command("pause", 8),
+        receive {mpv, pause, []} -> ok after 500 -> error(no_playlist_control) end
+    end).
+
+wake_stop_cancels_pending_selection_test() ->
+    with_dj(fun() ->
+        hold_selection(),
+        command("stop music", 2),
+        ?assertEqual(0, erm_dj_session_fixture:get(plays)),
+        ?assertEqual(false, maps:get(enabled, erm_dj_session:status()))
+    end).
+
+hold_selection() ->
+    erm_dj_session_fixture:set(missing, {rows, [#{id => <<"a">>, title => <<"A">>,
+                                                source => ektoplazm_catalog}]}),
+    erm_dj_session_fixture:set({hold, <<"a">>}, self()),
+    ok = erm_voice:command("DJ, play jazz"),
+    receive {preparing, <<"a">>, _} -> ok after 1000 -> error(no_preparation) end.
+
+named_song_takes_over_only_after_valid_lookup_test() ->
+    with_dj(fun() ->
+        hold_selection(),
+        File = filename:join(os:getenv("VOICE_TEST_TMP"), "Named.flac"),
+        ok = file:write_file(File, <<>>),
+        persistent_term:put(voice_test_tracks, [{0, #track{id = 7, path = File, title = "Moonlight"}}]),
+        ?assertEqual({error, song_not_found},
+                     erm_voice_media:execute(#{action => play_song, query => <<"Unknown">>}, #{})),
+        ?assertMatch(#{enabled := true, busy := true}, erm_dj_session:status()),
+        ?assertMatch({ok, #{playing := <<"Moonlight">>}},
+                     erm_voice_media:execute(#{action => play_song, query => <<"Moonlight">>}, #{})),
+        ?assertMatch(#{enabled := false, busy := false}, erm_dj_session:status()),
+        ?assertEqual(0, erm_dj_session_fixture:get(plays))
+    end).
+
+now_playing_uses_confirmed_dj_path_test() ->
+    with_dj(fun() ->
+        setup(playing),
+        M = erm_dj_session_fixture,
+        M:set(missing, {rows, [#{id => <<"cached">>, title => <<"Last Light">>,
+                               artist => <<"Aster">>, path => <<"/actual.flac">>}]}),
+        command("play ambient", 1),
+        ?assertEqual({ok, #{title => <<"Last Light">>, artist => <<"Aster">>}},
+                     erm_voice_media:execute(#{action => now_playing}, #{})),
+        M:set(missing, {rows, [#{id => <<"other">>, title => <<"Stale">>, path => <<"/other.flac">>}]}),
+        command("play jazz", 2),
+        persistent_term:put(voice_test_tracks, []),
+        ?assertEqual({error, playback_not_in_playlist},
+                     erm_voice_media:execute(#{action => now_playing}, #{}))
+    end).
+
+voice_dj_preserves_song_selection_and_permit_test() ->
+    with_dj(fun() ->
+        ?assertMatch({ok, #{action := play_song, query := <<"Moonlight">>}},
+                     erm_voice_intent:plan("play Moonlight", #{})),
+        ?assertMatch({ok, #{action := play_song, query := <<"Ambient">>}},
+                     erm_voice_intent:plan("play song Ambient", #{})),
+        ?assertMatch({ok, #{action := dj_request}},
+                     erm_voice_intent:plan("play music by Aster", #{})),
+        ?assertMatch({ok, #{action := dj_request}},
+                     erm_voice_intent:plan("play ambient cached only", #{})),
+        ?assertMatch({ok, #{action := dj_request}},
+                     erm_voice_intent:plan("more like this", #{})),
+        put(erm_voice_job_ref, make_ref()),
+        try
+            ?assertEqual({error, cancelled},
+                erm_voice_media:execute(#{action => dj_request, query => <<"play jazz">>}, #{})),
+            ?assertEqual({error, cancelled}, erm_voice_media:execute(#{action => next}, #{})),
+            ?assertMatch(#{enabled := false, busy := false}, erm_dj_session:status())
+        after erase(erm_voice_job_ref) end
+    end).
+
+with_dj(Fun) ->
+    setup(normal),
+    M = erm_dj_session_fixture,
+    M:reset(),
+    {ok, DJ} = erm_dj_session:start_link(#{match_module => M, player_module => M,
+        observe_player => false, llm_enabled => false, prefetch_limit => 0}),
+    {ok, Voice} = erm_voice:start_link(#{settle_ms => 50}),
+    try Fun()
+    after gen_server:stop(Voice), gen_server:stop(DJ), ets:delete(M)
+    end.
+
+command(Text, N) ->
+    ok = erm_voice:command(Text),
+    await_command(N).
+
+await_command(N) -> await_command(N, 150).
+await_command(_, 0) -> error({command_timeout, erm_voice:status(), erm_dj_session:status()});
+await_command(N, Tries) ->
+    case {erm_voice:status(), erm_dj_session:status()} of
+        {#{completed := N, busy := false, last_result := R}, #{busy := false}} ->
+            ?assert(R =:= ok orelse R =:= {ok, #{dj => accepted}});
+        _ -> timer:sleep(10), await_command(N, Tries - 1)
+    end.
