@@ -10,8 +10,11 @@ export XDG_CACHE_HOME="$tmp/cache"
 for file in "$here"/*.erl.fixture; do
     cp "$file" "$tmp/$(basename "$file" .fixture)"
 done
+cp "$here/../dj_session_isolated/erm_dj_session_fixture.erl.fixture" "$tmp/erm_dj_session_fixture.erl"
 include=${ERM_INCLUDE:-"$root/apps/erm/include"}
 erlc -Werror -I "$include" -o "$tmp" \
+    "$root/apps/erm/src/erm_dj_intent.erl" \
+    "$root/apps/erm/src/erm_dj_session.erl" \
     "$root/apps/erm/src/erm_voice.erl" \
     "$root/apps/erm/src/erm_voice_boundary.erl" \
     "$root/apps/erm/src/erm_voice_intent.erl" \

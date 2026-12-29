@@ -54,20 +54,30 @@ rank_matches(Allowed, Context, Recent, Limit) ->
 %% Source lookups already return every eligible row for this source. An
 %% unrelated filesystem scan cannot explain an empty result.
 diagnostic_candidates(Tracks, #{source:=ektoplazm}) -> Tracks;
+diagnostic_candidates(Tracks, #{cached_only:=true}) -> Tracks;
 diagnostic_candidates(Tracks, _) ->
     case candidates() of {ok,Ts}->Ts; _->Tracks end.
 
 candidates() -> candidates(#{}, wait).
 
 candidates(Context, Mode) -> guarded(fun() ->
-    case erm_dj:start() of
-        {ok, _} when map_get(source, Context) =:= ektoplazm -> ektoplazm_candidates();
+    %% Cached-only selection can reopen an existing local index without
+    %% starting its crawler, including when the query has no matches.
+    Start = case maps:get(cached_only,Context,false) of
+        true -> erm_dj:start_cached();
+        _ -> erm_dj:start()
+    end,
+    case Start of
+        {ok, _} when map_get(source, Context) =:= ektoplazm -> ektoplazm_candidates(Context);
         {ok, _} ->
             Remote = erm_dj:catalog_tracks(),
             LocalMode = case Remote of [] -> wait; _ -> Mode end,
             case local_candidates(Context, LocalMode) of
-                {local_pending,Local} -> {local_pending,Local ++ Remote};
-                {ok,Local} -> first_candidates(Local ++ Remote);
+                %% A cold index can still be scanning user folders while
+                %% the independent manual cache already has usable rows.
+                {local_pending,[]} -> {local_pending,combine(manual_tracks(),Remote)};
+                {local_pending,Local} -> {local_pending,combine(Local,Remote)};
+                {ok,Local} -> first_candidates(combine(Local,Remote),Context);
                 _ when Remote =/= [] -> {ok,Remote};
                 Error -> Error
             end;
@@ -78,10 +88,13 @@ end).
 %% The Ektoplazm catalog and previously downloaded Ektoplazm releases are
 %% independent of the user's media directories. Keep legacy cache entries
 %% behind the same file and licence checks as normal mixed-library requests.
-ektoplazm_candidates() ->
-    Cached = case erm_dj:tracks() of {ok,Rows} -> index_tracks([],Rows); _ -> [] end,
+manual_tracks() ->
+    case erm_dj:tracks() of {ok,Rows} -> index_tracks([],Rows); _ -> [] end.
+
+ektoplazm_candidates(Context) ->
+    Cached = manual_tracks(),
     case whereis(erm_dj_catalog) of
-        undefined when Cached =/= [] -> {ok,Cached};
+        undefined when Cached =/= []; map_get(cached_only,Context) =:= true -> {ok,Cached};
         undefined ->
             case erm_dj_catalog:status() of
                 #{state:=disabled} -> {error,catalog_disabled};
@@ -91,13 +104,19 @@ ektoplazm_candidates() ->
         _ ->
             case erm_dj_catalog:candidates() of
                 {ok,Remote} ->
-                    %% Prefer the managed catalog if a recording shares an ID.
-                    Ids = maps:from_keys([maps:get(id,T) || T <- Remote],true),
-                    first_candidates(Remote ++ [T || T <- Cached, not is_map_key(maps:get(id,T),Ids)]);
+                    first_candidates(combine(Cached,Remote),Context);
                 _ when Cached =/= [] -> {ok,Cached};
                 Error -> Error
             end
     end.
+
+%% Manual ZIP and managed recordings have different identities and licence
+%% evidence. Preserve the managed authority on an unexpected ID collision.
+combine(Local,[]) -> Local;
+combine([],Remote) -> Remote;
+combine(Local,Remote) ->
+    Ids = maps:from_keys([maps:get(id,T) || T <- Remote],true),
+    [T || T <- Local, not is_map_key(maps:get(id,T),Ids)] ++ Remote.
 
 %% Local search keeps its existing revision-based postings. The independent
 %% Ektoplazm catalog supplies metadata even without a running playlist.
@@ -139,12 +158,13 @@ legacy_candidates(wait) ->
 %% With an empty local library, a first request can arrive while the new
 %% catalog is reading the starter or its first page. Wait in the matching worker;
 %% diagnostics and matches with any existing candidates return immediately.
-first_candidates([]) ->
+first_candidates(Tracks,#{cached_only:=true}) -> {ok,Tracks};
+first_candidates([],_) ->
     case whereis(erm_dj_catalog) of
         undefined -> {ok,[]};
         _ -> await_first_page(erlang:monotonic_time(millisecond) + 15000)
     end;
-first_candidates(Tracks) -> {ok,Tracks}.
+first_candidates(Tracks,_) -> {ok,Tracks}.
 
 await_first_page(Deadline) ->
     case erm_dj_catalog:status() of
@@ -211,7 +231,7 @@ catalogue_diagnostics(Tracks) ->
 match_diagnostics(Tracks, Context) ->
     BeforeTempo = [T || T <- Tracks, matches(T,maps:remove(tempo,Context))],
     BeforeGenre = [T || T <- Tracks, matches(T,maps:remove(tags,Context))],
-    (catalogue_diagnostics(Tracks))#{request => maps:with([source,artist,tags,tempo],Context),
+    (catalogue_diagnostics(Tracks))#{request => maps:with([source,cached_only,artist,title,album,tags,tempo,mood,preferred_tags],Context),
         before_tempo => length(BeforeTempo),
         before_genre => length(BeforeGenre),
         bpm_tagged_before_tempo => length([T || T <- BeforeTempo,maps:is_key(bpm,T)]),
@@ -250,13 +270,21 @@ rank(Tracks, Context, Limit) ->
 %% A scalar BPM request allows a small musical neighbourhood. Explicit ranges
 %% are inclusive and exact. Unknown BPM never satisfies a tempo constraint.
 matches(T, C) ->
+    available(T,C) andalso
     source_matches(maps:get(source,T,undefined),maps:get(source,C,undefined)) andalso
-    artist_matches(T,maps:get(artist,C,undefined)) andalso
+    field_matches(artist,T,C) andalso field_matches(title,T,C) andalso
+    field_matches(album,T,C) andalso
     tags_match(maps:get(tags,T,[]),maps:get(tags,C,[])) andalso
     tempo_matches(maps:get(bpm,T,undefined),maps:get(tempo,C,undefined)).
 
+available(#{source:=ektoplazm_catalog}=T,#{cached_only:=true}) -> maps:get(cached,T,false) =:= true;
+available(#{source:=S},#{cached_only:=true}) -> S =:= playlist orelse S =:= ecdj;
+available(_,#{cached_only:=true}) -> false;
+available(_,_) -> true.
+
 constrain(Tracks, Context, Recent) ->
-    Matching = [T || T <- Tracks, matches(T,Context)],
+    Mode = maps:with([cached_only],Context),
+    Matching = [maps:merge(T,Mode) || T <- Tracks, matches(T,Context)],
     Fresh = [T || T <- Matching, not lists:member(maps:get(id,T),Recent)],
     case Fresh of
         [] ->
@@ -273,8 +301,11 @@ source_matches(ektoplazm_catalog,ektoplazm) -> true;
 source_matches(ecdj,ektoplazm) -> true;
 source_matches(_,_) -> false.
 
-artist_matches(_, undefined) -> true;
-artist_matches(T, Artist) -> fold(maps:get(artist,T,<<>>)) =:= fold(Artist).
+field_matches(Key,T,C) ->
+    case maps:get(Key,C,undefined) of
+        undefined -> true;
+        Value -> fold(maps:get(Key,T,<<>>)) =:= fold(Value)
+    end.
 tags_match(_, []) -> true;
 tags_match(Tags, Requested) when is_list(Requested) ->
     lists:all(fun(R) -> lists:any(fun(T) -> genre_match(T,R) end,Tags) end, Requested);
@@ -291,7 +322,8 @@ tempo_matches(B, Target) when is_number(B),is_number(Target) -> abs(B-Target) =<
 tempo_matches(_, _) -> false.
 
 rank_context(C, Recent) ->
-    Base = (maps:without([source,artist,tempo],C))#{recent_ids => lists:sublist(Recent,100)},
+    Base = (maps:without([source,artist,title,album,tempo],C))#{
+        cache_first => true, recent_ids => lists:sublist(Recent,100)},
     case maps:get(tempo,C,undefined) of
         #{min:=Min,max:=Max} -> Base#{target_bpm => round((Min+Max)/2)};
         B when is_number(B) -> Base#{target_bpm => round(B)};
@@ -299,7 +331,11 @@ rank_context(C, Recent) ->
     end.
 
 prepare(#{source:=ektoplazm_catalog,id:=Id,score:=Score}=Track) ->
-    case erm_dj_catalog:prepare(Id,Score) of
+    Result = case maps:get(cached_only,Track,false) of
+        true -> erm_dj_catalog:prepare_cached(Id,Score);
+        _ -> erm_dj_catalog:prepare(Id,Score)
+    end,
+    case Result of
         {ok,Media} -> {ok,Track#{media=>Media,path=>text(maps:get(local_path,Media))}};
         Error -> Error
     end;
@@ -323,6 +359,18 @@ play(#{source:=ektoplazm_catalog,id:=Id,media:=Media}=Track) -> guarded(fun() ->
         Error -> Error
     end
 end);
+play(#{source:=ecdj,id:=Id,cached_only:=true}) ->
+    %% erm_dj:play/1 can fall back to a download if a manual row vanished.
+    case erm_dj:cached_track(Id) of
+        {ok,T} -> case permitted_job() of
+            false -> {error,cancelled};
+            true -> case erm_dj_media:play(T) of
+                ok -> record_started(Id,(cached(T))#{cached_only=>true});
+                Error -> Error
+            end
+        end;
+        Error -> Error
+    end;
 play(#{source:=ecdj,id:=Id}) ->
     case permitted_job() of
         false -> {error,cancelled};
@@ -374,12 +422,12 @@ stage_source(#{source:=ektoplazm_catalog,id:=Id,media:=#{id:=Id}=Media}=Track) -
         end;
         Error -> Error
     end;
-stage_source(#{source:=ecdj,id:=Id}) ->
+stage_source(#{source:=ecdj,id:=Id}=Track) ->
     case whereis(playlist) of
         undefined -> {error,playlist_not_started};
         _ -> case erm_dj:cached_track(Id) of
             {ok,Media} -> case erm_dj_media:verify_track(Media) of
-                ok -> {ok,cached(Media),maps:get(media_format,Media)};
+                ok -> {ok,maps:merge(cached(Media),maps:with([cached_only],Track)),maps:get(media_format,Media)};
                 Error -> Error
             end;
             Error -> Error

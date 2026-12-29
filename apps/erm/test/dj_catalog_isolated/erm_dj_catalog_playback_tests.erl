@@ -106,6 +106,60 @@ previous_releases_discarded_successor_with_a_two_track_quota_test() ->
         ?assertMatch(#{charged_bytes:=Quota,quota_bytes:=Quota},erm_dj_catalog:status())
     end).
 
+resident_wins_a_broad_request_without_fetching_test() ->
+    with_catalog(fun(_) ->
+        {ok,[_,_,#{id:=Resident}]}=erm_dj_match:recommend(#{source=>ektoplazm},[],3),
+        {ok,_}=erm_dj_catalog:prepare(Resident,0),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>0}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        ?assertMatch(#{current:=#{id:=Resident}},erm_dj_session:status()),
+        ?assertEqual(1,lists:sum([?F:count({fetch,?F:id(I)}) || I<-[1,2,3]]))
+    end).
+
+cached_only_rotates_without_fetch_or_repair_test() ->
+    with_catalog(fun(_) ->
+        [A,B,C]=[?F:id(I) || I<-[1,2,3]],
+        {ok,_}=erm_dj_catalog:prepare(A,0),
+        {ok,_}=erm_dj_catalog:prepare(B,0),
+        ?F:toggle(fetch_offline,true),
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks cached only">>),
+        lists:foreach(fun(_) ->
+            until(fun()->case erm_dj_session:status() of
+                #{phase:=playing,context:=#{cached_only:=true},prefetch:=#{staged:=#{}}}->true;
+                _->false end end),
+            #{current:=#{id:=Old}}=erm_dj_session:status(),
+            ok=erm_mpv_proc:finish_current(),
+            until(fun()->case erm_dj_session:status() of
+                #{current:=#{id:=New}}->New=/=Old; _->false end end)
+        end,lists:seq(1,4)),
+        ?assertEqual([1,1,0],[?F:count({fetch,Id}) || Id<-[A,B,C]])
+    end).
+
+cache_only_miss_keeps_previous_and_next_local_test() ->
+    with_catalog(#{quota_bytes=>erm_dj_ipfs:charge(byte_size(?F:audio()))},fun(_) ->
+        {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>0}),
+        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
+        #{current:=#{id:=First},queue:=[#{id:=Second}|_]}=erm_dj_session:status(),
+        whereis(erm_dj_session)!{dj_mpv_event,#{<<"event">>=><<"end-file">>,
+                                 <<"playlist_entry_id">>=>1,<<"reason">>=><<"eof">>}},
+        until(fun()->case erm_dj_session:status() of
+            #{current:=#{id:=Second},phase:=playing}->true; _->false end end),
+        ?assertEqual([Second],erm_dj_catalog:cached_ids()),
+        ok=erm_dj_session:request(<<"play forest from ektoplazm cached only">>),
+        until(fun()->maps:get(phase,erm_dj_session:status())=:=error end),
+        ?assertMatch(#{enabled:=true,context:=#{cached_only:=true}},erm_dj_session:status()),
+        ok=erm_dj_session:request(<<"previous">>),
+        until(fun()->not maps:get(busy,erm_dj_session:status()) end),
+        ?assertMatch(#{last_error:={catalog_fetch,not_cached},current:=#{id:=Second}},erm_dj_session:status()),
+        ok=erm_dj_session:next(),
+        until(fun()->not maps:get(busy,erm_dj_session:status()) end),
+        ?assertEqual(1,?F:count({fetch,First})),
+        ?assertEqual(2,lists:sum([?F:count({fetch,?F:id(I)}) || I<-[1,2,3]]))
+    end).
+
 zero_prefetch_keeps_future_tracks_metadata_only_test() ->
     with_catalog(fun(_) ->
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>0}),
@@ -130,10 +184,11 @@ foreground_selection_has_priority_over_speculative_cache_test_() ->
 
 foreground_evicts_unprepared_track(Limit) ->
     with_catalog(#{quota_bytes=>erm_dj_ipfs:charge(byte_size(?F:audio()))},fun(_) ->
-        {ok,[#{id:=First},_,#{id:=Third}]}=erm_dj_match:recommend(#{source=>ektoplazm},[],3),
+        %% Explicit genre outranks a resident outside that genre.
+        First=?F:id(1),Third=?F:id(3),
         {ok,_}=erm_dj_catalog:prepare(Third,0),
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,prefetch_limit=>Limit}),
-        ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
+        ok=erm_dj_session:request(<<"play ambient from ektoplazm">>),
         until(fun()->maps:get(phase,erm_dj_session:status())=:=playing end),
         ?assertMatch(#{current:=#{id:=First}},erm_dj_session:status()),
         ?assertEqual([First],erm_dj_catalog:cached_ids()),
@@ -147,8 +202,10 @@ two_track_lookahead_refills_within_quota_test() ->
         until(fun()->maps:get(candidates,erm_dj_catalog:status())=:=20 end),
         ok=erm_dj:set_policy(#{excluded_tags=>[<<"goa">>,<<"morning">>]}),
         {ok,Rows}=erm_dj_match:recommend(#{source=>ektoplazm},[],8),
-        [First,Second,Third,Fourth,Fifth|_]=[Id || #{id:=Id}<-Rows],
-        %% A previously cached recommendation outside the window is evictable.
+        [First,Second,Third,Fourth|_]=[Id || #{id:=Id}<-Rows],
+        %% A previously cached release excluded by policy stays evictable.
+        Fifth=?F:id(6),
+        ?assertNot(lists:any(fun(T)->maps:get(id,T)=:=Fifth end,Rows)),
         {ok,_}=erm_dj_catalog:prepare(Fifth,0),
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false,
                                            queue_depth=>6,prefetch_limit=>2}),
@@ -168,7 +225,7 @@ two_track_lookahead_refills_within_quota_test() ->
         ?assertMatch(#{charged_bytes:=Quota,quota_bytes:=Quota},erm_dj_catalog:status())
     end).
 
-unmatched_request_preserves_the_playing_mix_for_next_test() ->
+unmatched_request_preserves_auto_and_typed_next_test() ->
     with_catalog(fun(_) ->
         {ok,_}=erm_dj_session:start_link(#{llm_enabled=>false,observe_player=>false}),
         ok=erm_dj_session:request(<<"play ektoplazm tracks">>),
@@ -181,15 +238,14 @@ unmatched_request_preserves_the_playing_mix_for_next_test() ->
         #{current:=#{id:=First},last_error:={no_matching_tracks,#{request:=#{tags:=[<<"morning">>]}}}}=
             erm_dj_session:status(),
         ?assertEqual(1,ets:lookup_element(dj_playback_fixture,count,2)),
-        %% Finishing the old entry while the error is displayed must leave the
-        %% saved queue intact until the listener asks to advance.
-        whereis(erm_dj_session)!{dj_mpv_event,#{<<"event">>=><<"end-file">>,
-            <<"playlist_entry_id">>=>1,<<"reason">>=><<"eof">>}},
+        %% A rejected request leaves an active mix on Auto. Drive a real
+        %% transition in the fixture rather than asking the listener to skip.
         ?assertEqual(Queue,maps:get(queue,erm_dj_session:status())),
-        ?assertNotEqual(nomatch,binary:match(maps:get(message,erm_dj_session:status()),
-            <<"Next to continue your mix">>)),
-        ok=erm_dj_session:next(),
-        until_observed({transport_next,Second,Mix},fun erm_dj_session:status/0,
+        ?assertMatch(#{enabled:=true},erm_dj_session:status()),
+        until(fun()->case erm_dj_session:status() of
+            #{prefetch:=#{staged:=#{id:=Second}}}->true; _->false end end),
+        ok=erm_mpv_proc:finish_current(),
+        until_observed({auto_advance,Second,Mix},fun erm_dj_session:status/0,
             fun(S)->case S of
                 #{phase:=playing,current:=#{id:=Second},context:=Mix}->true;
                 _->false

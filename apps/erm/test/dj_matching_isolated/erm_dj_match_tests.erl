@@ -26,6 +26,28 @@ source_constraint_survives_repeat_rotation_test() ->
     ?assertEqual([Cached],erm_dj_match:constrain([Local,Remote,Cached],C,[<<"remote">>,<<"manual">>])),
     ?assertEqual([],erm_dj_match:constrain([Local],C,[])).
 
+cached_only_is_hard_even_after_rotation_test() ->
+    T = (music(<<"x">>,<<"A">>,[<<"ambient">>],90))#{source=>ektoplazm_catalog,album=><<"One">>},
+    Cold = T#{id=><<"cold">>},
+    Hot = T#{id=><<"hot">>,cached=>true},
+    Manual = T#{source=>ecdj,id=><<"manual">>},
+    Local = T#{source=>playlist,id=><<"local">>},
+    C = #{source=>ektoplazm,cached_only=>true,album=><<"one">>,title=><<"X">>},
+    ?assertEqual([Hot#{cached_only=>true}],erm_dj_match:constrain([Cold,Hot,Manual,Local],C,
+                 [<<"manual">>,<<"hot">>])),
+    ?assertEqual([],erm_dj_match:constrain([Cold,Local],C,[])),
+    ?assertNot(erm_dj_match:matches(Hot,C#{album=><<"Somewhere">>})),
+    ?assertNot(erm_dj_match:matches(Hot,C#{title=><<"x y">>})),
+    ?assert(erm_dj_match:matches(Local,maps:remove(source,C))),
+    ?assertEqual([Cold],erm_dj_match:constrain([Cold,Hot],maps:remove(cached_only,C),[<<"hot">>])).
+
+cache_only_cold_source_returns_without_catalog_test() -> with_root(fun(D) ->
+    start_playlist(D),start_dj(D,#{}),
+    ?assertMatch({error,{empty_library,#{request:=#{cached_only:=true}}}},
+                 erm_dj_match:recommend(#{source=>ektoplazm,cached_only=>true},[],8)),
+    ?assertEqual(undefined,whereis(erm_dj_catalog))
+end).
+
 tempo_boundaries_and_unknown_test() ->
     T = music(<<"one">>, <<"Artist">>, [], 120),
     ?assert(erm_dj_match:matches(T, #{tempo => #{min => 120, max => 125}})),

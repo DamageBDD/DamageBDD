@@ -10,6 +10,24 @@ parse(Text) ->
     end.
 parse_media(Text) ->
     T = erm_voice_boundary:normalize(Text),
+    case T of
+        <<"dj ", _/binary>> -> addressed_dj(Text, 1);
+        <<"ecai dj ", _/binary>> -> addressed_dj(Text, 2);
+        _ -> media_command(T, Text)
+    end.
+
+%% Explicitly addressed free-form requests use Listen's configured planner.
+%% Preserve the fast path for priority Stop/Pause and rejected commands.
+addressed_dj(Text, Skip) ->
+    Raw = erm_voice_boundary:suffix(unicode:characters_to_binary(Text), Skip),
+    case media_command(erm_voice_boundary:normalize(Raw), Raw) of
+        unknown -> dj_request(Raw);
+        {ok, #{action := play_song}} -> dj_request(Raw);
+        {ok, #{action := A}} when A =:= ask; A =:= ecai -> {error, unsupported_action};
+        Other -> Other
+    end.
+
+media_command(T, Text) ->
     case volume_input(Text) of
         not_volume -> parse_text(T, Text);
         Result -> Result
@@ -45,6 +63,8 @@ parse_text(T, Raw) ->
         <<"skip">> ->
             action(next);
         <<"skip song">> ->
+            action(next);
+        <<"skip track">> ->
             action(next);
         <<"previous">> ->
             action(previous);
@@ -124,9 +144,40 @@ plan(Text, Opts) ->
     case parse(Text) of
         {ok, #{action := ask, query := Q}} -> answer(Q, [], Opts);
         {ok, #{action := ecai, query := Q}} -> ecai_answer(Q, Opts);
-        unknown -> classify(Text, Opts);
+        {ok, #{action := play_song}} = Song -> music_request(Text, Song);
+        unknown ->
+            case music_request(Text, unknown) of
+                unknown -> classify(Text, Opts);
+                Result -> Result
+            end;
         Other -> Other
     end.
+
+%% The local parser can identify a selection, but only the live DJ has the
+%% current track and mix needed to resolve relative requests. Keep the raw text.
+music_request(Text, Fallback) ->
+    T = erm_voice_boundary:normalize(Text),
+    case music_cue(T) andalso whereis(erm_dj_session) =/= undefined of
+        false -> Fallback;
+        true ->
+            case erm_dj_intent:parse(Text) of
+                {ok, #{action := select}} -> dj_request(Text);
+                {error, Reason} when Reason =:= needs_tempo_reference; Reason =:= needs_track_reference ->
+                    dj_request(Text);
+                {error, _} = Error -> Error;
+                _ -> Fallback
+            end
+    end.
+
+%% A literal title can be a genre or even the name of a control.
+music_cue(<<"play song ", _/binary>>) -> false;
+music_cue(T) ->
+    re:run(T, "^(?:(?:please )?(?:play|put on)|more|same artist|make it|something|"
+              "(?:a little )?(?:faster|slower))\\b|\\bcached? only$",
+           [{capture, none}]) =:= match.
+
+%% Internal only. The voice classifier's allowlist cannot generate DJ requests.
+dj_request(Text) -> {ok, #{action => dj_request, query => unicode:characters_to_binary(Text)}}.
 
 builtin_names() ->
     [

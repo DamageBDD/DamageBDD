@@ -127,6 +127,7 @@ control_test() ->
     ?assertEqual({ok, #{action => pause}}, erm_dj_intent:parse(<<"PAUSE!">>)),
     ?assertEqual({ok, #{action => pause}}, erm_dj_intent:parse(<<"  pause   music  ">>)),
     ?assertEqual({ok, #{action => next}}, erm_dj_intent:parse(<<"next track">>)),
+    ?assertEqual({ok, #{action => previous}}, erm_dj_intent:parse(<<"previous track">>)),
     ?assertEqual({ok, #{action => volume, value => 42}}, erm_dj_intent:parse(<<"set volume to 42 percent">>)),
     ?assertEqual({error, invalid_volume}, erm_dj_intent:parse(<<"volume -5">>)),
     ?assertEqual({error, invalid_volume}, erm_dj_intent:parse(<<"volume 3.5">>)),
@@ -139,6 +140,57 @@ relative_tempo_test() ->
     ?assertEqual({ok, #{action => select, context => C#{tempo => 70}}},
         erm_dj_intent:plan(<<"a little slower">>, #{context => C})),
     ?assertEqual({error, needs_tempo_reference}, erm_dj_intent:plan(<<"faster">>, #{})).
+
+offline_mood_preferences_test() ->
+    O = #{llm_enabled=>false},
+    {ok,#{context:=C}} = erm_dj_intent:plan(<<"Play calm jazz by A at 95 BPM">>,O),
+    ?assertMatch(#{artist:=<<"A">>,tags:=[<<"jazz">>],tempo:=95,mood:=<<"calm">>},C),
+    ?assert(lists:member(<<"downtempo">>,maps:get(preferred_tags,C))),
+    {ok,#{context:=F}} = erm_dj_intent:plan(<<"Play music for focus from Ektoplazm">>,O),
+    ?assertMatch(#{source:=ektoplazm,mood:=<<"focus">>},F),
+    ?assert(lists:member(<<"ambient">>,maps:get(preferred_tags,F))),
+    ?assertNot(maps:is_key(tempo,F)),
+    ?assertNot(maps:is_key(tags,F)),
+    ?assertMatch({ok,#{context:=#{tags:=[<<"uplifting">>]}}},
+                 erm_dj_intent:plan(<<"Play uplifting from Ektoplazm">>,O)),
+    ?assertMatch({ok,#{context:=#{artist:=<<"No Doubt">>}}},
+                 erm_dj_intent:plan(<<"play by No Doubt">>,O)).
+
+cached_only_and_relative_music_test() ->
+    ?assertEqual({ok,#{action=>select,context=>#{cached_only=>true}}},
+                 erm_dj_intent:parse(<<"play cached only">>)),
+    {ok,#{context:=Base}} = erm_dj_intent:parse(<<"play ambient from Ektoplazm at 90 BPM, cached only">>),
+    ?assertEqual(#{source=>ektoplazm,tags=>[<<"ambient">>],tempo=>90,cached_only=>true},Base),
+    O = #{context=>Base,current_track=>#{artist=><<"A">>,tags=>[<<"Dub">>,<<"Ambient">>],
+                                        path=><<"/private/path">>},llm_enabled=>false},
+    ?assertEqual({ok,#{action=>select,context=>Base#{preferred_tags=>[<<"ambient">>,<<"dub">>]}}},
+                 erm_dj_intent:plan(<<"more like this">>,O)),
+    ?assertEqual({ok,#{action=>select,context=>Base#{artist=><<"A">>}}},
+                 erm_dj_intent:plan(<<"same artist">>,O)),
+    {ok,#{context:=Mood}} = erm_dj_intent:plan(<<"make it more energetic">>,O),
+    ?assertEqual(Base,maps:without([mood,preferred_tags],Mood)),
+    ?assertEqual(<<"energetic">>,maps:get(mood,Mood)),
+    ?assertEqual({ok,#{action=>select,context=>Mood#{tempo=>100}}},
+                 erm_dj_intent:plan(<<"faster">>,O#{context=>Mood})),
+    ?assertEqual({error,needs_track_reference},erm_dj_intent:parse(<<"same artist">>)),
+    ?assertEqual({error,needs_track_reference},
+                 erm_dj_intent:plan(<<"more like this">>,O#{current_track=>#{artist=><<"Unknown artist">>}})).
+
+named_selection_and_model_test() ->
+    ?assertMatch({ok,#{context:=#{title:=<<"Stand By">>,artist:=<<"A">>}}},
+                 erm_dj_intent:parse(<<"play \"Stand By\" by A">>)),
+    ?assertMatch({ok,#{context:=#{album:=<<"Midsummer">>,source:=ektoplazm}}},
+                 erm_dj_intent:parse(<<"play album Midsummer from Ektoplazm">>)),
+    ?assertMatch({error,_},erm_dj_intent:parse(<<"play title /private/file">>)),
+    M = (model(<<"select">>,<<>>,[],0,0,0))#{<<"mood">>=><<"focus">>,<<"title">>=><<"Piece">>,
+                                            <<"album">>=><<"Archive">>,<<"source">>=><<>>},
+    ?assertMatch({ok,#{context:=#{mood:=<<"focus">>,title:=<<"Piece">>,album:=<<"Archive">>}}},
+                 erm_dj_intent:validate(M)),
+    lists:foreach(fun(Bad) ->
+        ?assertEqual({error,invalid_dj_intent},erm_dj_intent:validate(maps:merge(M,Bad)))
+    end,[#{<<"action">>=><<"pause">>},#{<<"mood">>=><<"run_shell">>},
+         #{<<"title">>=><<"https://example.invalid">>},#{<<"album">>=>123},
+         #{<<"cached_only">>=>true}]).
 
 malformed_tempo_test() ->
     [?assertMatch({error, _}, erm_dj_intent:parse(T)) || T <-

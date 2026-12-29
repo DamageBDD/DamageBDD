@@ -2,7 +2,7 @@
 -module(erm_dj).
 -behaviour(gen_server).
 -include_lib("kernel/include/file.hrl").
--export([start/0,start_link/0,start_link/1,child_spec/0,stop/0,status/0,
+-export([start/0,start_core/0,start_cached/0,start_link/0,start_link/1,child_spec/0,stop/0,status/0,
          discover/0,fetch/1,cache_release/1,releases/0,tracks/0,cached_track/1,
          recommend/2,recommend_tracks/3,recommend_indexed/3,catalog_tracks/0,record_play/1,
          player_changed/0,play/1,rate/2,set_policy/1,export_policy/0,import_policy/1,
@@ -12,21 +12,28 @@
 
 child_spec()->#{id=>?MODULE,start=>{?MODULE,start_link,[]},restart=>permanent,
                 shutdown=>5000,type=>worker,modules=>[?MODULE]}.
-start()->
+start()->start(normal).
+start_cached()->start(cached).
+start(Mode)->
     case start_core() of
         {ok,_}=OK ->
-            maybe_start_catalog(),
+            maybe_start_catalog(Mode),
             OK;
         Error -> Error
     end.
-maybe_start_catalog() ->
+maybe_start_catalog(Mode) ->
     %% Ordinary local/unsupervised DJ use still works without the optional
     %% catalog. In a desktop release the catalog owns its startup policy.
-    case whereis(erm_dj_catalog) =:= undefined andalso is_pid(whereis(erm_sup))
-         andalso code:ensure_loaded(erm_dj_catalog) =:= {module,erm_dj_catalog} of
+    case is_pid(whereis(erm_sup)) andalso
+         code:ensure_loaded(erm_dj_catalog) =:= {module,erm_dj_catalog} of
         true ->
-            case erm_dj_catalog:start() of
+            Result = case Mode of
+                normal -> erm_dj_catalog:start();
+                cached -> erm_dj_catalog:start_cached()
+            end,
+            case Result of
                 {ok,_} -> ok;
+                {error,no_cache} -> ok;
                 {error,catalog_disabled} -> ok;
                 {error,Reason} -> logger:warning("Ektoplazm index unavailable: ~p",[Reason])
             end;

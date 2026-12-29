@@ -16,6 +16,33 @@ roundtrip_cache_integrity_test() ->
         ?assertEqual({error,cached_file_changed},erm_dj_media:prepare_archive(release(),Zip,Dir,#{}))
     end).
 
+manual_release_reuses_verified_download_test() ->
+    with_cache(fun(Dir) ->
+        Zip=archive([{"track.mp3",<<255,251,144,100,0:8000>>}]),
+        URL= <<"https://ektoplazm.com/files/test-MP3.zip">>,
+        R=(release())#{downloads=>[#{format=>zip,url=>URL}]},
+        Fetch=fun(U,_) when U=:=URL -> {ok,Zip} end,
+        Offline=fun(_,_) -> {error,offline} end,
+        %% Importing unverified local input cannot populate a source index.
+        {ok,[T]}=erm_dj_media:prepare_archive(R,Zip,Dir,#{}),
+        ?assertEqual({error,offline},erm_dj_media:prepare_release(R,Dir,#{},Offline)),
+        ?assertEqual({ok,[T]},erm_dj_media:prepare_release(R,Dir,#{},Fetch)),
+        ?assertEqual({ok,[T]},erm_dj_media:prepare_release(R,Dir,#{},Offline)),
+        ?assertEqual({error,noncommercial_licence},
+                     erm_dj_media:prepare_release(R,Dir,#{commercial=>true},Offline)),
+        ?assertEqual({error,offline},erm_dj_media:prepare_release(R,Dir,#{max_entries=>4},Offline)),
+        Evidence=(maps:get(license_evidence,R))#{html_sha256=>binary:copy(<<"A">>,64)},
+        Other=R#{downloads=>[#{format=>zip,url=><<"https://ektoplazm.com/files/other.zip">>}]},
+        lists:foreach(fun(Changed) ->
+            ?assertEqual({error,offline},erm_dj_media:prepare_release(Changed,Dir,#{},Offline))
+        end,[Other,R#{license_evidence=>Evidence},R#{tracks=>[#{title=><<"changed">>}]}]),
+        ok=file:write_file(maps:get(local_path,T),<<"damaged">>),
+        ?assertEqual({error,cached_file_changed},erm_dj_media:prepare_release(R,Dir,#{},Offline)),
+        [Ref]=filelib:wildcard(filename:join([Dir,"ecdj-media-v1","download-*"])),
+        ok=file:delete(Ref),ok=file:make_symlink(maps:get(local_path,T),Ref),
+        ?assertEqual({error,unsafe_cache_entry},erm_dj_media:prepare_release(R,Dir,#{},Offline))
+    end).
+
 deflated_audio_bounded_test() ->
     with_cache(fun(Dir) ->
         Data= <<255,251,144,100,(binary:copy(crypto:strong_rand_bytes(8192),8))/binary>>,

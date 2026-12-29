@@ -3,7 +3,7 @@
 -module(erm_dj_session).
 -behaviour(gen_server).
 -export([start/0,start_link/0,start_link/1,child_spec/0,status/0,request/1,
-         listen/0,cancel_listen/0,toggle/0,next/0,previous/0,enable/1,permit/1]).
+         listen/0,cancel_listen/0,toggle/0,next/0,previous/0,enable/1,permit/1,transport_if_active/1]).
 -export([init/1,handle_call/3,handle_cast/2,handle_info/2,terminate/2,code_change/3]).
 
 child_spec()->#{id=>?MODULE,start=>{?MODULE,start_link,[]},restart=>permanent,
@@ -37,6 +37,14 @@ cancel_listen()->call(cancel_listen).
 toggle()->call_started(toggle).
 next()->call_started(next).
 previous()->call_started(previous).
+%% Wake commands must share the session's cancellation and queue handling.
+%% Test ownership and dispatch in a single call, without starting an idle DJ.
+transport_if_active(A) when A=:=play;A=:=pause;A=:=stop;A=:=next;A=:=previous;A=:=yield_to_playlist ->
+    case call({transport_if_active,A}) of
+        {error,dj_not_started}->idle;
+        Result->Result
+    end;
+transport_if_active(_)->{error,invalid_transport}.
 enable(B) when is_boolean(B)->call_started({enable,B});
 enable(_)->{error,invalid_enabled}.
 permit(Ref)->case whereis(?MODULE) of
@@ -53,11 +61,11 @@ init(O) when is_map(O)->
     State=initial(O),sync_protection(State),{ok,State};
 init(_)->{stop,invalid_dj_session_options}.
 initial(O)->#{opts=>O,enabled=>false,phase=>idle,
-    message=><<"Ask for an artist, genre or tempo.">>,context=>#{},current=>undefined,
+    message=><<"Try a mood, artist, genre or tempo, or ask for 'more like this'.">>,context=>#{},current=>undefined,
     queue=>[],prefetch=>undefined,preparing=>undefined,leased=>undefined,
     warm=>#{},staged=>undefined,staging=>undefined,retired=>#{},stage_error=>undefined,ranked=>false,
     rejected=>[],prefetch_error=>undefined,want_next=>false,pending_start=>undefined,skip_pending=>undefined,
-    recent=>[],unavailable=>[],history=>[],navigation=>undefined,
+    recent=>[],unavailable=>[],history=>[],navigation=>undefined,recovering=>false,
     last_request=><<>>,last_error=>undefined,job=>undefined,planner=>undefined,stage=>idle,
     socket=>undefined,entry=>undefined,ended=>#{},paused=>false,manual_pause=>false,eof_pending=>false}.
 
@@ -101,6 +109,14 @@ handle_call({enable,false},_,S)->
 handle_call({enable,true},_,S=#{entry:=Entry,current:=Current}) when Entry=/=undefined,is_map(Current)->
     {reply,ok,lookahead(maybe_eof(set_phase(playback_phase(S),<<"Auto DJ is on.">>,S#{enabled=>true})))};
 handle_call({enable,true},_,S)->{reply,ok,choose(cancel_job(S))};
+handle_call({transport_if_active,_},_,S=#{enabled:=false,job:=undefined,want_next:=false,skip_pending:=undefined})->
+    {reply,idle,S};
+handle_call({transport_if_active,yield_to_playlist},From,S)->
+    handle_call({enable,false},From,S);
+handle_call({transport_if_active,A},From,S) when A=:=next;A=:=previous ->
+    handle_call(A,From,S);
+handle_call({transport_if_active,A},_,S) when A=:=pause;A=:=stop;A=:=play ->
+    {reply,ok,control(A,hold_queue(cancel_job(S)))};
 handle_call(next,_,S)->{reply,ok,request_next(S)};
 handle_call(previous,_,S=#{navigation:=#{kind:=previous}})->{reply,ok,S};
 handle_call(previous,_,S=#{history:=[]})->{reply,{error,no_previous_track},S};
@@ -158,6 +174,8 @@ handle_info({job_timeout,Ref},S=#{job:=#{ref:=Ref}})->
     {noreply,failed(timeout,cancel_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon,kind:=voice}})->
     {noreply,voice_error({worker_down,Reason},finish_job(S))};
+handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon,kind:=K}}) when K=:=plan; K=:=match ->
+    {noreply,request_failed({worker_down,Reason},finish_job(S))};
 handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon}})->
     {noreply,failed({worker_down,Reason},finish_job(S))};
 handle_info({ahead_result,Slot,Ref,Result,Pid},S) when is_pid(Pid),(Slot=:=staging orelse Slot=:=prefetch) ->
@@ -183,9 +201,27 @@ handle_info({ahead_timeout,Slot,Ref},S) when Slot=:=staging;Slot=:=prefetch ->
 handle_info({accounting_error,Id,Reason},S=#{entry:=Id})->
     {noreply,S#{last_error=>{play_accounting,Reason}}};
 handle_info({retired_checked,Checked},S)->
-    Released=release_retired(Checked,S),sync_protection(Released),{noreply,Released};
+    Released=release_retired(Checked,S),sync_protection(Released),
+    {noreply,lookahead(Released)};
 handle_info({stopped,Anchor},S=#{entry:=Anchor,pending_start:=undefined})->
     {noreply,stopped(S)};
+%% A bare end-file is sufficient only for our exact entry. Give MPV the
+%% first chance to transition, then use its guarded adjacent-entry command.
+handle_info({stage_eof,Anchor,Id,Token},S=#{entry:=Anchor,enabled:=true,
+            staged:=#{entry:=Id,watch:=Token}=Stage})->
+    Next=S#{staged=>maps:remove(watch,Stage)},
+    case Next of
+        #{manual_pause:=false,job:=undefined,pending_start:=undefined,
+          want_next:=false,skip_pending:=undefined} -> {noreply,demand(eof,Next)};
+        _ -> {noreply,Next}
+    end;
+handle_info({opening_timeout,Id,Token},S=#{enabled:=true,manual_pause:=false,
+            pending_start:={Id,opening},staged:=#{entry:=Id,opening:=Token,track:=#{id:=TrackId}},
+            queue:=[#{id:=TrackId}|Rest]})->
+    {noreply,recover_track(TrackId,Rest,S#{staged=>undefined,pending_start=>undefined})};
+handle_info({skip_timeout,Id},S=#{skip_pending:=Id,pending_start:={Id,opening}})->
+    %% The opening timer owns this transition once start-file arrived.
+    {noreply,S#{skip_pending=>undefined}};
 handle_info({skip_timeout,Id},S=#{skip_pending:=Id})->
     {noreply,failed(playback_not_confirmed,S)};
 handle_info({kill_worker,Pid},S)->exit(Pid,kill),{noreply,S};
@@ -212,9 +248,16 @@ code_change(_,S,_)->
 
 plan(T,S0)->
     S=hold_queue(S0),
-    O=maps:get(opts,S),Current=maps:get(current,S),
+    O=maps:get(opts,S),Current=case maps:get(entry,S) of
+        undefined->undefined;
+        _->maps:get(current,S)
+    end,
     BPM=case Current of #{bpm:=N} when is_number(N)->N;_->undefined end,
-    PlanOpts=O#{context=>maps:get(context,S),current_bpm=>BPM},
+    Metadata=case Current of
+        Track when is_map(Track)->maps:with([artist,tags],Track);
+        _->#{}
+    end,
+    PlanOpts=O#{context=>maps:get(context,S),current_bpm=>BPM,current_track=>Metadata},
     M=module(intent_module,erm_dj_intent,S),
     launch(plan,fun(Ref,Parent) ->
         Progress=fun(Backend)->Parent!{intent_phase,Ref,Backend},ok end,
@@ -223,11 +266,15 @@ plan(T,S0)->
         bounded(plan_timeout_ms,O,60000,1000,60000)).
 choose(S)->choose(maps:get(context,S),S).
 choose(C,S0)->
-    %% Until matching succeeds, Next still owns the existing mix and queue.
-    %% On a first request its recovery scope is the requested music source.
-    S=hold_queue(S0),
+    %% Tightening the source policy must also constrain the old queue if
+    %% the requested music cannot be found. Re-rank it from the local index.
+    S=case {C,maps:get(context,S0)} of
+        {#{cached_only:=true},#{cached_only:=true}} -> hold_queue(S0);
+        {#{cached_only:=true},Mix} -> clear_queue(S0#{context=>Mix#{cached_only=>true}});
+        _ -> hold_queue(S0)
+    end,
     Continue=case {maps:get(current,S),maps:get(queue,S)} of
-        {undefined,[]} -> maps:with([source],C);
+        {undefined,[]} -> maps:with([source,cached_only],C);
         _ -> maps:get(context,S)
     end,
     M=module(match_module,erm_dj_match,S),Recent=maps:get(recent,S)++maps:get(unavailable,S),
@@ -236,7 +283,7 @@ choose(C,S0)->
         Result=recommend(M,C,Recent,selection_limit(S),fun(P)->Parent!{match_phase,Ref,P} end),
         {selection,C,Result}
     end,
-        match_stage(Stage,S#{context=>Continue,enabled=>true,last_error=>undefined,manual_pause=>false,eof_pending=>false}),
+        match_stage(Stage,S#{context=>Continue,last_error=>undefined}),
         bounded(match_timeout_ms,maps:get(opts,S),120000,1000,300000)).
 accept(plan,{ok,#{action:=select,context:=C}},S) when is_map(C)->choose(C,S);
 accept(plan,{ok,#{action:=volume}=A},S)->
@@ -245,6 +292,8 @@ accept(plan,{ok,#{action:=volume}=A},S)->
         true->control({volume,N},S);false->failed(invalid_volume,S)
     end;
 accept(plan,{ok,#{action:=next}},S)->request_next(S);
+accept(plan,{ok,#{action:=previous}},S=#{history:=[]})->request_failed(no_previous_track,S);
+accept(plan,{ok,#{action:=previous}},S)->request_previous(S);
 accept(plan,{ok,#{action:=A}},S) when A=:=play;A=:=pause;A=:=stop->control(A,S);
 accept(plan,{error,R},S)->request_failed(R,S);
 accept(plan,_,S)->request_failed(invalid_dj_intent,S);
@@ -257,13 +306,14 @@ accept(match,{selection,C,{ok,[T|Rest]}},S) when is_map(T)->
     %% even with a small/disabled prefetch window, so one unavailable release
     %% does not discard the remaining matches and strand Next at the same file.
     Queue=fresh(Rest,[maps:get(id,T)],selection_limit(S)-1),
-    prepare_next(T,S#{context=>C,queue=>Queue});
+    prepare_next(T,S#{context=>C,queue=>Queue,enabled=>true,manual_pause=>false,eof_pending=>false,recovering=>false});
 accept(match,{selection,_,{ok,[]}},S)->request_failed(no_matching_music,S);
 accept(match,{selection,C,{error,{no_matching_tracks,_}=R}},S=#{context:=Mix}) when C=/=Mix ->
     Rejected=request_failed(R,S),
     Hint=case {maps:get(current,S),Mix} of
         {undefined,#{source:=ektoplazm}} -> <<" Press Next to browse Ektoplazm.">>;
         {undefined,_} -> <<" Press Next to browse your library.">>;
+        _ when map_get(enabled,Rejected)=:=true -> <<" Keeping your current mix.">>;
         _ -> <<" Press Next to continue your mix.">>
     end,
     Message=maps:get(message,Rejected),
@@ -289,7 +339,7 @@ accept(play,{ok,T,Entry},S)->
     Id=maps:get(id,T),Recent=lists:sublist([Id|lists:delete(Id,maps:get(recent,S))],40),
     Loaded=(remember_played(T,S))#{current=>T,entry=>Entry,recent=>Recent,leased=>T,preparing=>undefined,retired=>#{},
               pending_start=>undefined,skip_pending=>undefined,want_next=>false,
-              paused=>false,manual_pause=>false,eof_pending=>false,last_error=>undefined,ranked=>false,rejected=>[],prefetch_error=>undefined},
+              paused=>false,manual_pause=>false,last_error=>undefined,ranked=>false,rejected=>[],prefetch_error=>undefined},
     sync_protection(Loaded),
     S1=set_phase(playing,<<"Playing your mix.">>,Loaded),
     case maps:find(Entry,maps:get(ended,S1)) of
@@ -303,7 +353,11 @@ accept(skip,{ok,Id},S=#{staged:=#{entry:=Id}})->
     erlang:send_after(12000,self(),{skip_timeout,Id}),S#{skip_pending=>Id};
 accept(skip,{ok,_},S)->lookahead(S);
 accept(skip,{error,R},S)->failed(R,S);
-accept(eof_probe,{ok,eof},S)->demand(eof,S#{eof_pending=>false});
+accept(eof_probe,_,S=#{entry:=Id,ended:=Ended}) when map_get(<<"reason">>,map_get(Id,Ended))=:= <<"eof">> ->
+    %% The observer can win the race with the playlist read. There may
+    %% already be no current row by the time the probe returns.
+    maybe_eof(S#{eof_pending=>false});
+accept(eof_probe,{ok,eof},S)->demand(eof,S#{eof_pending=>false,recovering=>false});
 accept(eof_probe,{ok,changed},S=#{staged:=#{}})->S#{eof_pending=>false};
 accept(eof_probe,{ok,changed},S)->failed(playback_changed,S#{entry=>undefined});
 accept(eof_probe,{ok,waiting},S)->S#{eof_pending=>false};
@@ -331,7 +385,9 @@ request_previous(S0=#{history:=[Previous|Rest]}) ->
     S=hold_queue(cancel_job(S0)),
     Navigation=#{kind=>previous,target=>maps:get(id,Previous),history=>Rest,
                  next_queue=>NextQueue,resume_queue=>Upcoming,enabled=>maps:get(enabled,S0)},
-    prepare_next(Previous,S#{queue=>[],navigation=>Navigation,enabled=>true,
+    %% Previous may predate the current cached-only request.
+    Target=maps:merge(Previous,maps:with([cached_only],maps:get(context,S))),
+    prepare_next(Target,S#{queue=>[],navigation=>Navigation,enabled=>true,
                             last_error=>undefined,manual_pause=>false,eof_pending=>false}).
 
 upcoming(#{navigation:=#{kind:=previous,resume_queue:=Queue}})->Queue;
@@ -431,6 +487,8 @@ prepare_next(T,S0) ->
     Player=module(player_module,erm_mpv_proc,S),
     Matcher=module(match_module,erm_dj_match,S),
     {Stage,Message,Timeout}=case remote(T) of
+        true when map_get(cached,T)=:=true ->
+            {fetching,track_message(<<"Checking cached audio">>,T),240000};
         true->{fetching,track_message(<<"Preparing Ektoplazm audio">>,T),240000};
         false->{preparing,track_message(<<"Preparing playback">>,T),30000}
     end,
@@ -477,9 +535,13 @@ stage_head(S=#{queue:=[#{id:=Id}|_],warm:=Warm,entry:=Anchor,staged:=undefined,
                staging:=undefined,stage_error:=undefined}) when is_map_key(Id,Warm) ->
     M=module(match_module,erm_dj_match,S),P=module(player_module,erm_mpv_proc,S),
     T=maps:get(Id,Warm),
-    case erlang:function_exported(M,stage,4) of
-        true -> start_ahead(staging,staging,T,fun(Ref)->stage_track(M,T,P,Anchor,Ref) end,15000,S);
-        false -> S#{stage_error=>unsupported}
+    %% A declined follow-up may need to re-stage the original head. Wait
+    %% until the last cancelled append is reconciled with MPV first.
+    Retiring=lists:any(fun(#{protected:=B})->B end,maps:values(maps:get(retired,S))),
+    case {Retiring,erlang:function_exported(M,stage,4)} of
+        {true,_} -> S;
+        {false,true} -> start_ahead(staging,staging,T,fun(Ref)->stage_track(M,T,P,Anchor,Ref) end,15000,S);
+        _ -> S#{stage_error=>unsupported}
     end;
 stage_head(S)->S.
 
@@ -502,14 +564,21 @@ stage_track(M,T,P,Anchor,Ref) ->
 
 %% A full disk or unavailable gateway can reject every row. Bound failed
 %% attempts per playing track as well as ready files in the window.
-fill_window(Limit,S=#{rejected:=Bad}) when length(Bad)>=max(2,Limit)->S;
+fill_window(Limit,S=#{rejected:=Bad}) when length(Bad)>=2,length(Bad)>=Limit->S;
 fill_window(_,S=#{prefetch:=Worker}) when is_map(Worker)->S;
 fill_window(Limit,S=#{queue:=Queue,warm:=Warm,ranked:=Ranked}) ->
     M=module(match_module,erm_dj_match,S),
     case [T || #{id:=Id}=T <- lists:sublist(Queue,Limit),not is_map_key(Id,Warm)] of
         [T|_] ->
-            sync_protection(S,[T]),
-            start_ahead(prefetch,preparing,T,fun(_)->prepare_track(T,M) end,240000,S);
+            %% Defer a speculative transfer behind a cached or local head.
+            %% As soon as it becomes current, reconsider the next candidate.
+            case maps:is_key(maps:get(id,hd(Queue)),Warm) andalso
+                 resident(hd(Queue)) andalso not resident(T) of
+                true -> S;
+                false ->
+                    sync_protection(S,[T]),
+                    start_ahead(prefetch,preparing,T,fun(_)->prepare_track(T,M) end,240000,S)
+            end;
         [] when length(Queue)<Limit,not Ranked ->
             C=maps:get(context,S),
             Recent=maps:get(recent,S)++[maps:get(id,T) || T<-Queue]++maps:get(rejected,S)++maps:get(unavailable,S),
@@ -588,7 +657,7 @@ ahead_result(#{kind:=staging},{ok,T,Id},S=#{pending_start:=Started}) ->
     Next=S#{staged=>#{entry=>Id,track=>T}},
     case Started of
         {Id,loaded} -> adopt_stage(Next);
-        {Id,opening} -> Next;
+        {Id,opening} -> opening_stage(Next);
         undefined -> lookahead(Next);
         _ -> foreign_start(Next)
     end;
@@ -718,7 +787,7 @@ finish_retirement(S) ->
     %% resume that demand instead of leaving loading_player stuck forever.
     %% Preserve the existing observer confirmation path for an opening entry.
     case Next of
-        #{want_next:=Why,pending_start:=undefined} when Why=/=false -> lookahead(Next);
+        #{pending_start:=undefined} -> lookahead(Next);
         _ -> Next
     end.
 
@@ -783,6 +852,9 @@ sync_protection(S,New) ->
                 [Id || #{source:=ektoplazm_catalog,id:=Id} <- Pending])
     end.
 
+resident(#{source:=ektoplazm_catalog}=T) -> maps:get(cached,T,false)=:=true;
+resident(_) -> true.
+
 remote(#{source:=ektoplazm_catalog}) -> true;
 remote(_) -> false.
 
@@ -799,7 +871,7 @@ play(T,S)->
                 _->{error,playback_failed}
             end
         end
-    end,loading_player(S#{entry=>undefined}),15000).
+    end,loading_player(S#{entry=>undefined,eof_pending=>false}),15000).
 resume_loaded(Player,T)->
     %% MPV retains its pause flag across loadfile, including keep-open EOF.
     %% This explicit selection owns the resume; a canceled generation cannot.
@@ -883,7 +955,7 @@ observer_lost(S)->
     failed(player_disconnected,(cancel_job(S))#{socket=>undefined,entry=>undefined,leased=>undefined,ended=>#{},retired=>#{}}).
 event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},S=#{entry:=Id})->S;
 event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},S=#{staged:=#{entry:=Id}})->
-    S#{pending_start=>{Id,opening}};
+    opening_stage(S);
 event(#{<<"event">>:=<<"start-file">>,<<"playlist_entry_id">>:=Id},
       S=#{retired:=Retired,job:=#{kind:=K}})
   when is_map_key(Id,Retired),(K=:=plan orelse K=:=match orelse K=:=prepare orelse K=:=play)->
@@ -901,6 +973,12 @@ event(#{<<"event">>:=<<"file-loaded">>},S=#{pending_start:={Id,opening},retired:
     adopt_retired(Id,S);
 event(#{<<"event">>:=<<"file-loaded">>},S=#{pending_start:={Id,opening}})->
     S#{pending_start=>{Id,loaded}};
+event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id,<<"reason">>:=<<"error">>},
+      S=#{pending_start:={Id,opening},staged:=#{entry:=Id,track:=#{id:=TrackId}},
+          queue:=[#{id:=TrackId}|Rest]})->
+    %% MPV never opened this successor. It must not enter history or be
+    %% charged a play. Only other already-ranked choices can replace it.
+    recover_track(TrackId,Rest,S#{staged=>undefined,pending_start=>undefined});
 event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id},S=#{pending_start:={Id,opening}})->
     failed(track_playback_failed,(cancel_job(S))#{entry=>undefined,leased=>undefined});
 event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id}=E,S)->
@@ -909,9 +987,9 @@ event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id}=E,S)->
     S1=S#{ended=>Ended},
     case {maps:get(entry,S),maps:get(enabled,S),maps:get(job,S),maps:get(<<"reason">>,E,<<>>),maps:get(manual_pause,S)} of
         {Id,true,_,<<"eof">>,false} when map_get(staged,S1)=/=undefined ->
-            %% With an appended successor MPV starts the next entry itself.
-            S1;
-        {Id,true,undefined,<<"eof">>,false}->demand(eof,S1);
+            watch_stage(S1#{recovering=>false});
+        {Id,true,undefined,<<"eof">>,false}->demand(eof,S1#{recovering=>false});
+        {Id,true,_,<<"eof">>,false}->S1#{recovering=>false};
         {Id,true,#{kind:=skip},<<"stop">>,_}->S1;
         {Id,false,_,<<"eof">>,_}->hold_queue(S1#{entry=>undefined,leased=>undefined});
         {Id,true,_,<<"stop">>,_} when map_get(staged,S1)=/=undefined;map_get(staging,S1)=/=undefined ->
@@ -919,6 +997,11 @@ event(#{<<"event">>:=<<"end-file">>,<<"playlist_entry_id">>:=Id}=E,S)->
             %% adjacent start event a chance to identify the new entry.
             erlang:send_after(200,self(),{stopped,Id}),S1;
         {Id,_,_,<<"stop">>,_}->stopped(S1);
+        {Id,true,undefined,<<"error">>,false} when map_get(staged,S1)=/=undefined,
+                                                   map_get(recovering,S1)=:=false ->
+            watch_stage(S1#{recovering=>true});
+        {Id,true,undefined,<<"error">>,false} when map_get(staging,S1)=:=undefined ->
+            recover_track(maps:get(id,maps:get(current,S1)),maps:get(queue,S1),S1);
         {Id,_,_,<<"error">>,_}->failed(track_playback_failed,(cancel_job(S1))#{entry=>undefined,leased=>undefined});
         {Id,_,_,<<"quit">>,_}->observer_lost(S1);
         _->S1
@@ -943,19 +1026,49 @@ event(#{<<"event">>:=<<"property-change">>,<<"name">>:=<<"pause">>,<<"data">>:=B
     end;
 event(_,S)->S.
 
+opening_stage(S=#{staged:=#{opening:=_}})->S;
+opening_stage(S=#{staged:=#{entry:=Id}=Stage})->
+    Token=make_ref(),
+    erlang:send_after(12000,self(),{opening_timeout,Id,Token}),
+    S#{staged=>Stage#{opening=>Token},pending_start=>{Id,opening}}.
+
+watch_stage(S=#{entry:=Anchor,staged:=#{entry:=Id}=Stage,pending_start:=undefined,
+                skip_pending:=undefined,job:=undefined}) when not is_map_key(watch,Stage) ->
+    Token=make_ref(),
+    erlang:send_after(750,self(),{stage_eof,Anchor,Id,Token}),
+    S#{staged=>Stage#{watch=>Token}};
+watch_stage(S)->S.
+
+%% Retry at most one failed playback per successful transition. Do not
+%% re-rank an exhausted queue or take over a pause, stop or new request.
+recover_track(Id,Queue,S=#{enabled:=true,manual_pause:=false,recovering:=false,
+                            navigation:=undefined,job:=Job})
+  when Job=:=undefined;map_get(kind,Job)=:=skip;map_get(kind,Job)=:=eof_probe ->
+    case [T || #{id:=Other}=T <- Queue,Other=/=Id] of
+        [Next|Rest] ->
+            Clean=hold_queue(cancel_job(reject_candidate(Id,S))),
+            prepare_next(Next,Clean#{leased=>undefined,queue=>Rest,recovering=>true,
+                                      last_error=>track_playback_failed,eof_pending=>false});
+        [] -> playback_failed(S)
+    end;
+recover_track(_,_,S)->playback_failed(S).
+
+playback_failed(S)->failed(track_playback_failed,(cancel_job(S))#{entry=>undefined,leased=>undefined}).
+
 stopped(S)->set_phase(idle,<<"Playback stopped. Auto DJ is off.">>,
     clear_queue((cancel_job(S))#{entry=>undefined,leased=>undefined,enabled=>false,retired=>#{}})).
 
 %% --keep-open=yes pauses at the last sample instead of emitting end-file.
 %% Confirm both the entry identity and eof-reached through the MPV owner before
 %% advancing; an arbitrary idle/paused status is never an autoplay signal.
-maybe_eof(S=#{enabled:=true,manual_pause:=false,job:=undefined,entry:=Id,want_next:=false})
+maybe_eof(S=#{enabled:=true,manual_pause:=false,job:=undefined,entry:=Id,want_next:=false,skip_pending:=undefined})
   when Id=/=undefined ->
     %% end-file can arrive while a voice or control worker is busy. Its exact
     %% entry ID is already authenticated by the observer; after the worker
     %% completes there may no longer be a current MPV row to probe.
     case maps:find(Id,maps:get(ended,S)) of
         {ok,#{<<"reason">>:=<<"eof">>}} when map_get(staged,S)=:=undefined->demand(eof,S);
+        {ok,#{<<"reason">>:=<<"eof">>}}->watch_stage(S);
         _->probe_pending_eof(S)
     end;
 maybe_eof(S)->S.
@@ -1054,9 +1167,19 @@ match_stage(matching,S)->working(matching,<<"Ranking matching tracks…"/utf8>>,
 %% A failed recording never replaced the playing mix. Keep its queue and Auto state.
 voice_error(R,S)->maybe_eof(set_phase(error,error_message(R),S#{last_error=>R})).
 failed(R,S=#{navigation:=#{resume_queue:=Queue}})->
-    request_failed(R,S#{queue=>remaining_queue(Queue,S),navigation=>undefined});
-failed(R,S)->request_failed(R,S#{queue=>[]}).
-request_failed(R,S)->set_phase(error,error_message(R),hold_queue((cancel_job(S))#{enabled=>false,last_error=>R})).
+    halt_mix(R,S#{queue=>remaining_queue(Queue,S),navigation=>undefined});
+failed(R,S)->halt_mix(R,S#{queue=>[]}).
+halt_mix(R,S)->set_phase(error,error_message(R),hold_queue((cancel_job(S))#{enabled=>false,last_error=>R})).
+
+%% Only planning/matching errors come here. A rejected refinement did not
+%% replace the active mix. Preserve Auto, its constraints and any exact EOF
+%% received while the worker ran. A first request must never broaden itself.
+request_failed(R,S=#{enabled:=true,entry:=Id,current:=#{}}) when Id=/=undefined ->
+    Kept=set_phase(error,error_message(R),(cancel_job(S))#{last_error=>R}),
+    lookahead(maybe_eof(Kept));
+request_failed(R,S)->halt_mix(R,S).
+error_message({Kind,#{request:=#{cached_only:=true}}}) when Kind=:=empty_library; Kind=:=no_matching_tracks ->
+    <<"No local or cached tracks match. Try a different request or remove 'cached only'.">>;
 error_message({empty_library,#{request:=#{source:=ektoplazm}}})->
     <<"The Ektoplazm catalog has no playable tracks yet. Check its indexing progress.">>;
 error_message({no_matching_tracks,#{request:=#{source:=ektoplazm,tags:=[_|_]=Tags}=Request}})
@@ -1098,6 +1221,11 @@ error_message({intent_unavailable,Reason})->intent_error(Reason);
 error_message(intent_unavailable)-><<"The DJ language model is unavailable. Check the planner configuration.">>;
 error_message(no_matching_tracks)-><<"No indexed tracks match that artist, genre or tempo.">>;
 error_message(scan_cancelled)-><<"Your music library changed during scanning. Try the request again.">>;
+error_message(no_previous_track)-><<"No previous track in this session yet.">>;
+error_message({catalog_fetch,cached_file_changed})-><<"The cached recording failed verification. Choose another track.">>;
+error_message(needs_track_reference)-><<"Start a track with artist or style tags, then try again.">>;
+error_message({catalog_fetch,not_cached})-><<"The recording is no longer cached. Try another cached track.">>;
+error_message(track_playback_failed)-><<"MPV could not open the recording. Check the file or try Next.">>;
 error_message(needs_tempo_reference)-><<"Choose a tempo first, such as 110 BPM, then ask for faster or slower.">>;
 error_message({whisper_cli_not_found,_})->
     <<"Talk needs whisper-cli. Open Voice settings and select the Whisper CLI executable.">>;
@@ -1242,7 +1370,7 @@ public(S)->
       prefetch=>ahead_status(S),
       can_previous=>maps:get(history,S)=/=[],
       current=>maps:get(current,S),context=>maps:get(context,S),
-      queue=>[maps:with([id,title,artist,tags,score,source],T) || T<-maps:get(queue,S)],
+      queue=>[maps:with([id,title,artist,tags,score,source,cached],T) || T<-maps:get(queue,S)],
       last_request=>maps:get(last_request,S),last_error=>maps:get(last_error,S),
       mic_ref=>MicRef,mic_level=>MicLevel,voice_backend=>whisper,talk_backend=>whisper_cli,matcher=>erm_dj_engine}.
 ahead_status(#{warm:=Warm,prefetch:=Worker,staging:=Staging,staged:=Staged}=S) ->

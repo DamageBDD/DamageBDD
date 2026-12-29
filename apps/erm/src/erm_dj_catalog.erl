@@ -3,9 +3,10 @@
 %% before changing either filesystem, so an interrupted commit can be retried.
 -module(erm_dj_catalog).
 -behaviour(gen_server).
--export([child_spec/0, start/0, start_link/0, start_link/1, index/0, pause/0, refresh/0, release/1,
+-include_lib("kernel/include/file.hrl").
+-export([child_spec/0, start/0, start_cached/0, start_link/0, start_link/1, index/0, pause/0, refresh/0, release/1,
          status/0, candidates/0, cached_ids/0, cached_track/1, has_track/1, authorize/1,
-         acquire_stream/1, release_stream/1, prepare/2, set_queue/1, set_queue/2, set_queue/3,
+         acquire_stream/1, release_stream/1, prepare/2, prepare_cached/2, set_queue/1, set_queue/2, set_queue/3,
          scores/1, music_root/0, export_starter/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -define(DB, erm_dj_catalog_db).
@@ -23,11 +24,21 @@ child_spec() -> #{id => ?MODULE, start => {?MODULE,start_link,[]}, restart => pe
 %% The public entry point owns the worker under erm_sup. Inspecting status
 %% does not start the crawler or depend on an open desktop window.
 start() ->
+    case ensure_started(normal) of
+        {ok,Pid}=Started when is_pid(Pid) -> gen_server:cast(Pid,activate), Started;
+        Error -> Error
+    end.
+
+%% Restore existing managed files on a cold on-demand desktop. A cached
+%% request must never start an ordinary crawler or create an empty index.
+start_cached() -> ensure_started(cached).
+ensure_started(Mode) ->
     case startup_state() of
         #{state:=running,pid:=Pid} -> {ok,Pid};
         #{state:=not_started} ->
-            case supervisor:start_child(erm_sup,child_spec()) of
+            case start_child(Mode) of
                 {error,{already_started,Pid}} -> {ok,Pid};
+                {error,already_present} when Mode=:=cached -> {error,no_cache};
                 {error,already_present} ->
                     case supervisor:restart_child(erm_sup,?MODULE) of
                         {error,running} -> case whereis(?MODULE) of
@@ -38,6 +49,20 @@ start() ->
             end;
         #{state:=disabled} -> {error,catalog_disabled};
         #{state:=Reason} -> {error,Reason}
+    end.
+
+start_child(normal) -> supervisor:start_child(erm_sup,child_spec());
+start_child(cached) ->
+    case existing_index(options()) of
+        true -> supervisor:start_child(erm_sup,(child_spec())#{start=>{?MODULE,start_link,[cached]}});
+        false -> {error,no_cache}
+    end.
+
+existing_index(O) ->
+    Path=filename:join([data_dir(O),"ektoplazm-index","catalog.dets"]),
+    case file:read_link_info(Path) of
+        {ok,#file_info{type=regular,size=N}} when N>0 -> true;
+        _ -> false
     end.
 
 startup_state() ->
@@ -62,9 +87,17 @@ startup_state() ->
         _ -> #{state=>State,enabled=>Mode}
     end.
 
-start_link() ->
+options() ->
     DJ = application:get_env(erm,dj,#{}),
-    start_link(maps:merge(maps:without([catalog],DJ),maps:get(catalog,DJ,#{}))).
+    maps:merge(maps:without([catalog],DJ),maps:get(catalog,DJ,#{})).
+data_dir(O) -> filename:absname(unicode:characters_to_list(maps:get(data_dir,O,default_dir()))).
+start_link() -> start_link(options()).
+start_link(cached) ->
+    O=options(),
+    case existing_index(O) andalso maps:get(enabled,O,on_demand)=/=false of
+        true -> start_link(O#{'$cache_only'=>true});
+        false -> ignore
+    end;
 start_link(Opts) -> gen_server:start_link({local,?MODULE},?MODULE,Opts,[]).
 index() -> call(index).
 pause() -> call(pause).
@@ -91,9 +124,34 @@ release_stream(_) -> {error,invalid_stream_lease}.
 has_track(Id) -> call({has_track,Id}) =:= true.
 authorize(#{id:=Id,sha256:=Hash,ipfs_cid:=Cid}) -> call({authorize,Id,Hash,Cid});
 authorize(_) -> {error,invalid_catalog_track}.
+%% Local reads do not queue behind an unrelated archive transfer or a
+%% stranded Kubo cleanup. Hold a monitored lease during verification and
+%% recheck the current descriptor before returning any playback path.
+prepare_cached(Id,Score) when is_binary(Id), is_integer(Score) ->
+    case call({reserve_cached,Id}) of
+        {ok,Lease,T,Media} ->
+            try
+                case Media:verify_track(T) of
+                    ok -> call({cache_hit,Lease,Score});
+                    {error,_}=Error -> Error;
+                    _ -> {error,invalid_backend_reply}
+                end
+            catch _:_ -> {error,cache_verification_failed}
+            after release_stream(Lease) end;
+        Error -> Error
+    end;
+prepare_cached(_,_) -> {error,invalid_recommendation}.
+
 prepare(Id,Score) when is_binary(Id), is_integer(Score) ->
-    try gen_server:call(?MODULE,{prepare,Id,Score},infinity)
-    catch exit:{noproc,_} -> {error,catalog_disabled}; exit:_ -> {error,catalog_stopped} end;
+    gen_server:cast(?MODULE,activate),
+    case prepare_cached(Id,Score) of
+        {ok,_}=Hit -> Hit;
+        _ ->
+            %% Recheck in the serialized queue. Another caller may have
+            %% finished a fetch or repair since this lookup missed.
+            try gen_server:call(?MODULE,{prepare,Id,Score},infinity)
+            catch exit:{noproc,_} -> {error,catalog_disabled}; exit:_ -> {error,catalog_stopped} end
+    end;
 prepare(_,_) -> {error,invalid_recommendation}.
 set_queue(Ids) -> set_queue(session,Ids).
 set_queue(Owner,Ids) -> set_queue(Owner,Ids,[]).
@@ -112,7 +170,7 @@ call(M) ->
 
 init(O) ->
     process_flag(trap_exit,true),
-    Data = filename:absname(unicode:characters_to_list(maps:get(data_dir,O,default_dir()))),
+    Data = data_dir(O),
     DbDir = filename:join(Data,"ektoplazm-index"),
     ok = filelib:ensure_dir(filename:join(DbDir,"catalog.dets")),
     ok = file:change_mode(DbDir,8#700),
@@ -139,8 +197,17 @@ init(O) ->
              tracks=ets:new(catalog_tracks,[set]), dirty=ets:new(catalog_dirty,[ordered_set]),
              pages=P:catalog_seeds(), crawling=maps:get(autostart,O,true)},
     S = dets:foldl(fun restore/2,S0,?DB),
-    self() ! starter, self() ! crawl, self() ! publish, self() ! disk_check, self() ! dispatch,
-    {ok,S}.
+    case maps:get('$cache_only',O,false) of
+        true -> {ok,S};
+        false -> start_jobs(), {ok,S}
+    end.
+
+start_jobs() ->
+    self() ! starter, self() ! crawl, self() ! publish, self() ! disk_check, self() ! dispatch.
+
+activate(S=#st{opts=#{'$cache_only':=true}=O}) ->
+    start_jobs(), S#st{opts=maps:remove('$cache_only',O)};
+activate(S) -> S.
 
 default_dir() ->
     filename:join([os:getenv("XDG_DATA_HOME",filename:join(os:getenv("HOME","."),".local/share")),
@@ -204,15 +271,26 @@ handle_call({authorize,Id,Hash,Cid},_,S) ->
     end,
     {reply,case Allowed of true->ok; false->{error,metadata_changed} end,S};
 handle_call(cached_ids,_,S) -> {reply,{ok,maps:keys(S#st.cache)},S};
-handle_call({cached_track,Id},_,S) ->
-    Reply = case {ets:lookup(S#st.tracks,Id),maps:find(Id,S#st.cache)} of
-        {[{Id,D}],{ok,#{track:=T,version:=Version}}} ->
-            case not lists:member(Id,S#st.journal) andalso revision(D)=:=Version of
-                true -> {ok,T}; false -> {error,metadata_changed}
+handle_call({cached_track,Id},_,S) -> {reply,cached_track(Id,S),S};
+handle_call({reserve_cached,Id},{Pid,_},S) ->
+    case cached_track(Id,S) of
+        {ok,T} when map_size(S#st.leases)<128 ->
+            Mon=erlang:monitor(process,Pid),
+            {reply,{ok,Mon,T,S#st.media},S#st{leases=(S#st.leases)#{Mon=>{Pid,Id}}}};
+        {ok,_} -> {reply,{error,stream_unavailable},S};
+        Error -> {reply,Error,S}
+    end;
+handle_call({cache_hit,Mon,Score},{Pid,_},S) when is_integer(Score) ->
+    case maps:find(Mon,S#st.leases) of
+        {ok,{Pid,Id}} ->
+            case cached_track(Id,S) of
+                {ok,T} ->
+                    S1=touch_cached(Id,Score,S),
+                    {reply,{ok,T},record_fetch(T,cache,S1)};
+                Error -> {reply,Error,S}
             end;
-        _ -> {error,not_cached}
-    end,
-    {reply,Reply,S};
+        _ -> {reply,{error,stream_unavailable},S}
+    end;
 handle_call({acquire_stream,Id,Hash,Cid},{Pid,_},S) ->
     Allowed = case {ets:lookup(S#st.tracks,Id),maps:find(Id,S#st.cache)} of
         {[{Id,D}],{ok,#{track:=#{sha256:=Hash,ipfs_cid:=Cid},version:=Version}}} ->
@@ -244,16 +322,23 @@ handle_call({release,Id},_,S) ->
         [{{release,Id},R,Tag}] -> {reply,{ok,R#{metadata_cid=>published(Tag)}},S};
         [] -> {reply,{error,unknown_release},S}
     end;
-handle_call(index,_,S) -> self() ! crawl, {reply,ok,S#st{crawling=true}};
+handle_call(index,_,S) -> self() ! crawl, {reply,ok,activate(S#st{crawling=true})};
+handle_call(refresh,From,S=#st{opts=#{'$cache_only':=true}}) -> handle_call(refresh,From,activate(S));
 handle_call(refresh,_,S=#st{pages=[]}) ->
     P=S#st.provider,
     S1=save_cursor(S#st{pages=P:catalog_seeds(),pages_done=0,skipped=0,crawling=true}),
     self() ! crawl, {reply,ok,S1};
 handle_call(refresh,_,S) -> {reply,{error,crawl_in_progress},S};
 handle_call(candidates,_,S) ->
-    Rows=ets:foldl(fun({_,T},Acc) ->
+    %% Residency is only a ranking hint. Never hand out a path here. prepare/2
+    %% still verifies the selected manifest and file before releasing a track.
+    Rows=ets:foldl(fun({Id,T},Acc) ->
         M=maps:with([id,title,artist,album,tags,bpm,release_id,track_number,source_url,license,media_kind],T),
-        [M#{source=>ektoplazm_catalog}|Acc]
+        Row=M#{source=>ektoplazm_catalog},
+        case cached_descriptor(Id,T,S) of
+            true -> [Row#{cached=>true}|Acc];
+            false -> [Row|Acc]
+        end
     end,[],S#st.tracks),
     {reply,{ok,Rows},S};
 handle_call({has_track,Id},_,S) -> {reply,ets:member(S#st.tracks,Id),S};
@@ -271,7 +356,7 @@ handle_call({protect,Owner,Ids,Preparing},_,S) ->
     {reply,ok,S#st{protected=M,reservations=Reservations}};
 handle_call({prepare,Id,Score},From,S) ->
     case ets:member(S#st.tracks,Id) of
-        true -> enqueue(Id,Score,From,S);
+        true -> enqueue(Id,Score,From,activate(S));
         false -> {reply,{error,unknown_catalog_track},S}
     end;
 handle_call(_,_,S) -> {reply,{error,bad_request},S}.
@@ -280,6 +365,7 @@ queue_ids(Ids,S) ->
     lists:usort([I || I<-Ids, is_binary(I),
                      ets:member(S#st.tracks,I) orelse maps:is_key(I,S#st.cache)]).
 
+handle_cast(activate,S) -> {noreply,activate(S)};
 handle_cast({scores,M},S) ->
     C=maps:map(fun(Id,E) ->
         Score=maps:get(Id,M,?FLOOR),
@@ -330,6 +416,11 @@ caller_down(Mon,S) ->
     end,S#st.waiting),
     S#st{waiting=Waiting}.
 
+%% Queue updates and lease releases send dispatch even in a cached session.
+%% Keep recovery, eviction and publication dormant until explicit activation.
+handle_info(M,S=#st{opts=#{'$cache_only':=true}})
+  when M=:=dispatch; M=:=disk_check; M=:=starter; M=:=crawl; M=:=publish; M=:=configured_car ->
+    {noreply,S};
 handle_info({audio_progress,Pid,_,done}, S=#st{jobs=#{download:={Pid,_}},active=A}) ->
     {noreply,S#st{active=maps:remove(transfer,A)}};
 handle_info({audio_progress,Pid,Kind,{N,Total}}, S=#st{jobs=#{download:={Pid,_}},active=A})
@@ -483,10 +574,8 @@ finished(disk_check,{error,Why},S) ->
 finished(verify,ok,S=#st{active=#{id:=Id}}) ->
     E=maps:get(Id,S#st.cache),
     case current(S) of
-        true -> E1=E#{last_used=>erlang:system_time(microsecond),score=>active_score(S)},
-                save({{cache,Id},E1}),
-                reply_ready(maps:get(track,E),S#st{cache=(S#st.cache)#{Id=>E1},
-                        active=(S#st.active)#{audio_source=>cache}});
+        true -> S1=touch_cached(Id,active_score(S),S),
+                reply_ready(maps:get(track,E),S1#st{active=(S#st.active)#{audio_source=>cache}});
         false -> finish_audio({error,metadata_changed},S)
     end;
 finished(verify,_,S=#st{active=#{id:=Id}}) ->
@@ -556,6 +645,7 @@ save_cursor(S) -> save({cursor,S#st.pages,S#st.pages_done,S#st.skipped}), S.
 save(Row) -> ok=dets:insert(?DB,Row), ok=dets:sync(?DB).
 revision(D) -> crypto:hash(sha256,term_to_binary(D,[deterministic])).
 total(C) -> maps:fold(fun(_,E,N)->N+maps:get(bytes,E) end,0,C).
+crawl_state(#st{opts=#{'$cache_only':=true}}) -> cache_only;
 crawl_state(#st{pages=[]}) -> complete;
 crawl_state(#st{crawling=false}) -> paused;
 crawl_state(_) -> indexing.
@@ -580,6 +670,27 @@ dispatch(S) ->
     case Stale of
         [] -> enforce_quota(S);
         Ids -> dispatch(journal(Ids,S))
+    end.
+
+cached_track(Id,S) ->
+    case {ets:lookup(S#st.tracks,Id),maps:find(Id,S#st.cache)} of
+        {[{Id,D}],{ok,#{track:=T}}} ->
+            case cached_descriptor(Id,D,S) of
+                true -> {ok,T}; false -> {error,metadata_changed}
+            end;
+        _ -> {error,not_cached}
+    end.
+
+touch_cached(Id,Score,S) ->
+    E=maps:get(Id,S#st.cache),
+    E1=E#{last_used=>erlang:system_time(microsecond),score=>Score},
+    save({{cache,Id},E1}),
+    S#st{cache=(S#st.cache)#{Id=>E1}}.
+
+cached_descriptor(Id,T,S) ->
+    case maps:find(Id,S#st.cache) of
+        {ok,#{version:=V}} -> not lists:member(Id,S#st.journal) andalso V=:=revision(T);
+        error -> false
     end.
 
 cached_revision(Id,Version,S) ->
@@ -764,9 +875,11 @@ forget(Ids,C) ->
     lists:foldl(fun(I,A)->ok=dets:delete(?DB,{cache,I}), maps:remove(I,A) end,C,Ids).
 active_score(S) -> maps:get(score,S#st.active).
 current(#st{active=#{id:=Id,descriptor:=D},tracks=Tracks}) -> ets:lookup(Tracks,Id)=:=[{Id,D}].
+record_fetch(T,Source,S) ->
+    Last=(maps:with([id,title,ipfs_cid,bytes],T))#{source=>Source},
+    clear_error(audio,S#st{last_fetch=Last}).
 reply_ready(T,S) ->
-    Last=(maps:with([id,title,ipfs_cid,bytes],T))#{source=>maps:get(audio_source,S#st.active)},
-    finish_audio({ok,T},clear_error(audio,S#st{last_fetch=Last})).
+    finish_audio({ok,T},record_fetch(T,maps:get(audio_source,S#st.active),S)).
 finish_audio(R,S) ->
     reply_all(maps:get(from,S#st.active),R), self() ! dispatch,
     S1=S#st{active=undefined},

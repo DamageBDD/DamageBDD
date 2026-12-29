@@ -71,7 +71,26 @@ deterministic_input_never_uses_model_test() ->
         ?assertEqual({ok, #{action => select, context => #{tags => [<<"jazz">>]}}},
                      erm_dj_intent:plan(<<"play jazz">>, #{})),
         ?assertEqual({error, invalid_tempo}, erm_dj_intent:plan(<<"play -120 bpm">>, #{})),
+        ?assertMatch({ok,#{context:=#{mood:=<<"focus">>}}},
+                     erm_dj_intent:plan(<<"play music for focus">>,#{})),
+        ?assertEqual({error,unsupported_request},erm_dj_intent:plan(<<"mystery cached only">>,#{})),
+        ?assertEqual({error,unsupported_exclusion},erm_dj_intent:plan(<<"play jazz without vocals">>,#{})),
         ?assertEqual(undefined, get(pool_call))
+    end).
+
+free_form_mood_uses_validated_metadata_test() ->
+    with_pool(fun() ->
+        put(pool_reply,{ok,(result())#{artist=><<>>,mood=><<"calm">>},#{}}),
+        {ok,#{context:=C}} = erm_dj_intent:plan(<<"I would like to wind down after work">>,#{}),
+        ?assertEqual(<<"calm">>,maps:get(mood,C)),
+        ?assert(lists:member(<<"ambient">>,maps:get(preferred_tags,C))),
+        ?assertNot(maps:is_key(tempo,C)),
+        {chat,_,#{format:=#{properties:=#{mood:=#{enum:=Allowed}}}}} = get(pool_call),
+        ?assert(lists:member(<<"calm">>,Allowed)),
+        ?assertMatch({ok,#{context:=#{source:=ektoplazm,tempo:=95,mood:=<<"calm">>}}},
+            erm_dj_intent:plan(<<"Help me wind down from Ektoplazm at 95 BPM">>,#{})),
+        put(pool_reply,{ok,(result())#{mood=><<"foreign">>},#{}}),
+        ?assertEqual({error,invalid_dj_intent},plan(#{}))
     end).
 
 invalid_and_unauthorized_gateway_test() ->

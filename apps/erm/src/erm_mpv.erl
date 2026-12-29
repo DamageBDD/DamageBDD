@@ -835,7 +835,7 @@ builtin_listening_tree() ->
                                         [{orient, horizontal}, {spacing, 8}, {hexpand, true}, {class, "dj-request"}],
                                         [
                                             {entry, dj_request_entry,
-                                                [{text, ""}, {placeholder, "Ask for an artist, style or BPM"},
+                                                [{text, ""}, {placeholder, "Try a mood, style, artist or 'more like this'"},
                                                  {width_chars, 1}, {min_height, 44}, {hexpand, true},
                                                  {accessible_label, "Music request"},
                                                  {tooltip, "Type a music request and press Enter"}, {class, "dj-entry"}]},

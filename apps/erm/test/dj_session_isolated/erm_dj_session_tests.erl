@@ -16,6 +16,9 @@ session_test_()->
         fun foreign_eof_ignored/0,fun external_stop_stays_stopped/0,
         fun external_pause_cancels_matching/0,fun stale_plan_ignored/0,
         fun disabled_cancels_matching/0,fun no_match_preserves_playback/0,
+        fun bad_followup_keeps_auto/0,fun no_match_while_paused/0,fun no_match_with_auto_off/0,
+        fun rejected_plan_consumes_held_eof/0,fun eof_during_probe/0,
+        fun failed_current_tries_one_alternative/0,fun active_transport/0,
         fun playback_error_no_loop/0,fun explicit_voice/0,fun voice_failure_keeps_the_mix/0,fun voice_cancel/0,fun microphone_levels/0,
         fun eof_during_cancelled_voice_advances/0,fun eof_during_failed_voice_advances/0,
         fun manual_toggle/0,fun stop_cancels_plan/0,fun invalid_request/0,
@@ -78,6 +81,12 @@ prefetch_test_() ->
      with_options(#{prefetch_limit=>1}, fun next_while_preparing/0),
      with_options(#{prefetch_limit=>1}, fun paused_mix_holds_staged_track/0),
      with_options(#{prefetch_limit=>1}, fun failed_staged_open/0),
+     with_options(#{prefetch_limit=>1}, fun failed_staged_open_uses_backlog/0),
+     with_options(#{prefetch_limit=>1}, fun consecutive_staged_errors_are_bounded/0),
+     with_options(#{prefetch_limit=>1}, fun staged_eof_without_native_start/0),
+     with_options(#{prefetch_limit=>1}, fun stalled_open_uses_next_once/0),
+     with_options(#{prefetch_limit=>2}, fun defer_download_behind_cached_head/0),
+     with_options(#{prefetch_limit=>1}, fun stale_watch_cannot_skip/0),
      with_options(#{prefetch_limit=>1}, fun native_transition_during_append/0),
      with_options(#{prefetch_limit=>1}, fun new_request_during_retiring_append/0),
      with_options(#{prefetch_limit=>1}, fun previous_during_retired_start/0),
@@ -240,6 +249,76 @@ failed_staged_open() ->
     ended(Stage,<<"error">>), sync(), wait_idle(),
     ?assertEqual(undefined,count({started,<<"two">>})),
     ?assertEqual(1,count(plays)).
+
+failed_staged_open_uses_backlog() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_ready(1),
+    Stage=staged(<<"two">>),
+    ok=erm_dj_session_fixture:start_entry(Stage,<<"eof">>),
+    ended(Stage,<<"error">>),
+    wait(fun()->current_id()=:= <<"three">> end),
+    ?assertEqual(undefined,count({started,<<"two">>})),
+    ?assertEqual(1,count({prepare,<<"two">>})),
+    ?assertEqual(2,count(plays)).
+
+consecutive_staged_errors_are_bounded() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_ready(1),
+    Second=staged(<<"two">>),
+    ok=erm_dj_session_fixture:promote(Second,<<"error">>),
+    _=staged(<<"three">>),
+    ended(Second,<<"error">>),sync(),
+    ?assertMatch(#{enabled:=false,last_error:=track_playback_failed},
+                 erm_dj_session:status()),
+    ?assertEqual(undefined,count({started,<<"three">>})).
+
+stalled_open_uses_next_once() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_ready(1),
+    Stage=staged(<<"two">>),
+    ok=erm_dj_session_fixture:start_entry(Stage,<<"eof">>),
+    #{staged:=#{opening:=Token}}=sys:get_state(erm_dj_session),
+    whereis(erm_dj_session)!{opening_timeout,Stage,Token},
+    wait(fun()->current_id()=:= <<"three">> end),
+    whereis(erm_dj_session)!{opening_timeout,Stage,Token},
+    sync(),?assertEqual(2,count(plays)),
+    ?assertEqual(undefined,count({started,<<"two">>})).
+
+defer_download_behind_cached_head() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    {ranked,[A,B,C]}=count(missing),
+    erm_dj_session_fixture:set(missing,{ranked,[A#{cached=>true},B#{cached=>true},C]}),
+    ok=erm_dj_session:next(),wait_ready(1),
+    ?assertMatch(#{prefetch:=#{state:=ready}},erm_dj_session:status()),
+    ?assertEqual(undefined,count({prepare,<<"three">>})),
+    ok=erm_dj_session_fixture:promote(staged(<<"two">>),<<"eof">>),
+    _=staged(<<"three">>),
+    ?assertEqual(1,count({prepare,<<"three">>})).
+
+staged_eof_without_native_start() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_ready(1),
+    Old=count(entry),ended(Old,<<"eof">>),ended(Old,<<"eof">>),
+    wait(fun()->current_id()=:= <<"two">> end,200),
+    ?assertEqual(1,count(plays)),
+    ?assertEqual(1,count({prepare,<<"two">>})),
+    wait_ready(1),
+    ?assertMatch(#{current:=#{id:= <<"two">>},enabled:=true},erm_dj_session:status()).
+
+stale_watch_cannot_skip() ->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),
+    ok=erm_dj_session:next(),wait_ready(1),
+    Old=count(entry),Id=staged(<<"two">>),
+    ended(Old,<<"eof">>),
+    #{staged:=#{watch:=Token}}=sys:get_state(erm_dj_session),
+    ok=erm_dj_session_fixture:promote(Id,<<"eof">>),wait_ready(1),
+    whereis(erm_dj_session)!{stage_eof,Old,Id,Token},sync(),
+    ?assertEqual(<<"two">>,current_id()),
+    ended(Id,<<"eof">>),
+    #{staged:=#{watch:=NextToken,entry:=Next}}=sys:get_state(erm_dj_session),
+    ok=erm_dj_session:enable(false),
+    whereis(erm_dj_session)!{stage_eof,Id,Next,NextToken},sync(),
+    ?assertMatch(#{enabled:=false,current:=#{id:= <<"two">>}},erm_dj_session:status()).
 
 native_transition_during_append() ->
     {Id,Worker} = append_in_progress(),
@@ -622,6 +701,60 @@ prepare_errors_explained()->
           {size_limit_exceeded,<<"download size limit">>},
           {{transport,closed},<<"connection failed">>},
           {archive_too_large,<<"archive size limit">>}]).
+bad_followup_keeps_auto()->
+    ranked([<<"one">>,<<"two">>]),play(),
+    ok=erm_dj_session:request(<<"bad">>),wait_idle(),
+    ?assertMatch(#{enabled:=true,last_error:=unclear_request,queue:=[#{id:= <<"two">>}]},
+                 erm_dj_session:status()),
+    ended(count(entry),<<"eof">>),wait_idle(),
+    ?assertEqual(<<"two">>,current_id()).
+
+no_match_while_paused()->
+    ranked([<<"one">>,<<"two">>]),play(),
+    ok=erm_dj_session:request(<<"pause">>),wait_idle(),
+    erm_dj_session_fixture:set(missing,true),
+    ok=erm_dj_session:request(<<"unknown">>),wait_idle(),
+    ended(count(entry),<<"eof">>),sync(),
+    ?assertEqual(1,count(plays)),?assertEqual(true,count(pause)).
+
+no_match_with_auto_off()->
+    play(),ok=erm_dj_session:enable(false),
+    erm_dj_session_fixture:set(missing,true),
+    ok=erm_dj_session:request(<<"unknown">>),wait_idle(),
+    ended(count(entry),<<"eof">>),sync(),
+    ?assertMatch(#{enabled:=false},erm_dj_session:status()),?assertEqual(1,count(plays)).
+
+rejected_plan_consumes_held_eof()->
+    ranked([<<"one">>,<<"two">>]),play(),
+    ok=erm_dj_session:request(<<"model request">>),
+    wait(fun()->is_pid(count(model_worker)) end),
+    ended(count(entry),<<"eof">>),sync(),
+    Worker=count(model_worker),Worker!{model_plan,{error,{intent_unavailable,{ecai,timeout}}}},
+    wait_idle(),?assertEqual(<<"two">>,current_id()),?assertEqual(2,count(plays)).
+
+eof_during_probe()->
+    ranked([<<"one">>,<<"two">>]),play(),
+    erm_dj_session_fixture:set(eof_read_delay,80),
+    eof_event(),ended(count(entry),<<"eof">>),wait_idle(),
+    ?assertEqual(<<"two">>,current_id()),?assertEqual(2,count(plays)).
+
+failed_current_tries_one_alternative()->
+    ranked([<<"one">>,<<"two">>,<<"three">>]),play(),
+    ended(count(entry),<<"error">>),wait_idle(),
+    ?assertEqual(<<"two">>,current_id()),
+    ended(count(entry),<<"error">>),wait_idle(),
+    ?assertMatch(#{enabled:=false,last_error:=track_playback_failed},erm_dj_session:status()),
+    ?assertEqual(2,count(plays)).
+
+active_transport()->
+    ?assertEqual(idle,erm_dj_session:transport_if_active(next)),
+    ?assertEqual(0,count(starts)),
+    ok=erm_dj_session:request(<<"model request">>),
+    wait(fun()->is_pid(count(model_worker)) end),
+    ok=erm_dj_session:transport_if_active(stop),wait_idle(),
+    ?assertMatch(#{enabled:=false,busy:=false},erm_dj_session:status()),
+    ?assertEqual(0,count(plays)).
+
 playback_error_no_loop()->
     play(),ended(count(entry),<<"error">>),sync(),
     ?assertEqual(false,maps:get(active,erm_dj_session:status())),?assertEqual(1,count(plays)).

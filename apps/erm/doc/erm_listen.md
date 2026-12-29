@@ -7,11 +7,9 @@ Source and licence information for cached recordings remains accessible in the
 track details tooltip. Existing playlist/admin layouts remain available through
 `erm_mpv:set_layout/1`.
 
-A request starts a continuous set drawn from your local audio library, the ECDJ cache and the indexed Ektoplazm catalog. The DJ remembers the requested source, artist, genre and tempo for
-subsequent selections, avoids recently played tracks, and rotates a small
-catalogue after exhausting unseen matches. Auto Off leaves the current track
-playing. Pause and Stop cancel pending decisions; opening the UI never starts
-recording or replaces playback.
+A matching request in Listen starts a continuous set. Listen keeps the mix in memory and avoids recent repeats when it can. A follow-up that the planner cannot interpret or match leaves an active Auto mix running. **Auto Off** lets the current track finish. **Pause** and **Stop** cancel pending decisions. Opening Listen never starts recording or replaces playback.
+
+The ECDJ discovery window also has **Play one** for a single recommendation. Use **Open ERM Listen** and enter a request for continuous playback.
 
 ## Install
 
@@ -35,7 +33,7 @@ local transcription. Tap Talk again to cancel recording or transcription.
 The default recording window is eight seconds. Typed requests work without a
 microphone or Whisper installation.
 
-Examples:
+Try these requests.
 
 - `Play ektoplasm tracks` or `Play Ektoplazm tracks`
 - `Play ambient from Ektoplazm`
@@ -47,15 +45,28 @@ Examples:
 - `Play jazz around 90 BPM`
 - `Play house between 120 and 128 BPM`
 - `Play ambient by Brian Eno at 80 BPM`
-- `Faster`, `slower`, `next`, `pause`, `stop`, `volume 35`
+- `Play ambient from Ektoplazm cached only`
+- `Play music for focus` or `Play dark techno`
+- `Play album Midsummer` or `Play title Bright by A` with names from your library
+- `More like this`, `same artist`, `make it calmer`, `faster` or `slower`
+- `Next`, `previous`, `pause`, `stop` or `volume 35`
+
+Listen uses tags to favour calm, focus, dark, energetic and uplifting music. A mood is a preference. Explicit genres and named tracks, albums and artists must match. **More like this** uses the current track’s tags and falls back to its artist when tags are missing. **Same artist** requires a known artist. These follow-ups use local metadata and retain the source and cache constraints. A new selection starts a new mix.
 
 Playback requires matching recordings in the available catalogue. An artist
 request does not download that artist's discography. The playlist scans in the
 background at startup and every 60 seconds, merging saved source folders with
 ERM's current configured folders. While a local scan runs, the DJ can start a matching Ektoplazm recording. It waits for local results when it still needs a matching track or an alternative to the current one.
 
-**Next** takes the next track in the current mix. A request with no matches leaves the mix and its queue available. If the first request names Ektoplazm and finds no matches, pressing **Next** starts a new selection from that source. The failed request itself never starts a broader selection.
-The default local folders are Music, Videos and Downloads. An explicit Ektoplazm request skips the local folder scan and ranks eligible catalog recordings and verified manual downloads from that source. The catalog fetches selected audio from the starter or the release source as needed.
+**Next** takes the next track in the current mix. If the first request has no matches, Listen stays idle. Press **Next** to browse the requested source. A failed follow-up does not turn Auto back on if you switched it off.
+
+### Playing from the cache
+
+The default local folders are Music, Videos and Downloads. An explicit Ektoplazm request skips the local folder scan and includes manual downloads from that source. Among fresh matches with comparable tag relevance, Listen prefers local files and cached audio before a download. It verifies managed files before use. A cache hint in the queue helps ranking and can go stale if files change.
+
+For a mix that requires no new audio downloads, end a supported request with **cached only**. Use `Play cached only` for any local or cached music. Listen applies that limit to the queue, lookahead and previous-track requests. Even when a new cache-only selection misses, the remaining mix is restricted to available files. Missing or damaged recordings cannot trigger a download for that mix. A separate background catalog refresh or an earlier transfer may still run.
+
+Normal Auto mode can fetch a better match, an unseen track or a replacement for a damaged file. It prepares upcoming tracks while the current one plays. The managed cache stores individual tracks. Two different uncached tracks from one release may each require the release archive. A repeated manual release download can reuse a verified provider download with the same release metadata and limits. Older manual imports remain playable but lack this download record.
 
 Artist matching is case-insensitive and exact. A broad genre such as `house`
 can match `deep house`. Multiple specified genres must all match. A single BPM
@@ -181,7 +192,9 @@ For hands-free commands, select the wake backend, turn **Wake listening** on and
 | Whisper with speaker verification | Uses ERM’s native Whisper worker and its existing speaker verification and VAD settings. |
 | Trained phrases (experimental) | Recognises enrolled whole commands. Open Voice Training to set the wake phrase bound to the speaker’s templates. |
 
-The separate ECAI speaker-matching experiment identifies enrolled voices. Free-form DJ requests use Whisper with all three wake options. The DJ’s music planner is configured separately below.
+With a wake backend that transcribes speech, say “Hey computer, DJ, play music for focus” or “Hey computer, ECAI DJ, more like this”. Recognised music requests can also go straight to the running Listen session. **Next**, **Previous**, **Pause**, **Resume** and **Stop** use that session while it is active. Ask “What is playing?” to hear the current title when available.
+
+Use “Play song” followed by a title for the legacy playlist search. “Ask ECAI” still asks a question. The trained-phrase wake backend handles enrolled commands. For a free-form request use **Talk** or a transcription backend. The DJ’s music planner is configured separately below.
 
 Saved UI preferences override the corresponding application settings. They are stored in `$XDG_CONFIG_HOME/erm/voice.config`, normally `~/.config/erm/voice.config`. Unedited options continue to use the existing ERM configuration. From the running ERM user shell, these calls show the effective settings and the health of the selected wake backend.
 
@@ -214,12 +227,7 @@ The default `intent_backend => auto` uses an explicit `ecai_url` first, then a r
 `erm_mpv_proc`. That owner rejects commands from obsolete DJ jobs, including
 requests already queued before cancellation.
 
-MPV advances directly to the staged playlist entry at EOF. The session follows
-its playlist entry ID and prepares the next handoff. When there is no staged
-entry, the session can still advance on EOF, including with `keep-open=yes`. Manual Stop, unrelated
-track events, disconnects, no matches and playback errors do not create a
-retry loop. See the [MPV event reference](https://mpv.io/manual/stable/#events)
-and [JSON IPC reference](https://mpv.io/manual/stable/#json-ipc).
+MPV normally advances directly to the next staged playlist entry. If Listen observes the end of its own track and no transition follows within 750 ms, it asks the MPV owner to advance only to the expected adjacent entry. A staged track that starts opening has 12 seconds to load. If playback fails, Auto can try one other queued recording. A second consecutive playback failure stops recovery. Manual stops, an unrelated playlist or a lost connection cannot trigger a new mix. Listen also handles `keep-open=yes` by checking that the current entry has reached the end.
 
 The session retains 40 recent IDs. It ranks large catalogs in batches, queues recommended tracks and prepares the next selection during playback. See the quota, eviction and IPFS settings in [Ektoplazm in ERM Auto DJ](ektoplazm-ipfs.md).
 
@@ -238,40 +246,15 @@ erm_mpv:set_layout(classic). % optional legacy view
 
 To check the handoff on a source installation, run `ERM_DJ_TEST_PCM=1 sh apps/erm/test/dj_listening/run.sh` with `mpv` on your path. The optional test plays two adjacent audio segments to a PCM file and compares the output sample for sample. It works without a sound device.
 
-The autoscan update passes 93 isolated tests on OTP 27, including the real ECAI
-ranker, scanner startup/periodic discovery, stale nonempty queues, source changes,
-probe caching and failures, cancellation/crash cleanup, autoplay, session messages
-and the existing UI/voice/intent suites. Changed production modules compile with
-warnings as errors. Unix socket fixtures remain skipped on this restricted host;
-full desktop/audio and full umbrella build checks need the running installation.
-
-With Erlang/EUnit and the umbrella dependencies available:
+Run the isolated suites from the umbrella root with ERM’s build dependencies available.
 
 ```sh
-ERL_LIBS=_build/default/lib sh apps/erm/test/dj_listening/run.sh
+export ERL_LIBS="$PWD/_build/default/lib"
+sh apps/erm/test/dj_listening/run.sh
+sh apps/erm/test/dj_core/run.sh
+escript apps/erm/test/dj_catalog_isolated/run.escript
+sh apps/erm/test/voice_isolated/run.sh
+sh apps/erm/test/voice/run.sh
 ```
 
-Set `ECDJ_ECAI_ROOT` only if ECAI is outside `apps/ecai`. The runner builds
-production modules with warnings as errors and isolates fixtures in temporary
-directories. The test fixtures are not production backends.
-
-The original implementation's validation on OTP 27 passed 57 feature tests, covering parser/schema and model
-transport, real ECAI ranking, playlist metadata migration, cache boundaries,
-session lifecycle/EOF/cancellation, voice capture cleanup and UI dispatch.
-The existing catalogue/cache/policy suites also passed (36 tests, including
-three owner tests shared with the feature runner).
-
-For this rebase, the merged player compiled with warnings as errors and all
-three UI tests passed. Two additional regression cases check that status reads
-start no services and that a closed window stays hidden before GTK creation,
-through startup retries and listening/legacy layout rebuilds. The complete
-replacement patch was apply-checked against the December 6 snapshot with the
-exact uploaded player substituted; the resulting files matched the validated
-tree byte for byte. Other current files from your working tree were not supplied.
-
-The layout was rendered with actual GTK4 widgets at 460px and 320px widths;
-long titles and scrolling were inspected. This was a layout fixture, not the
-complete gtknode4 session. This host rejects Unix socket binding, so the real
-socket fixtures were skipped. Actual microphone input, Whisper inference,
-Ollama inference, full umbrella/native build and audible MPV playback remain
-desktop smoke checks.
+Set `ECDJ_ECAI_ROOT` only if ECAI is outside `apps/ecai`. The suites use temporary directories and fixture players. On the desktop, also check that a cached mix advances with network access disabled, that Pause holds across a track boundary and that a failed follow-up leaves Auto running. Compare a typed request with the same words through Talk and your wake listener.

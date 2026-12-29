@@ -167,6 +167,24 @@ song_selection_test() ->
     ?assertEqual({error, song_not_found}, erm_voice_media:select_song("made up title", Tracks)),
     ?assertEqual({error, song_not_found}, erm_voice_media:select_song("", Tracks)).
 
+song_title_tags_and_filename_test() ->
+    T = #track{id = 1, path = "/music/Catalogue-042.flac", title = "Last Light", artist = "Aster"},
+    ?assertEqual({ok, T}, erm_voice_media:select_song("Last Light by Aster", [{1, T}])),
+    ?assertEqual({ok, T}, erm_voice_media:select_song("Catalogue 042", [{1, T}])).
+
+addressed_dj_request_test() ->
+    ?assertEqual({ok, #{action => dj_request, query => <<"play twilight from Ektoplazm">>}},
+                 erm_voice_intent:plan("ECAI DJ, play twilight from Ektoplazm", #{})),
+    ?assertEqual({ok, #{action => dj_request, query => <<"something for late nights">>}},
+                 erm_voice_intent:plan("DJ, something for late nights", #{})),
+    ?assertEqual({ok, #{action => stop}}, erm_voice_intent:parse("DJ, stop music")),
+    ?assertEqual({error, negated_command}, erm_voice_intent:parse("DJ, don't play jazz")),
+    ?assertEqual({error, invalid_volume}, erm_voice_intent:parse("DJ, volume -5")),
+    ?assertEqual({ok, #{action => ecai, query => <<"how does the DJ work?">>}},
+                 erm_voice_intent:parse("ask ECAI how does the DJ work?")),
+    ?assertEqual({error, unsupported_action}, erm_voice_intent:validate(
+        #{<<"action">> => <<"dj_request">>, <<"query">> => <<"play jazz">>, <<"value">> => 0}, #{})).
+
 legacy_revision_cannot_change_action_test() ->
     S1 = feed("bob next", 0, erm_voice_boundary:new()),
     {{command, _}, S2} = tick(1000, S1),

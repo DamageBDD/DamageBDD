@@ -112,7 +112,7 @@ fetch_track(#{id := Id}, Opts, Limit) ->
     end.
 store_track(D, Bin, Dir, Opts) -> erm_dj_media:store_track(D,Bin,Dir,Opts).
 remove_track(Dir,Id) -> erm_dj_media:remove_track(Dir,Id).
-verify_track(T) -> erm_dj_media:verify_track(T).
+verify_track(T) -> wait_if_enabled(hold_verify), erm_dj_media:verify_track(T).
 
 put_track(#{id := Id}, _) ->
     bump({put,Id}),
@@ -121,7 +121,9 @@ put_track(#{id := Id}, _) ->
         true -> {error, ipfs_offline};
         false -> {ok,<<"QmFixtureAudio">>}
     end.
-drop_track(Id, _) -> bump({drop,Id}), ok.
+drop_track(Id, _) ->
+    bump({drop,Id}),
+    case enabled(drop_offline) of true -> {error,ipfs_offline}; false -> ok end.
 put_metadata(#{id := Id}, _) ->
     bump({metadata,Id}),
     case enabled(metadata_offline) of

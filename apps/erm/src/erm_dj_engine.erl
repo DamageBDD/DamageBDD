@@ -44,22 +44,40 @@ recommend_indexed(Tracks,Context,Policy,Feedback,Limit,Opts)
     case lists:any(fun(T) -> maps:get(source,T,undefined) =:= ektoplazm_catalog end, Tracks) of
         false -> recommend(Tracks,Context,Policy,Feedback,Limit,Opts);
         true ->
-            Groups = maps:groups_from_list(fun style_group/1, Tracks),
+            %% Partition before truncation so even a resident outside the top
+            %% N of a large genre stays eligible. Use one combined result for
+            %% the catalog's eviction scores. No artificial score bonus.
+            Groups = maps:groups_from_list(fun(T) ->
+                {priority(T,Context),style_group(T)}
+            end, Tracks),
             Rank = fun(Batch) -> recommend(Batch,Context,Policy,Feedback,Limit,Opts) end,
             try
-                {GroupsRanked,Engine} = lists:mapfoldl(fun(Group,_) ->
+                {GroupsRanked,Engine} = lists:mapfoldl(fun({{Priority,_},Group},_) ->
                     {Rows,Info} = rank_batches(Group,Rank,[]),
                     Best = lists:sublist(lists:sort(fun score_order/2, Rows),Limit),
-                    {lists:enumerate(Best),Info}
-                end, status(Opts), maps:values(Groups)),
-                Final = lists:sort(fun({IA,A},{IB,B}) ->
-                    {-maps:get(score,A),IA,maps:get(id,A)} <
-                    {-maps:get(score,B),IB,maps:get(id,B)}
+                    {[{Priority,I,T} || {I,T} <- lists:enumerate(Best)],Info}
+                end, status(Opts), maps:to_list(Groups)),
+                Final = lists:sort(fun({PA,IA,A},{PB,IB,B}) ->
+                    {PA,-maps:get(score,A),IA,maps:get(id,A)} <
+                    {PB,-maps:get(score,B),IB,maps:get(id,B)}
                 end, lists:append(GroupsRanked)),
-                {{ok,[T || {_,T} <- lists:sublist(Final,Limit)]},Engine}
+                {{ok,[T || {_,_,T} <- lists:sublist(Final,Limit)]},Engine}
             catch throw:{rank_failed,Error} -> Error end
     end;
 recommend_indexed(_,_,_,_,_,Opts) -> {{error,invalid_recommendation_input},status(Opts)}.
+
+%% Listen filters explicit constraints and recent plays before ranking.
+%% Suit the prompt first, then prefer audio that needs no network fetch.
+%% The cache hint never replaces the checks at prepare/play time.
+priority(T,#{cache_first:=true}=C) ->
+    Hints = maps:get(preferred_tags,C,[]),
+    Relevant = Hints =:= [] orelse lists:any(fun(Tag) ->
+        lists:member(string:casefold(Tag),Hints)
+    end,maps:get(tags,T,[])),
+    Fetch = maps:get(source,T,undefined) =:= ektoplazm_catalog andalso
+            maps:get(cached,T,false) =/= true,
+    {not Relevant,Fetch};
+priority(_,_) -> normal.
 
 style_group(#{source:=ektoplazm_catalog,tags:=[Style|_]}) -> Style;
 style_group(#{source:=ektoplazm_catalog}) -> untagged;

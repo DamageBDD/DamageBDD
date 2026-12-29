@@ -14,6 +14,16 @@ response_test() ->
     ?assertEqual(
         <<"hello">>, erm_tts:response({ok, #{action => answer, text => <<"hello">>}}, "ask")
     ).
+now_playing_only_when_asked_test() ->
+    T = #{title => <<"Last Light">>, artist => <<"Aster">>},
+    ?assertEqual(<<"Last Light by Aster">>, erm_tts:response({ok, T}, "what's playing?")),
+    ?assertEqual(<<"Last Light">>, erm_tts:response({ok, T#{artist => <<>>}}, "now playing")),
+    ?assertEqual(undefined, erm_tts:response({ok, T}, "next")),
+    ?assertEqual(undefined, erm_tts:response({ok, #{dj => accepted}}, "play jazz")),
+    ?assertEqual(undefined, erm_tts:response({ok, T#{title => <<"/private/song">>}}, "now playing")),
+    ?assertEqual(undefined, erm_tts:response({ok, #{playing => <<"https://media.invalid/song">>}}, "play")),
+    ?assertEqual(<<"Last Light">>,
+                 erm_tts:response({ok, T#{artist => <<"private\ntext">>}}, "what is playing")).
 lifecycle_test_() ->
     case os:getenv("ERM_TTS_TEST_DIR") of
         false -> [];

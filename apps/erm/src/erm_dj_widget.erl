@@ -23,7 +23,7 @@ start_link() ->
     end.
 
 with_core(Start) ->
-    try erm_dj:start() of
+    try erm_dj:start_core() of
         {ok,_} -> Start();
         {error,{already_started,_}} -> Start();
         ok -> Start();
@@ -81,7 +81,8 @@ init_ui(Window,Server) ->
         Root=ref(gtkgs:create(frame,Scroll,
             [{orient,vertical},{spacing,10},{margin,18},{expand,true}])),
         _=label(Root,"ECDJ · open music discovery"),
-        _=label(Root,"Choose a recommendation to fetch and play its licensed audio."),
+        _=label(Root,"Play one recommendation here or open Listen for continuous music, requests and voice."),
+        Listen=button(Root,listen,"Open ERM Listen"),
         _=label(Root,"Ektoplazm release URL"),
         URL=ref(gtkgs:create(entry,erm_dj_url,Root,
             [{text,""},{hexpand,true}])),
@@ -98,7 +99,7 @@ init_ui(Window,Server) ->
             [{text,""},{hexpand,true}])),
         PlayRow=row(Root),
         Recommend=button(PlayRow,recommend,"Recommend"),
-        Play=button(PlayRow,play,"Play selection"),
+        Play=button(PlayRow,play,"Play one"),
         Next=button(PlayRow,next,"Play next"),
         Recommendations=label(Root,"No recommendations yet."),
         Current=label(Root,"Nothing played from ECDJ yet."),
@@ -110,7 +111,7 @@ init_ui(Window,Server) ->
         {ok,#{window=>Window,gtk_mon=>monitor(process,Server),
               url=>URL,tags=>Tags,mood=>Mood,release_label=>Release,
               recommendations_label=>Recommendations,current_label=>Current,
-              message=>Message,buttons=>[Discover,Fetch,Cache,Recommend,Play,Next,Like,Dislike],
+              message=>Message,buttons=>[Listen,Discover,Fetch,Cache,Recommend,Play,Next,Like,Dislike],
               release=>undefined,recommendations=>[],index=>0,current=>undefined,
               job=>undefined,last_result=>undefined}}.
 
@@ -144,6 +145,13 @@ handle_info({'DOWN',Mon,process,_,Reason},S=#{job:=#{mon:=Mon,timer:=Timer}}) ->
 handle_info(_,S) -> {noreply,S}.
 
 action(_,S=#{job:=J}) when J=/=undefined -> message("An operation is already running.",S);
+action(listen,S) ->
+    work(listen,fun()->
+        case erm_mpv:set_layout(listening) of
+            ok->erm_mpv:show();
+            Error->Error
+        end
+    end,S);
 action(discover,S) -> work(discover,fun erm_dj:discover/0,S);
 action(fetch,S) ->
     URL=entry(maps:get(url,S)),
@@ -155,7 +163,14 @@ action(cache,S=#{release:=undefined}) -> message("Fetch a release first.",S);
 action(cache,S=#{release:=R}) -> work(cache,fun()->erm_dj:cache_release(maps:get(id,R)) end,S);
 action(recommend,S) ->
     case parse_context(entry(maps:get(tags,S)),entry(maps:get(mood,S))) of
-        {ok,C} -> work(recommend,fun()->erm_dj:recommend(C,10) end,S);
+        {ok,#{tags:=Tags,mood:=Mood}=C} ->
+            Hints=[string:casefold(X) || X<-[Mood|Tags],X=/= <<>>],
+            work(recommend,fun()->
+                case erm_dj:start() of
+                    {ok,_}->erm_dj:recommend(C#{preferred_tags=>Hints,cache_first=>true},10);
+                    Error->Error
+                end
+            end,S);
         Error -> message(format(Error),S)
     end;
 action(play,S) -> play_selection(S);
@@ -186,6 +201,7 @@ work(Action,Fun,S) ->
     Timer=erlang:send_after(190000,self(),{dj_timeout,Ref}),
     message("Working…",busy(true,S#{job=>#{ref=>Ref,pid=>Pid,mon=>Mon,timer=>Timer}})).
 
+result(listen,ok,S) -> message("Use the request field or Talk in Listen to start a mix.",S);
 result(discover,{ok,[URL|_]=URLs},S) ->
     ok=gtkgs:config(maps:get(url,S),{text,URL}),
     message(format({found_releases,length(URLs),fetch_the_first_or_paste_another}),S);
@@ -201,7 +217,7 @@ result(recommend,{ok,Tracks},S) when is_list(Tracks) ->
     Text=case Lines of []->"No matching indexed music yet.";
                           _->lists:join("\n",Lines) end,
     ok=gtkgs:config(maps:get(recommendations_label,S),{label,unicode:characters_to_binary(Text)}),
-    message("Recommendations ready. Play selection starts the first result.",
+    message("Recommendations ready. Play one starts the first result.",
             S#{recommendations=>Tracks,index=>0});
 result(play,{ok,T},S) when is_map(T) ->
     ok=gtkgs:config(maps:get(current_label,S),{label,track_summary(T)}),
